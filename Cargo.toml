@@ -1,0 +1,16 @@
+[package]
+name = "lamda"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "lamda"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lamda"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.34.1"
+egui = "0.34.1"
