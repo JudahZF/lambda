@@ -6,11 +6,12 @@ Start with the [mixer product plan and saved context](plans/2026-09-25-lambda-mi
 
 - [Qubit role contract](../qubit/plans/roles/2026-09-25-lambda-mixer.html): engine responsibilities and lifecycle.
 - [Qubit execution and sizing plan](../qubit/plans/2026-09-24-qubit-2-mixer-plan.html): the maintained hardware capacity source.
+- [Quanta product split](../plans/2026-10-02-quanta-product-split.html): Lambda also owns the scope of the retired Live Audio FX and Distributed Matrix roles: effects racks and, later, bus placement across several Qubits.
 - [Record-capacity study](../qubit/plans/2026-09-25-qubit-record-capacity-study.html): analysis behind the adopted 576-input/576-output quota per S module.
 
 The current Rust/egui application is a UI prototype. Its 128-channel/32-bus defaults and fixed stage chains in `src/model/` are not Qubit capacity guarantees or the final engine protocol. The target uses four/eight channel inserts and four bus inserts, with active FX allocated separately. Mapping that model into the prototype remains implementation work.
 
-The UI runs on a separate device. The Qubit 2 target is Z7020, 96 kHz, 294.912 MHz, 128×128 network audio and no local audio I/O. Qubit 1/Z7010 is for reduced testing. The FPGA handoff-to-handoff latency target is below 1 ms, excluding network buffering. Hardware figures are planning estimates pending RTL and timing validation.
+The UI runs on a separate device. The Qubit 2 target is Z7020, 96 kHz, 294.912 MHz, 128×128 network audio over Tunnel and no local audio I/O. AES67 devices connect through the Qubit IO role. Qubit 1/Z7010 is for reduced testing. The FPGA handoff-to-handoff latency target is below 1 ms, excluding network buffering. Hardware figures are planning estimates pending RTL and timing validation.
 
 To run the existing prototype from this directory: `cargo run`. This launches the application; it is not needed to read or regenerate the plans.
 
