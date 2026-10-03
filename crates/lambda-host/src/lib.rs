@@ -1,1 +1,25 @@
-//! Hosts the Lambda engine: audio backends, Tunnel, MIDI, OSC, WebSocket server, storage.
+//! Hosts the Lambda engine: audio backends, Tunnel, MIDI, OSC, the WebSocket
+//! server, pairing and storage paths. The async runtime lives here only
+//! (docs/architecture.md section 1).
+//!
+//! | Module | Contents |
+//! | --- | --- |
+//! | [`clients`] | The hub that connects clients to the control loop |
+//! | [`host`] | `Host`: starts the engine, the control loop and the lead thread |
+//! | [`audio`] | Local device I/O through quanta-audio-io |
+//! | [`paths`] | Data, show and calibration directories |
+//! | [`tunnel`] | The Tunnel device, endpoints and route requests |
+//! | [`server`] | The WebSocket server, TLS and pairing |
+//! | [`remote`] | The client side of a remote engine connection |
+//! | [`midi`] | MIDI input and the MIDI map |
+//! | [`osc`] | The OSC server |
+
+pub mod audio;
+pub mod clients;
+pub mod host;
+pub mod midi;
+pub mod osc;
+pub mod paths;
+pub mod remote;
+pub mod server;
+pub mod tunnel;
