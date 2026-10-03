@@ -1,0 +1,13 @@
+[package]
+name = "lambda-host"
+description = "Hosts the Lambda engine: audio backends, Tunnel, MIDI, OSC, WebSocket server, storage."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1646,12 +1646,48 @@ dependencies = [
 ]
 
 [[package]]
-name = "lamda"
+name = "lambda"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "lambda-ui",
+]
+
+[[package]]
+name = "lambda-dsp"
+version = "0.1.0"
+
+[[package]]
+name = "lambda-engine"
+version = "0.1.0"
+
+[[package]]
+name = "lambda-engine-bin"
+version = "0.1.0"
+
+[[package]]
+name = "lambda-host"
+version = "0.1.0"
+
+[[package]]
+name = "lambda-model"
+version = "0.1.0"
+
+[[package]]
+name = "lambda-protocol"
+version = "0.1.0"
+
+[[package]]
+name = "lambda-ui"
 version = "0.1.0"
 dependencies = [
  "eframe",
  "egui",
 ]
+
+[[package]]
+name = "lambda-vectors"
+version = "0.1.0"
 
 [[package]]
 name = "leb128fmt"

@@ -1,0 +1,13 @@
+[package]
+name = "lambda-model"
+description = "Versioned Lambda show model: channels, buses, inserts, FX instances, patch, cue bus, scenes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 # Lambda project context
 
-The mixer feature belongs to **Lambda**. This repository/package is currently spelled `lamda`. The PC engine plan schedules a rename to `lambda` in phase P0; keep the `lamda` path until that rename is done. Qubit runs the Lambda Mixer execution role. A PC engine for macOS and Linux is planned as the second Lambda engine.
+The mixer feature belongs to **Lambda**. The repository was spelled `lamda` until 3 October 2026. Its directory and packages are now `lambda`; only the remote keeps the old name until it is renamed. Qubit runs the Lambda Mixer execution role. A PC engine for macOS and Linux is planned as the second Lambda engine.
 
 Read `README.md`, `plans/2026-09-25-lambda-mixer-product-plan.html` and `plans/2026-10-03-lambda-pc-engine-plan.html` before mixer design work. The sibling `../qubit/plans/roles/2026-09-25-lambda-mixer.html` defines the role boundary. Hardware capacities and reproducible sizing belong in Qubit's execution plan and `plans/calculations/`, linked from the README.
 

@@ -1,16 +1,49 @@
-[package]
-name = "lamda"
+[workspace]
+resolver = "3"
+members = [
+    "crates/lambda-model",
+    "crates/lambda-protocol",
+    "crates/lambda-dsp",
+    "crates/lambda-engine",
+    "crates/lambda-host",
+    "crates/lambda-ui",
+    "apps/lambda",
+    "apps/lambda-engine",
+    "tools/lambda-vectors",
+]
+default-members = ["apps/lambda"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+authors = ["Judah Fuller"]
+publish = false
 
-[lib]
-name = "lamda"
-path = "src/lib.rs"
+[workspace.dependencies]
+# Internal crates
+lambda-model = { path = "crates/lambda-model" }
+lambda-protocol = { path = "crates/lambda-protocol" }
+lambda-dsp = { path = "crates/lambda-dsp" }
+lambda-engine = { path = "crates/lambda-engine" }
+lambda-host = { path = "crates/lambda-host" }
+lambda-ui = { path = "crates/lambda-ui" }
 
-[[bin]]
-name = "lamda"
-path = "src/main.rs"
-
-[dependencies]
+# Shared external crates. A crate that needs another dependency declares it
+# in its own Cargo.toml.
+minicbor = { version = "2.3", default-features = false, features = ["derive", "alloc"] }
+uuid = { version = "1.27", features = ["v7"] }
+thiserror = "2.0"
+rtrb = "0.4"
 eframe = "0.34.1"
 egui = "0.34.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"

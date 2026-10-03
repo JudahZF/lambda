@@ -1,6 +1,6 @@
 # Lambda
 
-Lambda owns the mixer product and its operator UI/control experience. The existing repository and Cargo package use the spelling `lamda`. Qubit hosts the **Lambda Mixer execution role**; it is the hardware platform for this deployment.
+Lambda owns the mixer product and its operator UI/control experience. The repository was spelled `lamda` until 3 October 2026; its remote keeps that name until it is renamed. Qubit hosts the **Lambda Mixer execution role**; it is the hardware platform for this deployment.
 
 Start with the [mixer product plan and saved context](plans/2026-09-25-lambda-mixer-product-plan.html). It records accepted requirements, replaced proposals, ownership and outstanding integration work.
 
@@ -15,6 +15,6 @@ The current Rust/egui application is a UI prototype. Its 128-channel/32-bus defa
 
 With a Qubit engine, the UI runs on a separate device. The Qubit 2 target is Z7020, 96 kHz, 294.912 MHz, 128×128 network audio over Tunnel and no local audio I/O. AES67 devices connect through the Qubit IO role. Qubit 1/Z7010 is for reduced testing. The FPGA handoff-to-handoff latency target is below 1 ms, excluding network buffering. Hardware figures are planning estimates pending RTL and timing validation.
 
-To run the existing prototype from this directory: `cargo run`. This launches the application; it is not needed to read or regenerate the plans.
+The repository is a Cargo workspace (`crates/`, `apps/`, `tools/`). Build inside the Nix dev shell, which pins Rust 1.95 and provides JACK, ALSA and the GUI libraries: `nix develop -c cargo build --workspace`. `nix develop -c cargo run -p lambda` launches the prototype UI; it is not needed to read or regenerate the plans.
 
 Hardware calculations stay in Qubit. From `../qubit`, run `python3 plans/calculations/render_qubit_mixer_plan.py` to regenerate its JSON and current HTML plans. Do not maintain another independent capacity table in Lambda.
