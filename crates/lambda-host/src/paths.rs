@@ -162,11 +162,20 @@ impl Paths {
 }
 
 /// The version of the settings document.
-const SETTINGS_VERSION: u16 = 2;
+const SETTINGS_VERSION: u16 = 3;
 
 /// Version 1 settings, before explicit Tunnel interfaces.
 type LegacySettingsDocument = (u16, EngineId, String, u16, Vec<String>);
 type InterfaceDocument = (u32, u8);
+type Version2SettingsDocument = (
+    u16,
+    EngineId,
+    String,
+    u16,
+    Vec<String>,
+    Option<(InterfaceDocument, Option<InterfaceDocument>)>,
+);
+
 type SettingsDocument = (
     u16,
     EngineId,
@@ -174,6 +183,8 @@ type SettingsDocument = (
     u16,
     Vec<String>,
     Option<(InterfaceDocument, Option<InterfaceDocument>)>,
+    Option<std::num::NonZeroU16>,
+    Option<u8>,
 );
 
 /// The host settings. The settings file keeps them between runs.
@@ -189,6 +200,10 @@ pub struct Settings {
     pub midi_inputs: Vec<String>,
     /// Explicit IPv4 interfaces for Tunnel paths A and B. None disables Tunnel.
     pub tunnel_interfaces: Option<tunnel_host::net::Interfaces>,
+    /// Pool size, including the lead. None selects the machine default.
+    pub workers: Option<std::num::NonZeroU16>,
+    /// Admission budget. None selects 70 percent.
+    pub budget_percent: Option<lambda_engine::cost::BudgetPercent>,
 }
 
 impl Settings {
@@ -207,15 +222,27 @@ impl Settings {
             Ok(bytes) => {
                 let document = cbor::decode::<SettingsDocument>(&bytes)
                     .or_else(|_| {
+                        let (version, engine, name, port, midi_inputs, interfaces): Version2SettingsDocument = cbor::decode(&bytes)?;
+                        if version != 2 { return Err(CborError::UnknownValue); }
+                        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, None, None))
+                    })
+                    .or_else(|_| {
                         let (version, engine, name, port, midi_inputs): LegacySettingsDocument =
                             cbor::decode(&bytes)?;
                         if version != 1 {
                             return Err(CborError::UnknownValue);
                         }
-                        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, None))
+                        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, None, None, None))
                     })
                     .map_err(PathsError::Settings)?;
-                let (version, engine, name, port, midi_inputs, interfaces) = document;
+                let (version, engine, name, port, midi_inputs, interfaces, workers, budget) =
+                    document;
+                let budget_percent = budget
+                    .map(|value| {
+                        lambda_engine::cost::BudgetPercent::new(value)
+                            .ok_or(PathsError::Settings(CborError::Malformed))
+                    })
+                    .transpose()?;
                 let interface = |(address, prefix)| {
                     if prefix <= 32 {
                         Ok(tunnel_types::Interface {
@@ -243,6 +270,8 @@ impl Settings {
                     port,
                     midi_inputs,
                     tunnel_interfaces,
+                    workers,
+                    budget_percent,
                 })
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -252,6 +281,8 @@ impl Settings {
                     port: Self::DEFAULT_PORT,
                     midi_inputs: Vec::new(),
                     tunnel_interfaces: None,
+                    workers: None,
+                    budget_percent: None,
                 };
                 settings.save(paths)?;
                 Ok(settings)
@@ -281,6 +312,9 @@ impl Settings {
                 };
                 (encode(interfaces.a), interfaces.b.map(encode))
             }),
+            self.workers,
+            self.budget_percent
+                .map(lambda_engine::cost::BudgetPercent::get),
         );
         write_atomic(paths.settings(), &cbor::encode(&document))
     }
@@ -326,6 +360,8 @@ mod tests {
         assert_eq!(first.port, Settings::DEFAULT_PORT);
         let mut changed = first.clone();
         changed.midi_inputs.push("Faders".into());
+        changed.workers = std::num::NonZeroU16::new(3);
+        changed.budget_percent = lambda_engine::cost::BudgetPercent::new(60);
         changed.save(&paths).unwrap();
         assert_eq!(Settings::load(&paths).unwrap(), changed);
         fs::remove_dir_all(root).unwrap();
@@ -355,6 +391,23 @@ mod tests {
                 prefix: 24,
             }),
         });
+        let version2: Version2SettingsDocument = (
+            2,
+            settings.engine,
+            settings.name.clone(),
+            settings.port,
+            settings.midi_inputs.clone(),
+            settings.tunnel_interfaces.map(|interfaces| {
+                (
+                    (u32::from(interfaces.a.address), interfaces.a.prefix),
+                    interfaces.b.map(|b| (u32::from(b.address), b.prefix)),
+                )
+            }),
+        );
+        write_atomic(paths.settings(), &cbor::encode(&version2)).unwrap();
+        assert_eq!(Settings::load(&paths).unwrap(), settings);
+        settings.workers = std::num::NonZeroU16::new(3);
+        settings.budget_percent = lambda_engine::cost::BudgetPercent::new(60);
         settings.save(&paths).unwrap();
         assert_eq!(Settings::load(&paths).unwrap(), settings);
         assert!(paths.remote_clients().is_dir());

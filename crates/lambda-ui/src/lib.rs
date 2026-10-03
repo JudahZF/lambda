@@ -38,8 +38,8 @@ pub mod session;
 pub mod theme;
 
 pub use app::{
-    Command, Cx, HostNotice, HostState, LambdaApp, NoticeLevel, Overlay, PairingAction,
-    PairingRequest, Screen, View,
+    Armed, Command, Cx, HostAction, HostNotice, HostState, LambdaApp, NoticeAction, NoticeLevel,
+    Overlay, PairingAction, PairingRequest, Screen, View,
 };
 pub use connect::{ConnectError, Connector, FoundEngine, PairingCode, SavedEngine};
 pub use fake::FakeLink;

@@ -1,6 +1,6 @@
 //! Shared parts of the tests that run against a private JACK server: dummy
-//! driver, 96 kHz, 64 frames, 8 inputs and 8 outputs, a unique server name. No test uses the user's
-//! audio server.
+//! driver, 48 or 96 kHz, 64 frames, 8 inputs and 8 outputs, a unique server
+//! name. No test uses the user's audio server.
 //!
 //! libjack reads `JACK_DEFAULT_SERVER` from the environment, and the
 //! workspace forbids the `unsafe` call that sets it. So each test runs its
@@ -20,6 +20,7 @@ use lambda_host::clients::ClientHandle;
 use lambda_host::host::ClockStatus;
 use lambda_host::remote::RemoteLink;
 use lambda_host::{Calibration, DataDir, Host, HostConfig};
+use lambda_model::SampleRate;
 use lambda_protocol::{
     ClientHello, ClientMessage, EngineMessage, PROTOCOL_VERSION, Request, RequestId, Response,
     RunId,
@@ -60,14 +61,18 @@ pub struct Jackd {
 }
 
 impl Jackd {
-    /// Starts the server and waits until a client can connect. Returns the
-    /// server and its device name, as a show's clock source names it.
-    pub fn start(name: &str) -> (Self, String) {
+    /// Starts the server at `rate` and waits until a client can connect.
+    /// Returns the server and its device name, as a show's clock source
+    /// names it.
+    pub fn start(name: &str, rate: SampleRate) -> (Self, String) {
         let log = env::temp_dir().join(format!("{name}.log"));
         let file = File::create(&log).unwrap();
+        // The dummy driver waits one period of real time per cycle.
+        let wait_us = u64::from(PERIOD) * 1_000_000 / u64::from(rate.hz());
         let child = Command::new("jackd")
             .args(["--no-realtime", "-n", name, "-d", "dummy"])
-            .args(["-r", "96000", "-p", &PERIOD.to_string(), "-w", "667"])
+            .args(["-r", &rate.hz().to_string(), "-p", &PERIOD.to_string()])
+            .args(["-w", &wait_us.to_string()])
             .args(["-C", "8", "-P", "8"])
             .stdout(Stdio::from(file.try_clone().unwrap()))
             .stderr(Stdio::from(file))
@@ -105,7 +110,6 @@ impl Drop for Jackd {
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = fs::remove_file(&self.log);
     }

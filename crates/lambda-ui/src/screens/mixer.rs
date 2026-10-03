@@ -10,7 +10,7 @@ use lambda_protocol::Request;
 use crate::app::{Command, Cx, Overlay};
 use crate::edits::{NewBus, NewChannels};
 use crate::screens::strip::{STRIP_WIDTH, StripView, column, fader};
-use crate::theme::widgets::{action, paint_text};
+use crate::theme::widgets::{action, paint_text, picker};
 use crate::theme::{LINE, Role, Token, space};
 
 /// The height of the mixer's action line.
@@ -182,7 +182,8 @@ fn toolbar(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     );
 }
 
-/// The cue column: solo state, Clear solo and the cue level.
+/// The cue column: solo state, the idle source, Clear solo and the cue
+/// level.
 fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     let (rect, _) = ui.allocate_exact_size(
         Vec2::new(STRIP_WIDTH, ui.available_height()),
@@ -204,13 +205,7 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         .map(Strip::strip_ref)
         .collect();
     let (state, token) = if soloed.is_empty() {
-        let idle = match show.cue.idle {
-            CueSource::Silent => "silent".to_owned(),
-            CueSource::Bus(id) => show
-                .bus(id)
-                .map_or_else(|_| "missing".to_owned(), |bus| bus.name.clone()),
-        };
-        (format!("Idle, {idle}"), Token::Dim)
+        ("No solo".to_owned(), Token::Dim)
     } else {
         (format!("Solo {}", soloed.len()), Token::Info)
     };
@@ -224,8 +219,23 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         token,
         inner.width(),
     );
+    let idle = match show.cue.idle {
+        CueSource::Silent => "Silent".to_owned(),
+        CueSource::Bus(id) => show
+            .bus(id)
+            .map_or_else(|_| "Missing".to_owned(), |bus| bus.name.clone()),
+    };
+    let mut source = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
+        Pos2::new(inner.left(), top + LINE + space::S4),
+        Vec2::new(inner.width(), LINE + space::S2),
+    )));
+    let response = picker(&mut source, &idle, Token::Text, inner.width())
+        .on_hover_text("What the cue bus plays when no strip is soloed");
+    if response.clicked() && cx.online {
+        cx.view.overlay = Some((Overlay::CueSource, response.rect.left_bottom()));
+    }
     let mut clear = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
-        Pos2::new(inner.left() - space::S6, top + LINE + space::S4),
+        Pos2::new(inner.left() - space::S6, top + LINE * 2.0 + space::S12),
         Vec2::new(inner.width() + space::S6, LINE),
     )));
     if action(&mut clear, "Clear solo", !soloed.is_empty(), false).clicked() {
@@ -240,7 +250,7 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         cx.commands.push(Command::Request(Request::Set(sets)));
     }
     let area = Rect::from_min_max(
-        Pos2::new(inner.left(), top + LINE * 3.0),
+        Pos2::new(inner.left(), top + LINE * 4.0 + space::S8),
         Pos2::new(inner.right(), inner.bottom() - LINE - space::S4),
     );
     let shown = fader(

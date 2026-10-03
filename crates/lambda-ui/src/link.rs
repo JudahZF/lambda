@@ -65,7 +65,9 @@ pub trait EngineLink {
     }
 
     /// Takes the next MIDI message that the engine received, if one is
-    /// waiting.
+    /// waiting. The session calls it every frame until it gives `None`
+    /// and keeps only the first message, so a link can give the first of
+    /// a batch and drop the rest.
     fn poll_midi(&mut self) -> Option<MidiPattern> {
         None
     }

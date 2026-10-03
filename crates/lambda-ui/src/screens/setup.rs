@@ -1,24 +1,31 @@
-//! Setup: engine status and capabilities, the clock source, the MIDI map
-//! and the OSC settings.
+//! Setup: engine status and capabilities, the running show and the show
+//! library, the clock source, the MIDI map and the OSC settings.
 //!
-//! The clock source, the MIDI map and OSC are part of the show, so each
-//! change is a transaction. MIDI learn binds the next MIDI message that the
-//! engine receives, when the link reports MIDI.
+//! The show name, the clock source, the MIDI map and OSC are part of the
+//! show, so each change is a transaction. A new clock source restarts the
+//! engine, so it needs a confirmation. The show library uses show
+//! requests: list, save and load. MIDI learn binds the next MIDI message
+//! that the engine receives, when the link reports MIDI.
 
 use std::num::NonZeroU16;
 
 use egui::{Rect, Sense, Ui, Vec2};
 use lambda_model::{
     BusParam, ChannelParam, ClockSource, Edit, MidiAction, MidiMessage, MidiPattern, OscSettings,
-    ParamRef, Show, Strip, StripRef,
+    ParamRef, Show, ShowId, Strip, StripRef,
 };
-use lambda_protocol::{BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind};
+use lambda_protocol::{
+    BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, RequestId, Response, ShowEntry,
+    ShowRequest,
+};
 
-use crate::app::Cx;
+use crate::app::{Armed, Command, Cx};
 use crate::edits::{MessageKind, MidiControl, NewBinding, bind};
 use crate::screens::notice::object_name;
 use crate::screens::patch::backend_kind;
-use crate::theme::widgets::{action, cell, list_row, note, number, section, text, toggle};
+use crate::theme::widgets::{
+    action, cell, list_row, note, number, section, text, text_field, toggle, two_step,
+};
 use crate::theme::{LINE, Role, Token, space};
 
 /// The width of the engine and clock columns.
@@ -39,6 +46,78 @@ pub struct SetupView {
     pub learning: bool,
     /// The OSC port draft, while it differs from the show.
     pub osc_port: Option<u16>,
+    /// The clock source that the operator picked, until they switch to it
+    /// or cancel.
+    pub clock: Option<ClockSource>,
+    /// The name draft while the operator renames the show.
+    pub show_name: Option<String>,
+    /// The engine's show library.
+    pub library: ShowLibrary,
+}
+
+impl SetupView {
+    /// Forgets what belongs to the engine of the old link: learn, drafts
+    /// and the show library. The binding form stays.
+    pub fn forget_engine(&mut self) {
+        // A link can give MIDI messages that came before it was in use.
+        self.learning = false;
+        self.clock = None;
+        self.show_name = None;
+        self.library = ShowLibrary::default();
+    }
+}
+
+/// What a show request of the library asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    List,
+    Save,
+    Load,
+}
+
+/// The engine's stored shows, as the last list gave them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShowLibrary {
+    /// The stored shows. `None` until a list comes, and after a save or a
+    /// load, so the screen asks again.
+    entries: Option<Vec<ShowEntry>>,
+    /// The show request that waits for its answer.
+    waiting: Option<(RequestId, Asked)>,
+    /// The selected stored show.
+    selected: Option<ShowId>,
+}
+
+impl ShowLibrary {
+    /// The show request that waits for its answer.
+    pub fn waiting(&self) -> Option<RequestId> {
+        self.waiting.map(|(id, _)| id)
+    }
+
+    /// Records a show request that went to the engine as `id`.
+    pub fn sent(&mut self, id: RequestId, request: &ShowRequest) {
+        let asked = match request {
+            ShowRequest::List => Asked::List,
+            ShowRequest::Save => Asked::Save,
+            ShowRequest::Load(_) => Asked::Load,
+            ShowRequest::Upload(_) | ShowRequest::Download { .. } => return,
+        };
+        self.waiting = Some((id, asked));
+    }
+
+    /// Takes the answer to the waiting request; `None` when no answer will
+    /// come because the link closed. A failure is the mirror's notice; a
+    /// failed list leaves the library empty, so the screen does not ask
+    /// again at once.
+    pub fn answered(&mut self, answer: Option<&Response>) {
+        let Some((_, asked)) = self.waiting.take() else {
+            return;
+        };
+        self.entries = match (asked, answer) {
+            (Asked::List, Some(Response::ShowList(entries))) => Some(entries.clone()),
+            (Asked::List, Some(_)) => Some(Vec::new()),
+            _ => None,
+        };
+    }
 }
 
 /// Draws the Setup screen.
@@ -60,6 +139,8 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                 });
                 ui.vertical(|ui| {
                     ui.set_width(COLUMN);
+                    running_show(ui, cx, show);
+                    library(ui, cx, show);
                     clock(ui, cx, show);
                     osc(ui, cx, show);
                 });
@@ -246,6 +327,104 @@ fn telemetry(ui: &mut Ui, cx: &Cx<'_>, caps: &Capabilities, block_ms: f64) {
     }
 }
 
+/// The running show: its name, Rename and Save to the library.
+fn running_show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "Show");
+    let online = cx.online;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        if let Some(draft) = &mut cx.view.setup.show_name {
+            let field = text_field(ui, draft, "Show name", COLUMN - 120.0);
+            let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if action(ui, "Done", online, false).clicked() || enter {
+                let name = draft.trim().to_owned();
+                cx.view.setup.show_name = None;
+                if !name.is_empty() && name != show.name {
+                    cx.transact(vec![Edit::RenameShow(name)]);
+                }
+            } else if action(ui, "Cancel", true, false).clicked() {
+                cx.view.setup.show_name = None;
+            }
+        } else {
+            cell(ui, &show.name, COLUMN - 136.0, Role::Title, Token::Text);
+            if action(ui, "Rename", online, false).clicked() {
+                cx.view.setup.show_name = Some(show.name.clone());
+            }
+            if action(ui, "Save", online, false)
+                .on_hover_text("Store the running show in the engine's show library")
+                .clicked()
+            {
+                cx.commands.push(Command::Show(ShowRequest::Save));
+            }
+        }
+    });
+    ui.add_space(space::S4);
+    note(
+        ui,
+        "The engine keeps the running show on its own. Save stores a copy in the library.",
+        Token::Dim,
+    );
+}
+
+/// The show library: the stored shows, Load with a confirmation, and
+/// Refresh. Asks for the list when it has none.
+fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "Show library");
+    let online = cx.online;
+    let library = &mut cx.view.setup.library;
+    if online && library.entries.is_none() && library.waiting.is_none() {
+        cx.commands.push(Command::Show(ShowRequest::List));
+    }
+    let library = &mut cx.view.setup.library;
+    let Some(entries) = &library.entries else {
+        let message = if online {
+            "Reading the library."
+        } else {
+            "No engine."
+        };
+        text(ui, message, Role::Body, Token::Dim);
+        return;
+    };
+    if entries.is_empty() {
+        text(ui, "No stored shows.", Role::Body, Token::Dim);
+    }
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for entry in entries {
+        let detail = if entry.id == show.id { "running" } else { "" };
+        let current = library.selected == Some(entry.id);
+        if list_row(ui, &entry.name, detail, current, true).clicked() {
+            library.selected = Some(entry.id);
+        }
+    }
+    let selected = library
+        .selected
+        .filter(|id| entries.iter().any(|entry| entry.id == *id));
+    ui.add_space(space::S8);
+    ui.spacing_mut().item_spacing.y = space::S4;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        if let Some(id) = selected {
+            let load = Armed::LoadShow(id);
+            if two_step(ui, &mut cx.view.armed, load, "Load", "Confirm load", online) {
+                cx.commands.push(Command::Show(ShowRequest::Load(id)));
+            }
+        } else {
+            action(ui, "Load", false, false);
+        }
+        if action(ui, "Refresh", online, false).clicked() {
+            cx.view.setup.library.entries = None;
+        }
+    });
+    if selected.is_some_and(|id| cx.view.armed == Some(Armed::LoadShow(id))) {
+        note(
+            ui,
+            "Load replaces the running show, with its scenes and patch. \
+             Save first to keep it. Esc cancels.",
+            Token::Warn,
+        );
+    }
+}
+
 /// The clock source: a local device by name, or Tunnel.
 fn clock(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Clock source");
@@ -283,14 +462,36 @@ fn clock(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         "Tunnel".to_owned(),
         "network clock".to_owned(),
     ));
+    let mut picked = None;
     for (source, label, detail) in choices {
         let current = show.clock == source;
-        if list_row(ui, &label, &detail, current, cx.online).clicked() && !current {
-            cx.transact(vec![Edit::SetClock(source)]);
+        if list_row(ui, &label, &detail, current, cx.online).clicked() {
+            cx.view.setup.clock = (!current).then(|| source.clone());
+        }
+        if cx.view.setup.clock.as_ref() == Some(&source) {
+            picked = Some((source, label));
         }
     }
     ui.add_space(space::S8);
     ui.spacing_mut().item_spacing.y = space::S4;
+    if let Some((source, label)) = picked {
+        note(
+            ui,
+            &format!("Switch the clock to {label}? Audio stops while the engine restarts."),
+            Token::Warn,
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
+            if action(ui, "Switch", cx.online, true).clicked() {
+                cx.transact(vec![Edit::SetClock(source)]);
+                cx.view.setup.clock = None;
+            }
+            if action(ui, "Cancel", true, false).clicked() {
+                cx.view.setup.clock = None;
+            }
+        });
+        ui.add_space(space::S4);
+    }
     note(
         ui,
         "One clock domain per show: the other backend is not available in this show.",

@@ -14,19 +14,35 @@ use lambda_ui::{ConnectError, EngineLink, LinkClosed, LinkState};
 pub struct LocalLink {
     handle: ClientHandle,
     closed: bool,
+    midi: Arc<dyn Fn() -> Vec<lambda_host::midi::MidiEvent> + Send + Sync>,
 }
 
 impl LocalLink {
     /// Uses an attached host client. The UI sends its own hello.
-    pub fn new(handle: ClientHandle) -> Self {
+    pub fn new(
+        handle: ClientHandle,
+        midi: Arc<dyn Fn() -> Vec<lambda_host::midi::MidiEvent> + Send + Sync>,
+    ) -> Self {
         Self {
             handle,
             closed: false,
+            midi,
         }
     }
 }
 
 impl EngineLink for LocalLink {
+    fn reports_midi(&self) -> bool {
+        true
+    }
+
+    fn poll_midi(&mut self) -> Option<lambda_model::MidiPattern> {
+        (self.midi)()
+            .into_iter()
+            .next()
+            .map(lambda_host::midi::MidiEvent::pattern)
+    }
+
     fn send(&mut self, message: ClientMessage) -> Result<(), LinkClosed> {
         self.handle.send(message).map_err(|_| {
             self.closed = true;
@@ -76,8 +92,19 @@ impl Status {
     }
 }
 
+/// The first wait before a dropped link opens again. It doubles up to
+/// [`RECONNECT_MAX`].
+const RECONNECT_FIRST: Duration = Duration::from_millis(500);
+/// The longest wait between two attempts to open a dropped link again.
+const RECONNECT_MAX: Duration = Duration::from_secs(5);
+
 /// A remote connection that opens and runs off the UI thread.
 /// Drop cancels it without waiting for a connection deadline.
+///
+/// When a link that was connected drops because of the network, it opens
+/// again with backoff and shows [`LinkState::Connecting`] meanwhile; the UI
+/// then says hello and resyncs. Errors that need the operator (pairing,
+/// certificate, address, storage) end the link.
 pub struct RemoteUiLink {
     send: mpsc::SyncSender<ClientMessage>,
     received: mpsc::Receiver<EngineMessage>,
@@ -86,7 +113,7 @@ pub struct RemoteUiLink {
 
 impl RemoteUiLink {
     pub(crate) fn start(
-        open: impl FnOnce() -> Result<RemoteLink, RemoteError> + Send + 'static,
+        mut open: impl FnMut() -> Result<RemoteLink, RemoteError> + Send + 'static,
     ) -> Self {
         let (send, outgoing) = mpsc::sync_channel(QUEUE);
         let (incoming, received) = mpsc::sync_channel(QUEUE);
@@ -98,16 +125,39 @@ impl RemoteUiLink {
         let shared = Arc::clone(&status);
         if thread::Builder::new()
             .name("lambda-ui-remote".into())
-            .spawn(move || match open() {
-                Ok(link) => {
-                    if !shared.stop.load(Ordering::Relaxed) {
-                        shared.state.store(CONNECTED, Ordering::Release);
-                        if let Err(error) = run(&link, &outgoing, &incoming, &shared.stop) {
-                            shared.fail(remote_error(&error));
+            .spawn(move || {
+                let mut connected_once = false;
+                let mut wait = RECONNECT_FIRST;
+                loop {
+                    let error = match open() {
+                        Ok(link) => {
+                            if shared.stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            connected_once = true;
+                            wait = RECONNECT_FIRST;
+                            shared.state.store(CONNECTED, Ordering::Release);
+                            match run(&link, &outgoing, &incoming, &shared.stop) {
+                                Ok(()) => return,
+                                Err(error) => remote_error(&error),
+                            }
                         }
+                        Err(error) => remote_error(&error),
+                    };
+                    let transient = matches!(
+                        error,
+                        ConnectError::Closed | ConnectError::Unreachable | ConnectError::TimedOut
+                    );
+                    if !(connected_once && transient) {
+                        shared.fail(error);
+                        return;
                     }
+                    shared.state.store(CONNECTING, Ordering::Release);
+                    if !sleep_unless_stopped(wait, &shared.stop) {
+                        return;
+                    }
+                    wait = (wait * 2).min(RECONNECT_MAX);
                 }
-                Err(error) => shared.fail(remote_error(&error)),
             })
             .is_err()
         {
@@ -154,6 +204,20 @@ impl Drop for RemoteUiLink {
     fn drop(&mut self) {
         self.status.stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// Waits for `wait`, or less if the link is dropped. Returns `false` when it
+/// is dropped.
+fn sleep_unless_stopped(wait: Duration, stop: &AtomicBool) -> bool {
+    let deadline = std::time::Instant::now() + wait;
+    while !stop.load(Ordering::Relaxed) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        thread::park_timeout((deadline - now).min(Duration::from_millis(50)));
+    }
+    false
 }
 
 fn run(
@@ -236,7 +300,18 @@ mod tests {
         let (hub, mut inbox) = Inbox::new();
         let handle = hub.attach();
         let id = handle.id();
-        let mut link = LocalLink::new(handle);
+        let event = lambda_host::midi::MidiEvent::ProgramChange {
+            channel: lambda_model::MidiChannel::new(1).unwrap(),
+            program: lambda_model::U7::new(7).unwrap(),
+        };
+        let events = Arc::new(Mutex::new(vec![event]));
+        let mut link = LocalLink::new(
+            handle,
+            Arc::new(move || std::mem::take(&mut *events.lock().unwrap())),
+        );
+        assert!(link.reports_midi());
+        assert_eq!(link.poll_midi(), Some(event.pattern()));
+        assert_eq!(link.poll_midi(), None);
         let hello = ClientMessage::Hello(ClientHello {
             version: PROTOCOL_VERSION,
             token: None,
@@ -278,6 +353,59 @@ mod tests {
         );
     }
 
+    /// A remote engine that restarts must not leave the desktop disconnected:
+    /// the link opens again with its stored token and no new pairing code.
+    #[test]
+    fn a_dropped_link_opens_again_with_its_token() {
+        use lambda_host::server::{Server, ServerConfig};
+        let directory = tempfile::tempdir().unwrap();
+        let config = |port| ServerConfig {
+            bind: std::net::Ipv4Addr::LOCALHOST,
+            advertise: false,
+            pairing: true,
+            data_dir: directory.path().join("engine"),
+            port,
+            engine_name: "Test".into(),
+            engine_id: lambda_protocol::EngineId(lambda_model::ShowId::generate().0),
+        };
+        let wait_for = |link: &RemoteUiLink, state: LinkState, limit: Duration| {
+            let deadline = std::time::Instant::now() + limit;
+            while link.state() != state {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "link is {:?}, wanted {state:?}: {:?}",
+                    link.state(),
+                    link.failure()
+                );
+                thread::park_timeout(Duration::from_millis(5));
+            }
+        };
+        let (hub, _inbox) = Inbox::new();
+        let mut server = Server::start(hub, config(0)).unwrap();
+        let port = server.local_addr().port();
+        let address = format!("127.0.0.1:{port}");
+        let store = directory.path().join("ui");
+        let unpaired = RemoteUiLink::start({
+            let (address, store) = (address.clone(), store.clone());
+            move || RemoteLink::connect(&address, None, "Test UI", &store)
+        });
+        let prompt = server.recv_pairing_timeout(Duration::from_secs(2)).unwrap();
+        wait_for(&unpaired, LinkState::Disconnected, Duration::from_secs(2));
+        drop(unpaired);
+        let mut code = Some(prompt.code);
+        let link = RemoteUiLink::start(move || {
+            RemoteLink::connect(&address, code.take(), "Test UI", &store)
+        });
+        wait_for(&link, LinkState::Connected, Duration::from_secs(2));
+
+        server.stop().unwrap();
+        drop(server);
+        wait_for(&link, LinkState::Connecting, Duration::from_secs(5));
+        let (hub, _inbox) = Inbox::new();
+        let _server = Server::start(hub, config(port)).unwrap();
+        wait_for(&link, LinkState::Connected, Duration::from_secs(15));
+    }
+
     #[test]
     fn async_remote_link_pairs_and_preserves_messages_without_audio() {
         use lambda_host::server::{Server, ServerConfig};
@@ -288,6 +416,9 @@ mod tests {
         let mut server = Server::start(
             hub,
             ServerConfig {
+                bind: std::net::Ipv4Addr::LOCALHOST,
+                advertise: false,
+                pairing: true,
                 data_dir: directory.path().join("engine"),
                 port: 0,
                 engine_name: "Test".into(),
@@ -299,7 +430,7 @@ mod tests {
         let client_store = directory.path().join("ui");
         let (first_address, first_store) = (address.clone(), client_store.clone());
         let first = RemoteUiLink::start(move || {
-            RemoteLink::connect(first_address, None, "Test UI", first_store)
+            RemoteLink::connect(&first_address, None, "Test UI", &first_store)
         });
         let prompt = server.recv_pairing_timeout(Duration::from_secs(2)).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -310,7 +441,7 @@ mod tests {
         assert_eq!(first.failure(), Some(ConnectError::PairingRequired));
         drop(first);
         let mut link = RemoteUiLink::start(move || {
-            RemoteLink::connect(address, Some(prompt.code), "Test UI", client_store)
+            RemoteLink::connect(&address, Some(prompt.code), "Test UI", &client_store)
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while link.state() == LinkState::Connecting {

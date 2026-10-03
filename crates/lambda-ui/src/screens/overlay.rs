@@ -1,19 +1,19 @@
-//! Popovers: the add-channels and add-bus forms, the FX, send, input and
-//! output pickers, the remove confirmation, the notice reasons and the
-//! pairing request. A transparent scrim under an overlay closes it on an
+//! Popovers: the add-channels and add-bus forms, the FX, send, input,
+//! output and cue source pickers, the remove confirmation, the notice
+//! reasons and the pairing request. A transparent scrim under an overlay closes it on an
 //! outside click.
 
 use egui::{Align2, Id, Pos2, Sense, Ui};
 use lambda_model::{
-    BusPreset, BusProfile, BusSend, ChannelId, Edit, FxKind, InputPatch, InsertCount, InsertSlot,
-    OutputPatch, OutputSource, Show, SourceSide, StripRef, Width,
+    BusPreset, BusProfile, BusSend, ChannelId, CueSource, Edit, FxKind, InputPatch, InsertCount,
+    InsertSlot, IoChannel, OutputPatch, OutputSource, Show, SourceSide, StripRef, Width,
 };
 
 use crate::app::{Cx, Overlay, PairingAction, PairingRequest};
 use crate::edits::{NewBus, NewChannels, add_bus, add_channels, create_fx, remove_strip};
 use crate::screens::notice::{NoticeText, object_name};
 use crate::screens::patch::{active_backend, covers, io_label, source_name, source_width, starts};
-use crate::theme::widgets::{action, list_row, note, popover, popover_title, text, toggle};
+use crate::theme::widgets::{action, list_row, modal, note, popover, popover_title, text, toggle};
 use crate::theme::{LINE, Role, Token, space};
 
 /// The width of a form popover.
@@ -64,7 +64,10 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             (Overlay::InputPicker(channel, side), Some(show)) => {
                 input_picker(ui, cx, show, *channel, *side)
             }
-            (Overlay::OutputPicker(source), Some(show)) => output_picker(ui, cx, show, *source),
+            (Overlay::OutputPicker(source, current), Some(show)) => {
+                output_picker(ui, cx, show, *source, *current)
+            }
+            (Overlay::CueSource, Some(show)) => cue_source_picker(ui, cx, show),
         },
     )
     .inner;
@@ -346,49 +349,52 @@ fn reasons(ui: &mut Ui, cx: &Cx<'_>) -> Outcome {
     }
 }
 
-/// The pairing request, in the middle of the screen: the client's name,
-/// the code alone on its line, the time left, Dismiss and Reset pairing.
-/// Returns what the operator did.
+/// The pairing request, a modal in the middle of the screen: the client's
+/// name, the code alone on its line, the time left, Dismiss and Reset
+/// pairing. Esc dismisses it. Keyboard focus stays in it, on Dismiss
+/// unless the operator moves it. Returns what the operator did.
 pub fn pairing(ctx: &egui::Context, request: &PairingRequest) -> Option<PairingAction> {
     let seconds = request.expires_in.as_secs();
-    popover(
-        ctx,
-        Id::new("pairing"),
-        ctx.content_rect().center(),
-        Align2::CENTER_CENTER,
-        WIDTH,
-        |ui| {
-            popover_title(ui, &format!("Pair {}?", request.name), "");
-            note(
-                ui,
-                "Read this code out to the person at that client.",
-                Token::Dim,
+    let (chosen, escape) = modal(ctx, Id::new("pairing"), WIDTH, |ui| {
+        popover_title(ui, &format!("Pair {}?", request.name), "");
+        note(
+            ui,
+            "Read this code out to the person at that client.",
+            Token::Dim,
+        );
+        ui.add_space(space::S8);
+        text(ui, &request.code, Role::Title, Token::Text);
+        text(
+            ui,
+            format!("Expires in {}:{:02}", seconds / 60, seconds % 60),
+            Role::Body,
+            Token::Dim,
+        );
+        ui.add_space(space::S8);
+        ui.horizontal(|ui| {
+            let dismiss = action(ui, "Dismiss  Esc", true, false);
+            let reset = action(ui, "Reset pairing", true, false).on_hover_text(
+                "Cancel this code and clear the wrong-code lock. \
+                 The next request gets a new code. Paired clients stay paired.",
             );
-            ui.add_space(space::S8);
-            text(ui, &request.code, Role::Title, Token::Text);
-            text(
-                ui,
-                format!("Expires in {}:{:02}", seconds / 60, seconds % 60),
-                Role::Body,
-                Token::Dim,
-            );
-            ui.add_space(space::S8);
-            ui.horizontal(|ui| {
-                if action(ui, "Dismiss", true, false).clicked() {
-                    Some(PairingAction::Dismiss)
-                } else if action(ui, "Reset pairing", true, false)
-                    .on_hover_text("Forget every paired client")
-                    .clicked()
-                {
-                    Some(PairingAction::Reset)
-                } else {
-                    None
-                }
-            })
-            .inner
-        },
-    )
-    .inner
+            if !dismiss.has_focus() && !reset.has_focus() {
+                dismiss.request_focus();
+            }
+            if dismiss.clicked() {
+                Some(PairingAction::Dismiss)
+            } else if reset.clicked() {
+                Some(PairingAction::Reset)
+            } else {
+                None
+            }
+        })
+        .inner
+    });
+    if escape {
+        Some(PairingAction::Dismiss)
+    } else {
+        chosen
+    }
 }
 
 /// The height of a picker's channel list before it scrolls.
@@ -476,11 +482,24 @@ fn input_picker(
     cancel(ui, outcome)
 }
 
-fn output_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show, source: OutputSource) -> Outcome {
+/// The outputs for `source`. With `current`, the picker moves that output:
+/// a row puts the source there instead, and None removes it.
+fn output_picker(
+    ui: &mut Ui,
+    cx: &Cx<'_>,
+    show: &Show,
+    source: OutputSource,
+    current: Option<IoChannel>,
+) -> Outcome {
     let width = source_width(show, source);
+    let name = source_name(show, source);
+    let title = match current {
+        Some(output) => format!("{name} on {}", io_label("Out", output, width)),
+        None => format!("{name} to output"),
+    };
     popover_title(
         ui,
-        &format!("{} to output", source_name(show, source)),
+        &title,
         match width {
             Width::Mono => "mono",
             Width::Stereo => "stereo pair",
@@ -492,6 +511,11 @@ fn output_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show, source: OutputSource) ->
     }
     let mut outcome = Outcome::Open;
     ui.spacing_mut().item_spacing.y = 0.0;
+    if let Some(output) = current
+        && list_row(ui, "None", "remove this output", false, cx.online).clicked()
+    {
+        outcome = Outcome::Commit(vec![Edit::UnpatchOutput(output)]);
+    }
     egui::ScrollArea::vertical()
         .max_height(LIST_HEIGHT)
         .show(ui, |ui| {
@@ -521,12 +545,39 @@ fn output_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show, source: OutputSource) ->
                 };
                 let label = io_label("Out", first, width);
                 if list_row(ui, &label, &detail, feeds_here, cx.online && !feeds_here).clicked() {
-                    outcome = Outcome::Commit(vec![Edit::PatchOutput(OutputPatch {
+                    let patch = Edit::PatchOutput(OutputPatch {
                         source,
                         output: first,
-                    })]);
+                    });
+                    outcome = Outcome::Commit(match current {
+                        Some(old) => vec![Edit::UnpatchOutput(old), patch],
+                        None => vec![patch],
+                    });
                 }
             }
         });
+    cancel(ui, outcome)
+}
+
+/// The source of the cue bus when no strip is soloed: silence or a bus.
+fn cue_source_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show) -> Outcome {
+    popover_title(ui, "Cue source", "when no strip is soloed");
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let choices = std::iter::once((CueSource::Silent, "Silent".to_owned(), "")).chain(
+        show.buses.iter().map(|bus| {
+            (
+                CueSource::Bus(bus.id),
+                bus.name.clone(),
+                bus.preset.default_name(),
+            )
+        }),
+    );
+    let mut outcome = Outcome::Open;
+    for (source, label, detail) in choices {
+        let current = show.cue.idle == source;
+        if list_row(ui, &label, detail, current, cx.online).clicked() && !current {
+            outcome = Outcome::Commit(vec![Edit::SetCueSource(source)]);
+        }
+    }
     cancel(ui, outcome)
 }

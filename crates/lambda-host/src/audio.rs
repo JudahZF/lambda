@@ -58,7 +58,7 @@ impl ClockInfo {
     /// thread and above normal threads.
     ///
     /// - macOS: always real time; the workgroup orders the threads.
-    /// - Linux: one `SCHED_FIFO` level below the I/O thread, or normal
+    /// - Linux: below the I/O thread and Tunnel precise readers, or normal
     ///   priority if the I/O thread is not real time.
     pub fn worker_realtime(&self) -> Option<RealTime> {
         let period = Period {
@@ -72,7 +72,15 @@ impl ClockInfo {
                 .and_then(|priority| priority.checked_sub(1))
                 .and_then(|priority| u8::try_from(priority).ok())
                 .filter(|&level| level >= 1)
-                .map(|level| level.min(98))
+                .map(|level| {
+                    // Tunnel precise readers use FIFO 70 in the pinned backend.
+                    let cap = if self.backend == BackendKind::Tunnel {
+                        69
+                    } else {
+                        98
+                    };
+                    level.min(cap)
+                })
         };
         level.map(|level| RealTime { period, level })
     }
@@ -110,6 +118,19 @@ pub enum ClockError {
     /// The device runs at a rate that Lambda does not run.
     #[error("the device runs at {0} Hz; Lambda runs at 48 or 96 kHz")]
     UnsupportedRate(u32),
+    /// The clock runs at another rate than the show. A JACK server and a
+    /// Tunnel system each have one rate, so the host does not change it.
+    #[error(
+        "the clock runs at {} Hz and the show at {} Hz: set the device or the Tunnel system to the show rate, or change the show rate",
+        .clock.hz(),
+        .show.hz()
+    )]
+    RateMismatch {
+        /// The clock rate.
+        clock: SampleRate,
+        /// The show rate.
+        show: SampleRate,
+    },
     /// The device block size is outside `1..=MAX_BLOCK_FRAMES`.
     #[error("the device block size is {0} frames; Lambda runs 1 to 1024")]
     UnsupportedBlock(u32),
@@ -410,6 +431,7 @@ mod tests {
             info.io_priority = priority;
             assert_eq!(info.worker_realtime().is_some(), cfg!(target_os = "macos"));
         }
+        info.backend = BackendKind::Jack;
         info.io_priority = Some(99);
         assert_eq!(
             info.worker_realtime().unwrap().level,
@@ -417,6 +439,16 @@ mod tests {
                 DEFAULT_WORKER_LEVEL
             } else {
                 98
+            }
+        );
+        info.backend = BackendKind::Tunnel;
+        info.io_priority = Some(80);
+        assert_eq!(
+            info.worker_realtime().unwrap().level,
+            if cfg!(target_os = "macos") {
+                DEFAULT_WORKER_LEVEL
+            } else {
+                69
             }
         );
     }

@@ -26,6 +26,7 @@ struct Store {
 /// Address records live apart from the host's hashed server tokens.
 pub struct DesktopConnector {
     hub: Hub,
+    midi: Arc<dyn Fn() -> Vec<lambda_host::midi::MidiEvent> + Send + Sync>,
     store: Arc<Store>,
     discovery: Discovery,
 }
@@ -35,7 +36,11 @@ impl DesktopConnector {
     ///
     /// # Errors
     /// A directory or saved address record cannot be read.
-    pub fn new(hub: Hub, directory: PathBuf) -> io::Result<Self> {
+    pub fn new(
+        hub: Hub,
+        directory: PathBuf,
+        midi: Arc<dyn Fn() -> Vec<lambda_host::midi::MidiEvent> + Send + Sync>,
+    ) -> io::Result<Self> {
         fs::create_dir_all(&directory)?;
         let mut saved = Vec::new();
         for entry in fs::read_dir(&directory)? {
@@ -57,7 +62,8 @@ impl DesktopConnector {
         saved.dedup_by(|a, b| a.address == b.address);
         Ok(Self {
             hub,
-            discovery: Discovery::start()?,
+            midi,
+            discovery: Discovery::start(!cfg!(test))?,
             store: Arc::new(Store {
                 root: directory,
                 io: Mutex::new(()),
@@ -74,9 +80,16 @@ struct Discovery {
 }
 
 impl Discovery {
-    fn start() -> io::Result<Self> {
+    fn start(enabled: bool) -> io::Result<Self> {
         let found = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        if !enabled {
+            return Ok(Self {
+                found,
+                stop,
+                worker: None,
+            });
+        }
         let results = Arc::clone(&found);
         let stopped = Arc::clone(&stop);
         let worker = thread::Builder::new()
@@ -143,11 +156,14 @@ impl Connector for DesktopConnector {
     fn connect(&mut self, address: &str, code: Option<PairingCode>) -> Box<dyn EngineLink> {
         let address = address.trim().to_owned();
         let store = Arc::clone(&self.store);
+        // The code is used once; reconnects use the stored token.
+        let mut code = code;
         Box::new(RemoteUiLink::start(move || {
             // Serialize credential changes with Forget, never on the UI thread.
             let _guard = store.io.lock().map_err(|_| RemoteError::InvalidStore)?;
             let directory = address_directory(&store.root, &address);
             let code = code
+                .take()
                 .map(|code| code.to_string().parse())
                 .transpose()
                 .map_err(|_| RemoteError::WrongPairingCode)?;
@@ -158,7 +174,7 @@ impl Connector for DesktopConnector {
             {
                 saved.push(SavedEngine {
                     name: address.clone(),
-                    address,
+                    address: address.clone(),
                 });
                 saved.sort_unstable_by(|a, b| a.address.cmp(&b.address));
             }
@@ -167,7 +183,7 @@ impl Connector for DesktopConnector {
     }
 
     fn local(&mut self) -> Box<dyn EngineLink> {
-        Box::new(LocalLink::new(self.hub.attach()))
+        Box::new(LocalLink::new(self.hub.attach(), Arc::clone(&self.midi)))
     }
 
     fn forget(&mut self, address: &str) {
@@ -233,7 +249,8 @@ mod tests {
         write_address(&client_dir, address).unwrap();
         fs::write(client_dir.join("test.client"), b"pin and token").unwrap();
         let (hub, _inbox) = Inbox::new();
-        let mut connector = DesktopConnector::new(hub, directory.path().to_owned()).unwrap();
+        let mut connector =
+            DesktopConnector::new(hub, directory.path().to_owned(), Arc::new(Vec::new)).unwrap();
         assert_eq!(connector.saved()[0].address, address);
         connector.forget(address);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);

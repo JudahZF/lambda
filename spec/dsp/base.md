@@ -430,3 +430,7 @@ a finite fan-in and an error budget derived from that fan-in and accumulator
 precision; this helper cannot set a graph-wide precision budget. There is no
 allocation-checking allocator in this module because the workspace forbids
 unsafe code. The engine's allocation-checking tests cover these operations.
+
+An insert's bypass runs both the kernel and its latency-matched dry path on
+every block. Bypass selects the delayed dry output. It does not freeze or
+reset histories or parameter smoothers.

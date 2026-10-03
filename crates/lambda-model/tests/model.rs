@@ -715,32 +715,31 @@ fn recall_plan_respects_scope_safes_and_mute_timing() {
     let plan = show.plan_recall(&scene);
     let ramp = Ramp::from_ms(1500);
     assert_eq!(plan.ramp, ramp.unwrap());
-    // Values that add signal (unmute, send on) change at the end.
+    // Continuous values ramp from the start. Every discrete value except a
+    // mute that turns on (here: source, unmute, send on) changes at the end.
     assert_eq!(
         plan.start,
+        [ParamSet {
+            target: vox(ChannelParam::Fader),
+            value: ParamValue::Number(0.0),
+            ramp,
+        }]
+    );
+    assert_eq!(
+        plan.end,
         [
             ParamSet {
                 target: vox(ChannelParam::Source),
                 value: ParamValue::Source(SourceSide::A),
                 ramp: None,
             },
-            ParamSet {
-                target: vox(ChannelParam::Fader),
-                value: ParamValue::Number(0.0),
-                ramp,
-            },
-        ]
-    );
-    assert_eq!(
-        plan.end,
-        [
             switch(vox(ChannelParam::Mute), false),
             switch(vox_verb_on, true)
         ]
     );
 
-    // A recall that turns signal off does it at the start; a narrower
-    // scope leaves other groups alone.
+    // A mute that turns on changes at the start; a narrower scope leaves
+    // other groups alone.
     let mut quiet = scene.clone();
     quiet.scope = RecallScope(vec![ScopeRule {
         strips: StripSet::All,

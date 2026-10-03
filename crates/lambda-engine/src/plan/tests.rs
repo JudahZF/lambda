@@ -615,3 +615,57 @@ fn carried_fx_targets_do_not_restart_smoothing() {
     };
     assert_eq!(render(true), render(false));
 }
+
+/// Bypass keeps effect history current and preserves a latency kernel's dry history.
+#[test]
+fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
+    for rate in [SampleRate::Hz48000, SampleRate::Hz96000] {
+        for width in [Width::Mono, Width::Stereo] {
+            let mut instance = FxInstance::new(FxId::generate(), FxKind::Delay, width);
+            instance.params.0.insert(ParamId(1), 1000.0);
+            instance.params.0.insert(ParamId(2), 0.0);
+            instance.params.0.insert(ParamId(4), 50.0);
+            let mut insert = super::state::Insert::new(rate, 64, &instance);
+            let mut signal = Planar::new(width.channels(), 64);
+            signal.fill(0.5);
+            insert.process(&mut signal);
+            insert.set_bypass(true);
+            for _ in 0..(rate.hz() * 3 / 64) {
+                signal.fill(0.0);
+                insert.process(&mut signal);
+            }
+            insert.set_bypass(false);
+            for _ in 0..(rate.hz() * 2 / 64) {
+                signal.fill(0.0);
+                insert.process(&mut signal);
+                assert!(signal.iter().flatten().all(|&sample| sample == 0.0));
+            }
+
+            let mut instance = FxInstance::new(FxId::generate(), FxKind::ToneSaturation, width);
+            let mix = instance
+                .kind
+                .params()
+                .iter()
+                .find(|param| param.key == "mix_percent")
+                .unwrap()
+                .id;
+            instance.params.0.insert(mix, 0.0);
+            let mut insert = super::state::Insert::new(rate, 64, &instance);
+            for _ in 0..100 {
+                signal.fill(0.5);
+                insert.process(&mut signal);
+            }
+            for bypass in [true, false, true] {
+                insert.set_bypass(bypass);
+                signal.fill(0.5);
+                insert.process(&mut signal);
+                assert!(
+                    signal
+                        .iter()
+                        .flatten()
+                        .all(|&sample| (sample - 0.5).abs() < 1e-6)
+                );
+            }
+        }
+    }
+}

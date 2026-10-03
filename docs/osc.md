@@ -1,10 +1,13 @@
 # Lambda OSC control
 
-OSC controls the running show over UDP. It is off by default. When enabled,
-`OscSettings.port` selects the port (default: 9000). `OscServer::start` listens
-on all IPv4 interfaces. `OscServer::bind` can restrict the listener to a
-control interface or loopback. The host must stop and restart the listener
-when the show's OSC settings change.
+OSC controls the running show over UDP. It is off by default. The settings
+are part of the show (`Show.osc`, set on the Setup screen): `OscSettings.enabled`
+turns the listener on, and `OscSettings.port` selects the port (default: 9000).
+`OscServer::start` listens on all IPv4 interfaces. `OscServer::bind` can
+restrict the listener to a control interface or loopback, but the host uses
+`start`. The host checks the show's OSC settings about once a second and stops
+and restarts the listener when they change. The listener lasts across engine
+restarts. A listener that does not start shows in `HostStatus::osc`.
 
 OSC has no authentication, pairing or encryption. Use a trusted control
 network and restrict access with the host firewall. Use the paired TLS
@@ -52,7 +55,10 @@ or to a copy of the model.
 The engine applies parameter sets with its normal smoothing and broadcasts
 the result. Scene recall uses the engine's scene scope, recall safes and
 ramp time. The listener waits for each request's response and committed
-delta before it sends the next request. UDP itself does not guarantee
+delta before it sends the next request. It does not read the socket while it
+waits, so new datagrams wait in the operating system's receive buffer; a full
+buffer drops them. While no engine runs (architecture section 8.4), a sent
+request waits in the host for the next engine. UDP itself does not guarantee
 arrival, order or delivery. There are no OSC replies or retransmissions.
 
 ## Rejected input and counters

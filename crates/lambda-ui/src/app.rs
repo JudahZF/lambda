@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use egui::{Align2, Pos2, Sense, Ui, Vec2};
 use lambda_model::{
-    ChannelId, Edit, InsertSlot, MidiPattern, OutputSource, ParamRef, ParamSet, ParamValue,
-    SourceSide, StripRef,
+    BusId, ChannelId, Edit, FxId, InsertSlot, IoChannel, MidiPattern, OutputSource, ParamRef,
+    ParamSet, ParamValue, SceneId, ShowId, SourceSide, StripRef,
 };
-use lambda_protocol::{ClientToken, EngineKind, Request};
+use lambda_protocol::{ClientToken, EngineKind, Request, ShowRequest};
 
 use crate::connect::Connector;
 use crate::edits::{NewBus, NewChannels};
@@ -90,10 +90,29 @@ pub enum Overlay {
     RemoveStrip(StripRef),
     /// The backend inputs for one source of a channel.
     InputPicker(ChannelId, SourceSide),
-    /// The outputs for a bus or the cue bus.
-    OutputPicker(OutputSource),
+    /// The outputs for a bus or the cue bus: a new output, or with
+    /// `Some(output)`, another output in place of that one, or none.
+    OutputPicker(OutputSource, Option<IoChannel>),
+    /// The source of the cue bus when no strip is soloed.
+    CueSource,
     /// Every reason of the notice on the fault line.
     Reasons,
+}
+
+/// A change that cannot be undone, after the first click on its action and
+/// before the second. See [`crate::theme::widgets::two_step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Armed {
+    /// Remove a scene.
+    RemoveScene(SceneId),
+    /// Store the current mix into a scene, in place of its values.
+    UpdateScene(SceneId),
+    /// Remove an FX instance and its settings.
+    RemoveFx(FxId),
+    /// Remove a send and its level.
+    RemoveSend(StripRef, BusId),
+    /// Load a stored show in place of the running show.
+    LoadShow(ShowId),
 }
 
 /// UI state that is not engine state.
@@ -109,6 +128,8 @@ pub struct View {
     pub overlay: Option<(Overlay, Pos2)>,
     /// The name draft while the operator renames the selected strip.
     pub rename: Option<String>,
+    /// The armed change, if any. Esc disarms it.
+    pub armed: Option<Armed>,
     /// The state of the Scenes screen.
     pub scenes: ScenesView,
     /// The state of the Setup screen.
@@ -127,6 +148,7 @@ impl Default for View {
             insert: None,
             overlay: None,
             rename: None,
+            armed: None,
             scenes: ScenesView::default(),
             setup: SetupView::default(),
             network: NetworkView::default(),
@@ -153,6 +175,9 @@ pub enum Command {
     Request(Request),
     /// A transaction, based on the mirror's revision when it goes.
     Transact(Vec<Edit>),
+    /// A show request. Its answer goes to the show library of the Setup
+    /// screen.
+    Show(ShowRequest),
 }
 
 /// What a screen draws with.
@@ -200,6 +225,23 @@ pub enum NoticeLevel {
     Warn,
 }
 
+/// What the operator can do about a [`HostNotice`], from its fault line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeAction {
+    /// Start the local engine again, for example after it halted on DSP
+    /// faults.
+    RestartEngine,
+}
+
+impl NoticeAction {
+    /// The label of the action.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RestartEngine => "Restart engine",
+        }
+    }
+}
+
 /// A state of the program around the app, such as a fault of the local
 /// engine or a failed MIDI input. It shows on its own fault line while
 /// the host gives it.
@@ -211,6 +253,8 @@ pub struct HostNotice {
     pub title: &'static str,
     /// The message, in plain words.
     pub message: String,
+    /// The action at the right of the fault line, if any.
+    pub action: Option<NoticeAction>,
 }
 
 /// A request from another client to pair with this machine. The operator
@@ -230,8 +274,18 @@ pub struct PairingRequest {
 pub enum PairingAction {
     /// Close the request.
     Dismiss,
-    /// Forget every paired client and close the request.
+    /// Cancel the code and clear the wrong-code lock, then close the
+    /// request. Paired clients stay paired.
     Reset,
+}
+
+/// What the operator asked of the program around the app in one frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostAction {
+    /// An answer to the pairing request.
+    Pairing(PairingAction),
+    /// The action of a host notice.
+    Notice(NoticeAction),
 }
 
 /// What the program around the app shows through it in one frame.
@@ -239,7 +293,7 @@ pub enum PairingAction {
 pub struct HostState {
     /// One fault line each, under the notice of the engine.
     pub notices: Vec<HostNotice>,
-    /// A pairing request, shown as a popover.
+    /// A pairing request, shown as a modal popover.
     pub pairing: Option<PairingRequest>,
 }
 
@@ -279,14 +333,16 @@ impl LambdaApp {
     }
 
     /// Talks to another engine: a new session on `link`. The screen stays;
-    /// the strip selection and any overlay go.
+    /// the strip selection, any overlay and MIDI learn go.
     pub fn replace_link(&mut self, link: Box<dyn EngineLink>, token: Option<ClientToken>) {
         self.session = Session::new(link, token);
         self.view.selected = None;
         self.view.insert = None;
         self.view.overlay = None;
         self.view.rename = None;
+        self.view.armed = None;
         self.view.scenes = ScenesView::default();
+        self.view.setup.forget_engine();
     }
 
     /// True if the app has `screen`: the Network and Connect screens need
@@ -321,10 +377,12 @@ impl LambdaApp {
 
     /// Runs one frame: talks to the engine, then draws the app into `ui`,
     /// with the notices and pairing request of `host`. Returns what the
-    /// operator did with the pairing request.
-    pub fn frame_with_host(&mut self, ui: &mut Ui, host: &HostState) -> Option<PairingAction> {
+    /// operator asked of the host: an answer to the pairing request or the
+    /// action of a notice.
+    pub fn frame_with_host(&mut self, ui: &mut Ui, host: &HostState) -> Option<HostAction> {
         let now = ui.input(|input| input.time);
         self.session.pump(now);
+        self.take_show_answer();
         if !self.has_screen(self.view.screen) {
             self.view.screen = Screen::Mixer;
         }
@@ -335,8 +393,11 @@ impl LambdaApp {
         let link = self.session.link_state();
         let failure = self.session.link_failure();
         let midi = self.session.take_midi();
-        if ui.input(|input| input.key_pressed(egui::Key::Escape))
+        // While the pairing modal shows, Esc is for it alone.
+        if host.pairing.is_none()
+            && ui.input(|input| input.key_pressed(egui::Key::Escape))
             && self.view.overlay.take().is_none()
+            && self.view.armed.take().is_none()
         {
             self.session.dismiss_notice();
         }
@@ -363,13 +424,26 @@ impl LambdaApp {
                 .show_separator_line(false)
                 .frame(egui::Frame::new().fill(Token::FaultTint.color()))
         };
+        if link == LinkState::Disconnected {
+            let connect = screens.contains(&Screen::Connect);
+            fault_panel(egui::Id::new("link-fault")).show_inside(ui, |ui| {
+                if screens::notice::link_line(ui, failure, connect) {
+                    cx.view.screen = Screen::Connect;
+                    cx.view.overlay = None;
+                }
+            });
+        }
         if cx.mirror.notice().is_some() {
             fault_panel(egui::Id::new("fault"))
                 .show_inside(ui, |ui| dismiss = screens::notice::fault_line(ui, &mut cx));
         }
+        let mut host_action = None;
         for (index, notice) in host.notices.iter().enumerate() {
-            fault_panel(egui::Id::new(("host-fault", index)))
-                .show_inside(ui, |ui| screens::notice::host_line(ui, notice));
+            fault_panel(egui::Id::new(("host-fault", index))).show_inside(ui, |ui| {
+                if let Some(action) = screens::notice::host_line(ui, notice) {
+                    host_action = Some(HostAction::Notice(action));
+                }
+            });
         }
         let mut new_link = None;
         egui::CentralPanel::default()
@@ -395,24 +469,50 @@ impl LambdaApp {
         let pairing = host
             .pairing
             .as_ref()
-            .and_then(|request| screens::overlay::pairing(ui.ctx(), request));
+            .and_then(|request| screens::overlay::pairing(ui.ctx(), request))
+            .map(HostAction::Pairing);
         let commands = std::mem::take(&mut cx.commands);
         if dismiss {
             self.session.dismiss_notice();
         }
-        for command in commands {
-            // A closed link drops the command; the head shows the link state.
-            let _ = match command {
-                Command::Request(request) => self.session.request(request),
-                Command::Transact(edits) => self.session.transact(edits),
-            };
-        }
+        self.send(commands);
         if let Some(link) = new_link {
             self.replace_link(link, None);
         }
         // Meters move at the engine's 30 Hz frame rate.
         ui.ctx().request_repaint_after(Duration::from_millis(33));
-        pairing
+        pairing.or(host_action)
+    }
+}
+
+impl LambdaApp {
+    /// Gives the show library the answer to its request, once it came or
+    /// was lost with the link.
+    fn take_show_answer(&mut self) {
+        let Some(id) = self.view.setup.library.waiting() else {
+            return;
+        };
+        let answer = self.session.take_answer(id);
+        if answer.is_some() || !self.session.mirror().pending().contains_key(&id) {
+            self.view.setup.library.answered(answer.as_ref());
+        }
+    }
+
+    /// Sends the commands of a frame. A closed link drops them; the head
+    /// shows the link state.
+    fn send(&mut self, commands: Vec<Command>) {
+        for command in commands {
+            let _ = match command {
+                Command::Request(request) => self.session.request(request),
+                Command::Transact(edits) => self.session.transact(edits),
+                Command::Show(request) => {
+                    let asked = request.clone();
+                    self.session
+                        .request(Request::Show(request))
+                        .inspect(|id| self.view.setup.library.sent(*id, &asked))
+                }
+            };
+        }
     }
 }
 

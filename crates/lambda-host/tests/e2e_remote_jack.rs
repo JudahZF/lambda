@@ -198,6 +198,9 @@ impl Rig {
         let server = Server::start(
             host.hub(),
             ServerConfig {
+                bind: std::net::Ipv4Addr::LOCALHOST,
+                advertise: false,
+                pairing: true,
                 data_dir: host.paths().root().to_owned(),
                 port: 0,
                 engine_name: host.settings().name.clone(),
@@ -329,7 +332,7 @@ fn subscribe(
 #[ignore = "requires jackd; starts a private dummy server, never the user's server"]
 fn remote_client_mixes_live_audio() {
     in_private_jack("remote_client_mixes_live_audio", "e2e-mix", |server| {
-        let (_jack, device) = Jackd::start(server);
+        let (_jack, device) = Jackd::start(server, SampleRate::Hz96000);
         let mut rig = Rig::start(device);
         let vox = rig.add_vox();
         let probe = Probe::connect(&wait_for_clock(&rig.host));
@@ -384,6 +387,28 @@ fn remote_client_mixes_live_audio() {
             (gain - OSC_FADER_DB).abs() < TOLERANCE_DB,
             "gain was {gain} dB, OSC set the fader to {OSC_FADER_DB} dB"
         );
+        // Audio and its deadline counters do not depend on the UI connection.
+        let before = rig.host.status().counters;
+        let mut local = TestClient::hello(rig.host.attach()).0;
+        let baseline = local.request(Request::Subscribe(Subscribe {
+            state: StateMode::Off,
+            meters: Vec::new(),
+            telemetry: true,
+        }));
+        assert!(matches!(baseline, Response::Subscribed(_)));
+        let underruns = local.expect(|message| match message {
+            EngineMessage::Telemetry(value) => Some(value.underruns),
+            _ => None,
+        });
+        drop(rig.client);
+        let gain = probe.gain_db();
+        assert!((gain - OSC_FADER_DB).abs() < TOLERANCE_DB);
+        let after = local.expect(|message| match message {
+            EngineMessage::Telemetry(value) => Some(value.underruns),
+            _ => None,
+        });
+        assert_eq!(after, underruns, "disconnect must not cause an underrun");
+        assert_eq!(rig.host.status().counters.xruns, before.xruns);
         drop(probe);
         rig.server.stop().unwrap();
         rig.host.shutdown();
@@ -401,7 +426,7 @@ fn remote_client_resubscribes_after_a_jack_restart() {
         "remote_client_resubscribes_after_a_jack_restart",
         "e2e-restart",
         |server| {
-            let (jack, device) = Jackd::start(server);
+            let (jack, device) = Jackd::start(server, SampleRate::Hz96000);
             let mut rig = Rig::start(device);
             let vox = rig.add_vox();
             rig.set_fader(vox, FADER_DB);
@@ -410,7 +435,7 @@ fn remote_client_resubscribes_after_a_jack_restart() {
             wait_for("the host to lose the clock", || {
                 matches!(rig.host.status().clock, ClockStatus::Waiting { .. }).then_some(())
             });
-            let (_jack, _) = Jackd::start(server);
+            let (_jack, _) = Jackd::start(server, SampleRate::Hz96000);
             let status = wait_for("the host to restart on the new server", || {
                 let status = rig.host.status();
                 (matches!(status.clock, ClockStatus::Running(_))

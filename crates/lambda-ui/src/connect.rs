@@ -77,7 +77,8 @@ pub enum ConnectError {
     PairingRequired,
     /// The engine rejected the pairing code.
     WrongCode,
-    /// Too many wrong codes: pairing is locked for now.
+    /// Too many wrong codes: pairing is locked until the engine operator
+    /// resets it.
     PairingLocked,
     /// The pairing code expired.
     PairingExpired,
@@ -105,11 +106,11 @@ impl ConnectError {
                 "The address is not valid. Use a host name or IP address, with a port if it is not 5190."
             }
             Self::PairingRequired => {
-                "This client is not paired. Read the six-digit code on the engine and enter it."
+                "This client is not paired. The engine now shows a six-digit code. Enter it and connect again."
             }
             Self::WrongCode => "The pairing code is wrong. Read the code on the engine again.",
             Self::PairingLocked => {
-                "Pairing is locked after too many wrong codes. Wait for a new code, or reset pairing on the engine."
+                "Pairing is locked after too many wrong codes. The engine operator must reset pairing or restart the engine. Then connect again to get a new code."
             }
             Self::PairingExpired => "The pairing code expired. Read the new code on the engine.",
             Self::CertificateChanged => {

@@ -16,6 +16,9 @@
 //! - Every commit, structural or parameter, increments the revision by one
 //!   and becomes one [`Delta`](lambda_protocol::Delta) in the bounded
 //!   history and to every state subscriber, including the sender.
+//! - A transaction or show load that changes the rate commits after the
+//!   hard caps at the new rate, without a plan. The old plan runs on, and
+//!   [`EngineControl::restart`] tells the host to start a new engine.
 //! - Edits that do not change the DSP graph (names, colours, scenes, safes,
 //!   templates, MIDI and OSC settings) commit without a new plan.
 //! - A rejected transaction names, in its `dsp-budget` reason, the strips
@@ -49,6 +52,7 @@ mod engine_control;
 
 use std::time::Duration;
 
+use lambda_model::SampleRate;
 use lambda_protocol::EngineMessage;
 
 pub use engine_control::EngineControl;
@@ -78,6 +82,14 @@ pub enum Origin {
     /// The engine host itself: MIDI, OSC, the offline runner. It has no
     /// subscriptions; its commits still go to every subscriber.
     Local,
+}
+
+/// Why the host must start a new engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restart {
+    /// The show runs at this rate, and the running engine does not. The
+    /// new engine needs a clock at this rate.
+    Rate(SampleRate),
 }
 
 /// A message for one client.

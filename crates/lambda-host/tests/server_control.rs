@@ -38,9 +38,16 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::configured(false, true)
+    }
+
+    fn configured(advertise: bool, pairing: bool) -> Self {
         let root =
             std::env::temp_dir().join(format!("lambda-server-test-{}", uuid::Uuid::now_v7()));
         let config = ServerConfig {
+            bind: std::net::Ipv4Addr::LOCALHOST,
+            advertise,
+            pairing,
             data_dir: root.join("host"),
             port: 0,
             engine_name: "Test engine".into(),
@@ -230,6 +237,28 @@ fn saved_token_reconnects_without_code() {
             .recv_pairing_timeout(Duration::from_millis(30))
             .is_none()
     );
+}
+
+/// A noninteractive host refuses new pairing without generating an unreadable code.
+#[test]
+fn disabled_pairing_refuses_new_clients_without_a_prompt() {
+    let fixture = Fixture::configured(false, false);
+    assert!(matches!(
+        RemoteLink::connect(fixture.address(), None, "Test client", fixture.client_dir()),
+        Err(RemoteError::PairingLocked)
+    ));
+    assert!(fixture.server.try_pairing().is_none());
+    fixture.server.reset_pairing().unwrap();
+    assert!(matches!(
+        RemoteLink::connect(
+            fixture.address(),
+            Some("123456".parse().unwrap()),
+            "Test client",
+            fixture.client_dir()
+        ),
+        Err(RemoteError::PairingLocked)
+    ));
+    assert!(fixture.server.try_pairing().is_none());
 }
 
 /// Repeated connections cannot reset the engine-wide attempt limit.
@@ -655,7 +684,7 @@ fn a_nonreading_meter_client_is_detached_within_the_write_deadline() {
 #[test]
 #[ignore = "requires a multicast-capable network interface for DNS-SD"]
 fn discovery_resolves_the_advertised_engine_identity() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::configured(true, true);
     let engines = RemoteLink::discover(Duration::from_secs(3)).unwrap();
     let engine = engines
         .iter()

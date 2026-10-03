@@ -379,7 +379,10 @@ async fn establish(
     let response = wire::read_binary(&mut websocket)
         .await
         .map_err(|_| RemoteError::WebSocket)?;
-    let (tag, _lifetime): (u8, u16) = cbor::decode(&response).map_err(|_| RemoteError::Protocol)?;
+    let (tag, lifetime): (u8, u16) = cbor::decode(&response).map_err(|_| RemoteError::Protocol)?;
+    if tag == wire::PAIR_FAILED && lifetime == u16::from(wire::LOCKED) {
+        return Err(RemoteError::PairingLocked);
+    }
     if tag != wire::PAIR_READY {
         return Err(RemoteError::Protocol);
     }

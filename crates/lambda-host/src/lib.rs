@@ -30,3 +30,9 @@ pub use host::{
     Calibration, ClockStatus, CostSource, Host, HostConfig, HostError, HostStatus, InputStatus,
 };
 pub use paths::{DataDir, Paths, Settings};
+
+/// Shared parsing of persisted host options.
+pub mod options;
+
+/// Admission budget in percent.
+pub use lambda_engine::cost::BudgetPercent;

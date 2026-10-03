@@ -13,25 +13,37 @@
 //!   thread) runs the engine's I/O side.
 //! - The MIDI and OSC input workers ([`MidiInputs`], [`OscServer`]) are
 //!   clients of the hub. The control thread owns them: it starts MIDI on
-//!   the inputs in the settings, and starts or restarts OSC when the show's
-//!   OSC settings change.
+//!   the inputs in the settings and reconnects them every
+//!   [`RECONNECT_INTERVAL`], and starts or restarts OSC when the show's OSC
+//!   settings change.
 //!
 //! # Sessions
 //!
 //! One engine run is a session. The host stops the session and starts a
 //! new one with the current show when the clock fails, the device changes
-//! its block size, the show selects another clock, or the lead stops (a DSP
-//! fault). If the clock cannot open, the session runs without a clock:
-//! clients can still edit the show, and the host tries the clock again
-//! every [`CHECK_INTERVAL`]. Clockless sessions use zero DSP cost: only
-//! structural caps apply. Opening a clock checks the measured budget; a
-//! stored show that does not fit runs as silence and reports `unadmitted`.
-//! Every new session has a new run ID; attached
-//! clients get a new engine hello and capabilities and must subscribe again.
+//! its block size, the show selects another clock or another rate
+//! ([`EngineControl::restart`]), or [`Host::restart`] asks for it. If the
+//! clock cannot open, or runs at another rate than the show, the session
+//! runs without a clock at the show's rate: clients can still edit the
+//! show, and the host tries the clock again every [`CHECK_INTERVAL`]. An
+//! empty show takes the rate of the clock. Clockless sessions use zero DSP
+//! cost: only structural caps apply. Opening a clock checks the measured
+//! budget; a stored show that does not fit runs as silence and reports
+//! `unadmitted`. Every new session has a new run ID; attached clients get a
+//! new engine hello and capabilities and must subscribe again.
+//!
+//! # DSP faults
+//!
+//! A panic in a DSP task stops the lead. The engine stays down for
+//! [`FAULT_BACKOFF`], doubled at each later fault up to
+//! [`FAULT_BACKOFF_MAX`], then restarts. A fault more than
+//! [`FAULT_WINDOW`] after the last one starts again at [`FAULT_BACKOFF`].
+//! After [`FAULT_LIMIT`] faults within [`FAULT_WINDOW`], the engine stays
+//! down until [`Host::restart`]. [`HostStatus::fault`] tells why.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
-use std::num::{NonZeroU16, NonZeroUsize};
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -53,7 +65,7 @@ use quanta_audio_io::{MAX_CHANNELS, Workgroup};
 
 use crate::audio::{self, Clock, ClockCounters, ClockError, ClockInfo, DeviceClock, Hooks};
 use crate::clients::{ClientHandle, Hub, Inbound, Inbox};
-use crate::midi::{MidiError, MidiInputs};
+use crate::midi::{LEARN_CAPACITY, MidiError, MidiEvent, MidiInputs, RECONNECT_INTERVAL};
 use crate::osc::{OscError, OscServer};
 use crate::paths::{self, DataDir, Paths, PathsError, Settings};
 use crate::tunnel::clock::TunnelClock;
@@ -64,6 +76,18 @@ pub const TICK: Duration = Duration::from_millis(5);
 
 /// How often the control loop checks the clock and the lead.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The first delay before an engine restart after a DSP fault.
+pub const FAULT_BACKOFF: Duration = Duration::from_secs(1);
+
+/// The longest delay before an engine restart after a DSP fault.
+pub const FAULT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// DSP faults within [`FAULT_WINDOW`] after which the engine stays down.
+pub const FAULT_LIMIT: usize = 3;
+
+/// The time window of [`FAULT_LIMIT`].
+pub const FAULT_WINDOW: Duration = Duration::from_mins(1);
 
 /// The engine format while no clock runs: the show's rate, this block and
 /// [`MAX_CHANNELS`] in each direction.
@@ -130,7 +154,8 @@ pub enum InputStatus<E> {
     Off,
     /// The input runs.
     Running,
-    /// The input did not start, or its worker stopped.
+    /// The input did not start, its worker stopped, or a MIDI input is
+    /// missing (the host tries again every [`RECONNECT_INTERVAL`]).
     Failed(Arc<E>),
 }
 
@@ -167,7 +192,7 @@ pub struct HostStatus {
     pub costs: CostSource,
     /// The clock counters, read about once a second.
     pub counters: ClockCounters,
-    /// The last engine start failure, if the engine is down.
+    /// Why the engine is down: a start failure or a DSP fault.
     pub fault: Option<Arc<HostError>>,
     /// Why the stored show cannot run on this device. Audio is silent.
     pub unadmitted: Option<Vec<lambda_protocol::Reason>>,
@@ -177,7 +202,7 @@ pub struct HostStatus {
     pub osc: InputStatus<OscError>,
 }
 
-/// The host did not start.
+/// The host or its engine did not start, or the engine stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
     /// The data directory or the settings failed.
@@ -195,6 +220,19 @@ pub enum HostError {
     /// A host thread did not start.
     #[error("a host thread did not start: {0}")]
     Thread(#[from] std::io::Error),
+    /// A DSP task panicked. The engine restarts after `retry`.
+    #[error("a DSP task failed; the engine restarts in {} s", .retry.as_secs())]
+    DspFault {
+        /// The delay before the restart.
+        retry: Duration,
+    },
+    /// DSP tasks panicked [`FAULT_LIMIT`] times within [`FAULT_WINDOW`].
+    /// The engine stays down until [`Host::restart`].
+    #[error(
+        "a DSP task failed {FAULT_LIMIT} times within {} s; the engine stays down until a manual restart",
+        FAULT_WINDOW.as_secs()
+    )]
+    DspHalted,
 }
 
 /// A running engine host.
@@ -204,6 +242,8 @@ pub struct Host {
     hub: Hub,
     status: Arc<Mutex<HostStatus>>,
     stop: Arc<AtomicBool>,
+    restart: Arc<AtomicBool>,
+    learn: Mutex<mpsc::Receiver<MidiEvent>>,
     control: Option<JoinHandle<()>>,
     paths: Paths,
     settings: Settings,
@@ -237,17 +277,19 @@ impl Host {
             settings: settings.clone(),
             store,
             calibration,
-            pool: pool_size(),
+            pool: settings.workers.unwrap_or_else(pool_size),
             last_live: None,
             tunnel: Arc::clone(&tunnel),
         };
         let clock = context.open_clock(&show);
         let session = Session::start(&mut context, show, clock, 0)?;
         let (hub, inbox) = Inbox::new();
-        let mut inputs = Inputs::start(hub.clone(), &settings.midi_inputs);
+        let (learn_tx, learn) = mpsc::sync_channel(LEARN_CAPACITY);
+        let mut inputs = Inputs::start(hub.clone(), &settings.midi_inputs, learn_tx);
         inputs.follow(session.control.show().osc);
         let status = Arc::new(Mutex::new(inputs.report(&session.status)));
         let stop = Arc::new(AtomicBool::new(false));
+        let restart = Arc::new(AtomicBool::new(false));
         let control = ControlLoop {
             inputs,
             context,
@@ -258,7 +300,9 @@ impl Host {
             },
             status: Arc::clone(&status),
             stop: Arc::clone(&stop),
+            manual: Arc::clone(&restart),
             restarts: 0,
+            faults: Faults::default(),
         };
         let control = thread::Builder::new()
             .name("lambda-control".into())
@@ -267,6 +311,8 @@ impl Host {
             hub,
             status,
             stop,
+            restart,
+            learn: Mutex::new(learn),
             control: Some(control),
             paths,
             settings,
@@ -290,6 +336,24 @@ impl Host {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Starts a new engine session at the next control loop pass, and
+    /// forgets earlier DSP faults. Use it when the engine stays down after
+    /// repeated faults ([`HostError::DspHalted`]).
+    pub fn restart(&self) {
+        self.restart.store(true, Ordering::Release);
+    }
+
+    /// Takes the MIDI messages that the inputs received since the last
+    /// call, oldest first, for MIDI learn. At most [`LEARN_CAPACITY`]
+    /// messages wait; later ones are dropped until the next call.
+    pub fn midi_events(&self) -> Vec<MidiEvent> {
+        self.learn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_iter()
+            .collect()
     }
 
     /// A route control for the host's Tunnel device, once it is adopted.
@@ -364,7 +428,24 @@ impl Context {
     }
 
     /// Opens or reuses the show clock. One Tunnel device spans all sessions.
+    ///
+    /// # Errors
+    ///
+    /// The clock did not open, or it runs at another rate than a show that
+    /// is not empty.
     fn open_clock(&mut self, show: &Show) -> Result<Box<dyn Clock>, ClockError> {
+        let clock = self.open_source(show)?;
+        let rate = clock.info().rate;
+        if rate != show.rate && !takes_clock_rate(show) {
+            return Err(ClockError::RateMismatch {
+                clock: rate,
+                show: show.rate,
+            });
+        }
+        Ok(clock)
+    }
+
+    fn open_source(&mut self, show: &Show) -> Result<Box<dyn Clock>, ClockError> {
         match &show.clock {
             ClockSource::Local(name) => Ok(Box::new(DeviceClock::open(name, show.rate)?)),
             ClockSource::Tunnel => {
@@ -445,12 +526,14 @@ enum Verdict {
     Keep,
     /// Start a new session, with this clock if it is already open.
     Restart(Option<Box<dyn Clock>>),
+    /// The lead stopped: a DSP task panicked.
+    Fault,
 }
 
 impl Session {
-    /// Starts an engine for `show` on `clock`, or without a clock if it did
-    /// not open. An empty show takes the clock's rate: nothing in it
-    /// depends on the rate.
+    /// Starts an engine for `show` on `clock`, or without a clock at the
+    /// show's rate if it did not open. An empty show takes the clock's
+    /// rate: nothing in it depends on the rate.
     fn start(
         context: &mut Context,
         mut show: Show,
@@ -461,7 +544,7 @@ impl Session {
         let (plan, mut clock, clock_status) = match clock {
             Ok(clock) => {
                 let info = clock.info();
-                if show.channels.is_empty() && show.buses.is_empty() {
+                if takes_clock_rate(&show) {
                     show.rate = info.rate;
                 }
                 let plan = PlanConfig {
@@ -473,14 +556,17 @@ impl Session {
                 (plan, Some(clock), status)
             }
             Err(error) => {
-                let plan = context.last_live.unwrap_or(PlanConfig {
+                let plan = PlanConfig {
                     rate: show.rate,
-                    block: CLOCKLESS_BLOCK,
-                    io: IoChannels {
-                        inputs: MAX_CHANNELS,
-                        outputs: MAX_CHANNELS,
-                    },
-                });
+                    ..context.last_live.unwrap_or(PlanConfig {
+                        rate: show.rate,
+                        block: CLOCKLESS_BLOCK,
+                        io: IoChannels {
+                            inputs: MAX_CHANNELS,
+                            outputs: MAX_CHANNELS,
+                        },
+                    })
+                };
                 let status = ClockStatus::Waiting {
                     source: source.clone(),
                     error: Arc::new(error),
@@ -499,7 +585,10 @@ impl Session {
             policy: Policy {
                 pool: context.pool,
                 workers: WorkerChoice::Fewest,
-                budget: BudgetPercent::DEFAULT,
+                budget: context
+                    .settings
+                    .budget_percent
+                    .unwrap_or(BudgetPercent::DEFAULT),
             },
             realtime,
             costs,
@@ -556,11 +645,28 @@ impl Session {
     /// Reads the counters and decides whether the session must restart.
     /// Without a clock, it tries to open the show's clock.
     fn check(&mut self, context: &mut Context) -> Verdict {
+        if self.source == ClockSource::Tunnel {
+            let tunnel = context
+                .tunnel
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(tunnel) = tunnel.as_ref() {
+                let status = tunnel
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .status();
+                if let Some(media) = status.device.media {
+                    self.control
+                        .set_tunnel_counters(crate::tunnel::receive_counters(&media.rx));
+                }
+            }
+        }
         self.status.latency = self.control.latency();
         self.status.unadmitted = self.control.unadmitted().map(<[_]>::to_vec);
-        if self.lead.as_ref().is_none_or(JoinHandle::is_finished)
-            || self.control.show().clock != self.source
-        {
+        if self.lead.as_ref().is_none_or(JoinHandle::is_finished) {
+            return Verdict::Fault;
+        }
+        if self.control.show().clock != self.source || self.control.restart().is_some() {
             return Verdict::Restart(None);
         }
         match &self.clock {
@@ -612,8 +718,41 @@ impl Drop for Session {
 enum State {
     /// A session runs.
     Running(Box<Session>),
-    /// No engine runs: the last start failed. The loop tries again.
-    Down(Box<Show>),
+    /// No engine runs: the last start failed or the lead stopped. The loop
+    /// starts a new session at the first check after `retry`, or only after
+    /// [`Host::restart`] if `retry` is `None`.
+    Down {
+        show: Box<Show>,
+        retry: Option<Instant>,
+    },
+}
+
+/// The recent DSP faults, for the restart backoff.
+#[derive(Debug, Default)]
+struct Faults {
+    /// The faults of the last [`FAULT_WINDOW`].
+    recent: VecDeque<Instant>,
+    /// Faults since a gap of [`FAULT_WINDOW`] without a fault.
+    streak: u32,
+}
+
+impl Faults {
+    /// Records a fault at `now`. Returns the delay before the next start,
+    /// or `None` if the engine must stay down.
+    fn record(&mut self, now: Instant) -> Option<Duration> {
+        let quiet = |time: &Instant| now.saturating_duration_since(*time) >= FAULT_WINDOW;
+        if self.recent.back().is_some_and(quiet) {
+            self.streak = 0;
+        }
+        self.recent.retain(|time| !quiet(time));
+        self.recent.push_back(now);
+        self.streak = self.streak.saturating_add(1);
+        (self.recent.len() < FAULT_LIMIT).then(|| {
+            FAULT_BACKOFF
+                .saturating_mul(2_u32.saturating_pow(self.streak - 1))
+                .min(FAULT_BACKOFF_MAX)
+        })
+    }
 }
 
 /// The client side of the control loop.
@@ -684,6 +823,8 @@ struct Inputs {
     hub: Hub,
     midi: Option<MidiInputs>,
     midi_status: InputStatus<MidiError>,
+    /// When to reconnect the MIDI inputs next.
+    midi_reconnect: Instant,
     osc: Option<OscServer>,
     osc_status: InputStatus<OscError>,
     /// The show's OSC settings at the last start, if any.
@@ -691,14 +832,17 @@ struct Inputs {
 }
 
 impl Inputs {
-    /// Opens the MIDI inputs that the settings name. OSC starts with
-    /// [`Inputs::follow`].
-    fn start(hub: Hub, midi_inputs: &[String]) -> Self {
+    /// Opens the MIDI inputs that the settings name; each message also goes
+    /// to `learn`. OSC starts with [`Inputs::follow`].
+    fn start(hub: Hub, midi_inputs: &[String], learn: mpsc::SyncSender<MidiEvent>) -> Self {
         let (midi, midi_status) = if midi_inputs.is_empty() {
             (None, InputStatus::Off)
         } else {
-            match MidiInputs::start(midi_inputs, &hub) {
-                Ok(midi) => (Some(midi), InputStatus::Running),
+            match MidiInputs::start(midi_inputs, &hub, Some(learn)) {
+                Ok(mut midi) => {
+                    let status = reconnected(midi.reconnect());
+                    (Some(midi), status)
+                }
                 Err(error) => (None, InputStatus::Failed(Arc::new(error))),
             }
         };
@@ -706,6 +850,7 @@ impl Inputs {
             hub,
             midi,
             midi_status,
+            midi_reconnect: Instant::now() + RECONNECT_INTERVAL,
             osc: None,
             osc_status: InputStatus::Off,
             osc_settings: None,
@@ -713,8 +858,15 @@ impl Inputs {
     }
 
     /// Starts or restarts OSC when the show's settings differ from the
-    /// last start, and notes a worker that stopped.
+    /// last start, reconnects MIDI when it is due, and notes a worker that
+    /// stopped.
     fn follow(&mut self, settings: OscSettings) {
+        if let Some(midi) = &mut self.midi
+            && Instant::now() >= self.midi_reconnect
+        {
+            self.midi_status = reconnected(midi.reconnect());
+            self.midi_reconnect = Instant::now() + RECONNECT_INTERVAL;
+        }
         if self.osc_settings != Some(settings) {
             self.osc_settings = Some(settings);
             // The old listener must free its port first.
@@ -758,7 +910,10 @@ struct ControlLoop {
     clients: Clients,
     status: Arc<Mutex<HostStatus>>,
     stop: Arc<AtomicBool>,
+    /// Set by [`Host::restart`].
+    manual: Arc<AtomicBool>,
     restarts: u64,
+    faults: Faults,
 }
 
 impl ControlLoop {
@@ -781,10 +936,13 @@ impl ControlLoop {
                     }
                 }
                 // Client messages wait in the inbox for the next engine.
-                State::Down(_) => thread::sleep(TICK),
+                State::Down { .. } => thread::sleep(TICK),
+            }
+            if self.manual.swap(false, Ordering::AcqRel) {
+                state = self.manual_restart(state, Instant::now());
             }
             if Instant::now() >= next_check {
-                state = self.check(state);
+                state = self.check(state, Instant::now());
                 next_check = Instant::now() + CHECK_INTERVAL;
             }
         }
@@ -795,28 +953,74 @@ impl ControlLoop {
         }
     }
 
-    /// Checks the session, restarts it if needed, and publishes the status.
-    fn check(&mut self, state: State) -> State {
+    /// Checks the session, restarts it if needed or due, and publishes the
+    /// status.
+    fn check(&mut self, state: State, now: Instant) -> State {
         let state = match state {
             State::Running(mut session) => match session.check(&mut self.context) {
                 Verdict::Keep => State::Running(session),
                 Verdict::Restart(clock) => {
                     let show = session.stop();
-                    self.restart(show, clock)
+                    self.restart(show, clock, now)
+                }
+                Verdict::Fault => {
+                    let show = session.stop();
+                    self.fault(show, now)
                 }
             },
-            State::Down(show) => self.restart(*show, None),
+            State::Down {
+                show,
+                retry: Some(retry),
+            } if now >= retry => self.restart(*show, None, now),
+            down @ State::Down { .. } => down,
         };
-        if let State::Running(session) = &state {
+        self.publish(&state);
+        state
+    }
+
+    /// Stops the session, if one runs, forgets the DSP faults and starts a
+    /// new session.
+    fn manual_restart(&mut self, state: State, now: Instant) -> State {
+        self.faults = Faults::default();
+        let show = match state {
+            State::Running(session) => session.stop(),
+            State::Down { show, .. } => *show,
+        };
+        let state = self.restart(show, None, now);
+        self.publish(&state);
+        state
+    }
+
+    /// Publishes the status of a running session.
+    fn publish(&mut self, state: &State) {
+        if let State::Running(session) = state {
             self.inputs.follow(session.control.show().osc);
             *self.status.lock().unwrap_or_else(PoisonError::into_inner) =
                 self.inputs.report(&session.status);
         }
-        state
     }
 
-    /// Starts a new session for `show` and greets every client again.
-    fn restart(&mut self, show: Show, clock: Option<Box<dyn Clock>>) -> State {
+    /// Records a DSP fault and keeps the engine down for the backoff, or
+    /// until a manual restart.
+    fn fault(&mut self, show: Show, now: Instant) -> State {
+        let retry = self.faults.record(now);
+        let error = match retry {
+            Some(retry) => HostError::DspFault { retry },
+            None => HostError::DspHalted,
+        };
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fault = Some(Arc::new(error));
+        State::Down {
+            show: Box::new(show),
+            retry: retry.map(|retry| now + retry),
+        }
+    }
+
+    /// Starts a new session for `show` and greets every client again. If
+    /// it does not start, the next check tries again.
+    fn restart(&mut self, show: Show, clock: Option<Box<dyn Clock>>, now: Instant) -> State {
         self.restarts += 1;
         let clock = clock.map_or_else(|| self.context.open_clock(&show), Ok);
         match Session::start(&mut self.context, show.clone(), clock, self.restarts) {
@@ -832,9 +1036,26 @@ impl ControlLoop {
                 let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
                 status.restarts = self.restarts;
                 status.fault = Some(Arc::new(error));
-                State::Down(Box::new(show))
+                State::Down {
+                    show: Box::new(show),
+                    retry: Some(now),
+                }
             }
         }
+    }
+}
+
+/// True if `show` takes the rate of its clock: it has no channel and no bus,
+/// so nothing in it depends on the rate.
+fn takes_clock_rate(show: &Show) -> bool {
+    show.channels.is_empty() && show.buses.is_empty()
+}
+
+/// The MIDI status after a reconnect.
+fn reconnected(reconnect: Result<(), MidiError>) -> InputStatus<MidiError> {
+    match reconnect {
+        Ok(()) => InputStatus::Running,
+        Err(error) => InputStatus::Failed(Arc::new(error)),
     }
 }
 
@@ -921,7 +1142,14 @@ fn new_show() -> Show {
 /// The default pool size: one worker per core, less one for the I/O thread
 /// and the OS.
 fn pool_size() -> NonZeroU16 {
-    let cores = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let cores = quanta_audio_io::performance_cores()
+        .map(usize::from)
+        .or_else(|| {
+            thread::available_parallelism()
+                .ok()
+                .map(std::num::NonZeroUsize::get)
+        })
+        .unwrap_or(1);
     u16::try_from(cores.saturating_sub(1))
         .ok()
         .and_then(NonZeroU16::new)
@@ -950,6 +1178,102 @@ mod tests {
             last_live: None,
             tunnel: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Runs `body` in a child test process with a JACK server name that does
+    /// not exist, so device enumeration never reaches the user's server.
+    /// `test` is the test's full path.
+    fn without_jack(test: &str, body: impl FnOnce()) {
+        const CHILD: &str = "LAMBDA_HOST_UNIT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            body();
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--include-ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .env(
+                "JACK_DEFAULT_SERVER",
+                format!("lambda-none-{}", std::process::id()),
+            )
+            .status()
+            .unwrap();
+        assert!(status.success(), "the child test process failed");
+    }
+
+    /// Shutdown flushes an edited clockless show, and a fresh Host reloads it.
+    #[test]
+    fn shutdown_and_restart_restore_the_running_show() {
+        without_jack(
+            "host::tests::shutdown_and_restart_restore_the_running_show",
+            || {
+                use lambda_protocol::{
+                    ClientHello, PROTOCOL_VERSION, Request, RequestId, Response, StateMode,
+                    Subscribe, Transaction,
+                };
+                let root = std::env::temp_dir()
+                    .join(format!("lambda-host-persist-{}", uuid::Uuid::now_v7()));
+                let paths = Paths::open(&DataDir::At(root.clone())).unwrap();
+                let mut settings = Settings::load(&paths).unwrap();
+                settings.workers = Some(NonZeroU16::MIN);
+                settings.budget_percent = BudgetPercent::new(60);
+                settings.save(&paths).unwrap();
+                let config = HostConfig {
+                    data: DataDir::At(root.clone()),
+                    calibration: Calibration::Never,
+                };
+                let request = |host: &Host, request: Request| {
+                    let client = host.attach();
+                    client
+                        .send(ClientMessage::Hello(ClientHello {
+                            version: PROTOCOL_VERSION,
+                            token: None,
+                        }))
+                        .unwrap();
+                    client
+                        .send(ClientMessage::Request(RequestId(1), request))
+                        .unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        let message = client
+                            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                            .unwrap()
+                            .unwrap();
+                        if let EngineMessage::Response(RequestId(1), response) = message {
+                            break *response;
+                        }
+                    }
+                };
+                let snapshot = |host: &Host| {
+                    let Response::Subscribed(subscribed) = request(
+                        host,
+                        Request::Subscribe(Subscribe {
+                            state: StateMode::Snapshot,
+                            meters: Vec::new(),
+                            telemetry: false,
+                        }),
+                    ) else {
+                        panic!("snapshot request failed");
+                    };
+                    (subscribed.revision, *subscribed.snapshot.unwrap())
+                };
+                let host = Host::start(config.clone()).unwrap();
+                assert!(matches!(host.status().clock, ClockStatus::Waiting { .. }));
+                let (base, original) = snapshot(&host);
+                let edits = vec![lambda_model::Edit::RenameShow("Saved by shutdown".into())];
+                assert!(matches!(
+                    request(&host, Request::Transaction(Transaction { base, edits })),
+                    Response::Accepted(_)
+                ));
+                let (_, expected) = snapshot(&host);
+                assert_ne!(expected.name, original.name);
+                host.shutdown();
+                let host = Host::start(config).unwrap();
+                assert_eq!(snapshot(&host).1, expected);
+                host.shutdown();
+                std::fs::remove_dir_all(root).unwrap();
+            },
+        );
     }
 
     struct SimBackend {
@@ -995,6 +1319,13 @@ mod tests {
     /// The real session path must replace the run when Tunnel commits a new cycle.
     #[test]
     fn tunnel_cycle_change_restarts_a_session_and_clockless_keeps_its_format() {
+        without_jack(
+            "host::tests::tunnel_cycle_change_restarts_a_session_and_clockless_keeps_its_format",
+            tunnel_cycle_change,
+        );
+    }
+
+    fn tunnel_cycle_change() {
         let root = std::env::temp_dir().join(format!("lambda-host-cycle-{}", uuid::Uuid::now_v7()));
         let mut context = context(&root);
         let endpoints =
@@ -1078,6 +1409,117 @@ mod tests {
         drop(session); // Drop must stop and join the parked lead, even without explicit stop.
         drop(context);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Ends the lead of a running session as a panicking DSP task does.
+    fn panic_lead(state: &mut State) {
+        let State::Running(session) = state else {
+            panic!("no session runs");
+        };
+        session.control.stop();
+        if let Some(lead) = session.lead.take() {
+            lead.join().unwrap();
+        }
+        let lead = thread::spawn(|| panic!("injected DSP fault"));
+        while !lead.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        session.lead = Some(lead);
+    }
+
+    fn fault(control: &ControlLoop) -> Option<Arc<HostError>> {
+        control.status.lock().unwrap().fault.clone()
+    }
+
+    /// A faulting engine restarts after 1 s, then 2 s, and stays down after
+    /// the third fault within a minute until a manual restart. Faults that
+    /// are further apart double the delay up to the cap.
+    #[test]
+    fn dsp_faults_back_off_then_stay_down_until_a_manual_restart() {
+        without_jack(
+            "host::tests::dsp_faults_back_off_then_stay_down_until_a_manual_restart",
+            dsp_faults_back_off,
+        );
+    }
+
+    fn dsp_faults_back_off() {
+        let root = std::env::temp_dir().join(format!("lambda-faults-{}", uuid::Uuid::now_v7()));
+        let mut context = context(&root);
+        let show = Show::new(
+            ShowId::generate(),
+            "Faults",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        let clock = context.open_clock(&show);
+        let session = Session::start(&mut context, show, clock, 0).unwrap();
+        let (hub, inbox) = Inbox::new();
+        let (learn, _) = mpsc::sync_channel(1);
+        let inputs = Inputs::start(hub, &[], learn);
+        let mut control = ControlLoop {
+            status: Arc::new(Mutex::new(inputs.report(&session.status))),
+            inputs,
+            context,
+            clients: Clients {
+                inbox,
+                greeted: HashSet::new(),
+                out: Vec::new(),
+            },
+            stop: Arc::new(AtomicBool::new(false)),
+            manual: Arc::new(AtomicBool::new(false)),
+            restarts: 0,
+            faults: Faults::default(),
+        };
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let before = |seconds: u64| start + Duration::from_millis(seconds * 1000 - 1);
+        let mut state = State::Running(Box::new(session));
+        for (fault_at, backoff) in [(0, 1), (2, 2)] {
+            panic_lead(&mut state);
+            state = control.check(state, at(fault_at));
+            assert!(matches!(state, State::Down { .. }));
+            assert!(matches!(
+                fault(&control).as_deref(),
+                Some(HostError::DspFault { retry }) if retry.as_secs() == backoff
+            ));
+            state = control.check(state, before(fault_at + backoff));
+            assert!(matches!(state, State::Down { .. }));
+            state = control.check(state, at(fault_at + backoff));
+            assert!(matches!(state, State::Running(_)));
+            assert!(fault(&control).is_none());
+        }
+        panic_lead(&mut state);
+        state = control.check(state, at(5));
+        assert!(matches!(
+            fault(&control).as_deref(),
+            Some(HostError::DspHalted)
+        ));
+        state = control.check(state, at(600));
+        assert!(matches!(state, State::Down { retry: None, .. }));
+        state = control.manual_restart(state, at(601));
+        assert!(matches!(state, State::Running(_)));
+        assert!(fault(&control).is_none());
+        assert_eq!(control.status.lock().unwrap().restarts, 3);
+        // The manual restart forgot the faults: the next one waits 1 s.
+        panic_lead(&mut state);
+        state = control.check(state, at(602));
+        assert!(matches!(
+            fault(&control).as_deref(),
+            Some(HostError::DspFault { retry }) if retry.as_secs() == 1
+        ));
+        drop(state);
+        drop(control);
+        fs::remove_dir_all(root).unwrap();
+
+        let mut faults = Faults::default();
+        let delays: Vec<_> = (0..8)
+            .map(|fault| faults.record(at(40 * fault)).map(|delay| delay.as_secs()))
+            .collect();
+        assert_eq!(
+            delays,
+            [1, 2, 4, 8, 16, 30, 30, 30].map(Some),
+            "faults 40 s apart never reach the limit"
+        );
     }
 
     #[test]

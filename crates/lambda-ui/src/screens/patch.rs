@@ -7,8 +7,8 @@
 
 use egui::{Ui, Vec2};
 use lambda_model::{
-    Bus, Channel, ChannelParam, ClockSource, Edit, IoChannel, OutputSource, ParamRef, ParamValue,
-    Show, SourceSide, Width, channel_count,
+    Bus, Channel, ChannelParam, ClockSource, IoChannel, OutputSource, ParamRef, ParamValue, Show,
+    SourceSide, Width, channel_count,
 };
 use lambda_protocol::{Backend, BackendKind, Capabilities};
 
@@ -252,16 +252,19 @@ fn output_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, source: OutputSource) {
             .iter()
             .filter(|output| output.source == source);
         for output in feeds {
-            let label = format!("{}  ×", io_label("Out", output.output, width));
-            let response = picker(ui, &label, Token::Text, PATCH + space::S16)
-                .on_hover_text("Remove this output");
+            let label = io_label("Out", output.output, width);
+            let response = picker(ui, &label, Token::Text, PATCH)
+                .on_hover_text("Move this output to another, or remove it");
             if response.clicked() && cx.online {
-                cx.transact(vec![Edit::UnpatchOutput(output.output)]);
+                cx.view.overlay = Some((
+                    Overlay::OutputPicker(source, Some(output.output)),
+                    response.rect.left_bottom(),
+                ));
             }
         }
         let add = action(ui, "Add output", cx.online, false);
         if add.clicked() {
-            cx.view.overlay = Some((Overlay::OutputPicker(source), add.rect.left_bottom()));
+            cx.view.overlay = Some((Overlay::OutputPicker(source, None), add.rect.left_bottom()));
         }
     });
     ui.add_space(space::S4);

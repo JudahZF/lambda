@@ -5,8 +5,9 @@
 //! checks, transactions with a simple admission rule, parameter sets, and
 //! deltas to the subscriber. Scene requests store, update, scope and
 //! recall scenes in the show (a recall applies its values at once, with no
-//! ramp). Show requests fail with [`Failure::Storage`]: the fake stores no
-//! show files. It also reports MIDI messages and connection failures.
+//! ramp). Show requests list, save and load shows in a library in memory;
+//! uploads and downloads fail with [`Failure::Unsupported`]. It also
+//! reports MIDI messages and connection failures.
 //!
 //! Clones share one fake engine, so a test keeps a clone to drive it while
 //! the session owns the other.
@@ -22,7 +23,8 @@ use lambda_protocol::{
     Accepted, Backend, BackendKind, Budget, BudgetBasis, Capabilities, ClientHello, ClientMessage,
     Delta, DspLoad, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxSupport, Limit,
     MeterFrame, PROTOCOL_VERSION, Reason, Refusal, RefusalReason, Rejected, Request, RequestId,
-    Response, Revision, RunId, SceneRequest, StateMode, Subscribe, Subscribed, Transaction,
+    Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, Subscribe,
+    Subscribed, Transaction,
 };
 use uuid::Uuid;
 
@@ -48,6 +50,7 @@ struct FakeEngine {
     engine: EngineId,
     run: RunId,
     show: Show,
+    library: Vec<Show>,
     revision: Revision,
     structural: Revision,
     history: Vec<Delta>,
@@ -67,6 +70,7 @@ impl FakeLink {
             engine: EngineId(Uuid::now_v7()),
             run: RunId::generate(),
             show,
+            library: Vec::new(),
             revision: Revision(0),
             structural: Revision(0),
             history: Vec::new(),
@@ -273,7 +277,7 @@ impl FakeEngine {
                 },
             },
             Request::Scene(scene) => self.scene(scene),
-            Request::Show(_) => Response::Failed(Failure::Storage),
+            Request::Show(show) => self.show_request(&show),
         };
         // The response goes before the deltas that the request committed.
         self.outbox
@@ -391,6 +395,38 @@ impl FakeEngine {
                 Response::Committed(self.revision)
             }
             Err(error) => self.invalid(error),
+        }
+    }
+
+    /// Runs a show request on the library in memory.
+    fn show_request(&mut self, request: &ShowRequest) -> Response {
+        match request {
+            ShowRequest::List => Response::ShowList(
+                self.library
+                    .iter()
+                    .map(|show| ShowEntry {
+                        id: show.id,
+                        name: show.name.clone(),
+                    })
+                    .collect(),
+            ),
+            ShowRequest::Save => {
+                let id = self.show.id;
+                self.library.retain(|stored| stored.id != id);
+                self.library.push(self.show.clone());
+                Response::Done
+            }
+            ShowRequest::Load(id) => {
+                let Some(stored) = self.library.iter().find(|stored| stored.id == *id) else {
+                    return Response::Failed(Failure::ShowNotFound);
+                };
+                self.show = stored.clone();
+                self.commit(Change::Show(Box::new(stored.clone())));
+                Response::Committed(self.revision)
+            }
+            ShowRequest::Upload(_) | ShowRequest::Download { .. } => {
+                Response::Failed(Failure::Unsupported)
+            }
         }
     }
 

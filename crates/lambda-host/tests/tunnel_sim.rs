@@ -41,7 +41,7 @@ static ALLOCATOR: AllocDisabler = AllocDisabler;
 const RATE: SampleRate = SampleRate::Hz96000;
 
 /// The routed channels.
-const CHANNELS: u16 = 8;
+const CHANNELS: u16 = tunnel::CHANNELS;
 
 /// The engine block: the Tunnel cycle with 12-sample flows.
 const BLOCK: BlockFrames = match BlockFrames::new(12) {
@@ -286,7 +286,7 @@ fn check(blocks: &[RecordedBlock], first: u64, total: u64) -> u64 {
     checked
 }
 
-/// Plan phase P7: samples of 8 routed channels pass the Tunnel flow into
+/// Plan phase P7: samples of all 128 routed channels pass the Tunnel flow into
 /// "Lambda inputs", a passthrough show and the flow from "Lambda outputs"
 /// bit-exact, and arrive at the recorder after the two flow latencies plus
 /// the engine's declared latency. No cycle is skipped, and the adapter
@@ -298,7 +298,7 @@ fn routed_pattern_passes_the_engine_intact_at_the_declared_latency() {
     let endpoints = Endpoints::load_or_create(&dir.join("endpoints")).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 
-    let (engine, plan) = passthrough_engine();
+    let (mut engine, plan) = passthrough_engine();
     let engine_latency = u64::from(engine.control.latency());
     let (app, mut link) = EngineApp::new();
     assert!(link.attach(engine.io).is_ok());
@@ -345,13 +345,34 @@ fn routed_pattern_passes_the_engine_intact_at_the_declared_latency() {
     assert!(counters.cycles > 0);
     assert_eq!(counters.skipped, 0);
 
+    let media = sim.status(lambda).media.expect("Tunnel receive statistics");
+    assert!(media.rx.iter().any(|flow| flow.received > 0));
+    let expected = tunnel::receive_counters(&media.rx);
+    engine.control.set_tunnel_counters(expected);
+    let mut messages = Vec::new();
+    engine.control.handle(
+        lambda_engine::control::Origin::Client(lambda_engine::control::ClientId(0)),
+        lambda_protocol::Request::Subscribe(lambda_protocol::Subscribe {
+            state: lambda_protocol::StateMode::Off,
+            meters: Vec::new(),
+            telemetry: true,
+        }),
+        std::time::Instant::now(),
+        &mut messages,
+    );
+    engine
+        .control
+        .tick(std::time::Instant::now(), &mut messages);
+    assert!(messages.iter().any(|message| matches!(&message.message,
+        lambda_protocol::EngineMessage::Telemetry(telemetry) if telemetry.tunnel == Some(expected))));
+
     let flow = u64::from(SystemConfig::defaults(RATE).latency(LatencyClass::Host));
     let total = 2 * flow + engine_latency;
     // The recorder presents Lambda output m at m + flow; that output is
     // the input that Lambda presented at m - engine_latency.
     let first = (from.at.0 + flow).max(into.at.0 + total);
     let checked = check(&blocks, first, total);
-    // About 2.5 s of eight channels at 96 kHz.
+    // About 2.5 s of all 128 channels at 96 kHz.
     assert!(
         checked > 2 * 96_000 * u64::from(CHANNELS),
         "{checked} samples checked"

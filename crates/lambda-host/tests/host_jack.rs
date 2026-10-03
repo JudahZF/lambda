@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use lambda_host::audio::ClockInfo;
-use lambda_host::host::{ClockStatus, CostSource};
+use lambda_host::audio::{ClockError, ClockInfo};
+use lambda_host::host::{CHECK_INTERVAL, ClockStatus, CostSource};
 use lambda_host::{Calibration, Host};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, Edit, InputPatch, InsertCount,
@@ -113,8 +113,20 @@ fn jack_clock_passes_audio_at_the_declared_latency() {
         "jack_clock_passes_audio_at_the_declared_latency",
         "latency",
         |server| {
-            let (_jack, _) = Jackd::start(server);
+            let (_jack, device) = Jackd::start(server, SampleRate::Hz96000);
             let data = DataRoot::new();
+            let paths =
+                lambda_host::Paths::open(&lambda_host::DataDir::At(data.0.clone())).unwrap();
+            let store = lambda_engine::store::ShowStore::open(paths.shows()).unwrap();
+            let show = lambda_model::Show::new(
+                lambda_model::ShowId::generate(),
+                "Calibration",
+                SampleRate::Hz96000,
+                lambda_model::ClockSource::Local(device),
+            );
+            store
+                .write_running(&lambda_model::cbor::encode(&show))
+                .unwrap();
             let host = Host::start(data.config(Calibration::Never)).unwrap();
             let info = wait_for_clock(&host);
             assert_eq!(info.rate, SampleRate::Hz96000);
@@ -197,7 +209,7 @@ fn host_restarts_when_the_jack_server_returns() {
         "host_restarts_when_the_jack_server_returns",
         "restart",
         |server| {
-            let (jack, _) = Jackd::start(server);
+            let (jack, _) = Jackd::start(server, SampleRate::Hz96000);
             let data = DataRoot::new();
             let host = Host::start(data.config(Calibration::Never)).unwrap();
             wait_for_clock(&host);
@@ -209,7 +221,7 @@ fn host_restarts_when_the_jack_server_returns() {
                 matches!(status.clock, ClockStatus::Waiting { .. }).then_some(())
             });
 
-            let (_jack, _) = Jackd::start(server);
+            let (_jack, _) = Jackd::start(server, SampleRate::Hz96000);
             let status = wait_for("the host to restart on the new server", || {
                 let status = host.status();
                 let blocks = status.counters.blocks;
@@ -225,6 +237,91 @@ fn host_restarts_when_the_jack_server_returns() {
     );
 }
 
+/// A show rate change commits and restarts the engine. On a server at the
+/// old rate, the engine waits without a clock and names the rate mismatch,
+/// with no restart loop. A server at the new rate then runs it, and the
+/// client gets a hello for each new run.
+#[test]
+#[ignore = "requires jackd; starts a private dummy server, never the user's server"]
+fn show_rate_change_needs_a_clock_at_the_new_rate() {
+    in_private_jack(
+        "show_rate_change_needs_a_clock_at_the_new_rate",
+        "rate",
+        |server| {
+            let (jack, _) = Jackd::start(server, SampleRate::Hz48000);
+            let data = DataRoot::new();
+            let host = Host::start(data.config(Calibration::Never)).unwrap();
+            assert_eq!(wait_for_clock(&host).rate, SampleRate::Hz48000);
+            let (mut client, first) = TestClient::hello(host.attach());
+            let response = client.request(Request::Transaction(Transaction {
+                base: lambda_protocol::Revision(0),
+                edits: passthrough(),
+            }));
+            let Response::Accepted(accepted) = response else {
+                panic!("the pass-through was not accepted: {response:?}");
+            };
+            let response = client.request(Request::Transaction(Transaction {
+                base: accepted.revision,
+                edits: vec![Edit::SetRate(SampleRate::Hz96000)],
+            }));
+            assert!(
+                matches!(response, Response::Accepted(_)),
+                "the rate change was not accepted: {response:?}"
+            );
+
+            let waiting = wait_for("the host to name the rate mismatch", || {
+                let status = host.status();
+                match &status.clock {
+                    ClockStatus::Waiting { error, .. } => matches!(
+                        **error,
+                        ClockError::RateMismatch {
+                            clock: SampleRate::Hz48000,
+                            show: SampleRate::Hz96000,
+                        }
+                    )
+                    .then_some(status),
+                    ClockStatus::Running(_) => None,
+                }
+            });
+            assert_eq!(waiting.plan.rate, SampleRate::Hz96000);
+            client.expect(|message| match message {
+                EngineMessage::Hello(hello) if hello.run == waiting.run => Some(()),
+                _ => None,
+            });
+            assert_ne!(waiting.run, first);
+            thread::sleep(CHECK_INTERVAL * 3);
+            let status = host.status();
+            assert_eq!(status.restarts, waiting.restarts, "the host must not loop");
+            assert!(running_clock(&host).is_none());
+
+            drop(jack);
+            let (_jack, _) = Jackd::start(server, SampleRate::Hz96000);
+            let status = wait_for("the host to run at the new rate", || {
+                let status = host.status();
+                (running_clock(&host).is_some_and(|info| info.rate == SampleRate::Hz96000)
+                    && status.counters.blocks > 0)
+                    .then_some(status)
+            });
+            assert!(status.unadmitted.is_none());
+            client.expect(|message| match message {
+                EngineMessage::Hello(hello) if hello.run == status.run => Some(()),
+                _ => None,
+            });
+            let Response::Subscribed(subscribed) = client.request(Request::Subscribe(Subscribe {
+                state: StateMode::Snapshot,
+                meters: Vec::new(),
+                telemetry: false,
+            })) else {
+                panic!("subscribe failed");
+            };
+            let show = subscribed.snapshot.unwrap();
+            assert_eq!(show.rate, SampleRate::Hz96000);
+            assert_eq!(show.channels.len(), 1);
+            host.shutdown();
+        },
+    );
+}
+
 /// The first start on a clock measures and stores a cost table; the next
 /// start with the same rate, block and pool reuses it.
 #[test]
@@ -234,7 +331,7 @@ fn calibration_is_stored_and_reused() {
         "calibration_is_stored_and_reused",
         "calibration",
         |server| {
-            let (_jack, _) = Jackd::start(server);
+            let (_jack, _) = Jackd::start(server, SampleRate::Hz96000);
             let data = DataRoot::new();
 
             let host = Host::start(data.config(Calibration::IfMissing)).unwrap();

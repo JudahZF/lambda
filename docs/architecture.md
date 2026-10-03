@@ -6,38 +6,54 @@ and [the product plan](../plans/2026-09-25-lambda-mixer-product-plan.html).
 This document says how the code implements them. Keep it true: when the code
 changes a rule here, change the rule in the same commit.
 
+Other documents:
+
+- [remote-control.md](remote-control.md): the TLS WebSocket server, pairing,
+  certificate pins and DNS-SD.
+- [osc.md](osc.md): OSC addresses and their execution.
+- [`spec/protocol.cddl`](../spec/protocol.cddl): the control messages and the
+  show document.
+- [`spec/dsp/`](../spec/dsp/README.md): one spec for each DSP kernel.
+- [`spec/vectors/`](../spec/vectors/README.md): the DSP reference vectors.
+
 ## 1. Crates
 
-| Crate | Depends on | Purpose |
+| Crate | Internal and product dependencies | Purpose |
 | --- | --- | --- |
 | `lambda-dsp` | nothing in the workspace | Kernels for the base strip operations and every FX kind. The FX catalogue: kinds and parameter descriptors. No threads, no I/O, no allocation after `prepare`. |
 | `lambda-model` | `lambda-dsp` (catalogue only) | The versioned show model: stable IDs, channels, buses, inserts, FX instances, patch, cue bus, scenes, recall safes, MIDI and OSC maps, templates. Validation, edits and migrations. No I/O. |
 | `lambda-protocol` | `lambda-model` | Control messages, their CBOR encoding, capabilities, admission results, revisions. No transport. The CDDL schema is `spec/protocol.cddl`. |
-| `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control thread, plan compiler, cost model and admission, DSP worker pool (`exec`), scenes, show store. Block in, block out. No OS audio, no sockets, no async runtime. |
-| `lambda-host` | engine, protocol, `quanta-audio-io`, Tunnel | Clock domain selection, audio backends, Tunnel endpoints, MIDI, OSC, WebSocket server, pairing, storage paths. The async runtime lives here only. |
-| `lambda-ui` | `lambda-model`, `lambda-protocol` | The egui UI. Talks to an engine through an engine link only. |
-| `apps/lambda` | `lambda-ui`, `lambda-host` | Desktop app: UI and engine in one process. |
-| `apps/lambda-engine` | `lambda-host` | Headless engine binary (`lambda-engine`). |
-| `tools/lambda-vectors` | `lambda-dsp` | Renders the DSP reference vectors for the Qubit tests. |
+| `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), scenes, show store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime. |
+| `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `quanta-audio-io`, Tunnel | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, DNS-SD, data directory. The async runtime lives here only. |
+| `lambda-ui` | `lambda-model`, `lambda-protocol`, `lambda-dsp` | The egui operator UI. Talks to an engine through an `EngineLink` only. |
+| `apps/lambda` | `lambda-ui`, `lambda-host`, `lambda-model`, `lambda-protocol`, `tunnel-types`, `tunnel-device` | Desktop app (`lambda`): UI, host and server in one process (section 9). |
+| `apps/lambda-engine` | `lambda-host`, `lambda-engine`, `lambda-model`, `lambda-protocol`, `quanta-audio-io`, `tunnel-types` | Headless engine (package `lambda-engine-bin`, binary `lambda-engine`) (section 9). |
+| `tools/lambda-vectors` | `lambda-dsp` | Renders and checks the DSP reference vectors in `spec/vectors/`. |
 
-External: `quanta-audio-io` (sibling repo; AUHAL on macOS, the JACK API on
-Linux) and Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`, pinned git
-revision).
+External: `quanta-audio-io` (sibling repository, path dependency
+`../quanta-audio-io`; AUHAL on macOS, the JACK API on Linux) and Tunnel
+(`tunnel-host`, `tunnel-device`, `tunnel-types`, a pinned git revision on an SSH
+remote).
 
 ## 2. Build
 
-Build inside the Nix dev shell. It pins Rust 1.95 and provides JACK, ALSA,
-pkg-config and the GUI libraries. On Linux it sets `RUSTFLAGS` to select the
-shell's libc for linking ALSA, so no manual linker workaround is needed:
+Build inside the Nix dev shell. It pins Rust 1.95 and provides JACK, `jackd`,
+ALSA, pkg-config and the GUI libraries. On Linux it sets `RUSTFLAGS` to select
+the shell's libc for linking ALSA, so no manual linker workaround is needed:
 
 ```sh
 nix develop -c cargo test --workspace
 nix develop -c cargo clippy --workspace --all-targets
+nix develop -c cargo fmt --all --check
 ```
+
+Tests that need `jackd`, the ALSA sequencer or multicast are `#[ignore]`.
+Run them with `-- --include-ignored`. The README lists them.
 
 The workspace forbids `unsafe` code. A crate that needs FFI (only
 `quanta-audio-io`) allows it in one module, and each `unsafe` block states
-why it is sound.
+why it is sound. Clippy runs with `all` and `pedantic` at warning level, and
+the workspace keeps zero warnings.
 
 ## 3. Units and numbers
 
@@ -74,13 +90,18 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - Latency is constant. The compiler delays each path so that every bus
   receives its sources aligned, and every output plays at the declared
   latency: one block plus the longest compensated path to any output. FX
-  latency is compensated; a bypassed insert keeps its latency. An operator's
+  latency is compensated; a bypassed insert keeps its latency. Both the FX
+  and delayed dry path run on every block; bypass selects the dry output
+  without freezing or resetting either history. An operator's
   alignment delay is a deliberate offset: it is not compensated, it is not
   part of the declared latency, and changing it does not recompile.
 - The compiler turns the model into a plan of **task layers**. Layer 0 holds
-  channel batches (8 channels per task). Then there is one layer per bus
-  depth: buses fed only by channels, then buses fed by those buses. The last
-  layer has the cue bus and the output patch, as separate parallel tasks.
+  channel batches (`BATCH_CHANNELS`, 8 channels per task). Then there is one
+  layer per bus depth: buses fed only by channels, then buses fed by those
+  buses. The last layer holds parallel tasks: the cue bus task (only if an
+  output plays the cue bus) and the output tasks (`OUTPUT_BATCH`, up to 8
+  output patch entries per task). After the pool run, the lead builds the
+  output block in output patch order (`Plan::output`).
 - Workers claim tasks in a layer with one atomic counter. A barrier ends each
   layer: a worker spins at a wait, then also yields its core
   (`SPINS_BEFORE_YIELD`), so a pool with more workers than free cores does
@@ -90,11 +111,11 @@ call. They match Tunnel `docs/architecture.md` section 10.
   any `Program` (layer sizes, worker count, `run(task)`). `Pool::install`
   swaps the program between blocks and gives the old one back to be freed
   off the real-time path.
-- The host gives the lead thread real-time priority at or above the helpers
+- The host runs the lead thread at the same real-time level as the helpers
   (`exec::promote`). `WorkerHooks` runs host code on each helper thread at
   start (for example to join a macOS audio workgroup) and around each block.
 - A panic in a task breaks the pool: the lead panics at once and at every
-  later block. The host treats that as an engine fault.
+  later block. The host treats that as a DSP fault (section 8.4).
 - A task writes only buffers that it owns. A bus task gathers its own sources
   from the tap buffers of earlier layers, in a fixed order. So the output is
   bit-identical for any worker count.
@@ -104,12 +125,16 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - Admission: for each layer with total cost T, largest task M and w
   workers, the bound is T/w + (1 − 1/w)·M plus one barrier (the
   list-scheduling bound, so it is safe). The sum of the bounds must be at
-  most 70% of a block period. Costs come from a calibration of this machine
-  at the show's rate and block size; the host calibrates at first start and
-  stores the table. A live production clock never uses the built-in estimate.
-  Clockless sessions use a zero-cost model and enforce structural caps only.
-  When the clock opens, admission checks the measured budget; a stored show
-  that does not fit plays silence and the host reports its reasons.
+  most the configured budget of a block period (70% by default,
+  `BudgetPercent::DEFAULT`). Admission uses the
+  fewest workers that fit. Costs come from a calibration of this machine at
+  the clock's rate, block size and pool size; the host measures a table at
+  the first clock start with that format and stores it (section 8.3). A live
+  clock uses the built-in estimate only with `Calibration::Never`, which is
+  for tests. Clockless sessions use a zero-cost model and enforce structural
+  caps only. When the clock opens, admission checks the measured budget; a
+  stored show that does not fit plays silence and the host reports its
+  reasons.
 
 ## 6. Identity and persistence
 
@@ -118,7 +143,11 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - The show document and every protocol message are CBOR (`minicbor`, integer
   map keys, deterministic encoding). `spec/protocol.cddl` is the schema.
 - The engine owns the running show and autosaves it atomically (temp file,
-  fsync, rename), debounced to 1 s after a commit.
+  fsync, rename, fsync of the directory) on its storage thread, 1 s
+  (`AUTOSAVE_DELAY`) after the first commit that is not yet saved. Stopping
+  an engine flushes the show.
+- Every other file in the data directory (section 8.6) is also written
+  atomically.
 
 ## 7. Tests
 
@@ -127,29 +156,262 @@ real-time rule, or a bug that it stops from returning. Prefer a few precise
 tests (frequency response at named points, static curves, time constants,
 latency, determinism) to many shallow ones.
 
-## 8. Host lifecycle
+Tests never touch the user's audio server, MIDI devices or network:
 
-The show selects a local device or Tunnel clock. The host checks the clock about
-once a second and restarts the engine when its format changes or the clock fails.
-Each session has a new run ID. Clients receive a new hello and must subscribe again.
-During a device outage the clockless plan keeps the last live format, if known.
-Session drop flushes the show, stops the runtime and joins the DSP lead and helpers.
+- JACK tests start a private `jackd` with the dummy driver and a unique
+  server name, in a child test process that gets `JACK_DEFAULT_SERVER`
+  (the workspace cannot set the variable without `unsafe`). jack2 has only
+  8 server registry slots, so a test stops its `jackd` with SIGTERM and
+  waits for it. It never uses SIGKILL.
+- The ALSA test uses a virtual sequencer port. It skips with a message when
+  `/dev/snd/seq` cannot be opened.
+- Host unit tests that start a host without JACK run in a child process
+  with a JACK server name that does not exist, so they never connect to the
+  user's server.
+- The Tunnel test runs a simulated Tunnel system in virtual time, routing all
+  128 inputs and outputs at 96 kHz.
+- WebSocket tests listen on loopback with DNS-SD disabled. The ignored DNS-SD
+  test alone advertises on network interfaces; run it only on a test network.
+- `lambda-vectors` tests compare the committed reference files with fresh
+  renders. A kernel change must regenerate them.
 
-Tunnel is disabled until host settings contain explicit IPv4 interfaces for paths
-A and optionally B (`lambda-engine serve --tunnel-interface IPv4/PREFIX`). One
-Tunnel device lasts across engine sessions. The clock waits for adoption and cycles,
-then uses the reported rate and cycle block size. A changed plan restarts the
-session, and a full engine-attachment ring retries at a later clock check.
-`Host::tunnel_control` supplies route control for the desktop Network screen.
-On Linux the adapter publishes its thread ID once with a nonblocking `gettid`;
-the control thread reads its SCHED_FIFO priority from procfs. Unknown or normal
-priority leaves DSP workers at normal priority. A known priority uses a lower
-level, never the same level. Local macOS sessions share an owned workgroup;
-helper guards borrow it and release membership before the workgroup is dropped.
-macOS Tunnel scheduling and native hardware I/O still need target validation.
+## 8. Host
 
-Calibration writes are part of startup: a write failure is reported, not hidden.
-Settings contain the stable engine ID and name, control port, MIDI input names and
-Tunnel interfaces. Version 1 settings migrate without changing the engine ID.
-`lambda-engine midi` lists input names; `serve --midi-input NAME` selects them.
-The host starts MIDI and follows the show's OSC settings on its control thread.
+`lambda_host::Host` runs one engine at a time with its clock, its control
+loop and its inputs. Both applications use it (section 9).
+
+### 8.1 Threads
+
+| Thread | Priority | Work |
+| --- | --- | --- |
+| `lambda-control` | normal | The control loop (section 8.2). Owns `EngineControl`, the client inbox, the clock, the MIDI and OSC inputs. |
+| `lambda-lead` | real-time, at the helpers' level | `Lead::run`: the DSP lead worker. Joins the device workgroup, if there is one. |
+| `lambda-dsp-N` | real-time | The pool helpers. Joins the device workgroup through `WorkerHooks`. |
+| clock I/O thread | set by the backend | The JACK process thread, the AUHAL callback or the Tunnel network thread. Runs the engine's `IoSide`. |
+| `lambda-storage` | normal | Autosave writes. |
+| `lambda-calibrate` | at the helpers' level | Measures a cost table, then ends. |
+| `lambda-midi`, `lambda-osc` | normal | The input workers. Each is a hub client. |
+| `lambda-websocket` | normal | The server's single-thread Tokio runtime (section 8.7). |
+
+The pool size defaults to the performance-core count less one on macOS
+(`hw.perflevel0.physicalcpu`, or `hw.physicalcpu` on Intel), and the available
+CPU count less one on Linux, at least one, counting the lead. If the macOS
+query fails, it falls back to the available CPU count. The persisted
+`workers` setting overrides this default. Admission picks the fewest workers
+that fit, within the persisted `budget_percent` setting (70% by default).
+Both applications accept `--workers N` and `--budget PERCENT`.
+
+DSP priority comes from the clock (`ClockInfo::worker_realtime`):
+
+- Linux: one `SCHED_FIFO` level below the I/O thread, at most 98 for JACK
+  and at most 69 for Tunnel, below its precise socket readers (level 70 in
+  the pinned Tunnel backend). If the I/O
+  thread is not real-time, or its level is unknown, the DSP threads run at
+  normal priority. JACK reports its level. For Tunnel, the network thread
+  publishes its thread ID once with a nonblocking `gettid`, and the control
+  thread reads its level from procfs.
+- macOS: level 70 (`DEFAULT_WORKER_LEVEL`) and the device's audio
+  workgroup, which the DSP threads share for their whole life. Tunnel has no
+  workgroup yet. Creating an AudioWorkInterval for Tunnel is deferred to the
+  macOS P7 integration; its network runtime has not run on macOS yet.
+
+On Linux, without `RLIMIT_RTPRIO` or `CAP_SYS_NICE`, the OS refuses the
+promotion and the DSP threads run at normal priority. `HostStatus::lead` and
+`HostStatus::helpers` report the priority that each thread got.
+
+### 8.2 Control loop and client hub
+
+Every client reaches the engine through the hub (`clients::Hub`). The
+desktop UI, each WebSocket session, the MIDI worker and the OSC worker each
+hold one `ClientHandle`. The control loop owns the `Inbox`.
+
+- A local handle has an unbounded queue. A WebSocket session has a bounded
+  backlog of 128 messages; when it fills, the hub detaches the client and
+  the control thread does not block.
+- The loop answers each request, then sends the ordered `out` list. It calls
+  `EngineControl::tick` every 5 ms (`host::TICK`) and checks the session
+  every second (`CHECK_INTERVAL`). Each check also follows the show's OSC
+  settings and, every 2 s (`RECONNECT_INTERVAL`), reconnects MIDI.
+- A request from a client without an accepted hello gets
+  `Refused(Unauthorized)`. The transport authenticates a client before it
+  forwards the hello; in-process clients need no token.
+- While no engine runs, client messages wait in the inbox. The next session
+  answers them.
+
+### 8.3 Clocks and sessions
+
+One engine run is a **session**. The show's `ClockSource` selects the clock:
+a local device by its stable name (a CoreAudio UID, or a JACK server name),
+or Tunnel. The host opens the clock, reads its format (rate, block size, I/O
+channels), loads or measures the cost model, starts the engine, starts the
+lead thread and then gives the engine's `IoSide` to the clock.
+
+- A device clock asks for the show's rate and 64 frames, with all device
+  channels up to 64 in each direction, connected to the physical ports.
+  JACK owns its rate and buffer size; if the device runs at another
+  supported rate, the clock opens at that rate.
+- A clock at another rate than the show is refused with
+  `ClockError::RateMismatch`. The host never changes a device or Tunnel
+  rate. An empty show (no channel and no bus) takes the clock's rate instead.
+- If the clock does not open, the session runs **clockless** at the show's
+  rate, with the last live block size and I/O channels (or 64 frames and 64
+  channels each way). Clients can still edit the show. Admission checks
+  structural caps only. `HostStatus::clock` is `Waiting` with the reason,
+  and the host tries the clock again at every check. The parked lead still
+  installs plans and applies parameters: control hand-offs wake it without
+  an audio callback, and returned plans are freed on the control thread.
+- Cost tables are stored per rate, block size and pool size. With
+  `Calibration::IfMissing` (the default) the host measures one at a clock
+  start that has no table and stores it before the engine starts. A write
+  failure stops the start; it is not hidden.
+
+The host stops the session and starts a new one with the current show when:
+
+- the clock fails, or the device changes its block size;
+- the show selects another clock source;
+- a transaction or show load changes the show rate. The engine commits the
+  show without a new plan, and `EngineControl::restart` returns
+  `Restart::Rate`. The old plan runs until the restart. The new session needs
+  a clock at the new rate; until one exists, it runs clockless and reports
+  `RateMismatch`. The host does not restart again for the same mismatch;
+- a clockless session finds that its clock opens;
+- the operator calls `Host::restart`.
+
+Every session has a new run ID. The host sends each client with an accepted
+hello a new `EngineHello` and `Capabilities`. Clients must subscribe again.
+Stopping a session flushes the show, stops the runtime, joins the lead and
+the helpers, and then drops the clock.
+
+### 8.4 DSP faults
+
+A panic in a DSP task stops the lead (section 5). At the next check the host
+stops the session and keeps the engine down:
+
+- The first fault waits 1 s (`FAULT_BACKOFF`). Each later fault doubles the
+  wait, up to 30 s (`FAULT_BACKOFF_MAX`). A fault more than 1 minute
+  (`FAULT_WINDOW`) after the last one waits 1 s again.
+- After 3 faults (`FAULT_LIMIT`) within 1 minute, the engine stays down.
+- `HostStatus::fault` is `HostError::DspFault { retry }` during a wait and
+  `HostError::DspHalted` when the engine stays down.
+- `Host::restart` clears the fault record and starts a new session.
+
+A session that does not start (for example, a calibration write failure)
+also sets `HostStatus::fault`; the host tries again at the next check.
+
+The protocol has no host-status message. Remote clients see no fault; they
+see only that the engine does not answer until the next hello. The desktop
+shows the fault as the "Local engine" notice, and `lambda-engine serve`
+prints it.
+
+### 8.5 Tunnel, MIDI and OSC
+
+**Tunnel.** Tunnel is off until the host settings contain an explicit IPv4
+interface for path A, and optionally path B
+(`lambda-engine serve --tunnel-interface IPv4[/PREFIX]`). The first session
+that selects the Tunnel clock starts one Tunnel device (`TunnelIo`) for the
+life of the host. It has two fixed endpoints, "Lambda inputs" and "Lambda
+outputs", of 128 channels each; their IDs are kept in `tunnel/endpoints`.
+
+- The Tunnel network thread is the clock. One Tunnel cycle (12 or 24 frames)
+  is one engine block. The clock opens only after adoption and when cycles
+  run (`ClockError::TunnelWaiting`).
+- A change of the system rate or cycle size fails the clock, and the host
+  starts a new session. If the network thread has not taken the earlier
+  engine's `IoSide` (`TunnelBusy`), the host retries at a later check.
+- `Host::tunnel_control` gives the desktop Network screen a route control
+  that acts as this device.
+
+**MIDI.** The settings name the MIDI inputs by exact port name. The host
+starts one MIDI worker for them, and every 2 s `MidiInputs::reconnect` opens
+inputs that appeared and closes inputs that are gone or not unique. A
+re-plugged device (new port ID) is opened again. A missing input shows as
+`InputStatus::Failed(MissingPort)` while the host retries. The show's MIDI
+map turns messages into parameter sets, mute toggles and scene recalls.
+
+The inputs also feed a learn queue of at most 64 messages
+(`LEARN_CAPACITY`). `Host::midi_events` takes the messages that came since
+the last call; newer messages are dropped while the queue is full.
+`MidiEvent::pattern` gives the MIDI map pattern of a message. The protocol
+has no MIDI message, so MIDI learn works only for a UI in the same process
+as the host.
+
+**OSC.** The show's `OscSettings` turn the UDP listener on or off and set
+its port. The host restarts the listener when the settings change.
+See [osc.md](osc.md).
+
+The MIDI and OSC workers are ordinary hub clients: each sends a hello,
+subscribes to a show snapshot and follows deltas. They stop before the
+engine stops.
+
+### 8.6 Data directory
+
+`DataDir::Default` is `LAMBDA_DATA_DIR` if it is set, else the platform data
+directory for Quanta Systems / Lambda (from the `directories` crate:
+`~/.local/share/lambda` on Linux,
+`~/Library/Application Support/uk.co.Quanta-Systems.Lambda` on macOS).
+`Paths::open` creates every directory.
+
+| Path | Contents | Writer |
+| --- | --- | --- |
+| `settings` | Host settings, CBOR, version 3 | `Settings` |
+| `shows/running.show` | The running show | autosave |
+| `shows/shows/<show-id>.show` | The show library | `ShowStore` |
+| `calibration/<rate>-<block>-<workers>.cbor` | Measured cost tables. A table from another machine is ignored. | host |
+| `tls/identity.der` | The server certificate and private key | server |
+| `clients/<sha256-token-hex>.token` | Hashed client tokens | server |
+| `remote-clients/<sha256-address-hex>/` | The desktop's remote engines: saved address, token and certificate pin | desktop |
+| `tunnel/` | Tunnel device state and the `endpoints` ID file | Tunnel |
+
+The settings hold the stable engine ID (made at first start), the engine
+name, the control port (default 5190), the MIDI input names and the Tunnel
+interfaces, the optional worker pool size and admission budget. Version 1
+and 2 settings migrate without a change of engine ID.
+
+Two engines on one machine need separate data directories and separate
+ports.
+
+### 8.7 Server and pairing
+
+`server::Server` listens on all IPv4 interfaces on the settings port. It
+uses TLS with a self-signed certificate and binary WebSocket messages, each
+one CBOR item. A new client pairs once with a six-digit code that the
+engine operator reads; after that it uses a stored bearer token and pins
+the certificate. The server advertises `_lambda._tcp.local.` over DNS-SD.
+Each authenticated session is one hub client. The server does not touch
+audio. [remote-control.md](remote-control.md) is the full contract.
+
+## 9. Applications
+
+**Desktop (`apps/lambda`).** One process runs the `Host`, the `Server` and
+the UI. With no `--remote`, the UI uses an in-process link to the local
+host. The Connect screen opens remote links (`RemoteLink`) on a background
+thread, lists saved and discovered engines, and keeps "Use this machine"
+for the local engine. The desktop shows pairing prompts from its own server
+in a modal, with the code and a Reset pairing action. It shows host faults,
+clock waits, unadmitted shows, a stopped server and input failures as
+notices. When Tunnel interfaces are set, it attaches the Network screen once
+`Host::tunnel_control` succeeds.
+
+**Headless (`apps/lambda-engine`, binary `lambda-engine`).**
+
+- `serve` runs the `Host` and the `Server` until Ctrl-C or SIGTERM. It
+  prints each new pairing code once, only when stdout is a terminal. New
+  pairing is disabled otherwise; saved tokens still work. It
+  prints each DSP fault once and keeps running; it exits on `DspHalted`, on
+  a start failure, or when the server stops.
+- `calibrate` starts the host with `Calibration::Always` and stores a new
+  table for the show's clock format.
+- `devices` lists audio devices; `midi` lists MIDI input names.
+- `render` runs a show file through the offline engine (`lambda_engine::offline`)
+  from an input WAV to a 32-bit float WAV, with 64-frame blocks.
+
+## 10. Recorded plan choices and deferred work
+
+- There is no channel direct output in v1. Output sources are buses and cue.
+- Channel alignment is 0 to 10 ms. Reverb is the eight-line FDN in
+  `spec/dsp/reverb.md`; delay is the manual/tempo-sync stereo delay in
+  `spec/dsp/delay.md`. Tap tempo and incoming MIDI clock are not implemented.
+- Unsupported FX are rejected by admission, not loaded as placeholders.
+  A new nested wire-enum value requires a protocol major version.
+- `quanta-audio-io` is still a sibling path dependency. Pinning its published
+  git revision is a distribution task; Tunnel already has a pinned revision.

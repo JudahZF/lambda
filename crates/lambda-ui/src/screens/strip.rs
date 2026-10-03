@@ -80,7 +80,7 @@ pub struct StripView<'a> {
     pub pan: f32,
     /// The solo state.
     pub solo: Solo,
-    /// The detail line, for example `mono  A` or `Aux  stereo`.
+    /// The detail line before a channel's source: `mono` or `stereo`.
     pub detail: &'static str,
     /// A channel's active source.
     pub source: Option<SourceSide>,
@@ -116,7 +116,7 @@ impl<'a> StripView<'a> {
             fader_db: bus.fader_db,
             pan: bus.pan,
             solo: bus.solo,
-            detail: bus.preset.default_name(),
+            detail: width_name(bus.width),
             source: None,
         }
     }
@@ -269,7 +269,8 @@ fn header(ui: &Ui, cx: &mut Cx<'_>, id: Id, rect: Rect, view: &StripView<'_>, in
     }
 }
 
-/// The detail line, with `REJ` when the latest rejection names the strip.
+/// The detail line: the width and a channel's active source, with `REJ`
+/// at the right when the latest rejection names the strip.
 fn detail_line(ui: &mut Ui, cx: &Cx<'_>, show: &Show, view: &StripView<'_>) {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), LINE), Sense::hover());
@@ -278,21 +279,21 @@ fn detail_line(ui: &mut Ui, cx: &Cx<'_>, show: &Show, view: &StripView<'_>) {
         Some(SourceSide::B) => "  B",
         None => "",
     };
-    let text = match view.strip {
-        StripRef::Channel(_) => format!("{}{source}", view.detail),
-        StripRef::Bus(_) => format!("{}  {}", view.detail, width_name(view.width)),
-    };
+    let rejected = cx
+        .mirror
+        .rejection()
+        .is_some_and(|rejection| rejection.strips(show).contains(&view.strip));
+    let reserved = if rejected { 28.0 } else { 0.0 };
     paint_text(
         ui,
         rect.left_center(),
         Align2::LEFT_CENTER,
-        text,
+        format!("{}{source}", view.detail),
         Role::Body,
         Token::Dim,
-        rect.width() - 28.0,
+        rect.width() - reserved,
     );
-    let rejection = cx.mirror.rejection();
-    if rejection.is_some_and(|rejection| rejection.strips(show).contains(&view.strip)) {
+    if rejected {
         paint_text(
             ui,
             rect.right_center(),

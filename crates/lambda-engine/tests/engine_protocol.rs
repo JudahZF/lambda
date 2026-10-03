@@ -387,6 +387,14 @@ fn clients_rebuild_the_show_from_snapshot_deltas_and_since_revision() {
         link.assert_in_sync(who);
     }
     desk_session(&mut link, vocal, main);
+    link.commit(
+        Some(TABLET),
+        Request::Set(vec![ParamSet {
+            target: ParamRef::Channel(vocal, ChannelParam::Fader),
+            value: ParamValue::Number(-7.0),
+            ramp: None,
+        }]),
+    );
     for who in [DESK, TABLET] {
         link.assert_in_sync(who);
     }

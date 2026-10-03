@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use lambda_host::server::{Server, ServerConfig};
 use lambda_host::{Calibration, DataDir, Host, HostConfig, Paths, Settings};
-use lambda_host::{ClockStatus, CostSource, InputStatus};
+use lambda_host::{ClockStatus, CostSource, HostError, InputStatus};
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -77,7 +77,9 @@ fn run(command: cli::Command) -> Result<()> {
 
 fn serve(options: cli::Serve) -> Result<()> {
     // Explicit settings options persist, so the hello and listener agree next run.
-    if options.port.is_some()
+    if options.workers.is_some()
+        || options.budget.is_some()
+        || options.port.is_some()
         || options.name.is_some()
         || !options.midi_inputs.is_empty()
         || !options.tunnel_interfaces.is_empty()
@@ -99,6 +101,11 @@ fn serve(options: cli::Serve) -> Result<()> {
                 b: options.tunnel_interfaces.get(1).copied(),
             });
         }
+        settings.workers = options.workers.or(settings.workers);
+        settings.budget_percent = options
+            .budget
+            .and_then(lambda_engine::cost::BudgetPercent::new)
+            .or(settings.budget_percent);
         settings.save(&paths)?;
     }
     let stopped = Arc::new(AtomicBool::new(false));
@@ -111,6 +118,9 @@ fn serve(options: cli::Serve) -> Result<()> {
     let mut server = Server::start(
         host.hub(),
         ServerConfig {
+            bind: std::net::Ipv4Addr::UNSPECIFIED,
+            advertise: true,
+            pairing: std::io::stdout().is_terminal(),
             data_dir: host.paths().root().to_owned(),
             port: host.settings().port,
             engine_name: host.settings().name.clone(),
@@ -127,7 +137,7 @@ fn serve(options: cli::Serve) -> Result<()> {
         eprintln!("Audio is waiting: {error}. Control remains available.");
     }
     if let InputStatus::Failed(error) = status.midi {
-        eprintln!("MIDI input did not start: {error}.");
+        eprintln!("MIDI input: {error}. Missing inputs are tried again every 2 s.");
     }
     if let InputStatus::Failed(error) = status.osc {
         eprintln!("OSC input did not start: {error}.");
@@ -135,6 +145,7 @@ fn serve(options: cli::Serve) -> Result<()> {
     let terminal = std::io::stdout().is_terminal();
     let mut shown_code = None;
     let mut unadmitted = None;
+    let mut backoff = None;
     while !stopped.load(Ordering::Relaxed) {
         if let Some(prompt) = server.recv_pairing_timeout(Duration::from_millis(100))
             && shown_code != Some(prompt.code)
@@ -147,10 +158,6 @@ fn serve(options: cli::Serve) -> Result<()> {
                     prompt.code,
                     prompt.valid_for.as_secs()
                 );
-            } else {
-                eprintln!(
-                    "Pairing requested. Read the code in the desktop engine window, or restart lambda-engine serve in an interactive terminal. Codes are not written to logs."
-                );
             }
         }
         let status = host.status();
@@ -160,15 +167,38 @@ fn serve(options: cli::Serve) -> Result<()> {
             }
             unadmitted = status.unadmitted;
         }
-        if let Some(error) = status.fault {
-            return Err(format!("the engine stopped: {error}").into());
-        }
+        report_fault(status.fault, &mut backoff)?;
         if !server.is_running() {
             return Err("the remote-control server stopped".into());
         }
     }
     server.stop()?;
     host.shutdown();
+    Ok(())
+}
+
+/// Reports each DSP fault that the host restarts after a backoff, once.
+///
+/// # Errors
+///
+/// Any other fault: the engine stays down.
+fn report_fault(
+    fault: Option<Arc<HostError>>,
+    reported: &mut Option<Arc<HostError>>,
+) -> Result<()> {
+    let Some(error) = fault else {
+        return Ok(());
+    };
+    if !matches!(*error, HostError::DspFault { .. }) {
+        return Err(format!("the engine stopped: {error}").into());
+    }
+    if !reported
+        .as_ref()
+        .is_some_and(|old| Arc::ptr_eq(old, &error))
+    {
+        eprintln!("The engine stopped: {error}.");
+        *reported = Some(error);
+    }
     Ok(())
 }
 

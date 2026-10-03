@@ -1,11 +1,14 @@
 //! MIDI inputs through `CoreMIDI` or ALSA. Parsing and map matching are pure.
 //! Each input set has one attached engine client and follows show deltas.
+//! Ports come and go: [`MidiInputs::reconnect`] opens named inputs that
+//! appeared and closes inputs that are gone. A learn queue receives every
+//! supported message, for MIDI learn in the UI.
 
 pub(crate) mod client;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -14,7 +17,7 @@ use lambda_model::{
     ParamValue, Show, StripRef, U7,
 };
 use lambda_protocol::{Request, SceneRequest};
-use midir::{MidiInput, MidiInputConnection};
+use midir::{MidiInput, MidiInputConnection, MidiInputPort};
 
 use crate::clients::Hub;
 use client::ControlLink;
@@ -23,6 +26,12 @@ pub use client::ControlError;
 
 const POLL: Duration = Duration::from_millis(5);
 const QUEUE_CAPACITY: usize = 1024;
+
+/// How often the host calls [`MidiInputs::reconnect`].
+pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The capacity of a learn queue. When it is full, new messages are dropped.
+pub const LEARN_CAPACITY: usize = 64;
 
 /// One supported, complete MIDI channel message. Channels use 0 to 15.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +61,33 @@ pub enum MidiEvent {
         /// The program number.
         program: U7,
     },
+}
+
+impl MidiEvent {
+    /// The MIDI map pattern that matches this message.
+    pub fn pattern(self) -> MidiPattern {
+        let (channel, message) = match self {
+            Self::ControlChange {
+                channel,
+                controller,
+                ..
+            } => (channel, MidiMessage::ControlChange(controller)),
+            Self::Note { channel, note, .. } => (channel, MidiMessage::Note(note)),
+            Self::ProgramChange { channel, program } => {
+                (channel, MidiMessage::ProgramChange(program))
+            }
+        };
+        MidiPattern { channel, message }
+    }
+
+    /// The data value: the controller value, the velocity or the program.
+    pub fn value(self) -> U7 {
+        match self {
+            Self::ControlChange { value, .. } => value,
+            Self::Note { velocity, .. } => velocity,
+            Self::ProgramChange { program, .. } => program,
+        }
+    }
 }
 
 /// Parses a complete message from midir. Unsupported or malformed messages
@@ -88,40 +124,13 @@ pub fn parse(bytes: &[u8]) -> Option<MidiEvent> {
 /// Matches the first binding and makes an engine request from the current show.
 /// Releases do not trigger toggles or recalls. Invalid targets return `None`.
 pub fn request(show: &Show, event: MidiEvent) -> Option<Request> {
-    let (pattern, data, triggered) = match event {
-        MidiEvent::ControlChange {
-            channel,
-            controller,
-            value,
-        } => (
-            MidiPattern {
-                channel,
-                message: MidiMessage::ControlChange(controller),
-            },
-            value,
-            value.get() >= 64,
-        ),
-        MidiEvent::Note {
-            channel,
-            note,
-            velocity,
-        } => (
-            MidiPattern {
-                channel,
-                message: MidiMessage::Note(note),
-            },
-            velocity,
-            velocity.get() > 0,
-        ),
-        MidiEvent::ProgramChange { channel, program } => (
-            MidiPattern {
-                channel,
-                message: MidiMessage::ProgramChange(program),
-            },
-            program,
-            true,
-        ),
+    let data = event.value();
+    let triggered = match event {
+        MidiEvent::ControlChange { value, .. } => value.get() >= 64,
+        MidiEvent::Note { velocity, .. } => velocity.get() > 0,
+        MidiEvent::ProgramChange { .. } => true,
     };
+    let pattern = event.pattern();
     let action = show
         .midi
         .0
@@ -189,16 +198,11 @@ pub enum MidiError {
 ///
 /// The MIDI backend or a port's name is not available.
 pub fn input_ports() -> Result<Vec<String>, MidiError> {
-    let input =
-        MidiInput::new("Lambda inputs").map_err(|error| MidiError::Backend(error.to_string()))?;
+    let input = MidiInput::new("Lambda inputs").map_err(backend)?;
     input
         .ports()
         .iter()
-        .map(|port| {
-            input
-                .port_name(port)
-                .map_err(|error| MidiError::Backend(error.to_string()))
-        })
+        .map(|port| input.port_name(port).map_err(backend))
         .collect()
 }
 
@@ -226,69 +230,48 @@ struct Counters {
     rejected: Arc<AtomicU64>,
 }
 
+/// One named input and its open port, if any.
+struct Input {
+    name: String,
+    /// The port ID and its connection.
+    open: Option<(String, MidiInputConnection<()>)>,
+}
+
 /// Owns the configured input connections and one non-real-time worker.
 /// Dropping it closes only its own ports and joins its worker.
 pub struct MidiInputs {
-    connections: Vec<MidiInputConnection<()>>,
+    inputs: Vec<Input>,
+    events: SyncSender<MidiEvent>,
+    learn: Option<SyncSender<MidiEvent>>,
     stop: Arc<AtomicBool>,
     counters: Arc<Counters>,
     worker: Option<JoinHandle<Result<(), MidiError>>>,
 }
 
 impl MidiInputs {
-    /// Opens exact input names from host settings. An empty list opens nothing.
-    /// The attached client starts with hello and subscribes to the running show.
+    /// Starts the worker for the exact input names from the host settings.
+    /// It opens no port: call [`MidiInputs::reconnect`]. An empty list
+    /// starts nothing. The attached client starts with hello and subscribes
+    /// to the running show. Each supported message also goes to `learn`, if
+    /// given, without waiting; a full queue drops it.
     ///
     /// # Errors
     ///
-    /// A name is missing or ambiguous, the backend fails, or the worker cannot start.
-    pub fn start(names: &[String], hub: &Hub) -> Result<Self, MidiError> {
-        let (send, events) = mpsc::sync_channel(QUEUE_CAPACITY);
-        let counters = Arc::new(Counters::default());
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut connections = Vec::with_capacity(names.len());
+    /// A name occurs twice, or the worker cannot start.
+    pub fn start(
+        names: &[String],
+        hub: &Hub,
+        learn: Option<SyncSender<MidiEvent>>,
+    ) -> Result<Self, MidiError> {
         for (index, name) in names.iter().enumerate() {
             if names[..index].contains(name) {
                 return Err(MidiError::AmbiguousPort(name.clone()));
             }
-            let input = MidiInput::new("Lambda input")
-                .map_err(|error| MidiError::Backend(error.to_string()))?;
-            let mut matched = None;
-            for port in input.ports() {
-                let port_name = input
-                    .port_name(&port)
-                    .map_err(|error| MidiError::Backend(error.to_string()))?;
-                if &port_name == name {
-                    if matched.is_some() {
-                        return Err(MidiError::AmbiguousPort(name.clone()));
-                    }
-                    matched = Some(port);
-                }
-            }
-            let port = matched.ok_or_else(|| MidiError::MissingPort(name.clone()))?;
-            let send = send.clone();
-            let counters = Arc::clone(&counters);
-            let connection = input
-                .connect(
-                    &port,
-                    "Lambda MIDI",
-                    move |_, bytes, ()| {
-                        counters.received.fetch_add(1, Ordering::Relaxed);
-                        if let Some(event) = parse(bytes) {
-                            if send.try_send(event).is_err() {
-                                counters.dropped.fetch_add(1, Ordering::Relaxed);
-                            }
-                        } else {
-                            counters.ignored.fetch_add(1, Ordering::Relaxed);
-                        }
-                    },
-                    (),
-                )
-                .map_err(|error| MidiError::Backend(error.to_string()))?;
-            connections.push(connection);
         }
-        drop(send);
-        let worker = if connections.is_empty() {
+        let (send, events) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let counters = Arc::new(Counters::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = if names.is_empty() {
             None
         } else {
             let link = ControlLink::new(hub, Arc::clone(&counters.rejected))?;
@@ -302,11 +285,68 @@ impl MidiInputs {
             )
         };
         Ok(Self {
-            connections,
+            inputs: names
+                .iter()
+                .map(|name| Input {
+                    name: name.clone(),
+                    open: None,
+                })
+                .collect(),
+            events: send,
+            learn,
             stop,
             counters,
             worker,
         })
+    }
+
+    /// Opens each named input that has exactly one port and is not open on
+    /// that port yet, and closes each input whose port is gone or not
+    /// unique. Call it about every [`RECONNECT_INTERVAL`].
+    ///
+    /// # Errors
+    ///
+    /// The backend failed, or an input is missing, not unique or did not
+    /// open. The error names the first such input; the others still open.
+    pub fn reconnect(&mut self) -> Result<(), MidiError> {
+        let listing = MidiInput::new("Lambda inputs").map_err(backend)?;
+        let ports = listing.ports();
+        let names = ports
+            .iter()
+            .map(|port| listing.port_name(port).map_err(backend))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut first_error = None;
+        for input in &mut self.inputs {
+            let mut matches = ports
+                .iter()
+                .zip(&names)
+                .filter(|(_, name)| **name == input.name);
+            let port = match (matches.next(), matches.next()) {
+                (Some((port, _)), None) => port,
+                (found, _) => {
+                    input.open = None;
+                    first_error.get_or_insert(if found.is_some() {
+                        MidiError::AmbiguousPort(input.name.clone())
+                    } else {
+                        MidiError::MissingPort(input.name.clone())
+                    });
+                    continue;
+                }
+            };
+            let id = port.id();
+            if input.open.as_ref().is_some_and(|(open, _)| *open == id) {
+                continue;
+            }
+            // A port with a new ID is a new device: the old connection is dead.
+            input.open = None;
+            match connect(port, &self.events, self.learn.as_ref(), &self.counters) {
+                Ok(connection) => input.open = Some((id, connection)),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Reads the input counters. The fields may cover slightly different instants.
@@ -338,7 +378,7 @@ impl MidiInputs {
 
     fn finish(&mut self) -> Result<(), MidiError> {
         self.stop.store(true, Ordering::Relaxed);
-        self.connections.clear();
+        self.inputs.clear();
         if let Some(worker) = self.worker.take() {
             worker.join().map_err(|_| MidiError::WorkerPanic)??;
         }
@@ -350,6 +390,45 @@ impl Drop for MidiInputs {
     fn drop(&mut self) {
         let _ = self.finish();
     }
+}
+
+fn backend(error: impl std::fmt::Display) -> MidiError {
+    MidiError::Backend(error.to_string())
+}
+
+/// Opens `port`. Its callback counts each message and queues it for the
+/// worker and the learn queue, without waiting.
+fn connect(
+    port: &MidiInputPort,
+    events: &SyncSender<MidiEvent>,
+    learn: Option<&SyncSender<MidiEvent>>,
+    counters: &Arc<Counters>,
+) -> Result<MidiInputConnection<()>, MidiError> {
+    let input = MidiInput::new("Lambda input").map_err(backend)?;
+    let events = events.clone();
+    let learn = learn.cloned();
+    let counters = Arc::clone(counters);
+    input
+        .connect(
+            port,
+            "Lambda MIDI",
+            move |_, bytes, ()| {
+                counters.received.fetch_add(1, Ordering::Relaxed);
+                let Some(event) = parse(bytes) else {
+                    counters.ignored.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                if let Some(learn) = &learn {
+                    // Learn is best effort: nobody may be reading.
+                    let _ = learn.try_send(event);
+                }
+                if events.try_send(event).is_err() {
+                    counters.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            (),
+        )
+        .map_err(backend)
 }
 
 fn run(
@@ -407,20 +486,8 @@ mod tests {
     }
 
     fn bind(show: &mut Show, bytes: &[u8], action: MidiAction) {
-        let event = parse(bytes).unwrap();
-        let (channel, message) = match event {
-            MidiEvent::ControlChange {
-                channel,
-                controller,
-                ..
-            } => (channel, MidiMessage::ControlChange(controller)),
-            MidiEvent::Note { channel, note, .. } => (channel, MidiMessage::Note(note)),
-            MidiEvent::ProgramChange { channel, program } => {
-                (channel, MidiMessage::ProgramChange(program))
-            }
-        };
         show.midi.0.push(MidiBinding {
-            pattern: MidiPattern { channel, message },
+            pattern: parse(bytes).unwrap().pattern(),
             action,
         });
     }

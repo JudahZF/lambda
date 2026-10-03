@@ -1,16 +1,29 @@
 //! The fault lines and the words for notices, reasons and objects.
 
 use egui::{Align2, Pos2, Sense, Ui};
-use lambda_model::{Edit, ObjectRef, Show, StripRef};
+use lambda_model::{
+    BusId, BusParam, ChannelParam, Edit, FxId, FxKind, InsertSlot, IoChannel, ModelError,
+    ObjectRef, ParamRef, SceneId, SendParam, Show, SourceSide, StripRef, TemplateId,
+};
 use lambda_protocol::{Failure, Limit, Reason, RefusalReason};
+use uuid::Uuid;
 
-use crate::app::{Cx, HostNotice, NoticeLevel, Overlay};
+use crate::app::{Cx, HostNotice, NoticeAction, NoticeLevel, Overlay};
+use crate::connect::ConnectError;
 use crate::mirror::{Notice, Rejection};
-use crate::theme::widgets::{action, galley, paint_text};
+use crate::theme::widgets::{action, dim_action, galley, paint_text};
 use crate::theme::{Role, Token, space};
 
+/// A short form of an object ID, for an object with no name here: its
+/// last eight hex digits.
+fn short_id(id: Uuid) -> String {
+    format!("{:08x}", id.as_u128() & 0xffff_ffff)
+}
+
 /// The operator name of an object: from the show, or from the edits that
-/// were to create it.
+/// were to create it. An FX instance is named by its kind and insert
+/// position. An object that neither knows shows as its kind and a short
+/// ID.
 pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> String {
     let strip_name = |strip: StripRef| {
         show.and_then(|show| show.strip(strip).ok())
@@ -26,33 +39,251 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
                     _ => None,
                 })
             })
-            .unwrap_or_else(|| "a removed strip".to_owned())
+            .unwrap_or_else(|| match strip {
+                StripRef::Channel(id) => format!("channel {}", short_id(id.0)),
+                StripRef::Bus(id) => format!("bus {}", short_id(id.0)),
+            })
     };
     match object {
         ObjectRef::Channel(id) => strip_name(StripRef::Channel(id)),
         ObjectRef::Bus(id) => strip_name(StripRef::Bus(id)),
-        ObjectRef::Fx(id) => {
-            let existing = show.and_then(|show| {
-                let kind = show.fx(id).ok()?.kind;
-                Some((kind, show.fx_owner(id)?))
-            });
-            let new = || {
-                edits.iter().find_map(|edit| match edit {
-                    Edit::CreateFx { fx, slot } if fx.id == id => Some((fx.kind, slot.strip)),
-                    _ => None,
-                })
-            };
-            match existing.or_else(new) {
-                Some((kind, strip)) => format!("{} on {}", kind.name(), strip_name(strip)),
-                None => "an FX instance".to_owned(),
-            }
-        }
-        ObjectRef::Scene(id) => show
-            .and_then(|show| show.scene(id).ok())
-            .map_or_else(|| "a scene".to_owned(), |scene| scene.name.clone()),
+        ObjectRef::Fx(id) => match fx_place(show, edits, id) {
+            Some((kind, slot)) => format!(
+                "{} on {} insert {}",
+                kind.name(),
+                strip_name(slot.strip),
+                u16::from(slot.index) + 1
+            ),
+            None => format!("FX {}", short_id(id.0)),
+        },
+        ObjectRef::Scene(id) => show.and_then(|show| show.scene(id).ok()).map_or_else(
+            || format!("scene {}", short_id(id.0)),
+            |scene| scene.name.clone(),
+        ),
         ObjectRef::Template(id) => show
             .and_then(|show| show.templates.iter().find(|t| t.id == id))
-            .map_or_else(|| "a template".to_owned(), |t| t.name.clone()),
+            .map_or_else(
+                || format!("template {}", short_id(id.0)),
+                |t| t.name.clone(),
+            ),
+    }
+}
+
+/// The kind and insert position of an FX instance: from the show, or from
+/// the edits that were to create it.
+fn fx_place(show: Option<&Show>, edits: &[Edit], id: FxId) -> Option<(FxKind, InsertSlot)> {
+    let existing = show.and_then(|show| {
+        let kind = show.fx(id).ok()?.kind;
+        let strip = show.fx_owner(id)?;
+        let inserts = show.strip(strip).ok()?.inserts();
+        let index = inserts.iter().position(|fx| *fx == Some(id))?;
+        let index = u8::try_from(index).ok()?;
+        Some((kind, InsertSlot { strip, index }))
+    });
+    existing.or_else(|| {
+        edits.iter().find_map(|edit| match edit {
+            Edit::CreateFx { fx, slot } if fx.id == id => Some((fx.kind, *slot)),
+            _ => None,
+        })
+    })
+}
+
+/// The operator name of a parameter: `Vox fader`, `Threshold of
+/// Compressor on Vox insert 1`.
+fn param_name(show: Option<&Show>, target: ParamRef) -> String {
+    let name = |object: ObjectRef| object_name(show, &[], object);
+    match target {
+        ParamRef::Channel(id, param) => {
+            let what = match param {
+                ChannelParam::Source => "source",
+                ChannelParam::Trim => "trim",
+                ChannelParam::InvertLeft => "left polarity",
+                ChannelParam::InvertRight => "right polarity",
+                ChannelParam::Align => "alignment",
+                ChannelParam::Mute => "mute",
+                ChannelParam::Fader => "fader",
+                ChannelParam::Pan => "pan",
+            };
+            format!("{} {what}", name(ObjectRef::Channel(id)))
+        }
+        ParamRef::Bus(id, param) => {
+            let what = match param {
+                BusParam::Mute => "mute",
+                BusParam::Fader => "fader",
+                BusParam::Pan => "pan",
+            };
+            format!("{} {what}", name(ObjectRef::Bus(id)))
+        }
+        ParamRef::Send { from, to, param } => {
+            let what = match param {
+                SendParam::Level => "level",
+                SendParam::Pan => "pan",
+                SendParam::Tap => "tap point",
+                SendParam::On => "switch",
+            };
+            format!(
+                "{} send to {} {what}",
+                name(from.into()),
+                name(ObjectRef::Bus(to))
+            )
+        }
+        ParamRef::Fx(id, param) => {
+            let what = show
+                .and_then(|show| show.fx(id).ok())
+                .and_then(|fx| fx.kind.params().iter().find(|desc| desc.id == param))
+                .map_or_else(
+                    || format!("parameter {}", param.0),
+                    |desc| desc.name.to_owned(),
+                );
+            format!("{what} of {}", name(ObjectRef::Fx(id)))
+        }
+        ParamRef::FxBypass(id) => format!("bypass of {}", name(ObjectRef::Fx(id))),
+        ParamRef::Solo(strip) => format!("{} solo", name(strip.into())),
+        ParamRef::CueLevel => "the cue level".to_owned(),
+    }
+}
+
+/// A model error in words, with the operator names of its objects in
+/// place of their IDs.
+#[allow(clippy::too_many_lines, reason = "one arm per model error")]
+pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
+    let name = |object: ObjectRef| object_name(show, &[], object);
+    let strip = |strip: StripRef| name(strip.into());
+    let bus = |id: BusId| name(ObjectRef::Bus(id));
+    let fx = |id: FxId| name(ObjectRef::Fx(id));
+    let scene = |id: SceneId| name(ObjectRef::Scene(id));
+    let template = |id: TemplateId| name(ObjectRef::Template(id));
+    let param = |target: ParamRef| param_name(show, target);
+    let slot = |slot: InsertSlot| {
+        format!(
+            "insert {} on {}",
+            u16::from(slot.index) + 1,
+            strip(slot.strip)
+        )
+    };
+    let io = |channel: IoChannel| u32::from(channel.0) + 1;
+    let text = match error {
+        ModelError::DuplicateId(object) => {
+            format!("Two objects have the ID of {}", name(*object))
+        }
+        ModelError::NotFound(object) => format!("{} does not exist", name(*object)),
+        ModelError::Dangling { from, to } => {
+            format!(
+                "{} refers to {}, which does not exist",
+                name(*from),
+                name(*to)
+            )
+        }
+        ModelError::InsertCount { strip: at, count } => format!(
+            "{} has {count} insert positions. A channel has 4 or 8, a bus 4",
+            strip(*at)
+        ),
+        ModelError::NoSuchSlot(at) => format!("{} does not exist", slot(*at)),
+        ModelError::SlotOccupied(at) => format!("{} is not empty", slot(*at)),
+        ModelError::FxPlacedTwice(id) => {
+            format!("{} is in more than one insert position", fx(*id))
+        }
+        ModelError::FxUnplaced(id) => format!("{} is in no insert position", fx(*id)),
+        ModelError::WidthMismatch { fx: id, strip: at } => {
+            format!("{} does not have the width of {}", fx(*id), strip(*at))
+        }
+        ModelError::NoSuchParam(target) => format!("{} does not exist", param(*target)),
+        ModelError::WrongValueKind(target) => {
+            format!("{} takes another kind of value", param(*target))
+        }
+        ModelError::OutOfRange { target, value } => {
+            format!("{value} is out of range for {}", param(*target))
+        }
+        ModelError::RampNotAllowed(target) => format!("{} cannot ramp", param(*target)),
+        ModelError::NotSceneParam { scene: id, target } => format!(
+            "{} stores {}, which scenes do not store",
+            scene(*id),
+            param(*target)
+        ),
+        ModelError::TemplateParam {
+            template: id,
+            position,
+            param: number,
+        } => {
+            let what = show
+                .and_then(|show| show.templates.iter().find(|t| t.id == *id))
+                .and_then(|t| t.inserts.get(usize::from(*position))?.as_ref())
+                .and_then(|fx| fx.kind.params().iter().find(|desc| desc.id.0 == *number))
+                .map_or_else(
+                    || format!("parameter {number}"),
+                    |desc| desc.name.to_owned(),
+                );
+            format!(
+                "{} insert {}: {what} is unknown or out of range",
+                template(*id),
+                u16::from(*position) + 1
+            )
+        }
+        ModelError::TemplateTooLong {
+            template: id,
+            positions,
+        } => {
+            format!(
+                "{} has {positions} insert positions, too many",
+                template(*id)
+            )
+        }
+        ModelError::BusCycle(buses) => {
+            let names: Vec<String> = buses.iter().map(|id| bus(*id)).collect();
+            format!("Bus sends make a cycle: {}", names.join(" to "))
+        }
+        ModelError::BusFanIn {
+            bus: id,
+            needed,
+            available,
+        } => format!(
+            "{} needs {needed} input connections, its profile has {available}",
+            bus(*id)
+        ),
+        ModelError::DuplicateSend { from, to } => {
+            format!("{} has two sends to {}", strip(*from), bus(*to))
+        }
+        ModelError::DuplicateInputPatch { channel, side } => {
+            let side = match side {
+                SourceSide::A => "A",
+                SourceSide::B => "B",
+            };
+            format!(
+                "{} source {side} is patched twice",
+                name(ObjectRef::Channel(*channel))
+            )
+        }
+        ModelError::OutputConflict(output) => format!("Out {} has two sources", io(*output)),
+        ModelError::IoChannelRange(first) => format!(
+            "The stereo pair at channel {} passes the last I/O channel",
+            io(*first)
+        ),
+        ModelError::DuplicateSceneNumber { scene: id, number } => {
+            format!(
+                "{} has number {number}, which another scene has",
+                scene(*id)
+            )
+        }
+        ModelError::MidiTarget(target) => format!("MIDI cannot set {}", param(*target)),
+        ModelError::Position { index, len } => {
+            format!("Position {index} is past the end of the list ({len})")
+        }
+        ModelError::NoSuchSend { from, to } => {
+            format!("{} has no send to {}", strip(*from), bus(*to))
+        }
+        ModelError::DuplicateSetting { scene: id, target } => {
+            format!("{} stores {} more than once", scene(*id), param(*target))
+        }
+    };
+    capitalized(text)
+}
+
+/// `text` with its first letter in upper case, as a sentence starts.
+fn capitalized(text: String) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
+        _ => text,
     }
 }
 
@@ -103,7 +334,7 @@ impl NoticeText {
     pub fn of(notice: &Notice, show: Option<&Show>) -> Self {
         let (title, message) = match notice {
             Notice::Rejected(rejection) => return Self::rejection(rejection, show),
-            Notice::Invalid(error) => ("Not valid", error.to_string()),
+            Notice::Invalid(error) => ("Not valid", model_error_text(error, show)),
             Notice::Stale => (
                 "Not applied",
                 "Another client changed the show first. Try again.".to_owned(),
@@ -138,31 +369,18 @@ impl NoticeText {
     }
 
     fn rejection(rejection: &Rejection, show: Option<&Show>) -> Self {
-        let reason = |reason: &Reason, shown: Option<usize>| {
-            let names: Vec<String> = reason
-                .objects
-                .iter()
-                .map(|object| object_name(show, &rejection.edits, *object))
-                .collect();
-            if names.is_empty() {
-                reason_text(reason)
-            } else {
-                let shown = shown.unwrap_or(names.len());
-                format!(
-                    "{}. Change {}",
-                    reason_text(reason),
-                    name_list(&names, shown)
-                )
-            }
-        };
+        let edits = &rejection.edits;
         let reasons = &rejection.rejected.reasons;
         Self {
             title: "Not admitted",
             line: reasons
                 .first()
-                .map(|first| reason(first, Some(LINE_NAMES)))
+                .map(|first| named_reason(first, show, edits, LINE_NAMES))
                 .unwrap_or_default(),
-            details: reasons.iter().map(|each| reason(each, None)).collect(),
+            details: reasons
+                .iter()
+                .map(|each| named_reason(each, show, edits, usize::MAX))
+                .collect(),
         }
     }
 
@@ -172,10 +390,45 @@ impl NoticeText {
     }
 }
 
+/// One reason in words with the operator names of its objects: `DSP
+/// budget: …. Change Vox and Bass`. After `shown` names the rest is a
+/// count.
+fn named_reason(reason: &Reason, show: Option<&Show>, edits: &[Edit], shown: usize) -> String {
+    let names: Vec<String> = reason
+        .objects
+        .iter()
+        .map(|object| object_name(show, edits, *object))
+        .collect();
+    if names.is_empty() {
+        reason_text(reason)
+    } else {
+        format!(
+            "{}. Change {}",
+            reason_text(reason),
+            name_list(&names, shown)
+        )
+    }
+}
+
+/// Reasons on one line, for a host notice such as a stored show that the
+/// engine does not admit: the first reason with at most two object names,
+/// then a count of the other reasons. Names come from `show`.
+pub fn reasons_line(reasons: &[Reason], show: Option<&Show>) -> String {
+    let Some(first) = reasons.first() else {
+        return String::new();
+    };
+    let line = named_reason(first, show, &[], LINE_NAMES);
+    match reasons.len() - 1 {
+        0 => line,
+        1 => format!("{line}. 1 more reason"),
+        more => format!("{line}. {more} more reasons"),
+    }
+}
+
 /// Names as a list: `Vox`, `Vox and Bass`, `Vox, Bass and Keys`. After
 /// `shown` names the rest is a count: `Vox, Bass and 10 more`.
 fn name_list(names: &[String], shown: usize) -> String {
-    if names.len() > shown + 1 {
+    if names.len() > shown.saturating_add(1) {
         let (listed, rest) = names.split_at(shown);
         return format!("{} and {} more", listed.join(", "), rest.len());
     }
@@ -253,7 +506,7 @@ pub fn fault_line(ui: &mut Ui, cx: &mut Cx<'_>) -> bool {
                 1 => "1 more reason".to_owned(),
                 more => format!("{more} more reasons"),
             };
-            let response = action(actions, &label, true, false);
+            let response = dim_action(actions, &label);
             if response.clicked() {
                 open = Some(response.rect.left_bottom());
             }
@@ -265,25 +518,89 @@ pub fn fault_line(ui: &mut Ui, cx: &mut Cx<'_>) -> bool {
     dismissed
 }
 
-/// A fault line for a notice of the program around the app.
-pub fn host_line(ui: &mut Ui, notice: &HostNotice) {
+/// A fault line for a notice of the program around the app, with its
+/// action at the right. Returns the action when the operator clicks it.
+pub fn host_line(ui: &mut Ui, notice: &HostNotice) -> Option<NoticeAction> {
     let token = match notice.level {
         NoticeLevel::Fault => Token::Fault,
         NoticeLevel::Warn => Token::Warn,
     };
-    line(ui, notice.title, token, &notice.message, |_| {});
+    let mut clicked = None;
+    line(ui, notice.title, token, &notice.message, |actions| {
+        if let Some(kind) = notice.action
+            && action(actions, kind.label(), true, false).clicked()
+        {
+            clicked = Some(kind);
+        }
+    });
+    clicked
+}
+
+/// The fault line of a closed engine link: why it closed, and that the
+/// controls are off. With `connect`, a Connect action at the right. Returns
+/// true when the operator clicks it.
+pub fn link_line(ui: &mut Ui, failure: Option<ConnectError>, connect: bool) -> bool {
+    let message = match failure {
+        Some(failure) => format!("{} Controls are off.", failure.text()),
+        None => {
+            "The link to the engine is closed. Controls are off until it opens again.".to_owned()
+        }
+    };
+    let mut clicked = false;
+    line(ui, "Link lost", Token::Fault, &message, |actions| {
+        clicked = connect && action(actions, "Connect", true, false).clicked();
+    });
+    clicked
 }
 
 #[cfg(test)]
 mod tests {
     use lambda_model::{
-        Channel, ChannelId, ClockSource, InsertCount, ObjectRef, SampleRate, Show, ShowId, Width,
+        BusId, Channel, ChannelId, ClockSource, FxId, FxInstance, FxKind, InsertCount, ModelError,
+        ObjectRef, ParamRef, SampleRate, Show, ShowId, Width,
     };
     use lambda_protocol::{Limit, Reason, Rejected, Revision};
     use uuid::Uuid;
 
-    use super::{NoticeText, name_list};
+    use super::{NoticeText, model_error_text, name_list, reasons_line};
     use crate::mirror::{Notice, Rejection};
+
+    /// A model error names objects as the operator knows them: a strip by
+    /// its name, an FX by its kind and position, and an object that the
+    /// show does not hold by its kind and a short ID, never a Debug ID.
+    #[test]
+    fn model_errors_name_objects_not_ids() {
+        let mut show = Show::new(
+            ShowId(Uuid::from_u128(1)),
+            "Test",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        let vox = ChannelId(Uuid::from_u128(2));
+        let comp = FxId(Uuid::from_u128(3));
+        let mut channel = Channel::new(vox, "Vox", Width::Mono, InsertCount::Four);
+        channel.inserts[1] = Some(comp);
+        show.channels.push(channel);
+        show.fx
+            .push(FxInstance::new(comp, FxKind::Compressor, Width::Mono));
+        let param = FxKind::Compressor.params()[0];
+        let out_of_range = ModelError::OutOfRange {
+            target: ParamRef::Fx(comp, param.id),
+            value: 99.0,
+        };
+        assert_eq!(
+            model_error_text(&out_of_range, Some(&show)),
+            format!(
+                "99 is out of range for {} of Compressor on Vox insert 2",
+                param.name
+            )
+        );
+        let missing = ModelError::NotFound(ObjectRef::Bus(BusId(Uuid::from_u128(0xabc_1234_5678))));
+        assert_eq!(
+            model_error_text(&missing, Some(&show)),
+            "Bus 12345678 does not exist"
+        );
+    }
 
     /// The fault line keeps to one reason and two names; the details keep
     /// every reason and every name.
@@ -331,6 +648,15 @@ mod tests {
             text.line,
             "DSP budget: needs 0.45 ms per block, the budget is 0.40 ms. \
              Change Ch 1, Ch 2 and 10 more"
+        );
+        // A host notice, such as a stored show that does not fit, uses the
+        // same words on one line.
+        let Notice::Rejected(rejection) = &notice else {
+            unreachable!("the notice is a rejection")
+        };
+        assert_eq!(
+            reasons_line(&rejection.rejected.reasons, Some(&show)),
+            format!("{}. 1 more reason", text.line)
         );
         assert_eq!(text.details.len(), 2);
         assert_eq!(

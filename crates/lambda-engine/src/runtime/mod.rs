@@ -144,7 +144,14 @@ impl RuntimeLink {
             &self.config,
             "a plan must have the configuration of its runtime"
         );
-        self.plans.push(plan).map_err(|PushError::Full(plan)| plan)
+        self.plans
+            .push(plan)
+            .map_err(|PushError::Full(plan)| plan)?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if let Some(lead) = self.shared.lead.get() {
+            lead.unpark();
+        }
+        Ok(())
     }
 
     /// Sends one parameter record. No wait.
@@ -156,7 +163,12 @@ impl RuntimeLink {
     pub fn send_param(&mut self, record: ParamRecord) -> Result<(), ParamRecord> {
         self.params
             .push(record)
-            .map_err(|PushError::Full(record)| record)
+            .map_err(|PushError::Full(record)| record)?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if let Some(lead) = self.shared.lead.get() {
+            lead.unpark();
+        }
+        Ok(())
     }
 
     /// Takes every plan that the lead returned and drops it here. Returns
@@ -166,6 +178,11 @@ impl RuntimeLink {
         while let Ok(plan) = self.returns.pop() {
             drop(plan);
             count += 1;
+        }
+        if count > 0
+            && let Some(lead) = self.shared.lead.get()
+        {
+            lead.unpark();
         }
         count
     }
@@ -198,6 +215,7 @@ impl RuntimeLink {
     /// plays silence.
     pub fn stop(&self) {
         self.shared.stop.store(true, Release);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         if let Some(lead) = self.shared.lead.get() {
             lead.unpark();
         }

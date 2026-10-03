@@ -18,7 +18,7 @@ use crate::cost::{BudgetPercent, Op, WorkerChoice};
 use crate::plan::{BlockFrames, IoChannels, MeterTap, ParamSlot};
 use crate::runtime::{PARAM_RING, PLAN_RING, Step};
 use crate::{Engine, start};
-use lambda_model::{SampleRate, Width};
+use lambda_model::{ChannelParam, SampleRate, Width};
 
 fn empty_show() -> Show {
     Show::new(
@@ -91,7 +91,8 @@ fn fill_params(control: &mut EngineControl) {
 fn rejection_and_invalid_sets_leave_the_show_revision_and_ramps_unchanged() {
     let mut show = empty_show();
     let ch = channel("One");
-    let target = ParamRef::Channel(ch.id, ChannelParam::Fader);
+    let id = ch.id;
+    let target = ParamRef::Channel(id, ChannelParam::Fader);
     show.channels.push(ch);
     let mut engine = engine(show, 8);
     let now = Instant::now();
@@ -109,12 +110,16 @@ fn rejection_and_invalid_sets_leave_the_show_revision_and_ramps_unchanged() {
         &mut engine.control,
         Request::Transaction(Transaction {
             base: Revision(0),
-            edits: vec![Edit::SetRate(SampleRate::Hz96000)],
+            edits: vec![Edit::PatchInput(lambda_model::InputPatch {
+                channel: id,
+                side: SourceSide::A,
+                input: lambda_model::IoChannel(50),
+            })],
         }),
         now,
     );
     assert!(
-        matches!(rejected, Response::Rejected(Rejected { ref reasons, .. }) if reasons.iter().any(|reason| reason.limit == Limit::Rate))
+        matches!(rejected, Response::Rejected(Rejected { ref reasons, .. }) if reasons.iter().any(|reason| reason.limit == Limit::IoChannels))
     );
     assert_eq!(engine.control.show(), &before);
     assert_eq!(engine.control.revision(), Revision(1));
@@ -130,6 +135,62 @@ fn rejection_and_invalid_sets_leave_the_show_revision_and_ramps_unchanged() {
     assert_eq!(engine.control.show(), &before);
     assert_eq!(engine.control.revision(), Revision(1));
     assert!(engine.control.ramps.value(&target, now).is_some());
+}
+
+/// The runtime has one rate: a rate change commits without a plan, the
+/// old plan keeps running, and the host gets a typed restart signal. Caps
+/// still apply at the new rate.
+#[test]
+fn rate_change_commits_without_a_plan_and_asks_for_a_restart() {
+    let mut show = empty_show();
+    let ch = channel("One");
+    let id = ch.id;
+    show.channels.push(ch);
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let plan = engine.control.plans.back().unwrap().id();
+    let latency = engine.control.latency();
+    assert_eq!(engine.control.restart(), None);
+    let too_wide = Edit::PatchInput(lambda_model::InputPatch {
+        channel: id,
+        side: SourceSide::A,
+        input: lambda_model::IoChannel(50),
+    });
+    let rejected = request(
+        &mut engine.control,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::SetRate(SampleRate::Hz96000), too_wide],
+        }),
+        now,
+    );
+    assert!(
+        matches!(rejected, Response::Rejected(Rejected { ref reasons, .. }) if reasons.iter().all(|reason| reason.limit == Limit::IoChannels))
+    );
+    assert_eq!(engine.control.restart(), None);
+    let accepted = request(
+        &mut engine.control,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::SetRate(SampleRate::Hz96000)],
+        }),
+        now,
+    );
+    assert!(matches!(
+        accepted,
+        Response::Accepted(Accepted {
+            revision: Revision(1),
+            ..
+        })
+    ));
+    assert_eq!(engine.control.show().rate, SampleRate::Hz96000);
+    assert_eq!(
+        engine.control.restart(),
+        Some(Restart::Rate(SampleRate::Hz96000))
+    );
+    assert_eq!(engine.control.plans.back().unwrap().id(), plan);
+    assert_eq!(engine.control.latency(), latency);
+    assert_eq!(engine.control.capabilities().rates, [SampleRate::Hz48000]);
 }
 
 #[test]

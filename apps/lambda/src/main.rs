@@ -13,7 +13,8 @@ use lambda_host::server::{PairingCode, PairingPrompt, Server, ServerConfig};
 use lambda_host::{ClockStatus, InputStatus};
 use lambda_host::{Host, HostConfig, Paths, Settings};
 use lambda_ui::{
-    Connector, HostNotice, HostState, LambdaApp, NoticeLevel, PairingAction, PairingRequest, Screen,
+    Connector, HostAction, HostNotice, HostState, LambdaApp, NoticeAction, NoticeLevel,
+    PairingAction, PairingRequest, Screen,
 };
 
 fn main() -> ExitCode {
@@ -37,13 +38,39 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(port) = options.port {
+fn save_host_options(options: &cli::Options) -> Result<(), Box<dyn std::error::Error>> {
+    if options.port.is_some()
+        || options.workers.is_some()
+        || options.budget.is_some()
+        || !options.midi_inputs.is_empty()
+        || !options.tunnel_interfaces.is_empty()
+    {
         let paths = Paths::open(&options.data)?;
         let mut settings = Settings::load(&paths)?;
-        settings.port = port;
+        if let Some(port) = options.port {
+            settings.port = port;
+        }
+        if !options.midi_inputs.is_empty() {
+            settings.midi_inputs.clone_from(&options.midi_inputs);
+        }
+        if let Some(a) = options.tunnel_interfaces.first() {
+            settings.tunnel_interfaces = Some(lambda_host::tunnel::Interfaces {
+                a: *a,
+                b: options.tunnel_interfaces.get(1).copied(),
+            });
+        }
+        settings.workers = options.workers.or(settings.workers);
+        settings.budget_percent = options
+            .budget
+            .and_then(lambda_host::BudgetPercent::new)
+            .or(settings.budget_percent);
         settings.save(&paths)?;
     }
+    Ok(())
+}
+
+fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
+    save_host_options(&options)?;
     let host = Arc::new(Host::start(HostConfig {
         data: options.data,
         ..HostConfig::default()
@@ -51,14 +78,21 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
     let server = Server::start(
         host.hub(),
         ServerConfig {
+            bind: std::net::Ipv4Addr::UNSPECIFIED,
+            advertise: true,
+            pairing: true,
             data_dir: host.paths().root().to_owned(),
             port: host.settings().port,
             engine_name: host.settings().name.clone(),
             engine_id: host.settings().engine,
         },
     )?;
-    let mut connector =
-        DesktopConnector::new(host.hub(), host.paths().remote_clients().to_owned())?;
+    let learn_host = Arc::clone(&host);
+    let mut connector = DesktopConnector::new(
+        host.hub(),
+        host.paths().remote_clients().to_owned(),
+        Arc::new(move || learn_host.midi_events()),
+    )?;
     let link = match &options.remote {
         Some(address) => connector.connect(address, None),
         None => connector.local(),
@@ -166,13 +200,14 @@ impl eframe::App for DesktopApp {
             .as_mut()
             .and_then(|app| app.frame_with_host(ui, &state));
         match action {
-            Some(PairingAction::Reset) => {
+            Some(HostAction::Pairing(PairingAction::Reset)) => {
                 if let Err(error) = self.server.reset_pairing() {
                     self.error = Some(error.to_string());
                 }
                 self.pairing = None;
             }
-            Some(PairingAction::Dismiss) => self.pairing = None,
+            Some(HostAction::Pairing(PairingAction::Dismiss)) => self.pairing = None,
+            Some(HostAction::Notice(NoticeAction::RestartEngine)) => self.host.restart(),
             None => {}
         }
         // Both links and pairing prompts are polled, also while the pointer is idle.
@@ -192,6 +227,7 @@ impl DesktopApp {
         };
         if let Some(error) = &self.error {
             state.notices.push(HostNotice {
+                action: None,
                 level: NoticeLevel::Fault,
                 title: "Pairing",
                 message: error.clone(),
@@ -203,9 +239,11 @@ impl DesktopApp {
                 level: NoticeLevel::Fault,
                 title: "Local engine",
                 message: error.to_string(),
+                action: Some(NoticeAction::RestartEngine),
             });
         } else if let ClockStatus::Waiting { error, .. } = status.clock {
             state.notices.push(HostNotice {
+                action: None,
                 level: NoticeLevel::Warn,
                 title: "Local audio",
                 message: format!("Waiting: {error}. Engine control remains available."),
@@ -213,13 +251,23 @@ impl DesktopApp {
         }
         if let Some(reasons) = status.unadmitted {
             state.notices.push(HostNotice {
+                action: None,
                 level: NoticeLevel::Fault,
                 title: "Local show",
-                message: format!("Cannot run on this device; audio is silent: {reasons:?}"),
+                message: format!(
+                    "Cannot run on this device; audio is silent. {}",
+                    lambda_ui::screens::notice::reasons_line(
+                        &reasons,
+                        self.ui
+                            .as_ref()
+                            .and_then(|app| app.session().mirror().show()),
+                    )
+                ),
             });
         }
         if !self.server.is_running() {
             state.notices.push(HostNotice {
+                action: None,
                 level: NoticeLevel::Fault,
                 title: "Remote control",
                 message: "The server stopped.".into(),
@@ -227,6 +275,7 @@ impl DesktopApp {
         }
         if let InputStatus::Failed(error) = status.midi {
             state.notices.push(HostNotice {
+                action: None,
                 level: NoticeLevel::Warn,
                 title: "MIDI input",
                 message: error.to_string(),
@@ -234,6 +283,7 @@ impl DesktopApp {
         }
         if let InputStatus::Failed(error) = status.osc {
             state.notices.push(HostNotice {
+                action: None,
                 level: NoticeLevel::Warn,
                 title: "OSC input",
                 message: error.to_string(),

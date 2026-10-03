@@ -118,6 +118,12 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// TCP port. Zero chooses a free port, useful in tests.
     pub port: u16,
+    /// IPv4 listener address. Tests use loopback.
+    pub bind: std::net::Ipv4Addr,
+    /// Advertise the listener through DNS-SD.
+    pub advertise: bool,
+    /// Allow new pairing only when a local operator can read the code.
+    pub pairing: bool,
     /// Human-readable engine name.
     pub engine_name: String,
     /// Stable engine identity.
@@ -170,10 +176,11 @@ pub enum ServerError {
 struct Challenge {
     code: PairingCode,
     expires: Instant,
-    failures: u8,
 }
 
 struct PairingState {
+    enabled: bool,
+    failures: u8,
     challenge: Option<Challenge>,
     hashes: Vec<[u8; 32]>,
     clients_dir: PathBuf,
@@ -181,14 +188,10 @@ struct PairingState {
 }
 
 impl PairingState {
-    fn request(&mut self, client_name: String) -> Result<(), ServerError> {
+    fn request(&mut self, client_name: String) -> Result<bool, ServerError> {
         let now = Instant::now();
-        if self
-            .challenge
-            .as_ref()
-            .is_some_and(|challenge| challenge.failures >= MAX_PAIRING_ATTEMPTS)
-        {
-            return Ok(());
+        if !self.enabled || self.failures >= MAX_PAIRING_ATTEMPTS {
+            return Ok(false);
         }
         if self
             .challenge
@@ -198,25 +201,22 @@ impl PairingState {
             self.challenge = Some(Challenge {
                 code: PairingCode::generate()?,
                 expires: now + PAIRING_LIFETIME,
-                failures: 0,
             });
         }
         let challenge = self.challenge.as_ref().ok_or(ServerError::WorkerFailed)?;
-        if challenge.failures < MAX_PAIRING_ATTEMPTS {
-            let _ = self.prompts.try_send(PairingPrompt {
-                client_name,
-                code: challenge.code,
-                valid_for: challenge.expires.saturating_duration_since(now),
-            });
-        }
-        Ok(())
+        let _ = self.prompts.try_send(PairingPrompt {
+            client_name,
+            code: challenge.code,
+            valid_for: challenge.expires.saturating_duration_since(now),
+        });
+        Ok(true)
     }
 
     fn submit(&mut self, input: &str) -> Result<ClientToken, u8> {
-        let challenge = self.challenge.as_mut().ok_or(wire::EXPIRED)?;
-        if challenge.failures >= MAX_PAIRING_ATTEMPTS {
+        if !self.enabled || self.failures >= MAX_PAIRING_ATTEMPTS {
             return Err(wire::LOCKED);
         }
+        let challenge = self.challenge.as_ref().ok_or(wire::EXPIRED)?;
         if challenge.expires <= Instant::now() {
             return Err(wire::EXPIRED);
         }
@@ -227,8 +227,8 @@ impl PairingState {
             )
         });
         if !correct {
-            challenge.failures += 1;
-            return Err(if challenge.failures >= MAX_PAIRING_ATTEMPTS {
+            self.failures += 1;
+            return Err(if self.failures >= MAX_PAIRING_ATTEMPTS {
                 wire::LOCKED
             } else {
                 wire::WRONG_CODE
@@ -248,6 +248,7 @@ impl PairingState {
         self.hashes.push(hash);
         // A successful code is single-use. Other pending sessions cannot reuse it.
         self.challenge = None;
+        self.failures = 0;
         Ok(ClientToken(token))
     }
 
@@ -281,6 +282,9 @@ impl Server {
             port,
             engine_name,
             engine_id,
+            bind,
+            advertise,
+            pairing: enabled,
         } = config;
         let tls_dir = data_dir.join("tls");
         let clients_dir = data_dir.join("clients");
@@ -319,16 +323,25 @@ impl Server {
         let (prompt_tx, prompts) = mpsc::sync_channel(16);
         let pairing = Arc::new(Mutex::new(PairingState {
             challenge: None,
+            enabled,
+            failures: 0,
             hashes,
             clients_dir,
             prompts: prompt_tx,
         }));
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+        let listener = std::net::TcpListener::bind((bind, port))
             .map_err(|source| ServerError::Bind { port, source })?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        let advertisement =
-            crate::discovery::Advertisement::start(&engine_name, engine_id, address.port())?;
+        let advertisement = if advertise {
+            Some(crate::discovery::Advertisement::start(
+                &engine_name,
+                engine_id,
+                address.port(),
+            )?)
+        } else {
+            None
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -357,7 +370,7 @@ impl Server {
             prompts,
             shutdown: Some(shutdown),
             worker: Some(worker),
-            advertisement: Some(advertisement),
+            advertisement,
         })
     }
 
@@ -394,10 +407,9 @@ impl Server {
     /// # Errors
     /// The server state lock was poisoned.
     pub fn reset_pairing(&self) -> Result<(), ServerError> {
-        self.pairing
-            .lock()
-            .map_err(|_| ServerError::WorkerFailed)?
-            .challenge = None;
+        let mut state = self.pairing.lock().map_err(|_| ServerError::WorkerFailed)?;
+        state.challenge = None;
+        state.failures = 0;
         Ok(())
     }
 
@@ -545,6 +557,20 @@ fn unknown_message(bytes: &[u8]) -> Result<Option<lambda_protocol::RequestId>, S
     Ok(request)
 }
 
+fn decode_hello(bytes: &[u8]) -> Result<lambda_protocol::ClientHello, ServerError> {
+    let mut decoder = minicbor::Decoder::new(bytes);
+    if decoder.array().map_err(|_| ServerError::Protocol)? != Some(2)
+        || decoder.u8().map_err(|_| ServerError::Protocol)? != 0
+    {
+        return Err(ServerError::Protocol);
+    }
+    let hello = decoder.decode().map_err(|_| ServerError::Protocol)?;
+    if decoder.position() != bytes.len() {
+        return Err(ServerError::Protocol);
+    }
+    Ok(hello)
+}
+
 async fn authenticate(
     socket: &mut Socket,
     pair: bool,
@@ -558,10 +584,17 @@ async fn authenticate(
         if tag != wire::PAIR_REQUEST || !wire::valid_name(&name) {
             return Err(ServerError::Protocol);
         }
-        pairing
+        let ready = pairing
             .lock()
             .map_err(|_| ServerError::WorkerFailed)?
             .request(name)?;
+        if !ready {
+            wire::write_binary(socket, cbor::encode(&(wire::PAIR_FAILED, wire::LOCKED)))
+                .await
+                .map_err(|_| ServerError::WebSocket)?;
+            let _ = socket.close(None).await;
+            return Err(ServerError::Protocol);
+        }
         wire::write_binary(socket, cbor::encode(&(wire::PAIR_READY, 300_u16)))
             .await
             .map_err(|_| ServerError::WebSocket)?;
@@ -594,10 +627,7 @@ async fn authenticate(
         }
     }
     let bytes = read_handshake(socket, HANDSHAKE_TIMEOUT).await?;
-    let message: ClientMessage = cbor::decode(&bytes).map_err(|_| ServerError::Protocol)?;
-    let ClientMessage::Hello(mut hello) = message else {
-        return Err(ServerError::Protocol);
-    };
+    let mut hello = decode_hello(&bytes)?;
     let authorized = hello
         .token
         .is_some_and(|token| pairing.lock().is_ok_and(|state| state.authorized(token)));
@@ -666,15 +696,36 @@ async fn bridge(
 mod tests {
     use super::*;
 
+    #[test]
+    fn authentication_accepts_only_a_complete_hello_envelope() {
+        let hello = lambda_protocol::ClientHello {
+            version: lambda_protocol::PROTOCOL_VERSION,
+            token: None,
+        };
+        let bytes = cbor::encode(&ClientMessage::Hello(hello));
+        assert_eq!(decode_hello(&bytes).unwrap(), hello);
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(matches!(
+            decode_hello(&trailing),
+            Err(ServerError::Protocol)
+        ));
+        // Reject a request envelope without examining its (invalid) body.
+        for bytes in [&[0x83, 0x01, 0x00, 0xff][..], &[0x9f, 0x00, 0xff][..]] {
+            assert!(matches!(decode_hello(bytes), Err(ServerError::Protocol)));
+        }
+    }
+
     /// An expired correct code must not mint a token or reset its own deadline.
     #[test]
     fn an_expired_code_is_rejected_before_any_storage() {
         let (prompts, _receiver) = mpsc::sync_channel(1);
         let mut state = PairingState {
+            enabled: true,
+            failures: 4,
             challenge: Some(Challenge {
                 code: "123456".parse().unwrap(),
                 expires: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
-                failures: 0,
             }),
             hashes: Vec::new(),
             clients_dir: PathBuf::new(),
@@ -683,18 +734,26 @@ mod tests {
         assert_eq!(state.submit("123456"), Err(wire::EXPIRED));
         assert!(state.hashes.is_empty());
         state.request("Test client".into()).unwrap();
-        let challenge = state.challenge.unwrap();
-        assert!(challenge.expires > Instant::now());
-        assert_eq!(challenge.failures, 0);
+        assert!(state.challenge.as_ref().unwrap().expires > Instant::now());
+        assert_eq!(state.failures, 4);
+        let correct = state.challenge.as_ref().unwrap().code.to_string();
+        let wrong = if correct == "000000" {
+            "000001"
+        } else {
+            "000000"
+        };
+        assert_eq!(state.submit(wrong), Err(wire::LOCKED));
+        assert!(!state.request("Another client".into()).unwrap());
     }
     #[test]
     fn locked_pairing_stays_locked_after_expiry() {
         let (prompts, receiver) = mpsc::sync_channel(1);
         let mut state = PairingState {
+            enabled: true,
+            failures: MAX_PAIRING_ATTEMPTS,
             challenge: Some(Challenge {
                 code: "123456".parse().unwrap(),
                 expires: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
-                failures: MAX_PAIRING_ATTEMPTS,
             }),
             hashes: Vec::new(),
             clients_dir: PathBuf::new(),
@@ -702,10 +761,7 @@ mod tests {
         };
         state.request("Remote client".into()).unwrap();
         assert_eq!(state.submit("123456"), Err(wire::LOCKED));
-        assert_eq!(
-            state.challenge.as_ref().unwrap().failures,
-            MAX_PAIRING_ATTEMPTS
-        );
+        assert_eq!(state.failures, MAX_PAIRING_ATTEMPTS);
         assert!(receiver.try_recv().is_err());
         assert!(state.hashes.is_empty());
     }

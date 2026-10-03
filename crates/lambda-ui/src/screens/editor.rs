@@ -11,13 +11,13 @@ use lambda_model::{
     Show, Solo, SourceSide, Strip, StripRef, Tap, Width,
 };
 
-use crate::app::{Cx, Overlay};
+use crate::app::{Armed, Cx, Overlay};
 use crate::scale::Scale;
 use crate::screens::fx;
 use crate::screens::notice::reason_text;
 use crate::screens::strip::{Base, base_param, rail_colour, width_name};
 use crate::theme::widgets::{
-    action, list_row, paint_text, section, slider, text, text_field, toggle,
+    action, list_row, paint_text, section, slider, text, text_field, toggle, two_step,
 };
 use crate::theme::{HAIRLINE, LINE, Role, Token, space};
 
@@ -195,8 +195,8 @@ fn kind_text(show: &Show, strip: StripRef) -> String {
     }
 }
 
-/// The name (or the rename field), the kind, Rename and Remove, and the
-/// colour swatches.
+/// The name (or the rename field), the kind, Move left and right, Rename
+/// and Remove, and the colour swatches.
 fn title(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
     let Ok(view) = show.strip(strip) else { return };
     let online = cx.online;
@@ -218,6 +218,9 @@ fn title(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
         } else {
             text(ui, view.name(), Role::Title, Token::Text);
             text(ui, kind_text(show, strip), Role::Body, Token::Dim);
+            if let Some(edit) = move_buttons(ui, show, strip, online) {
+                cx.transact(vec![edit]);
+            }
             if action(ui, "Rename", online, false).clicked() {
                 cx.view.rename = Some(view.name().to_owned());
             }
@@ -252,6 +255,34 @@ fn title(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
             }
         }
     });
+}
+
+/// Move left and Move right: the strip one place along the channel or bus
+/// order. Returns the edit when the operator clicks one.
+fn move_buttons(ui: &mut Ui, show: &Show, strip: StripRef, online: bool) -> Option<Edit> {
+    let (index, count) = match strip {
+        StripRef::Channel(id) => (
+            show.channels.iter().position(|ch| ch.id == id),
+            show.channels.len(),
+        ),
+        StripRef::Bus(id) => (
+            show.buses.iter().position(|bus| bus.id == id),
+            show.buses.len(),
+        ),
+    };
+    let index = index?;
+    let left = action(ui, "Move left", online && index > 0, false).clicked();
+    let right = action(ui, "Move right", online && index + 1 < count, false).clicked();
+    let to = match (left, right) {
+        (true, _) => index - 1,
+        (_, true) => index + 1,
+        _ => return None,
+    };
+    let to = u32::try_from(to).ok()?;
+    Some(match strip {
+        StripRef::Channel(channel) => Edit::MoveChannel { channel, to },
+        StripRef::Bus(bus) => Edit::MoveBus { bus, to },
+    })
 }
 
 /// The reasons of the latest rejection that name this strip or its FX.
@@ -427,7 +458,15 @@ fn send_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, sen
             let tap = if pre { Tap::PostFader } else { Tap::PreFader };
             cx.set(target(SendParam::Tap), ParamValue::Tap(tap));
         }
-        if action(ui, "Remove", cx.online, false).clicked() {
+        ui.add_space(space::S12);
+        if two_step(
+            ui,
+            &mut cx.view.armed,
+            Armed::RemoveSend(strip, send.bus),
+            "Remove",
+            "Confirm",
+            cx.online,
+        ) {
             cx.transact(vec![Edit::RemoveSend {
                 from: strip,
                 to: send.bus,

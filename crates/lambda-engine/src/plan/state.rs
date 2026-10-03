@@ -123,6 +123,7 @@ pub(super) struct Insert {
     params: Box<[(ParamId, f32)]>,
     /// One per side; empty for a kind with no latency.
     hold: Box<[Compensation]>,
+    dry: Planar,
 }
 
 impl Insert {
@@ -153,6 +154,7 @@ impl Insert {
                 .map(|desc| (desc.id, instance.params.value(desc)))
                 .collect(),
             hold,
+            dry: Planar::new(instance.width.channels(), frames),
         }
     }
 
@@ -166,27 +168,28 @@ impl Insert {
         }
     }
 
-    /// Sets the bypass. A new bypass starts with a clear hold delay.
+    /// Selects the delayed dry path without resetting either path.
     pub(super) fn set_bypass(&mut self, bypass: bool) {
-        if bypass && !self.bypass {
-            self.hold.iter_mut().for_each(Compensation::reset);
-        }
         self.bypass = bypass;
     }
 
-    /// Runs the insert in place on `signal`: the FX, or, when bypassed, the
-    /// hold delay.
+    /// Feeds both paths so their histories stay current through bypass.
     pub(super) fn process(&mut self, signal: &mut Planar) {
+        for (dry, input) in self.dry.iter_mut().zip(signal.iter()) {
+            dry.copy_from_slice(input);
+        }
+        for (channel, hold) in self.dry.iter_mut().zip(&mut self.hold) {
+            hold.process(channel);
+        }
+        let mut sides = signal.iter_mut();
+        match (sides.next(), sides.next()) {
+            (Some(left), Some(right)) => self.fx.process(&mut [left, right]),
+            (Some(mono), None) => self.fx.process(&mut [mono]),
+            _ => {}
+        }
         if self.bypass {
-            for (channel, hold) in signal.iter_mut().zip(&mut self.hold) {
-                hold.process(channel);
-            }
-        } else {
-            let mut sides = signal.iter_mut();
-            match (sides.next(), sides.next()) {
-                (Some(left), Some(right)) => self.fx.process(&mut [left, right]),
-                (Some(mono), None) => self.fx.process(&mut [mono]),
-                _ => {}
+            for (output, dry) in signal.iter_mut().zip(&self.dry) {
+                output.copy_from_slice(dry);
             }
         }
     }

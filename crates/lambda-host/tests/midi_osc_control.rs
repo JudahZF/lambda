@@ -215,29 +215,43 @@ fn disabled_osc_and_empty_midi_do_not_attach_clients() {
             .unwrap()
             .is_none()
     );
-    let midi = lambda_host::midi::MidiInputs::start(&[], &hub).unwrap();
+    let midi = lambda_host::midi::MidiInputs::start(&[], &hub, None).unwrap();
     assert!(!midi.is_running());
     assert!(inbox.drain().is_empty());
     assert_eq!(inbox.clients().count(), 0);
 }
 
+/// A virtual ALSA port drives the map, and every message also reaches the
+/// learn queue. The input reconnects when its port goes and comes back.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires access to the ALSA sequencer (/dev/snd/seq)"]
-fn alsa_virtual_input_scales_cc_and_preserves_two_queued_note_toggles() {
-    use lambda_host::midi::{MidiInputs, input_ports};
+fn alsa_virtual_input_scales_cc_preserves_note_toggles_and_reconnects() {
+    use lambda_host::midi::{MidiError, MidiEvent, MidiInputs, input_ports};
     use lambda_model::{
         ChannelParam, MidiAction, MidiBinding, MidiChannel, MidiMessage, MidiPattern, ParamRef,
         StripRef, U7,
     };
-    use midir::MidiOutput;
     use midir::os::unix::VirtualOutput;
+    use midir::{MidiOutput, MidiOutputConnection};
 
+    // Like a missing jackd: no sequencer access is a skip, not a failure.
+    if let Err(error) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/snd/seq")
+    {
+        eprintln!("skipped: the ALSA sequencer /dev/snd/seq is not accessible: {error}");
+        return;
+    }
     let label = format!("lambda-test-{}", uuid::Uuid::now_v7());
-    let mut output = MidiOutput::new(&label)
-        .unwrap()
-        .create_virtual("source")
-        .unwrap();
+    let source = || -> MidiOutputConnection {
+        MidiOutput::new(&label)
+            .unwrap()
+            .create_virtual("source")
+            .unwrap()
+    };
+    let mut output = source();
     let name = input_ports()
         .unwrap()
         .into_iter()
@@ -268,9 +282,17 @@ fn alsa_virtual_input_scales_cc_and_preserves_two_queued_note_toggles() {
         },
     ];
     let control = Control::new(show);
-    let midi = MidiInputs::start(&[name], &control.hub).unwrap();
+    let (learn_tx, learn) = mpsc::sync_channel(8);
+    let mut midi = MidiInputs::start(&[name], &control.hub, Some(learn_tx)).unwrap();
+    midi.reconnect().unwrap();
     output.send(&[0xb0, 7, 127]).unwrap();
     assert_eq!(control.committed().channels[0].fader_db, 10.0);
+    let learned = learn.recv_timeout(WAIT).unwrap();
+    assert_eq!(
+        learned.pattern(),
+        pattern(MidiMessage::ControlChange(U7::new(7).unwrap()))
+    );
+    assert_eq!(learned.value().get(), 127);
     output.send(&[0x90, 60, 100]).unwrap();
     output.send(&[0x90, 60, 100]).unwrap();
     assert!(control.committed().channels[0].mute);
@@ -278,5 +300,17 @@ fn alsa_virtual_input_scales_cc_and_preserves_two_queued_note_toggles() {
     output.send(&[0xc0, 41]).unwrap();
     assert_eq!(control.committed().channels[0].fader_db, 0.0);
     assert_eq!(midi.stats().sent, 4);
+    assert_eq!(learn.try_iter().count(), 3);
+
+    drop(output);
+    assert!(matches!(midi.reconnect(), Err(MidiError::MissingPort(_))));
+    let mut output = source();
+    midi.reconnect().unwrap();
+    output.send(&[0xb0, 7, 0]).unwrap();
+    assert_eq!(control.committed().channels[0].fader_db, -60.0);
+    assert!(matches!(
+        learn.recv_timeout(WAIT).unwrap(),
+        MidiEvent::ControlChange { .. }
+    ));
     midi.stop().unwrap();
 }

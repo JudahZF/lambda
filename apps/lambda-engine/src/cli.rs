@@ -11,14 +11,16 @@ pub(crate) const HELP: &str = "Lambda engine
 
 Usage:
   lambda-engine serve [--data-dir D] [--port P] [--name N]
+      [--workers N] [--budget PERCENT]
       [--midi-input NAME ...] [--tunnel-interface IPv4[/PREFIX] ...]
   lambda-engine calibrate [--data-dir D]
   lambda-engine devices
   lambda-engine midi
   lambda-engine render --show S --input in.wav --output out.wav [--workers N]
 
-serve runs until Ctrl-C or SIGTERM. Pairing codes appear only in an interactive terminal.
---port, --name, --midi-input and --tunnel-interface are saved in the data directory settings.
+serve runs until Ctrl-C or SIGTERM. New pairing is enabled only in an interactive
+terminal. Saved tokens still work without a terminal. The budget defaults to 70%.
+--port, --name, --midi-input, --tunnel-interface, --workers and --budget are saved in the data directory settings.
 Repeat --midi-input for each input. midi lists the available input names.
 Give one or two --tunnel-interface addresses for paths A and B (default prefix 24).
 Tunnel is off until interfaces are configured and the device is adopted.
@@ -41,6 +43,8 @@ pub(crate) enum Command {
 pub(crate) struct Serve {
     pub data: DataDir,
     pub port: Option<u16>,
+    pub workers: Option<NonZeroU16>,
+    pub budget: Option<u8>,
     pub name: Option<String>,
     pub midi_inputs: Vec<String>,
     pub tunnel_interfaces: Vec<tunnel_types::Interface>,
@@ -137,6 +141,18 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
                     .ok_or("--port must be between 1 and 65535")?;
                 unique(&mut options.port, port, "--port")?;
             }
+            Some("--workers") => {
+                let count = value
+                    .to_str()
+                    .and_then(|text| text.parse::<NonZeroU16>().ok())
+                    .ok_or("--workers must be between 1 and 65535")?;
+                unique(&mut options.workers, count, "--workers")?;
+            }
+            Some("--budget") => {
+                let budget =
+                    lambda_host::options::budget(value.to_str().ok_or("--budget must be text")?)?;
+                unique(&mut options.budget, budget, "--budget")?;
+            }
             Some("--midi-input") => {
                 let name = value
                     .into_string()
@@ -155,18 +171,9 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
                 let text = value
                     .to_str()
                     .ok_or("--tunnel-interface must be IPv4[/PREFIX]")?;
-                let (ip, prefix) = text.split_once('/').unwrap_or((text, "24"));
-                let address = ip
-                    .parse()
-                    .map_err(|_| "--tunnel-interface needs an IPv4 address")?;
-                let prefix = prefix
-                    .parse::<u8>()
-                    .ok()
-                    .filter(|prefix| *prefix <= 32)
-                    .ok_or("the interface prefix must be 0 to 32")?;
                 options
                     .tunnel_interfaces
-                    .push(tunnel_types::Interface { address, prefix });
+                    .push(lambda_host::options::tunnel_interface(text)?);
             }
             Some("--name") => {
                 let name = value.into_string().map_err(|_| "--name must be text")?;
@@ -202,6 +209,26 @@ mod tests {
 
     fn arguments(args: &[&str]) -> Result<Command, String> {
         parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn serve_admission_options_parse_and_reject_invalid_limits() {
+        let Command::Serve(options) =
+            arguments(&["serve", "--workers", "3", "--budget", "60"]).unwrap()
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(options.workers.unwrap().get(), 3);
+        assert_eq!(options.budget, Some(60));
+        for args in [
+            vec!["serve", "--workers", "0"],
+            vec!["serve", "--budget", "0"],
+            vec!["serve", "--budget", "101"],
+            vec!["serve", "--workers", "1", "--workers", "2"],
+            vec!["serve", "--budget", "60", "--budget", "70"],
+        ] {
+            assert!(arguments(&args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

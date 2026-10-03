@@ -14,7 +14,7 @@
 //!
 //! - Layer 0: channel batches of [`BATCH_CHANNELS`] channels per task. A
 //!   channel task runs: patch input (source A or B), trim, polarity,
-//!   alignment delay, inserts in order (a bypassed insert is skipped), the
+//!   alignment delay, inserts in order (bypass selects the delayed dry path), the
 //!   pre-fader tap, mute, fader, pan or balance, the post-fader tap, meters.
 //! - Layers 1 to D: one layer per bus depth. Depth 1 holds the buses fed
 //!   only by channels (and buses with no source), depth 2 the buses fed by

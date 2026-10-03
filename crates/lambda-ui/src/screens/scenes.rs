@@ -9,11 +9,11 @@ use egui::{Rect, Sense, StrokeKind, Ui, Vec2};
 use lambda_model::{Edit, ParamGroup, Ramp, RecallScope, Scene, SceneId, Show, StripRef};
 use lambda_protocol::{Request, SceneRequest};
 
-use crate::app::{Command, Cx};
+use crate::app::{Armed, Command, Cx};
 use crate::scope::ScopeGrid;
 use crate::screens::strip::width_name;
 use crate::theme::widgets::{
-    action, cell, list_row, note, number, section, text, text_field, toggle,
+    action, cell, list_row, note, number, section, text, text_field, toggle, two_step,
 };
 use crate::theme::{HAIRLINE, LINE, Role, Token, space};
 
@@ -59,8 +59,6 @@ pub struct ScenesView {
     pub new_name: String,
     /// The draft while the operator renames a scene.
     pub draft: Option<SceneDraft>,
-    /// The scene after one click on Remove, until the second.
-    pub confirm_remove: Option<SceneId>,
 }
 
 /// A ramp time as operators read it: `Cut`, `500 ms`, `2.0 s`.
@@ -178,7 +176,7 @@ fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, shown: Option<SceneId>) {
     );
 }
 
-/// The selected scene: recall, update, rename, remove and the ramp time.
+/// The selected scene: its name, the actions and the ramp time.
 fn detail(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
     let online = cx.online;
     section(ui, &format!("Scene {}", scene.number));
@@ -224,33 +222,7 @@ fn detail(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
         );
     }
     ui.add_space(space::S8);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S4;
-        if toggle(ui, "Recall", online, false, Token::Text, Some(72.0)).clicked() {
-            request(cx, SceneRequest::Recall(scene.id));
-        }
-        if action(ui, "Update", online, false)
-            .on_hover_text("Store the current mix into this scene, in its scope")
-            .clicked()
-        {
-            request(cx, SceneRequest::Update(scene.id));
-        }
-        if action(ui, "Rename", online, false).clicked() {
-            cx.view.scenes.draft = Some(SceneDraft {
-                scene: scene.id,
-                name: scene.name.clone(),
-                number: scene.number,
-            });
-        }
-        let confirm = cx.view.scenes.confirm_remove == Some(scene.id);
-        let label = if confirm { "Confirm remove" } else { "Remove" };
-        if action(ui, label, online, confirm).clicked() {
-            if confirm {
-                cx.transact(vec![Edit::RemoveScene(scene.id)]);
-            }
-            cx.view.scenes.confirm_remove = (!confirm).then_some(scene.id);
-        }
-    });
+    actions(ui, cx, scene);
     section(ui, "Ramp");
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
@@ -274,6 +246,56 @@ fn detail(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
         "Levels ramp over this time. A mute that turns on changes at once; other switches change at the end.",
         Token::Dim,
     );
+}
+
+/// Recall, Update, Rename and Remove. Update and Remove change what cannot
+/// be undone, so each needs a second click.
+fn actions(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
+    let online = cx.online;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S4;
+        if toggle(ui, "Recall", online, false, Token::Text, Some(72.0)).clicked() {
+            request(cx, SceneRequest::Recall(scene.id));
+        }
+        ui.add_space(space::S8);
+        let update = Armed::UpdateScene(scene.id);
+        if two_step(
+            ui,
+            &mut cx.view.armed,
+            update,
+            "Update",
+            "Confirm update",
+            online,
+        ) {
+            request(cx, SceneRequest::Update(scene.id));
+        }
+        if action(ui, "Rename", online, false).clicked() {
+            cx.view.scenes.draft = Some(SceneDraft {
+                scene: scene.id,
+                name: scene.name.clone(),
+                number: scene.number,
+            });
+        }
+        let remove = Armed::RemoveScene(scene.id);
+        if two_step(
+            ui,
+            &mut cx.view.armed,
+            remove,
+            "Remove",
+            "Confirm remove",
+            online,
+        ) {
+            cx.transact(vec![Edit::RemoveScene(scene.id)]);
+        }
+    });
+    if cx.view.armed == Some(Armed::UpdateScene(scene.id)) {
+        ui.add_space(space::S4);
+        note(
+            ui,
+            "Update replaces the stored values with the current mix. Esc cancels.",
+            Token::Warn,
+        );
+    }
 }
 
 /// The state of one cell of the scope editor.

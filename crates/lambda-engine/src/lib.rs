@@ -31,9 +31,12 @@
 //! 3. The lead applies the queued [`ParamRecord`](plan::ParamRecord)s to
 //!    the plan, copies the input block into the plan, and runs the plan on
 //!    the pool: layer 0 is channel batches, then one layer per bus depth,
-//!    then the cue bus, the output patch and the meters.
-//! 4. The lead copies the plan's output block into the output ring. The I/O
-//!    callback plays it at block N+1.
+//!    then the cue bus and the output tasks, in parallel. Each output task
+//!    writes its own buffer.
+//! 4. After the pool run, the lead builds the output block from the output
+//!    task buffers and the cue bus, in output patch order (`Plan::output`),
+//!    and copies it into the output ring.
+//!    The I/O callback plays it at block N+1.
 //!
 //! So the engine adds one block of latency. The declared latency is one
 //! block plus the longest compensated path to an output.

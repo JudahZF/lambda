@@ -14,9 +14,7 @@ use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
 
 use crate::id::{SceneId, StripRef};
-use crate::param::{
-    BusParam, ChannelParam, ParamGroup, ParamRef, ParamSet, ParamValue, Ramp, SendParam,
-};
+use crate::param::{BusParam, ChannelParam, ParamGroup, ParamRef, ParamSet, ParamValue, Ramp};
 use crate::show::Show;
 
 /// A set of parameter groups. CDDL `group-set`: a bit mask where bit `n`
@@ -183,12 +181,6 @@ pub struct RecallPlan {
     pub ramp: Ramp,
 }
 
-/// When a set happens in a recall.
-enum At {
-    Start,
-    End,
-}
-
 impl Show {
     /// Captures the current values within `scope`. The order is fixed:
     /// channels, then buses, each as [`Show::strip_params`] lists them.
@@ -237,9 +229,10 @@ impl Show {
                 value: setting.value,
                 ramp,
             };
-            match discrete_timing(&target, setting.value) {
-                At::Start => plan.start.push(set),
-                At::End => plan.end.push(set),
+            if spec.can_ramp() || is_mute_on(&target, setting.value) {
+                plan.start.push(set);
+            } else {
+                plan.end.push(set);
             }
         }
         plan
@@ -255,24 +248,13 @@ impl Show {
     }
 }
 
-/// When a set of `value` on `target` happens in a recall.
-fn discrete_timing(target: &ParamRef, value: ParamValue) -> At {
-    let mute = matches!(
-        target,
-        ParamRef::Channel(_, ChannelParam::Mute) | ParamRef::Bus(_, BusParam::Mute)
-    );
-    let send_on = matches!(
-        target,
-        ParamRef::Send {
-            param: SendParam::On,
-            ..
-        }
-    );
-    match value {
-        ParamValue::Switch(false) if mute => At::End,
-        ParamValue::Switch(true) if send_on => At::End,
-        _ => At::Start,
-    }
+/// True if the set of `value` on `target` turns a mute on.
+fn is_mute_on(target: &ParamRef, value: ParamValue) -> bool {
+    value == ParamValue::Switch(true)
+        && matches!(
+            target,
+            ParamRef::Channel(_, ChannelParam::Mute) | ParamRef::Bus(_, BusParam::Mute)
+        )
 }
 
 impl Scene {

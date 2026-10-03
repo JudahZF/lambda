@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lambda_model::{
-    BusParam, Change, ChannelParam, Edit, ModelError, ObjectRef, OutputSource, ParamRef, ParamSet,
-    ParamValue, Ramp, Scene, Show, StripRef,
+    Change, Edit, ModelError, ObjectRef, OutputSource, ParamRef, ParamSet, ParamValue, Ramp,
+    RecallPlan, Scene, Show, StripRef,
 };
 use lambda_protocol::{
     Accepted, Backend, Budget, Capabilities, ClientHello, Delta, DspTime, EngineHello, EngineId,
@@ -17,7 +17,7 @@ use lambda_protocol::{
 
 use super::history::History;
 use super::ramp::Ramps;
-use super::{ClientId, METER_INTERVAL, Origin, Outgoing, TELEMETRY_INTERVAL};
+use super::{ClientId, METER_INTERVAL, Origin, Outgoing, Restart, TELEMETRY_INTERVAL};
 use crate::cost::{self, Admission, BUS_PROFILES, CostModel, FX_KINDS, INSERT_COUNTS, Policy};
 use crate::engine::EngineConfig;
 use crate::plan::{Layout, ParamRecord, Plan, PlanConfig, PlanId};
@@ -71,6 +71,7 @@ pub struct EngineControl {
     report_time: Duration,
     report_pool_blocks: u64,
     report_busy: Vec<Duration>,
+    tunnel_counters: Option<lambda_protocol::TunnelCounters>,
 }
 
 impl EngineControl {
@@ -126,6 +127,7 @@ impl EngineControl {
             report_time: Duration::ZERO,
             report_pool_blocks: 0,
             report_busy: Vec::new(),
+            tunnel_counters: None,
         }
     }
 
@@ -196,6 +198,13 @@ impl EngineControl {
     /// show load clears them. The control side always keeps the real show.
     pub fn unadmitted(&self) -> Option<&[Reason]> {
         self.unadmitted.as_deref()
+    }
+
+    /// Why the host must start a new engine, or `None`. A committed rate
+    /// change runs on the old plan until the host starts an engine at the
+    /// show's rate.
+    pub fn restart(&self) -> Option<Restart> {
+        (self.show.rate != self.plan_config.rate).then_some(Restart::Rate(self.show.rate))
     }
 
     /// The revision of the show.
@@ -393,12 +402,32 @@ impl EngineControl {
     }
 
     /// Compiles only after admission. The plan chain also covers ring backpressure.
+    ///
+    /// A runtime has one rate. A show at another rate gets only the hard caps
+    /// at that rate and no plan: the old plan runs until the host restarts the
+    /// engine ([`EngineControl::restart`]).
     fn compile(
         &mut self,
         candidate: &Show,
         added: &[ObjectRef],
         now: Instant,
     ) -> Result<(), Response> {
+        if candidate.rate != self.plan_config.rate {
+            let plan = PlanConfig {
+                rate: candidate.rate,
+                ..self.plan_config
+            };
+            let layout = Layout::new(candidate, plan);
+            let costs = CostModel::free(plan.rate, plan.block);
+            return cost::admit(candidate, layout.costs(), &costs, &plan, &self.policy)
+                .map(drop)
+                .map_err(|reasons| {
+                    Response::Rejected(Rejected {
+                        revision: self.revision,
+                        reasons,
+                    })
+                });
+        }
         // Layout holds install targets too, so it must use current ramp values.
         let mut dsp_show = candidate.clone();
         for (target, value) in self.ramps.values(now) {
@@ -715,35 +744,29 @@ impl EngineControl {
                 ramp: None,
             }]);
         }
+        // The model plan puts continuous values and mute-on at the start and
+        // every other switch at the end.
         let mut recall = current.plan_recall(scene);
         // A scene can match the intermediate value but not the show's old target.
         let model_recall = self.show.plan_recall(scene);
-        for set in model_recall.start.into_iter().chain(model_recall.end) {
-            if !recall
+        let planned = |recall: &RecallPlan, set: &ParamSet| {
+            recall
                 .start
                 .iter()
                 .chain(&recall.end)
                 .any(|existing| existing.target == set.target)
-            {
+        };
+        for set in model_recall.start {
+            if !planned(&recall, &set) {
                 recall.start.push(set);
             }
         }
-        // The engine contract delays every switch except mute-on until the end.
-        let mut start = Vec::new();
-        for set in recall.start {
-            let mute_on = matches!(
-                set.target,
-                ParamRef::Channel(_, ChannelParam::Mute) | ParamRef::Bus(_, BusParam::Mute)
-            ) && set.value == ParamValue::Switch(true);
-            let continuous = current
-                .param(&set.target)
-                .is_ok_and(|(_, spec)| spec.can_ramp());
-            if continuous || mute_on {
-                start.push(set);
-            } else {
+        for set in model_recall.end {
+            if !planned(&recall, &set) {
                 recall.end.push(set);
             }
         }
+        let mut start = recall.start;
         for setting in &scene.values {
             if let Some(strip) = self.show.owner(&setting.target)
                 && let Some(group) = setting.target.group()
@@ -802,6 +825,11 @@ impl EngineControl {
         }
     }
 
+    /// Sets the clock's cumulative Tunnel receive counters. Control thread.
+    pub fn set_tunnel_counters(&mut self, counters: lambda_protocol::TunnelCounters) {
+        self.tunnel_counters = Some(counters);
+    }
+
     fn publish_telemetry(&mut self, out: &mut Vec<Outgoing>) {
         let counters = self.link.counters();
         let pool = self.link.telemetry().read();
@@ -819,10 +847,9 @@ impl EngineControl {
                     .copied()
                     .unwrap_or(Duration::ZERO);
                 let mean_ns = average_ns(busy.saturating_sub(before), pool_blocks);
-                // exec has cumulative worker time, but no per-worker peak counter.
                 DspTime {
                     mean_ns,
-                    max_ns: mean_ns,
+                    max_ns: nanos_u32(pool.peak_busy[index]).max(mean_ns),
                 }
             })
             .collect();
@@ -834,7 +861,7 @@ impl EngineControl {
             workers,
             deadline_misses: counters.deadline_misses,
             underruns: counters.underruns,
-            tunnel: None,
+            tunnel: self.tunnel_counters,
         };
         self.report_blocks = counters.blocks;
         self.report_time = counters.block_time;

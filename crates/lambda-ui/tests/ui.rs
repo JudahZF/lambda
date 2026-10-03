@@ -5,30 +5,30 @@ mod support;
 
 use egui::{Event, Pos2, RawInput, Rect, Shape, Vec2};
 use lambda_model::{
-    Change, ChannelParam, FxKind, InputPatch, InsertSlot, IoChannel, MidiAction, MidiChannel,
-    MidiMessage, MidiPattern, OutputPatch, OutputSource, ParamGroup, ParamRef, ParamSet,
-    ParamValue, SourceSide, StripRef, U7,
+    Change, ChannelParam, ClockSource, CueSource, Edit, FxKind, InputPatch, InsertSlot, IoChannel,
+    MidiAction, MidiChannel, MidiMessage, MidiPattern, OutputPatch, OutputSource, ParamGroup,
+    ParamRef, ParamSet, ParamValue, SendParam, SourceSide, StripRef, U7,
 };
 use lambda_protocol::Request;
 use lambda_protocol::{DspTime, EngineMessage, MeterFrame, StripMeters, Telemetry, TunnelCounters};
 use lambda_ui::edits::{MIDI_FLOOR_DB, NewBus, NewChannels, create_fx};
 use lambda_ui::fake::cost;
 use lambda_ui::{
-    ConnectError, FakeLink, HostNotice, HostState, LambdaApp, NoticeLevel, Overlay, PairingAction,
-    PairingRequest, Screen,
+    ConnectError, FakeLink, HostAction, HostNotice, HostState, LambdaApp, LinkState, NoticeAction,
+    NoticeLevel, Overlay, PairingAction, PairingRequest, Screen,
 };
 use std::time::Duration;
 use support::{FakeConnector, FakeNetwork, KEYS, KICK, MAIN, VOX, demo_show};
 
 /// A headless UI: a context, the app, a clock, the modifiers held, the
-/// host state and the last pairing action.
+/// host state and the last action that the app asked of the host.
 struct Harness {
     ctx: egui::Context,
     app: LambdaApp,
     time: f64,
     modifiers: egui::Modifiers,
     host: HostState,
-    pairing: Option<PairingAction>,
+    action: Option<HostAction>,
 }
 
 /// One painted line of text and where it is.
@@ -47,7 +47,7 @@ impl Harness {
             time: 0.0,
             modifiers: egui::Modifiers::NONE,
             host: HostState::default(),
-            pairing: None,
+            action: None,
         }
     }
 
@@ -97,7 +97,7 @@ impl Harness {
         };
         let output = self.ctx.run_ui(input, |ui| {
             if let Some(action) = self.app.frame_with_host(ui, &self.host) {
-                self.pairing = Some(action);
+                self.action = Some(action);
             }
         });
         let mut painted = Vec::new();
@@ -241,7 +241,8 @@ fn every_screen_and_overlay_draws() {
             "Remove Kick?",
         ),
         (Overlay::InputPicker(KEYS, SourceSide::B), "In 15–16"),
-        (Overlay::OutputPicker(OutputSource::Cue), "Out 1–2"),
+        (Overlay::OutputPicker(OutputSource::Cue, None), "Out 1–2"),
+        (Overlay::CueSource, "Silent"),
     ];
     for (overlay, text) in overlays {
         ui.app.view_mut().overlay = Some((overlay, Pos2::new(400.0, 200.0)));
@@ -323,11 +324,12 @@ fn every_screen_and_overlay_draws() {
         }
     }
 
-    // A failed link shows why, in plain words.
+    // A failed link shows why, in plain words, also on a fault line.
     fake.fail(ConnectError::WrongCode);
     let painted = ui.frames(2);
     assert!(contains(&painted, "Not connected"));
     assert!(contains(&painted, ConnectError::WrongCode.text()));
+    assert!(contains(&painted, "Link lost"));
 }
 
 /// Without a network link or a connector, the Network and Connect screens
@@ -396,7 +398,8 @@ fn patch_editor_patches_inputs_and_outputs() {
     ui.click_in_row("Cue", "Add output");
     let picker = ui.frames(1);
     assert!(contains(&picker, "replaces Main"));
-    ui.click_text("Out 1–2");
+    ui.click(in_row(&picker, "replaces Main", "Out 1–2"));
+    ui.frames(2);
     assert_eq!(
         fake.show().patch.outputs,
         vec![OutputPatch {
@@ -404,7 +407,15 @@ fn patch_editor_patches_inputs_and_outputs() {
             output: IoChannel(0),
         }]
     );
-    ui.click_text("Out 1–2  ×");
+    // One click on a patched output opens its picker and changes nothing:
+    // a misclick must not take a feed off its output.
+    let patched = fake.show().patch.outputs;
+    let painted = ui.frames(1);
+    ui.click(in_row(&painted, "Cue", "Out 1–2"));
+    assert_eq!(fake.show().patch.outputs, patched);
+    let picker = ui.frames(1);
+    ui.click(in_row(&picker, "remove this output", "None"));
+    ui.frames(2);
     assert!(fake.show().patch.outputs.is_empty());
 }
 
@@ -440,6 +451,18 @@ fn scene_editor_stores_scopes_and_recalls() {
 
     ui.click_text("2.0 s");
     assert_eq!(fake.show().scenes[0].ramp.ms(), 2_000);
+
+    // Update replaces the stored values, so it needs a second click.
+    let stored = fake.show().scenes[0].values.clone();
+    fake.commit(Change::Sets(vec![ParamSet {
+        target: ParamRef::Channel(KICK, ChannelParam::Fader),
+        value: ParamValue::Number(-12.0),
+        ramp: None,
+    }]));
+    ui.click_text("Update");
+    assert_eq!(fake.show().scenes[0].values, stored, "one click updates");
+    ui.click_text("Confirm update");
+    assert_ne!(fake.show().scenes[0].values, stored);
 
     // Vox's fader becomes a recall safe.
     ui.click_text("Recall safes");
@@ -559,8 +582,9 @@ fn kick_fader(painted: &[Painted]) -> Pos2 {
     Pos2::new(bottom.right() + 12.0, bottom.center().y - 20.0)
 }
 
-/// A fader resets to 0 dB only on Ctrl-click (Cmd-click on macOS). A
-/// double-click, which an operator can make by accident, does nothing.
+/// A fader or a send level resets to 0 dB only on Ctrl-click (Cmd-click
+/// on macOS). A click or a double-click, which an operator can make by
+/// accident, does nothing: a send level must not jump to the click.
 #[test]
 #[allow(clippy::float_cmp, reason = "-30 and 0 dB are exact in f32")]
 fn only_a_modifier_click_resets_a_fader() {
@@ -589,20 +613,150 @@ fn only_a_modifier_click_resets_a_fader() {
     ui.click(pos);
     ui.frames(2);
     assert_eq!(fake.show().channels[0].fader_db, 0.0);
+
+    // Kick's send to Main, in the strip editor: the first Level track.
+    let level = ParamRef::Send {
+        from: StripRef::Channel(KICK),
+        to: MAIN,
+        param: SendParam::Level,
+    };
+    ui.app
+        .session_mut()
+        .request(Request::Set(vec![ParamSet {
+            target: level,
+            value: ParamValue::Number(-30.0),
+            ramp: None,
+        }]))
+        .expect("the link is open");
+    ui.modifiers = egui::Modifiers::NONE;
+    ui.app.view_mut().select(StripRef::Channel(KICK));
+    let painted = ui.open(Screen::Strip);
+    let label = find(&painted, "Level");
+    // Near the right end of the track, under the label row.
+    let track = Pos2::new(label.left() + 270.0, label.center().y + 14.0);
+    let send_level = || fake.show().channels[0].sends[0].level_db;
+    ui.click(track);
+    ui.click(track);
+    ui.frames(2);
+    assert_eq!(send_level(), -30.0, "a click moves a send level");
+    ui.modifiers = egui::Modifiers::COMMAND;
+    ui.click(track);
+    ui.frames(2);
+    assert_eq!(send_level(), 0.0);
+}
+
+/// Removing an FX instance or a send, and switching the clock source,
+/// cannot be undone, so one click does not do it. Esc disarms a removal.
+#[test]
+fn changes_that_cannot_be_undone_need_a_second_click() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    let view = ui.app.view_mut();
+    view.select(StripRef::Channel(KICK));
+    view.insert = Some(1);
+    ui.open(Screen::Strip);
+
+    // Kick's Compressor, the only "Remove" in the FX column.
+    let painted = ui.click_in_row("Bypass", "Remove");
+    assert_eq!(fake.show().fx.len(), 2, "one click removes the FX");
+    assert!(contains(&painted, "Confirm remove"));
+    ui.frame(vec![Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let painted = ui.frames(1);
+    assert!(!contains(&painted, "Confirm remove"), "Esc disarms");
+    ui.click_in_row("Bypass", "Remove");
+    ui.click_text("Confirm remove");
+    assert!(fake.show().fx(support::COMP).is_err());
+
+    // Kick's send to Main: the first send row.
+    ui.click_in_row("Pre fader", "Remove");
+    assert_eq!(fake.show().channels[0].sends.len(), 2, "one click removes");
+    ui.click_text("Confirm");
+    assert_eq!(fake.show().channels[0].sends.len(), 1);
+
+    ui.open(Screen::Setup);
+    ui.click_text("fake-device");
+    assert_eq!(fake.show().clock, ClockSource::Tunnel, "one click switches");
+    let painted = ui.frames(1);
+    assert!(contains(&painted, "Audio stops while the engine restarts"));
+    ui.click_text("Switch");
+    assert_eq!(
+        fake.show().clock,
+        ClockSource::Local("fake-device".to_owned())
+    );
+}
+
+/// The cue column sets the source of the cue bus when no strip is soloed.
+#[test]
+fn the_cue_column_sets_the_idle_source() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.click_text("Silent");
+    let painted = ui.frames(1);
+    let title = find(&painted, "Cue source");
+    let main = painted
+        .iter()
+        .filter(|line| line.text == "Main" && line.rect.top() > title.bottom())
+        .map(|line| line.rect.center())
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .expect("the picker lists Main");
+    ui.click(main);
+    ui.frames(2);
+    assert_eq!(fake.show().cue.idle, CueSource::Bus(MAIN));
+}
+
+/// The Setup screen saves the running show to the engine's library and
+/// loads a stored show after a confirmation.
+#[test]
+fn the_show_library_saves_and_loads() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    let painted = ui.open(Screen::Setup);
+    assert!(contains(&painted, "No stored shows."));
+    ui.click_in_row("Rename", "Save");
+    let painted = ui.frames(2);
+    assert!(
+        contains(&painted, "running"),
+        "the list shows the saved show"
+    );
+
+    fake.commit(Change::Edits(vec![Edit::RenameShow("Late".to_owned())]));
+    ui.click_in_row("running", "Demo");
+    ui.click_text("Load");
+    assert_eq!(fake.show().name, "Late", "one click loads");
+    ui.click_text("Confirm load");
+    assert_eq!(fake.show().name, "Demo");
 }
 
 /// Host notices draw as fault lines, and a pairing request shows its code
-/// alone on a line and gives back the operator's choice.
+/// alone on a line and gives back the operator's choice, also on Esc.
 #[test]
 fn host_notices_and_pairing_draw_through_the_app() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.host = HostState {
-        notices: vec![HostNotice {
-            level: NoticeLevel::Warn,
-            title: "MIDI input",
-            message: "No MIDI device is open.".to_owned(),
-        }],
+        notices: vec![
+            HostNotice {
+                level: NoticeLevel::Warn,
+                title: "MIDI input",
+                message: "No MIDI device is open.".to_owned(),
+                action: None,
+            },
+            HostNotice {
+                level: NoticeLevel::Fault,
+                title: "Local engine",
+                message: "The engine stopped after repeated DSP faults.".to_owned(),
+                action: Some(NoticeAction::RestartEngine),
+            },
+        ],
         pairing: Some(PairingRequest {
             name: "Laptop".to_owned(),
             code: "123456".to_owned(),
@@ -620,5 +774,37 @@ fn host_notices_and_pairing_draw_through_the_app() {
     }
     find(&painted, "123456");
     ui.click_text("Reset pairing");
-    assert_eq!(ui.pairing, Some(PairingAction::Reset));
+    assert_eq!(ui.action, Some(HostAction::Pairing(PairingAction::Reset)));
+    ui.action = None;
+    ui.frame(vec![Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    assert_eq!(
+        ui.action,
+        Some(HostAction::Pairing(PairingAction::Dismiss)),
+        "Esc dismisses"
+    );
+
+    // Without the modal, a notice's action goes back to the host.
+    ui.host.pairing = None;
+    ui.click_text("Restart engine");
+    assert_eq!(
+        ui.action,
+        Some(HostAction::Notice(NoticeAction::RestartEngine))
+    );
+}
+
+/// A closed link shows a fault line with a shortcut to the Connect screen.
+#[test]
+fn a_lost_link_offers_connect() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::desktop(&fake);
+    ui.frames(4);
+    fake.set_state(LinkState::Disconnected);
+    ui.click_in_row("Link lost", "Connect");
+    assert_eq!(ui.app.view_mut().screen, Screen::Connect);
 }

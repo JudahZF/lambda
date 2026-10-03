@@ -6,9 +6,9 @@
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{FxInstance, FxKind, ParamDesc, ParamKind, ParamRef, ParamValue};
 
-use crate::app::Cx;
+use crate::app::{Armed, Cx};
 use crate::scale::Scale;
-use crate::theme::widgets::{action, paint_text, reduction_meter, slider, toggle};
+use crate::theme::widgets::{action, paint_text, reduction_meter, slider, toggle, two_step};
 use crate::theme::{LINE, Role, Token, space};
 
 /// The narrowest column of parameters.
@@ -23,7 +23,8 @@ pub const fn reduces_gain(kind: FxKind) -> bool {
 }
 
 /// The FX panel of one instance: bypass, remove, gain reduction and every
-/// parameter. Returns true when the operator asks to remove the instance.
+/// parameter. Remove is apart from Bypass and needs a second click.
+/// Returns true when the operator confirms the removal.
 pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance) -> bool {
     let mut remove = false;
     ui.horizontal(|ui| {
@@ -31,7 +32,15 @@ pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance) -> bool {
         if toggle(ui, "Bypass", cx.online, fx.bypass, Token::Info, None).clicked() {
             cx.set(ParamRef::FxBypass(fx.id), ParamValue::Switch(!fx.bypass));
         }
-        remove = action(ui, "Remove", cx.online, false).clicked();
+        ui.add_space(space::S24);
+        remove = two_step(
+            ui,
+            &mut cx.view.armed,
+            Armed::RemoveFx(fx.id),
+            "Remove",
+            "Confirm remove",
+            cx.online,
+        );
     });
     ui.add_space(space::S8);
     if reduces_gain(fx.kind) {

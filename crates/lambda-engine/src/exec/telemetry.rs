@@ -12,6 +12,7 @@ pub struct Telemetry {
     peak_block_ns: AtomicU64,
     /// Total task time of each worker. Index 0 is the lead.
     busy_ns: Box<[AtomicU64]>,
+    peak_busy_ns: Box<[AtomicU64]>,
 }
 
 /// One read of [`Telemetry`].
@@ -27,6 +28,8 @@ pub struct TelemetryReading {
     /// Total time that each worker spent in tasks since the pool started.
     /// Index 0 is the lead.
     pub busy: Vec<Duration>,
+    /// Longest task time per block for each worker since the previous read.
+    pub peak_busy: Vec<Duration>,
 }
 
 impl Telemetry {
@@ -36,13 +39,16 @@ impl Telemetry {
             last_block_ns: AtomicU64::new(0),
             peak_block_ns: AtomicU64::new(0),
             busy_ns: (0..workers).map(|_| AtomicU64::new(0)).collect(),
+            peak_busy_ns: (0..workers).map(|_| AtomicU64::new(0)).collect(),
         }
     }
 
     /// Adds task time to a worker. Only that worker calls it.
     pub(super) fn add_busy(&self, worker: usize, busy: Duration) {
         if let Some(total) = self.busy_ns.get(worker) {
-            total.fetch_add(nanos(busy), Relaxed);
+            let ns = nanos(busy);
+            total.fetch_add(ns, Relaxed);
+            self.peak_busy_ns[worker].fetch_max(ns, Relaxed);
         }
     }
 
@@ -61,6 +67,11 @@ impl Telemetry {
             blocks: self.blocks.load(Relaxed),
             last_block: Duration::from_nanos(self.last_block_ns.load(Relaxed)),
             peak_block: Duration::from_nanos(self.peak_block_ns.swap(0, Relaxed)),
+            peak_busy: self
+                .peak_busy_ns
+                .iter()
+                .map(|ns| Duration::from_nanos(ns.swap(0, Relaxed)))
+                .collect(),
             busy: self
                 .busy_ns
                 .iter()
@@ -73,4 +84,22 @@ impl Telemetry {
 /// Nanoseconds, saturated to `u64` (584 years).
 fn nanos(time: Duration) -> u64 {
     u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_peak_is_not_the_mean_and_resets_on_read() {
+        let telemetry = Telemetry::new(1);
+        telemetry.add_busy(0, Duration::from_nanos(10));
+        telemetry.end_block(Duration::from_nanos(20));
+        telemetry.add_busy(0, Duration::from_nanos(100));
+        telemetry.end_block(Duration::from_nanos(120));
+        let reading = telemetry.read();
+        assert_eq!(reading.busy, vec![Duration::from_nanos(110)]);
+        assert_eq!(reading.peak_busy, vec![Duration::from_nanos(100)]);
+        assert_eq!(telemetry.read().peak_busy, vec![Duration::ZERO]);
+    }
 }

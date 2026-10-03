@@ -1,34 +1,47 @@
 # Remote control: pairing and certificate pins
 
 Lambda remote control uses TLS and binary WebSocket messages. It does not carry
-audio. The default TCP port is **5190**. Each binary message contains exactly one
-CBOR item. The server caps both a frame and a reassembled message at **1 MiB**.
+audio. The applications listen on all IPv4 interfaces. `ServerConfig::bind` selects
+the listener address, and `ServerConfig::advertise` enables DNS-SD. Tests use
+loopback with advertisement disabled, except the ignored discovery test.
+`ServerConfig::pairing` permits new pairing only when the operator can read a code. The default TCP port is
+**5190**; the host settings keep the port (`--port` on both apps). Each binary
+message contains exactly one CBOR item. The server caps both a frame and a
+reassembled message at **1 MiB**.
 
 ## Operators
 
 1. Start the engine with its persistent data directory. `Server::start` creates
    one self-signed certificate and private key on first use. It reuses them on
    later starts. Keep this directory when you upgrade or move the engine.
-2. On the remote client, select the engine address and request pairing. On first
-   use, `RemoteLink::connect(address, None, name, client_directory)` returns
-   `RemoteError::PairingRequired`. The engine receives a pairing prompt.
+2. On the remote client, select the engine address and connect without a code
+   (in the desktop: the Connect screen, or `lambda --remote HOST[:PORT]`). On
+   first use, `RemoteLink::connect(address, None, name, client_directory)`
+   returns `RemoteError::PairingRequired`. The engine receives a pairing
+   prompt.
 3. Show the prompt through `Server::try_pairing` or
    `Server::recv_pairing_timeout`. A desktop host can show it in its local UI;
    `lambda-engine serve` prints each new code once, only when stdout is a
-   terminal. Service logs contain no code; restart in an interactive terminal
-   or use the desktop engine window to view it. This is an operator
+   terminal. Non-terminal serve disables new pairing; it still accepts saved
+   tokens. Restart in an interactive terminal to pair a new client. This is an operator
    action, not a routine log event. Client names are untrusted plain text.
 4. Read the six-digit code at the engine. Enter it on the client, then connect
    again with `Some(PairingCode)`. The code expires after five minutes. A live
-   code has at most five failed attempts across **all** connections. Repeated
-   pairing requests do not reset its code, deadline, or attempt counter.
+   server has at most five failed attempts across **all** connections and
+   successive codes, including expiry. Requests do not reset that counter.
 5. A successful code is single-use. The client saves its token and certificate
    fingerprint. Later connections use them without asking for a new code.
 
-A locked code stays locked **after expiry**. Only the local operator can call
-`Server::reset_pairing` (the desktop Reset pairing button), or restart the headless
-server to reset the lock. The next request creates a new
-code. Reset is not exposed to remote peers.
+The attempt budget survives code expiry. A locked server stays locked
+**after expiry**. Successful pairing or a local reset clears the counter. A locked server sends no new
+prompt and makes no new code. Only the local operator can clear the lock:
+call `Server::reset_pairing` (the desktop Reset pairing button), or restart
+the engine. The next request then creates a new code. Reset is not exposed to
+remote peers. The reset also cancels a live code; paired clients stay paired.
+
+In this version the desktop shows Reset pairing only in the pairing prompt.
+After a lock, no new prompt comes, so when the last prompt closes, restart the
+desktop app to clear the lock.
 
 The server emits at most 16 queued pairing prompts. The host should drain them
 promptly. A repeated request for a live code may emit the same code with a
@@ -75,8 +88,11 @@ A remote client stores:
 
 Writes use a fresh file, file sync, atomic rename, and parent directory sync.
 On macOS and Linux, private directories use mode `0700` and newly written files
-use `0600`. The desktop stores remote credentials and saved addresses under
-`<data>/remote-clients/<sha256-address>/`; the engine stores hashed tokens under
+use `0600`. The desktop keeps one directory per saved engine,
+`<data>/remote-clients/<sha256-hex of the address as entered>/`. It contains
+the `address` file (the address as a CBOR text string) and the `.client`
+credential file. Forget on the Connect screen removes the directory. The
+engine stores hashed tokens under
 `<data>/clients/` and its identity under `<data>/tls/`. Protect backups of all
 three directories. A client token is a bearer
 credential and must not appear in logs, URLs, HTTP headers, or crash reports.
@@ -133,7 +149,8 @@ pair-ready   = [4, maximum-window-seconds: uint]
 Sequence on `/pair`:
 
 1. Send `pair-request` with the client name.
-2. Receive `pair-ready`. Its current window value is 300. It is a protocol
+2. Receive `pair-ready`, or `pair-failed` with locked when pairing is disabled
+   or its attempt budget is exhausted. Its current window value is 300. It is a protocol
    maximum, not a promise that an existing code has 300 seconds left.
 3. If the operator has no code yet, close this connection. The local prompt is
    already queued. Reconnect on `/pair` when the code is available. Or keep this
@@ -147,7 +164,8 @@ Sequence on `/pair`:
 On `/control`, send that hello as the first binary message. Validate the saved
 pin during TLS, before the WebSocket handshake and before sending the token.
 
-The server checks the hash of the hello token against every stored digest. Byte
+The server decodes only the hello envelope and body before authentication;
+it rejects request bodies without decoding them. The server checks the hash of the hello token against every stored digest. Byte
 comparisons have no secret-dependent early exit, and the token search does not
 stop at the first match. If authentication fails, it sends
 `EngineMessage::Refused` with `RefusalReason::Unauthorized` and closes. An
@@ -181,6 +199,26 @@ has bounded outbound and inbound queues of 128 messages. A full outbound queue
 returns `RemoteError::Busy`. A stalled inbound consumer closes the connection
 instead of growing memory without bound. Dropping the link closes and joins its
 worker. It does not reconnect automatically or silently replace a pin.
+
+### Engine restarts
+
+The host restarts its engine when the clock fails or changes, when the show
+selects another clock or rate, after a DSP fault, and on an operator restart
+(architecture section 8.3). The WebSocket stays open. The client receives a new
+`EngineMessage::Hello` with a new run ID, then `Capabilities`. Its
+subscriptions are gone: subscribe again with a snapshot. Requests sent while no
+engine runs wait and go to the next engine.
+
+### Not in version 1
+
+- **Remote MIDI learn.** The protocol has no message for the MIDI input that
+  the engine receives. A remote UI can edit the MIDI map
+  (`Edit::SetMidiMap`), but only a UI in the same process as the host can learn
+  a binding.
+- **Host status.** The protocol has no host-status message. A remote client
+  does not see a clock wait, a DSP fault or a halted engine; it sees only that
+  the engine does not answer until the next hello.
+- Per-client permissions. Every paired client has full control.
 
 ## Discovery
 

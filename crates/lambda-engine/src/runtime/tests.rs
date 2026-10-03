@@ -405,3 +405,43 @@ fn real_time_threads_do_not_allocate_under_plan_swaps_and_parameters() {
         "every plan is freed"
     );
 }
+
+/// A clockless lead consumes and returns more plans than either ring can hold.
+#[test]
+fn parked_clockless_lead_installs_plans_and_returns_them() {
+    let fixture = Fixture::new();
+    let mut previous = fixture.plan(1, 1, None);
+    let (mut link, io, lead) = start(
+        Arc::clone(&previous),
+        PoolConfig {
+            workers: NonZeroU16::MIN,
+            realtime: None,
+        },
+        NoAlloc,
+    )
+    .unwrap();
+    drop(io);
+    let worker = thread::spawn(move || lead.run());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let total = 3 * PLAN_RING;
+    let mut returned = 0;
+    for index in 0..total {
+        let next = fixture.plan(u64::try_from(index).unwrap() + 2, 1, Some(&previous));
+        while link.send_plan(Arc::clone(&next)).is_err() {
+            returned += link.collect_returned();
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        previous = next;
+        returned += link.collect_returned();
+    }
+    while returned < total {
+        returned += link.collect_returned();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(link.installed(), previous.id());
+    assert_eq!(link.counters().blocks, 0);
+    link.stop();
+    worker.join().unwrap();
+}

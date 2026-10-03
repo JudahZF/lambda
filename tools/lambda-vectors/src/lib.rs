@@ -331,6 +331,12 @@ mod tests {
     }
 
     #[test]
+    fn committed_vectors_match_the_kernels() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors");
+        check(&directory).expect("reference vectors changed: run lambda-vectors generate");
+    }
+
+    #[test]
     fn generated_files_pass_check_and_edits_or_extra_files_fail() {
         let directory = TempDirectory::new();
         let files = generate(&directory.0).expect("generate reference files");

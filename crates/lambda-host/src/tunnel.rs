@@ -171,6 +171,18 @@ impl TunnelIo {
     }
 }
 
+/// Sums cumulative counters of the Lambda input flows.
+pub fn receive_counters(flows: &[tunnel_types::RxStats]) -> lambda_protocol::TunnelCounters {
+    flows.iter().fold(
+        lambda_protocol::TunnelCounters { late: 0, lost: 0 },
+        |mut total, flow| {
+            total.late = total.late.saturating_add(flow.late);
+            total.lost = total.lost.saturating_add(flow.lost);
+            total
+        },
+    )
+}
+
 /// Locks the device. A panic while it was locked left no broken state:
 /// the device has its own threads.
 fn lock(device: &Mutex<Device>) -> std::sync::MutexGuard<'_, Device> {

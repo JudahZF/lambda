@@ -107,6 +107,17 @@ pub fn action(ui: &mut Ui, label: &str, enabled: bool, selected: bool) -> Respon
         (true, true) => Token::Base,
         (true, false) => Token::Text,
     };
+    action_in(ui, label, token, enabled, selected)
+}
+
+/// A secondary [`action`] in the dim text colour, such as a count of
+/// more items. It is always enabled and never selected.
+pub fn dim_action(ui: &mut Ui, label: &str) -> Response {
+    action_in(ui, label, Token::Dim, true, false)
+}
+
+/// Draws an action with its label in `token`.
+fn action_in(ui: &mut Ui, label: &str, token: Token, enabled: bool, selected: bool) -> Response {
     let galley = galley(ui, label, Role::Body, token, f32::INFINITY);
     let pad = space::S6;
     let size = Vec2::new(galley.size().x + pad * 2.0, LINE);
@@ -345,16 +356,43 @@ pub fn popover<R>(
         .constrain(true)
         .fade_in(false)
         .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(Token::Base.color())
-                .stroke(Token::Dim.hairline())
-                .inner_margin(egui::Margin::symmetric(12, 8))
+            popover_frame()
                 .show(ui, |ui| {
                     ui.set_width(width);
                     add_contents(ui)
                 })
                 .inner
         })
+}
+
+/// The frame of a popover: the base fill and a dim hairline border.
+fn popover_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Token::Base.color())
+        .stroke(Token::Dim.hairline())
+        .inner_margin(egui::Margin::symmetric(12, 8))
+}
+
+/// A popover in the middle of the screen over a dimmed backdrop. The UI
+/// under it gets no pointer input and no keyboard focus. Returns what
+/// `add_contents` returns, and true when the operator presses Esc.
+pub fn modal<R>(
+    ctx: &egui::Context,
+    id: Id,
+    width: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    let response = egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).fade_in(false))
+        .backdrop_color(Token::Base.color().gamma_multiply(0.6))
+        .frame(popover_frame())
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            add_contents(ui)
+        });
+    let escape = response.is_top_modal
+        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    (response.inner, escape)
 }
 
 /// A popover title: medium text at the left, a dim detail at the right.
@@ -384,8 +422,8 @@ pub fn popover_title(ui: &mut Ui, title: &str, detail: &str) {
 
 /// A label row and a horizontal track for a continuous value: the name at
 /// the left, the reading at the right, a 2 px track with a 2 × 12 px
-/// marker under them. Click or drag sets the value; Shift drags finely;
-/// Ctrl-click (Cmd-click on macOS) sets `reset`. Returns the new value
+/// marker under them. Drag moves the value (Shift: finely); a click alone
+/// does not. Ctrl-click (Cmd-click on macOS) sets `reset`. Returns the new value
 /// while the operator moves it. A disabled slider is faint and does not
 /// react.
 pub fn slider(
@@ -453,7 +491,10 @@ pub fn slider(
         .filter(|target| target.total_cmp(&shown).is_ne())
 }
 
-/// The position that a horizontal track gives for this frame's input.
+/// The position that a horizontal track gives for this frame's input. The
+/// track is relative, as the fader is: a press or a click does not move the
+/// value, so a stray click cannot jump a send level. A drag moves it by the
+/// pointer's travel.
 fn horizontal_target(
     ui: &Ui,
     response: &Response,
@@ -462,20 +503,39 @@ fn horizontal_target(
     reset: f32,
 ) -> Option<f32> {
     let (command, fine) = ui.input(|input| (input.modifiers.command, input.modifiers.shift));
-    // A reset needs the modifier, so a stray double-click cannot jump the
-    // level; the press under the modifier does not move the value.
     if command {
         return response.clicked().then_some(reset);
     }
-    if response.dragged() && fine {
-        let delta = response.drag_delta().x / track.width() * 0.1;
-        return Some((position + delta).clamp(0.0, 1.0));
+    if !response.dragged() {
+        return None;
     }
-    if response.is_pointer_button_down_on() || response.clicked() {
-        let pointer = response.interact_pointer_pos()?;
-        return Some(((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0));
+    let fine = if fine { 0.1 } else { 1.0 };
+    let delta = response.drag_delta().x / track.width() * fine;
+    Some((position + delta).clamp(0.0, 1.0))
+}
+
+/// An action for a change that cannot be undone, such as a removal. The
+/// first click arms it: `armed` holds `this`, and the action shows
+/// `confirm`, inverted. The second click returns true and disarms it.
+pub fn two_step<T: PartialEq>(
+    ui: &mut Ui,
+    armed: &mut Option<T>,
+    this: T,
+    label: &str,
+    confirm: &str,
+    enabled: bool,
+) -> bool {
+    let confirming = armed.as_ref() == Some(&this);
+    let shown = if confirming { confirm } else { label };
+    if !action(ui, shown, enabled, confirming).clicked() {
+        return false;
     }
-    None
+    if confirming {
+        *armed = None;
+    } else {
+        *armed = Some(this);
+    }
+    confirming
 }
 
 /// The position to show: while the operator drags, the dragged position

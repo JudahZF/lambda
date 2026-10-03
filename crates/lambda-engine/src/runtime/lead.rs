@@ -4,7 +4,8 @@ use std::cmp::Ordering;
 use std::iter;
 use std::mem;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+use std::sync::atomic::fence;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ pub(super) struct Rings {
 pub enum Step {
     /// It ran one block.
     Ran,
-    /// No full input block was ready. Nothing changed.
+    /// No full input block was ready. Control changes were still applied.
     Idle,
     /// The runtime is stopped.
     Stopped,
@@ -84,6 +85,8 @@ impl Lead {
     pub(super) fn serve(&mut self) {
         // `set` fails only if this lead served before, on this thread.
         let _ = self.shared.lead.set(thread::current());
+        // Pair with the sender fences: registration must precede checking work.
+        fence(SeqCst);
         loop {
             match self.step() {
                 Step::Ran => {}
@@ -120,12 +123,12 @@ impl Lead {
         if self.shared.stop.load(Acquire) {
             return Step::Stopped;
         }
-        if self.shared.captured.load(Acquire) == self.taken {
-            return Step::Idle;
-        }
         let start = Instant::now();
         self.install_plans();
         self.apply_params();
+        if self.shared.captured.load(Acquire) == self.taken {
+            return Step::Idle;
+        }
         self.take_input();
         self.pool.run_block();
         self.publish_output();
