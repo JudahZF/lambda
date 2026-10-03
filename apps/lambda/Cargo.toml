@@ -10,6 +10,13 @@ publish.workspace = true
 [dependencies]
 eframe.workspace = true
 lambda-ui.workspace = true
+lambda-host.workspace = true
+lambda-model.workspace = true
+lambda-protocol.workspace = true
+sha2 = "0.11"
+tempfile = "3.27"
+tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "170499eddadac58b36eee0c00e3477c40156fa24" }
+tunnel-device = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "170499eddadac58b36eee0c00e3477c40156fa24" }
 
 [lints]
 workspace = true

@@ -14,6 +14,8 @@
 //! | [`midi`] | MIDI input and the MIDI map |
 //! | [`osc`] | The OSC server |
 
+mod discovery;
+
 pub mod audio;
 pub mod clients;
 pub mod host;
@@ -23,3 +25,8 @@ pub mod paths;
 pub mod remote;
 pub mod server;
 pub mod tunnel;
+
+pub use host::{
+    Calibration, ClockStatus, CostSource, Host, HostConfig, HostError, HostStatus, InputStatus,
+};
+pub use paths::{DataDir, Paths, Settings};

@@ -128,7 +128,7 @@ transaction = {
 
 chunk = {
   0 => u64,                                   ; offset
-  1 => u64,                                   ; total size
+  1 => u64,                                   ; total size; uploads capped at MAX_SHOW_BYTES = 16777216
   2 => bstr .size (0..65536),                 ; data, at most MAX_CHUNK
 }
 
@@ -188,7 +188,7 @@ show-entry = {
   1 => tstr,
 }
 
-failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3 )
+failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4 )
 
 ; ---------------------------------------------------------------- pushed
 

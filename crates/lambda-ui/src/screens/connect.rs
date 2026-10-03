@@ -1,0 +1,180 @@
+//! Connect: the engine that this UI talks to, engines on the network,
+//! saved engines, an address and a pairing code.
+//!
+//! A new link replaces the session. It opens in the background; the screen
+//! shows its state and, if it fails, the reason in plain words. It shows
+//! only when the desktop app gives a [`Connector`].
+
+use egui::Ui;
+
+use crate::app::Cx;
+use crate::connect::{ConnectError, Connector, PairingCode};
+use crate::link::{EngineLink, LinkState};
+use crate::theme::widgets::{action, list_row, note, section, text, text_field};
+use crate::theme::{Role, Token, space};
+
+/// The width of each column.
+const COLUMN: f32 = 340.0;
+
+/// The state of the Connect screen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectView {
+    /// The address draft.
+    pub address: String,
+    /// The pairing code draft.
+    pub code: String,
+    /// The address of the engine that the session talks to; `None` for
+    /// this machine.
+    pub current: Option<String>,
+}
+
+/// The engine that the operator asks to connect to.
+enum Target {
+    /// The engine in this process.
+    Local,
+    /// The engine at an address, with a pairing code if one is given.
+    Remote(String, Option<PairingCode>),
+}
+
+/// Draws the Connect screen. Returns a new link when the operator opens
+/// one.
+pub fn show(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    connector: &mut dyn Connector,
+    link: LinkState,
+    failure: Option<ConnectError>,
+) -> Option<Box<dyn EngineLink>> {
+    let found = connector.found();
+    let saved = connector.saved();
+    let mut target: Option<Target> = None;
+    let mut forget = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.add_space(space::S16);
+                ui.spacing_mut().item_spacing.x = space::S24;
+                ui.vertical(|ui| {
+                    ui.set_width(COLUMN);
+                    current(ui, cx, link, failure, &mut target);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(COLUMN);
+                    address(ui, cx, &mut target);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(COLUMN);
+                    section(ui, "On the network");
+                    if found.is_empty() {
+                        text(ui, "No engines found yet.", Role::Body, Token::Dim);
+                    }
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for engine in &found {
+                        let picked = cx.view.connect.address == engine.address;
+                        if list_row(ui, &engine.name, &engine.address, picked, true).clicked() {
+                            cx.view.connect.address.clone_from(&engine.address);
+                        }
+                    }
+                    ui.spacing_mut().item_spacing.y = space::S4;
+                    section(ui, "Saved engines");
+                    if saved.is_empty() {
+                        text(ui, "No engines paired yet.", Role::Body, Token::Dim);
+                    }
+                    for engine in &saved {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = space::S4;
+                            ui.vertical(|ui| {
+                                ui.set_width(COLUMN - 136.0);
+                                text(ui, &engine.name, Role::Title, Token::Text);
+                                text(ui, &engine.address, Role::Body, Token::Dim);
+                            });
+                            if action(ui, "Connect", true, false).clicked() {
+                                target = Some(Target::Remote(engine.address.clone(), None));
+                            }
+                            if action(ui, "Forget", true, false).clicked() {
+                                forget = Some(engine.address.clone());
+                            }
+                        });
+                        ui.add_space(space::S8);
+                    }
+                });
+            });
+        });
+    if let Some(address) = forget {
+        connector.forget(&address);
+    }
+    let link = match target? {
+        Target::Remote(address, code) => {
+            let link = connector.connect(&address, code);
+            cx.view.connect.current = Some(address);
+            link
+        }
+        Target::Local => {
+            cx.view.connect.current = None;
+            connector.local()
+        }
+    };
+    cx.view.connect.code.clear();
+    Some(link)
+}
+
+/// The engine that the session talks to, its state, and why it failed.
+fn current(
+    ui: &mut Ui,
+    cx: &Cx<'_>,
+    link: LinkState,
+    failure: Option<ConnectError>,
+    target: &mut Option<Target>,
+) {
+    section(ui, "Engine");
+    let name = cx.view.connect.current.as_deref().unwrap_or("This machine");
+    text(ui, name, Role::Title, Token::Text);
+    let (state, token) = match link {
+        LinkState::Connected if cx.mirror.hello().is_some() => ("Connected", Token::Text),
+        LinkState::Connected | LinkState::Connecting => ("Connecting", Token::Warn),
+        LinkState::Disconnected => ("Not connected", Token::Warn),
+    };
+    text(ui, state, Role::Body, token);
+    if let Some(failure) = failure {
+        ui.add_space(space::S4);
+        note(ui, failure.text(), Token::Fault);
+    }
+    ui.add_space(space::S8);
+    if cx.view.connect.current.is_some() && action(ui, "Use this machine", true, false).clicked() {
+        *target = Some(Target::Local);
+    }
+}
+
+/// The address and pairing-code fields, and Connect.
+fn address(ui: &mut Ui, cx: &mut Cx<'_>, target: &mut Option<Target>) {
+    section(ui, "Connect to an engine");
+    text(ui, "Address", Role::Label, Token::Dim);
+    text_field(
+        ui,
+        &mut cx.view.connect.address,
+        "host or host:port",
+        COLUMN,
+    );
+    ui.add_space(space::S8);
+    text(ui, "Pairing code", Role::Label, Token::Dim);
+    text_field(ui, &mut cx.view.connect.code, "six digits", 120.0);
+    let code = cx.view.connect.code.trim();
+    let parsed: Option<Result<PairingCode, _>> = (!code.is_empty()).then(|| code.parse());
+    let address = cx.view.connect.address.trim().to_owned();
+    ui.add_space(space::S8);
+    let ready = !address.is_empty() && !matches!(parsed, Some(Err(_)));
+    if action(ui, "Connect", ready, false).clicked() {
+        *target = Some(Target::Remote(address, parsed.and_then(Result::ok)));
+    }
+    ui.add_space(space::S8);
+    let hint = if matches!(parsed, Some(Err(_))) {
+        ("A pairing code is six digits.", Token::Warn)
+    } else {
+        (
+            "The first time, read the code on the engine (its window, or lambda-engine pair) and enter it here.",
+            Token::Dim,
+        )
+    };
+    note(ui, hint.0, hint.1);
+}

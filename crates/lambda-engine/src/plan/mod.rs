@@ -22,8 +22,14 @@
 //!   order: each channel or bus send at its tap, with its level and pan,
 //!   through a compensation delay so that all sources arrive aligned. Then
 //!   inserts, mute, fader, pan, taps and meters.
-//! - The last layer: the cue bus (PFL or AFL sum of the soloed strips, or
-//!   its idle source), then the output patch into the output block.
+//! - The last layer: parallel tasks. The cue task sums the cue bus (PFL or
+//!   AFL of the soloed strips, or its idle source); it exists only if an
+//!   output plays the cue bus. Each output task takes up to
+//!   [`OUTPUT_BATCH`] bus entries of the output patch and delays each bus
+//!   signal by its output compensation.
+//! - After the pool, the lead assembles the output block
+//!   ([`Plan::output`]): silence, then each patch entry in patch order (a
+//!   later entry overwrites an earlier one on the same output channel).
 //!
 //! Rules:
 //!
@@ -41,7 +47,8 @@
 //!   strip that has a send to it, and the cue task can read the PFL and AFL
 //!   tap of every strip.
 //!
-//! Signal widths:
+//! Signal widths (the contract with the exact arithmetic is
+//! `spec/dsp/base.md`, "Engine signal widths"):
 //!
 //! - A strip has three taps: pre-fader (strip width), post-fader before pan
 //!   (strip width) and post-fader after pan or balance (always stereo).
@@ -62,16 +69,22 @@
 //!   when bypassed: a bypassed insert delays by its latency) plus, for a
 //!   bus, the latest arrival of its sources.
 //! - Each bus source has a compensation delay, so that all sources of a bus
-//!   arrive aligned. Compensation does not cover the alignment delay: that
-//!   is the operator's offset, and a change to it must not compile.
-//! - Bus outputs have a compensation delay to the longest output path. The
-//!   plan latency is that path's latency; the runtime adds one block.
-//! - Cue outputs are not compensated: they are monitoring paths. Their
-//!   latency depends on the solo or idle source and is not the declared latency.
+//!   arrive aligned.
+//! - Every output plays at the plan latency ([`Layout::latency`]): the
+//!   longest path to any output. A bus output delays the bus signal; the
+//!   cue bus delays each solo source and its idle source. If an output plays
+//!   the cue bus, the plan latency covers every strip, because any strip can
+//!   be soloed. The runtime adds one block.
+//! - Compensation does not cover the alignment delay: that is the
+//!   operator's deliberate offset. It is not part of the plan latency, and a
+//!   change to it does not compile.
+//! - A cue solo delay runs only while its strip is soloed; a new solo starts
+//!   with a clear delay, so it plays silence for its delay length first.
 //!
 //! Carry-over: [`Plan::build`] pairs the state of surviving objects with
 //! the previous plan; `Plan::install` swaps it in, so effects, delay
-//! lines and ramps continue. A new strip or send fades in.
+//! lines (also output and cue compensation) and ramps continue. A new strip
+//! or send fades in.
 
 mod buffer;
 mod build;
@@ -93,6 +106,9 @@ pub use meters::{MeterTap, Meters};
 
 /// The number of channels in one layer-0 task.
 pub const BATCH_CHANNELS: usize = 8;
+
+/// The most output patch entries in one output task of the last layer.
+pub const OUTPUT_BATCH: usize = 8;
 
 /// The ID of a plan. The control thread gives each plan the next ID, so
 /// later plans have larger IDs.

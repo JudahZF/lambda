@@ -1,59 +1,546 @@
-use eframe::egui;
+//! The app frame: the head, the fault line, the current screen and its
+//! overlays.
+//!
+//! A screen draws from the [`Mirror`] and the [`View`], and asks for engine
+//! work by pushing [`Command`]s into its [`Cx`]. The app sends them after
+//! the frame. So no screen holds the session while it draws.
 
-use crate::model::ConsoleState;
-use crate::ui::{mixer, stage_editor, theme, toolbar};
+use std::time::Duration;
 
-pub struct ConsoleEditorApp {
-    console: ConsoleState,
+use egui::{Align2, Pos2, Sense, Ui, Vec2};
+use lambda_model::{
+    ChannelId, Edit, InsertSlot, MidiPattern, OutputSource, ParamRef, ParamSet, ParamValue,
+    SourceSide, StripRef,
+};
+use lambda_protocol::{ClientToken, EngineKind, Request};
+
+use crate::connect::Connector;
+use crate::edits::{NewBus, NewChannels};
+use crate::link::{EngineLink, LinkState};
+use crate::mirror::Mirror;
+use crate::network::NetworkLink;
+use crate::screens;
+use crate::screens::connect::ConnectView;
+use crate::screens::network::NetworkView;
+use crate::screens::scenes::ScenesView;
+use crate::screens::setup::SetupView;
+use crate::session::Session;
+use crate::theme::widgets::{action, paint_text, readout};
+use crate::theme::{self, FAULT_LINE, HEAD, LINE, Role, Token, space};
+
+/// A screen of the app. The head shows one tab per screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    /// Channel and bus strips with the main section.
+    Mixer,
+    /// One strip in full: base parameters, sends, inserts and FX.
+    Strip,
+    /// Backend inputs to channel sources; buses and cue to outputs.
+    Patch,
+    /// Scenes, recall scopes and recall safes.
+    Scenes,
+    /// Engine status, clock source, MIDI map and OSC.
+    Setup,
+    /// Tunnel routes into and out of the engine. Only with a
+    /// [`NetworkLink`].
+    Network,
+    /// Engines to connect to. Only with a [`Connector`].
+    Connect,
 }
 
-impl ConsoleEditorApp {
-    pub fn new(creation_context: &eframe::CreationContext<'_>) -> Self {
-        theme::apply(&creation_context.egui_ctx);
-        Self::default()
-    }
+impl Screen {
+    /// Every screen, in tab order.
+    pub const ALL: [Self; 7] = [
+        Self::Mixer,
+        Self::Strip,
+        Self::Patch,
+        Self::Scenes,
+        Self::Setup,
+        Self::Network,
+        Self::Connect,
+    ];
 
-    pub fn console(&self) -> &ConsoleState {
-        &self.console
-    }
-
-    pub fn console_mut(&mut self) -> &mut ConsoleState {
-        &mut self.console
-    }
-}
-
-impl Default for ConsoleEditorApp {
-    fn default() -> Self {
-        Self {
-            console: ConsoleState::default(),
+    /// The tab label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mixer => "Mixer",
+            Self::Strip => "Strip",
+            Self::Patch => "Patch",
+            Self::Scenes => "Scenes",
+            Self::Setup => "Setup",
+            Self::Network => "Network",
+            Self::Connect => "Connect",
         }
     }
 }
 
-impl eframe::App for ConsoleEditorApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Top toolbar — fixed height.
-        egui::Panel::top("toolbar")
-            .resizable(false)
-            .min_size(theme::TOPBAR_HEIGHT)
-            .max_size(theme::TOPBAR_HEIGHT)
-            .show_inside(ui, |ui| {
-                toolbar::show(ui, &mut self.console);
-            });
+/// A popover or modal. One shows at a time; Esc or an outside click
+/// closes it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Overlay {
+    /// The add-channels form.
+    AddChannels(NewChannels),
+    /// The add-bus form.
+    AddBus(NewBus),
+    /// The FX picker for an empty insert position.
+    FxPicker(InsertSlot),
+    /// The bus picker for a new send from a strip.
+    AddSend(StripRef),
+    /// Confirms the removal of a strip.
+    RemoveStrip(StripRef),
+    /// The backend inputs for one source of a channel.
+    InputPicker(ChannelId, SourceSide),
+    /// The outputs for a bus or the cue bus.
+    OutputPicker(OutputSource),
+    /// Every reason of the notice on the fault line.
+    Reasons,
+}
 
-        // Bottom mini-mixer — resizable within sensible bounds.
-        egui::Panel::bottom("mini_mixer")
-            .resizable(true)
-            .default_size(320.0)
-            .min_size(260.0)
-            .max_size(480.0)
-            .show_inside(ui, |ui| {
-                mixer::show(ui, &mut self.console);
-            });
+/// UI state that is not engine state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct View {
+    /// The screen that shows.
+    pub screen: Screen,
+    /// The selected strip.
+    pub selected: Option<StripRef>,
+    /// The selected insert position of the selected strip.
+    pub insert: Option<u8>,
+    /// The open overlay and where it opens.
+    pub overlay: Option<(Overlay, Pos2)>,
+    /// The name draft while the operator renames the selected strip.
+    pub rename: Option<String>,
+    /// The state of the Scenes screen.
+    pub scenes: ScenesView,
+    /// The state of the Setup screen.
+    pub setup: SetupView,
+    /// The state of the Network screen.
+    pub network: NetworkView,
+    /// The state of the Connect screen.
+    pub connect: ConnectView,
+}
 
-        // Central: tabbed stage editor.
-        egui::CentralPanel::default().show_inside(ui, |ui| {
-            stage_editor::show(ui, &mut self.console);
-        });
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            screen: Screen::Mixer,
+            selected: None,
+            insert: None,
+            overlay: None,
+            rename: None,
+            scenes: ScenesView::default(),
+            setup: SetupView::default(),
+            network: NetworkView::default(),
+            connect: ConnectView::default(),
+        }
     }
+}
+
+impl View {
+    /// Selects a strip and forgets the insert and rename of the old one.
+    pub fn select(&mut self, strip: StripRef) {
+        if self.selected != Some(strip) {
+            self.selected = Some(strip);
+            self.insert = None;
+            self.rename = None;
+        }
+    }
+}
+
+/// Engine work that a screen asks for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    /// A request as it is.
+    Request(Request),
+    /// A transaction, based on the mirror's revision when it goes.
+    Transact(Vec<Edit>),
+}
+
+/// What a screen draws with.
+pub struct Cx<'a> {
+    /// The engine state.
+    pub mirror: &'a Mirror,
+    /// The UI state.
+    pub view: &'a mut View,
+    /// The work to send after the frame.
+    pub commands: Vec<Command>,
+    /// The UI time in seconds, for meters.
+    pub now: f64,
+    /// True while the link is open and the show is live.
+    pub online: bool,
+    /// The first MIDI message that the engine received this frame, if the
+    /// link reports MIDI.
+    pub midi: Option<MidiPattern>,
+    /// True if the link reports MIDI, so MIDI learn works.
+    pub reports_midi: bool,
+}
+
+impl Cx<'_> {
+    /// Asks to set one parameter, with no ramp.
+    pub fn set(&mut self, target: ParamRef, value: ParamValue) {
+        self.commands
+            .push(Command::Request(Request::Set(vec![ParamSet {
+                target,
+                value,
+                ramp: None,
+            }])));
+    }
+
+    /// Asks for a transaction.
+    pub fn transact(&mut self, edits: Vec<Edit>) {
+        self.commands.push(Command::Transact(edits));
+    }
+}
+
+/// How serious a [`HostNotice`] is: the colour of its title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeLevel {
+    /// Something does not work, such as the local engine.
+    Fault,
+    /// Something waits or is missing, such as the audio device or MIDI.
+    Warn,
+}
+
+/// A state of the program around the app, such as a fault of the local
+/// engine or a failed MIDI input. It shows on its own fault line while
+/// the host gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostNotice {
+    /// The colour of the title.
+    pub level: NoticeLevel,
+    /// What the notice is about, such as `Local engine` or `MIDI input`.
+    pub title: &'static str,
+    /// The message, in plain words.
+    pub message: String,
+}
+
+/// A request from another client to pair with this machine. The operator
+/// reads the code out to the person at that client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingRequest {
+    /// The name of the client.
+    pub name: String,
+    /// The code to read out.
+    pub code: String,
+    /// The time until the request expires.
+    pub expires_in: Duration,
+}
+
+/// What the operator did with a [`PairingRequest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairingAction {
+    /// Close the request.
+    Dismiss,
+    /// Forget every paired client and close the request.
+    Reset,
+}
+
+/// What the program around the app shows through it in one frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostState {
+    /// One fault line each, under the notice of the engine.
+    pub notices: Vec<HostNotice>,
+    /// A pairing request, shown as a popover.
+    pub pairing: Option<PairingRequest>,
+}
+
+/// The Lambda operator app.
+pub struct LambdaApp {
+    session: Session,
+    view: View,
+    network: Option<Box<dyn NetworkLink>>,
+    connector: Option<Box<dyn Connector>>,
+}
+
+impl LambdaApp {
+    /// An app on `link`. Installs the Bench theme on `ctx`. `token` goes in
+    /// the hello; the in-process link needs none.
+    pub fn new(ctx: &egui::Context, link: Box<dyn EngineLink>, token: Option<ClientToken>) -> Self {
+        theme::install(ctx);
+        Self {
+            session: Session::new(link, token),
+            view: View::default(),
+            network: None,
+            connector: None,
+        }
+    }
+
+    /// Adds the Network screen, on the engine's Tunnel control.
+    #[must_use]
+    pub fn with_network(mut self, network: Box<dyn NetworkLink>) -> Self {
+        self.network = Some(network);
+        self
+    }
+
+    /// Adds the Connect screen, which opens links through `connector`.
+    #[must_use]
+    pub fn with_connector(mut self, connector: Box<dyn Connector>) -> Self {
+        self.connector = Some(connector);
+        self
+    }
+
+    /// Talks to another engine: a new session on `link`. The screen stays;
+    /// the strip selection and any overlay go.
+    pub fn replace_link(&mut self, link: Box<dyn EngineLink>, token: Option<ClientToken>) {
+        self.session = Session::new(link, token);
+        self.view.selected = None;
+        self.view.insert = None;
+        self.view.overlay = None;
+        self.view.rename = None;
+        self.view.scenes = ScenesView::default();
+    }
+
+    /// True if the app has `screen`: the Network and Connect screens need
+    /// what the desktop app gives.
+    pub fn has_screen(&self, screen: Screen) -> bool {
+        match screen {
+            Screen::Network => self.network.is_some(),
+            Screen::Connect => self.connector.is_some(),
+            _ => true,
+        }
+    }
+
+    /// The session.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// The session, to send requests from outside the screens.
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
+    /// The UI state.
+    pub fn view_mut(&mut self) -> &mut View {
+        &mut self.view
+    }
+
+    /// Runs one frame with no host state. See [`Self::frame_with_host`].
+    pub fn frame(&mut self, ui: &mut Ui) {
+        self.frame_with_host(ui, &HostState::default());
+    }
+
+    /// Runs one frame: talks to the engine, then draws the app into `ui`,
+    /// with the notices and pairing request of `host`. Returns what the
+    /// operator did with the pairing request.
+    pub fn frame_with_host(&mut self, ui: &mut Ui, host: &HostState) -> Option<PairingAction> {
+        let now = ui.input(|input| input.time);
+        self.session.pump(now);
+        if !self.has_screen(self.view.screen) {
+            self.view.screen = Screen::Mixer;
+        }
+        let screens: Vec<Screen> = Screen::ALL
+            .into_iter()
+            .filter(|screen| self.has_screen(*screen))
+            .collect();
+        let link = self.session.link_state();
+        let failure = self.session.link_failure();
+        let midi = self.session.take_midi();
+        if ui.input(|input| input.key_pressed(egui::Key::Escape))
+            && self.view.overlay.take().is_none()
+        {
+            self.session.dismiss_notice();
+        }
+        let mut dismiss = false;
+        let mut cx = Cx {
+            mirror: self.session.mirror(),
+            view: &mut self.view,
+            commands: Vec::new(),
+            now,
+            online: link == LinkState::Connected && self.session.mirror().is_live(),
+            midi,
+            reports_midi: self.session.reports_midi(),
+        };
+        egui::Panel::top("head")
+            .exact_size(HEAD)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(Token::Base.color()))
+            .show_inside(ui, |ui| head(ui, &mut cx, link, &screens));
+        let fault_panel = |id: egui::Id| {
+            egui::Panel::top(id)
+                .exact_size(FAULT_LINE)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(Token::FaultTint.color()))
+        };
+        if cx.mirror.notice().is_some() {
+            fault_panel(egui::Id::new("fault"))
+                .show_inside(ui, |ui| dismiss = screens::notice::fault_line(ui, &mut cx));
+        }
+        for (index, notice) in host.notices.iter().enumerate() {
+            fault_panel(egui::Id::new(("host-fault", index)))
+                .show_inside(ui, |ui| screens::notice::host_line(ui, notice));
+        }
+        let mut new_link = None;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Token::Base.color()))
+            .show_inside(ui, |ui| match cx.view.screen {
+                Screen::Mixer => screens::mixer::show(ui, &mut cx),
+                Screen::Strip => screens::editor::show(ui, &mut cx),
+                Screen::Patch => screens::patch::show(ui, &mut cx),
+                Screen::Scenes => screens::scenes::show(ui, &mut cx),
+                Screen::Setup => screens::setup::show(ui, &mut cx),
+                Screen::Network => {
+                    if let Some(network) = self.network.as_deref_mut() {
+                        screens::network::show(ui, &mut cx, network);
+                    }
+                }
+                Screen::Connect => {
+                    if let Some(connector) = self.connector.as_deref_mut() {
+                        new_link = screens::connect::show(ui, &mut cx, connector, link, failure);
+                    }
+                }
+            });
+        screens::overlay::show(ui.ctx(), &mut cx);
+        let pairing = host
+            .pairing
+            .as_ref()
+            .and_then(|request| screens::overlay::pairing(ui.ctx(), request));
+        let commands = std::mem::take(&mut cx.commands);
+        if dismiss {
+            self.session.dismiss_notice();
+        }
+        for command in commands {
+            // A closed link drops the command; the head shows the link state.
+            let _ = match command {
+                Command::Request(request) => self.session.request(request),
+                Command::Transact(edits) => self.session.transact(edits),
+            };
+        }
+        if let Some(link) = new_link {
+            self.replace_link(link, None);
+        }
+        // Meters move at the engine's 30 Hz frame rate.
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        pairing
+    }
+}
+
+impl eframe::App for LambdaApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+}
+
+/// The head: the wordmark, engine readouts and the screen tabs. The
+/// readouts go in order of need, health first; the ones that do not fit
+/// before the tabs are left out whole. Setup shows them all.
+fn head(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
+    let rect = ui.max_rect();
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Token::Hairline.hairline(),
+    );
+    let inner = rect.shrink2(Vec2::new(space::S16, 0.0));
+    paint_text(
+        ui,
+        Pos2::new(inner.left(), inner.center().y),
+        Align2::LEFT_CENTER,
+        "Lambda",
+        Role::Wordmark,
+        Token::Text,
+        f32::INFINITY,
+    );
+    let mut tabs = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    tabs.spacing_mut().item_spacing.x = space::S4;
+    for screen in screens.iter().copied().rev() {
+        let selected = cx.view.screen == screen;
+        if action(&mut tabs, screen.label(), true, selected)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            cx.view.screen = screen;
+            cx.view.overlay = None;
+        }
+    }
+    let cells_rect = egui::Rect::from_min_max(
+        Pos2::new(inner.left() + 96.0, inner.center().y - LINE + 2.0),
+        Pos2::new(tabs.min_rect().left() - space::S24, inner.bottom()),
+    );
+    let mut cells = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(cells_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Min)),
+    );
+    cells.set_clip_rect(cells_rect.intersect(ui.clip_rect()));
+    cells.spacing_mut().item_spacing.x = space::S24;
+    for (label, value, token) in readouts(cx.mirror, link) {
+        if !readout(&mut cells, label, &value, token) {
+            break;
+        }
+    }
+    ui.allocate_rect(rect, Sense::hover());
+}
+
+/// The engine readouts of the head, in order of need: label, value and
+/// colour.
+fn readouts(mirror: &Mirror, link: LinkState) -> Vec<(&'static str, String, Token)> {
+    let capabilities = mirror.capabilities();
+    let (engine, engine_token) = match link {
+        LinkState::Connected if mirror.hello().is_some() => {
+            let kind = match capabilities.map(|caps| caps.kind) {
+                Some(EngineKind::Qubit) => "Qubit",
+                _ => "PC",
+            };
+            (format!("{kind}, online"), Token::Text)
+        }
+        LinkState::Connected | LinkState::Connecting => ("Connecting".to_owned(), Token::Warn),
+        LinkState::Disconnected => ("Offline".to_owned(), Token::Warn),
+    };
+    let mut cells = vec![("Engine", engine, engine_token)];
+    if let Some(load) = mirror.load().filter(|load| load.budget_ns > 0) {
+        let percent = f64::from(load.used_ns) * 100.0 / f64::from(load.budget_ns);
+        let token = if percent >= 85.0 {
+            Token::Warn
+        } else {
+            Token::Text
+        };
+        cells.push(("DSP", format!("{percent:.0}% of budget"), token));
+    }
+    if let Some(telemetry) = mirror.telemetry() {
+        let count = |count: u64| {
+            let token = if count > 0 { Token::Warn } else { Token::Text };
+            (count.to_string(), token)
+        };
+        let (misses, misses_token) = count(telemetry.deadline_misses);
+        cells.push(("Misses", misses, misses_token));
+        let (underruns, underruns_token) = count(telemetry.underruns);
+        cells.push(("Underruns", underruns, underruns_token));
+    }
+    let applying = mirror
+        .pending()
+        .values()
+        .any(|pending| matches!(pending, crate::mirror::Pending::Transaction(_)));
+    if applying {
+        cells.push(("Transaction", "Waiting".to_owned(), Token::Warn));
+    }
+    let show = mirror.show();
+    cells.push((
+        "Show",
+        show.map_or_else(|| "None".to_owned(), |show| show.name.clone()),
+        Token::Text,
+    ));
+    let rate = show.map(|show| show.rate.hz());
+    cells.push((
+        "Rate",
+        rate.map_or_else(|| "–".to_owned(), |hz| format!("{} kHz", hz / 1000)),
+        Token::Text,
+    ));
+    if let Some(caps) = capabilities {
+        let latency = rate.map_or_else(
+            || format!("{} samples", caps.latency),
+            |hz| format!("{:.2} ms", f64::from(caps.latency) * 1000.0 / f64::from(hz)),
+        );
+        cells.extend([
+            ("Block", caps.block_frames.to_string(), Token::Text),
+            ("Latency", latency, Token::Text),
+            ("Workers", caps.workers.to_string(), Token::Text),
+        ]);
+    }
+    cells
 }

@@ -38,33 +38,46 @@ impl CostModel {
     /// The fallback for an unmeasured op. It must not be free by mistake.
     pub const UNKNOWN_NS: u64 = 1_000_000;
 
-    /// Conservative numbers for tests only, not a live-engine calibration.
-    /// The host must load a matching table or call [`super::calibrate`] at
-    /// first start and when the rate, block size or hardware changes.
-    /// Costs scale with frames. The shorter period accounts for a higher rate.
+    /// A fallback table, not a calibration of this machine. The host must
+    /// load a stored table that matches the machine, rate and block size,
+    /// or [`calibrate`](super::calibrate) at first start and when the rate,
+    /// block size or hardware changes. Admission with this table is only
+    /// as good as its guess.
+    ///
+    /// The numbers are about twice the p99 that a release-build calibration
+    /// measured on a desktop x86-64 CPU (Ryzen 5 9600X) at 48 and 96 kHz and
+    /// 16 to 1024 frames: a fixed part plus a part per frame. They do not
+    /// depend on the rate; a higher rate has a shorter block period.
     pub fn estimate(rate: SampleRate, block: BlockFrames) -> Self {
-        let mut ops = HashMap::new();
+        /// The fixed part of each DSP op, in nanoseconds.
+        const FIXED_NS: u64 = 500;
         let frames = u64::from(block.get());
+        let mut ops = HashMap::new();
         for width in Width::ALL {
-            let sides = u64::from(lambda_model::channel_count(width));
-            ops.insert(Op::Strip(width), 1_000 + frames * (200 + 100 * sides));
-            ops.insert(Op::Source(width), 500 + frames * (150 + 50 * sides));
+            let by_width = |[mono, stereo]: [u64; 2]| match width {
+                Width::Mono => mono,
+                Width::Stereo => stereo,
+            };
+            ops.insert(Op::Strip(width), FIXED_NS + frames * 70);
+            ops.insert(Op::Source(width), FIXED_NS + frames * 50);
             for kind in FxKind::ALL {
-                let per_frame = match kind {
-                    FxKind::EqBand | FxKind::HpLp => 100,
-                    FxKind::Eq4 => 400,
-                    FxKind::Eq8 | FxKind::ToneSaturation => 800,
-                    FxKind::Compressor
-                    | FxKind::Gate
-                    | FxKind::Expander
-                    | FxKind::DeEsser
-                    | FxKind::Delay => 300,
-                    FxKind::Reverb => 2_000,
-                };
-                ops.insert(Op::Fx(kind, width), 1_000 + frames * per_frame * sides);
+                let ns = by_width(match kind {
+                    FxKind::EqBand => [90, 95],
+                    FxKind::HpLp => [55, 80],
+                    FxKind::Eq4 => [350, 370],
+                    FxKind::Eq8 => [670, 810],
+                    FxKind::Compressor => [55, 60],
+                    FxKind::Gate => [45, 50],
+                    FxKind::Expander => [45, 45],
+                    FxKind::DeEsser => [95, 95],
+                    FxKind::ToneSaturation => [165, 260],
+                    FxKind::Reverb => [250, 280],
+                    FxKind::Delay => [65, 75],
+                });
+                ops.insert(Op::Fx(kind, width), FIXED_NS + frames * ns);
             }
         }
-        ops.insert(Op::IoChannel, 200 + frames * 10);
+        ops.insert(Op::IoChannel, 50 + frames / 8);
         Self {
             basis: BudgetBasis::Estimate,
             rate,
@@ -72,7 +85,7 @@ impl CostModel {
             machine: machine_identity(),
             ops,
             missing_ns: Self::UNKNOWN_NS,
-            barriers: vec![0, 20_000],
+            barriers: vec![0, 4_000, 8_000, 10_000, 10_000, 20_000],
         }
     }
 

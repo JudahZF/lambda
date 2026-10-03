@@ -49,7 +49,7 @@ const IMPULSE_FRAME: usize = 5;
 struct NoAlloc;
 
 impl WorkerHooks for NoAlloc {
-    type Guard = ();
+    type Guard<'a> = ();
 
     fn start(&self, _worker: usize) {}
 

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::mem;
+use std::ops::Range;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use lambda_dsp::base::{GainStage, PeakMeter, alignment_samples, sum_into};
@@ -13,8 +14,8 @@ use crate::exec::{Program, Task};
 
 use super::layout::{Job, OutputPlan, Target, side_index};
 use super::state::{
-    Compensation, Cue, InputStage, Insert, Source, StripState, Taps, linked_gain, pan_into,
-    polarity,
+    Compensation, Cue, CueDelay, InputStage, Insert, Source, StripState, Taps, linked_gain,
+    pan_into, polarity,
 };
 use super::{Layout, MeterTap, Meters, ParamSlot, PlanConfig, PlanId, Planar};
 
@@ -37,8 +38,8 @@ pub struct Plan {
     /// The I/O input block. The lead writes it before the block; channel
     /// tasks read it.
     input: AtomicRefCell<Planar>,
-    /// The I/O output block. The cue task writes it; the lead reads it
-    /// after the block.
+    /// The I/O output block. [`Plan::output`] assembles it after the
+    /// block.
     output: AtomicRefCell<Planar>,
     /// By strip index.
     strips: Box<[StripCell]>,
@@ -50,7 +51,8 @@ pub struct Plan {
     /// count.
     scratch: Box<[AtomicRefCell<Planar>]>,
     cue: AtomicRefCell<Cue>,
-    /// Scratch and compensation owned by the output task, in patch order.
+    /// Scratch and compensation of each output patch entry, in patch order.
+    /// Its output task owns it. A cue entry has none.
     outputs: Box<[AtomicRefCell<OutputState>]>,
     carry: Carry,
     meters: Meters,
@@ -79,12 +81,17 @@ struct Carry {
     fx: Vec<(usize, usize)>,
     sources: Vec<(usize, usize)>,
     outputs: Vec<(usize, usize)>,
+    /// Strip pairs whose cue solo delay carries over.
+    cue: Vec<(usize, usize)>,
+    /// True if the cue idle delay carries over.
+    cue_idle: bool,
 }
 
 impl Carry {
     /// Pairs every strip by ID and width, every FX instance by ID, kind and
-    /// width, and every bus source by (sending strip, bus) when its delay
-    /// stages match.
+    /// width, every bus source by (sending strip, bus), every output by
+    /// (source, first channel), and the cue delays by strip. Delays pair
+    /// only when their stages match.
     fn new(old: &Plan, new: &Layout, rate: SampleRate) -> Self {
         let before = &old.layout;
         let by_strip: HashMap<_, _> = (before.strips.iter().enumerate())
@@ -102,6 +109,18 @@ impl Carry {
             .enumerate()
             .map(|(i, output)| ((output.origin, output.first), i))
             .collect();
+        let same_stages =
+            |old: u32, new: u32| Compensation::stages(rate, old) == Compensation::stages(rate, new);
+        let idle = |layout: &Layout| {
+            let strip = &layout.strips[layout.cue_idle?];
+            Some((strip.strip, strip.cue_delay))
+        };
+        let cue_idle = match (idle(before), idle(new)) {
+            (Some((old, old_delay)), Some((new, new_delay))) => {
+                old == new && same_stages(old_delay, new_delay)
+            }
+            _ => false,
+        };
         Self {
             from: Some(old.id),
             strips: (new.strips.iter().enumerate())
@@ -110,6 +129,13 @@ impl Carry {
                     (before.strips[o].width == strip.width).then_some((o, n))
                 })
                 .collect(),
+            cue: (new.strips.iter().enumerate())
+                .filter_map(|(n, strip)| {
+                    let o = *by_strip.get(&strip.strip)?;
+                    same_stages(before.strips[o].cue_delay, strip.cue_delay).then_some((o, n))
+                })
+                .collect(),
+            cue_idle,
             fx: (new.fx.iter().enumerate())
                 .filter_map(|(n, fx)| {
                     let o = *by_fx.get(&fx.id)?;
@@ -120,8 +146,7 @@ impl Carry {
             sources: (new.sources.iter().enumerate())
                 .filter_map(|(n, source)| {
                     let o = *by_source.get(&(new.strips[source.from].strip, source.bus))?;
-                    Source::same_stages(rate, before.sources[o].delay, source.delay)
-                        .then_some((o, n))
+                    same_stages(before.sources[o].delay, source.delay).then_some((o, n))
                 })
                 .collect(),
             outputs: new
@@ -131,10 +156,8 @@ impl Carry {
                 .filter_map(|(n, output)| {
                     let o = *by_output.get(&(output.origin, output.first))?;
                     let old = &before.outputs[o];
-                    (old.channels == output.channels
-                        && Compensation::stages(rate, old.delay)
-                            == Compensation::stages(rate, output.delay))
-                    .then_some((o, n))
+                    (old.channels == output.channels && same_stages(old.delay, output.delay))
+                        .then_some((o, n))
                 })
                 .collect(),
         }
@@ -206,10 +229,18 @@ impl Plan {
         let solos = (show.channels.iter().map(|channel| channel.solo))
             .chain(show.buses.iter().map(|bus| bus.solo))
             .collect();
+        let idle_delay = layout
+            .cue_idle
+            .map_or(0, |idle| layout.strips[idle].cue_delay);
         let cue = Cue {
             solos,
             level: GainStage::new(rate, show.cue.level_db),
             bus: Planar::new(2, frames),
+            scratch: Planar::new(2, frames),
+            delays: (layout.strips.iter())
+                .map(|strip| CueDelay::new(rate, strip.cue_delay))
+                .collect(),
+            idle: CueDelay::new(rate, idle_delay),
         };
         let meters = Meters::new(layout.strips.iter().map(|strip| {
             let fx = layout.fx[strip.inserts.clone()].iter().map(|fx| fx.id);
@@ -219,9 +250,14 @@ impl Plan {
             .outputs
             .iter()
             .map(|output| {
+                let channels = if output.source.is_some() {
+                    output.channels
+                } else {
+                    0
+                };
                 AtomicRefCell::new(OutputState {
-                    scratch: Planar::new(output.channels, frames),
-                    delays: (0..output.channels)
+                    scratch: Planar::new(channels, frames),
+                    delays: (0..channels)
                         .map(|_| Compensation::new(rate, output.delay))
                         .collect(),
                 })
@@ -277,7 +313,9 @@ impl Plan {
     /// Makes this plan ready to replace `old`: moves the state of every
     /// surviving FX instance, strip, send and compensation delay from `old`
     /// into this plan (swaps cell contents, so `old` takes the unused new
-    /// state), then applies the show value of every slot as a target.
+    /// state), then applies the show value of every slot as a target. A cue
+    /// solo delay moves only if its strip was soloed in `old`: otherwise
+    /// its history is stale.
     ///
     /// The lead calls it once, between blocks, before
     /// [`Pool::install`](crate::exec::Pool::install). If `old` is not the
@@ -303,10 +341,21 @@ impl Plan {
                     delay.set(self.layout.outputs[n].delay);
                 }
             }
-            mem::swap(
-                &mut self.cue.borrow_mut().level,
-                &mut old.cue.borrow_mut().level,
-            );
+            let mut cue = self.cue.borrow_mut();
+            let mut old_cue = old.cue.borrow_mut();
+            mem::swap(&mut cue.level, &mut old_cue.level);
+            for &(o, n) in &self.carry.cue {
+                if old_cue.solos[o] != Solo::Off {
+                    mem::swap(&mut cue.delays[n], &mut old_cue.delays[o]);
+                    cue.delays[n].set(self.layout.strips[n].cue_delay);
+                }
+            }
+            if self.carry.cue_idle {
+                mem::swap(&mut cue.idle, &mut old_cue.idle);
+                if let Some(idle) = self.layout.cue_idle {
+                    cue.idle.set(self.layout.strips[idle].cue_delay);
+                }
+            }
         }
         for (slot, value) in (0..).zip(&self.layout.values) {
             self.apply(ParamSlot(slot), *value);
@@ -319,7 +368,7 @@ impl Plan {
     ///
     /// Source side, polarity, send tap, bypass and solo change at the next
     /// frame; send on/off, levels, pan and FX parameters are smoothed by their
-    /// primitive or kernel.
+    /// primitive or kernel. A new solo clears its cue delay.
     pub(crate) fn apply(&self, slot: ParamSlot, value: ParamValue) {
         let Some(&target) = (usize::try_from(slot.0).ok()).and_then(|i| self.layout.targets.get(i))
         else {
@@ -376,7 +425,12 @@ impl Plan {
                 self.fx[fx].borrow_mut().set_bypass(bypass);
             }
             (Target::Solo(strip), ParamValue::Solo(solo)) => {
-                if let Some(slot) = self.cue.borrow_mut().solos.get_mut(strip) {
+                let mut cue = self.cue.borrow_mut();
+                let Cue { solos, delays, .. } = &mut *cue;
+                if let (Some(slot), Some(delay)) = (solos.get_mut(strip), delays.get_mut(strip)) {
+                    if *slot == Solo::Off && solo != Solo::Off {
+                        delay.reset();
+                    }
                     *slot = solo;
                 }
             }
@@ -392,8 +446,23 @@ impl Plan {
         self.input.borrow_mut()
     }
 
-    /// The I/O output block, for the lead to copy out after the block.
+    /// Assembles the I/O output block and returns it. The lead calls it
+    /// after the block, when every task is done: it clears the block, then
+    /// copies each output patch entry in patch order (the delayed bus
+    /// signal of its output task, or the cue bus). The result does not
+    /// change until the next block. No allocation.
     pub(crate) fn output(&self) -> AtomicRef<'_, Planar> {
+        {
+            let mut output = self.output.borrow_mut();
+            output.fill(0.0);
+            let cue = self.cue.borrow();
+            for (plan, state) in self.layout.outputs.iter().zip(&self.outputs) {
+                match plan.source {
+                    Some(_) => copy_out(&mut output, plan, &state.borrow().scratch),
+                    None => copy_out(&mut output, plan, &cue.bus),
+                }
+            }
+        }
         self.output.borrow()
     }
 
@@ -477,54 +546,63 @@ impl Plan {
         self.peak(index, MeterTap::PostFader, taps.output());
     }
 
-    /// The last task: the cue bus, then the output patch.
+    /// The cue bus: the sum of the soloed strips at their PFL or AFL tap,
+    /// or the idle source, each through its compensation delay, then the cue
+    /// level.
     fn run_cue(&self) {
         let mut cue = self.cue.borrow_mut();
-        let Cue { solos, level, bus } = &mut *cue;
+        let Cue {
+            solos,
+            level,
+            bus,
+            scratch,
+            delays,
+            idle,
+        } = &mut *cue;
+        let soloed = solos.iter().any(|solo| *solo != Solo::Off);
         bus.fill(0.0);
-        let mut sides = bus.iter_mut();
-        if let (Some(left), Some(right)) = (sides.next(), sides.next()) {
-            if solos.iter().any(|solo| *solo != Solo::Off) {
-                for (index, (strip, solo)) in self.strips.iter().zip(solos.iter()).enumerate() {
-                    let taps = strip.taps.borrow();
-                    let signal = match solo {
-                        Solo::Off => continue,
-                        Solo::Pfl => &taps.pre,
-                        Solo::Afl if index >= self.layout.channels => taps.output(),
-                        Solo::Afl => &taps.panned,
-                    };
-                    if let Some((from_left, from_right)) = stereo(signal) {
-                        sum_into(from_left, 1.0, left);
-                        sum_into(from_right, 1.0, right);
-                    }
+        if let Some(index) = self.layout.cue_idle {
+            idle.process(self.strips[index].taps.borrow().output(), scratch);
+            if !soloed {
+                for (to, from) in bus.iter_mut().zip(scratch.iter()) {
+                    to.copy_from_slice(from);
                 }
-            } else if let Some(idle) = self.layout.cue_idle {
-                let taps = self.strips[idle].taps.borrow();
-                if let Some((from_left, from_right)) = stereo(taps.output()) {
-                    left.copy_from_slice(from_left);
-                    right.copy_from_slice(from_right);
+            }
+        }
+        if soloed {
+            let strips = self.strips.iter().zip(solos.iter()).zip(delays.iter_mut());
+            for (index, ((strip, solo), delay)) in strips.enumerate() {
+                let taps = strip.taps.borrow();
+                let signal = match solo {
+                    Solo::Off => continue,
+                    Solo::Pfl => &taps.pre,
+                    Solo::Afl if index >= self.layout.channels => taps.output(),
+                    Solo::Afl => &taps.panned,
+                };
+                delay.process(signal, scratch);
+                for (to, from) in bus.iter_mut().zip(scratch.iter()) {
+                    sum_into(from, 1.0, to);
                 }
             }
         }
         linked_gain(bus, || level.next_gain());
+    }
 
-        let mut output = self.output.borrow_mut();
-        output.fill(0.0);
-        for (plan, state) in self.layout.outputs.iter().zip(&self.outputs) {
-            match plan.source {
-                Some(strip) => {
-                    let taps = self.strips[strip].taps.borrow();
-                    let mut state = state.borrow_mut();
-                    let OutputState { scratch, delays } = &mut *state;
-                    for ((destination, source), delay) in
-                        scratch.iter_mut().zip(taps.output()).zip(delays)
-                    {
-                        destination.copy_from_slice(source);
-                        delay.process(destination);
-                    }
-                    copy_out(&mut output, plan, scratch);
-                }
-                None => copy_out(&mut output, plan, bus),
+    /// The bus entries of the output patch in `entries`: each bus signal
+    /// through its output compensation delay.
+    fn run_outputs(&self, entries: Range<usize>) {
+        let plans = &self.layout.outputs[entries.clone()];
+        for (plan, state) in plans.iter().zip(&self.outputs[entries]) {
+            let Some(strip) = plan.source else {
+                continue;
+            };
+            let taps = self.strips[strip].taps.borrow();
+            let mut state = state.borrow_mut();
+            let OutputState { scratch, delays } = &mut *state;
+            for ((destination, source), delay) in scratch.iter_mut().zip(taps.output()).zip(delays)
+            {
+                destination.copy_from_slice(source);
+                delay.process(destination);
             }
         }
     }
@@ -564,6 +642,7 @@ impl Program for Plan {
             Some(Job::Channels(channels)) => channels.clone().for_each(|i| self.run_channel(i)),
             Some(Job::Bus(bus)) => self.run_bus(*bus),
             Some(Job::Cue) => self.run_cue(),
+            Some(Job::Outputs(entries)) => self.run_outputs(entries.clone()),
             None => {}
         }
     }
@@ -572,14 +651,6 @@ impl Program for Plan {
 /// Swaps the contents of two cells. No allocation.
 fn swap<T>(a: &AtomicRefCell<T>, b: &AtomicRefCell<T>) {
     mem::swap(&mut *a.borrow_mut(), &mut *b.borrow_mut());
-}
-
-/// The left and right sides of `signal`; a mono signal gives its one side
-/// twice.
-fn stereo(signal: &Planar) -> Option<(&[f32], &[f32])> {
-    let mut sides = signal.iter();
-    let left = sides.next()?;
-    Some((left, sides.next().unwrap_or(left)))
 }
 
 /// Copies `signal` to the output channels of one patch entry.

@@ -1,1 +1,1107 @@
-//! TODO(host): see the module table in lib.rs.
+//! `Host`: starts one engine with its clock, the control loop and the DSP
+//! lead thread, and restarts them when the clock fails or changes.
+//!
+//! # Threads
+//!
+//! - The control thread runs [`EngineControl`] and the client [`Inbox`].
+//!   It answers each request, then sends the ordered `out` list, calls
+//!   [`EngineControl::tick`] every [`TICK`], and checks the clock every
+//!   [`CHECK_INTERVAL`].
+//! - The lead thread runs [`Lead::run`] at the helpers' real-time priority
+//!   and joins the device workgroup, if there is one.
+//! - The clock's I/O thread (the device callback, or the Tunnel network
+//!   thread) runs the engine's I/O side.
+//! - The MIDI and OSC input workers ([`MidiInputs`], [`OscServer`]) are
+//!   clients of the hub. The control thread owns them: it starts MIDI on
+//!   the inputs in the settings, and starts or restarts OSC when the show's
+//!   OSC settings change.
+//!
+//! # Sessions
+//!
+//! One engine run is a session. The host stops the session and starts a
+//! new one with the current show when the clock fails, the device changes
+//! its block size, the show selects another clock, or the lead stops (a DSP
+//! fault). If the clock cannot open, the session runs without a clock:
+//! clients can still edit the show, and the host tries the clock again
+//! every [`CHECK_INTERVAL`]. Clockless sessions use zero DSP cost: only
+//! structural caps apply. Opening a clock checks the measured budget; a
+//! stored show that does not fit runs as silence and reports `unadmitted`.
+//! Every new session has a new run ID; attached
+//! clients get a new engine hello and capabilities and must subscribe again.
+
+use std::collections::HashSet;
+use std::fs;
+use std::num::{NonZeroU16, NonZeroUsize};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use lambda_engine::control::{ClientId, Origin, Outgoing};
+use lambda_engine::cost::{self, BudgetPercent, CostModel, Policy, WorkerChoice};
+use lambda_engine::exec::{self, PoolConfig, Priority, RealTime};
+use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
+use lambda_engine::runtime::Lead;
+use lambda_engine::store::{ShowStore, StoreError};
+use lambda_engine::{DEFAULT_HISTORY, EngineConfig, EngineControl, StartError};
+use lambda_model::{ClockSource, OscSettings, SampleRate, Show, ShowId};
+use lambda_protocol::{
+    BudgetBasis, ClientMessage, EngineMessage, PROTOCOL_VERSION, Refusal, RefusalReason, RunId,
+};
+use quanta_audio_io::{MAX_CHANNELS, Workgroup};
+
+use crate::audio::{self, Clock, ClockCounters, ClockError, ClockInfo, DeviceClock, Hooks};
+use crate::clients::{ClientHandle, Hub, Inbound, Inbox};
+use crate::midi::{MidiError, MidiInputs};
+use crate::osc::{OscError, OscServer};
+use crate::paths::{self, DataDir, Paths, PathsError, Settings};
+use crate::tunnel::clock::TunnelClock;
+use crate::tunnel::{TunnelConfig, TunnelControl, TunnelIo};
+
+/// How often the control loop calls [`EngineControl::tick`].
+pub const TICK: Duration = Duration::from_millis(5);
+
+/// How often the control loop checks the clock and the lead.
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The engine format while no clock runs: the show's rate, this block and
+/// [`MAX_CHANNELS`] in each direction.
+const CLOCKLESS_BLOCK: BlockFrames = match BlockFrames::new(audio::REQUESTED_FRAMES) {
+    Some(block) => block,
+    None => panic!("the requested block size is valid"),
+};
+
+/// When the host measures the cost model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Calibration {
+    /// Use the stored table for this machine, rate, block and pool size;
+    /// measure and store one if there is none.
+    #[default]
+    IfMissing,
+    /// Measure and store a new table at every clock start.
+    Always,
+    /// Never measure. Use a stored table, else the built-in estimate, which
+    /// is 6 to 10 times too pessimistic. For tests, not for shows.
+    Never,
+}
+
+/// How to start a host.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostConfig {
+    /// The data directory.
+    pub data: DataDir,
+    /// When to measure the cost model.
+    pub calibration: Calibration,
+}
+
+/// Where the cost model of the running engine comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CostSource {
+    /// A stored table of this machine.
+    Stored,
+    /// Measured at this start, then stored.
+    Measured,
+    /// The built-in estimate.
+    Estimate,
+    /// No clock: only structural limits apply until a clock opens.
+    Clockless,
+}
+
+/// The state of the clock.
+#[derive(Clone, Debug)]
+pub enum ClockStatus {
+    /// The clock runs the engine.
+    Running(ClockInfo),
+    /// The clock did not open. The engine runs without audio and the host
+    /// tries again every [`CHECK_INTERVAL`].
+    Waiting {
+        /// The clock that the show selects.
+        source: ClockSource,
+        /// Why it did not open.
+        error: Arc<ClockError>,
+    },
+}
+
+/// The state of the MIDI or the OSC input.
+#[derive(Debug)]
+pub enum InputStatus<E> {
+    /// Off: the settings name no MIDI input, or the show has OSC off.
+    Off,
+    /// The input runs.
+    Running,
+    /// The input did not start, or its worker stopped.
+    Failed(Arc<E>),
+}
+
+impl<E> Clone for InputStatus<E> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Off => Self::Off,
+            Self::Running => Self::Running,
+            Self::Failed(error) => Self::Failed(Arc::clone(error)),
+        }
+    }
+}
+
+/// What the host runs now.
+#[derive(Clone, Debug)]
+pub struct HostStatus {
+    /// The clock.
+    pub clock: ClockStatus,
+    /// The run ID of the engine.
+    pub run: RunId,
+    /// Engine restarts since the host started.
+    pub restarts: u64,
+    /// The engine's rate, block size and I/O channels.
+    pub plan: PlanConfig,
+    /// The declared engine latency, in frames.
+    pub latency: u32,
+    /// The DSP pool size, with the lead.
+    pub workers: u16,
+    /// The priority of the lead thread.
+    pub lead: Priority,
+    /// The priority of each pool helper.
+    pub helpers: Vec<Priority>,
+    /// Where the cost model comes from.
+    pub costs: CostSource,
+    /// The clock counters, read about once a second.
+    pub counters: ClockCounters,
+    /// The last engine start failure, if the engine is down.
+    pub fault: Option<Arc<HostError>>,
+    /// Why the stored show cannot run on this device. Audio is silent.
+    pub unadmitted: Option<Vec<lambda_protocol::Reason>>,
+    /// The MIDI input.
+    pub midi: InputStatus<MidiError>,
+    /// The OSC input.
+    pub osc: InputStatus<OscError>,
+}
+
+/// The host did not start.
+#[derive(Debug, thiserror::Error)]
+pub enum HostError {
+    /// The data directory or the settings failed.
+    #[error(transparent)]
+    Paths(#[from] PathsError),
+    /// The show store failed.
+    #[error("the show store failed: {0}")]
+    Store(#[from] StoreError),
+    /// The engine did not start.
+    #[error("the engine did not start: {0}")]
+    Engine(#[from] StartError),
+    /// The calibration pool did not start.
+    #[error("calibration did not start: {0}")]
+    Calibration(exec::StartError),
+    /// A host thread did not start.
+    #[error("a host thread did not start: {0}")]
+    Thread(#[from] std::io::Error),
+}
+
+/// A running engine host.
+///
+/// Dropping it shuts it down as [`Host::shutdown`] does.
+pub struct Host {
+    hub: Hub,
+    status: Arc<Mutex<HostStatus>>,
+    stop: Arc<AtomicBool>,
+    control: Option<JoinHandle<()>>,
+    paths: Paths,
+    settings: Settings,
+    tunnel: Arc<Mutex<Option<Arc<Mutex<TunnelIo>>>>>,
+}
+
+impl Host {
+    /// Starts the host: opens the data directory and the settings, loads
+    /// the running show (or makes an empty show on the default device),
+    /// opens the show's clock, loads or measures the
+    /// cost model, starts the engine, the lead thread and the control
+    /// thread, starts the MIDI inputs and OSC, and starts the clock.
+    ///
+    /// A clock that does not open is not an error: the engine runs without
+    /// audio and the host tries again every [`CHECK_INTERVAL`].
+    ///
+    /// # Errors
+    ///
+    /// The data directory, the settings or the running show cannot be
+    /// read, calibration or the engine did not start, or a thread did not
+    /// start.
+    pub fn start(config: HostConfig) -> Result<Self, HostError> {
+        let HostConfig { data, calibration } = config;
+        let paths = Paths::open(&data)?;
+        let settings = Settings::load(&paths)?;
+        let store = ShowStore::open(paths.shows())?;
+        let show = store.load_running()?.unwrap_or_else(new_show);
+        let tunnel = Arc::new(Mutex::new(None));
+        let mut context = Context {
+            paths: paths.clone(),
+            settings: settings.clone(),
+            store,
+            calibration,
+            pool: pool_size(),
+            last_live: None,
+            tunnel: Arc::clone(&tunnel),
+        };
+        let clock = context.open_clock(&show);
+        let session = Session::start(&mut context, show, clock, 0)?;
+        let (hub, inbox) = Inbox::new();
+        let mut inputs = Inputs::start(hub.clone(), &settings.midi_inputs);
+        inputs.follow(session.control.show().osc);
+        let status = Arc::new(Mutex::new(inputs.report(&session.status)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let control = ControlLoop {
+            inputs,
+            context,
+            clients: Clients {
+                inbox,
+                greeted: HashSet::new(),
+                out: Vec::new(),
+            },
+            status: Arc::clone(&status),
+            stop: Arc::clone(&stop),
+            restarts: 0,
+        };
+        let control = thread::Builder::new()
+            .name("lambda-control".into())
+            .spawn(move || control.run(session))?;
+        Ok(Self {
+            hub,
+            status,
+            stop,
+            control: Some(control),
+            paths,
+            settings,
+            tunnel,
+        })
+    }
+
+    /// Attaches an in-process client, for the desktop UI.
+    pub fn attach(&self) -> ClientHandle {
+        self.hub.attach()
+    }
+
+    /// The client hub, for the WebSocket server.
+    pub fn hub(&self) -> Hub {
+        self.hub.clone()
+    }
+
+    /// What the host runs now.
+    pub fn status(&self) -> HostStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// A route control for the host's Tunnel device, once it is adopted.
+    ///
+    /// # Errors
+    /// Tunnel is disabled, waiting for adoption, or its client did not start.
+    pub fn tunnel_control(&self) -> Result<TunnelControl, ClockError> {
+        let tunnel = self.tunnel.lock().unwrap_or_else(PoisonError::into_inner);
+        let tunnel = tunnel.as_ref().ok_or(ClockError::TunnelUnavailable)?;
+        tunnel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .control()
+            .map_err(|error| ClockError::Tunnel(crate::tunnel::TunnelError::Device(error)))
+    }
+
+    /// The data directory paths.
+    pub fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    /// The host settings at start.
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Stops the control loop, flushes the show to the store, stops the
+    /// engine and the clock, and joins the threads.
+    pub fn shutdown(mut self) {
+        self.stop_threads();
+    }
+
+    fn stop_threads(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(control) = self.control.take() {
+            // A panic on the control thread has already stopped it.
+            let _ = control.join();
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.stop_threads();
+    }
+}
+
+/// The facts that stay the same across sessions.
+struct Context {
+    paths: Paths,
+    settings: Settings,
+    store: ShowStore,
+    calibration: Calibration,
+    pool: NonZeroU16,
+    last_live: Option<PlanConfig>,
+    tunnel: Arc<Mutex<Option<Arc<Mutex<TunnelIo>>>>>,
+}
+
+impl Context {
+    /// The configured audio backends advertised to clients.
+    fn backends(&self) -> Vec<lambda_protocol::Backend> {
+        let mut backends = audio::backends();
+        if self.settings.tunnel_interfaces.is_some() {
+            backends.push(lambda_protocol::Backend {
+                kind: lambda_protocol::BackendKind::Tunnel,
+                inputs: crate::tunnel::CHANNELS,
+                outputs: crate::tunnel::CHANNELS,
+                name: "Tunnel".into(),
+            });
+        }
+        backends
+    }
+
+    /// Opens or reuses the show clock. One Tunnel device spans all sessions.
+    fn open_clock(&mut self, show: &Show) -> Result<Box<dyn Clock>, ClockError> {
+        match &show.clock {
+            ClockSource::Local(name) => Ok(Box::new(DeviceClock::open(name, show.rate)?)),
+            ClockSource::Tunnel => {
+                let interfaces = self
+                    .settings
+                    .tunnel_interfaces
+                    .ok_or(ClockError::TunnelUnavailable)?;
+                let mut slot = self.tunnel.lock().unwrap_or_else(PoisonError::into_inner);
+                if slot.is_none() {
+                    let io = TunnelIo::start(
+                        &TunnelConfig {
+                            name: self.settings.name.clone(),
+                            interfaces,
+                        },
+                        self.paths.tunnel(),
+                    )?;
+                    *slot = Some(Arc::new(Mutex::new(io)));
+                }
+                let io = slot.as_ref().ok_or(ClockError::TunnelWaiting)?;
+                Ok(Box::new(TunnelClock::open(Arc::clone(io))?))
+            }
+        }
+    }
+
+    /// The cost model for `plan`. With a clock (`live`), it measures and
+    /// stores a table as [`Calibration`] says. Without one, it never
+    /// measures.
+    fn costs(
+        &self,
+        plan: PlanConfig,
+        realtime: Option<RealTime>,
+        live: bool,
+    ) -> Result<(CostModel, CostSource), HostError> {
+        if !live {
+            return Ok((
+                CostModel::free(plan.rate, plan.block),
+                CostSource::Clockless,
+            ));
+        }
+        let path = self
+            .paths
+            .calibration_table(plan.rate, plan.block, self.pool.get());
+        let stored = load_calibration(&path, plan);
+        let measure = live
+            && match self.calibration {
+                Calibration::IfMissing => stored.is_none(),
+                Calibration::Always => true,
+                Calibration::Never => false,
+            };
+        if measure {
+            let model = calibrate(plan, self.pool, realtime)?;
+            paths::write_atomic(&path, &model.encode())?;
+            return Ok((model, CostSource::Measured));
+        }
+        Ok(match stored {
+            Some(model) => (model, CostSource::Stored),
+            None => (
+                CostModel::estimate(plan.rate, plan.block),
+                CostSource::Estimate,
+            ),
+        })
+    }
+}
+
+/// One engine run: its control side, its lead thread and its clock.
+struct Session {
+    control: EngineControl,
+    lead: Option<JoinHandle<()>>,
+    clock: Option<Box<dyn Clock>>,
+    /// The clock source of the show at start.
+    source: ClockSource,
+    status: HostStatus,
+}
+
+/// What a session check found.
+enum Verdict {
+    /// Keep the session.
+    Keep,
+    /// Start a new session, with this clock if it is already open.
+    Restart(Option<Box<dyn Clock>>),
+}
+
+impl Session {
+    /// Starts an engine for `show` on `clock`, or without a clock if it did
+    /// not open. An empty show takes the clock's rate: nothing in it
+    /// depends on the rate.
+    fn start(
+        context: &mut Context,
+        mut show: Show,
+        clock: Result<Box<dyn Clock>, ClockError>,
+        restarts: u64,
+    ) -> Result<Self, HostError> {
+        let source = show.clock.clone();
+        let (plan, mut clock, clock_status) = match clock {
+            Ok(clock) => {
+                let info = clock.info();
+                if show.channels.is_empty() && show.buses.is_empty() {
+                    show.rate = info.rate;
+                }
+                let plan = PlanConfig {
+                    rate: info.rate,
+                    block: info.block,
+                    io: info.io,
+                };
+                let status = ClockStatus::Running(info.clone());
+                (plan, Some(clock), status)
+            }
+            Err(error) => {
+                let plan = context.last_live.unwrap_or(PlanConfig {
+                    rate: show.rate,
+                    block: CLOCKLESS_BLOCK,
+                    io: IoChannels {
+                        inputs: MAX_CHANNELS,
+                        outputs: MAX_CHANNELS,
+                    },
+                });
+                let status = ClockStatus::Waiting {
+                    source: source.clone(),
+                    error: Arc::new(error),
+                };
+                (plan, None, status)
+            }
+        };
+        let realtime = clock
+            .as_ref()
+            .and_then(|clock| clock.info().worker_realtime());
+        let workgroup = clock.as_ref().and_then(|clock| clock.workgroup());
+        let (costs, cost_source) = context.costs(plan, realtime, clock.is_some())?;
+        let config = EngineConfig {
+            engine: context.settings.engine,
+            plan,
+            policy: Policy {
+                pool: context.pool,
+                workers: WorkerChoice::Fewest,
+                budget: BudgetPercent::DEFAULT,
+            },
+            realtime,
+            costs,
+            backends: context.backends(),
+            store: Some(context.store.clone()),
+            history: DEFAULT_HISTORY,
+        };
+        let mut engine = lambda_engine::start(
+            config,
+            show,
+            Hooks {
+                workgroup: workgroup.clone(),
+            },
+        )?;
+        let helpers = engine.lead.priorities().to_vec();
+        let (lead, lead_priority) = spawn_lead(engine.lead, realtime, workgroup)?;
+        if let Some(running) = &mut clock
+            && let Err(error) = running.start(engine.io)
+        {
+            let show = engine.control.show().clone();
+            engine.control.stop();
+            let _ = lead.join();
+            drop(clock);
+            return Self::start(context, show, Err(error), restarts);
+        }
+        if clock.is_some() {
+            context.last_live = Some(plan);
+        }
+        let status = HostStatus {
+            clock: clock_status,
+            run: engine.control.run(),
+            restarts,
+            plan,
+            latency: engine.control.latency(),
+            workers: context.pool.get(),
+            lead: lead_priority,
+            helpers,
+            costs: cost_source,
+            counters: ClockCounters::default(),
+            fault: None,
+            unadmitted: engine.control.unadmitted().map(<[_]>::to_vec),
+            midi: InputStatus::Off,
+            osc: InputStatus::Off,
+        };
+        Ok(Self {
+            control: engine.control,
+            lead: Some(lead),
+            clock,
+            source,
+            status,
+        })
+    }
+
+    /// Reads the counters and decides whether the session must restart.
+    /// Without a clock, it tries to open the show's clock.
+    fn check(&mut self, context: &mut Context) -> Verdict {
+        self.status.latency = self.control.latency();
+        self.status.unadmitted = self.control.unadmitted().map(<[_]>::to_vec);
+        if self.lead.as_ref().is_none_or(JoinHandle::is_finished)
+            || self.control.show().clock != self.source
+        {
+            return Verdict::Restart(None);
+        }
+        match &self.clock {
+            Some(clock) => {
+                self.status.counters = clock.counters();
+                if self.status.counters.failure.is_some() {
+                    Verdict::Restart(None)
+                } else {
+                    Verdict::Keep
+                }
+            }
+            None => match context.open_clock(self.control.show()) {
+                Ok(clock) => Verdict::Restart(Some(clock)),
+                Err(error) => {
+                    self.status.clock = ClockStatus::Waiting {
+                        source: self.source.clone(),
+                        error: Arc::new(error),
+                    };
+                    Verdict::Keep
+                }
+            },
+        }
+    }
+
+    /// Flushes the show, stops the engine, joins the lead and stops the
+    /// clock. Returns the show.
+    fn stop(mut self) -> Show {
+        let show = self.control.show().clone();
+        self.stop_threads();
+        show
+    }
+
+    fn stop_threads(&mut self) {
+        if let Some(lead) = self.lead.take() {
+            self.control.stop();
+            let _ = lead.join();
+            self.clock.take();
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop_threads();
+    }
+}
+
+/// The engine of the control loop.
+enum State {
+    /// A session runs.
+    Running(Box<Session>),
+    /// No engine runs: the last start failed. The loop tries again.
+    Down(Box<Show>),
+}
+
+/// The client side of the control loop.
+struct Clients {
+    inbox: Inbox,
+    /// Clients with an accepted hello.
+    greeted: HashSet<ClientId>,
+    out: Vec<Outgoing>,
+}
+
+impl Clients {
+    /// Handles one client event.
+    fn handle(&mut self, control: &mut EngineControl, event: Inbound) {
+        match event {
+            Inbound::Message(id, ClientMessage::Hello(hello)) => {
+                // The transport authenticates a client before it forwards
+                // the hello; the in-process link needs no token.
+                match control.accept_hello(hello, true) {
+                    Ok(reply) => {
+                        self.greeted.insert(id);
+                        self.greet(control, id, reply);
+                    }
+                    Err(refusal) => {
+                        self.greeted.remove(&id);
+                        self.inbox.send(id, EngineMessage::Refused(refusal));
+                    }
+                }
+            }
+            Inbound::Message(id, ClientMessage::Request(request, body)) => {
+                if !self.greeted.contains(&id) {
+                    let refusal = Refusal {
+                        version: PROTOCOL_VERSION,
+                        reason: RefusalReason::Unauthorized,
+                    };
+                    self.inbox.send(id, EngineMessage::Refused(refusal));
+                    return;
+                }
+                let response =
+                    control.handle(Origin::Client(id), body, Instant::now(), &mut self.out);
+                self.inbox
+                    .send(id, EngineMessage::Response(request, Box::new(response)));
+                self.inbox.deliver(self.out.drain(..));
+            }
+            Inbound::Detached(id) => {
+                self.greeted.remove(&id);
+                control.disconnect(id);
+            }
+        }
+    }
+
+    /// Sends an engine hello and the capabilities.
+    fn greet(
+        &mut self,
+        control: &EngineControl,
+        id: ClientId,
+        hello: lambda_protocol::EngineHello,
+    ) {
+        self.inbox.send(id, EngineMessage::Hello(hello));
+        self.inbox.send(
+            id,
+            EngineMessage::Capabilities(Box::new(control.capabilities())),
+        );
+    }
+}
+
+/// The MIDI and OSC inputs. Control thread.
+struct Inputs {
+    hub: Hub,
+    midi: Option<MidiInputs>,
+    midi_status: InputStatus<MidiError>,
+    osc: Option<OscServer>,
+    osc_status: InputStatus<OscError>,
+    /// The show's OSC settings at the last start, if any.
+    osc_settings: Option<OscSettings>,
+}
+
+impl Inputs {
+    /// Opens the MIDI inputs that the settings name. OSC starts with
+    /// [`Inputs::follow`].
+    fn start(hub: Hub, midi_inputs: &[String]) -> Self {
+        let (midi, midi_status) = if midi_inputs.is_empty() {
+            (None, InputStatus::Off)
+        } else {
+            match MidiInputs::start(midi_inputs, &hub) {
+                Ok(midi) => (Some(midi), InputStatus::Running),
+                Err(error) => (None, InputStatus::Failed(Arc::new(error))),
+            }
+        };
+        Self {
+            hub,
+            midi,
+            midi_status,
+            osc: None,
+            osc_status: InputStatus::Off,
+            osc_settings: None,
+        }
+    }
+
+    /// Starts or restarts OSC when the show's settings differ from the
+    /// last start, and notes a worker that stopped.
+    fn follow(&mut self, settings: OscSettings) {
+        if self.osc_settings != Some(settings) {
+            self.osc_settings = Some(settings);
+            // The old listener must free its port first.
+            if let Some(osc) = self.osc.take() {
+                let _ = osc.stop();
+            }
+            (self.osc, self.osc_status) = match OscServer::start(settings, &self.hub) {
+                Ok(Some(osc)) => (Some(osc), InputStatus::Running),
+                Ok(None) => (None, InputStatus::Off),
+                Err(error) => (None, InputStatus::Failed(Arc::new(error))),
+            };
+        }
+        if let Some(osc) = self.osc.take_if(|osc| !osc.is_running()) {
+            self.osc_status = match osc.stop() {
+                Ok(()) => InputStatus::Off,
+                Err(error) => InputStatus::Failed(Arc::new(error)),
+            };
+        }
+        if let Some(midi) = self.midi.take_if(|midi| !midi.is_running()) {
+            self.midi_status = match midi.stop() {
+                Ok(()) => InputStatus::Off,
+                Err(error) => InputStatus::Failed(Arc::new(error)),
+            };
+        }
+    }
+
+    /// `status` with the input states.
+    fn report(&self, status: &HostStatus) -> HostStatus {
+        HostStatus {
+            midi: self.midi_status.clone(),
+            osc: self.osc_status.clone(),
+            ..status.clone()
+        }
+    }
+}
+
+/// The control thread.
+struct ControlLoop {
+    inputs: Inputs,
+    context: Context,
+    clients: Clients,
+    status: Arc<Mutex<HostStatus>>,
+    stop: Arc<AtomicBool>,
+    restarts: u64,
+}
+
+impl ControlLoop {
+    fn run(mut self, session: Session) {
+        let mut state = State::Running(Box::new(session));
+        let mut next_tick = Instant::now();
+        let mut next_check = Instant::now() + CHECK_INTERVAL;
+        while !self.stop.load(Ordering::Acquire) {
+            match &mut state {
+                State::Running(session) => {
+                    let wait = next_tick.saturating_duration_since(Instant::now());
+                    for event in self.clients.inbox.wait(wait) {
+                        self.clients.handle(&mut session.control, event);
+                    }
+                    let now = Instant::now();
+                    if now >= next_tick {
+                        session.control.tick(now, &mut self.clients.out);
+                        self.clients.inbox.deliver(self.clients.out.drain(..));
+                        next_tick = now + TICK;
+                    }
+                }
+                // Client messages wait in the inbox for the next engine.
+                State::Down(_) => thread::sleep(TICK),
+            }
+            if Instant::now() >= next_check {
+                state = self.check(state);
+                next_check = Instant::now() + CHECK_INTERVAL;
+            }
+        }
+        // The inputs stop first: their clients must not outlive the engine.
+        drop(self.inputs);
+        if let State::Running(session) = state {
+            session.stop();
+        }
+    }
+
+    /// Checks the session, restarts it if needed, and publishes the status.
+    fn check(&mut self, state: State) -> State {
+        let state = match state {
+            State::Running(mut session) => match session.check(&mut self.context) {
+                Verdict::Keep => State::Running(session),
+                Verdict::Restart(clock) => {
+                    let show = session.stop();
+                    self.restart(show, clock)
+                }
+            },
+            State::Down(show) => self.restart(*show, None),
+        };
+        if let State::Running(session) = &state {
+            self.inputs.follow(session.control.show().osc);
+            *self.status.lock().unwrap_or_else(PoisonError::into_inner) =
+                self.inputs.report(&session.status);
+        }
+        state
+    }
+
+    /// Starts a new session for `show` and greets every client again.
+    fn restart(&mut self, show: Show, clock: Option<Box<dyn Clock>>) -> State {
+        self.restarts += 1;
+        let clock = clock.map_or_else(|| self.context.open_clock(&show), Ok);
+        match Session::start(&mut self.context, show.clone(), clock, self.restarts) {
+            Ok(session) => {
+                let greeted: Vec<ClientId> = self.clients.greeted.iter().copied().collect();
+                for id in greeted {
+                    self.clients
+                        .greet(&session.control, id, session.control.hello());
+                }
+                State::Running(Box::new(session))
+            }
+            Err(error) => {
+                let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+                status.restarts = self.restarts;
+                status.fault = Some(Arc::new(error));
+                State::Down(Box::new(show))
+            }
+        }
+    }
+}
+
+/// Runs the lead on its own thread: promoted to `realtime` (the helpers'
+/// level), in the device workgroup. Returns the thread and its priority.
+fn spawn_lead(
+    lead: Lead,
+    realtime: Option<RealTime>,
+    workgroup: Option<Arc<Workgroup>>,
+) -> Result<(JoinHandle<()>, Priority), HostError> {
+    let (priority_tx, priority_rx) = mpsc::sync_channel(1);
+    let thread = thread::Builder::new()
+        .name("lambda-lead".into())
+        .spawn(move || {
+            let promotion = exec::promote(realtime);
+            let _membership = workgroup
+                .as_ref()
+                .and_then(|group| group.join_current_thread().ok());
+            let _ = priority_tx.send(promotion.priority.clone());
+            lead.run();
+        })?;
+    let priority = priority_rx.recv().unwrap_or_else(|_| Priority::Refused {
+        reason: "the lead thread stopped before it ran".into(),
+    });
+    Ok((thread, priority))
+}
+
+/// Measures a cost table on a thread at the helpers' priority.
+fn calibrate(
+    plan: PlanConfig,
+    pool: NonZeroU16,
+    realtime: Option<RealTime>,
+) -> Result<CostModel, HostError> {
+    let (rate, block) = (plan.rate, plan.block);
+    let measured = thread::Builder::new()
+        .name("lambda-calibrate".into())
+        .spawn(move || {
+            let _promotion = exec::promote(realtime);
+            cost::calibrate(
+                rate,
+                block,
+                PoolConfig {
+                    workers: pool,
+                    realtime,
+                },
+            )
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    measured.map_err(HostError::Calibration)
+}
+
+/// A stored table that is measured on this machine for `plan`, or `None`.
+fn load_calibration(path: &Path, plan: PlanConfig) -> Option<CostModel> {
+    let model = CostModel::decode(&fs::read(path).ok()?).ok()?;
+    let machine = CostModel::free(plan.rate, plan.block);
+    (model.basis() == BudgetBasis::Measured
+        && model.rate() == plan.rate
+        && model.block() == plan.block
+        && model.machine() == machine.machine())
+    .then_some(model)
+}
+
+/// An empty show on the default output device.
+fn new_show() -> Show {
+    let device = quanta_audio_io::enumerate_devices()
+        .ok()
+        .and_then(|devices| {
+            let default = devices.iter().position(|device| device.is_default_output);
+            devices
+                .into_iter()
+                .nth(default.unwrap_or(0))
+                .map(|device| device.uid)
+        })
+        .unwrap_or_else(|| "default".into());
+    Show::new(
+        ShowId::generate(),
+        "New show",
+        SampleRate::Hz48000,
+        ClockSource::Local(device),
+    )
+}
+
+/// The default pool size: one worker per core, less one for the I/O thread
+/// and the OS.
+fn pool_size() -> NonZeroU16 {
+    let cores = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    u16::try_from(cores.saturating_sub(1))
+        .ok()
+        .and_then(NonZeroU16::new)
+        .unwrap_or(NonZeroU16::MIN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tunnel::clock::Backend;
+    use crate::tunnel::{AppLink, Endpoints, EngineApp};
+    use tunnel_device::{Adoption, SimDeviceSpec, SimSystem};
+    use tunnel_host::audio::apps::TestPattern;
+    use tunnel_types::{
+        ChannelRef, EndpointDecl, EndpointId, EndpointKind, PacketTime, RouteOpKind,
+    };
+
+    fn context(root: &std::path::Path) -> Context {
+        let paths = Paths::open(&DataDir::At(root.to_owned())).unwrap();
+        Context {
+            settings: Settings::load(&paths).unwrap(),
+            store: ShowStore::open(paths.shows()).unwrap(),
+            paths,
+            calibration: Calibration::Never,
+            pool: NonZeroU16::MIN,
+            last_live: None,
+            tunnel: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    struct SimBackend {
+        link: AppLink,
+        adoption: Adoption,
+    }
+
+    impl Backend for SimBackend {
+        fn plan(&self) -> Option<PlanConfig> {
+            self.link.plan_config(self.adoption)
+        }
+        fn attach(
+            &mut self,
+            io: lambda_engine::runtime::IoSide,
+        ) -> Result<(), lambda_engine::runtime::IoSide> {
+            self.link.attach(io)
+        }
+        fn cycles(&self) -> u64 {
+            self.link.counters().cycles
+        }
+        fn priority(&self) -> Option<i32> {
+            None
+        }
+    }
+
+    fn wait_for_endpoints(sim: &mut SimSystem, control: &TunnelControl) {
+        for _ in 0..40 {
+            let mut query = control.all_endpoints();
+            let mut records = None;
+            assert!(sim.run_until(Duration::from_secs(15), |_| {
+                records = query.try_take();
+                records.is_some()
+            }));
+            let records = records.unwrap().unwrap();
+            if records.len() == 3 && records.iter().all(|record| record.active_host.is_some()) {
+                return;
+            }
+            sim.run_for(Duration::from_millis(500));
+        }
+        panic!("both devices must register their endpoints before routing");
+    }
+
+    /// The real session path must replace the run when Tunnel commits a new cycle.
+    #[test]
+    fn tunnel_cycle_change_restarts_a_session_and_clockless_keeps_its_format() {
+        let root = std::env::temp_dir().join(format!("lambda-host-cycle-{}", uuid::Uuid::now_v7()));
+        let mut context = context(&root);
+        let endpoints =
+            Endpoints::load_or_create(&context.paths.tunnel().join("endpoints")).unwrap();
+        let mut sim = SimSystem::new(73);
+        let pattern = EndpointId([0x50; 16]);
+        let mut source = SimDeviceSpec::host("Source", [10, 0, 0, 1]);
+        source.config.endpoints = vec![EndpointDecl {
+            id: pattern,
+            kind: EndpointKind::Source,
+            channel_count: 1,
+            label: "Source".into(),
+            channel_labels: None,
+        }];
+        source.config.capabilities.packet_times = vec![PacketTime::N24];
+        source.app = Box::new(TestPattern::new(0, None));
+        let source = sim.add_device(source).unwrap();
+        let (app, link) = EngineApp::new();
+        let mut lambda = SimDeviceSpec::host("Lambda", [10, 0, 0, 2]);
+        lambda.config.endpoints = endpoints.decls();
+        lambda.config.capabilities.packet_times = vec![PacketTime::N24];
+        lambda.app = Box::new(app);
+        let lambda = sim.add_device(lambda).unwrap();
+        sim.create_system(source, tunnel_types::SampleRate::Hz96000)
+            .unwrap();
+        sim.adopt(source, lambda).unwrap();
+        assert!(sim.run_until(Duration::from_secs(30), |sim| sim.status(lambda).registered));
+        sim.run_for(Duration::from_millis(20));
+        let backend = Arc::new(Mutex::new(SimBackend {
+            link,
+            adoption: sim.status(lambda).adoption,
+        }));
+        let clock = TunnelClock::open(Arc::clone(&backend)).unwrap();
+        assert_eq!(clock.info().block.get(), 12);
+        let show = Show::new(
+            ShowId::generate(),
+            "Cycle test",
+            SampleRate::Hz96000,
+            ClockSource::Tunnel,
+        );
+        let mut session = Session::start(&mut context, show, Ok(Box::new(clock)), 0).unwrap();
+        let first_run = session.status.run;
+        sim.run_for(Duration::from_millis(20));
+        let control = TunnelControl::new(sim.device_client(lambda).unwrap(), endpoints);
+        wait_for_endpoints(&mut sim, &control);
+        let request = control.route_into(
+            RouteOpKind::Add,
+            ChannelRef {
+                endpoint: pattern,
+                channel: 0,
+            },
+            0,
+            NonZeroU16::MIN,
+        );
+        sim.wait(request, Duration::from_secs(15)).unwrap();
+        assert!(sim.run_until(Duration::from_secs(5), |_| {
+            backend
+                .lock()
+                .unwrap()
+                .link
+                .counters()
+                .block
+                .is_some_and(|block| block.get() == 24)
+        }));
+        assert!(matches!(
+            session.check(&mut context),
+            Verdict::Restart(None)
+        ));
+        let show = session.stop();
+        let clock = TunnelClock::open(Arc::clone(&backend)).unwrap();
+        let session = Session::start(&mut context, show, Ok(Box::new(clock)), 1).unwrap();
+        assert_eq!(session.status.plan.block.get(), 24);
+        assert_ne!(session.status.run, first_run);
+        sim.run_for(Duration::from_millis(10));
+        let plan = session.status.plan;
+        let show = session.stop();
+        let session =
+            Session::start(&mut context, show, Err(ClockError::TunnelWaiting), 2).unwrap();
+        assert_eq!(session.status.plan, plan);
+        assert_eq!(session.status.costs, CostSource::Clockless);
+        drop(session); // Drop must stop and join the parked lead, even without explicit stop.
+        drop(context);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clockless_admission_is_free_even_when_a_table_is_stored() {
+        let root = std::env::temp_dir().join(format!("lambda-clockless-{}", uuid::Uuid::now_v7()));
+        let context = context(&root);
+        let plan = PlanConfig {
+            rate: SampleRate::Hz96000,
+            block: BlockFrames::new(128).unwrap(),
+            io: IoChannels {
+                inputs: 8,
+                outputs: 8,
+            },
+        };
+        let measured = CostModel::free(plan.rate, plan.block);
+        paths::write_atomic(
+            &context.paths.calibration_table(plan.rate, plan.block, 1),
+            &measured.encode(),
+        )
+        .unwrap();
+        let (costs, source) = context.costs(plan, None, false).unwrap();
+        assert_eq!(source, CostSource::Clockless);
+        assert_eq!(costs.encode(), measured.encode());
+        drop(context);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

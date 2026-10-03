@@ -228,12 +228,6 @@ impl Source {
         }
     }
 
-    /// True if [`Compensation::new`] makes the same delay stages for both
-    /// frame counts, so that the state may carry over.
-    pub(super) fn same_stages(rate: SampleRate, old: u32, new: u32) -> bool {
-        Compensation::stages(rate, old) == Compensation::stages(rate, new)
-    }
-
     /// Sets the compensation delay. A change crossfades.
     pub(super) fn set_delay(&mut self, frames: u32) {
         for delay in &mut self.delay {
@@ -313,7 +307,8 @@ impl Source {
     }
 }
 
-/// The cue bus: the solo state of every strip, the level and the bus.
+/// The cue bus: the solo state of every strip, the level, the bus and the
+/// compensation of each cue source.
 #[derive(Debug)]
 pub(super) struct Cue {
     /// By strip index.
@@ -321,6 +316,53 @@ pub(super) struct Cue {
     pub(super) level: GainStage,
     /// Stereo.
     pub(super) bus: Planar,
+    /// Stereo work buffer for one delayed source.
+    pub(super) scratch: Planar,
+    /// The solo compensation of each strip, by strip index. It runs only
+    /// while the strip is soloed.
+    pub(super) delays: Box<[CueDelay]>,
+    /// The compensation of the idle source. It runs every block, so its
+    /// history is ready when the last solo ends.
+    pub(super) idle: CueDelay,
+}
+
+/// The stereo compensation delay of one cue source.
+#[derive(Debug)]
+pub(super) struct CueDelay([Compensation; 2]);
+
+impl CueDelay {
+    /// A delay of `frames`, settled. Allocates.
+    pub(super) fn new(rate: SampleRate, frames: u32) -> Self {
+        Self([
+            Compensation::new(rate, frames),
+            Compensation::new(rate, frames),
+        ])
+    }
+
+    /// Sets the delay. A change crossfades.
+    pub(super) fn set(&mut self, frames: u32) {
+        self.0.iter_mut().for_each(|side| side.set(frames));
+    }
+
+    /// Clears the delay lines.
+    pub(super) fn reset(&mut self) {
+        self.0.iter_mut().for_each(Compensation::reset);
+    }
+
+    /// Writes `signal` into `scratch` (stereo), delayed. A mono signal
+    /// feeds both sides.
+    pub(super) fn process(&mut self, signal: &Planar, scratch: &mut Planar) {
+        let mut sides = signal.iter();
+        let Some(left) = sides.next() else {
+            scratch.fill(0.0);
+            return;
+        };
+        let right = sides.next().unwrap_or(left);
+        for ((out, side), delay) in scratch.iter_mut().zip([left, right]).zip(&mut self.0) {
+            out.copy_from_slice(side);
+            delay.process(out);
+        }
+    }
 }
 
 /// A whole-sample delay of any length: a chain of [`AlignmentDelay`]s,
@@ -368,7 +410,7 @@ impl Compensation {
     }
 
     /// Clears the delay lines and ends any crossfade.
-    fn reset(&mut self) {
+    pub(super) fn reset(&mut self) {
         self.stages.iter_mut().for_each(AlignmentDelay::reset);
     }
 }

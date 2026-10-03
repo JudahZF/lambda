@@ -71,6 +71,9 @@ pub struct Transaction {
 /// The largest chunk of a show transfer, in bytes.
 pub const MAX_CHUNK: usize = 65_536;
 
+/// Maximum show document accepted by a chunked upload (16 MiB).
+pub const MAX_SHOW_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Part of a show document in transfer. CDDL `chunk`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]

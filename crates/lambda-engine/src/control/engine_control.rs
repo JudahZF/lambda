@@ -288,6 +288,11 @@ impl EngineControl {
 
     /// Flushes autosave, then stops the runtime. The host joins the lead afterwards.
     pub fn shutdown(mut self) {
+        self.stop();
+    }
+
+    /// Flushes autosave and stops the runtime. Safe to call before drop.
+    pub fn stop(&mut self) {
         if let Some(autosave) = self.autosave.take() {
             autosave.flush(&self.show);
         } else if self.committed

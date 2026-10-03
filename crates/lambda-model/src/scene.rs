@@ -4,6 +4,10 @@
 //! insert bypass. It never stores structure, patch or FX allocation, so a
 //! recall cannot fail admission. The model captures scenes and plans
 //! recalls; the engine runs the ramps.
+//!
+//! Recall timing: continuous values ramp over the scene's ramp time. A mute
+//! that turns on changes at the start of the recall. Every other discrete
+//! value changes at the end.
 
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
@@ -168,10 +172,12 @@ pub struct Scene {
 /// (continuous values ramp over `ramp`) and `end` when the ramp is done.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecallPlan {
-    /// Sets to apply at the start of the recall.
+    /// Sets to apply at the start of the recall: continuous values (they
+    /// ramp) and mutes that turn on.
     pub start: Vec<ParamSet>,
-    /// Sets to apply at the end of the ramp: mutes that turn off and sends
-    /// that turn on, so new signal arrives after the levels settle.
+    /// Sets to apply at the end of the ramp: every discrete value except a
+    /// mute that turns on, so the new routing starts after the levels
+    /// settle.
     pub end: Vec<ParamSet>,
     /// The ramp time.
     pub ramp: Ramp,
@@ -203,10 +209,10 @@ impl Show {
     /// in stored order. It skips values that are already current, and
     /// values whose object no longer exists or whose range has changed.
     ///
-    /// Continuous values ramp over the scene's ramp time. A mute that turns
-    /// on, and a send that turns off, change at the start. A mute that
-    /// turns off, and a send that turns on, change at the end. Every other
-    /// discrete value changes at the start.
+    /// Continuous values ramp over the scene's ramp time and start at once.
+    /// A mute that turns on changes at the start. Every other discrete value
+    /// (a mute that turns off, send on/off, send tap, source A/B, polarity,
+    /// insert bypass) changes at the end.
     pub fn plan_recall(&self, scene: &Scene) -> RecallPlan {
         let mut plan = RecallPlan {
             ramp: scene.ramp,

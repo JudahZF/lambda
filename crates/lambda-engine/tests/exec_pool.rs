@@ -324,7 +324,7 @@ fn a_helper_panic_reaches_the_lead() {
 struct SkipsBlock;
 
 impl WorkerHooks for SkipsBlock {
-    type Guard = ();
+    type Guard<'a> = ();
 
     fn start(&self, _worker: usize) {}
 
@@ -372,7 +372,7 @@ impl Drop for StopGuard {
 }
 
 impl WorkerHooks for Lifecycle {
-    type Guard = StopGuard;
+    type Guard<'a> = StopGuard;
 
     fn start(&self, _worker: usize) -> StopGuard {
         self.started.fetch_add(1, Relaxed);
@@ -384,7 +384,7 @@ impl WorkerHooks for Lifecycle {
 struct StartPanics(Arc<AtomicUsize>);
 
 impl WorkerHooks for StartPanics {
-    type Guard = StopGuard;
+    type Guard<'a> = StopGuard;
 
     fn start(&self, worker: usize) -> StopGuard {
         assert_ne!(worker, 2, "a start hook panicked");

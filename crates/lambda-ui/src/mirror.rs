@@ -1,0 +1,362 @@
+//! The state mirror: the UI's copy of what the engine says.
+//!
+//! The mirror keeps a local [`Show`] equal to the engine's running show. It
+//! takes a snapshot when it subscribes, then applies each [`Delta`] in
+//! revision order with [`Show::apply_change`]. A gap in the revisions, or a
+//! change that does not apply, makes it ask for a new snapshot. A hello
+//! from a new engine run also makes it take a snapshot; a hello from the
+//! same run replays the deltas that it missed.
+//!
+//! The mirror never changes the show on its own: an edit shows only after
+//! the engine commits it and the delta comes back.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use lambda_model::{Edit, FxId, InsertSlot, ModelError, ObjectRef, Show, StripRef};
+use lambda_protocol::{
+    Capabilities, Delta, DspLoad, EngineHello, EngineMessage, Failure, MeterFrame, Reason,
+    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, StateMode, Telemetry,
+};
+
+use crate::meters::{Peak, StripLevels};
+
+/// What a request that waits for its response was.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pending {
+    /// A subscription.
+    Subscribe,
+    /// A transaction, with its edits, so a rejection can name the place
+    /// of objects that do not exist yet.
+    Transaction(Vec<Edit>),
+    /// Parameter sets.
+    Set,
+    /// A show request. Its response waits for [`Mirror::take_answer`].
+    Show,
+    /// A scene request. Its result comes as a delta; a failure becomes the
+    /// notice.
+    Scene,
+}
+
+impl Pending {
+    /// The pending record of `request`.
+    pub fn of(request: &Request) -> Self {
+        match request {
+            Request::Subscribe(_) => Self::Subscribe,
+            Request::Transaction(transaction) => Self::Transaction(transaction.edits.clone()),
+            Request::Set(_) => Self::Set,
+            Request::Show(_) => Self::Show,
+            Request::Scene(_) => Self::Scene,
+        }
+    }
+}
+
+/// A transaction that the engine did not admit, and the edits it held.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rejection {
+    /// The engine's reply.
+    pub rejected: Rejected,
+    /// The edits of the transaction.
+    pub edits: Vec<Edit>,
+}
+
+impl Rejection {
+    /// The strips that the reasons name: named strips, and the strips that
+    /// hold (or were to hold) named FX instances.
+    pub fn strips(&self, show: &Show) -> BTreeSet<StripRef> {
+        self.objects()
+            .filter_map(|object| match object {
+                ObjectRef::Channel(id) => Some(StripRef::Channel(id)),
+                ObjectRef::Bus(id) => Some(StripRef::Bus(id)),
+                ObjectRef::Fx(fx) => show
+                    .fx_owner(fx)
+                    .or_else(|| self.new_fx_slot(fx).map(|slot| slot.strip)),
+                ObjectRef::Scene(_) | ObjectRef::Template(_) => None,
+            })
+            .collect()
+    }
+
+    /// The insert positions that the reasons name: positions of named FX
+    /// instances, existing or new.
+    pub fn slots(&self, show: &Show) -> BTreeSet<(StripRef, u8)> {
+        self.objects()
+            .filter_map(|object| match object {
+                ObjectRef::Fx(fx) => {
+                    let slot = self.new_fx_slot(fx).or_else(|| {
+                        let strip = show.fx_owner(fx)?;
+                        let index = show
+                            .strip(strip)
+                            .ok()?
+                            .inserts()
+                            .iter()
+                            .position(|position| *position == Some(fx))?;
+                        Some(InsertSlot {
+                            strip,
+                            index: u8::try_from(index).ok()?,
+                        })
+                    })?;
+                    Some((slot.strip, slot.index))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn objects(&self) -> impl Iterator<Item = ObjectRef> + '_ {
+        self.rejected
+            .reasons
+            .iter()
+            .flat_map(|reason| reason.objects.iter().copied())
+    }
+
+    /// The position where the transaction creates or moves `fx`.
+    fn new_fx_slot(&self, fx: FxId) -> Option<InsertSlot> {
+        self.edits.iter().find_map(|edit| match edit {
+            Edit::CreateFx { fx: instance, slot } if instance.id == fx => Some(*slot),
+            Edit::MoveFx { fx: id, slot } if *id == fx => Some(*slot),
+            _ => None,
+        })
+    }
+}
+
+/// Something that went wrong with a request, or with the link. The UI shows
+/// the latest one until the operator dismisses it or a transaction commits.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Notice {
+    /// A transaction does not fit the engine.
+    Rejected(Rejection),
+    /// A request breaks a model rule.
+    Invalid(ModelError),
+    /// A structural change came first; the transaction did not apply.
+    Stale,
+    /// A show or scene request failed.
+    Failed(Failure),
+    /// The engine refused the hello.
+    Refused(RefusalReason),
+}
+
+/// The UI's copy of the engine state.
+#[derive(Clone, Debug, Default)]
+pub struct Mirror {
+    hello: Option<EngineHello>,
+    capabilities: Option<Capabilities>,
+    show: Option<Show>,
+    revision: Revision,
+    run: Option<RunId>,
+    subscribed: bool,
+    load: Option<DspLoad>,
+    pending: BTreeMap<RequestId, Pending>,
+    answers: BTreeMap<RequestId, Response>,
+    notice: Option<Notice>,
+    meters: HashMap<StripRef, StripLevels>,
+    reduction: HashMap<FxId, Peak>,
+    telemetry: Option<Telemetry>,
+}
+
+impl Mirror {
+    /// The engine hello of the open link, if any.
+    pub fn hello(&self) -> Option<&EngineHello> {
+        self.hello.as_ref()
+    }
+
+    /// The latest capabilities.
+    pub fn capabilities(&self) -> Option<&Capabilities> {
+        self.capabilities.as_ref()
+    }
+
+    /// The local copy of the running show, after the first snapshot. It
+    /// stays visible, possibly old, while the link is down.
+    pub fn show(&self) -> Option<&Show> {
+        self.show.as_ref()
+    }
+
+    /// The revision of the local show.
+    pub fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    /// The engine run that the local show belongs to.
+    pub fn run(&self) -> Option<RunId> {
+        self.run
+    }
+
+    /// True if the show is subscribed and deltas apply.
+    pub fn is_live(&self) -> bool {
+        self.subscribed && self.show.is_some()
+    }
+
+    /// The DSP use of the running graph: from the latest accepted
+    /// transaction or capabilities.
+    pub fn load(&self) -> Option<DspLoad> {
+        self.load
+    }
+
+    /// The requests that wait for a response.
+    pub fn pending(&self) -> &BTreeMap<RequestId, Pending> {
+        &self.pending
+    }
+
+    /// Takes the response to a show request, once it came.
+    pub fn take_answer(&mut self, id: RequestId) -> Option<Response> {
+        self.answers.remove(&id)
+    }
+
+    /// The latest notice.
+    pub fn notice(&self) -> Option<&Notice> {
+        self.notice.as_ref()
+    }
+
+    /// The latest rejection, if it is the latest notice.
+    pub fn rejection(&self) -> Option<&Rejection> {
+        match &self.notice {
+            Some(Notice::Rejected(rejection)) => Some(rejection),
+            _ => None,
+        }
+    }
+
+    /// The reasons of the latest rejection that name `object`.
+    pub fn reasons_for(&self, object: ObjectRef) -> impl Iterator<Item = &Reason> {
+        self.rejection()
+            .into_iter()
+            .flat_map(|rejection| &rejection.rejected.reasons)
+            .filter(move |reason| reason.objects.contains(&object))
+    }
+
+    /// The meter readings of `strip`.
+    pub fn levels(&self, strip: StripRef) -> Option<&StripLevels> {
+        self.meters.get(&strip)
+    }
+
+    /// The gain reduction of `fx`, in positive dB.
+    pub fn reduction(&self, fx: FxId) -> Option<&Peak> {
+        self.reduction.get(&fx)
+    }
+
+    /// The latest telemetry.
+    pub fn telemetry(&self) -> Option<&Telemetry> {
+        self.telemetry.as_ref()
+    }
+
+    /// Records a request that was sent.
+    pub fn sent(&mut self, id: RequestId, pending: Pending) {
+        self.pending.insert(id, pending);
+    }
+
+    /// Clears the notice.
+    pub fn dismiss(&mut self) {
+        self.notice = None;
+    }
+
+    /// The link closed: no response will come, and deltas stop. The show
+    /// stays for display.
+    pub fn disconnected(&mut self) {
+        self.hello = None;
+        self.subscribed = false;
+        self.pending.clear();
+    }
+
+    /// Takes one engine message at UI time `now`. Returns the state mode
+    /// to subscribe with, when the mirror must subscribe again.
+    pub fn receive(&mut self, message: EngineMessage, now: f64) -> Option<StateMode> {
+        match message {
+            EngineMessage::Hello(hello) => {
+                self.hello = Some(hello);
+                self.subscribed = false;
+                if matches!(self.notice, Some(Notice::Refused(_))) {
+                    self.notice = None;
+                }
+                return Some(match self.run {
+                    Some(run) if run == hello.run && self.show.is_some() => StateMode::Since {
+                        run,
+                        revision: self.revision,
+                    },
+                    _ => StateMode::Snapshot,
+                });
+            }
+            EngineMessage::Refused(refusal) => {
+                self.notice = Some(Notice::Refused(refusal.reason));
+            }
+            EngineMessage::Capabilities(capabilities) => {
+                self.load = Some(capabilities.budget.load);
+                self.capabilities = Some(*capabilities);
+            }
+            EngineMessage::Response(id, response) => self.respond(id, *response),
+            EngineMessage::Delta(delta) => return self.apply(&delta),
+            EngineMessage::Meters(frame) => self.meter(&frame, now),
+            EngineMessage::Telemetry(telemetry) => self.telemetry = Some(telemetry),
+        }
+        None
+    }
+
+    fn respond(&mut self, id: RequestId, response: Response) {
+        let pending = self.pending.remove(&id);
+        match &response {
+            Response::Subscribed(subscribed) => {
+                if let Some(snapshot) = &subscribed.snapshot {
+                    self.show = Some(Show::clone(snapshot));
+                    self.revision = subscribed.revision;
+                    self.run = self.hello.map(|hello| hello.run);
+                }
+                self.subscribed = self.show.is_some();
+            }
+            Response::Accepted(accepted) => {
+                self.load = Some(accepted.load);
+                if !matches!(self.notice, Some(Notice::Refused(_))) {
+                    self.notice = None;
+                }
+            }
+            Response::Rejected(rejected) => {
+                let edits = match pending {
+                    Some(Pending::Transaction(ref edits)) => edits.clone(),
+                    _ => Vec::new(),
+                };
+                self.notice = Some(Notice::Rejected(Rejection {
+                    rejected: rejected.clone(),
+                    edits,
+                }));
+            }
+            Response::Invalid { error, .. } => self.notice = Some(Notice::Invalid(error.clone())),
+            Response::Stale(_) => self.notice = Some(Notice::Stale),
+            Response::Failed(failure) => self.notice = Some(Notice::Failed(*failure)),
+            Response::Done
+            | Response::Committed(_)
+            | Response::ShowList(_)
+            | Response::ShowChunk(_) => {}
+        }
+        if matches!(pending, Some(Pending::Show)) {
+            self.answers.insert(id, response);
+        }
+    }
+
+    /// Applies the next delta. Skips one that the show already holds.
+    fn apply(&mut self, delta: &Delta) -> Option<StateMode> {
+        if !self.subscribed {
+            return None;
+        }
+        let show = self.show.as_mut()?;
+        if delta.revision <= self.revision {
+            return None;
+        }
+        if delta.revision == self.revision.next() && show.apply_change(&delta.change).is_ok() {
+            self.revision = delta.revision;
+            return None;
+        }
+        // A gap, or the copy no longer matches the engine: start again.
+        self.subscribed = false;
+        Some(StateMode::Snapshot)
+    }
+
+    fn meter(&mut self, frame: &MeterFrame, now: f64) {
+        for strip in &frame.strips {
+            self.meters
+                .entry(strip.strip)
+                .or_default()
+                .update(strip, now);
+            for reduction in &strip.reduction {
+                self.reduction
+                    .entry(reduction.fx)
+                    .or_default()
+                    .update(reduction.db, now);
+            }
+        }
+    }
+}

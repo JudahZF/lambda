@@ -55,7 +55,7 @@ struct NoAlloc;
 static HELPER_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
 impl WorkerHooks for NoAlloc {
-    type Guard = ();
+    type Guard<'a> = ();
 
     fn start(&self, _worker: usize) {}
 
@@ -425,12 +425,13 @@ fn template() -> ChannelTemplate {
     }
 }
 
-/// Sixteen stereo channels with four reverbs each: far over the DSP budget
-/// of the estimate cost model. Returns the edits and the objects they add.
+/// Thirty-two stereo channels with four reverbs each: far over the DSP
+/// budget of the estimate cost model at two workers. Returns the edits and
+/// the objects they add.
 fn oversized(at: u32) -> (Vec<Edit>, Vec<ObjectRef>) {
     let mut edits = Vec::new();
     let mut added = Vec::new();
-    for index in 0..16 {
+    for index in 0..32 {
         let channel = Channel::new(
             ChannelId::generate(),
             format!("Big {index}"),

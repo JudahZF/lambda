@@ -50,11 +50,13 @@ pub trait Program: Send + Sync + 'static {
 pub trait WorkerHooks: Send + Sync + 'static {
     /// A value that lives until the helper thread stops, for example an
     /// audio workgroup membership.
-    type Guard;
+    type Guard<'a>
+    where
+        Self: 'a;
 
     /// Runs once on each helper thread at start, after priority promotion.
     /// `worker` is from 1; the lead is worker 0.
-    fn start(&self, worker: usize) -> Self::Guard;
+    fn start(&self, worker: usize) -> Self::Guard<'_>;
 
     /// Runs one block on a helper thread. It must call `block` once. The
     /// default only calls it.
@@ -65,7 +67,7 @@ pub trait WorkerHooks: Send + Sync + 'static {
 
 /// No hooks.
 impl WorkerHooks for () {
-    type Guard = ();
+    type Guard<'a> = ();
 
     fn start(&self, _worker: usize) {}
 }

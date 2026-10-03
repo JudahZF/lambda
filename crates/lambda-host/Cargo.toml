@@ -12,7 +12,7 @@ lambda-dsp.workspace = true
 lambda-engine.workspace = true
 lambda-model.workspace = true
 lambda-protocol.workspace = true
-quanta-audio-io = { path = "../../../quanta-audio-io" }
+quanta-audio-io.workspace = true
 tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "170499eddadac58b36eee0c00e3477c40156fa24" }
 tunnel-host = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "170499eddadac58b36eee0c00e3477c40156fa24" }
 tunnel-device = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "170499eddadac58b36eee0c00e3477c40156fa24" }
@@ -30,6 +30,11 @@ getrandom = "0.4.3"
 midir = "0.11.0"
 rosc = "0.11.4"
 directories = "6.0.0"
+mdns-sd = { version = "0.21", default-features = false }
+minicbor.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["thread"] }
 
 [dev-dependencies]
 assert_no_alloc = "1.1.2"

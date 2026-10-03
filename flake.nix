@@ -66,6 +66,9 @@
                 ]
                 ++ guiLibs
               );
+            # Keep ALSA and the linker on the same Nix libc on Linux.
+            RUSTFLAGS = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux
+              "-L native=${pkgs.stdenv.cc.libc}/lib";
             LD_LIBRARY_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux (
               pkgs.lib.makeLibraryPath (guiLibs ++ [ pkgs.jack2 ])
             );

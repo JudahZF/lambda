@@ -181,8 +181,9 @@ fn period_is_block_over_rate() {
 
 /// Layer 0 holds batches of 8 channels; then one layer per bus depth
 /// (group -> main -> matrix), whatever the show order of the buses; a bus
-/// with no source is at depth 1; the cue task is last. A bus gathers its
-/// sources in show order: channels, then buses.
+/// with no source is at depth 1; the output tasks are last, with no cue
+/// task when no output plays the cue bus. The costs end with the output
+/// assembly. A bus gathers its sources in show order: channels, then buses.
 #[test]
 fn layers_follow_bus_depth() {
     let mut show = new_show();
@@ -230,11 +231,11 @@ fn layers_follow_bus_depth() {
             vec![Job::Bus(11), Job::Bus(12), Job::Bus(13)],
             vec![Job::Bus(10)],
             vec![Job::Bus(9)],
-            vec![Job::Cue],
+            vec![Job::Outputs(0..2)],
         ]
     );
     let costs: Vec<usize> = layout.costs().iter().map(Vec::len).collect();
-    assert_eq!(costs, [2, 3, 1, 1, 1]);
+    assert_eq!(costs, [2, 3, 1, 1, 1, 1]);
     let main_sources: Vec<usize> = layout.sources[layout.strips[10].sources.clone()]
         .iter()
         .map(|source| source.from)
@@ -468,10 +469,13 @@ fn output_is_bit_identical_for_any_worker_count() {
     assert_eq!(render(8), one);
 }
 
-/// Every audience output has the declared path latency, including a shorter bus.
-/// Cue remains a monitoring path. Output delay history survives an unrelated edit.
+/// Every output plays at the declared latency. An impulse through a bus
+/// with a 2x-saturation insert (32 frames) and through a bus without one
+/// reaches both bus outputs and the cue output (idle source, then a PFL
+/// solo) at the same sample. Output and cue delay history survives an
+/// unrelated edit.
 #[test]
-fn compensation_aligns_outputs_and_carries_their_history() {
+fn every_output_plays_at_the_declared_latency() {
     let mut show = new_show();
     let channel = add_channel(&mut show, Width::Mono, 0);
     let delayed = add_bus(&mut show, Width::Mono, Some(0));
@@ -492,36 +496,63 @@ fn compensation_aligns_outputs_and_carries_their_history() {
     });
     let config = plan_config(1, 4);
     let mut rig = Rig::new(compile(1, &show, config, 2, None), 2);
-    let latency = usize::try_from(rig.plan.latency()).unwrap();
-    assert_eq!(latency, 32);
-    let mut impulse = Planar::new(1, usize::from(FRAMES));
+    assert_eq!(rig.plan.latency(), 32);
+    let frames = usize::from(FRAMES);
+    let silence = Planar::new(1, frames);
+    let mut impulse = Planar::new(1, frames);
     impulse.channel_mut(0)[0] = 0.5;
+    let arrivals = |output: &Planar| -> Vec<Option<usize>> {
+        output
+            .iter()
+            .map(|side| side.iter().position(|sample| sample.abs() > 1e-6))
+            .collect()
+    };
     let output = rig.block(&impulse);
-    for side in 0..2 {
-        assert_eq!(
-            output
-                .channel(side)
-                .iter()
-                .position(|sample| sample.abs() > 1e-6),
-            Some(latency)
-        );
-        assert!((output.channel(side)[latency] - 0.5).abs() < 1e-6);
-    }
-    assert_eq!(
-        output.channel(2)[0].to_bits(),
-        0.5_f32.to_bits(),
-        "cue is not compensated"
-    );
-    // An impulse in the last frame is still in both 32-frame delay paths at install.
+    assert_eq!(arrivals(&output), [Some(32); 4]);
+    assert!(output.iter().all(|side| (side[32] - 0.5).abs() < 1e-6));
+
+    // An impulse in the last frame is still in every 32-frame delay at install.
     impulse.fill(0.0);
     impulse.channel_mut(0)[63] = 0.25;
     rig.block(&impulse);
     add_bus(&mut show, Width::Mono, None);
     rig.switch(compile(2, &show, config, 2, Some(&rig.plan)));
-    let output = rig.block(&Planar::new(1, usize::from(FRAMES)));
-    for side in 0..2 {
-        assert!((output.channel(side)[31] - 0.25).abs() < 1e-6);
-    }
+    let output = rig.block(&silence);
+    assert_eq!(arrivals(&output), [Some(31); 4]);
+    assert!(output.iter().all(|side| (side[31] - 0.25).abs() < 1e-6));
+
+    // A solo replaces the idle source and has the same latency.
+    let solo = rig.plan.param_slot(&lambda_model::ParamRef::Solo(channel));
+    rig.plan.apply(
+        solo.expect("solo slot"),
+        lambda_model::ParamValue::Solo(Solo::Pfl),
+    );
+    impulse.fill(0.0);
+    impulse.channel_mut(0)[0] = 0.5;
+    let output = rig.block(&impulse);
+    assert_eq!(arrivals(&output), [Some(32); 4]);
+    assert!(output.iter().all(|side| (side[32] - 0.5).abs() < 1e-6));
+}
+
+/// Any strip can be soloed, so an output of the cue bus makes the declared
+/// latency cover every strip, also one that feeds no output.
+#[test]
+fn a_cue_output_makes_latency_cover_every_strip() {
+    let mut show = new_show();
+    let channel = add_channel(&mut show, Width::Mono, 0);
+    let main = add_bus(&mut show, Width::Mono, Some(0));
+    add_send(&mut show, channel, main, Tap::PostFader, 0.0, 0.0);
+    let unrouted = add_channel(&mut show, Width::Mono, 0);
+    add_fx(&mut show, unrouted, FxKind::ToneSaturation, &[]);
+    let config = plan_config(1, 3);
+    assert_eq!(Layout::new(&show, config).latency(), 0);
+    show.patch.outputs.push(OutputPatch {
+        source: OutputSource::Cue,
+        output: IoChannel(1),
+    });
+    let layout = Layout::new(&show, config);
+    assert_eq!(layout.latency(), 32);
+    assert_eq!(layout.outputs[0].delay, 32);
 }
 
 /// Bus input meters read the sum before inserts, and mono-bus AFL matches its output.

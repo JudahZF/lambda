@@ -18,7 +18,7 @@ static ALLOCATOR: AllocDisabler = AllocDisabler;
 struct NoAlloc;
 
 impl WorkerHooks for NoAlloc {
-    type Guard = ();
+    type Guard<'a> = ();
 
     fn start(&self, _worker: usize) {}
 

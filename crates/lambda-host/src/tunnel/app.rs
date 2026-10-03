@@ -1,0 +1,341 @@
+//! The audio app: drives the engine's I/O side from the Tunnel network
+//! thread.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+use lambda_dsp::SampleRate;
+use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
+use lambda_engine::runtime::{IoBlock, IoSide};
+use rtrb::{Consumer, Producer, PushError, RingBuffer};
+use tunnel_device::Adoption;
+use tunnel_host::audio::{AudioApp, Block, MAX_FRAMES, from_f32, to_f32};
+
+use super::{CHANNELS, INPUTS, OUTPUTS};
+
+/// I/O sides that may wait for the network thread.
+const ATTACH_RING: usize = 2;
+
+/// I/O sides that the network thread may give back before the control
+/// thread drops them.
+const RETURN_RING: usize = 2;
+
+/// Counters that the network thread writes and the control thread reads.
+#[derive(Debug, Default)]
+pub(super) struct Shared {
+    cycles: AtomicU64,
+    skipped: AtomicU64,
+    /// The frames of the last cycle; 0 before the first.
+    frames: AtomicUsize,
+    #[cfg(target_os = "linux")]
+    thread: std::sync::atomic::AtomicI32,
+}
+
+impl Shared {
+    pub(super) fn counters(&self) -> AudioCounters {
+        AudioCounters {
+            cycles: self.cycles.load(Relaxed),
+            skipped: self.skipped.load(Relaxed),
+            block: u16::try_from(self.frames.load(Relaxed))
+                .ok()
+                .and_then(BlockFrames::new),
+        }
+    }
+}
+
+/// A read of the audio app's counters. Counts are from device start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioCounters {
+    /// Tunnel cycles that the app ran.
+    pub cycles: u64,
+    /// Cycles that played silence because no engine was attached or the
+    /// engine's block size was not the cycle size.
+    pub skipped: u64,
+    /// The size of the last cycle, or `None` before the first.
+    pub block: Option<BlockFrames>,
+}
+
+/// The [`AudioApp`] of the Lambda device. Sink endpoint [`INPUTS`] feeds
+/// the engine inputs; the engine outputs feed source endpoint [`OUTPUTS`].
+pub struct EngineApp {
+    io: Option<IoSide>,
+    attach: Consumer<IoSide>,
+    retired: Producer<IoSide>,
+    /// One block per engine input, [`MAX_FRAMES`] frames each.
+    input: Vec<[f32; MAX_FRAMES]>,
+    /// One block per engine output.
+    output: Vec<[f32; MAX_FRAMES]>,
+    shared: Arc<Shared>,
+}
+
+/// The control thread's end of an [`EngineApp`].
+pub struct AppLink {
+    attach: Producer<IoSide>,
+    retired: Consumer<IoSide>,
+    shared: Arc<Shared>,
+}
+
+impl EngineApp {
+    /// A new app with no engine and its link. Allocates every buffer.
+    pub fn new() -> (Self, AppLink) {
+        let (attach_tx, attach_rx) = RingBuffer::new(ATTACH_RING);
+        let (retired_tx, retired_rx) = RingBuffer::new(RETURN_RING);
+        let shared = Arc::new(Shared::default());
+        let channels = usize::from(CHANNELS);
+        let app = Self {
+            io: None,
+            attach: attach_rx,
+            retired: retired_tx,
+            input: vec![[0.0; MAX_FRAMES]; channels],
+            output: vec![[0.0; MAX_FRAMES]; channels],
+            shared: Arc::clone(&shared),
+        };
+        let link = AppLink {
+            attach: attach_tx,
+            retired: retired_rx,
+            shared,
+        };
+        (app, link)
+    }
+
+    /// Installs every waiting I/O side, in order, while the return ring has
+    /// room for the one that it replaces. So no I/O side is dropped here.
+    fn install(&mut self) {
+        while !self.retired.is_full() {
+            let Ok(io) = self.attach.pop() else {
+                return;
+            };
+            if let Some(old) = self.io.replace(io) {
+                let pushed = self.retired.push(old);
+                debug_assert!(pushed.is_ok(), "the return ring had room");
+            }
+        }
+    }
+}
+
+impl AudioApp for EngineApp {
+    /// Runs one engine block per Tunnel cycle: converts the sink channels
+    /// to `f32`, runs [`IoSide::process`], converts the engine outputs to
+    /// the source channels. Plays silence when no engine is attached or
+    /// its block is not the cycle size.
+    ///
+    /// Real-time: no allocation, no free, no lock, no wait.
+    fn process(&mut self, block: &mut Block<'_>) {
+        #[cfg(target_os = "linux")]
+        if self.shared.thread.load(Relaxed) == 0 {
+            // gettid is a nonblocking syscall. Publish once; file I/O stays on control.
+            self.shared
+                .thread
+                .store(rustix::thread::gettid().as_raw_nonzero().get(), Relaxed);
+        }
+        self.install();
+        let frames = block.frames();
+        let shared = &*self.shared;
+        shared.cycles.fetch_add(1, Relaxed);
+        shared.frames.store(frames, Relaxed);
+        let Some(io) = self.io.as_mut().filter(|io| io.frames() == frames) else {
+            shared.skipped.fetch_add(1, Relaxed);
+            return;
+        };
+        for (channel, samples) in (0..).zip(&mut self.input) {
+            let samples = &mut samples[..frames];
+            match block.sink(INPUTS, channel) {
+                Some(sink) => to_f32(sink, samples),
+                None => samples.fill(0.0),
+            }
+        }
+        io.process(&mut Planar {
+            input: &self.input,
+            output: &mut self.output,
+            frames,
+        });
+        for (channel, samples) in (0..).zip(&self.output) {
+            if let Some(source) = block.source(OUTPUTS, channel) {
+                from_f32(&samples[..frames], source);
+            }
+        }
+    }
+}
+
+impl AppLink {
+    /// Gives an engine's I/O side to the app. The app installs it at its
+    /// next cycle. First drops the I/O sides that the app gave back.
+    ///
+    /// # Errors
+    ///
+    /// The app has not taken the earlier I/O sides: `io` comes back.
+    pub fn attach(&mut self, io: IoSide) -> Result<(), IoSide> {
+        while let Ok(old) = self.retired.pop() {
+            drop(old);
+        }
+        self.attach.push(io).map_err(|PushError::Full(io)| io)
+    }
+
+    /// Reads the app's counters.
+    pub fn counters(&self) -> AudioCounters {
+        self.shared.counters()
+    }
+
+    /// The engine configuration that matches the device: the system rate
+    /// of `adoption`, the last cycle size and [`CHANNELS`] inputs and
+    /// outputs. `None` when the device is not adopted or has run no cycle.
+    pub fn plan_config(&self, adoption: Adoption) -> Option<PlanConfig> {
+        let Adoption::Adopted { sample_rate, .. } = adoption else {
+            return None;
+        };
+        let rate = match sample_rate {
+            tunnel_types::SampleRate::Hz48000 => SampleRate::Hz48000,
+            tunnel_types::SampleRate::Hz96000 => SampleRate::Hz96000,
+        };
+        Some(PlanConfig {
+            rate,
+            block: self.counters().block?,
+            io: IoChannels {
+                inputs: CHANNELS,
+                outputs: CHANNELS,
+            },
+        })
+    }
+
+    /// The network thread's current `SCHED_FIFO` level on Linux.
+    /// Reads procfs on the control thread; None means normal or unknown priority.
+    pub fn io_priority(&self) -> Option<i32> {
+        #[cfg(target_os = "linux")]
+        {
+            let thread = self.shared.thread.load(Relaxed);
+            if thread == 0 {
+                return None;
+            }
+            let stat = std::fs::read_to_string(format!("/proc/self/task/{thread}/stat")).ok()?;
+            let fields: Vec<_> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+            // Fields 40 and 41 are rt_priority and policy; this slice starts at 3.
+            if fields.get(38)? != &"1" {
+                return None;
+            }
+            fields.get(37)?.parse().ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    pub(super) fn shared(&self) -> Arc<Shared> {
+        Arc::clone(&self.shared)
+    }
+}
+
+/// One engine block in the app's planar buffers.
+struct Planar<'a> {
+    input: &'a [[f32; MAX_FRAMES]],
+    output: &'a mut [[f32; MAX_FRAMES]],
+    frames: usize,
+}
+
+impl IoBlock for Planar<'_> {
+    fn input(&self, channel: usize) -> Option<&[f32]> {
+        self.input
+            .get(channel)
+            .map(|samples| &samples[..self.frames])
+    }
+
+    fn output(&mut self, channel: usize) -> Option<&mut [f32]> {
+        let frames = self.frames;
+        self.output
+            .get_mut(channel)
+            .map(|samples| &mut samples[..frames])
+    }
+
+    fn output_channels(&self) -> usize {
+        self.output.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU16;
+
+    use lambda_engine::cost::{BudgetPercent, CostModel, Policy, WorkerChoice};
+    use lambda_engine::runtime::{Lead, Step};
+    use lambda_engine::{DEFAULT_HISTORY, Engine, EngineConfig};
+    use lambda_model::{ClockSource, Show, ShowId};
+    use lambda_protocol::EngineId;
+    use tunnel_host::audio::{AudioBuffers, AudioLayout};
+    use tunnel_types::{MediaTime, SystemId};
+
+    use super::*;
+    use crate::tunnel::Endpoints;
+
+    fn engine(frames: u16) -> Engine {
+        let config = PlanConfig {
+            rate: SampleRate::Hz96000,
+            block: BlockFrames::new(frames).unwrap(),
+            io: IoChannels {
+                inputs: CHANNELS,
+                outputs: CHANNELS,
+            },
+        };
+        let show = Show::new(ShowId::generate(), "app", config.rate, ClockSource::Tunnel);
+        lambda_engine::start(
+            EngineConfig {
+                engine: EngineId(show.id.0),
+                plan: config,
+                policy: Policy {
+                    pool: NonZeroU16::MIN,
+                    workers: WorkerChoice::All,
+                    budget: BudgetPercent::DEFAULT,
+                },
+                realtime: None,
+                costs: CostModel::free(config.rate, config.block),
+                backends: Vec::new(),
+                store: None,
+                history: DEFAULT_HISTORY,
+            },
+            show,
+            (),
+        )
+        .unwrap()
+    }
+
+    /// Runs one cycle of `frames` and steps `lead`.
+    fn cycle(app: &mut EngineApp, lead: &mut Lead, frames: usize) -> Step {
+        let endpoints = Endpoints::generate();
+        let layout = AudioLayout::new(&endpoints.decls());
+        let mut buffers = AudioBuffers::new(&layout);
+        app.process(&mut buffers.block(&layout, MediaTime(0), frames));
+        lead.step()
+    }
+
+    /// The host restarts the engine when the cycle size changes: a cycle
+    /// that does not fit the attached engine plays silence and is counted,
+    /// `plan_config` reports the new size, and an attached engine of that
+    /// size replaces the old one, which comes back to the control side.
+    #[test]
+    fn a_new_cycle_size_needs_a_new_engine() {
+        let (mut app, mut link) = EngineApp::new();
+        let adopted = Adoption::Adopted {
+            system: SystemId([1; 16]),
+            sample_rate: tunnel_types::SampleRate::Hz96000,
+            ptp_domain: 0,
+        };
+        assert_eq!(link.plan_config(adopted), None);
+
+        let mut small = engine(12);
+        link.attach(small.io).map_err(|_| "attach").unwrap();
+        assert_eq!(cycle(&mut app, &mut small.lead, 12), Step::Ran);
+        assert_eq!(cycle(&mut app, &mut small.lead, 24), Step::Idle);
+        let counters = link.counters();
+        assert_eq!((counters.cycles, counters.skipped), (2, 1));
+        let config = link.plan_config(adopted).unwrap();
+        assert_eq!(config.block.get(), 24);
+        assert_eq!(link.plan_config(Adoption::Unadopted), None);
+
+        let mut large = engine(24);
+        link.attach(large.io).map_err(|_| "attach").unwrap();
+        assert_eq!(cycle(&mut app, &mut large.lead, 24), Step::Ran);
+        assert_eq!(link.counters().skipped, 1);
+        assert_eq!(app.io.as_ref().map(IoSide::frames), Some(24));
+        assert_eq!(link.retired.slots(), 1, "the old I/O side came back");
+    }
+}

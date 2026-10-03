@@ -27,7 +27,8 @@ revision).
 ## 2. Build
 
 Build inside the Nix dev shell. It pins Rust 1.95 and provides JACK, ALSA,
-pkg-config and the GUI libraries:
+pkg-config and the GUI libraries. On Linux it sets `RUSTFLAGS` to select the
+shell's libc for linking ALSA, so no manual linker workaround is needed:
 
 ```sh
 nix develop -c cargo test --workspace
@@ -70,10 +71,16 @@ call. They match Tunnel `docs/architecture.md` section 10.
 
 - The engine adds one block of latency. The I/O callback copies input block
   N in and output block N−1 out, then wakes the lead worker.
+- Latency is constant. The compiler delays each path so that every bus
+  receives its sources aligned, and every output plays at the declared
+  latency: one block plus the longest compensated path to any output. FX
+  latency is compensated; a bypassed insert keeps its latency. An operator's
+  alignment delay is a deliberate offset: it is not compensated, it is not
+  part of the declared latency, and changing it does not recompile.
 - The compiler turns the model into a plan of **task layers**. Layer 0 holds
   channel batches (8 channels per task). Then there is one layer per bus
   depth: buses fed only by channels, then buses fed by those buses. The last
-  layer has the cue bus, outputs and meters.
+  layer has the cue bus and the output patch, as separate parallel tasks.
 - Workers claim tasks in a layer with one atomic counter. A barrier ends each
   layer: a worker spins at a wait, then also yields its core
   (`SPINS_BEFORE_YIELD`), so a pool with more workers than free cores does
@@ -94,9 +101,15 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - Shared buffers and FX state are borrowed through `AtomicRefCell`. The
   layer schedule guarantees that a borrow never conflicts; a conflict is a
   bug and panics in tests.
-- Admission: for each layer, the bound is the layer's total cost divided by
-  the worker count, plus its largest task, plus one barrier. The sum of the
-  bounds must be at most 70% of a block period.
+- Admission: for each layer with total cost T, largest task M and w
+  workers, the bound is T/w + (1 − 1/w)·M plus one barrier (the
+  list-scheduling bound, so it is safe). The sum of the bounds must be at
+  most 70% of a block period. Costs come from a calibration of this machine
+  at the show's rate and block size; the host calibrates at first start and
+  stores the table. A live production clock never uses the built-in estimate.
+  Clockless sessions use a zero-cost model and enforce structural caps only.
+  When the clock opens, admission checks the measured budget; a stored show
+  that does not fit plays silence and the host reports its reasons.
 
 ## 6. Identity and persistence
 
@@ -113,3 +126,30 @@ Each test must have a clear and lasting purpose: a spec requirement, a
 real-time rule, or a bug that it stops from returning. Prefer a few precise
 tests (frequency response at named points, static curves, time constants,
 latency, determinism) to many shallow ones.
+
+## 8. Host lifecycle
+
+The show selects a local device or Tunnel clock. The host checks the clock about
+once a second and restarts the engine when its format changes or the clock fails.
+Each session has a new run ID. Clients receive a new hello and must subscribe again.
+During a device outage the clockless plan keeps the last live format, if known.
+Session drop flushes the show, stops the runtime and joins the DSP lead and helpers.
+
+Tunnel is disabled until host settings contain explicit IPv4 interfaces for paths
+A and optionally B (`lambda-engine serve --tunnel-interface IPv4/PREFIX`). One
+Tunnel device lasts across engine sessions. The clock waits for adoption and cycles,
+then uses the reported rate and cycle block size. A changed plan restarts the
+session, and a full engine-attachment ring retries at a later clock check.
+`Host::tunnel_control` supplies route control for the desktop Network screen.
+On Linux the adapter publishes its thread ID once with a nonblocking `gettid`;
+the control thread reads its SCHED_FIFO priority from procfs. Unknown or normal
+priority leaves DSP workers at normal priority. A known priority uses a lower
+level, never the same level. Local macOS sessions share an owned workgroup;
+helper guards borrow it and release membership before the workgroup is dropped.
+macOS Tunnel scheduling and native hardware I/O still need target validation.
+
+Calibration writes are part of startup: a write failure is reported, not hidden.
+Settings contain the stable engine ID and name, control port, MIDI input names and
+Tunnel interfaces. Version 1 settings migrate without changing the engine ID.
+`lambda-engine midi` lists input names; `serve --midi-input NAME` selects them.
+The host starts MIDI and follows the show's OSC settings on its control thread.

@@ -11,7 +11,7 @@ use lambda_model::{
 
 use crate::cost::{Op, OpCount, TaskCost};
 
-use super::{BATCH_CHANNELS, ParamSlot, PlanConfig};
+use super::{BATCH_CHANNELS, OUTPUT_BATCH, ParamSlot, PlanConfig};
 
 /// The structure of a plan for one show: which task runs what, in which
 /// layer, and what each task costs.
@@ -61,6 +61,9 @@ pub(super) struct StripPlan {
     pub(super) inputs: [Option<usize>; 2],
     /// The latency from the I/O input to the taps of the strip, in frames.
     pub(super) latency: u32,
+    /// The compensation delay of the strip's path into the cue bus (solo,
+    /// or idle source), in frames. Zero when no output plays the cue bus.
+    pub(super) cue_delay: u32,
 }
 
 /// One FX instance of a layout.
@@ -90,7 +93,8 @@ pub(super) struct OutputPlan {
     pub(super) source: Option<usize>,
     /// The stable source identity for state carry-over.
     pub(super) origin: OutputSource,
-    /// The output compensation delay. Cue outputs use zero.
+    /// The output compensation delay. A cue output uses zero: the cue bus
+    /// compensates each of its sources.
     pub(super) delay: u32,
     /// The first output channel.
     pub(super) first: usize,
@@ -105,8 +109,10 @@ pub(super) enum Job {
     Channels(Range<usize>),
     /// The bus with this strip index.
     Bus(usize),
-    /// The cue bus, then the output patch.
+    /// The cue bus.
     Cue,
+    /// The output patch entries with these indices that have a bus source.
+    Outputs(Range<usize>),
 }
 
 /// What a parameter slot controls. Indices are strip, FX or source indices
@@ -140,8 +146,9 @@ impl Layout {
     /// silence; outputs outside it are not written.
     ///
     /// Latency compensation covers the fixed FX latency of each path
-    /// (`FxKind::latency`, also when an insert is bypassed). It does not
-    /// cover the alignment delay: that is the operator's offset.
+    /// (`FxKind::latency`, also when an insert is bypassed), so every output
+    /// plays at [`Layout::latency`]. It does not cover the alignment delay:
+    /// that is the operator's offset.
     pub fn new(show: &Show, config: PlanConfig) -> Self {
         let rate = config.rate;
         let channels = show.channels.len();
@@ -175,6 +182,7 @@ impl Layout {
                 sources: 0..0,
                 inputs: [None; 2],
                 latency,
+                cue_delay: 0,
             });
         }
 
@@ -213,21 +221,23 @@ impl Layout {
             CueSource::Bus(id) => index.get(&StripRef::Bus(id)).copied(),
             CueSource::Silent => None,
         };
-        let latency = compensate_outputs(&mut outputs, &strips);
+        let cue = outputs.iter().any(|output| output.source.is_none());
+        let latency = compensate_outputs(&mut outputs, &mut strips, cue);
 
-        let layers = layers(channels, &depth);
+        let layers = layers(channels, &depth, cue, &outputs);
         let fx_index = fx.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
         let (slots, targets, values) = slot_table(show, &index, &fx_index, &source_index);
 
-        let costs = layers
+        let mut costs: Vec<Vec<TaskCost>> = layers
             .iter()
             .map(|layer| {
                 layer
                     .iter()
-                    .map(|job| job_cost(job, &strips, &fx, &sources, &outputs))
+                    .map(|job| job_cost(job, &strips, &fx, &sources, &outputs, cue_idle))
                     .collect()
             })
             .collect();
+        costs.push(vec![assembly_cost(&outputs)]);
 
         Self {
             config,
@@ -251,14 +261,20 @@ impl Layout {
         &self.config
     }
 
-    /// The cost items of each task, by layer then task index. The plan has
-    /// exactly these layers and tasks. Admission prices them.
+    /// The cost items of each task, by layer then task index: the layers
+    /// and tasks of the plan, then one last layer with one task, the output
+    /// assembly that the lead runs after the pool
+    /// ([`Plan::output`](super::Plan::output)). Admission prices them; it
+    /// also adds a barrier for the assembly, which is conservative.
     pub fn costs(&self) -> &[Vec<TaskCost>] {
         &self.costs
     }
 
     /// The longest compensated path from an input to an output, in frames.
-    /// The declared engine latency is one block plus this.
+    /// Every output plays at this latency. The paths are those of the buses
+    /// with an output and, if an output plays the cue bus, those of every
+    /// strip (any strip can be soloed). The declared engine latency is one
+    /// block plus this.
     pub fn latency(&self) -> u32 {
         self.latency
     }
@@ -343,25 +359,35 @@ fn patch(
         .collect()
 }
 
-/// Aligns audience outputs to the longest output path. Cue is not compensated.
-fn compensate_outputs(outputs: &mut [OutputPlan], strips: &[StripPlan]) -> u32 {
-    let latency = outputs
-        .iter()
-        .filter_map(|output| output.source)
-        .map(|strip| strips[strip].latency)
-        .max()
-        .unwrap_or(0);
+/// Delays every output path to the longest one and returns that latency.
+/// A bus output delays the bus signal. With `cue` (an output plays the cue
+/// bus), the cue bus delays each of its sources ([`StripPlan::cue_delay`]),
+/// so the cue output needs no delay.
+fn compensate_outputs(outputs: &mut [OutputPlan], strips: &mut [StripPlan], cue: bool) -> u32 {
+    let buses = outputs.iter().filter_map(|output| output.source);
+    let latency = if cue {
+        strips.iter().map(|strip| strip.latency).max()
+    } else {
+        buses.map(|strip| strips[strip].latency).max()
+    }
+    .unwrap_or(0);
     for output in outputs {
         if let Some(source) = output.source {
             output.delay = latency - strips[source].latency;
+        }
+    }
+    if cue {
+        for strip in strips {
+            strip.cue_delay = latency - strip.latency;
         }
     }
     latency
 }
 
 /// The jobs of each layer: channel batches, then one layer per bus depth,
-/// then the cue task. `depth` is by strip index (0 for a channel).
-fn layers(channels: usize, depth: &[usize]) -> Vec<Vec<Job>> {
+/// then the cue bus (if an output plays it) beside the output batches.
+/// `depth` is by strip index (0 for a channel).
+fn layers(channels: usize, depth: &[usize], cue: bool, outputs: &[OutputPlan]) -> Vec<Vec<Job>> {
     let mut layers = Vec::new();
     if channels > 0 {
         layers.push(
@@ -381,7 +407,19 @@ fn layers(channels: usize, depth: &[usize]) -> Vec<Vec<Job>> {
             layers.push(buses);
         }
     }
-    layers.push(vec![Job::Cue]);
+    let bus_outputs: Vec<usize> = (outputs.iter().enumerate())
+        .filter_map(|(index, output)| output.source.map(|_| index))
+        .collect();
+    let last: Vec<Job> = (cue.then_some(Job::Cue).into_iter())
+        .chain(
+            bus_outputs
+                .chunks(OUTPUT_BATCH)
+                .filter_map(|batch| Some(Job::Outputs(*batch.first()?..*batch.last()? + 1))),
+        )
+        .collect();
+    if !last.is_empty() {
+        layers.push(last);
+    }
     layers
 }
 
@@ -460,6 +498,7 @@ fn job_cost(
     fx: &[FxPlan],
     sources: &[SourcePlan],
     outputs: &[OutputPlan],
+    cue_idle: Option<usize>,
 ) -> TaskCost {
     let mut ops = Vec::new();
     let strip_ops = |ops: &mut Vec<OpCount>, strip: &StripPlan| {
@@ -482,23 +521,45 @@ fn job_cost(
             }
         }
         Job::Cue => {
-            // Any strip may be soloed without a compile.
+            // Any strip may be soloed without a compile. A channel may solo
+            // its stereo AFL tap; a bus solos at its width.
             for strip in strips {
-                add(&mut ops, Op::Source(strip.width), 1);
-            }
-            // A source op conservatively covers the extra copy and delay.
-            for output in outputs.iter().filter(|output| output.source.is_some()) {
-                let width = if output.channels == 1 {
-                    Width::Mono
-                } else {
-                    Width::Stereo
+                let width = match strip.strip {
+                    StripRef::Channel(_) => Width::Stereo,
+                    StripRef::Bus(_) => strip.width,
                 };
                 add(&mut ops, Op::Source(width), 1);
             }
-            let channels = outputs.iter().map(|output| output.channels).sum();
-            add(&mut ops, Op::IoChannel, channels);
+            if cue_idle.is_some() {
+                add(&mut ops, Op::Source(Width::Stereo), 1);
+            }
+        }
+        Job::Outputs(range) => {
+            // A source op covers the copy and the compensation delay.
+            for output in &outputs[range.clone()] {
+                if output.source.is_some() {
+                    let width = if output.channels == 1 {
+                        Width::Mono
+                    } else {
+                        Width::Stereo
+                    };
+                    add(&mut ops, Op::Source(width), 1);
+                }
+            }
         }
     }
+    TaskCost { ops }
+}
+
+/// The cost items of the output assembly: one copy per patched output
+/// channel. Clearing the block is cheap and not counted.
+fn assembly_cost(outputs: &[OutputPlan]) -> TaskCost {
+    let mut ops = Vec::new();
+    add(
+        &mut ops,
+        Op::IoChannel,
+        outputs.iter().map(|output| output.channels).sum(),
+    );
     TaskCost { ops }
 }
 

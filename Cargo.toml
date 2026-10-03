@@ -29,6 +29,8 @@ lambda-engine = { path = "crates/lambda-engine" }
 lambda-host = { path = "crates/lambda-host" }
 lambda-ui = { path = "crates/lambda-ui" }
 
+quanta-audio-io = { path = "../quanta-audio-io" }
+
 # Shared external crates. A crate that needs another dependency declares it
 # in its own Cargo.toml.
 minicbor = { version = "2.3", default-features = false, features = ["derive", "alloc"] }

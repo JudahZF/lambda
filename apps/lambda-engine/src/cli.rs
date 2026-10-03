@@ -1,0 +1,297 @@
+//! Headless command-line arguments.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::num::NonZeroU16;
+use std::path::PathBuf;
+
+use lambda_host::DataDir;
+
+pub(crate) const HELP: &str = "Lambda engine
+
+Usage:
+  lambda-engine serve [--data-dir D] [--port P] [--name N]
+      [--midi-input NAME ...] [--tunnel-interface IPv4[/PREFIX] ...]
+  lambda-engine calibrate [--data-dir D]
+  lambda-engine devices
+  lambda-engine midi
+  lambda-engine render --show S --input in.wav --output out.wav [--workers N]
+
+serve runs until Ctrl-C or SIGTERM. Pairing codes appear only in an interactive terminal.
+--port, --name, --midi-input and --tunnel-interface are saved in the data directory settings.
+Repeat --midi-input for each input. midi lists the available input names.
+Give one or two --tunnel-interface addresses for paths A and B (default prefix 24).
+Tunnel is off until interfaces are configured and the device is adopted.
+calibrate replaces the cost table for the configured device and format.
+render writes 32-bit float WAV at the show's rate. It keeps the input duration,
+including the engine's leading latency; it does not drain effect tails.
+LAMBDA_DATA_DIR overrides the default data directory.";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    Help,
+    Serve(Serve),
+    Calibrate(DataDir),
+    Devices,
+    Midi,
+    Render(Render),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Serve {
+    pub data: DataDir,
+    pub port: Option<u16>,
+    pub name: Option<String>,
+    pub midi_inputs: Vec<String>,
+    pub tunnel_interfaces: Vec<tunnel_types::Interface>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Render {
+    pub show: PathBuf,
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub workers: NonZeroU16,
+}
+
+pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
+    let mut args: VecDeque<_> = args.into_iter().collect();
+    let Some(command) = args.pop_front() else {
+        return Ok(Command::Help);
+    };
+    if command == "--help"
+        || command == "-h"
+        || args
+            .front()
+            .is_some_and(|arg| arg == "--help" || arg == "-h")
+    {
+        return Ok(Command::Help);
+    }
+    match command.to_str() {
+        Some("serve") => parse_serve(args).map(Command::Serve),
+        Some("calibrate") => {
+            let mut data = None;
+            while let Some(flag) = args.pop_front() {
+                if flag != "--data-dir" {
+                    return Err(format!(
+                        "unknown calibrate option {}",
+                        flag.to_string_lossy()
+                    ));
+                }
+                unique(
+                    &mut data,
+                    PathBuf::from(value(&mut args, &flag)?),
+                    "--data-dir",
+                )?;
+            }
+            Ok(Command::Calibrate(
+                data.map_or(DataDir::Default, DataDir::At),
+            ))
+        }
+        Some("devices") if args.is_empty() => Ok(Command::Devices),
+        Some("midi") if args.is_empty() => Ok(Command::Midi),
+        Some("render") => {
+            let (mut show, mut input, mut output, mut workers) = (None, None, None, None);
+            while let Some(flag) = args.pop_front() {
+                let value = value(&mut args, &flag)?;
+                match flag.to_str() {
+                    Some("--show") => unique(&mut show, PathBuf::from(value), "--show")?,
+                    Some("--input") => unique(&mut input, PathBuf::from(value), "--input")?,
+                    Some("--output") => unique(&mut output, PathBuf::from(value), "--output")?,
+                    Some("--workers") => {
+                        let count = value
+                            .to_str()
+                            .and_then(|text| text.parse::<NonZeroU16>().ok())
+                            .ok_or("--workers must be between 1 and 65535")?;
+                        unique(&mut workers, count, "--workers")?;
+                    }
+                    _ => return Err(format!("unknown render option {}", flag.to_string_lossy())),
+                }
+            }
+            Ok(Command::Render(Render {
+                show: show.ok_or("render needs --show")?,
+                input: input.ok_or("render needs --input")?,
+                output: output.ok_or("render needs --output")?,
+                workers: workers.unwrap_or(NonZeroU16::MIN),
+            }))
+        }
+        _ => Err(format!(
+            "unknown command or extra arguments: {}",
+            command.to_string_lossy()
+        )),
+    }
+}
+
+fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
+    let mut options = Serve::default();
+    let mut data = None;
+    while let Some(flag) = args.pop_front() {
+        let value = value(&mut args, &flag)?;
+        match flag.to_str() {
+            Some("--data-dir") => unique(&mut data, PathBuf::from(value), "--data-dir")?,
+            Some("--port") => {
+                let port = value
+                    .to_str()
+                    .and_then(|text| text.parse::<u16>().ok())
+                    .filter(|port| *port != 0)
+                    .ok_or("--port must be between 1 and 65535")?;
+                unique(&mut options.port, port, "--port")?;
+            }
+            Some("--midi-input") => {
+                let name = value
+                    .into_string()
+                    .map_err(|_| "--midi-input must be text")?;
+                if name.chars().any(char::is_control) {
+                    return Err("--midi-input must not contain control characters".into());
+                }
+                if !options.midi_inputs.contains(&name) {
+                    options.midi_inputs.push(name);
+                }
+            }
+            Some("--tunnel-interface") => {
+                if options.tunnel_interfaces.len() == 2 {
+                    return Err("Tunnel has at most two interfaces (A and B)".into());
+                }
+                let text = value
+                    .to_str()
+                    .ok_or("--tunnel-interface must be IPv4[/PREFIX]")?;
+                let (ip, prefix) = text.split_once('/').unwrap_or((text, "24"));
+                let address = ip
+                    .parse()
+                    .map_err(|_| "--tunnel-interface needs an IPv4 address")?;
+                let prefix = prefix
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|prefix| *prefix <= 32)
+                    .ok_or("the interface prefix must be 0 to 32")?;
+                options
+                    .tunnel_interfaces
+                    .push(tunnel_types::Interface { address, prefix });
+            }
+            Some("--name") => {
+                let name = value.into_string().map_err(|_| "--name must be text")?;
+                if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+                    return Err("--name must be 1 to 128 bytes without control characters".into());
+                }
+                unique(&mut options.name, name, "--name")?;
+            }
+            _ => return Err(format!("unknown serve option {}", flag.to_string_lossy())),
+        }
+    }
+    options.data = data.map_or(DataDir::Default, DataDir::At);
+    Ok(options)
+}
+
+fn value(args: &mut VecDeque<OsString>, flag: &OsString) -> Result<OsString, String> {
+    args.pop_front()
+        .filter(|value| !value.is_empty() && !value.to_string_lossy().starts_with("--"))
+        .ok_or_else(|| format!("{} needs a value", flag.to_string_lossy()))
+}
+
+fn unique<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("{flag} was given more than once"));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arguments(args: &[&str]) -> Result<Command, String> {
+        parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn commands_parse_options_and_defaults() {
+        assert_eq!(arguments(&[]).unwrap(), Command::Help);
+        assert_eq!(arguments(&["devices"]).unwrap(), Command::Devices);
+        assert_eq!(
+            arguments(&["calibrate", "--data-dir", "/tmp/show"]).unwrap(),
+            Command::Calibrate(DataDir::At("/tmp/show".into()))
+        );
+        assert_eq!(
+            arguments(&[
+                "serve",
+                "--name",
+                "Rack",
+                "--port",
+                "5191",
+                "--data-dir",
+                "/tmp/rack"
+            ])
+            .unwrap(),
+            Command::Serve(Serve {
+                data: DataDir::At("/tmp/rack".into()),
+                port: Some(5191),
+                name: Some("Rack".into()),
+                ..Serve::default()
+            })
+        );
+        assert_eq!(
+            arguments(&["render", "--show", "s", "--input", "i", "--output", "o"]).unwrap(),
+            Command::Render(Render {
+                show: "s".into(),
+                input: "i".into(),
+                output: "o".into(),
+                workers: NonZeroU16::MIN
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_or_duplicate_options_are_not_ignored() {
+        for args in [
+            vec!["serve", "--port", "0"],
+            vec!["serve", "--port", "65536"],
+            vec!["serve", "--port", "5190", "--port", "5191"],
+            vec!["serve", "--name"],
+            vec!["serve", "--name", "bad\nname"],
+            vec!["devices", "extra"],
+            vec!["calibrate", "--port", "5190"],
+            vec!["render", "--show", "s", "--input", "i"],
+            vec![
+                "render",
+                "--show",
+                "s",
+                "--input",
+                "i",
+                "--output",
+                "o",
+                "--workers",
+                "0",
+            ],
+            vec![
+                "render", "--show", "s", "--show", "s", "--input", "i", "--output", "o",
+            ],
+        ] {
+            assert!(arguments(&args).is_err(), "{args:?}");
+        }
+    }
+    #[test]
+    fn midi_and_tunnel_options_are_explicit_and_repeatable() {
+        assert_eq!(arguments(&["midi"]).unwrap(), Command::Midi);
+        let Command::Serve(options) = arguments(&[
+            "serve",
+            "--midi-input",
+            "Faders",
+            "--midi-input",
+            "Keys",
+            "--tunnel-interface",
+            "10.0.0.2/24",
+            "--tunnel-interface",
+            "10.1.0.2",
+        ])
+        .unwrap() else {
+            panic!("expected serve")
+        };
+        assert_eq!(options.midi_inputs, vec!["Faders", "Keys"]);
+        assert_eq!(options.tunnel_interfaces.len(), 2);
+        assert_eq!(options.tunnel_interfaces[1].prefix, 24);
+        for address in ["not-an-address", "10.0.0.2/33"] {
+            assert!(arguments(&["serve", "--tunnel-interface", address]).is_err());
+        }
+    }
+}

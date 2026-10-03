@@ -26,8 +26,8 @@ pub use hello::{
 };
 pub use message::{ClientMessage, EngineMessage};
 pub use request::{
-    Chunk, MAX_CHUNK, Request, RequestId, SceneRequest, ShowRequest, StateMode, Subscribe,
-    Transaction,
+    Chunk, MAX_CHUNK, MAX_SHOW_BYTES, Request, RequestId, SceneRequest, ShowRequest, StateMode,
+    Subscribe, Transaction,
 };
 pub use response::{
     Accepted, Failure, Limit, Reason, Rejected, Response, Revision, ShowEntry, Subscribed,

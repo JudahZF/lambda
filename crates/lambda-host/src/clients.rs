@@ -10,8 +10,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::time::Duration;
 
 use lambda_engine::control::{ClientId, Outgoing};
@@ -27,8 +27,29 @@ pub struct Disconnected;
 pub enum Inbound {
     /// A client sent a message.
     Message(ClientId, ClientMessage),
-    /// A client detached: its handle was dropped.
+    /// A client detached: its handle was dropped or its backlog filled.
     Detached(ClientId),
+}
+
+#[derive(Debug)]
+enum Queue {
+    Unbounded(Sender<EngineMessage>),
+    Bounded(SyncSender<EngineMessage>),
+}
+
+#[derive(Debug)]
+struct Outbox {
+    queue: Queue,
+    connected: Arc<AtomicBool>,
+}
+
+impl Outbox {
+    fn send(&self, message: EngineMessage) -> Result<(), Disconnected> {
+        match &self.queue {
+            Queue::Unbounded(sender) => sender.send(message).map_err(|_| Disconnected),
+            Queue::Bounded(sender) => sender.try_send(message).map_err(|_| Disconnected),
+        }
+    }
 }
 
 /// Makes client handles. Clone it freely; every clone feeds the same inbox.
@@ -36,21 +57,38 @@ pub enum Inbound {
 pub struct Hub {
     next: Arc<AtomicU64>,
     inbound: Sender<Inbound>,
-    attach: Sender<(ClientId, Sender<EngineMessage>)>,
+    attach: Sender<(ClientId, Outbox)>,
 }
 
 impl Hub {
     /// Attaches a new client. The control loop learns of it at its next
     /// [`Inbox::drain`], before any message from it.
     pub fn attach(&self) -> ClientHandle {
+        let (sender, from_engine) = mpsc::channel();
+        self.attach_queue(Queue::Unbounded(sender), from_engine)
+    }
+
+    /// Attaches a remote client with a bounded backlog. A full queue detaches
+    /// the client without blocking the control thread.
+    pub fn attach_bounded(&self, capacity: std::num::NonZeroUsize) -> ClientHandle {
+        let (sender, from_engine) = mpsc::sync_channel(capacity.get());
+        self.attach_queue(Queue::Bounded(sender), from_engine)
+    }
+
+    fn attach_queue(&self, queue: Queue, from_engine: Receiver<EngineMessage>) -> ClientHandle {
         let id = ClientId(self.next.fetch_add(1, Ordering::Relaxed));
-        let (to_client, from_engine) = mpsc::channel();
+        let connected = Arc::new(AtomicBool::new(true));
+        let to_client = Outbox {
+            queue,
+            connected: Arc::clone(&connected),
+        };
         // If the loop has stopped, the handle reports `Disconnected` on use.
         let _ = self.attach.send((id, to_client));
         ClientHandle {
             id,
             inbound: self.inbound.clone(),
             from_engine,
+            connected,
         }
     }
 }
@@ -61,6 +99,7 @@ pub struct ClientHandle {
     id: ClientId,
     inbound: Sender<Inbound>,
     from_engine: Receiver<EngineMessage>,
+    connected: Arc<AtomicBool>,
 }
 
 impl ClientHandle {
@@ -73,8 +112,11 @@ impl ClientHandle {
     ///
     /// # Errors
     ///
-    /// The control loop has stopped.
+    /// The control loop has stopped or the client was detached.
     pub fn send(&self, message: ClientMessage) -> Result<(), Disconnected> {
+        if !self.connected.load(Ordering::Acquire) {
+            return Err(Disconnected);
+        }
         self.inbound
             .send(Inbound::Message(self.id, message))
             .map_err(|_| Disconnected)
@@ -84,8 +126,11 @@ impl ClientHandle {
     ///
     /// # Errors
     ///
-    /// The control loop has stopped and no message is left.
+    /// The client was detached, or the control loop stopped and no message is left.
     pub fn try_recv(&self) -> Result<Option<EngineMessage>, Disconnected> {
+        if !self.connected.load(Ordering::Acquire) {
+            return Err(Disconnected);
+        }
         match self.from_engine.try_recv() {
             Ok(message) => Ok(Some(message)),
             Err(TryRecvError::Empty) => Ok(None),
@@ -97,8 +142,11 @@ impl ClientHandle {
     ///
     /// # Errors
     ///
-    /// The control loop has stopped and no message is left.
+    /// The client was detached, or the control loop stopped and no message is left.
     pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<EngineMessage>, Disconnected> {
+        if !self.connected.load(Ordering::Acquire) {
+            return Err(Disconnected);
+        }
         match self.from_engine.recv_timeout(timeout) {
             Ok(message) => Ok(Some(message)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
@@ -117,8 +165,9 @@ impl Drop for ClientHandle {
 #[derive(Debug)]
 pub struct Inbox {
     inbound: Receiver<Inbound>,
-    attach: Receiver<(ClientId, Sender<EngineMessage>)>,
-    clients: HashMap<ClientId, Sender<EngineMessage>>,
+    attach: Receiver<(ClientId, Outbox)>,
+    clients: HashMap<ClientId, Outbox>,
+    detached: Vec<Inbound>,
 }
 
 impl Inbox {
@@ -135,6 +184,7 @@ impl Inbox {
             inbound,
             attach,
             clients: HashMap::new(),
+            detached: Vec::new(),
         };
         (hub, inbox)
     }
@@ -143,7 +193,8 @@ impl Inbox {
     /// first, so a reply to a client's first message can reach it.
     pub fn drain(&mut self) -> Vec<Inbound> {
         self.register();
-        let events: Vec<Inbound> = self.inbound.try_iter().collect();
+        let mut events = std::mem::take(&mut self.detached);
+        events.extend(self.inbound.try_iter());
         for event in &events {
             if let Inbound::Detached(id) = event {
                 self.clients.remove(id);
@@ -174,8 +225,10 @@ impl Inbox {
         self.register();
         if let Some(client) = self.clients.get(&to)
             && client.send(message).is_err()
+            && let Some(client) = self.clients.remove(&to)
         {
-            self.clients.remove(&to);
+            client.connected.store(false, Ordering::Release);
+            self.detached.push(Inbound::Detached(to));
         }
     }
 
@@ -230,9 +283,33 @@ mod tests {
             run: lambda_protocol::RunId(uuid::Uuid::nil()),
         });
         inbox.deliver([
-            Outgoing { to: gone_id, message: message.clone() },
-            Outgoing { to: stays.id(), message: message.clone() },
+            Outgoing {
+                to: gone_id,
+                message: message.clone(),
+            },
+            Outgoing {
+                to: stays.id(),
+                message: message.clone(),
+            },
         ]);
         assert_eq!(stays.try_recv(), Ok(Some(message)));
+    }
+    #[test]
+    fn a_full_remote_queue_detaches_without_blocking_other_clients() {
+        let (hub, mut inbox) = Inbox::new();
+        let slow = hub.attach_bounded(std::num::NonZeroUsize::MIN);
+        let fast = hub.attach();
+        let message = EngineMessage::Response(
+            lambda_protocol::RequestId(1),
+            Box::new(lambda_protocol::Response::Done),
+        );
+        inbox.send(slow.id(), message.clone());
+        inbox.send(slow.id(), message.clone());
+        inbox.send(fast.id(), message.clone());
+        assert_eq!(slow.try_recv(), Err(Disconnected));
+        assert_eq!(slow.recv_timeout(Duration::ZERO), Err(Disconnected));
+        assert_eq!(fast.try_recv(), Ok(Some(message)));
+        assert!(matches!(inbox.drain().as_slice(), [Inbound::Detached(id)] if *id == slow.id()));
+        assert_eq!(inbox.clients().collect::<Vec<_>>(), vec![fast.id()]);
     }
 }

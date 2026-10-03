@@ -269,9 +269,9 @@ destinationL += round_f32(round_f32(xL * G) * L)
 destinationR += round_f32(round_f32(xR * G) * R)
 ```
 
-Each addition also rounds to `f32`. A direct mono-to-mono send can use a
-`GainStage` with an engine buffer and `sum_into`; automatic stereo downmix is
-not part of this contract.
+Each addition also rounds to `f32`. A mono-to-mono send uses a `GainStage`
+with an engine buffer and `sum_into`. The engine's width rules, including
+its stereo-to-mono downmix, are in [Engine signal widths](#engine-signal-widths).
 
 `sum_into(source, gain, destination)` processes increasing frame indices and
 performs `destination[n] = round_f32(destination[n] + round_f32(source[n]*gain))`.
@@ -303,11 +303,17 @@ sample peak. Reset also clears both peaks.
 an FX kind, alignment delay is intentionally variable: its settled signal
 offset is `D` frames, 0..480 at 48 kHz and 0..960 at 96 kHz. During a crossfade
 there are two taps and no single group delay. `Base::latency` reports no fixed
-algorithmic latency; it MUST NOT be used to omit the requested alignment
-from engine path accounting. The engine compiler MUST add the quantized
-configured offset `D`, returned by `alignment_samples(rate, delay_ms)`, to
-path delay. These operations do not insert block latency. Ramp duration and
-crossfade duration are transition times, not audio latency.
+algorithmic latency.
+
+Alignment delay is the operator's deliberate offset. The engine compiler
+does not compensate it: it is not part of any path's latency, not part of
+the declared engine latency, and a change to it does not recompile the plan.
+A channel with offset `D` reaches its buses and outputs `D` frames after the
+other paths, as the operator asked. The compiler compensates only fixed FX
+latency (`FxKind::latency`, also while an insert is bypassed), so that every
+output plays at the declared latency. These operations do not insert block
+latency. Ramp duration and crossfade duration are transition times, not
+audio latency.
 
 ## Stereo behaviour
 
@@ -318,6 +324,56 @@ crossfades on the same frame. Independent `AlignmentDelay` primitives allow
 the engine to align separate source paths. Mono pan expands one input to two
 outputs; stereo balance never crossfeeds. Sends preserve stereo identity.
 Meters are independent per side, with no maximum-of-stereo linkage.
+
+## Engine signal widths
+
+These are the width rules of the PC engine compiler
+(`crates/lambda-engine/src/plan`). A Qubit engine MUST follow the same rules.
+A strip (channel or bus) is mono or stereo. A stereo input patch reads two
+consecutive I/O inputs; a stereo output patch writes two consecutive I/O
+outputs.
+
+Each strip has three taps:
+
+| Tap | Position | Width |
+| --- | --- | --- |
+| Pre-fader (PFL) | After the inserts, before mute | Strip width |
+| Post-fader | After mute and fader, before pan | Strip width |
+| Panned (AFL) | After mono pan or stereo balance | Always stereo |
+
+A send reads its tap, then the bus source's compensation delay (one delay
+per side), then its on/off gate (the 5 ms mute ramp, stereo-linked,
+`y = F(x*M)`). Then the rule for its destination width applies:
+
+| Destination | Tap | Source | Rule |
+| --- | --- | --- | --- |
+| Stereo bus | Pre-fader | Mono | `Send::add_mono`: send gain, then send pan with the mono pan law |
+| Stereo bus | Pre-fader | Stereo | `Send::add_stereo`: send gain, then send pan as balance |
+| Stereo bus | Post-fader | Mono or stereo | The panned tap, then `Send::add_stereo`: send gain, then send pan as balance. A mono strip's send follows the strip pan |
+| Mono bus | Pre-fader or post-fader | Mono | The tap before pan. `s = F(x*G)`, then `sum_into(s, 1, bus)` |
+| Mono bus | Pre-fader or post-fader | Stereo | The tap before pan. `m = round_f32(L + R)`, `s = F(m*G)`, then `sum_into(s, 0.5, bus)`: the bus receives `(L + R) / 2` |
+
+`G` is the send gain. Into a mono bus, the send pan has no effect. A bus sums
+its sources in the compiled source order: the show order of the sending
+strips, channels first, then buses.
+
+A bus output plays the bus's output signal: the post-fader tap before pan
+for a mono bus (its pan has no effect on its output), the panned tap for a
+stereo bus. The output compensation delay follows.
+
+The cue bus is stereo. While any strip is soloed, it is the sum of the
+soloed strips, in strip order, with `sum_into` at unity gain:
+
+| Solo | Signal |
+| --- | --- |
+| PFL | The pre-fader tap. A mono tap feeds both sides at unity |
+| AFL of a channel | The panned tap |
+| AFL of a bus | The bus output signal. A mono bus feeds both sides at unity, before pan |
+
+With no solo, the cue bus is a copy of its idle source (a bus output
+signal, mono to both sides) or silence. Each cue source passes through its
+own cue compensation delay first. The cue level (a stereo-linked
+`GainStage`) applies last. A solo never changes a bus or a bus output.
 
 ## Reset and warm-up
 

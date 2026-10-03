@@ -1,1 +1,363 @@
-//! TODO(paths): see the module table in lib.rs.
+//! The data directory, its subdirectories and the host settings file.
+//!
+//! | Path | Contents |
+//! | --- | --- |
+//! | `shows/` | The show store: the library and the running show |
+//! | `calibration/` | Stored cost tables, one per rate, block and pool size |
+//! | `tls/` | The engine certificate and key |
+//! | `clients/` | Paired client tokens, hashed |
+//! | `remote-clients/` | Desktop remote addresses, bearer tokens and TLS pins |
+//! | `tunnel/` | Tunnel device state and endpoint IDs |
+//! | `settings` | Host settings, CBOR |
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use lambda_model::cbor::{self, CborError};
+use lambda_protocol::EngineId;
+use uuid::Uuid;
+
+/// The environment variable that overrides the default data directory.
+pub const DATA_DIR_VAR: &str = "LAMBDA_DATA_DIR";
+
+/// Where the data directory is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DataDir {
+    /// [`DATA_DIR_VAR`] if set, else the platform data directory for
+    /// `uk.co` / `Quanta Systems` / `Lambda`.
+    #[default]
+    Default,
+    /// This directory.
+    At(PathBuf),
+}
+
+/// A data directory operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum PathsError {
+    /// The platform has no home directory for the default data directory.
+    #[error("no home directory for the Lambda data directory")]
+    NoHome,
+    /// A file operation failed.
+    #[error("{path}: {source}")]
+    Io {
+        /// The file or directory.
+        path: PathBuf,
+        /// The error.
+        source: io::Error,
+    },
+    /// The settings file is not a settings document of this version.
+    #[error("the settings file is not readable: {0}")]
+    Settings(CborError),
+}
+
+/// The paths of one data directory. [`Paths::open`] creates every
+/// directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paths {
+    root: PathBuf,
+    shows: PathBuf,
+    calibration: PathBuf,
+    tls: PathBuf,
+    clients: PathBuf,
+    remote_clients: PathBuf,
+    tunnel: PathBuf,
+    settings: PathBuf,
+}
+
+impl Paths {
+    /// Resolves `dir` and creates the data directory and its
+    /// subdirectories if needed.
+    ///
+    /// # Errors
+    ///
+    /// No home directory, or a directory could not be created.
+    pub fn open(dir: &DataDir) -> Result<Self, PathsError> {
+        let root = match dir {
+            DataDir::At(path) => path.clone(),
+            DataDir::Default => match std::env::var_os(DATA_DIR_VAR) {
+                Some(path) => PathBuf::from(path),
+                None => directories::ProjectDirs::from("uk.co", "Quanta Systems", "Lambda")
+                    .ok_or(PathsError::NoHome)?
+                    .data_dir()
+                    .to_owned(),
+            },
+        };
+        let paths = Self {
+            shows: root.join("shows"),
+            calibration: root.join("calibration"),
+            tls: root.join("tls"),
+            clients: root.join("clients"),
+            remote_clients: root.join("remote-clients"),
+            tunnel: root.join("tunnel"),
+            settings: root.join("settings"),
+            root,
+        };
+        for dir in [
+            &paths.shows,
+            &paths.calibration,
+            &paths.tls,
+            &paths.clients,
+            &paths.remote_clients,
+            &paths.tunnel,
+        ] {
+            fs::create_dir_all(dir).map_err(|source| PathsError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+        }
+        Ok(paths)
+    }
+
+    /// The data directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The show store directory.
+    pub fn shows(&self) -> &Path {
+        &self.shows
+    }
+
+    /// The calibration directory.
+    pub fn calibration(&self) -> &Path {
+        &self.calibration
+    }
+
+    /// The calibration file for a rate, block size and worker pool.
+    pub fn calibration_table(
+        &self,
+        rate: lambda_model::SampleRate,
+        block: lambda_engine::plan::BlockFrames,
+        workers: u16,
+    ) -> PathBuf {
+        self.calibration
+            .join(format!("{}-{}-{workers}.cbor", rate.hz(), block.get()))
+    }
+
+    /// Desktop remote credentials and saved addresses.
+    pub fn remote_clients(&self) -> &Path {
+        &self.remote_clients
+    }
+
+    /// The TLS directory: certificate and key.
+    pub fn tls(&self) -> &Path {
+        &self.tls
+    }
+
+    /// The paired clients directory.
+    pub fn clients(&self) -> &Path {
+        &self.clients
+    }
+
+    /// The Tunnel state directory.
+    pub fn tunnel(&self) -> &Path {
+        &self.tunnel
+    }
+
+    /// The settings file.
+    pub fn settings(&self) -> &Path {
+        &self.settings
+    }
+}
+
+/// The version of the settings document.
+const SETTINGS_VERSION: u16 = 2;
+
+/// Version 1 settings, before explicit Tunnel interfaces.
+type LegacySettingsDocument = (u16, EngineId, String, u16, Vec<String>);
+type InterfaceDocument = (u32, u8);
+type SettingsDocument = (
+    u16,
+    EngineId,
+    String,
+    u16,
+    Vec<String>,
+    Option<(InterfaceDocument, Option<InterfaceDocument>)>,
+);
+
+/// The host settings. The settings file keeps them between runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// The stable engine ID, made at first start.
+    pub engine: EngineId,
+    /// The engine name that clients see.
+    pub name: String,
+    /// The WebSocket server port.
+    pub port: u16,
+    /// The MIDI input ports to open, by port name.
+    pub midi_inputs: Vec<String>,
+    /// Explicit IPv4 interfaces for Tunnel paths A and B. None disables Tunnel.
+    pub tunnel_interfaces: Option<tunnel_host::net::Interfaces>,
+}
+
+impl Settings {
+    /// The default WebSocket server port.
+    pub const DEFAULT_PORT: u16 = crate::server::DEFAULT_PORT;
+
+    /// Reads the settings file. If there is none, makes new settings with a
+    /// new engine ID and writes them.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read, decoded or written.
+    pub fn load(paths: &Paths) -> Result<Self, PathsError> {
+        let path = paths.settings();
+        match fs::read(path) {
+            Ok(bytes) => {
+                let document = cbor::decode::<SettingsDocument>(&bytes)
+                    .or_else(|_| {
+                        let (version, engine, name, port, midi_inputs): LegacySettingsDocument =
+                            cbor::decode(&bytes)?;
+                        if version != 1 {
+                            return Err(CborError::UnknownValue);
+                        }
+                        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, None))
+                    })
+                    .map_err(PathsError::Settings)?;
+                let (version, engine, name, port, midi_inputs, interfaces) = document;
+                let interface = |(address, prefix)| {
+                    if prefix <= 32 {
+                        Ok(tunnel_types::Interface {
+                            address: std::net::Ipv4Addr::from(address),
+                            prefix,
+                        })
+                    } else {
+                        Err(PathsError::Settings(CborError::Malformed))
+                    }
+                };
+                let tunnel_interfaces = interfaces
+                    .map(|(a, b)| {
+                        Ok::<_, PathsError>(tunnel_host::net::Interfaces {
+                            a: interface(a)?,
+                            b: b.map(interface).transpose()?,
+                        })
+                    })
+                    .transpose()?;
+                if version != SETTINGS_VERSION {
+                    return Err(PathsError::Settings(CborError::UnknownValue));
+                }
+                Ok(Self {
+                    engine,
+                    name,
+                    port,
+                    midi_inputs,
+                    tunnel_interfaces,
+                })
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let settings = Self {
+                    engine: EngineId(Uuid::now_v7()),
+                    name: "Lambda".into(),
+                    port: Self::DEFAULT_PORT,
+                    midi_inputs: Vec::new(),
+                    tunnel_interfaces: None,
+                };
+                settings.save(paths)?;
+                Ok(settings)
+            }
+            Err(source) => Err(PathsError::Io {
+                path: path.to_owned(),
+                source,
+            }),
+        }
+    }
+
+    /// Writes the settings file atomically.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be written.
+    pub fn save(&self, paths: &Paths) -> Result<(), PathsError> {
+        let document: SettingsDocument = (
+            SETTINGS_VERSION,
+            self.engine,
+            self.name.clone(),
+            self.port,
+            self.midi_inputs.clone(),
+            self.tunnel_interfaces.map(|interfaces| {
+                let encode = |interface: tunnel_types::Interface| {
+                    (u32::from(interface.address), interface.prefix)
+                };
+                (encode(interfaces.a), interfaces.b.map(encode))
+            }),
+        );
+        write_atomic(paths.settings(), &cbor::encode(&document))
+    }
+}
+
+/// Writes `bytes` to `path` atomically: a temporary file in the same
+/// directory, fsync, rename, then fsync of the directory.
+///
+/// # Errors
+///
+/// A file operation failed. The old file stays intact if the rename did
+/// not happen.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PathsError> {
+    let io_error = |source| PathsError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let directory = path.parent().unwrap_or(Path::new("."));
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    let mut file = File::create(&temporary).map_err(io_error)?;
+    file.write_all(bytes).map_err(io_error)?;
+    file.sync_all().map_err(io_error)?;
+    drop(file);
+    fs::rename(&temporary, path).map_err(io_error)?;
+    File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(io_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The engine ID identifies an engine to paired clients and in mDNS, so
+    /// it must survive restarts.
+    #[test]
+    fn settings_keep_the_engine_id_across_loads() {
+        let root = std::env::temp_dir().join(format!("lambda-paths-{}", Uuid::now_v7()));
+        let paths = Paths::open(&DataDir::At(root.clone())).unwrap();
+        let first = Settings::load(&paths).unwrap();
+        assert_eq!(first.port, Settings::DEFAULT_PORT);
+        let mut changed = first.clone();
+        changed.midi_inputs.push("Faders".into());
+        changed.save(&paths).unwrap();
+        assert_eq!(Settings::load(&paths).unwrap(), changed);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn old_settings_migrate_and_tunnel_interfaces_round_trip() {
+        let root = std::env::temp_dir().join(format!("lambda-settings-{}", Uuid::now_v7()));
+        let paths = Paths::open(&DataDir::At(root.clone())).unwrap();
+        let old: LegacySettingsDocument = (
+            1,
+            EngineId(Uuid::now_v7()),
+            "Rack".into(),
+            5191,
+            vec!["Faders".into()],
+        );
+        write_atomic(paths.settings(), &cbor::encode(&old)).unwrap();
+        let mut settings = Settings::load(&paths).unwrap();
+        assert_eq!(settings.engine, old.1);
+        assert_eq!(settings.tunnel_interfaces, None);
+        settings.tunnel_interfaces = Some(tunnel_host::net::Interfaces {
+            a: tunnel_types::Interface {
+                address: "10.0.0.2".parse().unwrap(),
+                prefix: 24,
+            },
+            b: Some(tunnel_types::Interface {
+                address: "10.1.0.2".parse().unwrap(),
+                prefix: 24,
+            }),
+        });
+        settings.save(&paths).unwrap();
+        assert_eq!(Settings::load(&paths).unwrap(), settings);
+        assert!(paths.remote_clients().is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

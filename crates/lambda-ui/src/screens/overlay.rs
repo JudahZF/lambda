@@ -1,0 +1,532 @@
+//! Popovers: the add-channels and add-bus forms, the FX, send, input and
+//! output pickers, the remove confirmation, the notice reasons and the
+//! pairing request. A transparent scrim under an overlay closes it on an
+//! outside click.
+
+use egui::{Align2, Id, Pos2, Sense, Ui};
+use lambda_model::{
+    BusPreset, BusProfile, BusSend, ChannelId, Edit, FxKind, InputPatch, InsertCount, InsertSlot,
+    OutputPatch, OutputSource, Show, SourceSide, StripRef, Width,
+};
+
+use crate::app::{Cx, Overlay, PairingAction, PairingRequest};
+use crate::edits::{NewBus, NewChannels, add_bus, add_channels, create_fx, remove_strip};
+use crate::screens::notice::{NoticeText, object_name};
+use crate::screens::patch::{active_backend, covers, io_label, source_name, source_width, starts};
+use crate::theme::widgets::{action, list_row, note, popover, popover_title, text, toggle};
+use crate::theme::{LINE, Role, Token, space};
+
+/// The width of a form popover.
+const WIDTH: f32 = 320.0;
+/// The most channels that one form adds.
+const MAX_COUNT: u8 = 64;
+
+/// What the operator did in a popover this frame.
+enum Outcome {
+    /// Nothing; the popover stays.
+    Open,
+    /// Close the popover.
+    Close,
+    /// Send these edits as one transaction, then close.
+    Commit(Vec<Edit>),
+}
+
+/// Draws the open overlay, if any.
+pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
+    let Some((mut overlay, pos)) = cx.view.overlay.clone() else {
+        return;
+    };
+    let show = cx.mirror.show();
+    // Only the reasons need no show: a notice can come before one.
+    if show.is_none() && overlay != Overlay::Reasons {
+        cx.view.overlay = None;
+        return;
+    }
+    if scrim(ctx) {
+        cx.view.overlay = None;
+        return;
+    }
+    let outcome = popover(
+        ctx,
+        // One area per kind: a new kind sizes itself before it shows.
+        Id::new(("overlay", std::mem::discriminant(&overlay))),
+        pos,
+        Align2::LEFT_TOP,
+        WIDTH,
+        |ui| match (&mut overlay, show) {
+            (Overlay::Reasons, _) => reasons(ui, cx),
+            (_, None) => Outcome::Close,
+            (Overlay::AddChannels(form), Some(show)) => channels_form(ui, cx, show, form),
+            (Overlay::AddBus(form), Some(show)) => bus_form(ui, cx, show, form),
+            (Overlay::FxPicker(slot), Some(show)) => fx_picker(ui, cx, show, *slot),
+            (Overlay::AddSend(strip), Some(show)) => send_picker(ui, show, *strip),
+            (Overlay::RemoveStrip(strip), Some(show)) => remove(ui, show, *strip),
+            (Overlay::InputPicker(channel, side), Some(show)) => {
+                input_picker(ui, cx, show, *channel, *side)
+            }
+            (Overlay::OutputPicker(source), Some(show)) => output_picker(ui, cx, show, *source),
+        },
+    )
+    .inner;
+    match outcome {
+        Outcome::Open => cx.view.overlay = Some((overlay, pos)),
+        Outcome::Close => cx.view.overlay = None,
+        Outcome::Commit(edits) => {
+            if let Overlay::RemoveStrip(strip) = overlay
+                && cx.view.selected == Some(strip)
+            {
+                cx.view.selected = None;
+            }
+            cx.view.overlay = None;
+            cx.transact(edits);
+        }
+    }
+}
+
+/// A transparent full-screen layer under popovers. Returns true when the
+/// operator clicks it.
+fn scrim(ctx: &egui::Context) -> bool {
+    egui::Area::new(Id::new("scrim"))
+        .order(egui::Order::Middle)
+        .fixed_pos(Pos2::ZERO)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let rect = ctx.content_rect();
+            ui.allocate_rect(rect, Sense::click()).clicked()
+        })
+        .inner
+}
+
+/// A dim label then a row of choices.
+fn choice_row(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut Ui)) {
+    text(ui, label, Role::Label, Token::Dim);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(space::S4, space::S4);
+        add_contents(ui);
+    });
+    ui.add_space(space::S8);
+}
+
+/// Add and Cancel. Returns the outcome when one is clicked.
+fn buttons(ui: &mut Ui, enabled: bool, commit: impl FnOnce() -> Option<Vec<Edit>>) -> Outcome {
+    ui.add_space(space::S4);
+    let mut outcome = Outcome::Open;
+    ui.horizontal(|ui| {
+        if action(ui, "Add", enabled, false).clicked() {
+            outcome = commit().map_or(Outcome::Close, Outcome::Commit);
+        }
+        if action(ui, "Cancel  Esc", true, false).clicked() {
+            outcome = Outcome::Close;
+        }
+    });
+    outcome
+}
+
+fn width_choice(ui: &mut Ui, width: &mut Width) {
+    choice_row(ui, "Width", |ui| {
+        for (label, choice) in [("Mono", Width::Mono), ("Stereo", Width::Stereo)] {
+            if toggle(ui, label, true, *width == choice, Token::Text, None).clicked() {
+                *width = choice;
+            }
+        }
+    });
+}
+
+fn channels_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewChannels) -> Outcome {
+    popover_title(
+        ui,
+        "Add channels",
+        &format!("after {}", show.channels.len()),
+    );
+    choice_row(ui, "Count", |ui| {
+        if action(ui, "−", form.count > 1, false).clicked() {
+            form.count -= 1;
+        }
+        text(ui, form.count.to_string(), Role::Body, Token::Text);
+        if action(ui, "+", form.count < MAX_COUNT, false).clicked() {
+            form.count += 1;
+        }
+    });
+    width_choice(ui, &mut form.width);
+    let counts = cx.mirror.capabilities().map_or_else(
+        || InsertCount::ALL.to_vec(),
+        |caps| caps.insert_counts.clone(),
+    );
+    choice_row(ui, "Inserts", |ui| {
+        for count in counts {
+            let label = count.get().to_string();
+            if toggle(
+                ui,
+                &label,
+                true,
+                form.inserts == count,
+                Token::Text,
+                Some(32.0),
+            )
+            .clicked()
+            {
+                form.inserts = count;
+            }
+        }
+    });
+    text(ui, "Template", Role::Label, Token::Dim);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if list_row(ui, "None", "empty inserts", form.template.is_none(), true).clicked() {
+        form.template = None;
+    }
+    for template in &show.templates {
+        let filled = template.inserts.iter().flatten().count();
+        let current = form.template == Some(template.id);
+        if list_row(ui, &template.name, &format!("{filled} FX"), current, true).clicked() {
+            form.template = Some(template.id);
+        }
+    }
+    ui.add_space(space::S8);
+    let has_main = show.buses.iter().any(|bus| bus.preset == BusPreset::Main);
+    if has_main
+        && toggle(
+            ui,
+            "Send to main",
+            true,
+            form.send_to_main,
+            Token::Text,
+            None,
+        )
+        .clicked()
+    {
+        form.send_to_main = !form.send_to_main;
+    }
+    if !has_main {
+        form.send_to_main = false;
+    }
+    ui.add_space(space::S8);
+    // A template can fill more positions than the channel has.
+    let built = add_channels(show, form);
+    if let Err(error) = &built {
+        note(ui, &error.to_string(), Token::Fault);
+    }
+    buttons(ui, cx.online && built.is_ok(), || built.ok())
+}
+
+fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome {
+    popover_title(ui, "Add bus", &format!("after {}", show.buses.len()));
+    choice_row(ui, "Preset", |ui| {
+        for preset in [
+            BusPreset::Main,
+            BusPreset::Aux,
+            BusPreset::Group,
+            BusPreset::FxReturn,
+            BusPreset::Matrix,
+        ] {
+            let on = form.preset == preset;
+            if toggle(ui, preset.default_name(), true, on, Token::Text, None).clicked() {
+                form.preset = preset;
+            }
+        }
+    });
+    width_choice(ui, &mut form.width);
+    let profiles = cx.mirror.capabilities().map_or_else(
+        || BusProfile::ALL.to_vec(),
+        |caps| caps.bus_profiles.clone(),
+    );
+    choice_row(ui, "Input connections", |ui| {
+        for profile in profiles {
+            let label = profile.get().to_string();
+            if toggle(ui, &label, true, form.profile == profile, Token::Text, None).clicked() {
+                form.profile = profile;
+            }
+        }
+    });
+    buttons(ui, cx.online, || Some(vec![add_bus(show, *form)]))
+}
+
+/// The FX kinds that the engine runs, from its capabilities. Every kind
+/// before the capabilities come.
+fn supported(cx: &Cx<'_>) -> Vec<FxKind> {
+    cx.mirror.capabilities().map_or_else(
+        || FxKind::ALL.to_vec(),
+        |caps| caps.fx.iter().map(|support| support.kind).collect(),
+    )
+}
+
+fn fx_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome {
+    let strip = object_name(Some(show), &[], slot.strip.into());
+    popover_title(ui, "Add FX", &format!("{strip}, insert {}", slot.index + 1));
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut outcome = Outcome::Open;
+    for kind in supported(cx) {
+        let detail = if kind.in_qubit_baseline() {
+            ""
+        } else {
+            "PC only"
+        };
+        if list_row(ui, kind.name(), detail, false, cx.online).clicked() {
+            outcome = create_fx(show, slot, kind)
+                .map_or(Outcome::Close, |edit| Outcome::Commit(vec![edit]));
+        }
+    }
+    ui.add_space(space::S8);
+    if action(ui, "Cancel  Esc", true, false).clicked() {
+        outcome = Outcome::Close;
+    }
+    outcome
+}
+
+fn send_picker(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {
+    let name = object_name(Some(show), &[], strip.into());
+    popover_title(ui, "Add send", &format!("from {name}"));
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let existing: Vec<_> = show
+        .strip(strip)
+        .map(|view| view.sends().iter().map(|send| send.bus).collect())
+        .unwrap_or_default();
+    let mut outcome = Outcome::Open;
+    let targets = show
+        .buses
+        .iter()
+        .filter(|bus| StripRef::Bus(bus.id) != strip && !existing.contains(&bus.id));
+    let mut any = false;
+    for bus in targets {
+        any = true;
+        if list_row(ui, &bus.name, bus.preset.default_name(), false, true).clicked() {
+            outcome = Outcome::Commit(vec![Edit::AddSend {
+                from: strip,
+                send: BusSend::new(bus.id, bus.preset.default_tap()),
+            }]);
+        }
+    }
+    if !any {
+        text(ui, "Every bus already has a send.", Role::Body, Token::Dim);
+    }
+    ui.add_space(space::S8);
+    if action(ui, "Cancel  Esc", true, false).clicked() {
+        outcome = Outcome::Close;
+    }
+    outcome
+}
+
+fn remove(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {
+    let name = object_name(Some(show), &[], strip.into());
+    popover_title(ui, &format!("Remove {name}?"), "");
+    note(
+        ui,
+        "Its inserts, sends and patch go with it. Scenes and the MIDI map forget it.",
+        Token::Dim,
+    );
+    ui.add_space(LINE / 2.0);
+    let mut outcome = Outcome::Open;
+    ui.horizontal(|ui| {
+        if action(ui, "Remove", true, false).clicked() {
+            outcome = Outcome::Commit(vec![remove_strip(strip)]);
+        }
+        if action(ui, "Cancel  Esc", true, false).clicked() {
+            outcome = Outcome::Close;
+        }
+    });
+    outcome
+}
+
+/// Every reason of the notice, each on its own line. Closes when the
+/// notice goes.
+fn reasons(ui: &mut Ui, cx: &Cx<'_>) -> Outcome {
+    let Some(notice) = cx.mirror.notice() else {
+        return Outcome::Close;
+    };
+    let text = NoticeText::of(notice, cx.mirror.show());
+    popover_title(ui, text.title, "");
+    for detail in &text.details {
+        note(ui, detail, Token::Text);
+        ui.add_space(space::S4);
+    }
+    ui.add_space(space::S4);
+    if action(ui, "Close  Esc", true, false).clicked() {
+        Outcome::Close
+    } else {
+        Outcome::Open
+    }
+}
+
+/// The pairing request, in the middle of the screen: the client's name,
+/// the code alone on its line, the time left, Dismiss and Reset pairing.
+/// Returns what the operator did.
+pub fn pairing(ctx: &egui::Context, request: &PairingRequest) -> Option<PairingAction> {
+    let seconds = request.expires_in.as_secs();
+    popover(
+        ctx,
+        Id::new("pairing"),
+        ctx.content_rect().center(),
+        Align2::CENTER_CENTER,
+        WIDTH,
+        |ui| {
+            popover_title(ui, &format!("Pair {}?", request.name), "");
+            note(
+                ui,
+                "Read this code out to the person at that client.",
+                Token::Dim,
+            );
+            ui.add_space(space::S8);
+            text(ui, &request.code, Role::Title, Token::Text);
+            text(
+                ui,
+                format!("Expires in {}:{:02}", seconds / 60, seconds % 60),
+                Role::Body,
+                Token::Dim,
+            );
+            ui.add_space(space::S8);
+            ui.horizontal(|ui| {
+                if action(ui, "Dismiss", true, false).clicked() {
+                    Some(PairingAction::Dismiss)
+                } else if action(ui, "Reset pairing", true, false)
+                    .on_hover_text("Forget every paired client")
+                    .clicked()
+                {
+                    Some(PairingAction::Reset)
+                } else {
+                    None
+                }
+            })
+            .inner
+        },
+    )
+    .inner
+}
+
+/// The height of a picker's channel list before it scrolls.
+const LIST_HEIGHT: f32 = 320.0;
+
+/// Cancel at the foot of a picker.
+fn cancel(ui: &mut Ui, outcome: Outcome) -> Outcome {
+    ui.add_space(space::S8);
+    if action(ui, "Cancel  Esc", true, false).clicked() {
+        Outcome::Close
+    } else {
+        outcome
+    }
+}
+
+fn input_picker(
+    ui: &mut Ui,
+    cx: &Cx<'_>,
+    show: &Show,
+    channel: ChannelId,
+    side: SourceSide,
+) -> Outcome {
+    let Ok(target) = show.channel(channel) else {
+        return Outcome::Close;
+    };
+    let side_name = match side {
+        SourceSide::A => "A",
+        SourceSide::B => "B",
+    };
+    popover_title(
+        ui,
+        &format!("{}, source {side_name}", target.name),
+        match target.width {
+            Width::Mono => "mono",
+            Width::Stereo => "stereo pair",
+        },
+    );
+    let current = show
+        .patch
+        .inputs
+        .iter()
+        .find(|input| input.channel == channel && input.side == side)
+        .map(|input| input.input);
+    let mut outcome = Outcome::Open;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if list_row(ui, "None", "not patched", current.is_none(), cx.online).clicked() {
+        outcome = Outcome::Commit(vec![Edit::UnpatchInput { channel, side }]);
+    }
+    let count = active_backend(show, cx.mirror.capabilities()).map_or(0, |b| b.inputs);
+    if count == 0 {
+        note(ui, "The clock source has no inputs.", Token::Dim);
+    }
+    egui::ScrollArea::vertical()
+        .max_height(LIST_HEIGHT)
+        .show(ui, |ui| {
+            for first in starts(count, target.width) {
+                // The channel sources that already take one of these inputs.
+                let users: Vec<String> = show
+                    .patch
+                    .inputs
+                    .iter()
+                    .filter(|input| (input.channel, input.side) != (channel, side))
+                    .filter_map(|input| {
+                        let user = show.channel(input.channel).ok()?;
+                        let overlaps = covers(input.input, user.width, first)
+                            || covers(first, target.width, input.input);
+                        let side = match input.side {
+                            SourceSide::A => "A",
+                            SourceSide::B => "B",
+                        };
+                        overlaps.then(|| format!("{} {side}", user.name))
+                    })
+                    .collect();
+                let label = io_label("In", first, target.width);
+                let picked = current == Some(first);
+                if list_row(ui, &label, &users.join(", "), picked, cx.online).clicked() {
+                    outcome = Outcome::Commit(vec![Edit::PatchInput(InputPatch {
+                        channel,
+                        side,
+                        input: first,
+                    })]);
+                }
+            }
+        });
+    cancel(ui, outcome)
+}
+
+fn output_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show, source: OutputSource) -> Outcome {
+    let width = source_width(show, source);
+    popover_title(
+        ui,
+        &format!("{} to output", source_name(show, source)),
+        match width {
+            Width::Mono => "mono",
+            Width::Stereo => "stereo pair",
+        },
+    );
+    let count = active_backend(show, cx.mirror.capabilities()).map_or(0, |b| b.outputs);
+    if count == 0 {
+        note(ui, "The clock source has no outputs.", Token::Dim);
+    }
+    let mut outcome = Outcome::Open;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical()
+        .max_height(LIST_HEIGHT)
+        .show(ui, |ui| {
+            for first in starts(count, width) {
+                let mut feeds_here = false;
+                let users: Vec<String> = show
+                    .patch
+                    .outputs
+                    .iter()
+                    .filter(|output| {
+                        let other = source_width(show, output.source);
+                        covers(output.output, other, first) || covers(first, width, output.output)
+                    })
+                    .filter_map(|output| {
+                        if output.source == source {
+                            feeds_here = true;
+                            None
+                        } else {
+                            Some(source_name(show, output.source))
+                        }
+                    })
+                    .collect();
+                let detail = if users.is_empty() {
+                    String::new()
+                } else {
+                    format!("replaces {}", users.join(", "))
+                };
+                let label = io_label("Out", first, width);
+                if list_row(ui, &label, &detail, feeds_here, cx.online && !feeds_here).clicked() {
+                    outcome = Outcome::Commit(vec![Edit::PatchOutput(OutputPatch {
+                        source,
+                        output: first,
+                    })]);
+                }
+            }
+        });
+    cancel(ui, outcome)
+}

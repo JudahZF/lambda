@@ -150,6 +150,9 @@ pub enum Failure {
     /// An uploaded document is not a show of a supported format version.
     #[n(3)]
     BadDocument,
+    /// A request contains a value this engine does not support.
+    #[n(4)]
+    Unsupported,
 }
 
 /// The engine's response to a request. CDDL `response`.

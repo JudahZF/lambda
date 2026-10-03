@@ -36,8 +36,10 @@ impl Admission {
 /// inserts, bus inputs, unsupported FX, DSP budget. A stereo patch uses two
 /// consecutive I/O channels. Sends count even while off.
 ///
-/// Each layer costs `ceil(total / workers) + largest task + barrier`.
-/// [`WorkerChoice::Fewest`] picks the first count that fits. [`WorkerChoice::All`]
+/// Each layer with `w` workers costs the list-scheduling bound
+/// `ceil((total + (w - 1) * largest) / w)`, that is
+/// `total / w + (1 - 1 / w) * largest`, plus one barrier. Workers claim
+/// tasks greedily, so no layer takes longer. [`WorkerChoice::Fewest`] picks the first count that fits. [`WorkerChoice::All`]
 /// uses the pool size. An incompatible model (rate or block size) cannot admit
 /// a plan. DSP-budget objects stay empty; control names the added objects.
 ///
@@ -104,14 +106,15 @@ pub fn admit(
     }
 }
 
+/// The schedule bound of `(total, largest task)` layers at `workers`.
 fn bound(layers: &[(u64, u64)], model: &CostModel, workers: usize) -> u64 {
-    let divisor = u64::try_from(workers).unwrap_or(u64::MAX).max(1);
+    let workers_u128 = u128::try_from(workers).unwrap_or(u128::MAX).max(1);
     layers
         .iter()
         .map(|&(total, largest)| {
-            total
-                .div_ceil(divisor)
-                .saturating_add(largest)
+            let work = u128::from(total) + (workers_u128 - 1) * u128::from(largest);
+            u64::try_from(work.div_ceil(workers_u128))
+                .unwrap_or(u64::MAX)
                 .saturating_add(model.barrier_ns(workers))
         })
         .fold(0, u64::saturating_add)
@@ -338,7 +341,7 @@ mod tests {
             reasons,
             vec![Reason {
                 limit: Limit::DspBudget,
-                needed: 910_000,
+                needed: 885_000,
                 available: 700_000,
                 objects: vec![]
             }]
@@ -355,15 +358,15 @@ mod tests {
             vec![0, 10_000, 10_000, 10_000],
         );
         let layers = [(800_000, 100_000)];
-        assert_eq!(bound(&layers, &model, 1), 900_000);
-        assert_eq!(bound(&layers, &model, 2), 510_000);
-        assert_eq!(bound(&layers, &model, 4), 310_000);
+        assert_eq!(bound(&layers, &model, 1), 800_000);
+        assert_eq!(bound(&layers, &model, 2), 460_000);
+        assert_eq!(bound(&layers, &model, 4), 285_000);
         let admitted = admit(&show, &tasks(8), &model, &plan, &policy).unwrap();
         assert_eq!(admitted.workers, 2);
         assert_eq!(
             admitted.load(),
             DspLoad {
-                used_ns: 510_000,
+                used_ns: 460_000,
                 budget_ns: 700_000
             }
         );
@@ -393,12 +396,12 @@ mod tests {
     }
 
     #[test]
-    fn bound_rounds_up_in_each_layer_and_includes_empty_layer_barriers() {
+    fn bound_is_list_scheduling_rounded_up_with_empty_layer_barriers() {
         let (_, plan, _) = setup();
         let model = CostModel::measured(plan.rate, plan.block, HashMap::new(), vec![0, 7, 11]);
         assert_eq!(
             bound(&[(5, 3), (0, 0), (8, 8)], &model, 3),
-            (2 + 3 + 11) + 11 + (3 + 8 + 11)
+            (4 + 11) + 11 + (8 + 11)
         );
         assert_eq!(bound(&[(u64::MAX, u64::MAX)], &model, 2), u64::MAX);
     }

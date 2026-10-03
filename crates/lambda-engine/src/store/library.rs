@@ -255,6 +255,7 @@ impl Upload {
         let end = chunk.offset.checked_add(chunk.data.len() as u64);
         if chunk.offset != offset
             || self.total.is_some_and(|total| total != chunk.total)
+            || chunk.total > lambda_protocol::MAX_SHOW_BYTES
             || chunk.data.len() > MAX_CHUNK
             || end.is_none_or(|end| end > chunk.total)
             || usize::try_from(chunk.total).is_err()
@@ -462,5 +463,45 @@ mod tests {
             Err(StoreError::Invalid(_))
         ));
         assert_eq!(test.store.load(valid.id).unwrap(), valid);
+    }
+    #[test]
+    fn oversized_upload_is_rejected_and_resets_the_upload() {
+        let mut upload = Upload::default();
+        assert!(
+            upload
+                .push(Chunk {
+                    offset: 0,
+                    total: 2,
+                    data: vec![1]
+                })
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            upload.push(Chunk {
+                offset: 1,
+                total: lambda_protocol::MAX_SHOW_BYTES + 1,
+                data: vec![2]
+            }),
+            Err(StoreError::ChunkOrder)
+        ));
+        assert_eq!(
+            upload
+                .push(Chunk {
+                    offset: 0,
+                    total: 1,
+                    data: vec![3]
+                })
+                .unwrap(),
+            Some(vec![3])
+        );
+        assert!(matches!(
+            upload.push(Chunk {
+                offset: 0,
+                total: lambda_protocol::MAX_SHOW_BYTES + 1,
+                data: vec![1]
+            }),
+            Err(StoreError::ChunkOrder)
+        ));
     }
 }
