@@ -1,0 +1,628 @@
+//! Structural edits and committed changes.
+//!
+//! Structural edits go in a transaction and need engine admission. The
+//! model applies them deterministically: the engine broadcasts committed
+//! changes, and every client replays them on its own copy of the show.
+
+use lambda_dsp::SampleRate;
+use minicbor::{Decode, Encode};
+
+use crate::control::{MidiAction, MidiMap, OscSettings};
+use crate::error::ModelError;
+use crate::fx::FxInstance;
+use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, StripRef, TemplateId};
+use crate::param::{ParamRef, ParamSet};
+use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
+use crate::scene::{RecallScope, Scene, StripSet};
+use crate::show::{ClockSource, CueSource, Show};
+use crate::strip::{Bus, BusProfile, BusSend, Channel, Colour, SourceSide, Strip, channel_count};
+use crate::template::ChannelTemplate;
+
+/// One insert position of a strip. CDDL `insert-slot`: `[strip, index]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+pub struct InsertSlot {
+    /// The strip.
+    #[n(0)]
+    pub strip: StripRef,
+    /// The 0-based position in signal order.
+    #[n(1)]
+    pub index: u8,
+}
+
+/// A structural edit. CDDL `edit`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(flat)]
+pub enum Edit {
+    /// Adds a channel at position `at` of the channel order.
+    #[n(0)]
+    AddChannel {
+        /// The channel. Its insert count is fixed from now on.
+        #[n(0)]
+        channel: Channel,
+        /// The position, 0 to the channel count.
+        #[n(1)]
+        at: u32,
+    },
+    /// Removes a channel, its FX instances, its patch and every reference
+    /// to them in scenes, safes and the MIDI map.
+    #[n(1)]
+    RemoveChannel(#[n(0)] ChannelId),
+    /// Moves a channel to position `to` of the channel order.
+    #[n(2)]
+    MoveChannel {
+        /// The channel.
+        #[n(0)]
+        channel: ChannelId,
+        /// The new position, below the channel count.
+        #[n(1)]
+        to: u32,
+    },
+    /// Adds a bus at position `at` of the bus order.
+    #[n(3)]
+    AddBus {
+        /// The bus.
+        #[n(0)]
+        bus: Bus,
+        /// The position, 0 to the bus count.
+        #[n(1)]
+        at: u32,
+    },
+    /// Removes a bus, its FX instances, every send to it, its patch, and
+    /// every reference to them in the cue bus, scenes, safes and the MIDI
+    /// map.
+    #[n(4)]
+    RemoveBus(#[n(0)] BusId),
+    /// Moves a bus to position `to` of the bus order.
+    #[n(5)]
+    MoveBus {
+        /// The bus.
+        #[n(0)]
+        bus: BusId,
+        /// The new position, below the bus count.
+        #[n(1)]
+        to: u32,
+    },
+    /// Renames a strip.
+    #[n(6)]
+    RenameStrip {
+        /// The strip.
+        #[n(0)]
+        strip: StripRef,
+        /// The new name.
+        #[n(1)]
+        name: String,
+    },
+    /// Sets the colour of a strip.
+    #[n(7)]
+    SetColour {
+        /// The strip.
+        #[n(0)]
+        strip: StripRef,
+        /// The new colour.
+        #[n(1)]
+        colour: Colour,
+    },
+    /// Renames the show.
+    #[n(8)]
+    RenameShow(#[n(0)] String),
+    /// Creates an FX instance in an empty insert position.
+    #[n(9)]
+    CreateFx {
+        /// The instance. Its width must equal the strip's width.
+        #[n(0)]
+        fx: FxInstance,
+        /// The position.
+        #[n(1)]
+        slot: InsertSlot,
+    },
+    /// Removes an FX instance and every reference to it in scenes and the
+    /// MIDI map.
+    #[n(10)]
+    RemoveFx(#[n(0)] FxId),
+    /// Moves an FX instance to an empty insert position, on the same strip
+    /// or another strip of the same width. It keeps its state.
+    #[n(11)]
+    MoveFx {
+        /// The instance.
+        #[n(0)]
+        fx: FxId,
+        /// The new position.
+        #[n(1)]
+        slot: InsertSlot,
+    },
+    /// Adds a send from a strip to a bus.
+    #[n(12)]
+    AddSend {
+        /// The sending strip.
+        #[n(0)]
+        from: StripRef,
+        /// The send.
+        #[n(1)]
+        send: BusSend,
+    },
+    /// Removes the send from a strip to a bus, and every reference to it
+    /// in scenes and the MIDI map.
+    #[n(13)]
+    RemoveSend {
+        /// The sending strip.
+        #[n(0)]
+        from: StripRef,
+        /// The bus.
+        #[n(1)]
+        to: BusId,
+    },
+    /// Sets the input profile of a bus.
+    #[n(14)]
+    SetBusProfile {
+        /// The bus.
+        #[n(0)]
+        bus: BusId,
+        /// The new profile.
+        #[n(1)]
+        profile: BusProfile,
+    },
+    /// Patches a channel side. Replaces the earlier patch of that side.
+    #[n(15)]
+    PatchInput(#[n(0)] InputPatch),
+    /// Removes the patch of a channel side, if there is one.
+    #[n(16)]
+    UnpatchInput {
+        /// The channel.
+        #[n(0)]
+        channel: ChannelId,
+        /// The side.
+        #[n(1)]
+        side: SourceSide,
+    },
+    /// Patches a source to outputs. Removes every earlier output patch that
+    /// uses one of the same output channels.
+    #[n(17)]
+    PatchOutput(#[n(0)] OutputPatch),
+    /// Removes the output patch that feeds this output channel, if there is
+    /// one.
+    #[n(18)]
+    UnpatchOutput(#[n(0)] IoChannel),
+    /// Sets what the cue bus carries when no strip is soloed.
+    #[n(19)]
+    SetCueSource(#[n(0)] CueSource),
+    /// Sets the system rate.
+    #[n(20)]
+    SetRate(#[cbor(n(0), with = "crate::cbor::rate")] SampleRate),
+    /// Sets the clock source.
+    #[n(21)]
+    SetClock(#[n(0)] ClockSource),
+    /// Adds a channel template, or replaces the one with the same ID.
+    #[n(22)]
+    PutTemplate(#[n(0)] ChannelTemplate),
+    /// Removes a channel template.
+    #[n(23)]
+    RemoveTemplate(#[n(0)] TemplateId),
+    /// Adds a scene, or replaces the one with the same ID.
+    #[n(24)]
+    PutScene(#[n(0)] Scene),
+    /// Removes a scene and the MIDI bindings that recall it.
+    #[n(25)]
+    RemoveScene(#[n(0)] SceneId),
+    /// Sets the recall safes.
+    #[n(26)]
+    SetSafes(#[n(0)] RecallScope),
+    /// Replaces the MIDI map.
+    #[n(27)]
+    SetMidiMap(#[n(0)] MidiMap),
+    /// Sets the OSC settings.
+    #[n(28)]
+    SetOsc(#[n(0)] OscSettings),
+}
+
+/// A committed change, as the engine broadcasts it. CDDL `change`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(flat)]
+pub enum Change {
+    /// A committed transaction.
+    #[n(0)]
+    Edits(#[n(0)] Vec<Edit>),
+    /// Committed parameter sets, from a client, MIDI, OSC or a recall.
+    #[n(1)]
+    Sets(#[n(0)] Vec<ParamSet>),
+    /// A new running show, for example after a show load.
+    #[n(2)]
+    Show(#[n(0)] Box<Show>),
+}
+
+/// An object or a send that an edit removed.
+#[derive(Clone, Copy)]
+enum Gone {
+    Strip(StripRef),
+    Fx(FxId),
+    Send(StripRef, BusId),
+    Scene(SceneId),
+}
+
+impl Gone {
+    /// True if `target` refers to the removed object.
+    fn hits(self, target: &ParamRef) -> bool {
+        match (self, *target) {
+            (
+                Self::Strip(StripRef::Channel(gone)),
+                ParamRef::Channel(id, _)
+                | ParamRef::Send {
+                    from: StripRef::Channel(id),
+                    ..
+                },
+            ) => gone == id,
+            (Self::Strip(StripRef::Bus(gone)), ParamRef::Bus(id, _)) => gone == id,
+            (Self::Strip(StripRef::Bus(gone)), ParamRef::Send { from, to, .. }) => {
+                from == StripRef::Bus(gone) || to == gone
+            }
+            (Self::Strip(gone), ParamRef::Solo(strip)) => gone == strip,
+            (Self::Fx(gone), ParamRef::Fx(id, _) | ParamRef::FxBypass(id)) => gone == id,
+            (Self::Send(gone_from, gone_to), ParamRef::Send { from, to, .. }) => {
+                gone_from == from && gone_to == to
+            }
+            _ => false,
+        }
+    }
+
+    /// True if `action` refers to the removed object.
+    fn hits_action(self, action: &MidiAction) -> bool {
+        match (self, action) {
+            (_, MidiAction::SetParam { target, .. }) => self.hits(target),
+            (Self::Strip(gone), MidiAction::ToggleMute(strip)) => gone == *strip,
+            (Self::Scene(gone), MidiAction::RecallScene(scene)) => gone == *scene,
+            _ => false,
+        }
+    }
+}
+
+/// Inserts `item` at `at`, or fails if `at` is past the end.
+fn insert_at<T>(list: &mut Vec<T>, at: u32, item: T) -> Result<(), ModelError> {
+    let len = list.len();
+    match usize::try_from(at) {
+        Ok(index) if index <= len => {
+            list.insert(index, item);
+            Ok(())
+        }
+        _ => Err(ModelError::Position {
+            index: at,
+            len: u32::try_from(len).unwrap_or(u32::MAX),
+        }),
+    }
+}
+
+/// Moves the item at `from` to `to`, or fails if `to` is past the end.
+fn move_to<T>(list: &mut Vec<T>, from: usize, to: u32) -> Result<(), ModelError> {
+    let item = list.remove(from);
+    insert_at(list, to, item)
+}
+
+impl Show {
+    /// Applies a transaction: every edit in order, then a full validation.
+    /// Either the whole transaction applies or none of it: the show is
+    /// unchanged on error. The result depends only on the show and the
+    /// edits, so every copy that applies the same edits stays equal.
+    ///
+    /// # Errors
+    ///
+    /// The first error of an edit, or of [`Show::validate`].
+    pub fn apply(&mut self, edits: &[Edit]) -> Result<(), ModelError> {
+        let mut next = self.clone();
+        for edit in edits {
+            next.apply_edit(edit)?;
+        }
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    /// Applies a committed change. As [`Show::apply`] and
+    /// [`Show::apply_sets`]; a new show replaces this one after it
+    /// validates.
+    ///
+    /// # Errors
+    ///
+    /// As [`Show::apply`] and [`Show::apply_sets`].
+    pub fn apply_change(&mut self, change: &Change) -> Result<(), ModelError> {
+        match change {
+            Change::Edits(edits) => self.apply(edits),
+            Change::Sets(sets) => self.apply_sets(sets),
+            Change::Show(show) => {
+                show.validate()?;
+                self.clone_from(show);
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines, reason = "one short arm per edit kind")]
+    fn apply_edit(&mut self, edit: &Edit) -> Result<(), ModelError> {
+        match edit {
+            Edit::AddChannel { channel, at } => insert_at(&mut self.channels, *at, channel.clone()),
+            Edit::RemoveChannel(id) => self.remove_channel(*id),
+            Edit::MoveChannel { channel, to } => {
+                let from = self.channel_index(*channel)?;
+                move_to(&mut self.channels, from, *to)
+            }
+            Edit::AddBus { bus, at } => insert_at(&mut self.buses, *at, bus.clone()),
+            Edit::RemoveBus(id) => self.remove_bus(*id),
+            Edit::MoveBus { bus, to } => {
+                let from = self.bus_index(*bus)?;
+                move_to(&mut self.buses, from, *to)
+            }
+            Edit::RenameStrip { strip, name } => {
+                name.clone_into(self.existing_strip_mut(*strip)?.name_mut());
+                Ok(())
+            }
+            Edit::SetColour { strip, colour } => {
+                *self.existing_strip_mut(*strip)?.colour_mut() = *colour;
+                Ok(())
+            }
+            Edit::RenameShow(name) => {
+                name.clone_into(&mut self.name);
+                Ok(())
+            }
+            Edit::CreateFx { fx, slot } => {
+                self.fill_slot(*slot, fx.id)?;
+                self.fx.push(fx.clone());
+                Ok(())
+            }
+            Edit::RemoveFx(id) => {
+                let index = self.fx_index(*id)?;
+                self.fx.remove(index);
+                self.clear_fx_slot(*id);
+                self.purge_all(&[Gone::Fx(*id)]);
+                Ok(())
+            }
+            Edit::MoveFx { fx, slot } => {
+                self.fx_index(*fx)?;
+                self.clear_fx_slot(*fx);
+                self.fill_slot(*slot, *fx)
+            }
+            Edit::AddSend { from, send } => {
+                self.existing_strip_mut(*from)?.sends_mut().push(*send);
+                Ok(())
+            }
+            Edit::RemoveSend { from, to } => self.remove_send(*from, *to),
+            Edit::SetBusProfile { bus, profile } => {
+                let index = self.bus_index(*bus)?;
+                self.buses[index].profile = *profile;
+                Ok(())
+            }
+            Edit::PatchInput(patch) => {
+                self.patch
+                    .inputs
+                    .retain(|input| (input.channel, input.side) != (patch.channel, patch.side));
+                self.patch.inputs.push(*patch);
+                Ok(())
+            }
+            Edit::UnpatchInput { channel, side } => {
+                self.patch
+                    .inputs
+                    .retain(|input| (input.channel, input.side) != (*channel, *side));
+                Ok(())
+            }
+            Edit::PatchOutput(patch) => {
+                let used = self.output_width(patch.source);
+                self.unpatch_outputs(patch.output, used);
+                self.patch.outputs.push(*patch);
+                Ok(())
+            }
+            Edit::UnpatchOutput(channel) => {
+                self.unpatch_outputs(*channel, 1);
+                Ok(())
+            }
+            Edit::SetCueSource(source) => {
+                self.cue.idle = *source;
+                Ok(())
+            }
+            Edit::SetRate(rate) => {
+                self.rate = *rate;
+                Ok(())
+            }
+            Edit::SetClock(clock) => {
+                clock.clone_into(&mut self.clock);
+                Ok(())
+            }
+            Edit::PutTemplate(template) => {
+                put(&mut self.templates, template.clone(), |t| {
+                    t.id == template.id
+                });
+                Ok(())
+            }
+            Edit::RemoveTemplate(id) => {
+                let index = self
+                    .templates
+                    .iter()
+                    .position(|t| t.id == *id)
+                    .ok_or(ModelError::NotFound(ObjectRef::Template(*id)))?;
+                self.templates.remove(index);
+                Ok(())
+            }
+            Edit::PutScene(scene) => {
+                put(&mut self.scenes, scene.clone(), |s| s.id == scene.id);
+                Ok(())
+            }
+            Edit::RemoveScene(id) => {
+                let index = self
+                    .scenes
+                    .iter()
+                    .position(|s| s.id == *id)
+                    .ok_or(ModelError::NotFound(ObjectRef::Scene(*id)))?;
+                self.scenes.remove(index);
+                self.purge_all(&[Gone::Scene(*id)]);
+                Ok(())
+            }
+            Edit::SetSafes(safes) => {
+                safes.clone_into(&mut self.safes);
+                Ok(())
+            }
+            Edit::SetMidiMap(midi) => {
+                midi.clone_into(&mut self.midi);
+                Ok(())
+            }
+            Edit::SetOsc(osc) => {
+                self.osc = *osc;
+                Ok(())
+            }
+        }
+    }
+
+    fn remove_channel(&mut self, id: ChannelId) -> Result<(), ModelError> {
+        let index = self.channel_index(id)?;
+        let channel = self.channels.remove(index);
+        self.patch.inputs.retain(|input| input.channel != id);
+        self.remove_strip_fx(&channel.inserts);
+        self.purge(StripRef::Channel(id), &channel.inserts);
+        Ok(())
+    }
+
+    fn remove_bus(&mut self, id: BusId) -> Result<(), ModelError> {
+        let index = self.bus_index(id)?;
+        let bus = self.buses.remove(index);
+        let channels = self.channels.iter_mut().map(|ch| &mut ch.sends);
+        for sends in channels.chain(self.buses.iter_mut().map(|bus| &mut bus.sends)) {
+            sends.retain(|send| send.bus != id);
+        }
+        self.patch
+            .outputs
+            .retain(|output| output.source != OutputSource::Bus(id));
+        if self.cue.idle == CueSource::Bus(id) {
+            self.cue.idle = CueSource::Silent;
+        }
+        self.remove_strip_fx(&bus.inserts);
+        self.purge(StripRef::Bus(id), &bus.inserts);
+        Ok(())
+    }
+
+    fn remove_send(&mut self, from: StripRef, to: BusId) -> Result<(), ModelError> {
+        let sends = self.existing_strip_mut(from)?.sends_mut();
+        let index = sends
+            .iter()
+            .position(|send| send.bus == to)
+            .ok_or(ModelError::NoSuchSend { from, to })?;
+        sends.remove(index);
+        self.purge_all(&[Gone::Send(from, to)]);
+        Ok(())
+    }
+
+    fn channel_index(&self, id: ChannelId) -> Result<usize, ModelError> {
+        self.channels
+            .iter()
+            .position(|ch| ch.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::Channel(id)))
+    }
+
+    fn bus_index(&self, id: BusId) -> Result<usize, ModelError> {
+        self.buses
+            .iter()
+            .position(|bus| bus.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::Bus(id)))
+    }
+
+    fn fx_index(&self, id: FxId) -> Result<usize, ModelError> {
+        self.fx
+            .iter()
+            .position(|fx| fx.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::Fx(id)))
+    }
+
+    fn existing_strip_mut(&mut self, strip: StripRef) -> Result<&mut dyn Strip, ModelError> {
+        self.strip_mut(strip)
+            .ok_or(ModelError::NotFound(ObjectRef::from(strip)))
+    }
+
+    /// Puts `fx` in the empty position `slot`.
+    fn fill_slot(&mut self, slot: InsertSlot, fx: FxId) -> Result<(), ModelError> {
+        let position = self
+            .existing_strip_mut(slot.strip)?
+            .inserts_mut()
+            .get_mut(usize::from(slot.index))
+            .ok_or(ModelError::NoSuchSlot(slot))?;
+        if position.is_some() {
+            return Err(ModelError::SlotOccupied(slot));
+        }
+        *position = Some(fx);
+        Ok(())
+    }
+
+    /// Empties every insert position that holds `fx`.
+    fn clear_fx_slot(&mut self, fx: FxId) {
+        let channels = self.channels.iter_mut().map(|ch| &mut ch.inserts);
+        for inserts in channels.chain(self.buses.iter_mut().map(|bus| &mut bus.inserts)) {
+            for position in inserts.iter_mut().filter(|p| **p == Some(fx)) {
+                *position = None;
+            }
+        }
+    }
+
+    /// Removes the FX instances of a removed strip.
+    fn remove_strip_fx(&mut self, inserts: &[Option<FxId>]) {
+        self.fx.retain(|fx| !inserts.contains(&Some(fx.id)));
+    }
+
+    /// Removes the references to a removed strip and its FX instances.
+    fn purge(&mut self, strip: StripRef, inserts: &[Option<FxId>]) {
+        let gone: Vec<Gone> = std::iter::once(Gone::Strip(strip))
+            .chain(inserts.iter().flatten().map(|fx| Gone::Fx(*fx)))
+            .collect();
+        self.purge_all(&gone);
+    }
+
+    /// Removes every reference to `gone` from scenes, safes and the MIDI
+    /// map.
+    fn purge_all(&mut self, gone: &[Gone]) {
+        let hit = |target: &ParamRef| gone.iter().any(|g| g.hits(target));
+        let strip_gone = |strip: &StripRef| {
+            gone.iter()
+                .any(|g| matches!(g, Gone::Strip(s) if s == strip))
+        };
+        let prune_scope = |scope: &mut RecallScope| {
+            for rule in &mut scope.0 {
+                if let StripSet::Only(strips) = &mut rule.strips {
+                    strips.retain(|strip| !strip_gone(strip));
+                }
+            }
+        };
+        for scene in &mut self.scenes {
+            scene.values.retain(|setting| !hit(&setting.target));
+            prune_scope(&mut scene.scope);
+        }
+        prune_scope(&mut self.safes);
+        self.midi
+            .0
+            .retain(|binding| !gone.iter().any(|g| g.hits_action(&binding.action)));
+    }
+
+    /// Removes every output patch that feeds one of the `len` output
+    /// channels from `first`.
+    fn unpatch_outputs(&mut self, first: IoChannel, len: u16) {
+        let mut outputs = std::mem::take(&mut self.patch.outputs);
+        outputs.retain(|output| {
+            !overlaps(first, len, output.output, self.output_width(output.source))
+        });
+        self.patch.outputs = outputs;
+    }
+
+    /// The number of output channels that `source` feeds: its width. A
+    /// missing bus counts 1; validation rejects its patch.
+    pub(crate) fn output_width(&self, source: OutputSource) -> u16 {
+        match source {
+            OutputSource::Bus(id) => self.bus(id).map_or(1, |bus| channel_count(bus.width)),
+            OutputSource::Cue => 2,
+        }
+    }
+}
+
+/// True if the output ranges `[a, a + a_len)` and `[b, b + b_len)` share a
+/// channel.
+fn overlaps(a: IoChannel, a_len: u16, b: IoChannel, b_len: u16) -> bool {
+    let (a, b) = (u32::from(a.0), u32::from(b.0));
+    a < b + u32::from(b_len) && b < a + u32::from(a_len)
+}
+
+/// Replaces the item that `same` finds, or appends `item`.
+fn put<T>(list: &mut Vec<T>, item: T, same: impl Fn(&T) -> bool) {
+    match list.iter_mut().find(|old| same(old)) {
+        Some(old) => *old = item,
+        None => list.push(item),
+    }
+}

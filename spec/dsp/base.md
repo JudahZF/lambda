@@ -1,0 +1,376 @@
+# Base strip
+
+Status: **reference contract**, 3 October 2026. Implementation:
+`crates/lambda-dsp/src/base.rs`. These operations have no FX wire code.
+
+## Purpose
+
+The base operations provide trim, per-side polarity, whole-sample alignment
+delay, ramped mute, fader, mono pan, stereo balance, sends, ordered summing and
+sample peak meters. The engine calls the operations directly so it can put
+inserts and meter taps between them. `Base` is a convenience composition without
+inserts or sends, not a replacement for the engine's tap schedule. Both the PC
+and Qubit implementations MUST follow the sample equations and control timing
+below. Finite audio above nominal full scale is permitted; there is no limiter.
+
+## Parameters
+
+This table is exactly `<Base as Kernel>::PARAMS`. All defaults apply at creation.
+`-inf` is IEEE 754 negative infinity. A linear taper is descriptor metadata, not
+a prescribed UI fader scale. The UI MUST NOT interpolate a dB value arithmetically
+between `-inf` and a finite value. It selects off explicitly.
+
+| ID | key | name | unit | min | max | default | taper | kind | smoothing |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `trim_db` | Trim | dB | -24 | +24 | 0 | linear | continuous | 10 ms, linear gain |
+| 2 | `polarity_invert` | Polarity invert (mono/left) | none | 0 | 1 | 0 | linear | toggle | none |
+| 3 | `delay_ms` | Alignment delay | ms | 0 | 10 | 0 | linear | continuous | whole-sample quantization, then 5 ms linear tap crossfade |
+| 4 | `mute` | Mute | none | 0 | 1 | 0 | linear | toggle | 5 ms, linear gain |
+| 5 | `fader_db` | Fader | dB | -inf | +10 | 0 | linear | continuous | 10 ms, linear gain |
+| 6 | `pan_percent` | Pan or balance | percent | -100 | +100 | 0 | linear | continuous | 20 ms, linear position |
+| 7 | `polarity_invert_right` | Polarity invert (right) | none | 0 | 1 | 0 | linear | toggle | none |
+
+ID 2 controls mono or left only. ID 7 controls right only and has no signal
+effect on a mono strip. Toggle values are exactly 0 or 1. Unknown IDs do
+nothing. `Base::set_param` takes the table's units; it converts
+`pan_percent / 100` to the direct primitive's position unit.
+
+The direct operations do not have FX parameter IDs. Their controls are:
+
+| Operation | Control | Range and default | Smoothing |
+| --- | --- | --- | --- |
+| `GainStage` | `set_gain_db(dB)` | -inf..+24 dB; creation chooses its settled initial gain | 10 ms linear gain |
+| `Polarity` | `Normal` / `Inverted` | default normal | immediate sign change |
+| `AlignmentDelay` | `set_delay_samples(n)` | 0..480 at 48 kHz, 0..960 at 96 kHz; default 0 | 5 ms linear tap crossfade |
+| `Mute` | `set_muted(bool)` | default false | 5 ms linear gain |
+| `Pan` | `set_position(p)` | -1..+1; default 0 | 20 ms linear position |
+| `Send` | `gain`, `pan` controls above | default 0 dB, centre | each control has its own ramp |
+| `sum_into` | linear gain argument | finite, not a dB value; no stored default | none |
+| `PeakMeter` | width at creation | mono or stereo; initial peaks zero | none |
+
+Direct gain controls clamp values above +24 dB. Finite negative dB values have
+no lower bound; gains below the flush floor become zero. NaN and positive
+infinity are ignored by `set_gain_db` and the Base trim and fader setters;
+they select unity at `GainStage::new`. Direct delay controls clamp to the
+rate's maximum. Pan controls clamp to
+[-1,+1], including infinities; a NaN setter is ignored. Stateless `pan_gains`
+and `balance_gains` treat NaN as centre. These guards are not a substitute for
+model validation. All vector inputs and normal engine inputs MUST be valid.
+
+For a gain, mute or pan ramp, a command with the same target does not restart
+the ramp. A different target starts a full new ramp from the current value.
+Commands take effect on the next processed frame. There is no block-rate
+quantization. Alignment delay has the distinct queued-update rule below.
+
+## Signal flow
+
+The engine's channel order is:
+
+1. Source selection (engine-owned, not part of this kernel).
+2. Trim gain.
+3. Polarity, independently per side.
+4. Alignment delay, independently per side, with a common delay setting.
+5. Ordered inserts (engine-owned).
+6. Mute gain.
+7. Fader gain.
+8. Pan for mono to stereo, or balance for stereo to stereo.
+9. Bus contributions, with each send reading its engine-selected pre/post-fader
+   tap and applying its own gain and pan/balance.
+
+`Base::process` implements steps 2, 3, 4, 6, 7, 8 in place. Its mono case stops
+before applying pan because an in-place mono slice cannot become stereo.
+The pan position still advances once per mono frame. Its stereo case applies
+balance, without crossfeed. `Base::process_mono_to_stereo` implements these same
+steps for a mono input and writes, rather than adds, two output buffers. It
+MUST only be used on a mono-configured `Base`.
+
+`Base::meter` measures the post-fader, pre-pan sample for each source side.
+Other fixed taps use independent `PeakMeter` objects placed by the engine.
+A send does not contain mute or select its source tap. It adds to the current
+destination contents. `sum_into` adds one contribution without pan or a ramp.
+
+All stereo-linked controls advance once per frame, not once per side. All
+slices in one operation MUST have equal lengths. A `Base` block has 1..1024
+frames, no more than the configured maximum. Processing, control changes,
+reset and meter reads MUST NOT allocate, free, lock, block or perform I/O.
+Construction is the only allocation point; each alignment delay owns a ring.
+The engine MUST keep destruction off the real-time thread.
+
+## Equations
+
+### Number representation and rounding
+
+Samples and stored control values are `f32`. dB coefficients, trigonometric
+coefficients, interpolation fractions and crossfade arithmetic are computed
+in `f64`, then rounded once to `f32`. Products and destination additions are
+separate `f32` operations. Implementations MUST NOT fuse a multiply and an add,
+reorder contributions or use a different accumulator precision when checking
+bit-identical CPU determinism. FPGA comparisons use the tolerances below.
+
+Define `F(x) = 0` for `abs(x) < 1e-20`, otherwise `F(x) = x`. The reference
+flushes gain coefficients, intermediate gain/mute/pan ramp values, samples
+written into a delay ring, delay outputs, each `Base` stage's audio output and
+meter sample magnitudes. Polarity is only sign reversal. `Send` and `sum_into`
+do not flush the destination or each contribution: they preserve the ordered
+`f32` multiply/add result. There is no recursive send or summing state.
+
+### Linear ramps
+
+For a time `T` milliseconds, `N = Fs * T / 1000` frames. At the two supported
+rates, these lengths are exact integers:
+
+| Ramp | T | N at 48 kHz | N at 96 kHz |
+| --- | --- | --- | --- |
+| Trim, fader, send gain | 10 ms | 480 | 960 |
+| Mute / unmute | 5 ms | 240 | 480 |
+| Alignment tap crossfade | 5 ms | 240 | 480 |
+| Pan / balance position | 20 ms | 960 | 1920 |
+
+For gain, mute and pan, flush the stored target with `F` first. Let `s` be
+the current value immediately before that new target `t`, and let `k` count
+processed frames after the command, starting at 1:
+
+```text
+v[k] = F(clamp(round_f32(s + (t-s) * (k/N)), min(s,t), max(s,t))), 1 <= k < N
+v[N] = t, exactly
+v[k] = t, k > N
+```
+
+The interpolation expression is evaluated in `f64`; `s` and `t` are stored
+`f32` values. `v[0] = s`. The next audio sample uses `v[1]`, not `v[0]`.
+Retargeting uses the last returned `v` as the new `s`. The ramp is evaluated
+from its start, not by repeated step addition. It is monotonic and cannot
+overshoot. The flush only changes values far below vector resolution.
+
+### Trim, fader and send gain
+
+For a finite dB control `d`, the target is
+`G = F(round_f32(10^(d/20)))`; `G = 0` for `d = -inf`. The direct primitive
+clamps `d` to +24 dB before conversion; the Base fader clamps to +10 dB.
+The dB conversion is in `f64`. Ramp `G`, not `d`, with the 10 ms rule.
+For a single gain stage, `y[n] = F(x[n] * G[n])`.
+
+The 10 ms rule limits an isolated coefficient step to `abs(t-s)/N` apart from
+rounding. It suppresses an abrupt control discontinuity; it does not promise
+that arbitrary audio, arbitrarily large gain jumps or polarity changes are
+inaudible. There is no exponential time constant or hidden attack/release.
+
+### Polarity
+
+`y[n] = x[n]` when normal, and `y[n] = -x[n]` when inverted. Left and right
+are independent. Polarity changes are immediate; they can click on nonzero
+audio. They are deliberately not represented as a gain ramp or delay.
+
+### Alignment delay
+
+The Base millisecond control becomes
+`D = floor(clamp(delay_ms,0,10) * Fs / 1000 + 0.5)` samples, computed in `f64`.
+Thus ties round upward. The PC helper `alignment_samples(rate, delay_ms)`
+implements this rule for both the executor and the compiler. It maps NaN to
+zero and clamps infinities to the range endpoints. The Base delay setter
+ignores nonfinite controls. The direct delay API already receives whole samples.
+
+Each channel side has a zeroed circular buffer of `Dmax+1` samples. At input
+frame `n`, write `F(x[n])` into the current ring slot before reading any tap.
+The tap `D` is then `x[n-D]`; samples before frame 0 are zero. Increment the
+write position once after the output is computed. In a settled state:
+
+```text
+y[n] = F(x[n-D])
+```
+
+When the requested delay changes while settled, the next frame begins a fade
+from old tap `a` to new tap `b`. Both taps read the same ring. For the next
+`Nfade` frames, with `k=1..Nfade`:
+
+```text
+alpha = k / Nfade
+u = x[n-a]
+v = x[n-b]
+y[n] = F(round_f32(u + (v-u) * alpha)), k < Nfade
+y[n] = F(v), k = Nfade
+```
+
+The interpolation arithmetic is `f64`. At the final frame, tap `b` becomes the
+settled current tap. The weights sum to one; there is no equal-power gain
+bump when the two taps contain the same signal.
+
+A request during a fade MUST NOT replace either active tap or restart that
+fade. Store only the latest requested delay. Complete the current fade, then
+begin another fade on the next frame if the latest request differs from the
+completed tap. A request equal to the completed tap starts no further fade.
+A request for the old tap differs from the completed tap, so it starts a fade
+back on the next frame. There is no allocation or list of queued transitions.
+Arbitrarily fast automation can postpone reaching
+a final target, but it cannot interrupt a fade. Once requests stop, the last
+target is reached within at most two fade lengths.
+
+For tap samples bounded by `abs(x) <= A`, the change caused only by advancing
+the fade weight is at most `2*A/Nfade`, plus `f32` rounding. If each tapped
+signal also changes by at most `L` per frame, total adjacent output steps are
+bounded by `L + 2*A/Nfade`, plus rounding. No small total-step guarantee is
+possible for discontinuous input. The constant-tap vector below tests the
+control-only bound of `2/Nfade + 2e-7` for `A=1`.
+
+### Mute
+
+The target is `M=0` when muted and `M=1` when unmuted. Ramp `M` in linear
+amplitude over 5 ms, with the common ramp rule, and apply `y[n]=F(x[n]*M[n])`.
+A mute reaches exact zero on frame `N`; an unmute reaches exact unity on frame
+`N`. A mid-ramp toggle starts a full 5 ms ramp from the current gain.
+
+### Mono pan and stereo balance
+
+The direct position `p` is -1 at left, 0 at centre and +1 at right. Ramp `p`
+in linear position over 20 ms, then calculate the gains for that frame.
+For mono pan:
+
+```text
+theta = (p+1) * pi/4
+L = cos(theta)
+R = sin(theta)
+yL = x * L
+yR = x * R
+```
+
+Compute `theta`, sine and cosine in `f64`, then round gains to `f32`. At the
+endpoints use exactly `[1,0]` and `[0,1]`, not a trigonometric residual.
+At centre both gains are `round_f32(1/sqrt(2)) = 0.7071067690849304`.
+The exact mathematical centre attenuation is -3.010299956639812 dB per side,
+commonly called the -3 dB law. `L^2 + R^2 = 1` mathematically.
+
+For stereo balance, there is no crossfeed or centre attenuation:
+
+```text
+p < 0: L = 1;   R = 1+p
+p >=0: L = 1-p; R = 1
+yL = xL * L
+yR = xR * R
+```
+
+Balance gain arithmetic is `f32`. Only the far side is attenuated. Centre is
+exactly `[1,1]`; hard left is `[1,0]`; hard right is `[0,1]`.
+
+### Sends and deterministic summing
+
+For a mono send to stereo, evaluate one common gain `G` and one pan position
+per frame. Apply gain before pan and add, in this exact operation order:
+
+```text
+s = round_f32(x * G)
+destinationL = round_f32(destinationL + round_f32(s * L))
+destinationR = round_f32(destinationR + round_f32(s * R))
+```
+
+For a stereo send, use balance gains with no crossfeed:
+
+```text
+destinationL += round_f32(round_f32(xL * G) * L)
+destinationR += round_f32(round_f32(xR * G) * R)
+```
+
+Each addition also rounds to `f32`. A direct mono-to-mono send can use a
+`GainStage` with an engine buffer and `sum_into`; automatic stereo downmix is
+not part of this contract.
+
+`sum_into(source, gain, destination)` processes increasing frame indices and
+performs `destination[n] = round_f32(destination[n] + round_f32(source[n]*gain))`.
+The gain argument is linear and unsmoothed. The engine MUST serialize each
+source contribution to a destination in a stable, compiled source order.
+Helpers do not sort sources or synchronize threads. Addition is not
+associative; reassociation, parallel reduction and fused multiply/add are
+forbidden for bit-identical worker-count determinism.
+
+### Peak meter
+
+For each source side independently, start `P=0` and update
+`P=max(P,F(abs(x[n])))` for every observed sample. `read_and_reset` returns
+`[left,right]` and clears both peaks to zero. A mono meter's right value is
+always zero. The read occurs between blocks on the engine's scheduled owner,
+not concurrently with accumulation. There is no decay, window, RMS, dB
+conversion, true-peak oversampling or clamp at 1.0. A value of 1.25 is a valid
+sample peak. Reset also clears both peaks.
+
+## Latency
+
+| Operation | Fixed algorithmic latency at 48 kHz | At 96 kHz |
+| --- | --- | --- |
+| Gain, polarity, mute, pan/balance, send, sum, meter | 0 frames | 0 frames |
+| `Base::latency` | 0 frames | 0 frames |
+| Alignment storage beyond the requested offset | 0 frames | 0 frames |
+
+**The requested alignment offset is separate from fixed FX latency.** Unlike
+an FX kind, alignment delay is intentionally variable: its settled signal
+offset is `D` frames, 0..480 at 48 kHz and 0..960 at 96 kHz. During a crossfade
+there are two taps and no single group delay. `Base::latency` reports no fixed
+algorithmic latency; it MUST NOT be used to omit the requested alignment
+from engine path accounting. The engine compiler MUST add the quantized
+configured offset `D`, returned by `alignment_samples(rate, delay_ms)`, to
+path delay. These operations do not insert block latency. Ramp duration and
+crossfade duration are transition times, not audio latency.
+
+## Stereo behaviour
+
+Trim, mute, fader and position are linked: one control advance per frame is
+shared by both sides. Polarity and alignment histories are independent.
+`Base` applies the same whole-sample delay to both sides and starts their
+crossfades on the same frame. Independent `AlignmentDelay` primitives allow
+the engine to align separate source paths. Mono pan expands one input to two
+outputs; stereo balance never crossfeeds. Sends preserve stereo identity.
+Meters are independent per side, with no maximum-of-stereo linkage.
+
+## Reset and warm-up
+
+Construction selects the default parameters, settles every ramp, zeroes all
+alignment histories and meter peaks, and selects tap zero. A gain primitive's
+constructor instead settles at its requested initial dB value. There is no
+startup fade. Default in-place `Base` audio passes through bit-identically for
+samples at or above the flush floor; default mono-to-stereo output has the
+centre pan attenuation.
+
+Reset preserves every requested parameter and polarity. It jumps gain, mute
+and position ramps to their targets. Delay reset zeroes the ring, chooses the
+latest requested tap immediately, cancels any fade and resets the write index.
+Meter reset clears peaks. No memory is reallocated. A reset with delay `D`
+requires `D` frames to replace the initial zero history. A settled zero-delay
+strip is valid on the first frame. A configured muted strip is silent on the
+first frame after reset. Reset can create an audible discontinuity and is not
+a substitute for a real-time parameter transition.
+
+Processing MUST be independent of block splits, including 1-frame blocks and
+crossfades spanning block boundaries. A ramp state is advanced only by samples,
+never by a call count. Controls issued at the same sample indices produce the
+same result for every block partition.
+
+## Vector tolerances
+
+Run all vectors at both rates. Run Base vectors at both widths unless a vector
+explicitly needs mono expansion. Reference input is finite. Normal vectors use
+`abs(x)<=1`; meter and summing tests may explicitly exceed this range. Sample
+alignment, final ramp frame, queue timing, endpoint zeros, and reset zeros MUST
+match exactly. Do not shift vectors to hide a latency difference.
+
+| Check | Stimulus and control points | Required result and tolerance |
+| --- | --- | --- |
+| Gain endpoints and curve | Constant 1; gain targets +24, -6, -inf, 0 dB, starting from the preceding settled target | Within `2e-6 * max(1,abs(reference))` per sample; monotonic, no overshoot; target reached on frame 480/960, not one frame earlier; off exactly zero |
+| Gain retarget | Unity to off; after half the ramp retarget to unity; repeat that target each frame | Full new 480/960-frame ramp from the current value; repeated target does not delay completion; same sample tolerance |
+| Pan law | Positions -1, -0.5, 0, +0.5, +1 | Endpoint gains exactly [1,0] / [0,1]; centre within 2e-7 of 1/sqrt(2); power sum within 5e-7 of 1 |
+| Balance | Positions -1, -0.5, 0, +0.5, +1 | Near side and centre exactly unity; far-side gain within 2e-7 of the stated linear law |
+| Position ramp | Constant mono or stereo input; centre to both endpoints, retarget halfway | Position reaches target on frame 960/1920; rendered gains within 2e-6 per sample; no crossfeed in stereo |
+| Integer delay | Reset at delays 0, 1, 23, maximum; unit impulse followed by zeros | Exactly one unit sample at index D, zero elsewhere, including after ring wrap |
+| Delay quantization | Millisecond targets corresponding to D+0.49 and D+0.51 samples, away from range edges | Reset impulse lands at D and D+1, respectively |
+| Delay crossfade and queue | Fill ring with -1; output one +1 at tap zero; request maximum delay, continue +1 for the fade; request zero halfway through | Constant active taps during first fade; each adjacent step <= 2/Nfade + 2e-7; first fade ends on -1 exactly at frame 240/480; next fade starts on the following frame; vector residual <=2e-6 |
+| Mute | Constant 1; mute then unmute, including a halfway retarget | Linear ramp within 2e-7; exact silence/unity at frame 240/480; linked sides |
+| Polarity | Different signed left/right samples; invert either side independently | Exact sign reversal only on the selected side, no latency |
+| Send | Nonzero destination; mono and stereo source; gain -6 dB; centre and hard positions after reset | Addition, not overwrite; stated gain-before-pan order; residual <=2e-6 per sample; unaffected side unchanged at hard pan |
+| Ordered sum | Sources [2^24, 1, -2^24] in that order, then [2^24, -2^24, 1], unit gain | CPU results exactly 0 then 1; FPGA arithmetic may differ but each vector MUST use one declared fixed source order and meet its separately declared fixed-point precision budget |
+| Meter | Left peaks -0.75 then 0.5; right 0.2 then -0.9; mono -1.25; read twice and reset | Peak magnitude within 2e-7; second read and reset read exactly [0,0]; mono right exactly zero |
+| Flush | Values of +/-1e-25 in gain output, delay storage and meter input | Exactly zero; no stored subnormal state |
+| Block determinism | Mixed trim, polarity, delay, fader and pan automation at fixed sample indices; compare up to 1024-frame blocks with repeated [1,31,480,512] and 1-frame blocks; cut each partition at the control indices | PC output and meter peaks bit-identical; FPGA output independent of block splits within its precision tolerance |
+
+The `2^24` summing vector documents CPU rounding, not a requirement that the
+FPGA use `f32` accumulators. Ordinary bounded FPGA summing vectors MUST declare
+a finite fan-in and an error budget derived from that fan-in and accumulator
+precision; this helper cannot set a graph-wide precision budget. There is no
+allocation-checking allocator in this module because the workspace forbids
+unsafe code. The engine's allocation-checking tests cover these operations.

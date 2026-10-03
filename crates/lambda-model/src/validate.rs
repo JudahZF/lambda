@@ -1,0 +1,412 @@
+//! Show validation.
+
+use std::collections::{HashMap, HashSet};
+
+use lambda_dsp::Width;
+
+use crate::control::MidiAction;
+use crate::error::ModelError;
+use crate::id::{BusId, FxId, ObjectRef, StripRef};
+use crate::param::{ChannelParam, ParamRef, ParamValue, ValueSpec};
+use crate::scene::{RecallScope, StripSet};
+use crate::show::{CueSource, Show};
+use crate::strip::{BUS_INSERTS, Bus, InsertCount, channel_count};
+use crate::template::MAX_TEMPLATE_INSERTS;
+
+/// The state of a bus in the cycle search.
+#[derive(Clone, Copy, PartialEq)]
+enum Visit {
+    /// On the current search path.
+    Open,
+    /// Searched; no cycle through it.
+    Done,
+}
+
+impl Show {
+    /// Checks every rule of the model: IDs are unique, references exist,
+    /// values are in range (FX values against the catalogue), insert counts
+    /// and widths match, each FX instance sits in exactly one insert
+    /// position, the bus graph has no cycle, and no bus needs more input
+    /// connections than its profile has.
+    ///
+    /// # Errors
+    ///
+    /// The first rule that fails, in a fixed order.
+    pub fn validate(&self) -> Result<(), ModelError> {
+        self.check_ids()?;
+        self.check_strips()?;
+        self.check_fx()?;
+        self.check_bus_graph()?;
+        self.check_patch()?;
+        if let CueSource::Bus(id) = self.cue.idle {
+            self.bus(id)?;
+        }
+        self.check_templates()?;
+        self.check_scenes()?;
+        self.check_scope(&self.safes)?;
+        self.check_midi()
+    }
+
+    /// The mono input connections that the sends into `bus` use. A source
+    /// uses one connection per channel of its width.
+    pub fn bus_inputs(&self, bus: BusId) -> u32 {
+        self.strips()
+            .filter(|strip| strip.sends().iter().any(|send| send.bus == bus))
+            .map(|strip| u32::from(channel_count(strip.width())))
+            .sum()
+    }
+
+    fn check_ids(&self) -> Result<(), ModelError> {
+        let objects = (self.channels.iter().map(|ch| ObjectRef::Channel(ch.id)))
+            .chain(self.buses.iter().map(|bus| ObjectRef::Bus(bus.id)))
+            .chain(self.fx.iter().map(|fx| ObjectRef::Fx(fx.id)))
+            .chain(self.scenes.iter().map(|scene| ObjectRef::Scene(scene.id)))
+            .chain(self.templates.iter().map(|t| ObjectRef::Template(t.id)));
+        let mut seen = HashSet::new();
+        for object in objects {
+            if !seen.insert(object.uuid()) {
+                return Err(ModelError::DuplicateId(object));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_strips(&self) -> Result<(), ModelError> {
+        for strip in self.strips() {
+            let at = strip.strip_ref();
+            let count = strip.inserts().len();
+            let allowed = match at {
+                StripRef::Channel(_) => InsertCount::ALL
+                    .iter()
+                    .any(|c| usize::from(c.get()) == count),
+                StripRef::Bus(_) => count == BUS_INSERTS,
+            };
+            if !allowed {
+                return Err(ModelError::InsertCount {
+                    strip: at,
+                    count: u32::try_from(count).unwrap_or(u32::MAX),
+                });
+            }
+            for id in strip.inserts().iter().flatten() {
+                let fx = self.fx(*id).map_err(|_| ModelError::Dangling {
+                    from: at.into(),
+                    to: ObjectRef::Fx(*id),
+                })?;
+                if fx.width != strip.width() {
+                    return Err(ModelError::WidthMismatch { fx: *id, strip: at });
+                }
+            }
+            let mut targets = HashSet::new();
+            for send in strip.sends() {
+                self.bus(send.bus).map_err(|_| ModelError::Dangling {
+                    from: at.into(),
+                    to: ObjectRef::Bus(send.bus),
+                })?;
+                if !targets.insert(send.bus) {
+                    return Err(ModelError::DuplicateSend {
+                        from: at,
+                        to: send.bus,
+                    });
+                }
+            }
+            for target in self.strip_params(at) {
+                let (value, spec) = self.param(&target)?;
+                spec.check(target, value)?;
+            }
+        }
+        if let Some(ch) = self
+            .channels
+            .iter()
+            .find(|ch| ch.width == Width::Mono && ch.invert[1])
+        {
+            return Err(ModelError::NoSuchParam(ParamRef::Channel(
+                ch.id,
+                ChannelParam::InvertRight,
+            )));
+        }
+        let (value, spec) = self.param(&ParamRef::CueLevel)?;
+        spec.check(ParamRef::CueLevel, value)
+    }
+
+    fn check_fx(&self) -> Result<(), ModelError> {
+        let mut placed: HashMap<FxId, usize> = HashMap::new();
+        for id in self.strips().flat_map(|s| s.inserts().iter().flatten()) {
+            *placed.entry(*id).or_default() += 1;
+        }
+        for fx in &self.fx {
+            match placed.get(&fx.id) {
+                None => return Err(ModelError::FxUnplaced(fx.id)),
+                Some(1) => {}
+                Some(_) => return Err(ModelError::FxPlacedTwice(fx.id)),
+            }
+            if let Some(param) = fx
+                .params
+                .0
+                .keys()
+                .find(|id| !fx.kind.params().iter().any(|desc| desc.id == **id))
+            {
+                return Err(ModelError::NoSuchParam(ParamRef::Fx(fx.id, *param)));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_bus_graph(&self) -> Result<(), ModelError> {
+        let buses: HashMap<BusId, &Bus> = self.buses.iter().map(|bus| (bus.id, bus)).collect();
+        let mut visits = HashMap::new();
+        let mut stack = Vec::new();
+        for bus in &self.buses {
+            find_cycle(bus.id, &buses, &mut visits, &mut stack)?;
+        }
+        for bus in &self.buses {
+            let needed = self.bus_inputs(bus.id);
+            let available = u32::from(bus.profile.get());
+            if needed > available {
+                return Err(ModelError::BusFanIn {
+                    bus: bus.id,
+                    needed,
+                    available,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn check_patch(&self) -> Result<(), ModelError> {
+        let mut sides = HashSet::new();
+        for input in &self.patch.inputs {
+            let channel = self.channel(input.channel)?;
+            if !sides.insert((input.channel, input.side)) {
+                return Err(ModelError::DuplicateInputPatch {
+                    channel: input.channel,
+                    side: input.side,
+                });
+            }
+            if channel.width == Width::Stereo && input.input.0 == u16::MAX {
+                return Err(ModelError::IoChannelRange(input.input));
+            }
+        }
+        let mut used = HashSet::new();
+        for output in &self.patch.outputs {
+            if let crate::patch::OutputSource::Bus(id) = output.source {
+                self.bus(id)?;
+            }
+            for offset in 0..self.output_width(output.source) {
+                let channel = output
+                    .output
+                    .0
+                    .checked_add(offset)
+                    .ok_or(ModelError::IoChannelRange(output.output))?;
+                if !used.insert(channel) {
+                    return Err(ModelError::OutputConflict(crate::patch::IoChannel(channel)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_templates(&self) -> Result<(), ModelError> {
+        for template in &self.templates {
+            if template.inserts.len() > MAX_TEMPLATE_INSERTS {
+                return Err(ModelError::TemplateTooLong {
+                    template: template.id,
+                    positions: u32::try_from(template.inserts.len()).unwrap_or(u32::MAX),
+                });
+            }
+            for (position, content) in (0u8..).zip(&template.inserts) {
+                let Some(content) = content else { continue };
+                for (param, value) in &content.params.0 {
+                    let valid = content
+                        .kind
+                        .params()
+                        .iter()
+                        .find(|desc| desc.id == *param)
+                        .is_some_and(|desc| {
+                            ValueSpec::fx(desc).accepts(ParamValue::Number(*value))
+                        });
+                    if !valid {
+                        return Err(ModelError::TemplateParam {
+                            template: template.id,
+                            position,
+                            param: param.0,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_scenes(&self) -> Result<(), ModelError> {
+        let mut numbers = HashSet::new();
+        for scene in &self.scenes {
+            if !numbers.insert(scene.number) {
+                return Err(ModelError::DuplicateSceneNumber {
+                    scene: scene.id,
+                    number: scene.number,
+                });
+            }
+            let from = ObjectRef::Scene(scene.id);
+            let dangling = |error| match error {
+                ModelError::NotFound(to) => ModelError::Dangling { from, to },
+                other => other,
+            };
+            self.check_scope(&scene.scope).map_err(dangling)?;
+            let mut targets = HashSet::new();
+            for setting in &scene.values {
+                if !targets.insert(setting.target) {
+                    return Err(ModelError::DuplicateSetting {
+                        scene: scene.id,
+                        target: setting.target,
+                    });
+                }
+                if setting.target.group().is_none() {
+                    return Err(ModelError::NotSceneParam {
+                        scene: scene.id,
+                        target: setting.target,
+                    });
+                }
+                let (_, spec) = self.param(&setting.target).map_err(dangling)?;
+                spec.check(setting.target, setting.value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_scope(&self, scope: &RecallScope) -> Result<(), ModelError> {
+        for rule in &scope.0 {
+            if let StripSet::Only(strips) = &rule.strips {
+                for strip in strips {
+                    self.strip(*strip)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_midi(&self) -> Result<(), ModelError> {
+        for binding in &self.midi.0 {
+            match binding.action {
+                MidiAction::SetParam { target, min, max } => {
+                    let (_, spec) = self.param(&target)?;
+                    if !spec.can_ramp() {
+                        return Err(ModelError::MidiTarget(target));
+                    }
+                    for value in [min, max] {
+                        spec.check(target, ParamValue::Number(value))?;
+                        if !value.is_finite() {
+                            return Err(ModelError::OutOfRange { target, value });
+                        }
+                    }
+                }
+                MidiAction::ToggleMute(strip) => {
+                    self.strip(strip)?;
+                }
+                MidiAction::RecallScene(scene) => {
+                    self.scene(scene)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Searches sends depth first. Each heap frame holds a bus and its next
+/// send index, so a long chain does not use the thread's call stack.
+fn find_cycle(
+    bus: BusId,
+    buses: &HashMap<BusId, &Bus>,
+    visits: &mut HashMap<BusId, Visit>,
+    stack: &mut Vec<(BusId, usize)>,
+) -> Result<(), ModelError> {
+    if visits.get(&bus) == Some(&Visit::Done) {
+        return Ok(());
+    }
+    visits.insert(bus, Visit::Open);
+    stack.push((bus, 0));
+    while let Some((current, next_send)) = stack.last_mut() {
+        let current = *current;
+        let next = buses
+            .get(&current)
+            .and_then(|node| node.sends.get(*next_send))
+            .map(|send| send.bus);
+        let Some(next) = next else {
+            stack.pop();
+            visits.insert(current, Visit::Done);
+            continue;
+        };
+        *next_send += 1;
+        match visits.get(&next) {
+            Some(Visit::Done) => {}
+            Some(Visit::Open) => {
+                let start = stack.iter().position(|(id, _)| *id == next).unwrap_or(0);
+                let cycle = stack[start..].iter().map(|(id, _)| *id).collect();
+                return Err(ModelError::BusCycle(cycle));
+            }
+            None => {
+                visits.insert(next, Visit::Open);
+                stack.push((next, 0));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::strip::{BusPreset, BusProfile, BusSend, Tap};
+    use uuid::Uuid;
+
+    #[test]
+    fn deep_bus_search_does_not_use_the_call_stack() {
+        let mut nodes: Vec<Bus> = (1..=16_384)
+            .map(|n| {
+                Bus::new(
+                    BusId(Uuid::from_u128(n)),
+                    BusPreset::Group,
+                    Width::Mono,
+                    BusProfile::In32,
+                )
+            })
+            .collect();
+        for index in 1..nodes.len() {
+            let next = nodes[index].id;
+            nodes[index - 1]
+                .sends
+                .push(BusSend::new(next, Tap::PostFader));
+        }
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let buses = nodes.iter().map(|bus| (bus.id, bus)).collect();
+                let mut visits = HashMap::new();
+                let mut stack = Vec::new();
+                find_cycle(nodes[0].id, &buses, &mut visits, &mut stack).unwrap();
+                assert_eq!(visits.len(), nodes.len());
+                assert!(visits.values().all(|visit| *visit == Visit::Done));
+                assert!(stack.is_empty());
+
+                // A back edge near the end reports only the cycle, not its
+                // long acyclic prefix.
+                let start = nodes.len() - 3;
+                let target = nodes[start].id;
+                nodes
+                    .last_mut()
+                    .unwrap()
+                    .sends
+                    .push(BusSend::new(target, Tap::PostFader));
+                let buses = nodes.iter().map(|bus| (bus.id, bus)).collect();
+                visits.clear();
+                assert_eq!(
+                    find_cycle(nodes[0].id, &buses, &mut visits, &mut stack),
+                    Err(ModelError::BusCycle(
+                        nodes[start..].iter().map(|bus| bus.id).collect()
+                    ))
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}

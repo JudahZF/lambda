@@ -1,0 +1,48 @@
+//! The top-level messages of each direction.
+
+use minicbor::{Decode, Encode};
+
+use crate::capabilities::Capabilities;
+use crate::hello::{ClientHello, EngineHello, Refusal};
+use crate::request::{Request, RequestId};
+use crate::response::Response;
+use crate::stream::{Delta, MeterFrame, Telemetry};
+
+/// A message from a client to an engine. CDDL `client-message`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(flat)]
+pub enum ClientMessage {
+    /// The first message.
+    #[n(0)]
+    Hello(#[n(0)] ClientHello),
+    /// A request. The engine answers each with one response.
+    #[n(1)]
+    Request(#[n(0)] RequestId, #[n(1)] Request),
+}
+
+/// A message from an engine to a client. CDDL `engine-message`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(flat)]
+pub enum EngineMessage {
+    /// The hello is accepted.
+    #[n(0)]
+    Hello(#[n(0)] EngineHello),
+    /// The hello is refused.
+    #[n(1)]
+    Refused(#[n(0)] Refusal),
+    /// The engine's capabilities.
+    #[n(2)]
+    Capabilities(#[n(0)] Box<Capabilities>),
+    /// The response to the request with this ID.
+    #[n(3)]
+    Response(#[n(0)] RequestId, #[n(1)] Box<Response>),
+    /// A committed change.
+    #[n(4)]
+    Delta(#[n(0)] Delta),
+    /// A meter frame.
+    #[n(5)]
+    Meters(#[n(0)] MeterFrame),
+    /// A telemetry report.
+    #[n(6)]
+    Telemetry(#[n(0)] Telemetry),
+}

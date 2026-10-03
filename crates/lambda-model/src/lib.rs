@@ -1,1 +1,56 @@
-//! Versioned Lambda show model: channels, buses, inserts, FX instances, patch, cue bus, scenes.
+//! Versioned Lambda show model: channels, buses, inserts, FX instances,
+//! patch, cue bus, scenes.
+//!
+//! - [`Show`] is the show document. [`load_show`] reads one of any
+//!   supported format version; [`cbor::encode`] writes one.
+//! - [`Show::apply`] applies a transaction of structural [`Edit`]s.
+//!   [`Show::apply_sets`] applies [`ParamSet`]s. Both validate first and
+//!   leave the show unchanged on error, and both are deterministic, so
+//!   every client that replays a committed [`Change`] keeps an equal copy.
+//! - [`Show::validate`] checks every model rule and returns a typed
+//!   [`ModelError`] that names the objects at fault.
+//! - [`Show::capture`] and [`Show::plan_recall`] store and recall scenes.
+//!
+//! FX kinds and their parameter descriptors come from the `lambda-dsp`
+//! catalogue. All encoding is deterministic CBOR; `spec/protocol.cddl` is
+//! the schema. No I/O.
+
+pub mod cbor;
+mod control;
+mod edit;
+mod error;
+mod fx;
+mod id;
+mod migrate;
+mod param;
+mod patch;
+mod scene;
+mod show;
+mod strip;
+mod template;
+mod validate;
+
+pub use control::{
+    DEFAULT_OSC_PORT, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern,
+    OscSettings, U7,
+};
+pub use edit::{Change, Edit, InsertSlot};
+pub use error::ModelError;
+pub use fx::{FxInstance, ParamValues};
+pub use id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StripRef, TemplateId};
+pub use migrate::{LoadError, load_show};
+pub use param::{
+    BusParam, ChannelParam, MAX_RAMP_MS, ParamGroup, ParamRef, ParamSet, ParamValue, Ramp,
+    SendParam, ValueSpec, range,
+};
+pub use patch::{InputPatch, IoChannel, OutputPatch, OutputSource, Patch};
+pub use scene::{GroupSet, RecallPlan, RecallScope, Scene, ScopeRule, Setting, StripSet};
+pub use show::{ClockSource, CueBus, CueSource, FORMAT_VERSION, Format, Show};
+pub use strip::{
+    BUS_INSERTS, Bus, BusPreset, BusProfile, BusSend, Channel, Colour, InsertCount, Solo,
+    SourceSide, Strip, Tap, channel_count,
+};
+pub use template::{ChannelTemplate, MAX_TEMPLATE_INSERTS, TemplateFx};
+
+/// The `lambda-dsp` types that the model uses in its public API.
+pub use lambda_dsp::{FxKind, ParamDesc, ParamId, ParamKind, SampleRate, Taper, Unit, Width};

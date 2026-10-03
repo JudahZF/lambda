@@ -74,8 +74,20 @@ call. They match Tunnel `docs/architecture.md` section 10.
   channel batches (8 channels per task). Then there is one layer per bus
   depth: buses fed only by channels, then buses fed by those buses. The last
   layer has the cue bus, outputs and meters.
-- Workers claim tasks in a layer with one atomic counter. A spin barrier ends
-  each layer. Between blocks, workers sleep until the lead wakes them.
+- Workers claim tasks in a layer with one atomic counter. A barrier ends each
+  layer: a worker spins at a wait, then also yields its core
+  (`SPINS_BEFORE_YIELD`), so a pool with more workers than free cores does
+  not stall for a whole time slice. Between blocks, workers sleep until the
+  lead wakes them.
+- The pool (`lambda_engine::exec`) does not know what a task does: it runs
+  any `Program` (layer sizes, worker count, `run(task)`). `Pool::install`
+  swaps the program between blocks and gives the old one back to be freed
+  off the real-time path.
+- The host gives the lead thread real-time priority at or above the helpers
+  (`exec::promote`). `WorkerHooks` runs host code on each helper thread at
+  start (for example to join a macOS audio workgroup) and around each block.
+- A panic in a task breaks the pool: the lead panics at once and at every
+  later block. The host treats that as an engine fault.
 - A task writes only buffers that it owns. A bus task gathers its own sources
   from the tap buffers of earlier layers, in a fixed order. So the output is
   bit-identical for any worker count.

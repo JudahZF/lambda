@@ -1,0 +1,610 @@
+//! Parameters: typed references to one value, values, ranges and parameter
+//! sets.
+//!
+//! A parameter set changes one value and needs no admission. The engine
+//! applies it at the next block, with an optional ramp.
+
+use std::ops::RangeInclusive;
+
+use lambda_dsp::{ParamDesc, ParamId, ParamKind, Width};
+use minicbor::decode::{self, Decoder};
+use minicbor::encode::{self, Encoder, Write};
+use minicbor::{Decode, Encode};
+
+use crate::error::ModelError;
+use crate::id::{BusId, ChannelId, FxId, StripRef};
+use crate::show::Show;
+use crate::strip::{Solo, SourceSide, Tap};
+
+/// The value ranges of the base strip, sends and the cue bus. The model
+/// owns these ranges; FX ranges come from the `lambda-dsp` catalogue.
+pub mod range {
+    use std::ops::RangeInclusive;
+
+    /// Channel trim, dB.
+    pub const TRIM_DB: RangeInclusive<f32> = -24.0..=24.0;
+    /// Alignment delay, ms.
+    pub const ALIGN_MS: RangeInclusive<f32> = 0.0..=10.0;
+    /// Channel and bus fader, dB. `-inf` is off.
+    pub const FADER_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
+    /// Pan or balance, -100 (left) to 100 (right).
+    pub const PAN: RangeInclusive<f32> = -100.0..=100.0;
+    /// Send level, dB. `-inf` is off.
+    pub const SEND_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
+    /// Cue bus level, dB. `-inf` is off.
+    pub const CUE_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
+}
+
+/// A parameter of a channel's base strip. CDDL `channel-param`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum ChannelParam {
+    /// The active source, A or B.
+    #[n(0)]
+    Source,
+    /// Trim.
+    #[n(1)]
+    Trim,
+    /// Polarity invert of the left (or mono) channel.
+    #[n(2)]
+    InvertLeft,
+    /// Polarity invert of the right channel. Stereo only.
+    #[n(3)]
+    InvertRight,
+    /// Alignment delay.
+    #[n(4)]
+    Align,
+    /// Mute.
+    #[n(5)]
+    Mute,
+    /// Fader.
+    #[n(6)]
+    Fader,
+    /// Pan or balance.
+    #[n(7)]
+    Pan,
+}
+
+/// A parameter of a bus's base strip. CDDL `bus-param`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum BusParam {
+    /// Mute.
+    #[n(0)]
+    Mute,
+    /// Fader.
+    #[n(1)]
+    Fader,
+    /// Pan or balance.
+    #[n(2)]
+    Pan,
+}
+
+/// A parameter of a send. CDDL `send-param`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum SendParam {
+    /// Level.
+    #[n(0)]
+    Level,
+    /// Pan or balance into the bus.
+    #[n(1)]
+    Pan,
+    /// Tap point.
+    #[n(2)]
+    Tap,
+    /// On or off.
+    #[n(3)]
+    On,
+}
+
+/// A typed reference to one value of a show. CDDL `param-ref`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(flat)]
+pub enum ParamRef {
+    /// A base parameter of a channel.
+    #[n(0)]
+    Channel(#[n(0)] ChannelId, #[n(1)] ChannelParam),
+    /// A base parameter of a bus.
+    #[n(1)]
+    Bus(#[n(0)] BusId, #[n(1)] BusParam),
+    /// A parameter of the send from a strip to a bus.
+    #[n(2)]
+    Send {
+        /// The sending strip.
+        #[n(0)]
+        from: StripRef,
+        /// The bus that receives the send.
+        #[n(1)]
+        to: BusId,
+        /// The parameter.
+        #[n(2)]
+        param: SendParam,
+    },
+    /// A parameter of an FX instance, by catalogue parameter ID.
+    #[n(3)]
+    Fx(
+        #[n(0)] FxId,
+        #[cbor(n(1), with = "crate::cbor::param_id")] ParamId,
+    ),
+    /// The bypass of an FX instance.
+    #[n(4)]
+    FxBypass(#[n(0)] FxId),
+    /// The solo state of a strip (a cue bus parameter).
+    #[n(5)]
+    Solo(#[n(0)] StripRef),
+    /// The level of the cue bus.
+    #[n(6)]
+    CueLevel,
+}
+
+/// A parameter group, for scene scope and recall safes. CDDL
+/// `param-group`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum ParamGroup {
+    /// Active source, trim, polarity and alignment delay.
+    #[n(0)]
+    Input,
+    /// FX parameters and FX bypass.
+    #[n(1)]
+    Inserts,
+    /// Fader and mute.
+    #[n(2)]
+    FaderMute,
+    /// Send level, pan, tap and on.
+    #[n(3)]
+    Sends,
+    /// Pan or balance.
+    #[n(4)]
+    Pan,
+}
+
+impl ParamGroup {
+    /// Every group.
+    pub const ALL: [Self; 5] = [
+        Self::Input,
+        Self::Inserts,
+        Self::FaderMute,
+        Self::Sends,
+        Self::Pan,
+    ];
+}
+
+impl ParamRef {
+    /// The group of the parameter, or `None` for a parameter that scenes do
+    /// not store (solo and cue level).
+    pub const fn group(&self) -> Option<ParamGroup> {
+        Some(match self {
+            Self::Channel(
+                _,
+                ChannelParam::Source
+                | ChannelParam::Trim
+                | ChannelParam::InvertLeft
+                | ChannelParam::InvertRight
+                | ChannelParam::Align,
+            ) => ParamGroup::Input,
+            Self::Channel(_, ChannelParam::Mute | ChannelParam::Fader)
+            | Self::Bus(_, BusParam::Mute | BusParam::Fader) => ParamGroup::FaderMute,
+            Self::Channel(_, ChannelParam::Pan) | Self::Bus(_, BusParam::Pan) => ParamGroup::Pan,
+            Self::Send { .. } => ParamGroup::Sends,
+            Self::Fx(..) | Self::FxBypass(_) => ParamGroup::Inserts,
+            Self::Solo(_) | Self::CueLevel => return None,
+        })
+    }
+}
+
+/// A parameter value. CDDL `param-value`.
+#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+#[cbor(flat)]
+pub enum ParamValue {
+    /// A number: a level, time, pan or FX parameter. FX toggles and choices
+    /// are whole numbers.
+    #[n(0)]
+    Number(#[cbor(n(0), with = "crate::cbor::float")] f32),
+    /// On or off: mute, polarity invert, send on, FX bypass.
+    #[n(1)]
+    Switch(#[n(0)] bool),
+    /// A channel's active source.
+    #[n(2)]
+    Source(#[n(0)] SourceSide),
+    /// A send tap.
+    #[n(3)]
+    Tap(#[n(0)] Tap),
+    /// A solo state.
+    #[n(4)]
+    Solo(#[n(0)] Solo),
+}
+
+/// The values that a parameter accepts.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ValueSpec {
+    /// A number in `range`. `whole` numbers only for FX toggles and
+    /// choices. Only a number that is not `whole` can ramp.
+    Number {
+        /// The accepted range. Its start may be `-inf`.
+        range: RangeInclusive<f32>,
+        /// True if only whole numbers are valid.
+        whole: bool,
+    },
+    /// A [`ParamValue::Switch`].
+    Switch,
+    /// A [`ParamValue::Source`].
+    Source,
+    /// A [`ParamValue::Tap`].
+    Tap,
+    /// A [`ParamValue::Solo`].
+    Solo,
+}
+
+impl ValueSpec {
+    const fn number(range: RangeInclusive<f32>) -> Self {
+        Self::Number {
+            range,
+            whole: false,
+        }
+    }
+
+    /// True if a set of this parameter may ramp.
+    pub const fn can_ramp(&self) -> bool {
+        matches!(self, Self::Number { whole: false, .. })
+    }
+
+    /// The values of an FX parameter, from its catalogue descriptor.
+    pub fn fx(desc: &ParamDesc) -> Self {
+        Self::Number {
+            range: desc.min..=desc.max,
+            whole: !matches!(desc.kind, ParamKind::Continuous),
+        }
+    }
+
+    /// True if the parameter accepts `value`.
+    pub fn accepts(&self, value: ParamValue) -> bool {
+        match (self, value) {
+            (Self::Number { range, whole }, ParamValue::Number(number)) => {
+                range.contains(&number) && (!whole || number.fract() == 0.0)
+            }
+            (Self::Switch, ParamValue::Switch(_))
+            | (Self::Source, ParamValue::Source(_))
+            | (Self::Tap, ParamValue::Tap(_))
+            | (Self::Solo, ParamValue::Solo(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// Checks `value` for the parameter `target`.
+    ///
+    /// # Errors
+    ///
+    /// [`ModelError::OutOfRange`] for a number that the parameter does not
+    /// accept, else [`ModelError::WrongValueKind`].
+    pub fn check(&self, target: ParamRef, value: ParamValue) -> Result<(), ModelError> {
+        match value {
+            _ if self.accepts(value) => Ok(()),
+            ParamValue::Number(number) if matches!(self, Self::Number { .. }) => {
+                Err(ModelError::OutOfRange {
+                    target,
+                    value: number,
+                })
+            }
+            _ => Err(ModelError::WrongValueKind(target)),
+        }
+    }
+}
+
+/// The largest ramp time, in milliseconds: 10 minutes.
+pub const MAX_RAMP_MS: u32 = 600_000;
+
+/// A ramp time in milliseconds, 0 to [`MAX_RAMP_MS`]. CDDL `ramp`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Ramp(u32);
+
+impl Ramp {
+    /// No ramp: the value jumps (after the kernel's own smoothing).
+    pub const ZERO: Self = Self(0);
+
+    /// A ramp of `ms` milliseconds, or `None` above [`MAX_RAMP_MS`].
+    pub const fn from_ms(ms: u32) -> Option<Self> {
+        if ms <= MAX_RAMP_MS {
+            Some(Self(ms))
+        } else {
+            None
+        }
+    }
+
+    /// The ramp time in milliseconds.
+    pub const fn ms(self) -> u32 {
+        self.0
+    }
+}
+
+impl<C> Encode<C> for Ramp {
+    fn encode<W: Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _: &mut C,
+    ) -> Result<(), encode::Error<W::Error>> {
+        e.u32(self.0)?.ok()
+    }
+}
+
+impl<'b, C> Decode<'b, C> for Ramp {
+    fn decode(d: &mut Decoder<'b>, _: &mut C) -> Result<Self, decode::Error> {
+        let position = d.position();
+        Self::from_ms(d.u32()?)
+            .ok_or_else(|| decode::Error::message("ramp is above the maximum").at(position))
+    }
+}
+
+/// A parameter set: one value, with an optional ramp. CDDL `param-set`.
+#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct ParamSet {
+    /// Key 0: the parameter.
+    #[n(0)]
+    pub target: ParamRef,
+    /// Key 1: the new value.
+    #[n(1)]
+    pub value: ParamValue,
+    /// Key 2: the ramp. Absent: the engine's default smoothing. Only a
+    /// number that is not whole may ramp.
+    #[n(2)]
+    pub ramp: Option<Ramp>,
+}
+
+/// A mutable place that holds one value.
+enum Slot<'a> {
+    Number(&'a mut f32),
+    Switch(&'a mut bool),
+    Source(&'a mut SourceSide),
+    Tap(&'a mut Tap),
+    Solo(&'a mut Solo),
+}
+
+impl Show {
+    /// The current value of `target` and the values that it accepts.
+    ///
+    /// # Errors
+    ///
+    /// [`ModelError::NotFound`] when the object does not exist, and
+    /// [`ModelError::NoSuchParam`] when the object has no such parameter.
+    pub fn param(&self, target: &ParamRef) -> Result<(ParamValue, ValueSpec), ModelError> {
+        use ParamValue::{Number, Switch};
+        let no_param = || ModelError::NoSuchParam(*target);
+        Ok(match *target {
+            ParamRef::Channel(id, param) => {
+                let ch = self.channel(id)?;
+                match param {
+                    ChannelParam::Source => (ParamValue::Source(ch.source), ValueSpec::Source),
+                    ChannelParam::Trim => (Number(ch.trim_db), ValueSpec::number(range::TRIM_DB)),
+                    ChannelParam::InvertLeft => (Switch(ch.invert[0]), ValueSpec::Switch),
+                    ChannelParam::InvertRight if ch.width == Width::Stereo => {
+                        (Switch(ch.invert[1]), ValueSpec::Switch)
+                    }
+                    ChannelParam::InvertRight => return Err(no_param()),
+                    ChannelParam::Align => {
+                        (Number(ch.align_ms), ValueSpec::number(range::ALIGN_MS))
+                    }
+                    ChannelParam::Mute => (Switch(ch.mute), ValueSpec::Switch),
+                    ChannelParam::Fader => {
+                        (Number(ch.fader_db), ValueSpec::number(range::FADER_DB))
+                    }
+                    ChannelParam::Pan => (Number(ch.pan), ValueSpec::number(range::PAN)),
+                }
+            }
+            ParamRef::Bus(id, param) => {
+                let bus = self.bus(id)?;
+                match param {
+                    BusParam::Mute => (Switch(bus.mute), ValueSpec::Switch),
+                    BusParam::Fader => (Number(bus.fader_db), ValueSpec::number(range::FADER_DB)),
+                    BusParam::Pan => (Number(bus.pan), ValueSpec::number(range::PAN)),
+                }
+            }
+            ParamRef::Send { from, to, param } => {
+                let send = self
+                    .strip(from)?
+                    .sends()
+                    .iter()
+                    .find(|send| send.bus == to)
+                    .ok_or(ModelError::NoSuchSend { from, to })?;
+                match param {
+                    SendParam::Level => (Number(send.level_db), ValueSpec::number(range::SEND_DB)),
+                    SendParam::Pan => (Number(send.pan), ValueSpec::number(range::PAN)),
+                    SendParam::Tap => (ParamValue::Tap(send.tap), ValueSpec::Tap),
+                    SendParam::On => (Switch(send.on), ValueSpec::Switch),
+                }
+            }
+            ParamRef::Fx(id, param) => {
+                let fx = self.fx(id)?;
+                let desc = fx
+                    .kind
+                    .params()
+                    .iter()
+                    .find(|desc| desc.id == param)
+                    .ok_or_else(no_param)?;
+                (Number(fx.params.value(desc)), ValueSpec::fx(desc))
+            }
+            ParamRef::FxBypass(id) => (Switch(self.fx(id)?.bypass), ValueSpec::Switch),
+            ParamRef::Solo(strip) => {
+                let solo = match strip {
+                    StripRef::Channel(id) => self.channel(id)?.solo,
+                    StripRef::Bus(id) => self.bus(id)?.solo,
+                };
+                (ParamValue::Solo(solo), ValueSpec::Solo)
+            }
+            ParamRef::CueLevel => (Number(self.cue.level_db), ValueSpec::number(range::CUE_DB)),
+        })
+    }
+
+    /// Applies parameter sets in order. Either all apply or none: the show
+    /// is unchanged on error.
+    ///
+    /// # Errors
+    ///
+    /// The error of the first set that [`Show::check_set`] rejects.
+    pub fn apply_sets(&mut self, sets: &[ParamSet]) -> Result<(), ModelError> {
+        sets.iter().try_for_each(|set| self.check_set(set))?;
+        for set in sets {
+            self.write(&set.target, set.value);
+        }
+        Ok(())
+    }
+
+    /// Checks one parameter set against this show: the target exists, the
+    /// value has the right kind and range, and only a continuous number has
+    /// a ramp.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Show::param`] and [`ValueSpec::check`], and
+    /// [`ModelError::RampNotAllowed`].
+    pub fn check_set(&self, set: &ParamSet) -> Result<(), ModelError> {
+        let (_, spec) = self.param(&set.target)?;
+        spec.check(set.target, set.value)?;
+        if set.ramp.is_some() && !spec.can_ramp() {
+            return Err(ModelError::RampNotAllowed(set.target));
+        }
+        Ok(())
+    }
+
+    /// Every parameter of `strip` in a fixed order: base parameters, sends,
+    /// then the FX in insert order (bypass, then catalogue parameters),
+    /// then solo. Empty if the strip does not exist.
+    pub fn strip_params(&self, strip: StripRef) -> Vec<ParamRef> {
+        let mut params = Vec::new();
+        let Ok(view) = self.strip(strip) else {
+            return params;
+        };
+        match strip {
+            StripRef::Channel(id) => {
+                let mut base = vec![
+                    ChannelParam::Source,
+                    ChannelParam::Trim,
+                    ChannelParam::InvertLeft,
+                ];
+                if view.width() == Width::Stereo {
+                    base.push(ChannelParam::InvertRight);
+                }
+                base.extend([
+                    ChannelParam::Align,
+                    ChannelParam::Mute,
+                    ChannelParam::Fader,
+                    ChannelParam::Pan,
+                ]);
+                params.extend(base.into_iter().map(|p| ParamRef::Channel(id, p)));
+            }
+            StripRef::Bus(id) => params.extend(
+                [BusParam::Mute, BusParam::Fader, BusParam::Pan].map(|p| ParamRef::Bus(id, p)),
+            ),
+        }
+        for send in view.sends() {
+            params.extend(
+                [
+                    SendParam::Level,
+                    SendParam::Pan,
+                    SendParam::Tap,
+                    SendParam::On,
+                ]
+                .map(|param| ParamRef::Send {
+                    from: strip,
+                    to: send.bus,
+                    param,
+                }),
+            );
+        }
+        for fx in view.inserts().iter().flatten() {
+            params.push(ParamRef::FxBypass(*fx));
+            if let Ok(instance) = self.fx(*fx) {
+                params.extend(
+                    instance
+                        .kind
+                        .params()
+                        .iter()
+                        .map(|desc| ParamRef::Fx(*fx, desc.id)),
+                );
+            }
+        }
+        params.push(ParamRef::Solo(strip));
+        params
+    }
+
+    /// The strip that holds the parameter `target`, or `None` for the cue
+    /// level and for an FX instance that no strip holds.
+    pub fn owner(&self, target: &ParamRef) -> Option<StripRef> {
+        match *target {
+            ParamRef::Channel(id, _) => Some(StripRef::Channel(id)),
+            ParamRef::Bus(id, _) => Some(StripRef::Bus(id)),
+            ParamRef::Send { from, .. } | ParamRef::Solo(from) => Some(from),
+            ParamRef::Fx(fx, _) | ParamRef::FxBypass(fx) => self.fx_owner(fx),
+            ParamRef::CueLevel => None,
+        }
+    }
+
+    /// Writes a checked value. A value of the wrong kind is ignored;
+    /// [`Show::check_set`] rules that out.
+    fn write(&mut self, target: &ParamRef, value: ParamValue) {
+        match (self.slot(target), value) {
+            (Some(Slot::Number(slot)), ParamValue::Number(v)) => *slot = v,
+            (Some(Slot::Switch(slot)), ParamValue::Switch(v)) => *slot = v,
+            (Some(Slot::Source(slot)), ParamValue::Source(v)) => *slot = v,
+            (Some(Slot::Tap(slot)), ParamValue::Tap(v)) => *slot = v,
+            (Some(Slot::Solo(slot)), ParamValue::Solo(v)) => *slot = v,
+            _ => {}
+        }
+    }
+
+    /// The place that holds `target`, if it exists.
+    fn slot(&mut self, target: &ParamRef) -> Option<Slot<'_>> {
+        Some(match *target {
+            ParamRef::Channel(id, param) => {
+                let ch = self.channels.iter_mut().find(|ch| ch.id == id)?;
+                match param {
+                    ChannelParam::Source => Slot::Source(&mut ch.source),
+                    ChannelParam::Trim => Slot::Number(&mut ch.trim_db),
+                    ChannelParam::InvertLeft => Slot::Switch(&mut ch.invert[0]),
+                    ChannelParam::InvertRight => Slot::Switch(&mut ch.invert[1]),
+                    ChannelParam::Align => Slot::Number(&mut ch.align_ms),
+                    ChannelParam::Mute => Slot::Switch(&mut ch.mute),
+                    ChannelParam::Fader => Slot::Number(&mut ch.fader_db),
+                    ChannelParam::Pan => Slot::Number(&mut ch.pan),
+                }
+            }
+            ParamRef::Bus(id, param) => {
+                let bus = self.buses.iter_mut().find(|bus| bus.id == id)?;
+                match param {
+                    BusParam::Mute => Slot::Switch(&mut bus.mute),
+                    BusParam::Fader => Slot::Number(&mut bus.fader_db),
+                    BusParam::Pan => Slot::Number(&mut bus.pan),
+                }
+            }
+            ParamRef::Send { from, to, param } => {
+                let send = self
+                    .strip_mut(from)?
+                    .sends_mut()
+                    .iter_mut()
+                    .find(|send| send.bus == to)?;
+                match param {
+                    SendParam::Level => Slot::Number(&mut send.level_db),
+                    SendParam::Pan => Slot::Number(&mut send.pan),
+                    SendParam::Tap => Slot::Tap(&mut send.tap),
+                    SendParam::On => Slot::Switch(&mut send.on),
+                }
+            }
+            ParamRef::Fx(id, param) => {
+                let fx = self.fx.iter_mut().find(|fx| fx.id == id)?;
+                let desc = fx.kind.params().iter().find(|desc| desc.id == param)?;
+                Slot::Number(fx.params.0.entry(param).or_insert(desc.default))
+            }
+            ParamRef::FxBypass(id) => {
+                Slot::Switch(&mut self.fx.iter_mut().find(|fx| fx.id == id)?.bypass)
+            }
+            ParamRef::Solo(StripRef::Channel(id)) => {
+                Slot::Solo(&mut self.channels.iter_mut().find(|ch| ch.id == id)?.solo)
+            }
+            ParamRef::Solo(StripRef::Bus(id)) => {
+                Slot::Solo(&mut self.buses.iter_mut().find(|bus| bus.id == id)?.solo)
+            }
+            ParamRef::CueLevel => Slot::Number(&mut self.cue.level_db),
+        })
+    }
+}

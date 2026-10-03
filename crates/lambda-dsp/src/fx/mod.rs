@@ -1,0 +1,149 @@
+//! FX kernels and [`Fx`], the instance type that the engine stores.
+//!
+//! Each kernel module owns its kernel types and their parameter lists. The
+//! table in this file maps each [`FxKind`] to its kernel type.
+
+pub mod deesser;
+pub mod delay;
+pub mod dynamics;
+pub mod eq;
+pub mod reverb;
+pub mod saturation;
+
+use crate::{FxKind, Kernel, KernelConfig, ParamDesc, ParamId, SampleRate};
+
+/// One FX instance of any kind.
+///
+/// Create it on the control thread; call the other methods on a DSP worker.
+/// The real-time rules of [`Kernel`] apply. Dropping an `Fx` frees memory,
+/// so the engine drops it on the control thread.
+#[derive(Debug)]
+pub struct Fx {
+    config: KernelConfig,
+    state: State,
+}
+
+/// Builds `State`, `Fx` dispatch and the per-kind lookups from one table.
+macro_rules! kernels {
+    ($($kind:ident => $ty:ty),+ $(,)?) => {
+        #[derive(Debug)]
+        #[allow(
+            clippy::large_enum_variant,
+            reason = "instances live in plan storage made before the first \
+                      block; a box per instance would add a pointer chase"
+        )]
+        enum State {
+            $($kind($ty)),+
+        }
+
+        impl FxKind {
+            /// The parameter descriptors of this kind.
+            pub fn params(self) -> &'static [ParamDesc] {
+                match self {
+                    $(Self::$kind => <$ty as Kernel>::PARAMS),+
+                }
+            }
+
+            /// The latency of this kind at `rate`, in frames.
+            pub fn latency(self, rate: SampleRate) -> u32 {
+                match self {
+                    $(Self::$kind => <$ty as Kernel>::latency(rate)),+
+                }
+            }
+        }
+
+        impl Fx {
+            /// Makes an instance of `kind` with default parameters. Allocates.
+            pub fn new(kind: FxKind, config: &KernelConfig) -> Self {
+                let state = match kind {
+                    $(FxKind::$kind => State::$kind(<$ty as Kernel>::new(config))),+
+                };
+                Self { config: *config, state }
+            }
+
+            /// The kind of this instance.
+            pub fn kind(&self) -> FxKind {
+                match self.state {
+                    $(State::$kind(_) => FxKind::$kind),+
+                }
+            }
+
+            /// Sets a parameter target. See [`Kernel::set_param`].
+            pub fn set_param(&mut self, id: ParamId, value: f32) {
+                match &mut self.state {
+                    $(State::$kind(k) => k.set_param(id, value)),+
+                }
+            }
+
+            /// Processes one block in place. See [`Kernel::process`].
+            pub fn process(&mut self, channels: &mut [&mut [f32]]) {
+                debug_assert!(
+                    channels.len() == self.config.width().channels()
+                        && channels.iter().all(|ch| {
+                            (1..=self.config.max_frames()).contains(&ch.len())
+                                && ch.len() == channels[0].len()
+                        }),
+                    "a block has `width` channels of 1..=max_frames frames each"
+                );
+                match &mut self.state {
+                    $(State::$kind(k) => k.process(channels)),+
+                }
+            }
+
+            /// Clears signal state. See [`Kernel::reset`].
+            pub fn reset(&mut self) {
+                match &mut self.state {
+                    $(State::$kind(k) => k.reset()),+
+                }
+            }
+
+            /// The gain reduction of the last block, in positive dB.
+            pub fn gain_reduction_db(&self) -> f32 {
+                match &self.state {
+                    $(State::$kind(k) => k.gain_reduction_db()),+
+                }
+            }
+        }
+    };
+}
+
+kernels! {
+    EqBand => eq::EqBand,
+    HpLp => eq::HpLp,
+    Eq4 => eq::Eq4,
+    Eq8 => eq::Eq8,
+    Compressor => dynamics::Compressor,
+    Gate => dynamics::Gate,
+    Expander => dynamics::Expander,
+    DeEsser => deesser::DeEsser,
+    ToneSaturation => saturation::ToneSaturation,
+    Reverb => reverb::Reverb,
+    Delay => delay::Delay,
+}
+
+impl Fx {
+    /// The latency that this instance adds, in frames.
+    pub fn latency(&self) -> u32 {
+        self.kind().latency(self.config.rate())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MAX_BLOCK_FRAMES, Width};
+
+    /// The dispatch table maps every kind to the kernel of that kind.
+    #[test]
+    fn every_kind_creates_its_own_kernel() {
+        for kind in FxKind::ALL {
+            for rate in SampleRate::ALL {
+                let config =
+                    KernelConfig::new(rate, Width::Stereo, MAX_BLOCK_FRAMES).expect("valid config");
+                let fx = Fx::new(kind, &config);
+                assert_eq!(fx.kind(), kind);
+                assert_eq!(fx.latency(), kind.latency(rate));
+            }
+        }
+    }
+}

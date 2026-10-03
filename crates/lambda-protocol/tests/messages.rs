@@ -1,0 +1,579 @@
+//! Protocol tests: every message round-trips through deterministic CBOR and
+//! matches `spec/protocol.cddl`.
+
+#![allow(
+    clippy::too_many_lines,
+    reason = "the message lists cover every variant"
+)]
+
+#[path = "../../lambda-model/tests/support/deterministic.rs"]
+mod deterministic;
+#[path = "../../lambda-model/tests/support/example.rs"]
+#[allow(dead_code, reason = "the model tests use the other items")]
+mod example;
+
+use lambda_model::cbor::{self, CborError};
+use lambda_model::{
+    BusProfile, Change, ChannelParam, Colour, Edit, FxKind, InsertCount, InsertSlot, IoChannel,
+    ModelError, ObjectRef, ParamId, ParamRef, ParamSet, ParamValue, Ramp, RecallScope, SampleRate,
+    ShowId, SourceSide, StripRef,
+};
+use lambda_protocol::{
+    Accepted, Backend, BackendKind, Budget, BudgetBasis, Capabilities, Chunk, ClientHello,
+    ClientMessage, ClientToken, Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind,
+    EngineMessage, Failure, FxReduction, FxSupport, Limit, MeterFrame, PROTOCOL_VERSION,
+    ProtocolVersion, Reason, Refusal, RefusalReason, Rejected, Request, RequestId, Response,
+    Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StripMeters, Subscribe,
+    Subscribed, Telemetry, Transaction, TunnelCounters,
+};
+use minicbor::{Decode, Encode};
+use uuid::Uuid;
+
+use deterministic::assert_deterministic;
+use example::{COMP, KICK, MAIN, VERSE, VOCAL, VOX, example_show};
+
+const SCHEMA: &str = include_str!("../../../spec/protocol.cddl");
+const RUN: RunId = RunId(Uuid::from_u128(0xf));
+
+fn client_messages() -> Vec<ClientMessage> {
+    let request = |n, request| ClientMessage::Request(RequestId(n), request);
+    let fader = ParamSet {
+        target: ParamRef::Channel(VOX, ChannelParam::Fader),
+        value: ParamValue::Number(f32::NEG_INFINITY),
+        ramp: Ramp::from_ms(250),
+    };
+    vec![
+        ClientMessage::Hello(ClientHello {
+            version: PROTOCOL_VERSION,
+            token: Some(ClientToken([7; 32])),
+        }),
+        ClientMessage::Hello(ClientHello {
+            version: PROTOCOL_VERSION,
+            token: None,
+        }),
+        request(
+            1,
+            Request::Subscribe(Subscribe {
+                state: StateMode::Since {
+                    run: RUN,
+                    revision: Revision(41),
+                },
+                meters: vec![StripRef::Channel(KICK), StripRef::Bus(MAIN)],
+                telemetry: true,
+            }),
+        ),
+        request(
+            2,
+            Request::Subscribe(Subscribe {
+                state: StateMode::Snapshot,
+                meters: vec![],
+                telemetry: false,
+            }),
+        ),
+        request(
+            3,
+            Request::Subscribe(Subscribe {
+                state: StateMode::Off,
+                meters: vec![],
+                telemetry: false,
+            }),
+        ),
+        request(
+            4,
+            Request::Transaction(Transaction {
+                base: Revision(42),
+                edits: vec![
+                    Edit::RemoveFx(COMP),
+                    Edit::SetBusProfile {
+                        bus: MAIN,
+                        profile: BusProfile::In128,
+                    },
+                ],
+            }),
+        ),
+        request(5, Request::Set(vec![fader])),
+        request(6, Request::Show(ShowRequest::List)),
+        request(
+            7,
+            Request::Show(ShowRequest::Load(ShowId(Uuid::from_u128(9)))),
+        ),
+        request(8, Request::Show(ShowRequest::Save)),
+        request(
+            9,
+            Request::Show(ShowRequest::Upload(Chunk {
+                offset: 0,
+                total: 3,
+                data: vec![1, 2, 3],
+            })),
+        ),
+        request(
+            10,
+            Request::Show(ShowRequest::Download {
+                show: ShowId(Uuid::from_u128(9)),
+                offset: 65_536,
+            }),
+        ),
+        request(
+            11,
+            Request::Scene(SceneRequest::Store {
+                id: VERSE,
+                number: 2,
+                name: "Chorus".into(),
+                ramp: Ramp::ZERO,
+                scope: RecallScope::everything(),
+            }),
+        ),
+        request(12, Request::Scene(SceneRequest::Update(VERSE))),
+        request(13, Request::Scene(SceneRequest::Recall(VERSE))),
+        request(
+            14,
+            Request::Scene(SceneRequest::Scope {
+                scene: VERSE,
+                scope: RecallScope::default(),
+            }),
+        ),
+        request(
+            15,
+            Request::Scene(SceneRequest::Safes(RecallScope::everything())),
+        ),
+    ]
+}
+
+fn engine_messages() -> Vec<EngineMessage> {
+    let response = |n, response| EngineMessage::Response(RequestId(n), Box::new(response));
+    let load = DspLoad {
+        used_ns: 412_000,
+        budget_ns: 466_666,
+    };
+    let edits = example_show()
+        .templates
+        .first()
+        .map(|t| Edit::PutTemplate(t.clone()))
+        .into_iter()
+        .collect();
+    vec![
+        EngineMessage::Hello(EngineHello {
+            version: PROTOCOL_VERSION,
+            engine: EngineId(Uuid::from_u128(0xe)),
+            run: RUN,
+        }),
+        EngineMessage::Refused(Refusal {
+            version: PROTOCOL_VERSION,
+            reason: RefusalReason::UnsupportedVersion,
+        }),
+        EngineMessage::Capabilities(Box::new(Capabilities {
+            kind: EngineKind::Pc,
+            rates: SampleRate::ALL.to_vec(),
+            block_frames: 64,
+            latency: 64,
+            backends: vec![Backend {
+                kind: BackendKind::Jack,
+                name: "default".into(),
+                inputs: 64,
+                outputs: 64,
+            }],
+            fx: FxKind::ALL
+                .into_iter()
+                .map(|kind| FxSupport { kind, schema: 1 })
+                .collect(),
+            insert_counts: InsertCount::ALL.to_vec(),
+            bus_profiles: BusProfile::ALL.to_vec(),
+            workers: 7,
+            budget: Budget {
+                basis: BudgetBasis::Measured,
+                load,
+            },
+        })),
+        response(1, Response::Done),
+        response(2, Response::Committed(Revision(43))),
+        response(
+            3,
+            Response::Accepted(Accepted {
+                revision: Revision(44),
+                load,
+                latency: 70,
+            }),
+        ),
+        response(
+            4,
+            Response::Rejected(Rejected {
+                revision: Revision(44),
+                reasons: vec![Reason {
+                    limit: Limit::DspBudget,
+                    needed: 520_000,
+                    available: 466_666,
+                    objects: vec![ObjectRef::Fx(COMP), ObjectRef::Channel(KICK)],
+                }],
+            }),
+        ),
+        response(
+            5,
+            Response::Invalid {
+                revision: Revision(44),
+                error: ModelError::OutOfRange {
+                    target: ParamRef::Channel(KICK, ChannelParam::Trim),
+                    value: 30.0,
+                },
+            },
+        ),
+        response(6, Response::Stale(Revision(44))),
+        response(
+            7,
+            Response::Subscribed(Subscribed {
+                revision: Revision(44),
+                snapshot: Some(Box::new(example_show())),
+            }),
+        ),
+        response(
+            8,
+            Response::Subscribed(Subscribed {
+                revision: Revision(44),
+                snapshot: None,
+            }),
+        ),
+        response(
+            9,
+            Response::ShowList(vec![ShowEntry {
+                id: ShowId(Uuid::from_u128(1)),
+                name: "Example".into(),
+            }]),
+        ),
+        response(
+            10,
+            Response::ShowChunk(Chunk {
+                offset: 0,
+                total: 0,
+                data: vec![],
+            }),
+        ),
+        response(11, Response::Failed(Failure::ShowNotFound)),
+        EngineMessage::Delta(Delta {
+            revision: Revision(45),
+            change: Change::Edits(edits),
+        }),
+        EngineMessage::Delta(Delta {
+            revision: Revision(46),
+            change: Change::Sets(vec![ParamSet {
+                target: ParamRef::FxBypass(COMP),
+                value: ParamValue::Switch(true),
+                ramp: None,
+            }]),
+        }),
+        EngineMessage::Delta(Delta {
+            revision: Revision(47),
+            change: Change::Show(Box::new(example_show())),
+        }),
+        EngineMessage::Meters(MeterFrame {
+            strips: vec![StripMeters {
+                strip: StripRef::Channel(KICK),
+                input: vec![-12.5],
+                pre_fader: vec![-9.0],
+                post_fader: vec![f32::NEG_INFINITY],
+                reduction: vec![FxReduction { fx: COMP, db: 3.2 }],
+            }],
+        }),
+        EngineMessage::Telemetry(Telemetry {
+            block: DspTime {
+                mean_ns: 200_000,
+                max_ns: 390_000,
+            },
+            workers: vec![DspTime {
+                mean_ns: 180_000,
+                max_ns: 300_000,
+            }],
+            deadline_misses: 0,
+            underruns: 2,
+            tunnel: Some(TunnelCounters { late: 1, lost: 0 }),
+        }),
+    ]
+}
+
+fn all_edits() -> Vec<Edit> {
+    let show = example_show();
+    let strip = StripRef::Channel(KICK);
+    let slot = InsertSlot { strip, index: 3 };
+    vec![
+        Edit::AddChannel {
+            channel: show.channels[0].clone(),
+            at: 0,
+        },
+        Edit::RemoveChannel(KICK),
+        Edit::MoveChannel {
+            channel: KICK,
+            to: 2,
+        },
+        Edit::AddBus {
+            bus: show.buses[0].clone(),
+            at: 0,
+        },
+        Edit::RemoveBus(MAIN),
+        Edit::MoveBus { bus: MAIN, to: 2 },
+        Edit::RenameStrip {
+            strip,
+            name: "Kick drum".into(),
+        },
+        Edit::SetColour {
+            strip,
+            colour: Colour {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56,
+            },
+        },
+        Edit::RenameShow("New name".into()),
+        Edit::CreateFx {
+            fx: show.fx[0].clone(),
+            slot,
+        },
+        Edit::RemoveFx(COMP),
+        Edit::MoveFx { fx: COMP, slot },
+        Edit::AddSend {
+            from: strip,
+            send: show.channels[0].sends[0],
+        },
+        Edit::RemoveSend {
+            from: strip,
+            to: MAIN,
+        },
+        Edit::SetBusProfile {
+            bus: MAIN,
+            profile: BusProfile::In128,
+        },
+        Edit::PatchInput(show.patch.inputs[0]),
+        Edit::UnpatchInput {
+            channel: KICK,
+            side: SourceSide::B,
+        },
+        Edit::PatchOutput(show.patch.outputs[0]),
+        Edit::UnpatchOutput(IoChannel(0)),
+        Edit::SetCueSource(show.cue.idle),
+        Edit::SetRate(SampleRate::Hz48000),
+        Edit::SetClock(show.clock),
+        Edit::PutTemplate(show.templates[0].clone()),
+        Edit::RemoveTemplate(VOCAL),
+        Edit::PutScene(show.scenes[0].clone()),
+        Edit::RemoveScene(VERSE),
+        Edit::SetSafes(show.safes),
+        Edit::SetMidiMap(show.midi),
+        Edit::SetOsc(show.osc),
+    ]
+}
+
+fn all_model_errors() -> Vec<ModelError> {
+    let strip = StripRef::Channel(KICK);
+    let object = ObjectRef::Channel(KICK);
+    let target = ParamRef::Channel(KICK, ChannelParam::Mute);
+    let slot = InsertSlot { strip, index: 4 };
+    vec![
+        ModelError::DuplicateId(object),
+        ModelError::NotFound(object),
+        ModelError::Dangling {
+            from: object,
+            to: ObjectRef::Bus(MAIN),
+        },
+        ModelError::InsertCount { strip, count: 5 },
+        ModelError::NoSuchSlot(slot),
+        ModelError::SlotOccupied(slot),
+        ModelError::FxPlacedTwice(COMP),
+        ModelError::FxUnplaced(COMP),
+        ModelError::WidthMismatch { fx: COMP, strip },
+        ModelError::NoSuchParam(ParamRef::Fx(COMP, ParamId(999))),
+        ModelError::WrongValueKind(target),
+        ModelError::OutOfRange {
+            target: ParamRef::Channel(KICK, ChannelParam::Trim),
+            value: 30.0,
+        },
+        ModelError::RampNotAllowed(target),
+        ModelError::NotSceneParam {
+            scene: VERSE,
+            target: ParamRef::Solo(strip),
+        },
+        ModelError::TemplateParam {
+            template: VOCAL,
+            position: 0,
+            param: 999,
+        },
+        ModelError::TemplateTooLong {
+            template: VOCAL,
+            positions: 9,
+        },
+        ModelError::BusCycle(vec![MAIN]),
+        ModelError::BusFanIn {
+            bus: MAIN,
+            needed: 33,
+            available: 32,
+        },
+        ModelError::DuplicateSend {
+            from: strip,
+            to: MAIN,
+        },
+        ModelError::DuplicateInputPatch {
+            channel: KICK,
+            side: SourceSide::A,
+        },
+        ModelError::OutputConflict(IoChannel(1)),
+        ModelError::IoChannelRange(IoChannel(u16::MAX)),
+        ModelError::DuplicateSceneNumber {
+            scene: VERSE,
+            number: 1,
+        },
+        ModelError::MidiTarget(target),
+        ModelError::Position { index: 3, len: 2 },
+        ModelError::NoSuchSend {
+            from: strip,
+            to: MAIN,
+        },
+        ModelError::DuplicateSetting {
+            scene: VERSE,
+            target,
+        },
+    ]
+}
+
+/// Encodes `value`, checks the encoding, and checks that it decodes to an
+/// equal value that encodes to the same bytes.
+fn round_trip<T>(value: &T)
+where
+    T: Encode<()> + for<'b> Decode<'b, ()> + PartialEq + std::fmt::Debug,
+{
+    let bytes = cbor::encode(value);
+    assert_deterministic(&bytes);
+    let back: T = cbor::decode(&bytes).unwrap();
+    assert_eq!(&back, value);
+    assert_eq!(cbor::encode(&back), bytes);
+}
+
+/// Checks that `bytes` matches `rule` of the schema.
+fn assert_matches_schema(rule: &str, bytes: &[u8], what: &str) {
+    let schema = format!("root = {rule}\n{SCHEMA}");
+    if let Err(error) = cddl::validate_cbor_from_slice(&schema, bytes, None) {
+        panic!("{what} does not match `{rule}` of spec/protocol.cddl: {error}");
+    }
+}
+
+#[test]
+fn every_message_round_trips_and_matches_the_schema() {
+    // One validation per direction: the schema parse is slow.
+    let clients = client_messages();
+    for message in &clients {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* client-message]",
+        &cbor::encode(&clients),
+        "client messages",
+    );
+    let engines = engine_messages();
+    for message in &engines {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* engine-message]",
+        &cbor::encode(&engines),
+        "engine messages",
+    );
+    let edits = all_edits();
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "all edit variants");
+    let errors = all_model_errors();
+    for error in &errors {
+        round_trip(error);
+    }
+    assert_matches_schema(
+        "[* model-error]",
+        &cbor::encode(&errors),
+        "all model error variants",
+    );
+}
+
+#[test]
+fn example_show_matches_the_schema() {
+    let bytes = cbor::encode(&example_show());
+    assert_matches_schema("lambda", &bytes, "the example show");
+    assert_matches_schema("show", &bytes, "the example show");
+}
+
+/// The schema is not a catch-all: it rejects a message that breaks it.
+#[test]
+fn schema_rejects_a_bad_message() {
+    // A Committed response whose revision is a text string.
+    let bad = [0x83, 0x03, 0x01, 0x82, 0x01, 0x61, 0x78];
+    assert!(cddl::validate_cbor_from_slice(SCHEMA, &bad, None).is_err());
+}
+
+#[test]
+fn minor_extensions_preserve_known_messages() {
+    // A future optional map key does not change a known hello.
+    let hello = ClientHello {
+        version: PROTOCOL_VERSION,
+        token: None,
+    };
+    let mut encoded = minicbor::Encoder::new(Vec::new());
+    encoded
+        .map(2)
+        .unwrap()
+        .u8(0)
+        .unwrap()
+        .encode(hello.version)
+        .unwrap()
+        .u8(99)
+        .unwrap()
+        .str("future key")
+        .unwrap();
+    assert_eq!(
+        cbor::decode::<ClientHello>(encoded.writer()).unwrap(),
+        hello
+    );
+    // A new top-level message variant can be dropped as UnknownValue.
+    let unknown = [0x81, 0x18, 0x63];
+    assert_eq!(
+        cbor::decode::<EngineMessage>(&unknown),
+        Err(CborError::UnknownValue)
+    );
+}
+
+#[test]
+fn major_version_decides_compatibility() {
+    let next_minor = ProtocolVersion {
+        minor: PROTOCOL_VERSION.minor + 1,
+        ..PROTOCOL_VERSION
+    };
+    let next_major = ProtocolVersion {
+        major: PROTOCOL_VERSION.major + 1,
+        minor: 0,
+    };
+    assert!(PROTOCOL_VERSION.is_compatible(next_minor));
+    assert!(!PROTOCOL_VERSION.is_compatible(next_major));
+}
+
+#[test]
+fn decoding_rejects_schema_breaks() {
+    // A rejection must have a reason.
+    let empty = cbor::encode(&Rejected {
+        revision: Revision(1),
+        reasons: vec![],
+    });
+    assert_eq!(cbor::decode::<Rejected>(&empty), Err(CborError::Malformed));
+    // A run ID is exactly 16 bytes.
+    let mut short_run = cbor::encode(&RUN);
+    assert_eq!(short_run[0], 0x50);
+    short_run[0] = 0x4f;
+    short_run.pop();
+    assert_eq!(cbor::decode::<RunId>(&short_run), Err(CborError::Malformed));
+    // An unknown limit code is an unknown value, not a schema fault.
+    let mut reason = cbor::encode(&Reason {
+        limit: Limit::Rate,
+        needed: 1,
+        available: 0,
+        objects: vec![],
+    });
+    // {0: 5, ...}: the limit follows the map head and key 0.
+    assert_eq!(reason[..3], [0xa4, 0x00, 0x05]);
+    reason[2] = 0x17;
+    assert_eq!(
+        cbor::decode::<Reason>(&reason),
+        Err(CborError::UnknownValue)
+    );
+}

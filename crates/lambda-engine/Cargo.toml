@@ -8,6 +8,12 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+atomic_refcell = "0.1"
+audio_thread_priority = { version = "0.38", default-features = false }
+thiserror.workspace = true
+
+[dev-dependencies]
+assert_no_alloc = "1.1"
 
 [lints]
 workspace = true

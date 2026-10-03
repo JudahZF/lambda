@@ -8,6 +8,13 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+lambda-model.workspace = true
+minicbor.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+# Validates encoded examples against spec/protocol.cddl.
+cddl = "0.10"
 
 [lints]
 workspace = true

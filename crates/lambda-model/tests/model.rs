@@ -1,0 +1,811 @@
+//! Show model tests: encoding, validation, edits, scenes and templates.
+
+#![allow(clippy::float_cmp, reason = "the tests check exact stored values")]
+#![allow(clippy::too_many_lines, reason = "table-driven tests list many cases")]
+
+#[path = "support/deterministic.rs"]
+mod deterministic;
+#[path = "support/example.rs"]
+mod example;
+
+use lambda_model::cbor::{self, CborError};
+use lambda_model::{
+    Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId, ChannelParam,
+    ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertCount, InsertSlot,
+    IoChannel, LoadError, MidiAction, ModelError, ObjectRef, OutputPatch, OutputSource, ParamGroup,
+    ParamId, ParamKind, ParamRef, ParamSet, ParamValue, Ramp, RecallScope, SampleRate, SceneId,
+    ScopeRule, SendParam, Setting, Show, ShowId, Solo, SourceSide, StripRef, StripSet, Tap,
+    TemplateFx, Width, load_show,
+};
+use uuid::Uuid;
+
+use deterministic::assert_deterministic;
+use example::*;
+
+#[test]
+fn example_show_is_valid_and_round_trips_byte_exact() {
+    let show = example_show();
+    show.validate().unwrap();
+    let bytes = cbor::encode(&show);
+    assert_deterministic(&bytes);
+    let back = load_show(&bytes).unwrap();
+    assert_eq!(back, show);
+    assert_eq!(cbor::encode(&back), bytes);
+}
+
+#[test]
+fn load_rejects_unknown_format_and_rate() {
+    let mut bytes = cbor::encode(&example_show());
+    // The document starts with map(15), key 0, then the format version 1.
+    assert_eq!(bytes[..3], [0xaf, 0x00, 0x01]);
+    bytes[2] = 0x02;
+    assert_eq!(load_show(&bytes), Err(LoadError::Format(2)));
+
+    let mut show = cbor::encode(&example_show());
+    // Key 3, then the rate 96 000 as uint32 (0x1a 0x00017700). 44 100 is
+    // 0x0000ac44.
+    let at = show
+        .windows(6)
+        .position(|w| w == [0x03, 0x1a, 0x00, 0x01, 0x77, 0x00])
+        .unwrap();
+    show[at + 2..at + 6].copy_from_slice(&44_100u32.to_be_bytes());
+    assert_eq!(
+        load_show(&show),
+        Err(LoadError::Cbor(CborError::UnknownValue))
+    );
+}
+
+/// A change that makes the example show invalid.
+type Mutation = Box<dyn Fn(&mut Show)>;
+
+/// Each invalid show fails validation with the error that names its fault.
+#[test]
+fn validation_names_each_fault() {
+    let comp = FxKind::Compressor.params()[0];
+    let mut cases: Vec<(&str, Mutation, ModelError)> = vec![
+        (
+            "duplicate ID",
+            Box::new(|s| s.buses[1].id = BusId(KICK.0)),
+            ModelError::DuplicateId(ObjectRef::Bus(BusId(KICK.0))),
+        ),
+        (
+            "send to a missing bus",
+            Box::new(|s| s.channels[0].sends[0].bus = BusId(Uuid::from_u128(0x99))),
+            ModelError::Dangling {
+                from: ObjectRef::Channel(KICK),
+                to: ObjectRef::Bus(BusId(Uuid::from_u128(0x99))),
+            },
+        ),
+        (
+            "channel insert count",
+            Box::new(|s| s.channels[0].inserts.push(None)),
+            ModelError::InsertCount {
+                strip: StripRef::Channel(KICK),
+                count: 5,
+            },
+        ),
+        (
+            "bus insert count",
+            Box::new(|s| s.buses[0].inserts.resize(8, None)),
+            ModelError::InsertCount {
+                strip: StripRef::Bus(MAIN),
+                count: 8,
+            },
+        ),
+        (
+            "FX width",
+            Box::new(|s| s.fx[0].width = Width::Stereo),
+            ModelError::WidthMismatch {
+                fx: HPF,
+                strip: StripRef::Channel(KICK),
+            },
+        ),
+        (
+            "FX in two positions",
+            Box::new(|s| s.channels[0].inserts[3] = Some(EQ)),
+            ModelError::FxPlacedTwice(EQ),
+        ),
+        (
+            "FX in no position",
+            Box::new(|s| s.channels[0].inserts[0] = None),
+            ModelError::FxUnplaced(HPF),
+        ),
+        (
+            "FX value above the catalogue range",
+            Box::new(move |s| {
+                s.fx[1].params.0.insert(comp.id, comp.max + 1.0);
+            }),
+            ModelError::OutOfRange {
+                target: ParamRef::Fx(COMP, comp.id),
+                value: comp.max + 1.0,
+            },
+        ),
+        (
+            "FX parameter not in the catalogue",
+            Box::new(|s| {
+                s.fx[1].params.0.insert(ParamId(999), 0.0);
+            }),
+            ModelError::NoSuchParam(ParamRef::Fx(COMP, ParamId(999))),
+        ),
+        (
+            "trim range",
+            Box::new(|s| s.channels[1].trim_db = 30.0),
+            ModelError::OutOfRange {
+                target: ParamRef::Channel(VOX, ChannelParam::Trim),
+                value: 30.0,
+            },
+        ),
+        (
+            "alignment range",
+            Box::new(|s| s.channels[1].align_ms = 10.5),
+            ModelError::OutOfRange {
+                target: ParamRef::Channel(VOX, ChannelParam::Align),
+                value: 10.5,
+            },
+        ),
+        (
+            "right polarity of a mono channel",
+            Box::new(|s| s.channels[0].invert[1] = true),
+            ModelError::NoSuchParam(ParamRef::Channel(KICK, ChannelParam::InvertRight)),
+        ),
+        (
+            "two sends to one bus",
+            Box::new(|s| s.channels[2].sends.push(BusSend::new(MAIN, Tap::PreFader))),
+            ModelError::DuplicateSend {
+                from: StripRef::Channel(KEYS),
+                to: MAIN,
+            },
+        ),
+        (
+            "bus sends to itself",
+            Box::new(|s| s.buses[1].sends.push(BusSend::new(MON, Tap::PostFader))),
+            ModelError::BusCycle(vec![MON]),
+        ),
+        (
+            "channel side patched twice",
+            Box::new(|s| s.patch.inputs.push(s.patch.inputs[0])),
+            ModelError::DuplicateInputPatch {
+                channel: KICK,
+                side: SourceSide::A,
+            },
+        ),
+        (
+            "two sources on one output",
+            Box::new(|s| {
+                s.patch.outputs.push(OutputPatch {
+                    source: OutputSource::Cue,
+                    output: IoChannel(1),
+                });
+            }),
+            ModelError::OutputConflict(IoChannel(1)),
+        ),
+        (
+            "stereo pair past the last channel",
+            Box::new(|s| s.patch.inputs[3].input = IoChannel(u16::MAX)),
+            ModelError::IoChannelRange(IoChannel(u16::MAX)),
+        ),
+        (
+            "cue source is a missing bus",
+            Box::new(|s| s.cue.idle = CueSource::Bus(BusId(Uuid::from_u128(0x98)))),
+            ModelError::NotFound(ObjectRef::Bus(BusId(Uuid::from_u128(0x98)))),
+        ),
+        (
+            "template parameter not in the catalogue",
+            Box::new(|s| {
+                let fx = s.templates[0].inserts[0].as_mut().unwrap();
+                fx.params.0.insert(ParamId(999), 0.0);
+            }),
+            ModelError::TemplateParam {
+                template: VOCAL,
+                position: 0,
+                param: 999,
+            },
+        ),
+        (
+            "template too long",
+            Box::new(|s| s.templates[0].inserts.resize(9, None)),
+            ModelError::TemplateTooLong {
+                template: VOCAL,
+                positions: 9,
+            },
+        ),
+        (
+            "two scenes with one number",
+            Box::new(|s| {
+                let mut copy = s.scenes[0].clone();
+                copy.id = SceneId(Uuid::from_u128(0x42));
+                s.scenes.push(copy);
+            }),
+            ModelError::DuplicateSceneNumber {
+                scene: SceneId(Uuid::from_u128(0x42)),
+                number: 1,
+            },
+        ),
+        (
+            "scene stores a parameter twice",
+            Box::new(|s| {
+                s.scenes[0].values.push(Setting {
+                    target: ParamRef::Channel(VOX, ChannelParam::Mute),
+                    value: ParamValue::Switch(true),
+                });
+            }),
+            ModelError::DuplicateSetting {
+                scene: VERSE,
+                target: ParamRef::Channel(VOX, ChannelParam::Mute),
+            },
+        ),
+        (
+            "scene stores a solo",
+            Box::new(|s| {
+                s.scenes[0].values.push(Setting {
+                    target: ParamRef::Solo(StripRef::Channel(KICK)),
+                    value: ParamValue::Solo(Solo::Off),
+                });
+            }),
+            ModelError::NotSceneParam {
+                scene: VERSE,
+                target: ParamRef::Solo(StripRef::Channel(KICK)),
+            },
+        ),
+        (
+            "scene scope names a missing strip",
+            Box::new(|s| {
+                s.scenes[0].scope = RecallScope(vec![ScopeRule {
+                    strips: StripSet::Only(vec![StripRef::Channel(ChannelId(Uuid::from_u128(
+                        0x97,
+                    )))]),
+                    groups: GroupSet::ALL,
+                }]);
+            }),
+            ModelError::Dangling {
+                from: ObjectRef::Scene(VERSE),
+                to: ObjectRef::Channel(ChannelId(Uuid::from_u128(0x97))),
+            },
+        ),
+        (
+            "MIDI sets a switch",
+            Box::new(|s| {
+                s.midi.0[0].action = MidiAction::SetParam {
+                    target: ParamRef::Channel(VOX, ChannelParam::Mute),
+                    min: 0.0,
+                    max: 1.0,
+                };
+            }),
+            ModelError::MidiTarget(ParamRef::Channel(VOX, ChannelParam::Mute)),
+        ),
+        (
+            "MIDI recalls a missing scene",
+            Box::new(|s| {
+                s.midi.0[2].action = MidiAction::RecallScene(SceneId(Uuid::from_u128(0x96)));
+            }),
+            ModelError::NotFound(ObjectRef::Scene(SceneId(Uuid::from_u128(0x96)))),
+        ),
+    ];
+    // A toggle or choice takes whole numbers only, if the catalogue has one.
+    let whole = FxKind::ALL.into_iter().find_map(|kind| {
+        let desc = kind
+            .params()
+            .iter()
+            .find(|desc| !matches!(desc.kind, ParamKind::Continuous))?;
+        Some((kind, *desc))
+    });
+    if let Some((kind, desc)) = whole {
+        cases.push((
+            "FX choice is not a whole number",
+            Box::new(move |s| {
+                let mut fx = FxInstance::new(FxId(Uuid::from_u128(0x35)), kind, Width::Mono);
+                fx.params.0.insert(desc.id, desc.min + 0.5);
+                s.channels[0].inserts[2] = Some(fx.id);
+                s.fx.push(fx);
+            }),
+            ModelError::OutOfRange {
+                target: ParamRef::Fx(FxId(Uuid::from_u128(0x35)), desc.id),
+                value: desc.min + 0.5,
+            },
+        ));
+    }
+    for (name, mutate, expected) in cases {
+        let mut show = example_show();
+        mutate(&mut show);
+        assert_eq!(show.validate(), Err(expected), "{name}");
+    }
+}
+
+#[test]
+fn bus_cycles_are_found_and_fan_in_is_not_a_cycle() {
+    let mut show = example_show();
+    // MON -> VERB -> MAIN is a chain; MAIN -> MON closes a cycle.
+    show.buses[1].sends.push(BusSend::new(VERB, Tap::PostFader));
+    show.validate().unwrap();
+    show.buses[0].sends.push(BusSend::new(MON, Tap::PostFader));
+    assert_eq!(
+        show.validate(),
+        Err(ModelError::BusCycle(vec![MAIN, MON, VERB]))
+    );
+}
+
+/// The profile counts mono connections: a stereo source counts 2.
+#[test]
+fn bus_fan_in_counts_stereo_sources_twice() {
+    let mut show = Show::new(
+        ShowId(Uuid::from_u128(1)),
+        "Fan-in",
+        SampleRate::Hz48000,
+        ClockSource::Tunnel,
+    );
+    show.buses.push(Bus::new(
+        MAIN,
+        BusPreset::Main,
+        Width::Stereo,
+        BusProfile::In32,
+    ));
+    for n in 0..16 {
+        let mut ch = Channel::new(
+            ChannelId(Uuid::from_u128(0x100 + n)),
+            "St",
+            Width::Stereo,
+            InsertCount::Four,
+        );
+        ch.sends.push(BusSend::new(MAIN, Tap::PostFader));
+        show.channels.push(ch);
+    }
+    assert_eq!(show.bus_inputs(MAIN), 32);
+    show.validate().unwrap();
+
+    let mut mono = Channel::new(
+        ChannelId(Uuid::from_u128(0x200)),
+        "M",
+        Width::Mono,
+        InsertCount::Four,
+    );
+    mono.sends.push(BusSend::new(MAIN, Tap::PostFader));
+    let edit = Edit::AddChannel {
+        channel: mono,
+        at: 0,
+    };
+    assert_eq!(
+        show.apply(std::slice::from_ref(&edit)),
+        Err(ModelError::BusFanIn {
+            bus: MAIN,
+            needed: 33,
+            available: 32,
+        })
+    );
+    show.apply(&[
+        Edit::SetBusProfile {
+            bus: MAIN,
+            profile: BusProfile::In64,
+        },
+        edit,
+    ])
+    .unwrap();
+}
+
+/// A failed transaction or parameter set leaves the show unchanged.
+#[test]
+fn failed_edits_leave_the_show_unchanged() {
+    let original = example_show();
+    let new_fx = FxInstance::new(FxId(Uuid::from_u128(0x36)), FxKind::Gate, Width::Mono);
+    let mut duplicate = original.scenes[0].clone();
+    let mute = ParamRef::Channel(VOX, ChannelParam::Mute);
+    duplicate.values.push(Setting {
+        target: mute,
+        value: ParamValue::Switch(true),
+    });
+    let cases = [
+        (
+            Edit::PutScene(duplicate),
+            ModelError::DuplicateSetting {
+                scene: VERSE,
+                target: mute,
+            },
+        ),
+        (
+            Edit::CreateFx {
+                fx: new_fx.clone(),
+                slot: InsertSlot {
+                    strip: StripRef::Channel(KICK),
+                    index: 0,
+                },
+            },
+            ModelError::SlotOccupied(InsertSlot {
+                strip: StripRef::Channel(KICK),
+                index: 0,
+            }),
+        ),
+        (
+            Edit::CreateFx {
+                fx: new_fx,
+                slot: InsertSlot {
+                    strip: StripRef::Channel(KICK),
+                    index: 4,
+                },
+            },
+            ModelError::NoSuchSlot(InsertSlot {
+                strip: StripRef::Channel(KICK),
+                index: 4,
+            }),
+        ),
+        (
+            Edit::MoveChannel {
+                channel: KICK,
+                to: 3,
+            },
+            ModelError::Position { index: 3, len: 2 },
+        ),
+        (
+            Edit::MoveFx {
+                fx: EQ,
+                slot: InsertSlot {
+                    strip: StripRef::Bus(VERB),
+                    index: 1,
+                },
+            },
+            ModelError::WidthMismatch {
+                fx: EQ,
+                strip: StripRef::Bus(VERB),
+            },
+        ),
+    ];
+    for (edit, expected) in cases {
+        let mut show = original.clone();
+        // A valid edit first: it must not survive the failure.
+        let rename = Edit::RenameShow("Changed".into());
+        assert_eq!(show.apply(&[rename, edit]), Err(expected));
+        assert_eq!(show, original);
+    }
+
+    let mut show = original.clone();
+    let fader = ParamRef::Channel(VOX, ChannelParam::Fader);
+    let mute = ParamRef::Channel(VOX, ChannelParam::Mute);
+    let set = |target, value, ramp| ParamSet {
+        target,
+        value,
+        ramp,
+    };
+    let ramp = Ramp::from_ms(100);
+    for (bad, expected) in [
+        (
+            set(mute, ParamValue::Switch(true), ramp),
+            ModelError::RampNotAllowed(mute),
+        ),
+        (
+            set(mute, ParamValue::Number(1.0), None),
+            ModelError::WrongValueKind(mute),
+        ),
+        (
+            set(fader, ParamValue::Number(11.0), None),
+            ModelError::OutOfRange {
+                target: fader,
+                value: 11.0,
+            },
+        ),
+        (
+            set(
+                ParamRef::Send {
+                    from: StripRef::Channel(KEYS),
+                    to: MON,
+                    param: SendParam::Level,
+                },
+                ParamValue::Number(0.0),
+                None,
+            ),
+            ModelError::NoSuchSend {
+                from: StripRef::Channel(KEYS),
+                to: MON,
+            },
+        ),
+    ] {
+        let good = set(fader, ParamValue::Number(-10.0), ramp);
+        assert_eq!(show.apply_sets(&[good, bad]), Err(expected));
+        assert_eq!(show, original);
+    }
+}
+
+/// Two copies that apply the same broadcast changes stay equal, byte for
+/// byte, and a rejected change leaves both as they were.
+#[test]
+fn applying_changes_is_deterministic() {
+    let new_bus = BusId(Uuid::from_u128(0x24));
+    let changes = [
+        Change::Edits(vec![
+            Edit::AddBus {
+                bus: Bus::new(new_bus, BusPreset::Group, Width::Stereo, BusProfile::In32),
+                at: 1,
+            },
+            Edit::AddSend {
+                from: StripRef::Channel(KEYS),
+                send: BusSend::new(new_bus, Tap::PostFader),
+            },
+            Edit::AddSend {
+                from: StripRef::Bus(new_bus),
+                send: BusSend::new(MAIN, Tap::PostFader),
+            },
+            Edit::MoveFx {
+                fx: COMP,
+                slot: InsertSlot {
+                    strip: StripRef::Channel(VOX),
+                    index: 7,
+                },
+            },
+            Edit::PatchOutput(OutputPatch {
+                source: OutputSource::Bus(new_bus),
+                output: IoChannel(1),
+            }),
+        ]),
+        Change::Sets(vec![
+            ParamSet {
+                target: ParamRef::Bus(new_bus, BusParam::Fader),
+                value: ParamValue::Number(-3.0),
+                ramp: Ramp::from_ms(50),
+            },
+            ParamSet {
+                target: ParamRef::FxBypass(COMP),
+                value: ParamValue::Switch(true),
+                ramp: None,
+            },
+        ]),
+        // Rejected: the send would close a cycle.
+        Change::Edits(vec![Edit::AddSend {
+            from: StripRef::Bus(MAIN),
+            send: BusSend::new(new_bus, Tap::PostFader),
+        }]),
+        Change::Edits(vec![Edit::RemoveChannel(KICK), Edit::RemoveBus(MON)]),
+    ];
+    let mut engine = example_show();
+    let mut client = example_show();
+    for change in &changes {
+        let wire: Change = cbor::decode(&cbor::encode(change)).unwrap();
+        let before = engine.clone();
+        let result = engine.apply_change(change);
+        assert_eq!(client.apply_change(&wire), result);
+        if result.is_err() {
+            assert_eq!(engine, before);
+        }
+        assert_eq!(cbor::encode(&engine), cbor::encode(&client));
+    }
+    // The new stereo bus on outputs 1 and 2 replaced MAIN (0 and 1) and
+    // MON (2).
+    assert_eq!(
+        engine.patch.outputs,
+        [
+            OutputPatch {
+                source: OutputSource::Cue,
+                output: IoChannel(4),
+            },
+            OutputPatch {
+                source: OutputSource::Bus(new_bus),
+                output: IoChannel(1),
+            },
+        ]
+    );
+}
+
+/// Removing an object removes every reference to it, so the show stays
+/// valid.
+#[test]
+fn removal_purges_references() {
+    let mut show = example_show();
+    show.apply(&[Edit::RemoveChannel(KICK), Edit::RemoveBus(VERB)])
+        .unwrap();
+    assert!(
+        show.fx
+            .iter()
+            .all(|fx| ![HPF, COMP, REVERB].contains(&fx.id))
+    );
+    assert!(show.channels[0].sends.iter().all(|s| s.bus != VERB));
+    assert!(show.patch.inputs.iter().all(|p| p.channel != KICK));
+    let scene = &show.scenes[0];
+    assert!(scene.values.iter().all(|setting| {
+        !matches!(
+            show.owner(&setting.target),
+            Some(StripRef::Channel(KICK) | StripRef::Bus(VERB)) | None
+        )
+    }));
+    assert_eq!(
+        show.safes,
+        RecallScope(vec![ScopeRule {
+            strips: StripSet::Only(vec![]),
+            groups: GroupSet::EMPTY.with(ParamGroup::FaderMute),
+        }])
+    );
+    // The mute toggle of KICK is gone; the fader and scene bindings stay.
+    assert_eq!(show.midi.0.len(), 2);
+
+    show.apply(&[Edit::RemoveScene(VERSE)]).unwrap();
+    assert_eq!(show.midi.0.len(), 1);
+    show.apply(&[Edit::RemoveBus(MAIN)]).unwrap();
+    assert_eq!(show.cue.idle, CueSource::Silent);
+}
+
+#[test]
+fn capture_respects_scope_and_never_stores_solo() {
+    let show = example_show();
+    let scope = RecallScope(vec![
+        ScopeRule {
+            strips: StripSet::Only(vec![StripRef::Channel(VOX)]),
+            groups: GroupSet::EMPTY.with(ParamGroup::Sends),
+        },
+        ScopeRule {
+            strips: StripSet::All,
+            groups: GroupSet::EMPTY.with(ParamGroup::Pan),
+        },
+    ]);
+    let values = show.capture(&scope);
+    let targets: Vec<ParamRef> = values.iter().map(|s| s.target).collect();
+    let vox_send = |to, param| ParamRef::Send {
+        from: StripRef::Channel(VOX),
+        to,
+        param,
+    };
+    let mut expected = vec![
+        ParamRef::Channel(KICK, ChannelParam::Pan),
+        ParamRef::Channel(VOX, ChannelParam::Pan),
+    ];
+    for to in [MAIN, VERB] {
+        expected.extend(
+            [
+                SendParam::Level,
+                SendParam::Pan,
+                SendParam::Tap,
+                SendParam::On,
+            ]
+            .map(|p| vox_send(to, p)),
+        );
+    }
+    expected.extend([
+        ParamRef::Channel(KEYS, ChannelParam::Pan),
+        ParamRef::Bus(MAIN, BusParam::Pan),
+        ParamRef::Bus(MON, BusParam::Pan),
+        ParamRef::Bus(VERB, BusParam::Pan),
+    ]);
+    assert_eq!(targets, expected);
+    assert_eq!(values[1].value, ParamValue::Number(-30.0));
+
+    let everything = show.capture(&RecallScope::everything());
+    assert!(
+        everything
+            .iter()
+            .all(|s| !matches!(s.target, ParamRef::Solo(_) | ParamRef::CueLevel))
+    );
+    assert!(everything.contains(&Setting {
+        target: ParamRef::FxBypass(REVERB),
+        value: ParamValue::Switch(false),
+    }));
+}
+
+#[test]
+fn recall_plan_respects_scope_safes_and_mute_timing() {
+    let mut show = example_show();
+    let scene = show.scenes[0].clone();
+    let kick_fader = ParamRef::Channel(KICK, ChannelParam::Fader);
+    let vox = |param| ParamRef::Channel(VOX, param);
+    let vox_verb_on = ParamRef::Send {
+        from: StripRef::Channel(VOX),
+        to: VERB,
+        param: SendParam::On,
+    };
+    let number = |target, value| ParamSet {
+        target,
+        value: ParamValue::Number(value),
+        ramp: None,
+    };
+    let switch = |target, value| ParamSet {
+        target,
+        value: ParamValue::Switch(value),
+        ramp: None,
+    };
+    // Change values after the capture. The recall brings them back.
+    show.apply_sets(&[
+        number(kick_fader, -20.0),
+        number(vox(ChannelParam::Fader), -20.0),
+        switch(vox(ChannelParam::Mute), true),
+        switch(vox_verb_on, false),
+        ParamSet {
+            target: vox(ChannelParam::Source),
+            value: ParamValue::Source(SourceSide::B),
+            ramp: None,
+        },
+    ])
+    .unwrap();
+    // KICK's fader and mute are recall safe, so these changes stay.
+    show.apply_sets(&[switch(ParamRef::Channel(KICK, ChannelParam::Mute), true)])
+        .unwrap();
+
+    let plan = show.plan_recall(&scene);
+    let ramp = Ramp::from_ms(1500);
+    assert_eq!(plan.ramp, ramp.unwrap());
+    // Values that add signal (unmute, send on) change at the end.
+    assert_eq!(
+        plan.start,
+        [
+            ParamSet {
+                target: vox(ChannelParam::Source),
+                value: ParamValue::Source(SourceSide::A),
+                ramp: None,
+            },
+            ParamSet {
+                target: vox(ChannelParam::Fader),
+                value: ParamValue::Number(0.0),
+                ramp,
+            },
+        ]
+    );
+    assert_eq!(
+        plan.end,
+        [
+            switch(vox(ChannelParam::Mute), false),
+            switch(vox_verb_on, true)
+        ]
+    );
+
+    // A recall that turns signal off does it at the start; a narrower
+    // scope leaves other groups alone.
+    let mut quiet = scene.clone();
+    quiet.scope = RecallScope(vec![ScopeRule {
+        strips: StripSet::All,
+        groups: GroupSet::EMPTY.with(ParamGroup::FaderMute),
+    }]);
+    show.apply_sets(&[switch(vox(ChannelParam::Mute), false)])
+        .unwrap();
+    for setting in &mut quiet.values {
+        if setting.target == vox(ChannelParam::Mute) {
+            setting.value = ParamValue::Switch(true);
+        }
+    }
+    let plan = show.plan_recall(&quiet);
+    assert_eq!(
+        plan.start,
+        [
+            switch(vox(ChannelParam::Mute), true),
+            ParamSet {
+                target: vox(ChannelParam::Fader),
+                value: ParamValue::Number(0.0),
+                ramp,
+            },
+        ]
+    );
+    assert!(plan.end.is_empty());
+}
+
+#[test]
+fn template_fills_inserts_on_creation() {
+    let mut show = example_show();
+    let template = show.templates[0].clone();
+    let mut next = 0x60;
+    let mut new_id = || {
+        next += 1;
+        FxId(Uuid::from_u128(next))
+    };
+    let lead = ChannelId(Uuid::from_u128(0x14));
+    let edits = template
+        .edits(
+            Channel::new(lead, "Lead", Width::Mono, InsertCount::Four),
+            3,
+            &mut new_id,
+        )
+        .unwrap();
+    show.apply(&edits).unwrap();
+    let ch = show.channel(lead).unwrap();
+    let ids = [FxId(Uuid::from_u128(0x61)), FxId(Uuid::from_u128(0x62))];
+    assert_eq!(ch.inserts, [Some(ids[0]), None, Some(ids[1]), None]);
+    assert_eq!(show.fx(ids[1]).unwrap().kind, FxKind::Compressor);
+
+    let mut long = template;
+    long.inserts.resize(5, None);
+    long.inserts.push(Some(TemplateFx {
+        kind: FxKind::Gate,
+        params: lambda_model::ParamValues::default(),
+    }));
+    assert_eq!(
+        long.edits(
+            Channel::new(lead, "Lead", Width::Mono, InsertCount::Four),
+            0,
+            &mut new_id
+        ),
+        Err(ModelError::TemplateTooLong {
+            template: VOCAL,
+            positions: 6,
+        })
+    );
+}

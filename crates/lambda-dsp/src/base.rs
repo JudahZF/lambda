@@ -1,0 +1,1066 @@
+//! Base strip operations. The engine can place these operations around inserts
+//! and meter taps. The signal contract is in `spec/dsp/base.md`.
+
+use crate::flush_subnormal;
+use crate::{Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Unit, Width};
+
+/// The trim, fader and send gain ramp time, in milliseconds.
+pub const GAIN_RAMP_MS: f32 = 10.0;
+/// The mute ramp time, in milliseconds.
+pub const MUTE_RAMP_MS: f32 = 5.0;
+/// The alignment tap crossfade time, in milliseconds.
+pub const DELAY_CROSSFADE_MS: f32 = 5.0;
+/// The largest alignment delay, in milliseconds.
+pub const MAX_ALIGNMENT_MS: f32 = 10.0;
+
+/// Converts alignment milliseconds to whole samples. Half-sample ties round up.
+/// NaN selects zero; other values are clamped to 0..=10 ms.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "delay is rounded and clamped to 0..=960 samples"
+)]
+pub fn alignment_samples(rate: SampleRate, delay_ms: f32) -> usize {
+    let delay_ms = if delay_ms.is_nan() {
+        0.0
+    } else {
+        delay_ms.clamp(0.0, MAX_ALIGNMENT_MS)
+    };
+    (f64::from(delay_ms) * f64::from(rate.hz()) / 1000.0 + 0.5).floor() as usize
+}
+
+// Evaluate a ramp from its start, not by repeated addition. This keeps every
+// step between the endpoints and makes block boundaries irrelevant.
+#[derive(Debug)]
+struct Ramp {
+    value: f32,
+    start: f32,
+    target: f32,
+    elapsed: u32,
+    frames: u32,
+}
+
+impl Ramp {
+    fn new(value: f32, frames: u32) -> Self {
+        let value = flush_subnormal(value);
+        Self {
+            value,
+            start: value,
+            target: value,
+            elapsed: frames,
+            frames,
+        }
+    }
+
+    fn set_target(&mut self, target: f32) {
+        let target = flush_subnormal(target);
+        if self.target.to_bits() != target.to_bits() {
+            self.start = self.value;
+            self.target = target;
+            self.elapsed = 0;
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "audio gains use f32 precision"
+    )]
+    fn tick(&mut self) -> f32 {
+        if self.elapsed < self.frames {
+            self.elapsed += 1;
+            self.value = if self.elapsed == self.frames {
+                self.target
+            } else {
+                let fraction = f64::from(self.elapsed) / f64::from(self.frames);
+                let value = f64::from(self.start)
+                    + (f64::from(self.target) - f64::from(self.start)) * fraction;
+                flush_subnormal(
+                    (value as f32).clamp(self.start.min(self.target), self.start.max(self.target)),
+                )
+            };
+        }
+        self.value
+    }
+
+    fn reset(&mut self) {
+        self.value = self.target;
+        self.start = self.target;
+        self.elapsed = self.frames;
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "only fixed positive 5..20 ms constants reach this helper"
+)]
+fn ramp_frames(rate: SampleRate, milliseconds: f32) -> u32 {
+    (f64::from(rate.hz()) * f64::from(milliseconds) / 1000.0).round() as u32
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "coefficients are stored as f32"
+)]
+fn linear_gain(db: f32) -> Option<f32> {
+    if db == f32::NEG_INFINITY {
+        Some(0.0)
+    } else if db.is_finite() {
+        Some(flush_subnormal(
+            10.0_f64.powf(f64::from(db.min(24.0)) / 20.0) as f32,
+        ))
+    } else {
+        None
+    }
+}
+
+/// A shared linear gain for trim, fader or send. The maximum is +24 dB.
+#[derive(Debug)]
+pub struct GainStage {
+    gain: Ramp,
+}
+
+impl GainStage {
+    /// Makes a settled gain. NaN and positive infinity select unity.
+    pub fn new(rate: SampleRate, gain_db: f32) -> Self {
+        Self {
+            gain: Ramp::new(
+                linear_gain(gain_db).unwrap_or(1.0),
+                ramp_frames(rate, GAIN_RAMP_MS),
+            ),
+        }
+    }
+
+    /// Starts a 10 ms linear-gain ramp. Negative infinity is off.
+    /// NaN and positive infinity are ignored; values above +24 dB are clamped.
+    pub fn set_gain_db(&mut self, gain_db: f32) {
+        if let Some(target) = linear_gain(gain_db) {
+            self.gain.set_target(target);
+        }
+    }
+
+    /// Advances one frame. Use this gain on both sides of a stereo frame.
+    pub fn next_gain(&mut self) -> f32 {
+        let gain = self.gain.tick();
+        flush_subnormal(gain)
+    }
+
+    /// Applies the gain to a mono block in place.
+    pub fn process(&mut self, samples: &mut [f32]) {
+        for sample in samples {
+            *sample = flush_subnormal(*sample * self.next_gain());
+        }
+    }
+
+    /// Jumps to the target gain without a ramp.
+    pub fn reset(&mut self) {
+        self.gain.reset();
+    }
+}
+
+/// The polarity of one channel side.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Polarity {
+    /// Keep the sample sign.
+    #[default]
+    Normal,
+    /// Reverse the sample sign.
+    Inverted,
+}
+
+impl Polarity {
+    /// Applies this polarity to a block in place. It does not ramp.
+    pub fn process(self, samples: &mut [f32]) {
+        if self == Self::Inverted {
+            for sample in samples {
+                *sample = -*sample;
+            }
+        }
+    }
+
+    fn apply(self, sample: f32) -> f32 {
+        match self {
+            Self::Normal => sample,
+            Self::Inverted => -sample,
+        }
+    }
+}
+
+/// A mono integer-sample delay, with a 5 ms linear tap crossfade.
+/// Changes during a crossfade queue the latest target for the next crossfade.
+#[derive(Debug)]
+pub struct AlignmentDelay {
+    history: Vec<f32>,
+    write: usize,
+    current: usize,
+    destination: usize,
+    requested: usize,
+    elapsed: u32,
+    fade_frames: u32,
+}
+
+impl AlignmentDelay {
+    /// Allocates a zeroed ring for 0..=10 ms. The initial delay is zero.
+    pub fn new(rate: SampleRate) -> Self {
+        let maximum = alignment_samples(rate, MAX_ALIGNMENT_MS);
+        let fade_frames = ramp_frames(rate, DELAY_CROSSFADE_MS);
+        Self {
+            history: vec![0.0; maximum + 1],
+            write: 0,
+            current: 0,
+            destination: 0,
+            requested: 0,
+            elapsed: fade_frames,
+            fade_frames,
+        }
+    }
+
+    /// Sets the requested whole-sample delay, clamped to the ring's maximum.
+    pub fn set_delay_samples(&mut self, samples: usize) {
+        self.requested = samples.min(self.history.len() - 1);
+    }
+
+    /// Returns the largest supported delay, in whole samples.
+    pub fn max_delay_samples(&self) -> usize {
+        self.history.len() - 1
+    }
+
+    fn tap(&self, delay: usize) -> f32 {
+        let index = (self.write + self.history.len() - delay) % self.history.len();
+        self.history[index]
+    }
+
+    /// Writes one sample and returns the delayed sample. Zero delay is direct.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "audio samples use f32 precision"
+    )]
+    pub fn process_sample(&mut self, sample: f32) -> f32 {
+        if self.elapsed == self.fade_frames && self.requested != self.current {
+            self.destination = self.requested;
+            self.elapsed = 0;
+        }
+        self.history[self.write] = flush_subnormal(sample);
+        let output = if self.elapsed < self.fade_frames {
+            self.elapsed += 1;
+            if self.elapsed == self.fade_frames {
+                self.current = self.destination;
+                self.tap(self.current)
+            } else {
+                let old = f64::from(self.tap(self.current));
+                let new = f64::from(self.tap(self.destination));
+                let alpha = f64::from(self.elapsed) / f64::from(self.fade_frames);
+                (old + (new - old) * alpha) as f32
+            }
+        } else {
+            self.tap(self.current)
+        };
+        self.write = (self.write + 1) % self.history.len();
+        flush_subnormal(output)
+    }
+
+    /// Processes a mono block in place.
+    pub fn process(&mut self, samples: &mut [f32]) {
+        for sample in samples {
+            *sample = self.process_sample(*sample);
+        }
+    }
+
+    /// Clears the ring and selects the requested delay without a crossfade.
+    pub fn reset(&mut self) {
+        self.history.fill(0.0);
+        self.write = 0;
+        self.current = self.requested;
+        self.destination = self.requested;
+        self.elapsed = self.fade_frames;
+    }
+}
+
+/// A 5 ms linear-amplitude mute ramp, shared by both stereo sides.
+#[derive(Debug)]
+pub struct Mute {
+    gain: Ramp,
+}
+
+impl Mute {
+    /// Makes an unmuted, settled mute.
+    pub fn new(rate: SampleRate) -> Self {
+        Self {
+            gain: Ramp::new(1.0, ramp_frames(rate, MUTE_RAMP_MS)),
+        }
+    }
+
+    /// Starts a ramp to zero when muted, or unity when unmuted.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.gain.set_target(if muted { 0.0 } else { 1.0 });
+    }
+
+    /// Advances one frame. Use this gain on both sides of a stereo frame.
+    pub fn next_gain(&mut self) -> f32 {
+        let gain = self.gain.tick();
+        flush_subnormal(gain)
+    }
+
+    /// Applies the mute to a mono block in place.
+    pub fn process(&mut self, samples: &mut [f32]) {
+        for sample in samples {
+            *sample = flush_subnormal(*sample * self.next_gain());
+        }
+    }
+
+    /// Jumps to the requested mute state without a ramp.
+    pub fn reset(&mut self) {
+        self.gain.reset();
+    }
+}
+
+/// Returns constant-power mono pan gains. Position is -1 left to +1 right.
+/// NaN selects centre; finite and infinite values are clamped to the endpoints.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "coefficients are stored as f32"
+)]
+pub fn pan_gains(position: f32) -> [f32; 2] {
+    let position = if position.is_nan() {
+        0.0
+    } else {
+        position.clamp(-1.0, 1.0)
+    };
+    if position <= -1.0 {
+        [1.0, 0.0]
+    } else if position >= 1.0 {
+        [0.0, 1.0]
+    } else {
+        let angle = (f64::from(position) + 1.0) * std::f64::consts::FRAC_PI_4;
+        [angle.cos() as f32, angle.sin() as f32]
+    }
+}
+
+/// Returns linear stereo balance gains. Centre is unity on both sides.
+/// Position is -1 left to +1 right. NaN selects centre.
+pub fn balance_gains(position: f32) -> [f32; 2] {
+    let position = if position.is_nan() {
+        0.0
+    } else {
+        position.clamp(-1.0, 1.0)
+    };
+    if position < 0.0 {
+        [1.0, 1.0 + position]
+    } else {
+        [1.0 - position, 1.0]
+    }
+}
+
+/// A pan or balance position with a 20 ms linear-position ramp.
+#[derive(Debug)]
+pub struct Pan {
+    position: Ramp,
+    source_width: Width,
+    gains: [f32; 2],
+}
+
+impl Pan {
+    /// Makes a settled centre position.
+    pub fn new(rate: SampleRate) -> Self {
+        Self {
+            position: Ramp::new(0.0, ramp_frames(rate, PARAM_RAMP_MS)),
+            source_width: Width::Mono,
+            gains: pan_gains(0.0),
+        }
+    }
+
+    /// Sets a position in -1..=1. Out-of-range values are clamped; NaN is ignored.
+    pub fn set_position(&mut self, position: f32) {
+        if !position.is_nan() {
+            self.position.set_target(position.clamp(-1.0, 1.0));
+        }
+    }
+
+    /// Advances one frame, using mono pan or stereo balance for the source width.
+    pub fn next_gains(&mut self, source_width: Width) -> [f32; 2] {
+        if self.position.elapsed < self.position.frames || self.source_width != source_width {
+            let position = self.position.tick();
+            self.gains = match source_width {
+                Width::Mono => pan_gains(position),
+                Width::Stereo => balance_gains(position),
+            };
+            self.source_width = source_width;
+        }
+        self.gains
+    }
+
+    /// Jumps to the requested position without a ramp.
+    pub fn reset(&mut self) {
+        self.position.reset();
+        self.gains = match self.source_width {
+            Width::Mono => pan_gains(self.position.value),
+            Width::Stereo => balance_gains(self.position.value),
+        };
+    }
+}
+
+/// One send to a stereo destination. The engine chooses the source tap.
+#[derive(Debug)]
+pub struct Send {
+    /// The send gain, in dB at its control interface.
+    pub gain: GainStage,
+    /// The send pan for mono sources, or balance for stereo sources.
+    pub pan: Pan,
+}
+
+impl Send {
+    /// Makes a unity-gain, centre-position send.
+    pub fn new(rate: SampleRate) -> Self {
+        Self {
+            gain: GainStage::new(rate, 0.0),
+            pan: Pan::new(rate),
+        }
+    }
+
+    /// Adds a mono source into equal-length left and right destination buffers.
+    pub fn add_mono(&mut self, source: &[f32], left: &mut [f32], right: &mut [f32]) {
+        debug_assert_eq!(source.len(), left.len());
+        debug_assert_eq!(source.len(), right.len());
+        for ((&sample, left), right) in source.iter().zip(left).zip(right) {
+            let scaled = sample * self.gain.next_gain();
+            let [left_gain, right_gain] = self.pan.next_gains(Width::Mono);
+            *left += scaled * left_gain;
+            *right += scaled * right_gain;
+        }
+    }
+
+    /// Adds a stereo source into equal-length left and right destination buffers.
+    pub fn add_stereo(
+        &mut self,
+        source_left: &[f32],
+        source_right: &[f32],
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
+        debug_assert_eq!(source_left.len(), source_right.len());
+        debug_assert_eq!(source_left.len(), left.len());
+        debug_assert_eq!(source_left.len(), right.len());
+        for (((&source_left, &source_right), left), right) in
+            source_left.iter().zip(source_right).zip(left).zip(right)
+        {
+            let gain = self.gain.next_gain();
+            let [left_gain, right_gain] = self.pan.next_gains(Width::Stereo);
+            *left += (source_left * gain) * left_gain;
+            *right += (source_right * gain) * right_gain;
+        }
+    }
+
+    /// Jumps both controls to their requested values without ramps.
+    pub fn reset(&mut self) {
+        self.gain.reset();
+        self.pan.reset();
+    }
+}
+
+/// Adds `source * gain` to an equal-length destination, without fused operations.
+/// The engine must call this once per source in a fixed source order.
+pub fn sum_into(source: &[f32], gain: f32, destination: &mut [f32]) {
+    debug_assert_eq!(source.len(), destination.len());
+    for (&source, destination) in source.iter().zip(destination) {
+        let scaled = source * gain;
+        *destination += scaled;
+    }
+}
+
+/// Absolute sample peaks since the last read, independently per channel side.
+#[derive(Debug)]
+pub struct PeakMeter {
+    width: Width,
+    peaks: [f32; 2],
+}
+
+impl PeakMeter {
+    /// Makes a zeroed meter. A mono meter leaves the right peak at zero.
+    pub fn new(width: Width) -> Self {
+        Self {
+            width,
+            peaks: [0.0; 2],
+        }
+    }
+
+    /// Accumulates equal-length planar channels at the meter's width.
+    pub fn accumulate(&mut self, channels: &[&[f32]]) {
+        debug_assert_eq!(channels.len(), self.width.channels());
+        for (peak, samples) in self.peaks.iter_mut().zip(channels) {
+            for &sample in *samples {
+                *peak = peak.max(flush_subnormal(sample.abs()));
+            }
+        }
+    }
+
+    /// Returns left and right peaks and clears them. Mono's right peak is zero.
+    pub fn read_and_reset(&mut self) -> [f32; 2] {
+        std::mem::replace(&mut self.peaks, [0.0; 2])
+    }
+
+    /// Clears both accumulated peaks.
+    pub fn reset(&mut self) {
+        self.peaks.fill(0.0);
+    }
+}
+
+/// A base strip convenience kernel without inserts or sends.
+/// Mono in-place processing stays unpanned; use `process_mono_to_stereo` to pan.
+#[derive(Debug)]
+pub struct Base {
+    config: KernelConfig,
+    trim: GainStage,
+    polarity: [Polarity; 2],
+    delay: Vec<AlignmentDelay>,
+    mute: Mute,
+    fader: GainStage,
+    pan: Pan,
+    /// The post-fader, pre-pan meter. The engine may read it between blocks.
+    pub meter: PeakMeter,
+}
+
+impl Base {
+    fn check_channels(&self, channels: &[&mut [f32]]) {
+        debug_assert_eq!(channels.len(), self.config.width().channels());
+        debug_assert!(!channels[0].is_empty());
+        debug_assert!(channels[0].len() <= self.config.max_frames());
+        debug_assert!(
+            channels
+                .iter()
+                .all(|channel| channel.len() == channels[0].len())
+        );
+    }
+
+    fn strip_sample(&mut self, side: usize, sample: f32, trim: f32, mute: f32, fader: f32) -> f32 {
+        let sample = self.polarity[side].apply(flush_subnormal(sample * trim));
+        let sample = self.delay[side].process_sample(sample);
+        let sample = flush_subnormal(sample * mute);
+        let sample = flush_subnormal(sample * fader);
+        self.meter.peaks[side] = self.meter.peaks[side].max(sample.abs());
+        sample
+    }
+
+    /// Processes a mono strip into equal-length stereo output buffers, replacing
+    /// their contents. The strip must have been configured as mono.
+    pub fn process_mono_to_stereo(&mut self, input: &[f32], left: &mut [f32], right: &mut [f32]) {
+        debug_assert_eq!(self.config.width(), Width::Mono);
+        debug_assert_eq!(input.len(), left.len());
+        debug_assert_eq!(input.len(), right.len());
+        debug_assert!(!input.is_empty() && input.len() <= self.config.max_frames());
+        for ((&input, left), right) in input.iter().zip(left).zip(right) {
+            let trim = self.trim.next_gain();
+            let mute = self.mute.next_gain();
+            let fader = self.fader.next_gain();
+            let sample = self.strip_sample(0, input, trim, mute, fader);
+            let [left_gain, right_gain] = self.pan.next_gains(Width::Mono);
+            *left = flush_subnormal(sample * left_gain);
+            *right = flush_subnormal(sample * right_gain);
+        }
+    }
+}
+
+impl Kernel for Base {
+    const PARAMS: &'static [ParamDesc] = &[
+        ParamDesc::linear(1, "trim_db", "Trim", Unit::Db, -24.0, 24.0, 0.0),
+        ParamDesc::toggle(2, "polarity_invert", "Polarity invert (mono/left)", false),
+        ParamDesc::linear(3, "delay_ms", "Alignment delay", Unit::Ms, 0.0, 10.0, 0.0),
+        ParamDesc::toggle(4, "mute", "Mute", false),
+        ParamDesc::linear(
+            5,
+            "fader_db",
+            "Fader",
+            Unit::Db,
+            f32::NEG_INFINITY,
+            10.0,
+            0.0,
+        ),
+        ParamDesc::linear(
+            6,
+            "pan_percent",
+            "Pan or balance",
+            Unit::Percent,
+            -100.0,
+            100.0,
+            0.0,
+        ),
+        ParamDesc::toggle(7, "polarity_invert_right", "Polarity invert (right)", false),
+    ];
+
+    // The base is not an FX kind. Its requested alignment offset is separate
+    // from fixed algorithmic latency, as specified in base.md.
+    fn latency(_rate: SampleRate) -> u32 {
+        0
+    }
+
+    fn new(config: &KernelConfig) -> Self {
+        Self {
+            config: *config,
+            trim: GainStage::new(config.rate(), 0.0),
+            polarity: [Polarity::Normal; 2],
+            delay: (0..config.width().channels())
+                .map(|_| AlignmentDelay::new(config.rate()))
+                .collect(),
+            mute: Mute::new(config.rate()),
+            fader: GainStage::new(config.rate(), 0.0),
+            pan: Pan::new(config.rate()),
+            meter: PeakMeter::new(config.width()),
+        }
+    }
+
+    fn set_param(&mut self, id: ParamId, value: f32) {
+        match id.0 {
+            1 => self.trim.set_gain_db(value),
+            2 | 7 => {
+                let side = usize::from(id.0 == 7);
+                self.polarity[side] = if value >= 0.5 {
+                    Polarity::Inverted
+                } else {
+                    Polarity::Normal
+                };
+            }
+            3 if value.is_finite() => {
+                let samples = alignment_samples(self.config.rate(), value);
+                for delay in &mut self.delay {
+                    delay.set_delay_samples(samples);
+                }
+            }
+            4 => self.mute.set_muted(value >= 0.5),
+            5 if value.is_finite() || value == f32::NEG_INFINITY => {
+                self.fader.set_gain_db(value.min(10.0));
+            }
+            6 => self.pan.set_position(value / 100.0),
+            _ => {}
+        }
+    }
+
+    fn process(&mut self, channels: &mut [&mut [f32]]) {
+        self.check_channels(channels);
+        for frame in 0..channels[0].len() {
+            let trim = self.trim.next_gain();
+            let mute = self.mute.next_gain();
+            let fader = self.fader.next_gain();
+            let balance = self.pan.next_gains(Width::Stereo);
+            for (side, channel) in channels.iter_mut().enumerate() {
+                let sample = self.strip_sample(side, channel[frame], trim, mute, fader);
+                channel[frame] = if self.config.width() == Width::Stereo {
+                    flush_subnormal(sample * balance[side])
+                } else {
+                    sample
+                };
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.trim.reset();
+        for delay in &mut self.delay {
+            delay.reset();
+        }
+        self.mute.reset();
+        self.fader.reset();
+        self.pan.reset();
+        self.meter.reset();
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::float_cmp,
+    reason = "endpoint and bit-identical checks are exact"
+)]
+mod tests {
+    use super::*;
+    use crate::{MAX_BLOCK_FRAMES, kernel::testing::assert_passes_through};
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the reference curve is rounded once to f32"
+    )]
+    fn assert_linear_ramp_frame(
+        value: f32,
+        start: f32,
+        target: f32,
+        frame: u32,
+        frames: u32,
+        tolerance: f32,
+    ) {
+        let reference = (f64::from(start)
+            + (f64::from(target) - f64::from(start)) * f64::from(frame) / f64::from(frames))
+            as f32;
+        assert!(
+            (value - reference).abs() <= tolerance * reference.abs().max(1.0),
+            "frame {frame}/{frames}: {value} differs from {reference}"
+        );
+        if frame == frames - 1 {
+            assert_ne!(value, target);
+        } else if frame == frames {
+            assert_eq!(value, target);
+        }
+    }
+
+    #[test]
+    fn default_in_place_strip_is_transparent() {
+        assert_passes_through::<Base>();
+    }
+
+    #[test]
+    fn nonfinite_trim_and_fader_commands_leave_unity_unchanged() {
+        for rate in SampleRate::ALL {
+            for width in [Width::Mono, Width::Stereo] {
+                let config = KernelConfig::new(rate, width, MAX_BLOCK_FRAMES).unwrap();
+                for id in [ParamId(1), ParamId(5)] {
+                    let mut base = Base::new(&config);
+                    for value in [f32::NAN, f32::INFINITY] {
+                        base.set_param(id, value);
+                        let mut left = [0.1; MAX_BLOCK_FRAMES];
+                        let mut right = left;
+                        let mut channels = [&mut left[..], &mut right[..]];
+                        base.process(&mut channels[..width.channels()]);
+                        assert_eq!(left, [0.1; MAX_BLOCK_FRAMES]);
+                        assert_eq!(right, left);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gain_ramps_reach_target_without_overshoot_and_can_retarget() {
+        for rate in SampleRate::ALL {
+            let frames = ramp_frames(rate, GAIN_RAMP_MS);
+            let mut gain = GainStage::new(rate, 0.0);
+            for target_db in [24.0, -6.0, f32::NEG_INFINITY, 0.0] {
+                let start = gain.gain.value;
+                let target = linear_gain(target_db).unwrap();
+                gain.set_gain_db(target_db);
+                let mut previous = start;
+                for frame in 1..=frames {
+                    let value = gain.next_gain();
+                    assert!(value >= start.min(target) && value <= start.max(target));
+                    assert!((value - previous) * (target - start) >= 0.0);
+                    assert_linear_ramp_frame(value, start, target, frame, frames, 2e-6);
+                    previous = value;
+                }
+            }
+            gain.set_gain_db(f32::NEG_INFINITY);
+            for frame in 1..=frames / 2 {
+                let value = gain.next_gain();
+                assert_linear_ramp_frame(value, 1.0, 0.0, frame, frames, 2e-6);
+            }
+            let start = gain.gain.value;
+            gain.set_gain_db(0.0);
+            // A repeated command must not restart the ramp.
+            for frame in 1..=frames {
+                gain.set_gain_db(0.0);
+                let value = gain.next_gain();
+                assert!((start..=1.0).contains(&value));
+                assert_linear_ramp_frame(value, start, 1.0, frame, frames, 2e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn mono_pan_is_constant_power_and_stereo_balance_preserves_near_side() {
+        assert_eq!(pan_gains(-1.0), [1.0, 0.0]);
+        assert_eq!(pan_gains(1.0), [0.0, 1.0]);
+        let [left, right] = pan_gains(0.0);
+        assert_eq!(left, std::f32::consts::FRAC_1_SQRT_2);
+        assert_eq!(right, left);
+        for position in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+            let [left, right] = pan_gains(position);
+            assert!((left * left + right * right - 1.0).abs() < 2e-7);
+        }
+        assert_eq!(balance_gains(0.0), [1.0, 1.0]);
+        assert_eq!(balance_gains(-1.0), [1.0, 0.0]);
+        assert_eq!(balance_gains(1.0), [0.0, 1.0]);
+        assert_eq!(balance_gains(-0.5), [1.0, 0.5]);
+        assert_eq!(balance_gains(0.5), [0.5, 1.0]);
+    }
+
+    #[test]
+    fn position_ramp_has_exact_timing_and_retargets_from_the_current_position() {
+        for rate in SampleRate::ALL {
+            let frames = ramp_frames(rate, PARAM_RAMP_MS);
+            let mut pan = Pan::new(rate);
+            pan.set_position(1.0);
+            for _ in 0..frames / 2 {
+                pan.next_gains(Width::Mono);
+            }
+            assert_eq!(pan.position.value, 0.5);
+            pan.set_position(-1.0);
+            for _ in 1..frames {
+                let gains @ [left, right] = pan.next_gains(Width::Mono);
+                assert_eq!(gains, pan_gains(pan.position.value));
+                assert!(left > 0.0 && right > 0.0);
+                assert!((left * left + right * right - 1.0).abs() < 2e-7);
+            }
+            assert_eq!(pan.next_gains(Width::Mono), [1.0, 0.0]);
+            assert_eq!(pan.next_gains(Width::Mono), [1.0, 0.0]);
+            pan.set_position(0.0);
+            pan.reset();
+            assert_eq!(pan.next_gains(Width::Mono), pan_gains(0.0));
+            assert_eq!(pan.next_gains(Width::Stereo), [1.0, 1.0]);
+            assert_eq!(pan.next_gains(Width::Stereo), [1.0, 1.0]);
+            pan.set_position(0.25);
+            pan.reset();
+            assert_eq!(pan.next_gains(Width::Stereo), balance_gains(0.25));
+            assert_eq!(pan.next_gains(Width::Mono), pan_gains(0.25));
+        }
+    }
+
+    #[test]
+    fn delay_ms_is_quantized_to_nearest_whole_sample() {
+        for rate in SampleRate::ALL {
+            let config = KernelConfig::new(rate, Width::Mono, 32).unwrap();
+            let mut base = Base::new(&config);
+            let (hz, half_sample_tie_ms, maximum) = match rate {
+                SampleRate::Hz48000 => (48_000.0, 0.03125, 480),
+                SampleRate::Hz96000 => (96_000.0, 0.015_625, 960),
+            };
+            assert_eq!(base.delay[0].max_delay_samples(), maximum);
+            assert_eq!(alignment_samples(rate, half_sample_tie_ms), 2);
+            for delay_ms in [f32::NEG_INFINITY, -1.0, 0.0, f32::NAN] {
+                assert_eq!(alignment_samples(rate, delay_ms), 0);
+            }
+            for delay_ms in [MAX_ALIGNMENT_MS, 11.0, f32::INFINITY] {
+                assert_eq!(alignment_samples(rate, delay_ms), maximum);
+            }
+            for (sample_time, expected_index) in [(23.49_f32, 23), (23.51, 24)] {
+                let delay_ms = sample_time * 1000.0 / hz;
+                assert_eq!(alignment_samples(rate, delay_ms), expected_index);
+                base.set_param(ParamId(3), delay_ms);
+                base.reset();
+                let mut impulse = [0.0; 32];
+                impulse[0] = 1.0;
+                base.process(&mut [&mut impulse]);
+                for (index, sample) in impulse.iter().enumerate() {
+                    assert_eq!(*sample, if index == expected_index { 1.0 } else { 0.0 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_signal_and_control_state_is_flushed() {
+        let rate = SampleRate::Hz48000;
+        let mut gain = GainStage::new(rate, 0.0);
+        let mut samples = [1e-25, -1e-25];
+        gain.process(&mut samples);
+        assert_eq!(samples, [0.0; 2]);
+        let mut delay = AlignmentDelay::new(rate);
+        delay.process_sample(f32::MIN_POSITIVE / 2.0);
+        assert!(delay.history.iter().all(|sample| *sample == 0.0));
+        let mut meter = PeakMeter::new(Width::Mono);
+        meter.accumulate(&[&[1e-25, -1e-25]]);
+        assert_eq!(meter.read_and_reset(), [0.0; 2]);
+        let mut pan = Pan::new(rate);
+        pan.set_position(f32::MIN_POSITIVE / 2.0);
+        pan.reset();
+        assert_eq!(pan.position.target, 0.0);
+        assert_eq!(pan.position.value, 0.0);
+    }
+
+    #[test]
+    fn integer_delay_moves_an_impulse_by_exactly_the_requested_samples() {
+        for rate in SampleRate::ALL {
+            let mut delay = AlignmentDelay::new(rate);
+            for samples in [0, 1, 23, delay.max_delay_samples()] {
+                delay.set_delay_samples(samples);
+                delay.reset();
+                let output: Vec<_> = (0..samples + 3)
+                    .map(|frame| delay.process_sample(if frame == 0 { 1.0 } else { 0.0 }))
+                    .collect();
+                for (frame, sample) in output.iter().enumerate() {
+                    assert_eq!(*sample, if frame == samples { 1.0 } else { 0.0 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn delay_change_step_is_bounded_and_mid_fade_updates_are_queued() {
+        // Keep tap 0 at +1 and tap maximum at -1 for a full fade.
+        // Both tap signals are constant, so only the crossfade creates a step.
+        for rate in SampleRate::ALL {
+            let mut delay = AlignmentDelay::new(rate);
+            let maximum = delay.max_delay_samples();
+            let frames = delay.fade_frames;
+            for _ in 0..=maximum {
+                delay.process_sample(-1.0);
+            }
+            assert_eq!(delay.process_sample(1.0), 1.0);
+            delay.set_delay_samples(maximum);
+            let mut previous = 1.0;
+            for frame in 1..=frames {
+                if frame == frames / 2 {
+                    delay.set_delay_samples(0);
+                }
+                let sample = delay.process_sample(1.0);
+                let bound = 2.0 / f64::from(frames) + 2e-7;
+                assert!(f64::from((sample - previous).abs()) <= bound);
+                previous = sample;
+            }
+            assert_eq!(previous, -1.0);
+            assert_eq!(delay.current, maximum);
+            delay.process_sample(1.0);
+            assert_eq!(delay.destination, 0);
+            assert_eq!(delay.elapsed, 1);
+        }
+    }
+
+    #[test]
+    fn mute_reaches_exact_silence_and_unity_in_five_ms() {
+        for rate in SampleRate::ALL {
+            let mut mute = Mute::new(rate);
+            let frames = ramp_frames(rate, MUTE_RAMP_MS);
+            for muted in [true, false] {
+                let start = mute.gain.value;
+                let target = if muted { 0.0 } else { 1.0 };
+                mute.set_muted(muted);
+                let mut previous = start;
+                for frame in 1..=frames {
+                    let value = mute.next_gain();
+                    assert!((value - previous) * (target - start) > 0.0);
+                    assert_linear_ramp_frame(value, start, target, frame, frames, 2e-7);
+                    previous = value;
+                }
+                assert_eq!(mute.next_gain(), target);
+            }
+            mute.set_muted(true);
+            for frame in 1..=frames / 2 {
+                let value = mute.next_gain();
+                assert_linear_ramp_frame(value, 1.0, 0.0, frame, frames, 2e-7);
+            }
+            let start = mute.gain.value;
+            mute.set_muted(false);
+            for frame in 1..=frames {
+                let value = mute.next_gain();
+                assert_linear_ramp_frame(value, start, 1.0, frame, frames, 2e-7);
+            }
+        }
+    }
+
+    #[test]
+    fn peak_meter_accumulates_each_side_until_read_and_reset() {
+        let mut meter = PeakMeter::new(Width::Stereo);
+        meter.accumulate(&[&[-0.75, 0.25], &[0.1, -0.2]]);
+        meter.accumulate(&[&[0.5], &[-0.9]]);
+        assert_eq!(meter.read_and_reset(), [0.75, 0.9]);
+        assert_eq!(meter.read_and_reset(), [0.0, 0.0]);
+        meter.accumulate(&[&[0.25], &[0.5]]);
+        meter.reset();
+        assert_eq!(meter.read_and_reset(), [0.0, 0.0]);
+        let mut mono = PeakMeter::new(Width::Mono);
+        mono.accumulate(&[&[-1.25]]);
+        assert_eq!(mono.read_and_reset(), [1.25, 0.0]);
+    }
+
+    #[test]
+    fn sends_apply_gain_then_pan_or_balance_and_add_without_replacing() {
+        let mut send = Send::new(SampleRate::Hz48000);
+        send.gain.set_gain_db(-6.0);
+        send.pan.set_position(-1.0);
+        send.reset();
+        let mut left = [0.25; 2];
+        let mut right = [0.5; 2];
+        send.add_mono(&[1.0, -1.0], &mut left, &mut right);
+        let gain = linear_gain(-6.0).unwrap();
+        assert_eq!(left, [0.25 + gain, 0.25 - gain]);
+        assert_eq!(right, [0.5; 2]);
+        send.pan.set_position(0.0);
+        send.reset();
+        send.add_stereo(&[1.0, 0.0], &[0.0, 1.0], &mut left, &mut right);
+        assert_eq!(left[0], (0.25 + gain) + gain);
+        assert_eq!(right, [0.5, 0.5 + gain]);
+    }
+
+    #[test]
+    fn summing_uses_the_callers_source_order() {
+        let mut destination = [0.0];
+        for sample in [16_777_216.0, 1.0, -16_777_216.0] {
+            sum_into(&[sample], 1.0, &mut destination);
+        }
+        assert_eq!(destination, [0.0]);
+        destination.fill(0.0);
+        for sample in [16_777_216.0, -16_777_216.0, 1.0] {
+            sum_into(&[sample], 1.0, &mut destination);
+        }
+        assert_eq!(destination, [1.0]);
+    }
+
+    #[test]
+    fn stereo_polarity_is_independent_and_mono_expansion_has_the_pan_law() {
+        let config = KernelConfig::new(SampleRate::Hz48000, Width::Stereo, 16).unwrap();
+        let mut base = Base::new(&config);
+        base.set_param(ParamId(7), 1.0);
+        let mut left = [0.5; 2];
+        let mut right = [0.25; 2];
+        base.process(&mut [&mut left, &mut right]);
+        assert_eq!(left, [0.5; 2]);
+        assert_eq!(right, [-0.25; 2]);
+        let config = KernelConfig::new(SampleRate::Hz48000, Width::Mono, 16).unwrap();
+        let mut base = Base::new(&config);
+        base.process_mono_to_stereo(&[1.0, -1.0], &mut left, &mut right);
+        let centre = std::f32::consts::FRAC_1_SQRT_2;
+        assert_eq!(left, [centre, -centre]);
+        assert_eq!(right, left);
+        assert_eq!(base.meter.read_and_reset(), [1.0, 0.0]);
+    }
+
+    #[test]
+    fn processing_is_bit_identical_across_block_boundaries_and_reset_keeps_targets() {
+        const CONTROL_FRAME: usize = 32;
+
+        for rate in SampleRate::ALL {
+            for width in [Width::Mono, Width::Stereo] {
+                let config = KernelConfig::new(rate, width, MAX_BLOCK_FRAMES).unwrap();
+                let input: Vec<_> = (0..2048_u16).map(|n| (f32::from(n) * 0.3).sin()).collect();
+                let render = |base: &mut Base, block_frames: &[usize]| {
+                    for (id, value) in [(1, 6.0), (2, 1.0), (3, 0.5), (5, -12.0), (6, 25.0)] {
+                        base.set_param(ParamId(id), value);
+                    }
+                    let mut left = input.clone();
+                    let mut right = input.clone();
+                    let mut start = 0;
+                    let mut block_index = 0;
+                    while start < input.len() {
+                        if start == CONTROL_FRAME {
+                            base.set_param(ParamId(3), 2.0);
+                            base.set_param(ParamId(6), -75.0);
+                        }
+                        let end = (start + block_frames[block_index % block_frames.len()])
+                            .min(input.len());
+                        // Every partition must stop at the same control sample.
+                        let end = if start < CONTROL_FRAME {
+                            end.min(CONTROL_FRAME)
+                        } else {
+                            end
+                        };
+                        let mut channels = [&mut left[start..end], &mut right[start..end]];
+                        base.process(&mut channels[..width.channels()]);
+                        start = end;
+                        block_index += 1;
+                    }
+                    (left, right, base.meter.read_and_reset())
+                };
+                let mut whole = Base::new(&config);
+                let mut split = Base::new(&config);
+                let mut single = Base::new(&config);
+                let reference = render(&mut whole, &[MAX_BLOCK_FRAMES]);
+                assert_eq!(reference, render(&mut split, &[1, 31, 480, 512]));
+                assert_eq!(reference, render(&mut single, &[1]));
+                whole.set_param(ParamId(4), 1.0);
+                whole.reset();
+                let mut left = [1.0; 8];
+                let mut right = [1.0; 8];
+                let mut channels = [&mut left[..], &mut right[..]];
+                whole.process(&mut channels[..width.channels()]);
+                assert_eq!(left, [0.0; 8]);
+                if width == Width::Stereo {
+                    assert_eq!(right, [0.0; 8]);
+                }
+                assert_eq!(whole.meter.read_and_reset(), [0.0; 2]);
+            }
+        }
+    }
+}

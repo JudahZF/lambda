@@ -1,0 +1,234 @@
+//! Typed model errors. Each names the objects at fault, so a UI can show
+//! them. The protocol sends them to clients. CDDL `model-error`.
+
+use minicbor::{Decode, Encode};
+
+use crate::edit::InsertSlot;
+use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, StripRef, TemplateId};
+use crate::param::ParamRef;
+use crate::patch::IoChannel;
+use crate::strip::SourceSide;
+
+/// Why the model rejects a show, an edit or a parameter set.
+#[derive(Clone, Debug, PartialEq, thiserror::Error, Encode, Decode)]
+#[cbor(flat)]
+pub enum ModelError {
+    /// Two objects have the same ID. Names the second one.
+    #[error("duplicate ID {0:?}")]
+    #[n(0)]
+    DuplicateId(#[n(0)] ObjectRef),
+    /// An edit or a reference names an object that does not exist.
+    #[error("{0:?} does not exist")]
+    #[n(1)]
+    NotFound(#[n(0)] ObjectRef),
+    /// An object refers to an object that does not exist.
+    #[error("{from:?} refers to {to:?}, which does not exist")]
+    #[n(2)]
+    Dangling {
+        /// The object that holds the reference.
+        #[n(0)]
+        from: ObjectRef,
+        /// The missing object.
+        #[n(1)]
+        to: ObjectRef,
+    },
+    /// A strip has an insert count that its kind does not allow: 4 or 8 for
+    /// a channel, 4 for a bus.
+    #[error("{strip:?} has {count} insert positions")]
+    #[n(3)]
+    InsertCount {
+        /// The strip.
+        #[n(0)]
+        strip: StripRef,
+        /// Its insert count.
+        #[n(1)]
+        count: u32,
+    },
+    /// An insert position does not exist.
+    #[error("{0:?} does not exist")]
+    #[n(4)]
+    NoSuchSlot(#[n(0)] InsertSlot),
+    /// An FX instance is put in an insert position that is not empty.
+    #[error("{0:?} is not empty")]
+    #[n(5)]
+    SlotOccupied(#[n(0)] InsertSlot),
+    /// An FX instance is in more than one insert position.
+    #[error("{0:?} is in more than one insert position")]
+    #[n(6)]
+    FxPlacedTwice(#[n(0)] FxId),
+    /// An FX instance is in no insert position.
+    #[error("{0:?} is in no insert position")]
+    #[n(7)]
+    FxUnplaced(#[n(0)] FxId),
+    /// An FX instance's width differs from the width of its strip.
+    #[error("{fx:?} does not have the width of {strip:?}")]
+    #[n(8)]
+    WidthMismatch {
+        /// The FX instance.
+        #[n(0)]
+        fx: FxId,
+        /// The strip that holds it.
+        #[n(1)]
+        strip: StripRef,
+    },
+    /// The object exists but has no such parameter: an FX parameter ID that
+    /// the catalogue does not list, or the right polarity of a mono
+    /// channel.
+    #[error("{0:?} does not exist")]
+    #[n(9)]
+    NoSuchParam(#[n(0)] ParamRef),
+    /// A value has the wrong kind for its parameter.
+    #[error("{0:?} takes another kind of value")]
+    #[n(10)]
+    WrongValueKind(#[n(0)] ParamRef),
+    /// A number is outside its parameter's range, or is not whole where it
+    /// must be.
+    #[error("{value} is out of range for {target:?}")]
+    #[n(11)]
+    OutOfRange {
+        /// The parameter.
+        #[n(0)]
+        target: ParamRef,
+        /// The value.
+        #[cbor(n(1), with = "crate::cbor::float")]
+        value: f32,
+    },
+    /// A parameter set has a ramp, but only a continuous number can ramp.
+    #[error("{0:?} cannot ramp")]
+    #[n(12)]
+    RampNotAllowed(#[n(0)] ParamRef),
+    /// A scene stores a value that scenes do not store (solo, cue level).
+    #[error("{scene:?} stores {target:?}, which scenes do not store")]
+    #[n(13)]
+    NotSceneParam {
+        /// The scene.
+        #[n(0)]
+        scene: SceneId,
+        /// The parameter.
+        #[n(1)]
+        target: ParamRef,
+    },
+    /// A template value has a parameter ID that the catalogue does not
+    /// list, or a value out of range.
+    #[error("{template:?} position {position}: parameter {param} is unknown or out of range")]
+    #[n(14)]
+    TemplateParam {
+        /// The template.
+        #[n(0)]
+        template: TemplateId,
+        /// The insert position.
+        #[n(1)]
+        position: u8,
+        /// The parameter ID.
+        #[n(2)]
+        param: u16,
+    },
+    /// A template fills more insert positions than allowed.
+    #[error("{template:?} has {positions} insert positions, too many")]
+    #[n(15)]
+    TemplateTooLong {
+        /// The template.
+        #[n(0)]
+        template: TemplateId,
+        /// Its insert positions.
+        #[n(1)]
+        positions: u32,
+    },
+    /// Bus sends make a cycle. Lists the buses on the cycle, in send order.
+    #[error("bus sends make a cycle: {0:?}")]
+    #[n(16)]
+    BusCycle(#[n(0)] Vec<BusId>),
+    /// The sends into a bus need more connections than its profile has.
+    #[error("{bus:?} needs {needed} input connections, its profile has {available}")]
+    #[n(17)]
+    BusFanIn {
+        /// The bus.
+        #[n(0)]
+        bus: BusId,
+        /// The mono connections that its sends need.
+        #[n(1)]
+        needed: u32,
+        /// The connections of its profile.
+        #[n(2)]
+        available: u32,
+    },
+    /// A strip has two sends to one bus.
+    #[error("{from:?} has two sends to {to:?}")]
+    #[n(18)]
+    DuplicateSend {
+        /// The sending strip.
+        #[n(0)]
+        from: StripRef,
+        /// The bus.
+        #[n(1)]
+        to: BusId,
+    },
+    /// A channel side is patched twice.
+    #[error("{channel:?} source {side:?} is patched twice")]
+    #[n(19)]
+    DuplicateInputPatch {
+        /// The channel.
+        #[n(0)]
+        channel: ChannelId,
+        /// The side.
+        #[n(1)]
+        side: SourceSide,
+    },
+    /// Two sources feed one output channel.
+    #[error("output {0:?} has two sources")]
+    #[n(20)]
+    OutputConflict(#[n(0)] IoChannel),
+    /// A stereo patch starts at the last I/O channel, so its pair does not
+    /// exist.
+    #[error("the stereo pair at {0:?} passes the last I/O channel")]
+    #[n(21)]
+    IoChannelRange(#[n(0)] IoChannel),
+    /// Two scenes have the same number. Names the second one.
+    #[error("{scene:?} has number {number}, which another scene has")]
+    #[n(22)]
+    DuplicateSceneNumber {
+        /// The scene.
+        #[n(0)]
+        scene: SceneId,
+        /// The number.
+        #[n(1)]
+        number: u16,
+    },
+    /// A MIDI binding sets a parameter that is not a continuous number.
+    #[error("MIDI cannot set {0:?}")]
+    #[n(23)]
+    MidiTarget(#[n(0)] ParamRef),
+    /// A position in an ordered list is past its end.
+    #[error("position {index} is past the end ({len})")]
+    #[n(24)]
+    Position {
+        /// The position.
+        #[n(0)]
+        index: u32,
+        /// The list length.
+        #[n(1)]
+        len: u32,
+    },
+    /// A strip has no send to a bus.
+    #[error("{from:?} has no send to {to:?}")]
+    #[n(25)]
+    NoSuchSend {
+        /// The strip.
+        #[n(0)]
+        from: StripRef,
+        /// The bus.
+        #[n(1)]
+        to: BusId,
+    },
+    /// A scene stores the same parameter more than once.
+    #[error("{scene:?} stores {target:?} more than once")]
+    #[n(26)]
+    DuplicateSetting {
+        /// The scene.
+        #[n(0)]
+        scene: SceneId,
+        /// The repeated parameter.
+        #[n(1)]
+        target: ParamRef,
+    },
+}

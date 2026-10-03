@@ -1,1 +1,35 @@
 //! Lambda control messages and their CBOR encoding.
+//!
+//! The same messages travel in-process, over WebSocket to a PC engine, and
+//! over WebSocket to a Qubit role. A client sends [`ClientMessage`]s; an
+//! engine sends [`EngineMessage`]s. A client starts with a hello; the
+//! engine refuses an unknown major version. Every request carries a
+//! [`RequestId`] that its [`Response`] echoes.
+//!
+//! Encode with [`lambda_model::cbor::encode`] and decode with
+//! [`lambda_model::cbor::decode`]. `spec/protocol.cddl` is the schema. No
+//! transport.
+
+mod capabilities;
+mod hello;
+mod message;
+mod request;
+mod response;
+mod stream;
+
+pub use capabilities::{
+    Backend, BackendKind, Budget, BudgetBasis, Capabilities, DspLoad, EngineKind, FxSupport,
+};
+pub use hello::{
+    ClientHello, ClientToken, EngineHello, EngineId, PROTOCOL_VERSION, ProtocolVersion, Refusal,
+    RefusalReason, RunId,
+};
+pub use message::{ClientMessage, EngineMessage};
+pub use request::{
+    Chunk, MAX_CHUNK, Request, RequestId, SceneRequest, ShowRequest, StateMode, Subscribe,
+    Transaction,
+};
+pub use response::{
+    Accepted, Failure, Limit, Reason, Rejected, Response, Revision, ShowEntry, Subscribed,
+};
+pub use stream::{Delta, DspTime, FxReduction, MeterFrame, StripMeters, Telemetry, TunnelCounters};
