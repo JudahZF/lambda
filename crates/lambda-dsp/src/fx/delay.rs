@@ -70,35 +70,57 @@ impl Division {
     }
 }
 
-// Delay positions need f64 ramps. At long times, f32 steps can round to
-// zero or accumulate a many-sample error before the final target jump.
 #[derive(Debug)]
-struct TapRamp {
-    value: f64,
-    target: f64,
-    step: f64,
-    remaining: u32,
-    ramp_frames: u32,
+struct TapCrossfade {
+    current: f64,
+    destination: f64,
+    requested: f64,
+    elapsed: u32,
+    fade_frames: u32,
 }
 
-impl TapRamp {
-    fn tick(&mut self) -> f64 {
-        match self.remaining {
-            0 => {}
-            1 => {
-                self.value = self.target;
-                self.remaining = 0;
-            }
-            _ => {
-                self.value += self.step;
-                self.remaining -= 1;
-            }
+impl TapCrossfade {
+    #[allow(
+        clippy::float_cmp,
+        reason = "tap targets are finite; an identical target must not start a fade"
+    )]
+    fn set_target(&mut self, target: f64) {
+        self.requested = target;
+        if self.elapsed == self.fade_frames && target != self.current {
+            self.destination = target;
+            self.elapsed = 0;
         }
-        self.value
+    }
+
+    #[allow(
+        clippy::float_cmp,
+        clippy::cast_possible_truncation,
+        reason = "tap targets are finite; the crossfade fraction is in 0..=1"
+    )]
+    fn tick(&mut self) -> (f64, f64, f32) {
+        if self.elapsed == self.fade_frames && self.requested != self.current {
+            self.destination = self.requested;
+            self.elapsed = 0;
+        }
+        if self.elapsed < self.fade_frames {
+            self.elapsed += 1;
+            if self.elapsed < self.fade_frames {
+                let fraction = (f64::from(self.elapsed) / f64::from(self.fade_frames)) as f32;
+                return (self.current, self.destination, fraction);
+            }
+            self.current = self.destination;
+        }
+        (self.current, self.current, 0.0)
+    }
+
+    fn reset(&mut self) {
+        self.current = self.requested;
+        self.destination = self.requested;
+        self.elapsed = self.fade_frames;
     }
 }
 
-/// A delay with independent taps and optional cross-channel feedback.
+/// A delay with two fixed taps and optional cross-channel feedback.
 #[derive(Debug)]
 pub struct Delay {
     channels: usize,
@@ -109,7 +131,7 @@ pub struct Delay {
     sync: bool,
     tempo_bpm: f32,
     division: Division,
-    time_frames: TapRamp,
+    time_frames: TapCrossfade,
     feedback: Smoother,
     high_pass_pole: Smoother,
     high_pass_amount: Smoother,
@@ -135,18 +157,9 @@ impl Delay {
         (time_ms * self.sample_rate_hz / 1_000.0) as f32
     }
 
-    #[allow(
-        clippy::float_cmp,
-        reason = "an identical finite target must not restart an active ramp"
-    )]
     fn update_time(&mut self) {
         let target = f64::from(self.target_frames());
-        if target != self.time_frames.target {
-            self.time_frames.target = target;
-            self.time_frames.step =
-                (target - self.time_frames.value) / f64::from(self.time_frames.ramp_frames);
-            self.time_frames.remaining = self.time_frames.ramp_frames;
-        }
+        self.time_frames.set_target(target);
     }
 
     #[allow(
@@ -171,14 +184,18 @@ impl Delay {
         let whole = delay_frames.floor() as usize;
         let fraction = (delay_frames - whole as f64) as f32;
         let newer = (self.write + self.buffer.len() - whole) % self.buffer.len();
-        let older = if newer == 0 {
-            self.buffer.len() - 1
-        } else {
-            newer - 1
-        };
         let near = self.buffer[newer][channel];
-        let far = self.buffer[older][channel];
-        flush_subnormal(near + fraction * (far - near))
+        if fraction > 0.0 {
+            let older = if newer == 0 {
+                self.buffer.len() - 1
+            } else {
+                newer - 1
+            };
+            let far = self.buffer[older][channel];
+            flush_subnormal(near + fraction * (far - near))
+        } else {
+            flush_subnormal(near)
+        }
     }
 }
 
@@ -230,12 +247,12 @@ impl Kernel for Delay {
             sync: false,
             tempo_bpm: 120.0,
             division: Division::Quarter,
-            time_frames: TapRamp {
-                value: 0.0,
-                target: 0.0,
-                step: 0.0,
-                remaining: 0,
-                ramp_frames: rate.hz() / 50,
+            time_frames: TapCrossfade {
+                current: 0.0,
+                destination: 0.0,
+                requested: 0.0,
+                elapsed: rate.hz() / 50,
+                fade_frames: rate.hz() / 50,
             },
             feedback: Smoother::new(0.3, rate, PARAM_RAMP_MS),
             high_pass_pole: Smoother::new(0.0, rate, PARAM_RAMP_MS),
@@ -246,8 +263,8 @@ impl Kernel for Delay {
             ping_pong: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             mix: Smoother::new(1.0, rate, PARAM_RAMP_MS),
         };
-        delay.time_frames.target = f64::from(delay.target_frames());
-        delay.time_frames.value = delay.time_frames.target;
+        delay.time_frames.requested = f64::from(delay.target_frames());
+        delay.time_frames.reset();
         delay.high_pass_pole.jump(delay.pole(120.0));
         delay.low_pass_pole.jump(delay.pole(8_000.0));
         delay
@@ -294,7 +311,7 @@ impl Kernel for Delay {
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         for frame in 0..channels[0].len() {
-            let delay_frames = self.time_frames.tick();
+            let (old_tap, new_tap, fraction) = self.time_frames.tick();
             let feedback = self.feedback.tick().clamp(0.0, 0.95);
             let high_pass_pole = self.high_pass_pole.tick().clamp(0.0, 1.0);
             let high_pass_amount = self.high_pass_amount.tick().clamp(0.0, 1.0);
@@ -305,7 +322,13 @@ impl Kernel for Delay {
             let mut filtered = [0.0; 2];
 
             for channel in 0..self.channels {
-                wet[channel] = self.read_tap(channel, delay_frames);
+                let old = self.read_tap(channel, old_tap);
+                wet[channel] = if fraction > 0.0 {
+                    let new = self.read_tap(channel, new_tap);
+                    flush_subnormal(old + fraction * (new - old))
+                } else {
+                    old
+                };
                 self.high_pass_state[channel] = flush_subnormal(
                     (1.0 - high_pass_pole) * wet[channel]
                         + high_pass_pole * self.high_pass_state[channel],
@@ -347,9 +370,7 @@ impl Kernel for Delay {
         self.write = 0;
         self.high_pass_state = [0.0; 2];
         self.low_pass_state = [0.0; 2];
-        self.time_frames.value = self.time_frames.target;
-        self.time_frames.step = 0.0;
-        self.time_frames.remaining = 0;
+        self.time_frames.reset();
         self.feedback.jump(self.feedback.target());
         self.high_pass_pole.jump(self.high_pass_pole.target());
         self.high_pass_amount.jump(self.high_pass_amount.target());
@@ -424,7 +445,7 @@ mod tests {
         for rate in SampleRate::ALL {
             let mut delay = make_delay(rate, Width::Mono);
             unfiltered(&mut delay, 1.01, 0.0);
-            let target = delay.time_frames.target;
+            let target = delay.time_frames.requested;
             let whole = target.floor() as usize;
             let fraction = (target - whole as f64) as f32;
             let mut audio = vec![vec![0.0; whole + 3]];
@@ -490,7 +511,7 @@ mod tests {
                         * f64::from(rate.hz())
                         / 1_000.0;
                     let frame = expected.round() as usize;
-                    assert_eq!(delay.time_frames.value, frame as f64);
+                    assert_eq!(delay.time_frames.current, frame as f64);
                     let mut audio = vec![vec![0.0; frame + 1]];
                     audio[0][0] = 1.0;
                     render(&mut delay, &mut audio, MAX_BLOCK_FRAMES);
@@ -501,7 +522,7 @@ mod tests {
                     assert!(audio[0][..frame].iter().all(|&sample| sample == 0.0));
                     delay.set_param(ParamId(5), 0.0);
                     delay.reset();
-                    assert_eq!(delay.time_frames.value, f64::from(rate.hz() * 2));
+                    assert_eq!(delay.time_frames.current, f64::from(rate.hz() * 2));
                 }
             }
         }
@@ -616,52 +637,210 @@ mod tests {
     }
 
     #[test]
-    fn time_changes_slew_the_read_position_for_twenty_ms() {
+    fn time_changes_crossfade_fixed_taps_for_twenty_ms() {
         for rate in SampleRate::ALL {
-            let mut delay = make_delay(rate, Width::Mono);
-            unfiltered(&mut delay, 10.0, 0.0);
-            let warm_frames = (rate.hz() / 20) as usize;
-            let ramp_frames = (rate.hz() / 50) as usize;
-            let scale = rate.hz() as f32;
-            let mut warm = vec![(0..warm_frames).map(|frame| frame as f32 / scale).collect()];
-            render(&mut delay, &mut warm, 47);
-            delay.set_param(ParamId(1), 20.0);
-            let mut audio = vec![
-                (warm_frames..warm_frames + ramp_frames + 2)
-                    .map(|frame| frame as f32 / scale)
-                    .collect(),
-            ];
-            render(&mut delay, &mut audio, 1);
-            for (frame, &sample) in audio[0].iter().enumerate() {
-                let fraction = ((frame + 1) as f32 / ramp_frames as f32).min(1.0);
-                let time_seconds = 0.01 + 0.01 * fraction;
-                let expected = (warm_frames + frame) as f32 / scale - time_seconds;
-                assert!((sample - expected).abs() < 2e-6, "{rate:?}, sample {frame}");
+            for width in Width::ALL {
+                let mut delay = make_delay(rate, width);
+                unfiltered(&mut delay, 10.0, 0.0);
+                let warm_frames = (rate.hz() / 20) as usize;
+                let fade_frames = (rate.hz() / 50) as usize;
+                let old_tap = (rate.hz() / 100) as usize;
+                let new_tap = (rate.hz() / 50) as usize;
+                let input = |frame: usize, channel: usize| {
+                    ((frame + channel * 29) as f32 * 0.17).sin() * 0.5
+                };
+                let mut warm: Vec<Vec<f32>> = (0..width.channels())
+                    .map(|channel| {
+                        (0..warm_frames)
+                            .map(|frame| input(frame, channel))
+                            .collect()
+                    })
+                    .collect();
+                render(&mut delay, &mut warm, 47);
+                delay.set_param(ParamId(1), 20.0);
+                let mut audio: Vec<Vec<f32>> = (0..width.channels())
+                    .map(|channel| {
+                        (warm_frames..warm_frames + fade_frames + 2)
+                            .map(|frame| input(frame, channel))
+                            .collect()
+                    })
+                    .collect();
+                render(&mut delay, &mut audio, 1);
+                for (channel, audio) in audio.iter().enumerate() {
+                    for (frame, &sample) in audio.iter().enumerate() {
+                        let fraction = ((frame + 1) as f32 / fade_frames as f32).min(1.0);
+                        let old = input(warm_frames + frame - old_tap, channel);
+                        let new = input(warm_frames + frame - new_tap, channel);
+                        let expected = old + fraction * (new - old);
+                        assert!(
+                            (sample - expected).abs() < 2e-6,
+                            "{rate:?}, {width:?}, channel {channel}, sample {frame}"
+                        );
+                    }
+                }
+                assert_eq!(delay.time_frames.current, new_tap as f64);
+                assert_eq!(delay.time_frames.elapsed, delay.time_frames.fade_frames);
             }
-            assert_eq!(delay.time_frames.value, f64::from(rate.hz() / 50));
-            assert_eq!(delay.time_frames.remaining, 0);
         }
     }
 
     #[test]
-    fn short_time_changes_near_bounds_have_no_accumulated_position_error() {
+    fn large_time_jump_stays_in_the_envelope_of_the_two_taps() {
+        for rate in SampleRate::ALL {
+            for width in Width::ALL {
+                let mut delay = make_delay(rate, width);
+                unfiltered(&mut delay, 10.0, 0.0);
+                let warm_frames = (rate.hz() * 2) as usize;
+                let old_tap = (rate.hz() / 100) as usize;
+                let fade_frames = (rate.hz() / 50) as usize;
+                // The two fixed taps are quiet and opposite. The history
+                // between them is louder, so a moving tap fails this check.
+                let mut warm: Vec<Vec<f32>> = (0..width.channels())
+                    .map(|channel| {
+                        let sign = if channel == 0 { 1.0 } else { -1.0 };
+                        (0..warm_frames)
+                            .map(|frame| {
+                                sign * if frame < fade_frames {
+                                    -0.25
+                                } else if frame >= warm_frames - old_tap {
+                                    0.25
+                                } else {
+                                    1.0
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                render(&mut delay, &mut warm, MAX_BLOCK_FRAMES);
+                delay.set_param(ParamId(1), MAX_TIME_MS);
+                let mut audio: Vec<Vec<f32>> = (0..width.channels())
+                    .map(|channel| vec![if channel == 0 { 0.25 } else { -0.25 }; fade_frames])
+                    .collect();
+                render(&mut delay, &mut audio, 64);
+                for (channel, audio) in audio.iter().enumerate() {
+                    let old = if channel == 0 { 0.25 } else { -0.25 };
+                    for (frame, &sample) in audio.iter().enumerate() {
+                        let fraction = (frame + 1) as f32 / fade_frames as f32;
+                        let expected = old + fraction * (-old - old);
+                        assert!((-0.25..=0.25).contains(&sample));
+                        assert!((sample - expected).abs() <= 2e-7);
+                    }
+                    assert_eq!(audio[fade_frames - 1], -old);
+                }
+                assert_eq!(delay.time_frames.current, warm_frames as f64);
+            }
+        }
+    }
+
+    #[test]
+    fn changes_during_a_fade_keep_only_the_latest_pending_destination() {
+        for rate in SampleRate::ALL {
+            for targets in [[30.0, 40.0], [30.0, 10.0], [30.0, 20.0]] {
+                let mut delay = make_delay(rate, Width::Mono);
+                unfiltered(&mut delay, 10.0, 0.0);
+                let old = delay.time_frames.current;
+                delay.set_param(ParamId(1), 20.0);
+                let first_destination = delay.time_frames.destination;
+                let fade_frames = delay.time_frames.fade_frames;
+                for frame in 1..=fade_frames {
+                    if frame == fade_frames / 2 {
+                        for target in targets {
+                            delay.set_param(ParamId(1), target);
+                        }
+                    }
+                    // An identical request must not restart the active fade.
+                    delay.set_param(ParamId(1), delay.time_ms);
+                    let mut silence = [0.0];
+                    delay.process(&mut [&mut silence]);
+                    assert_eq!(delay.time_frames.elapsed, frame);
+                    assert_eq!(delay.time_frames.destination, first_destination);
+                    assert_eq!(
+                        delay.time_frames.current,
+                        if frame == fade_frames {
+                            first_destination
+                        } else {
+                            old
+                        }
+                    );
+                }
+                let pending = delay.time_frames.requested;
+                let mut silence = [0.0];
+                delay.process(&mut [&mut silence]);
+                if targets[1] == 20.0 {
+                    // Requesting the active destination cancels the pending fade.
+                    assert_eq!(delay.time_frames.elapsed, fade_frames);
+                    assert_eq!(delay.time_frames.current, pending);
+                } else {
+                    assert_eq!(delay.time_frames.elapsed, 1);
+                    assert_eq!(delay.time_frames.current, first_destination);
+                    assert_eq!(delay.time_frames.destination, pending);
+                    for _ in 1..fade_frames {
+                        delay.process(&mut [&mut silence]);
+                    }
+                    assert_eq!(delay.time_frames.current, pending);
+                    assert_eq!(delay.time_frames.elapsed, fade_frames);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn feedback_uses_the_crossfaded_output_before_ping_pong_routing() {
+        for rate in SampleRate::ALL {
+            for width in Width::ALL {
+                let mut delay = make_delay(rate, width);
+                unfiltered(&mut delay, 10.0, 50.0);
+                delay.set_param(ParamId(9), 1.0);
+                delay.reset();
+                for (frame, samples) in delay.buffer.iter_mut().enumerate() {
+                    *samples = [
+                        (frame as f32 * 0.17).sin() * 0.5,
+                        (frame as f32 * 0.11).cos() * 0.25,
+                    ];
+                }
+                delay.set_param(ParamId(1), MAX_TIME_MS);
+                for _ in 0..delay.time_frames.fade_frames {
+                    let write = delay.write;
+                    let mut left = [0.125];
+                    let mut right = [-0.25];
+                    let mut channels = [&mut left[..], &mut right[..]];
+                    delay.process(&mut channels[..width.channels()]);
+                    let feedback_left = if width == Width::Stereo {
+                        right[0]
+                    } else {
+                        left[0]
+                    };
+                    assert!((delay.buffer[write][0] - (0.125 + 0.5 * feedback_left)).abs() <= 1e-7);
+                    if width == Width::Stereo {
+                        assert!((delay.buffer[write][1] - (-0.25 + 0.5 * left[0])).abs() <= 1e-7);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_time_changes_near_bounds_keep_fixed_positions_and_reach_exact_targets() {
         for rate in SampleRate::ALL {
             for (start_ms, target_ms) in [(1.01, 1.0), (1_999.75, 2_000.0), (1_999.99, 2_000.0)] {
                 let mut delay = make_delay(rate, Width::Mono);
                 unfiltered(&mut delay, start_ms, 0.0);
-                let start = delay.time_frames.value;
+                let start = delay.time_frames.current;
                 delay.set_param(ParamId(1), target_ms);
-                let target = delay.time_frames.target;
-                let ramp_frames = delay.time_frames.ramp_frames;
-                for frame in 1..=ramp_frames {
+                let target = delay.time_frames.destination;
+                let fade_frames = delay.time_frames.fade_frames;
+                for frame in 1..=fade_frames {
                     let mut silence = [0.0];
                     delay.process(&mut [&mut silence]);
-                    let expected =
-                        start + (target - start) * f64::from(frame) / f64::from(ramp_frames);
-                    assert!((delay.time_frames.value - expected).abs() < 1e-6);
+                    assert_eq!(delay.time_frames.elapsed, frame);
+                    assert_eq!(delay.time_frames.destination, target);
+                    assert_eq!(
+                        delay.time_frames.current,
+                        if frame == fade_frames { target } else { start }
+                    );
                     assert_eq!(silence, [0.0]);
                 }
-                assert_eq!(delay.time_frames.value, target);
+                assert_eq!(delay.time_frames.current, target);
             }
         }
     }
@@ -675,12 +854,13 @@ mod tests {
                 for delay in [&mut one, &mut many] {
                     unfiltered(delay, 1.0, 60.0);
                 }
-                for segment in 0..4 {
+                // Continue long enough to finish the pending fade at 96 kHz.
+                for segment in 0..8 {
                     let params: &[(u16, f32)] = match segment {
-                        0 => &[],
                         1 => &[(1, 1.75), (2, 90.0), (3, 4_000.0), (8, 250.0), (9, 1.0)],
                         2 => &[(1, 1.25), (3, 20_000.0), (8, 0.0), (4, 30.0)],
-                        _ => &[(5, 1.0), (6, 300.0), (7, 10.0), (9, 0.0)],
+                        3 => &[(5, 1.0), (6, 300.0), (7, 10.0), (9, 0.0)],
+                        _ => &[],
                     };
                     for &(id, value) in params {
                         one.set_param(ParamId(id), value);
@@ -702,6 +882,8 @@ mod tests {
                     render(&mut many, &mut actual, 127);
                     assert_eq!(actual, expected, "{rate:?}, {width:?}, segment {segment}");
                 }
+                assert_eq!(one.time_frames.current, one.time_frames.requested);
+                assert_eq!(many.time_frames.current, many.time_frames.requested);
             }
         }
     }
@@ -728,8 +910,12 @@ mod tests {
             }
             let mut partial = vec![vec![0.0; 37]; 2];
             render(&mut dirty, &mut partial, 37);
+            dirty.set_param(ParamId(1), 3.0);
+            clean.set_param(ParamId(1), 3.0);
             dirty.reset();
             clean.reset();
+            assert_eq!(dirty.time_frames.current, f64::from(rate.hz()) * 0.003);
+            assert_eq!(dirty.time_frames.elapsed, dirty.time_frames.fade_frames);
             let mut actual = vec![vec![0.0; 2_048]; 2];
             actual[0][0] = 1.0;
             let mut expected = actual.clone();

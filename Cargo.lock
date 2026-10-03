@@ -2083,6 +2083,9 @@ dependencies = [
 [[package]]
 name = "lambda-dsp"
 version = "0.1.0"
+dependencies = [
+ "assert_no_alloc",
+]
 
 [[package]]
 name = "lambda-engine"
@@ -2091,6 +2094,11 @@ dependencies = [
  "assert_no_alloc",
  "atomic_refcell",
  "audio_thread_priority",
+ "lambda-dsp",
+ "lambda-model",
+ "lambda-protocol",
+ "minicbor",
+ "rtrb",
  "thiserror 2.0.18",
 ]
 
@@ -2134,6 +2142,13 @@ dependencies = [
 [[package]]
 name = "lambda-vectors"
 version = "0.1.0"
+dependencies = [
+ "lambda-dsp",
+ "libm",
+ "minicbor",
+ "miniz_oxide",
+ "thiserror 2.0.18",
+]
 
 [[package]]
 name = "lazy_static"
@@ -3263,6 +3278,12 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
+
+[[package]]
+name = "rtrb"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9278fb35b3e730abe136e9b395b5b81b96d06b9f5478a50f0c8430a2237b22de"
 
 [[package]]
 name = "rustc-hash"

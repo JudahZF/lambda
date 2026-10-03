@@ -1,0 +1,213 @@
+//! The lead loop: plan install, parameter apply, block run.
+
+use std::cmp::Ordering;
+use std::iter;
+use std::mem;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rtrb::{Consumer, Producer};
+
+use super::{RING_BLOCKS, Shared};
+use crate::exec::{Pool, Priority};
+use crate::plan::{ParamRecord, Plan};
+
+/// The lead's ring ends.
+pub(super) struct Rings {
+    pub(super) plans: Consumer<Arc<Plan>>,
+    pub(super) returns: Producer<Arc<Plan>>,
+    pub(super) params: Consumer<ParamRecord>,
+    pub(super) input: Vec<Consumer<f32>>,
+    pub(super) output: Vec<Producer<f32>>,
+}
+
+/// What one [`Lead::step`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// It ran one block.
+    Ran,
+    /// No full input block was ready. Nothing changed.
+    Idle,
+    /// The runtime is stopped.
+    Stopped,
+}
+
+/// The DSP lead worker. It owns the pool and the plan that runs.
+///
+/// The host moves it to a thread that it has promoted to real-time
+/// priority at or above the helpers ([`exec::promote`](crate::exec::promote)),
+/// then calls [`Lead::run`].
+pub struct Lead {
+    pool: Pool<Plan>,
+    /// The installed plan. The pool holds another reference; so does the
+    /// control thread.
+    current: Arc<Plan>,
+    rings: Rings,
+    shared: Arc<Shared>,
+    period: Duration,
+    /// Input blocks taken. The lead owns `Shared::taken`.
+    taken: u64,
+    /// Output blocks written. The lead owns `Shared::published`.
+    published: u64,
+}
+
+impl Lead {
+    pub(super) fn new(
+        pool: Pool<Plan>,
+        current: Arc<Plan>,
+        rings: Rings,
+        shared: Arc<Shared>,
+        period: Duration,
+    ) -> Self {
+        Self {
+            pool,
+            current,
+            rings,
+            shared,
+            period,
+            taken: 0,
+            published: 0,
+        }
+    }
+
+    /// Runs blocks until [`RuntimeLink::stop`](super::RuntimeLink::stop).
+    /// Between blocks it parks; the I/O side unparks it. Then it drops the
+    /// pool (joins the helpers) and its plan reference, after the stop, so
+    /// off the audio path.
+    pub fn run(mut self) {
+        self.serve();
+    }
+
+    /// The loop of [`Lead::run`], without the final drop. Real-time.
+    pub(super) fn serve(&mut self) {
+        // `set` fails only if this lead served before, on this thread.
+        let _ = self.shared.lead.set(thread::current());
+        loop {
+            match self.step() {
+                Step::Ran => {}
+                // A wake that comes before the park makes the park return
+                // at once, so no block is missed.
+                Step::Idle => thread::park(),
+                Step::Stopped => return,
+            }
+        }
+    }
+
+    /// Runs one block if a full input block is ready, else returns at once.
+    /// For one block, in order:
+    ///
+    /// 1. Install every plan in the plan ring, in order, while the return
+    ///    ring has room: `new.install(&current)`, `pool.install(new)`, push
+    ///    the old plan into the return ring, update `installed`.
+    /// 2. Apply parameter records: a record for an older plan is dropped (the
+    ///    new plan already holds the show value); a record for a newer plan
+    ///    stays in the ring until that plan is installed.
+    /// 3. Copy the input block into the plan, run the pool, copy the plan's
+    ///    output block into the output rings. If the I/O side has not taken
+    ///    the older output blocks (only after a long lead stall), the new
+    ///    block is not written.
+    /// 4. Count the block, its time, and a deadline miss if it took longer
+    ///    than one period.
+    ///
+    /// Real-time: no allocation, no free, no lock, no wait.
+    ///
+    /// # Panics
+    ///
+    /// If a DSP task panicked (see [`Pool::run_block`]).
+    pub fn step(&mut self) -> Step {
+        if self.shared.stop.load(Acquire) {
+            return Step::Stopped;
+        }
+        if self.shared.captured.load(Acquire) == self.taken {
+            return Step::Idle;
+        }
+        let start = Instant::now();
+        self.install_plans();
+        self.apply_params();
+        self.take_input();
+        self.pool.run_block();
+        self.publish_output();
+        let elapsed = start.elapsed();
+
+        let shared = &*self.shared;
+        shared.blocks.fetch_add(1, Relaxed);
+        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        shared.block_ns.fetch_add(nanos, Relaxed);
+        if elapsed > self.period {
+            shared.deadline_misses.fetch_add(1, Relaxed);
+        }
+        Step::Ran
+    }
+
+    /// The priority that each pool helper got. Entry `i` is worker `i + 1`.
+    pub fn priorities(&self) -> &[Priority] {
+        self.pool.priorities()
+    }
+
+    /// Installs every queued plan in order. It reserves the return slot of
+    /// the old plan before it takes the new one, so the old plan always has
+    /// a place to go and is never dropped here.
+    fn install_plans(&mut self) {
+        while let Ok(slot) = self.rings.returns.write_chunk_uninit(1) {
+            let Ok(new) = self.rings.plans.pop() else {
+                return;
+            };
+            new.install(&self.current);
+            // `current` still holds the old plan, so this is not the last
+            // reference.
+            drop(self.pool.install(Arc::clone(&new)));
+            let old = mem::replace(&mut self.current, new);
+            let returned = slot.fill_from_iter(iter::once(old));
+            debug_assert_eq!(returned, 1, "the slot was reserved");
+            self.shared.installed.store(self.current.id().0, Release);
+        }
+    }
+
+    /// Applies the queued parameter records of the installed plan.
+    fn apply_params(&mut self) {
+        let id = self.current.id();
+        while let Ok(&record) = self.rings.params.peek() {
+            match record.plan.cmp(&id) {
+                Ordering::Greater => return,
+                Ordering::Equal => self.current.apply(record.slot, record.value),
+                Ordering::Less => {}
+            }
+            // A `ParamRecord` is `Copy`: popping frees nothing.
+            let _ = self.rings.params.pop();
+        }
+    }
+
+    /// Copies one input block from the input rings into the plan.
+    fn take_input(&mut self) {
+        let mut input = self.current.input_mut();
+        for (ring, channel) in self.rings.input.iter_mut().zip(input.iter_mut()) {
+            // The block counters guarantee a whole block; silence if not.
+            if ring.pop_entire_slice(channel).is_err() {
+                channel.fill(0.0);
+            }
+        }
+        drop(input);
+        self.taken += 1;
+        self.shared.taken.store(self.taken, Release);
+    }
+
+    /// Copies the plan's output block into the output rings.
+    fn publish_output(&mut self) {
+        let shared = &*self.shared;
+        // Like the input side: fewer than `RING_BLOCKS` waiting blocks means
+        // room in every ring.
+        if self.published - shared.played.load(Acquire) >= RING_BLOCKS as u64 {
+            return;
+        }
+        let output = self.current.output();
+        for (ring, channel) in self.rings.output.iter_mut().zip(output.iter()) {
+            let pushed = ring.push_entire_slice(channel);
+            debug_assert!(pushed.is_ok(), "the block counters guarantee room");
+        }
+        drop(output);
+        self.published += 1;
+        shared.published.store(self.published, Release);
+    }
+}

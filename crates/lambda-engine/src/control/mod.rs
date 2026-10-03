@@ -1,0 +1,90 @@
+//! Engine control: transactions, parameter sets, revisions, the delta
+//! history, subscriptions, scenes and their ramps, meters and telemetry
+//! (owner: control).
+//!
+//! [`EngineControl`] lives on the control thread. It applies one request
+//! at a time and never waits for the DSP side. The host gives it requests
+//! with [`EngineControl::handle`] and calls [`EngineControl::tick`] about
+//! every [`TICK`]. Messages for clients go into an `out` list; the host
+//! sends each request's response first, then `out` in order.
+//!
+//! Commit rules:
+//!
+//! - A transaction is stale if a structural commit (`Change::Edits` or
+//!   `Change::Show`) came after its base revision. Parameter commits do not
+//!   make it stale.
+//! - Every commit, structural or parameter, increments the revision by one
+//!   and becomes one [`Delta`](lambda_protocol::Delta) in the bounded
+//!   history and to every state subscriber, including the sender.
+//! - Edits that do not change the DSP graph (names, colours, scenes, safes,
+//!   templates, MIDI and OSC settings) commit without a new plan.
+//! - A rejected transaction names, in its `dsp-budget` reason, the strips
+//!   and FX instances that it adds.
+//! - Parameter sets: apply to the show
+//!   ([`Show::apply_sets`](lambda_model::Show::apply_sets)), then resolve
+//!   each target with [`Plan::param_slot`](crate::plan::Plan::param_slot)
+//!   of the latest committed plan and push a
+//!   [`ParamRecord`](crate::plan::ParamRecord). A full plan ring keeps an
+//!   ordered control-side queue. Records for an unsent plan stay here until
+//!   that plan is sent. Full parameter rings also retry at the next tick;
+//!   a newer value for the same slot replaces the waiting value.
+//! - Ramps longer than the built-in smoothing (a set with a ramp, or a
+//!   scene recall) run here: about every [`RAMP_STEP`] the control thread
+//!   sends the next intermediate target. A later set of the same target
+//!   cancels the ramp and any delayed recall switch (last writer wins).
+//!   The show and deltas hold final continuous targets; intermediate DSP
+//!   records do not add revisions. A recall changes mute-on at the start;
+//!   mute-off and all other switches change at the end.
+//! - Meters: about every [`METER_INTERVAL`], read the meters of the
+//!   installed plan ([`RuntimeLink::installed`](crate::runtime::RuntimeLink::installed))
+//!   once for the union of subscribed strips, and send each client its
+//!   strips.
+//! - Telemetry: about every [`TELEMETRY_INTERVAL`], from the pool telemetry
+//!   and the runtime counters.
+
+mod history;
+mod ramp;
+
+mod engine_control;
+
+use std::time::Duration;
+
+use lambda_protocol::EngineMessage;
+
+pub use engine_control::EngineControl;
+
+/// How often the host should call [`EngineControl::tick`].
+pub const TICK: Duration = Duration::from_millis(10);
+
+/// The interval between scene ramp targets.
+pub const RAMP_STEP: Duration = Duration::from_millis(10);
+
+/// The interval between meter frames (about 30 Hz).
+pub const METER_INTERVAL: Duration = Duration::from_millis(33);
+
+/// The interval between telemetry reports.
+pub const TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The ID that the host gives a connected client. Unique while the client
+/// is connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ClientId(pub u64);
+
+/// Where a request comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Origin {
+    /// A connected client.
+    Client(ClientId),
+    /// The engine host itself: MIDI, OSC, the offline runner. It has no
+    /// subscriptions; its commits still go to every subscriber.
+    Local,
+}
+
+/// A message for one client.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outgoing {
+    /// The client.
+    pub to: ClientId,
+    /// The message.
+    pub message: EngineMessage,
+}

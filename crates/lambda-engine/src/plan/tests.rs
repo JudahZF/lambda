@@ -1,0 +1,586 @@
+//! Compiler tests: layering, latency compensation, widths, carry-over and
+//! determinism. Plans run on an `exec::Pool`, as in the engine.
+
+use std::num::NonZeroU16;
+use std::sync::Arc;
+use std::time::Duration;
+
+use lambda_dsp::{FxKind, ParamId, SampleRate, Width};
+use lambda_model::{
+    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, FxId, FxInstance,
+    InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource, Show, ShowId, Solo, SourceSide,
+    StripRef, Tap,
+};
+
+use super::layout::Job;
+use super::*;
+use crate::cost::{Op, OpCount};
+use crate::exec::{Pool, PoolConfig, Program};
+
+const FRAMES: u16 = 64;
+
+fn plan_config(inputs: u16, outputs: u16) -> PlanConfig {
+    PlanConfig {
+        rate: SampleRate::Hz48000,
+        block: BlockFrames::new(FRAMES).expect("valid block"),
+        io: IoChannels { inputs, outputs },
+    }
+}
+
+fn compile(
+    id: u64,
+    show: &Show,
+    config: PlanConfig,
+    workers: usize,
+    previous: Option<&Plan>,
+) -> Plan {
+    show.validate().expect("valid show");
+    Plan::build(
+        PlanId(id),
+        Layout::new(show, config),
+        show,
+        workers,
+        previous,
+    )
+}
+
+fn new_show() -> Show {
+    Show::new(
+        ShowId::generate(),
+        "test",
+        SampleRate::Hz48000,
+        ClockSource::Tunnel,
+    )
+}
+
+/// Adds a channel fed by `input` (and the next input if stereo).
+fn add_channel(show: &mut Show, width: Width, input: u16) -> StripRef {
+    let id = ChannelId::generate();
+    show.channels
+        .push(Channel::new(id, "ch", width, InsertCount::Four));
+    show.patch.inputs.push(InputPatch {
+        channel: id,
+        side: SourceSide::A,
+        input: IoChannel(input),
+    });
+    StripRef::Channel(id)
+}
+
+/// Adds a bus, patched to `output` if given.
+fn add_bus(show: &mut Show, width: Width, output: Option<u16>) -> BusId {
+    let id = BusId::generate();
+    show.buses
+        .push(Bus::new(id, BusPreset::Group, width, BusProfile::In256));
+    if let Some(output) = output {
+        show.patch.outputs.push(OutputPatch {
+            source: OutputSource::Bus(id),
+            output: IoChannel(output),
+        });
+    }
+    id
+}
+
+/// The sends and inserts of a strip, and its width.
+fn parts(show: &mut Show, strip: StripRef) -> (&mut Vec<BusSend>, &mut Vec<Option<FxId>>, Width) {
+    match strip {
+        StripRef::Channel(id) => {
+            let ch = show
+                .channels
+                .iter_mut()
+                .find(|ch| ch.id == id)
+                .expect("channel");
+            (&mut ch.sends, &mut ch.inserts, ch.width)
+        }
+        StripRef::Bus(id) => {
+            let bus = show.buses.iter_mut().find(|bus| bus.id == id).expect("bus");
+            (&mut bus.sends, &mut bus.inserts, bus.width)
+        }
+    }
+}
+
+fn add_send(show: &mut Show, from: StripRef, to: BusId, tap: Tap, level_db: f32, pan: f32) {
+    let send = BusSend {
+        level_db,
+        pan,
+        ..BusSend::new(to, tap)
+    };
+    parts(show, from).0.push(send);
+}
+
+/// Puts a new FX instance of `kind` in the first free insert of `strip`.
+fn add_fx(show: &mut Show, strip: StripRef, kind: FxKind, params: &[(u16, f32)]) -> FxId {
+    let id = FxId::generate();
+    let (_, inserts, width) = parts(show, strip);
+    *inserts
+        .iter_mut()
+        .find(|slot| slot.is_none())
+        .expect("free insert") = Some(id);
+    let mut instance = FxInstance::new(id, kind, width);
+    for &(param, value) in params {
+        instance.params.0.insert(ParamId(param), value);
+    }
+    show.fx.push(instance);
+    id
+}
+
+/// Runs plans on a pool, one block at a time.
+struct Rig {
+    pool: Pool<Plan>,
+    plan: Arc<Plan>,
+}
+
+impl Rig {
+    fn new(plan: Plan, workers: u16) -> Self {
+        let plan = Arc::new(plan);
+        let config = PoolConfig {
+            workers: NonZeroU16::new(workers).expect("at least one worker"),
+            realtime: None,
+        };
+        let pool = Pool::start(config, (), Arc::clone(&plan)).expect("pool starts");
+        Self { pool, plan }
+    }
+
+    fn block(&mut self, input: &Planar) -> Planar {
+        *self.plan.input_mut() = input.clone();
+        self.pool.run_block();
+        self.plan.output().clone()
+    }
+
+    /// Installs `next` as the lead does.
+    fn switch(&mut self, next: Plan) {
+        next.install(&self.plan);
+        let next = Arc::new(next);
+        drop(self.pool.install(Arc::clone(&next)));
+        self.plan = next;
+    }
+}
+
+/// The bits of every sample, for exact comparison.
+fn bits(blocks: &[Planar]) -> Vec<u32> {
+    blocks
+        .iter()
+        .flat_map(|block| block.iter().flatten().map(|sample| sample.to_bits()))
+        .collect()
+}
+
+/// The admission budget and the runtime deadline use this period.
+#[test]
+fn period_is_block_over_rate() {
+    let config = PlanConfig {
+        rate: SampleRate::Hz48000,
+        block: BlockFrames::new(64).expect("valid block"),
+        io: IoChannels {
+            inputs: 0,
+            outputs: 0,
+        },
+    };
+    assert_eq!(config.period(), Duration::from_nanos(1_333_333));
+    assert!(BlockFrames::new(0).is_none());
+    assert!(BlockFrames::new(1025).is_none());
+}
+
+/// Layer 0 holds batches of 8 channels; then one layer per bus depth
+/// (group -> main -> matrix), whatever the show order of the buses; a bus
+/// with no source is at depth 1; the cue task is last. A bus gathers its
+/// sources in show order: channels, then buses.
+#[test]
+fn layers_follow_bus_depth() {
+    let mut show = new_show();
+    let channels: Vec<StripRef> = (0..9)
+        .map(|i| add_channel(&mut show, Width::Mono, i))
+        .collect();
+    // Show order: matrix, main, group, aux, unused.
+    let matrix = add_bus(&mut show, Width::Mono, Some(2));
+    let main = add_bus(&mut show, Width::Stereo, Some(0));
+    let group = add_bus(&mut show, Width::Stereo, None);
+    let aux = add_bus(&mut show, Width::Mono, None);
+    add_bus(&mut show, Width::Stereo, None);
+    add_send(
+        &mut show,
+        StripRef::Bus(main),
+        matrix,
+        Tap::PostFader,
+        0.0,
+        0.0,
+    );
+    add_send(
+        &mut show,
+        StripRef::Bus(group),
+        main,
+        Tap::PostFader,
+        0.0,
+        0.0,
+    );
+    for &channel in &channels[..4] {
+        add_send(&mut show, channel, group, Tap::PostFader, 0.0, 0.0);
+    }
+    for &channel in &channels[5..] {
+        add_send(&mut show, channel, main, Tap::PostFader, 0.0, 0.0);
+    }
+    add_send(&mut show, channels[0], aux, Tap::PreFader, 0.0, 0.0);
+    show.validate().expect("valid show");
+
+    let layout = Layout::new(&show, plan_config(9, 3));
+    // Strip indices: channels 0..9, matrix 9, main 10, group 11, aux 12,
+    // unused 13.
+    assert_eq!(
+        layout.layers,
+        [
+            vec![Job::Channels(0..8), Job::Channels(8..9)],
+            vec![Job::Bus(11), Job::Bus(12), Job::Bus(13)],
+            vec![Job::Bus(10)],
+            vec![Job::Bus(9)],
+            vec![Job::Cue],
+        ]
+    );
+    let costs: Vec<usize> = layout.costs().iter().map(Vec::len).collect();
+    assert_eq!(costs, [2, 3, 1, 1, 1]);
+    let main_sources: Vec<usize> = layout.sources[layout.strips[10].sources.clone()]
+        .iter()
+        .map(|source| source.from)
+        .collect();
+    assert_eq!(main_sources, [5, 6, 7, 8, 11]);
+    assert!(layout.costs()[2][0].ops.contains(&OpCount {
+        op: Op::Source(Width::Mono),
+        count: 4,
+    }));
+}
+
+/// An impulse through a channel with a 2x-saturation insert (32 frames of
+/// latency) and through a channel without one reaches the bus at the same
+/// sample. The declared path latency is 32 frames.
+#[test]
+fn compensation_aligns_bus_sources() {
+    let mut show = new_show();
+    let saturated = add_channel(&mut show, Width::Mono, 0);
+    let direct = add_channel(&mut show, Width::Mono, 0);
+    let bus = add_bus(&mut show, Width::Mono, Some(0));
+    // Mix 0%: the kernel output is the input delayed by its latency.
+    add_fx(&mut show, saturated, FxKind::ToneSaturation, &[(5, 0.0)]);
+    add_send(&mut show, saturated, bus, Tap::PostFader, 0.0, 0.0);
+    add_send(&mut show, direct, bus, Tap::PostFader, 0.0, 0.0);
+
+    let plan = compile(1, &show, plan_config(1, 1), 1, None);
+    assert_eq!(plan.latency(), 32);
+    let mut rig = Rig::new(plan, 1);
+    let frames = usize::from(FRAMES);
+    let mut input = Planar::new(1, frames);
+    input.channel_mut(0)[3] = 0.5;
+    let first = rig.block(&input);
+    let output = first.channel(0);
+    for (frame, sample) in output.iter().enumerate() {
+        if frame == 35 {
+            assert!((sample - 1.0).abs() < 1e-5, "aligned sum {sample}");
+        } else {
+            assert!(sample.abs() < 1e-6, "frame {frame}: {sample}");
+        }
+    }
+}
+
+/// A stereo channel into a mono bus adds (left + right) / 2. A mono channel
+/// into a stereo bus: post-fader follows the channel pan; pre-fader uses
+/// the send pan.
+#[test]
+fn widths_convert_between_mono_and_stereo() {
+    let mut show = new_show();
+    let stereo = add_channel(&mut show, Width::Stereo, 0);
+    let mono = add_channel(&mut show, Width::Mono, 2);
+    let mono_bus = add_bus(&mut show, Width::Mono, Some(0));
+    let post_bus = add_bus(&mut show, Width::Stereo, Some(1));
+    let pre_bus = add_bus(&mut show, Width::Stereo, Some(3));
+    show.channels[1].pan = 100.0;
+    add_send(&mut show, stereo, mono_bus, Tap::PostFader, 0.0, 0.0);
+    add_send(&mut show, mono, post_bus, Tap::PostFader, 0.0, 0.0);
+    add_send(&mut show, mono, pre_bus, Tap::PreFader, 0.0, -100.0);
+
+    let mut rig = Rig::new(compile(1, &show, plan_config(3, 5), 1, None), 1);
+    let mut input = Planar::new(3, usize::from(FRAMES));
+    for (channel, level) in input.iter_mut().zip([0.5, 0.25, 0.5]) {
+        channel.fill(level);
+    }
+    let output = rig.block(&input);
+    let first: Vec<f32> = output.iter().map(|channel| channel[0]).collect();
+    assert_eq!(first, [0.375, 0.0, 0.5, 0.5, 0.0]);
+    assert!(
+        output
+            .iter()
+            .all(|channel| channel.iter().all(|s| s.to_bits() == channel[0].to_bits()))
+    );
+}
+
+/// A recompile that adds an unrelated bus keeps the state of a delay
+/// insert: the echo of an impulse sent before the recompile still sounds,
+/// bit for bit. Without carry-over the echo is lost.
+#[test]
+fn carry_over_keeps_fx_state() {
+    let mut before = new_show();
+    let channel = add_channel(&mut before, Width::Mono, 0);
+    let main = add_bus(&mut before, Width::Mono, Some(0));
+    // A 5 ms (240 frame) echo.
+    add_fx(&mut before, channel, FxKind::Delay, &[(1, 5.0)]);
+    add_send(&mut before, channel, main, Tap::PostFader, 0.0, 0.0);
+    let mut after = before.clone();
+    add_bus(&mut after, Width::Stereo, None);
+
+    let frames = usize::from(FRAMES);
+    let mut impulse = Planar::new(1, frames);
+    impulse.channel_mut(0)[0] = 0.5;
+    let silence = Planar::new(1, frames);
+    let config = plan_config(1, 1);
+    let render = |switch: Option<bool>| -> Vec<Planar> {
+        let mut rig = Rig::new(compile(1, &before, config, 1, None), 1);
+        let mut blocks = vec![rig.block(&impulse)];
+        if let Some(carry) = switch {
+            let previous = carry.then_some(&*rig.plan);
+            let next = compile(2, &after, config, 1, previous);
+            rig.switch(next);
+        }
+        blocks.extend((1..8).map(|_| rig.block(&silence)));
+        blocks
+    };
+
+    let reference = render(None);
+    assert!(
+        bits(&reference[3..])
+            .iter()
+            .any(|&b| f32::from_bits(b) != 0.0)
+    );
+    assert_eq!(bits(&render(Some(true))), bits(&reference));
+    assert!(
+        bits(&render(Some(false))[1..])
+            .iter()
+            .all(|&b| f32::from_bits(b) == 0.0)
+    );
+}
+
+/// A mixer-shaped show: 20 channels in three batches, inserts with and
+/// without latency, two bus depths, mono and stereo buses, and solos.
+/// Returns the show and its input channel count.
+fn mixer_show() -> (Show, u16) {
+    let mut show = new_show();
+    let group_a = add_bus(&mut show, Width::Stereo, Some(5));
+    let group_b = add_bus(&mut show, Width::Mono, None);
+    let fx_return = add_bus(&mut show, Width::Stereo, None);
+    let main = add_bus(&mut show, Width::Stereo, Some(0));
+    let matrix = add_bus(&mut show, Width::Mono, Some(2));
+    show.patch.outputs.push(OutputPatch {
+        source: OutputSource::Cue,
+        output: IoChannel(3),
+    });
+    add_fx(&mut show, StripRef::Bus(fx_return), FxKind::Reverb, &[]);
+    add_fx(&mut show, StripRef::Bus(main), FxKind::Compressor, &[]);
+    add_fx(
+        &mut show,
+        StripRef::Bus(group_b),
+        FxKind::ToneSaturation,
+        &[(1, 12.0)],
+    );
+    let mut input = 0;
+    for i in 0_u8..20 {
+        let width = if i % 3 == 0 {
+            Width::Stereo
+        } else {
+            Width::Mono
+        };
+        let channel = add_channel(&mut show, width, input);
+        input += if width == Width::Stereo { 2 } else { 1 };
+        let pan = f32::from(i) * 10.0 - 100.0;
+        if i % 2 == 0 {
+            add_fx(&mut show, channel, FxKind::Compressor, &[]);
+            add_send(&mut show, channel, group_a, Tap::PostFader, -3.0, pan);
+        }
+        if i % 3 == 0 {
+            add_fx(&mut show, channel, FxKind::Eq4, &[]);
+            add_send(&mut show, channel, group_b, Tap::PreFader, -6.0, 0.0);
+        }
+        if i % 5 == 0 {
+            add_fx(&mut show, channel, FxKind::ToneSaturation, &[(1, 12.0)]);
+        }
+        if i % 4 == 1 {
+            add_send(&mut show, channel, main, Tap::PostFader, 0.0, -pan);
+        }
+        add_send(&mut show, channel, fx_return, Tap::PreFader, -10.0, pan);
+    }
+    show.channels[1].solo = Solo::Pfl;
+    show.channels[2].solo = Solo::Afl;
+    for group in [group_a, group_b, fx_return] {
+        add_send(
+            &mut show,
+            StripRef::Bus(group),
+            main,
+            Tap::PostFader,
+            0.0,
+            0.0,
+        );
+    }
+    add_send(
+        &mut show,
+        StripRef::Bus(main),
+        matrix,
+        Tap::PostFader,
+        -2.0,
+        0.0,
+    );
+    add_send(
+        &mut show,
+        StripRef::Bus(group_b),
+        matrix,
+        Tap::PreFader,
+        -4.0,
+        0.0,
+    );
+    (show, input)
+}
+
+/// A mixer-shaped show gives bit-identical output for 1, 2 and 8 workers.
+#[test]
+fn output_is_bit_identical_for_any_worker_count() {
+    let (show, input) = mixer_show();
+    let config = plan_config(input, 7);
+    let frames = usize::from(FRAMES);
+    let mut state = 0x2545_F491_u32;
+    let blocks: Vec<Planar> = (0..6)
+        .map(|_| {
+            let mut block = Planar::new(usize::from(input), frames);
+            for (channel, side) in block.iter_mut().zip(1_u16..) {
+                for sample in channel {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    let unit = f32::from(u16::try_from(state >> 16).unwrap_or(0)) / 32768.0 - 1.0;
+                    *sample = unit / f32::from(side);
+                }
+            }
+            block
+        })
+        .collect();
+    let render = |workers: u16| -> Vec<u32> {
+        let plan = compile(1, &show, config, usize::from(workers), None);
+        assert!(plan.layers().len() >= 4, "batches, two bus depths, cue");
+        let mut rig = Rig::new(plan, workers);
+        let output: Vec<Planar> = blocks.iter().map(|block| rig.block(block)).collect();
+        bits(&output)
+    };
+
+    let one = render(1);
+    assert!(one.iter().any(|&b| f32::from_bits(b) != 0.0));
+    assert_eq!(render(2), one);
+    assert_eq!(render(8), one);
+}
+
+/// Every audience output has the declared path latency, including a shorter bus.
+/// Cue remains a monitoring path. Output delay history survives an unrelated edit.
+#[test]
+fn compensation_aligns_outputs_and_carries_their_history() {
+    let mut show = new_show();
+    let channel = add_channel(&mut show, Width::Mono, 0);
+    let delayed = add_bus(&mut show, Width::Mono, Some(0));
+    let fast = add_bus(&mut show, Width::Mono, Some(1));
+    add_fx(
+        &mut show,
+        StripRef::Bus(delayed),
+        FxKind::ToneSaturation,
+        &[(5, 0.0)],
+    );
+    for bus in [delayed, fast] {
+        add_send(&mut show, channel, bus, Tap::PostFader, 0.0, 0.0);
+    }
+    show.cue.idle = lambda_model::CueSource::Bus(fast);
+    show.patch.outputs.push(OutputPatch {
+        source: OutputSource::Cue,
+        output: IoChannel(2),
+    });
+    let config = plan_config(1, 4);
+    let mut rig = Rig::new(compile(1, &show, config, 2, None), 2);
+    let latency = usize::try_from(rig.plan.latency()).unwrap();
+    assert_eq!(latency, 32);
+    let mut impulse = Planar::new(1, usize::from(FRAMES));
+    impulse.channel_mut(0)[0] = 0.5;
+    let output = rig.block(&impulse);
+    for side in 0..2 {
+        assert_eq!(
+            output
+                .channel(side)
+                .iter()
+                .position(|sample| sample.abs() > 1e-6),
+            Some(latency)
+        );
+        assert!((output.channel(side)[latency] - 0.5).abs() < 1e-6);
+    }
+    assert_eq!(
+        output.channel(2)[0].to_bits(),
+        0.5_f32.to_bits(),
+        "cue is not compensated"
+    );
+    // An impulse in the last frame is still in both 32-frame delay paths at install.
+    impulse.fill(0.0);
+    impulse.channel_mut(0)[63] = 0.25;
+    rig.block(&impulse);
+    add_bus(&mut show, Width::Mono, None);
+    rig.switch(compile(2, &show, config, 2, Some(&rig.plan)));
+    let output = rig.block(&Planar::new(1, usize::from(FRAMES)));
+    for side in 0..2 {
+        assert!((output.channel(side)[31] - 0.25).abs() < 1e-6);
+    }
+}
+
+/// Bus input meters read the sum before inserts, and mono-bus AFL matches its output.
+#[test]
+fn bus_input_meters_and_mono_afl_use_the_bus_signal() {
+    let mut show = new_show();
+    let channel = add_channel(&mut show, Width::Mono, 0);
+    let bus = add_bus(&mut show, Width::Mono, Some(0));
+    add_send(&mut show, channel, bus, Tap::PostFader, 0.0, 0.0);
+    show.buses[0].solo = Solo::Afl;
+    show.buses[0].pan = 100.0;
+    show.buses[0].fader_db = -6.0;
+    show.patch.outputs.push(OutputPatch {
+        source: OutputSource::Cue,
+        output: IoChannel(1),
+    });
+    let mut rig = Rig::new(compile(1, &show, plan_config(1, 3), 1, None), 1);
+    let mut input = Planar::new(1, usize::from(FRAMES));
+    input.fill(0.5);
+    let output = rig.block(&input);
+    assert_eq!(output.channel(1), output.channel(0));
+    assert_eq!(output.channel(2), output.channel(0));
+    let meters = rig.plan.meters().read(&[StripRef::Bus(bus)]);
+    assert!((meters[0].input[0] - lambda_dsp::gain_to_db(0.5)).abs() < 1e-5);
+    assert!((meters[0].post_fader[0] - meters[0].input[0] + 6.0).abs() < 1e-5);
+}
+
+/// Structural installs must not restart an active or settled FX target ramp.
+#[test]
+fn carried_fx_targets_do_not_restart_smoothing() {
+    let mut before = new_show();
+    let channel = add_channel(&mut before, Width::Mono, 0);
+    let main = add_bus(&mut before, Width::Mono, Some(0));
+    add_send(&mut before, channel, main, Tap::PostFader, 0.0, 0.0);
+    let fx = add_fx(&mut before, channel, FxKind::Eq4, &[]);
+    let target = lambda_model::ParamRef::Fx(fx, ParamId(2 * 16 + 3));
+    let set = lambda_model::ParamSet {
+        target,
+        value: lambda_model::ParamValue::Number(12.0),
+        ramp: None,
+    };
+    let mut after = before.clone();
+    after.apply_sets(&[set]).unwrap();
+    add_bus(&mut after, Width::Mono, None);
+    let config = plan_config(1, 1);
+    let render = |swap: bool| {
+        let mut rig = Rig::new(compile(1, &before, config, 1, None), 1);
+        rig.plan
+            .apply(rig.plan.param_slot(&target).unwrap(), set.value);
+        let mut input = Planar::new(1, usize::from(FRAMES));
+        for (i, sample) in input.channel_mut(0).iter_mut().enumerate() {
+            *sample = if i % 4 == 0 { 0.5 } else { 0.0 };
+        }
+        let mut output = vec![rig.block(&input)];
+        if swap {
+            rig.switch(compile(2, &after, config, 1, Some(&rig.plan)));
+        }
+        output.extend((0..20).map(|_| rig.block(&input)));
+        bits(&output)
+    };
+    assert_eq!(render(true), render(false));
+}

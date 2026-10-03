@@ -1,0 +1,122 @@
+//! The cost model, calibration and admission (owner: cost).
+//!
+//! - The compiler describes each task as a list of [`Op`]s ([`TaskCost`]),
+//!   from [`Layout::costs`](crate::plan::Layout::costs).
+//! - A [`CostModel`] gives the p99 time of each op, and of one barrier at
+//!   each worker count, for one rate and block size. [`calibrate`] measures
+//!   it on this machine; [`CostModel::estimate`] gives planning numbers.
+//! - [`admit`] checks the hard caps and the DSP budget and picks the worker
+//!   count. For each layer, the bound is the layer total divided by the
+//!   worker count, plus its largest task, plus one barrier. The sum of the
+//!   bounds must be at most the budget share of one block period.
+//!
+//! Everything here runs on the control thread (or the host's calibrate
+//! command) and may allocate.
+
+mod admit;
+mod calibrate;
+mod model;
+
+use std::num::NonZeroU16;
+
+use lambda_dsp::{FxKind, Width};
+use lambda_model::{BusProfile, InsertCount};
+
+pub use admit::{Admission, admit};
+pub use calibrate::calibrate;
+pub use model::{CalibrationError, CostModel};
+
+/// The channel insert counts that the PC engine runs.
+pub const INSERT_COUNTS: &[InsertCount] = InsertCount::ALL;
+
+/// The bus input profiles that the PC engine runs.
+pub const BUS_PROFILES: &[BusProfile] = BusProfile::ALL;
+
+/// The FX kinds that the PC engine runs.
+pub const FX_KINDS: &[FxKind] = &FxKind::ALL;
+
+/// One unit of DSP work that the cost model prices. Each op runs one block
+/// at the model's rate and block size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Op {
+    /// The base operations of one channel or bus strip: trim, polarity,
+    /// alignment delay, mute, fader, pan or balance, and the three meter
+    /// taps (a bus skips the input stages).
+    Strip(Width),
+    /// One FX instance, not bypassed.
+    Fx(FxKind, Width),
+    /// One source summed into a bus or the cue bus: send gain and pan (or
+    /// `sum_into`), its mute ramp and compensation delay. Also bounds output
+    /// compensation. The width is the source's.
+    Source(Width),
+    /// One I/O channel copied in (patch input) or out (output patch).
+    IoChannel,
+}
+
+/// `count` times one op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpCount {
+    /// The op.
+    pub op: Op,
+    /// How many times the task runs it per block.
+    pub count: u32,
+}
+
+/// The work of one task. The task time is the sum of its op times.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskCost {
+    /// The ops, in any order.
+    pub ops: Vec<OpCount>,
+}
+
+/// The share of a block period that admission may fill, in percent,
+/// `1..=100`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BudgetPercent(u8);
+
+impl BudgetPercent {
+    /// The default: 70% of a block period.
+    pub const DEFAULT: Self = Self(70);
+
+    /// A share, or `None` outside `1..=100`.
+    pub const fn new(percent: u8) -> Option<Self> {
+        if percent == 0 || percent > 100 {
+            None
+        } else {
+            Some(Self(percent))
+        }
+    }
+
+    /// The percent.
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl Default for BudgetPercent {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// How admission picks the worker count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkerChoice {
+    /// The fewest workers that fit; the others sleep. Live use.
+    #[default]
+    Fewest,
+    /// Every worker of the pool. Offline renders and tests use it to run a
+    /// set worker count.
+    All,
+}
+
+/// The admission settings of an engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy {
+    /// The pool size, with the lead: the most workers a plan may use.
+    pub pool: NonZeroU16,
+    /// How to pick the worker count.
+    pub workers: WorkerChoice,
+    /// The share of a block period that a plan may fill.
+    pub budget: BudgetPercent,
+}

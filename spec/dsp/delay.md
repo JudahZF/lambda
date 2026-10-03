@@ -22,13 +22,13 @@ range are a caller precondition.
 
 | ID | key | name | unit | min | max | default | taper | kind | smoothing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `time_ms` | Time | ms | 1 | 2000 | 350 | Log | continuous | 20 ms linear read-delay ramp in frames, only when sync is off |
+| 1 | `time_ms` | Time | ms | 1 | 2000 | 350 | Log | continuous | 20 ms linear crossfade between fixed taps, only when sync is off |
 | 2 | `feedback_percent` | Feedback | % | 0 | 95 | 30 | Linear | continuous | Divide by 100, then ramp linear gain for 20 ms |
 | 3 | `high_cut_hz` | High cut | Hz | 20 | 20000 | 8000 | Log | continuous | Transform to low-pass pole, then ramp the pole for 20 ms |
 | 4 | `mix_percent` | Mix | % | 0 | 100 | 100 | Linear | continuous | Divide by 100, then ramp linear wet fraction for 20 ms |
-| 5 | `sync` | Sync | none | 0 | 1 | 0 | Linear | toggle | Store immediately; ramp the resulting read delay for 20 ms |
-| 6 | `tempo_bpm` | Tempo | none (numeric BPM) | 30 | 300 | 120 | Linear | continuous | Store immediately; ramp the resulting read delay for 20 ms when sync is on |
-| 7 | `division` | Division | none | 0 | 10 | 2 | Linear | choice (labels below) | Store immediately; ramp the resulting read delay for 20 ms when sync is on |
+| 5 | `sync` | Sync | none | 0 | 1 | 0 | Linear | toggle | Store immediately; crossfade to the resulting fixed tap for 20 ms |
+| 6 | `tempo_bpm` | Tempo | none (numeric BPM) | 30 | 300 | 120 | Linear | continuous | Store immediately; crossfade to the resulting fixed tap for 20 ms when sync is on |
+| 7 | `division` | Division | none | 0 | 10 | 2 | Linear | choice (labels below) | Store immediately; crossfade to the resulting fixed tap for 20 ms when sync is on |
 | 8 | `low_cut_hz` | Low cut | Hz | 0 | 2000 | 120 | Linear | continuous | Transform to high-pass pole and bypass amount; ramp both for 20 ms |
 | 9 | `ping_pong` | Ping-pong | none | 0 | 1 | 0 | Linear | toggle | Ramp the cross-channel feedback fraction for 20 ms; no audio effect in mono |
 
@@ -63,21 +63,26 @@ unfiltered feedback vectors. Changes into or out of bypass are smoothed.
 
 For each frame, in this order:
 
-1. Advance every smoother once, shared by both channels. Clamp the used
-   values to their legal ranges as specified below.
-2. Read each channel's delay tap before writing the current frame. Use
-   linear interpolation between two stored samples.
-3. Update the feedback high-pass state from the wet tap. Blend the
-   high-pass response with bypass using its smoothed amount.
+1. If no time crossfade is active, start a crossfade to the pending
+   destination, if it differs from the current tap. Advance the crossfade
+   and every smoother once, shared by both channels. Clamp the used
+   smoother values to their legal ranges as specified below.
+2. Read each channel's fixed old and new taps before writing the current
+   frame. Interpolate stored samples only for fractional tap positions.
+   During a time change, blend the two tap outputs with a linear crossfade.
+   Otherwise read only the settled tap.
+3. Update the feedback high-pass state from the crossfaded wet output.
+   Blend the high-pass response with bypass using its smoothed amount.
 4. Update the feedback low-pass state from that signal.
 5. Blend same-channel and opposite-channel filtered feedback. Multiply
    by feedback gain. Add the channel's unmodified input and write the
    result to its delay line.
-6. Output the linear dry/wet mix of the current input and the raw wet tap.
+6. Output the linear dry/wet mix of the current input and the same
+   crossfaded wet output used by the feedback path.
 7. Advance the shared circular write index once.
 
-Both taps and both filter outputs MUST be computed before either feedback
-write. Dry input is not filtered or cross-routed. The delay line and filters
+All channel tap outputs and both filter outputs MUST be computed before
+either feedback write. Dry input is not filtered or cross-routed. The delay line and filters
 continue to run at mix 0%; changing mix does not discard the tail. There is
 no limiter, saturation, output clamp, oversampling, or gain-reduction meter.
 
@@ -87,18 +92,19 @@ no limiter, saturation, output clamp, oversampling, or gain-reduction meter.
 
 Let `Fs` be 48000 or 96000 Hz. Audio, circular memory, filter histories,
 poles, gain-ramp states, and all audio arithmetic use `f32`. Pole and
-synced-time formulas use `f64` and round once to `f32`. **The read-delay
-ramp uses `f64` state and step**, with its target converted exactly from
-the derived `f32` frame target. This prevents small changes near 2 s from
-rounding each increment to zero or building up a many-sample error before
-the last step. The reference uses ordinary multiply and add operations,
-not an explicit fused multiply-add.
+synced-time formulas use `f64` and round once to `f32`. Each fixed tap
+position is the exact `f64` conversion of the derived `f32` frame target.
+Tap positions never slew. The crossfade fraction is computed from integer
+elapsed frames in `f64`, then rounded once to `f32`. The reference uses
+ordinary multiply and add operations, not an explicit fused multiply-add.
 
-A ramp lasts `R = round(Fs * 20 / 1000)` frames: 960 frames at 48 kHz and
-1920 frames at 96 kHz. When a target `t` changes, save the current raw ramp
-value `v0`, compute `s = (t - v0) / R`, and set the remaining count to `R`.
-Use `f64` for the read-delay ramp and `f32` for all other ramps. At the
-beginning of each audio frame:
+The time crossfade and other parameter ramps last
+`R = round(Fs * 20 / 1000)` frames: 960 frames at 48 kHz and 1920 frames at
+96 kHz. The following ramp rule applies to feedback, filter poles,
+high-pass amount, ping-pong fraction and wet fraction, not to time.
+When a target `t` changes, save the current raw ramp value `v0`, compute
+`s = (t - v0) / R` in `f32`, and set the remaining count to `R`.
+At the beginning of each audio frame:
 
 - If the count is greater than 1, add `s` to the current value and
   decrement the count.
@@ -106,17 +112,12 @@ beginning of each audio frame:
 - If the count is 0, retain the current value.
 
 Thus the first affected sample uses one step, not `v0`. A new target during
-a ramp restarts a full `R`-frame ramp from the current raw value. Used ramp
-outputs MUST be clamped: read delay to `[Fs/1000, 2*Fs]` frames, feedback to
-`[0, 0.95]`, and both poles, high-pass amount, ping-pong fraction, and wet
-fraction to `[0, 1]`. These clamps do not overwrite the raw smoother state.
-They guard against accumulated rounding near an endpoint.
-
-Time controls are an exception to unconditional ramp restart: if their
-new derived `f32` frame target equals the existing frame target, do not
-restart the delay ramp. This includes edits to manual time during sync and
-edits to tempo or division while sync is off. Other parameter writes start
-a full ramp, even when their target is unchanged.
+one of these ramps restarts a full `R`-frame ramp from the current raw
+value, even when the target is unchanged. Used ramp outputs MUST be
+clamped: feedback to `[0, 0.95]`, and both poles, high-pass amount,
+ping-pong fraction, and wet fraction to `[0, 1]`. These clamps do not
+overwrite the raw smoother state. They guard against accumulated rounding
+near an endpoint. Time changes use the distinct pending rule below.
 
 ### Time and interpolation
 
@@ -129,24 +130,40 @@ sync on:  T_ms = clamp(60000 * B / f64(tempo_bpm), 1, 2000)
 D_target = f32(T_ms * Fs / 1000)
 ```
 
-The manual time remains stored while sync is on. Turning sync off returns
-to that time with the same 20 ms ramp. A synced interval above 2 s MUST
-saturate at 2 s; it MUST NOT wrap or use a longer allocation. For example,
-30 BPM at `1/2` requests 4 s and produces 2 s. At 120 BPM, `1/4` is 500 ms,
-`dotted 1/8` is 375 ms, and `1/8 triplet` is 500/3 ms.
+The manual time remains stored while sync is on. Turning sync off requests
+that time with the same 20 ms crossfade and pending rule. A synced interval
+above 2 s MUST saturate at 2 s; it MUST NOT wrap or use a longer allocation.
+For example, 30 BPM at `1/2` requests 4 s and produces 2 s. At 120 BPM,
+`1/4` is 500 ms, `dotted 1/8` is 375 ms, and `1/8 triplet` is 500/3 ms.
 
-The time change uses a **slewed read position**, not a crossfade. The
-smoothed delay distance changes once per sample. There is no discrete tap
-jump. This produces pitch modulation during a time change; it is not a
-pitch-preserving algorithm. Rapid retargeting restarts the ramp from its
-current value. No second tap or pending-target queue exists.
+A time change uses a **linear crossfade between two fixed taps**. If idle,
+a changed derived frame target starts a crossfade from the current tap to
+that target. The old and new delay distances MUST remain fixed for all
+`R` frames. No intermediate delay distance is read, so large changes do
+not sweep through unrelated stored audio or modulate a moving tap's pitch.
+Only the two audible tap signals contribute during the change.
+
+While a crossfade is active, a further time change MUST NOT restart it or
+move either tap. Store only the latest requested destination, replacing
+any earlier pending destination. Finish the active fade first. On the
+**next frame**, start a new full `R`-frame fade from its completed
+destination to the latest request, if they differ. A request equal to the
+active destination cancels a previously pending fade. A request equal to
+the old tap queues a return fade; it does not reverse the active fade.
+There is one pending destination, not a growing queue.
+
+An unchanged derived target does not start or restart a fade. This includes
+manual-time edits during sync and tempo or division edits while sync is
+off. All time controls use the same rule. Several writes before the first
+audio frame still retain the first active destination and the latest
+pending destination.
 
 The circular memory has `L = 2*Fs + 1` two-channel frames. It is allocated
 at creation, including for mono instances. The extra frame allows reading
 both interpolation endpoints at the maximum delay. Its sample storage is
 768008 bytes at 48 kHz and 1536008 bytes at 96 kHz. Let `w` be the current
-write index and `M[i,c]` the stored frame and channel. For the used delay
-`D`, in `f64` frames:
+write index and `M[i,c]` the stored frame and channel. For each fixed tap
+`D`, in `f64` frames, clamp `D` to `[Fs/1000, 2*Fs]` and read:
 
 ```text
 k = floor(D)
@@ -155,8 +172,28 @@ i_near = (w + L - k) mod L
 i_far  = (i_near + L - 1) mod L
 near = M[i_near,c]
 far  = M[i_far,c]
-d_c[n] = flush(near + u * (far - near))
+tap_c(D,n) = flush(near), if u = 0
+           = flush(near + u * (far - near)), otherwise
 ```
+
+Let `j=1..R` count frames in the active crossfade. `D_old` and `D_new`
+are fixed throughout that fade. Its wet output is:
+
+```text
+old = tap_c(D_old,n)
+new = tap_c(D_new,n)
+a = f32(f64(j) / f64(R))
+d_c[n] = flush(old + a * (new - old)), for 1 <= j < R
+d_c[n] = new, exactly, for j = R
+```
+
+On frame `R`, settle the current tap to `D_new`. Do not start a pending
+fade on that same frame. When idle, `d_c[n] = tap_c(D_current,n)`.
+The first affected frame uses `a=1/R`, not zero. For finite nominal audio,
+the crossfaded output stays between the two tap outputs, within `f32`
+rounding and the flush floor. Linear weights, not equal-power weights,
+prevent a gain burst when the tap signals are correlated. The same
+`d_c[n]` feeds the output mix and the feedback filters below.
 
 Read before writing. Advance `w = (w+1) mod L` after the whole stereo frame.
 For a settled integer `D=N`, an input impulse at frame 0 first appears at
@@ -231,8 +268,8 @@ first repeat has amplitude 1, the second `g`, the third `g^2`, and repeat
 not unity. Mix, time, and ping-pong do not change that limit.
 
 `flush(v)` returns +0 if `abs(v) < 1e-20`; otherwise it returns `v`. Flush
-after tap interpolation, after each filter-state update, and after each
-memory write. The final dry/wet output is not flushed, so a settled dry
+after fractional tap interpolation, after a tap crossfade, after each
+filter-state update, and after each memory write. The final dry/wet output is not flushed, so a settled dry
 mix also preserves finite input below the state-flush floor.
 
 ## Latency
@@ -269,14 +306,16 @@ occurs in `process`, `set_param`, or `reset`.
 
 `reset` MUST clear all circular memory and filter histories, restore the
 write index to 0, retain every stored parameter, and jump all smoothers
-to their current targets. This includes a pending time, bypass, mix, or
-ping-pong change. The first subsequent sample uses those settled targets.
+to their current targets. Select the latest requested time as the settled
+tap, including a pending destination, and cancel the active and pending
+crossfades. This includes pending bypass, mix, or ping-pong changes.
+The first subsequent sample uses those settled targets.
 No filter warm-up is required for zero-state vectors. At 100% wet the
 output starts at zero and the first nonzero tap arrives at the specified
 delay. There is no startup fade. To make a static-parameter vector, set
 its parameters, call `reset`, and then present the input. For an automation
-vector, do not reset; the first frame after each change uses the first ramp
-step. Outputs MUST be independent of block boundaries for the same
+vector, do not reset; the first frame of a new fade uses its first
+crossfade step. A change during a fade only updates its pending destination. Outputs MUST be independent of block boundaries for the same
 frame-indexed parameter events.
 
 ## Vector tolerances
@@ -299,8 +338,11 @@ implementation MUST satisfy these checks:
 | Mono version of the preceding vector | Ping-pong does not change repeats | Residual absolute error ≤ 1e-7 against ping-pong off |
 | Bounded nonzero input; mix 0%; feedback 95%; time 1 ms; ping-pong on | Dry residual while the delay tail runs | Reference `f32` output bit-identical; another implementation absolute error ≤ 1e-7 |
 | Unit impulse; time 10 ms; feedback 50%; low cut 500 Hz; high cut 3000 Hz | First tap is raw; first 65 samples of the second repeat equal half the impulse response of `H_feedback` | Absolute error ≤ 2e-6; no filtered tail on the first tap above 1e-7 |
-| Input ramp `x[n]=n/Fs`; feedback 0%; after 50 ms at settled time 10 ms, set time 20 ms | Read-distance ramp and its endpoint | For each ramp sample `k=0..R-1`, compare with `x[n] - (0.010 + 0.010*(k+1)/R)`; error ≤ 2e-6; settled target exact after frame `R` |
-| Start at 1999.75 or 1999.99 ms, then ramp to 2000 ms; also 1.01 to 1 ms; zero input | Small-change position accuracy and bound handling | Delay distance within 1e-6 frames of `D_start+(D_target-D_start)*k/R`; no panic, non-finite output, or read beyond allocation; output stays zero |
+| Input `x_c[n]=0.5*sin(0.17*(n+29*c))`; feedback 0%; after 50 ms at settled time 10 ms, set time 20 ms | Fixed-tap crossfade and endpoint | For `j=1..R`, compare with `x_c[n-D_old]+(j/R)*(x_c[n-D_new]-x_c[n-D_old])`; error ≤ 2e-6; frame `R` uses only the new tap |
+| Time 10 ms to 2000 ms; two fixed tap signals at +0.25 and -0.25 throughout the fade; intervening history at +1 (mirror signs on right) | No burst from intermediate history; linear envelope | Output stays in [-0.25, +0.25] within 2e-7; residual against the two-tap crossfade ≤ 2e-7; endpoint exact in reference |
+| During a 10 to 20 ms fade, request 30 then 40 ms; separate vectors request 30 then 10, and 30 then 20 ms | One latest pending destination; completed fade is not restarted | Old and active destination positions stay exact for `R` frames; next fade starts on frame `R+1` at weight 1/R to 40 or 10 ms; a last request of 20 ms cancels the pending fade; audio residual ≤ 2e-6 |
+| Nonzero two-channel history; time 10 to 2000 ms; bypassed filters, feedback 50%, ping-pong on | Feedback uses the same crossfaded wet output | Every write equals `x_c[n]+0.5*d_other(c)[n]` (same side in mono); absolute error ≤ 1e-7 |
+| Start at 1999.75 or 1999.99 ms, then change to 2000 ms; also 1.01 to 1 ms; zero input | Fractional fixed positions and bound handling | Both positions remain exact until the endpoint; current position equals the target exactly after `R` frames; no panic, non-finite output, or read beyond allocation; output stays zero |
 | Nonzero history, partial parameter ramps, then reset | No old tail, target parameters retained, fresh-instance equivalence | Silence after reset exact in reference; residual against fresh settled instance ≤ 1e-7 |
 | Same input and frame-indexed time, feedback, cutoff, mix, sync, and ping-pong events; blocks of 1 versus varying blocks up to 1024 | Block partition invariance | Reference bit-identical; another implementation residual ≤ 1e-7 |
 
@@ -309,6 +351,6 @@ is `h[0]=A` and `h[k]=-(1-A)*A^k` for `k>0`. The low-pass impulse is
 `b[k]=(1-C)*C^k`. The expected second-repeat sample is
 `0.5 * sum(i=0..k, b[i]*h[k-i])`. This analytic check is separate from
 reference-vector residuals. Parameter-automation vectors SHOULD also
-retarget a delay before its previous ramp completes and enter and leave
+retarget a delay before its previous crossfade completes and enter and leave
 both filter bypass states. Such vectors compare against the sample
 recurrences above, not a steady-state response approximation.
