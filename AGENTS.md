@@ -52,8 +52,9 @@ repository holds the PC engine, its host, the operator UI and the apps.
 - Build and test only inside the Nix dev shell, from the repository root:
   `nix develop -c cargo test -p <crate>`. Use your own `CARGO_TARGET_DIR`
   when other agents build at the same time.
-- `quanta-audio-io` must be at `../quanta-audio-io`. Tunnel is a pinned git
-  dependency on an SSH remote.
+- `quanta-audio-io` and Tunnel are pinned git dependencies on SSH remotes.
+  To build against a local `quanta-audio-io` checkout, add a `[patch]`
+  entry for its git URL in your local Cargo config; do not commit it.
 - Tests for JACK, the ALSA sequencer and DNS-SD are `#[ignore]`; run them
   with `-- --include-ignored`.
 - Before you finish: `cargo fmt`, and `cargo clippy --workspace

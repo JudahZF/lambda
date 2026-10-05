@@ -30,10 +30,9 @@ Other documents:
 | `apps/lambda-engine` | `lambda-host`, `lambda-engine`, `lambda-model`, `lambda-protocol`, `quanta-audio-io`, `tunnel-types` | Headless engine (package `lambda-engine-bin`, binary `lambda-engine`) (section 9). |
 | `tools/lambda-vectors` | `lambda-dsp` | Renders and checks the DSP reference vectors in `spec/vectors/`. |
 
-External: `quanta-audio-io` (sibling repository, path dependency
-`../quanta-audio-io`; AUHAL on macOS, the JACK API on Linux) and Tunnel
-(`tunnel-host`, `tunnel-device`, `tunnel-types`, a pinned git revision on an SSH
-remote).
+External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux) and
+Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`). Both are pinned git
+revisions on SSH remotes.
 
 ## 2. Build
 
@@ -475,5 +474,3 @@ interfaces are set, it attaches the Network screen once
   in place (direct outputs, the host report and MIDI learn messages were
   added this way). After the first release, the version rules in
   `spec/protocol.cddl` apply.
-- `quanta-audio-io` is still a sibling path dependency. Pinning its published
-  git revision is a distribution task; Tunnel already has a pinned revision.

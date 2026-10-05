@@ -54,11 +54,10 @@ through the control protocol. The repository was spelled `lamda` until
 
 Dependencies outside this repository:
 
-- `quanta-audio-io`, a path dependency. Clone it beside this repository as
-  `../quanta-audio-io`.
-- Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`), pinned to a git
-  revision on an SSH remote. Cargo fetches it with the system `git` and your
-  SSH agent (`.cargo/config.toml`).
+- `quanta-audio-io` and Tunnel (`tunnel-host`, `tunnel-device`,
+  `tunnel-types`), each pinned to a git revision on an SSH remote. Cargo
+  fetches them with the system `git` and your SSH agent
+  (`.cargo/config.toml`).
 
 ## Build and test
 
@@ -192,8 +191,7 @@ Not done:
 - Tunnel on a real network (128 inputs and outputs from another host), and
   Tunnel on macOS.
 - A Reset pairing control outside the pairing prompt.
-- Distribution: a signed macOS app, a Linux tarball with a systemd unit,
-  and a pinned `quanta-audio-io` revision.
+- Distribution: a signed macOS app and a Linux tarball with a systemd unit.
 
 ## Qubit
 
