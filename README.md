@@ -164,7 +164,15 @@ Verified by tests on Linux (x86_64):
   the declared latency, the engine restarts when the server returns or the
   show rate changes, and cost tables are stored and reused.
 - A remote client over TLS pairs, edits a show, mixes live JACK audio and
-  subscribes again after an engine restart.
+  subscribes again after an engine restart. It receives the host report
+  (clock, DSP faults, unadmitted shows, MIDI and OSC inputs) and the MIDI
+  messages for MIDI learn.
+- Channel direct outputs at the pre-insert, pre-fader and post-fader taps
+  play their signal at the declared latency, never panned. The Patch
+  screen patches them ("Direct outputs").
+- An FX kind that the engine does not run stays in the show as a
+  placeholder: it keeps its settings and passes audio through unchanged.
+  The UI shows it as "Not running". The PC engine runs every FX kind.
 - MIDI from an ALSA virtual port, including reconnect, and OSC over UDP.
 - All 128 Tunnel inputs and outputs in a simulated system at 96 kHz, at
   the declared latency, with receive counters in telemetry.
@@ -183,10 +191,7 @@ Not done:
   load per machine.
 - Tunnel on a real network (128 inputs and outputs from another host), and
   Tunnel on macOS.
-- Remote UIs have no MIDI learn in v1. The local desktop link drains the
-  host learn queue.
 - A Reset pairing control outside the pairing prompt.
-- A protocol message for host status, so that remote UIs see DSP faults.
 - Distribution: a signed macOS app, a Linux tarball with a systemd unit,
   and a pinned `quanta-audio-io` revision.
 

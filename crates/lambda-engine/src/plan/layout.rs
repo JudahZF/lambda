@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use lambda_dsp::{FxKind, ParamId, Width};
+use lambda_dsp::{FxKind, ParamId, SampleRate, Width};
 use lambda_model::{
-    BusId, BusParam, ChannelParam, CueSource, FxId, OutputSource, ParamRef, ParamValue, SendParam,
-    Show, SourceSide, StripRef,
+    BusId, BusParam, ChannelParam, CueSource, DirectTap, FxId, OutputSource, ParamRef, ParamValue,
+    SendParam, Show, SourceSide, StripRef,
 };
 
 use crate::cost::{Op, OpCount, TaskCost};
@@ -64,6 +64,8 @@ pub(super) struct StripPlan {
     /// The compensation delay of the strip's path into the cue bus (solo,
     /// or idle source), in frames. Zero when no output plays the cue bus.
     pub(super) cue_delay: u32,
+    /// Keep the pre-insert signal only when an output needs it.
+    pub(super) pre_insert: bool,
 }
 
 /// One FX instance of a layout.
@@ -71,6 +73,7 @@ pub(super) struct StripPlan {
 pub(super) struct FxPlan {
     pub(super) id: FxId,
     pub(super) kind: FxKind,
+    pub(super) active: bool,
     pub(super) width: Width,
 }
 
@@ -89,8 +92,8 @@ pub(super) struct SourcePlan {
 /// One output patch entry, clipped to the I/O outputs.
 #[derive(Debug)]
 pub(super) struct OutputPlan {
-    /// The strip index of the bus, or `None` for the cue bus.
-    pub(super) source: Option<usize>,
+    /// The signal of this output.
+    pub(super) source: OutputSignal,
     /// The stable source identity for state carry-over.
     pub(super) origin: OutputSource,
     /// The output compensation delay. A cue output uses zero: the cue bus
@@ -102,6 +105,27 @@ pub(super) struct OutputPlan {
     pub(super) channels: usize,
 }
 
+/// The compiled source of an output patch entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputSignal {
+    Bus(usize),
+    Cue,
+    Direct { channel: usize, tap: DirectTap },
+}
+
+impl OutputSignal {
+    fn latency(self, strips: &[StripPlan]) -> u32 {
+        match self {
+            Self::Cue
+            | Self::Direct {
+                tap: DirectTap::PreInsert,
+                ..
+            } => 0,
+            Self::Bus(strip) | Self::Direct { channel: strip, .. } => strips[strip].latency,
+        }
+    }
+}
+
 /// What one task does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Job {
@@ -111,7 +135,7 @@ pub(super) enum Job {
     Bus(usize),
     /// The cue bus.
     Cue,
-    /// The output patch entries with these indices that have a bus source.
+    /// The output patch entries with these indices that are not cue entries.
     Outputs(Range<usize>),
 }
 
@@ -149,7 +173,9 @@ impl Layout {
     /// (`FxKind::latency`, also when an insert is bypassed), so every output
     /// plays at [`Layout::latency`]. It does not cover the alignment delay:
     /// that is the operator's offset.
-    pub fn new(show: &Show, config: PlanConfig) -> Self {
+    /// Kinds outside `supported` are pass-through placeholders with no
+    /// latency or DSP cost.
+    pub fn new(show: &Show, config: PlanConfig, supported: crate::FxKinds) -> Self {
         let rate = config.rate;
         let channels = show.channels.len();
         let views: Vec<_> = show.strips().collect();
@@ -159,32 +185,7 @@ impl Layout {
             .map(|(i, view)| (view.strip_ref(), i))
             .collect();
 
-        let mut fx = Vec::new();
-        let mut strips: Vec<StripPlan> = Vec::with_capacity(views.len());
-        for view in &views {
-            let start = fx.len();
-            fx.extend(
-                view.inserts()
-                    .iter()
-                    .flatten()
-                    .filter_map(|id| show.fx(*id).ok())
-                    .map(|instance| FxPlan {
-                        id: instance.id,
-                        kind: instance.kind,
-                        width: instance.width,
-                    }),
-            );
-            let latency = fx[start..].iter().map(|f| f.kind.latency(rate)).sum();
-            strips.push(StripPlan {
-                strip: view.strip_ref(),
-                width: view.width(),
-                inserts: start..fx.len(),
-                sources: 0..0,
-                inputs: [None; 2],
-                latency,
-                cue_delay: 0,
-            });
-        }
+        let (mut strips, fx) = strip_plans(show, rate, supported);
 
         // The sources of each bus, in strip order.
         let mut feeds = vec![Vec::new(); views.len()];
@@ -221,7 +222,9 @@ impl Layout {
             CueSource::Bus(id) => index.get(&StripRef::Bus(id)).copied(),
             CueSource::Silent => None,
         };
-        let cue = outputs.iter().any(|output| output.source.is_none());
+        let cue = outputs
+            .iter()
+            .any(|output| output.source == OutputSignal::Cue);
         let latency = compensate_outputs(&mut outputs, &mut strips, cue);
 
         let layers = layers(channels, &depth, cue, &outputs);
@@ -271,13 +274,55 @@ impl Layout {
     }
 
     /// The longest compensated path from an input to an output, in frames.
-    /// Every output plays at this latency. The paths are those of the buses
-    /// with an output and, if an output plays the cue bus, those of every
+    /// Every output plays at this latency. The paths are those of the bus
+    /// and channel taps with an output and, if an output plays the cue bus, those of every
     /// strip (any strip can be soloed). The declared engine latency is one
     /// block plus this.
     pub fn latency(&self) -> u32 {
         self.latency
     }
+}
+
+/// The strips and their insert ranges, including disabled placeholders.
+fn strip_plans(
+    show: &Show,
+    rate: SampleRate,
+    supported: crate::FxKinds,
+) -> (Vec<StripPlan>, Vec<FxPlan>) {
+    let mut fx = Vec::new();
+    let mut strips: Vec<StripPlan> = Vec::with_capacity(show.channels.len() + show.buses.len());
+    for view in show.strips() {
+        let start = fx.len();
+        fx.extend(
+            view.inserts()
+                .iter()
+                .flatten()
+                .filter_map(|id| show.fx(*id).ok())
+                .map(|instance| FxPlan {
+                    id: instance.id,
+                    kind: instance.kind,
+                    active: supported.contains(instance.kind),
+                    width: instance.width,
+                }),
+        );
+        let latency = fx[start..]
+            .iter()
+            .filter(|f| f.active)
+            .map(|f| f.kind.latency(rate))
+            .sum();
+        strips.push(StripPlan {
+            strip: view.strip_ref(),
+            width: view.width(),
+            inserts: start..fx.len(),
+            sources: 0..0,
+            inputs: [None; 2],
+            latency,
+            cue_delay: 0,
+            pre_insert: false,
+        });
+    }
+
+    (strips, fx)
 }
 
 /// The index of a source side in [`StripPlan::inputs`].
@@ -342,14 +387,24 @@ fn patch(
             let (source, width) = match patch.source {
                 OutputSource::Bus(id) => {
                     let i = *index.get(&StripRef::Bus(id))?;
-                    (Some(i), strips[i].width)
+                    (OutputSignal::Bus(i), strips[i].width)
                 }
-                OutputSource::Cue => (None, Width::Stereo),
-                // ENGINE AGENT: lay out channel direct outputs.
-                OutputSource::Direct { .. } => return None,
+                OutputSource::Cue => (OutputSignal::Cue, Width::Stereo),
+                OutputSource::Direct { channel, tap } => {
+                    let i = *index.get(&StripRef::Channel(channel))?;
+                    (OutputSignal::Direct { channel: i, tap }, strips[i].width)
+                }
             };
             let first = usize::from(patch.output.0);
             let channels = width.channels().min(io_outputs.saturating_sub(first));
+            if channels > 0
+                && let OutputSignal::Direct {
+                    channel,
+                    tap: DirectTap::PreInsert,
+                } = source
+            {
+                strips[channel].pre_insert = true;
+            }
             (channels > 0).then_some(OutputPlan {
                 source,
                 origin: patch.source,
@@ -362,20 +417,23 @@ fn patch(
 }
 
 /// Delays every output path to the longest one and returns that latency.
-/// A bus output delays the bus signal. With `cue` (an output plays the cue
+/// Bus and direct outputs delay their tapped signal. With `cue` (an output plays the cue
 /// bus), the cue bus delays each of its sources ([`StripPlan::cue_delay`]),
 /// so the cue output needs no delay.
 fn compensate_outputs(outputs: &mut [OutputPlan], strips: &mut [StripPlan], cue: bool) -> u32 {
-    let buses = outputs.iter().filter_map(|output| output.source);
+    let output_latency = outputs
+        .iter()
+        .map(|output| output.source.latency(strips))
+        .max()
+        .unwrap_or(0);
     let latency = if cue {
-        strips.iter().map(|strip| strip.latency).max()
+        output_latency.max(strips.iter().map(|strip| strip.latency).max().unwrap_or(0))
     } else {
-        buses.map(|strip| strips[strip].latency).max()
-    }
-    .unwrap_or(0);
+        output_latency
+    };
     for output in outputs {
-        if let Some(source) = output.source {
-            output.delay = latency - strips[source].latency;
+        if output.source != OutputSignal::Cue {
+            output.delay = latency - output.source.latency(strips);
         }
     }
     if cue {
@@ -409,12 +467,12 @@ fn layers(channels: usize, depth: &[usize], cue: bool, outputs: &[OutputPlan]) -
             layers.push(buses);
         }
     }
-    let bus_outputs: Vec<usize> = (outputs.iter().enumerate())
-        .filter_map(|(index, output)| output.source.map(|_| index))
+    let delayed_outputs: Vec<usize> = (outputs.iter().enumerate())
+        .filter_map(|(index, output)| (output.source != OutputSignal::Cue).then_some(index))
         .collect();
     let last: Vec<Job> = (cue.then_some(Job::Cue).into_iter())
         .chain(
-            bus_outputs
+            delayed_outputs
                 .chunks(OUTPUT_BATCH)
                 .filter_map(|batch| Some(Job::Outputs(*batch.first()?..*batch.last()? + 1))),
         )
@@ -506,7 +564,12 @@ fn job_cost(
     let strip_ops = |ops: &mut Vec<OpCount>, strip: &StripPlan| {
         add(ops, Op::Strip(strip.width), 1);
         for insert in &fx[strip.inserts.clone()] {
-            add(ops, Op::Fx(insert.kind, insert.width), 1);
+            if insert.active {
+                add(ops, Op::Fx(insert.kind, insert.width), 1);
+            }
+        }
+        if strip.pre_insert {
+            add(ops, Op::IoChannel, strip.width.channels());
         }
     };
     match job {
@@ -539,7 +602,7 @@ fn job_cost(
         Job::Outputs(range) => {
             // A source op covers the copy and the compensation delay.
             for output in &outputs[range.clone()] {
-                if output.source.is_some() {
+                if output.source != OutputSignal::Cue {
                     let width = if output.channels == 1 {
                         Width::Mono
                     } else {

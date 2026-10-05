@@ -29,9 +29,9 @@ use lambda_engine::runtime::{IoBlock, IoSide, Lead, Step};
 use lambda_engine::{EngineConfig, EngineControl, start};
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
-    ChannelTemplate, ClockSource, Edit, FxId, FxInstance, InputPatch, InsertCount, InsertSlot,
-    IoChannel, ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues,
-    Ramp, SendParam, Show, ShowId, SourceSide, StripRef, Tap, TemplateFx, TemplateId,
+    ChannelTemplate, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertCount,
+    InsertSlot, IoChannel, ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue,
+    ParamValues, Ramp, SendParam, Show, ShowId, SourceSide, StripRef, Tap, TemplateFx, TemplateId,
 };
 use lambda_protocol::{
     EngineId, EngineMessage, Limit, Request, Response, StateMode, Subscribe, Transaction,
@@ -116,7 +116,11 @@ impl IoBlock for AudioBlock<'_> {
 fn io_thread(mut io: IoSide, probe: &Probe) {
     let frames = io.frames();
     let mut input = [vec![0.0_f32; frames], vec![0.0_f32; frames]];
-    let mut output = [vec![0.0_f32; frames], vec![0.0_f32; frames]];
+    let mut output = [
+        vec![0.0_f32; frames],
+        vec![0.0_f32; frames],
+        vec![0.0_f32; frames],
+    ];
     let mut noise = 0x2545_f491_u32;
     let mut block = 0_u64;
     let frames_u64 = u64::try_from(frames).unwrap_or(u64::MAX);
@@ -137,9 +141,11 @@ fn io_thread(mut io: IoSide, probe: &Probe) {
             });
         });
         let late = block.checked_sub(1).map(|previous| previous * frames_u64);
-        let exact = (0..).zip(&output[0]).all(|(i, sample)| {
-            let expected = late.map_or(0.0, |start| signal(start + i));
-            sample.to_bits() == expected.to_bits()
+        let exact = [&output[0], &output[2]].into_iter().all(|side| {
+            (0..).zip(side).all(|(i, sample)| {
+                let expected = late.map_or(0.0, |start| signal(start + i));
+                sample.to_bits() == expected.to_bits()
+            })
         });
         if !exact {
             probe.wrong_blocks.fetch_add(1, Relaxed);
@@ -213,6 +219,13 @@ impl Fixture {
                 output: IoChannel(output),
             });
         }
+        show.patch.outputs.push(OutputPatch {
+            source: OutputSource::Direct {
+                channel: sig.id,
+                tap: DirectTap::PreInsert,
+            },
+            output: IoChannel(2),
+        });
         let (fx_id, aux_id) = (fx.id, aux.id);
         show.channels.extend([sig, fx]);
         show.buses.extend([main, aux]);
@@ -471,12 +484,13 @@ fn start_live(fixture: Fixture, probe: &Arc<Probe>) -> (Driver, [JoinHandle<()>;
         block: BlockFrames::new(BLOCK).expect("a valid block size"),
         io: IoChannels {
             inputs: 2,
-            outputs: 2,
+            outputs: 3,
         },
     };
     let config = EngineConfig {
         engine: EngineId(fixture.show.id.0),
         plan,
+        fx: lambda_engine::FxKinds::default(),
         policy: Policy {
             pool: NonZeroU16::new(2).expect("two workers"),
             workers: WorkerChoice::All,

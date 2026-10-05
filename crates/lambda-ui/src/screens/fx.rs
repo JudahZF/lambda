@@ -2,6 +2,10 @@
 //! [`ParamDesc`]s: a slider with the taper and unit for a continuous
 //! parameter, a toggle for an on/off one, and one action per label for a
 //! choice. Bypass and the gain reduction head the panel.
+//!
+//! A placeholder (an FX kind that the engine does not run) shows its
+//! settings read-only: the operator cannot hear a change, so the panel
+//! keeps the values as the show holds them. Remove still works.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{FxInstance, FxKind, ParamDesc, ParamKind, ParamRef, ParamValue};
@@ -23,13 +27,15 @@ pub const fn reduces_gain(kind: FxKind) -> bool {
 }
 
 /// The FX panel of one instance: bypass, remove, gain reduction and every
-/// parameter. Remove is apart from Bypass and needs a second click.
+/// parameter. Remove is apart from Bypass and needs a second click. When
+/// the engine does not run the kind (not `running`), only Remove works.
 /// Returns true when the operator confirms the removal.
-pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance) -> bool {
+pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool) -> bool {
+    let editable = cx.online && running;
     let mut remove = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
-        if toggle(ui, "Bypass", cx.online, fx.bypass, Token::Info, None).clicked() {
+        if toggle(ui, "Bypass", editable, fx.bypass, Token::Info, None).clicked() {
             cx.set(ParamRef::FxBypass(fx.id), ParamValue::Switch(!fx.bypass));
         }
         ui.add_space(space::S24);
@@ -43,7 +49,7 @@ pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance) -> bool {
         );
     });
     ui.add_space(space::S8);
-    if reduces_gain(fx.kind) {
+    if running && reduces_gain(fx.kind) {
         reduction_row(ui, cx, fx);
     }
     let columns = ((ui.available_width() + space::S24) / (PARAM_COLUMN + space::S24))
@@ -61,7 +67,7 @@ pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance) -> bool {
         for (ui, chunk) in uis.iter_mut().zip(params.chunks(per_column.max(1))) {
             ui.spacing_mut().item_spacing.y = space::S4;
             for desc in chunk {
-                param(ui, cx, fx, desc);
+                param(ui, cx, fx, desc, editable);
             }
         }
     });
@@ -102,8 +108,8 @@ fn reduction_row(ui: &mut Ui, cx: &Cx<'_>, fx: &FxInstance) {
     ui.add_space(space::S8);
 }
 
-/// One parameter control.
-fn param(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, desc: &ParamDesc) {
+/// One parameter control, read-only unless `editable`.
+fn param(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, desc: &ParamDesc, editable: bool) {
     let value = fx.params.value(desc);
     let target = ParamRef::Fx(fx.id, desc.id);
     let id = Id::new(("fx-param", fx.id, desc.id));
@@ -116,7 +122,7 @@ fn param(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, desc: &ParamDesc) {
                 value,
                 Scale::fx(desc),
                 desc.default,
-                cx.online,
+                editable,
             ) {
                 cx.set(target, ParamValue::Number(new));
             }
@@ -128,7 +134,7 @@ fn param(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, desc: &ParamDesc) {
                 if toggle(
                     ui,
                     if on { "On" } else { "Off" },
-                    cx.online,
+                    editable,
                     on,
                     Token::Text,
                     None,
@@ -147,7 +153,7 @@ fn param(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, desc: &ParamDesc) {
                 for (index, label) in (0u8..).zip(labels) {
                     let choice = f32::from(index);
                     let selected = (value - choice).abs() < 0.5;
-                    if action(ui, label, true, selected).clicked() && !selected {
+                    if action(ui, label, editable, selected).clicked() && !selected {
                         cx.set(target, ParamValue::Number(choice));
                     }
                 }

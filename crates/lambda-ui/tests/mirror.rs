@@ -1,7 +1,7 @@
 //! The state mirror against the fake engine: it stays equal to the engine's
 //! show through every kind of change, resynchronises after a gap, a
-//! reconnect and a restart, and records rejections with the objects they
-//! name.
+//! reconnect and a restart (keeping the host report), and records
+//! rejections with the objects they name.
 
 mod support;
 
@@ -121,6 +121,10 @@ fn mirror_resyncs_after_a_gap_a_reconnect_and_a_restart() {
     fake.set_state(LinkState::Disconnected);
     settle(&mut session);
     assert!(!session.mirror().is_live());
+    assert!(
+        session.mirror().host().is_some(),
+        "a dropped link keeps the host report"
+    );
     let trim = ParamRef::Channel(KICK, ChannelParam::Trim);
     fake.commit(Change::Sets(vec![ParamSet {
         target: trim,

@@ -34,7 +34,9 @@ engine-message = [0, engine-hello]             ; EngineMessage::Hello
                / [5, meter-frame]
                / [6, telemetry]
                / [7, host-report]              ; EngineMessage::Host
-               / [8, midi-pattern]             ; EngineMessage::Midi; learn subscribers only
+               / [8, midi-pattern]             ; EngineMessage::Midi; learn subscribers only,
+                                               ; each pattern at most once per 250 ms;
+                                               ; repeats in that time are dropped
 
 ; ---------------------------------------------------------------- hello
 
@@ -96,7 +98,7 @@ capabilities = {
   2 => u16,                                   ; block size, frames
   3 => u32,                                   ; declared engine latency, samples
   4 => [* backend],
-  5 => [* fx-support],
+  5 => [* fx-support],                        ; kinds that run; others are placeholders
   6 => [* insert-count],
   7 => [* bus-profile],
   8 => u16,                                   ; DSP worker count
@@ -231,8 +233,9 @@ telemetry = {
   ? 4 => tunnel-counters,
 }
 
-; Sent after each engine hello and on every change, also while the engine
-; is down.
+; Sent after each engine hello and capabilities, and to every client with an
+; accepted hello on every change, also while the engine is down. An accepted
+; client hello while down gets this report alone; the next engine sends the full greeting.
 host-report = {
   0 => clock-report,
   ? 1 => host-fault,                          ; absent while the engine runs
@@ -244,7 +247,8 @@ host-report = {
 clock-report = [0]                            ; Running
              / [1, tstr]                      ; Waiting: why the clock did not open
 
-host-fault = [0, u32]                         ; Dsp: restart in ms
+; Dsp resends use the time left until the same deadline; no periodic countdown.
+host-fault = [0, u32]                         ; Dsp: restart in ms from sending
            / [1]                              ; DspHalted: down until an operator restarts it
            / [2, tstr]                        ; Start: why the engine did not start
 

@@ -8,11 +8,11 @@ use std::ops::Range;
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use lambda_dsp::base::{GainStage, PeakMeter, alignment_samples, sum_into};
 use lambda_dsp::{SampleRate, Width};
-use lambda_model::{BusSend, FxInstance, ParamRef, ParamValue, Show, Solo, Tap};
+use lambda_model::{BusSend, DirectTap, FxInstance, ParamRef, ParamValue, Show, Solo, Tap};
 
 use crate::exec::{Program, Task};
 
-use super::layout::{Job, OutputPlan, Target, side_index};
+use super::layout::{Job, OutputPlan, OutputSignal, Target, side_index};
 use super::state::{
     Compensation, Cue, CueDelay, InputStage, Insert, Source, StripState, Taps, linked_gain,
     pan_into, polarity,
@@ -72,6 +72,22 @@ struct OutputState {
     delays: Box<[Compensation]>,
 }
 
+impl OutputState {
+    fn new(output: &OutputPlan, rate: SampleRate, frames: usize) -> Self {
+        let channels = if output.source == OutputSignal::Cue {
+            0
+        } else {
+            output.channels
+        };
+        Self {
+            scratch: Planar::new(channels, frames),
+            delays: (0..channels)
+                .map(|_| Compensation::new(rate, output.delay))
+                .collect(),
+        }
+    }
+}
+
 /// The carry-over map: pairs of (old, new) indices of the state that moves
 /// from the plan `from` into this plan at install.
 #[derive(Debug, Default)]
@@ -90,7 +106,7 @@ struct Carry {
 impl Carry {
     /// Pairs every strip by ID and width, every FX instance by ID, kind and
     /// width, every bus source by (sending strip, bus), every output by
-    /// (source, first channel), and the cue delays by strip. Delays pair
+    /// (origin including direct tap, first channel), and the cue delays by strip. Delays pair
     /// only when their stages match.
     fn new(old: &Plan, new: &Layout, rate: SampleRate) -> Self {
         let before = &old.layout;
@@ -139,7 +155,9 @@ impl Carry {
             fx: (new.fx.iter().enumerate())
                 .filter_map(|(n, fx)| {
                     let o = *by_fx.get(&fx.id)?;
-                    let same = before.fx[o].kind == fx.kind && before.fx[o].width == fx.width;
+                    let same = before.fx[o].kind == fx.kind
+                        && before.fx[o].width == fx.width
+                        && before.fx[o].active == fx.active;
                     same.then_some((o, n))
                 })
                 .collect(),
@@ -197,19 +215,23 @@ impl Plan {
             );
         let strips = (layout.strips.iter().zip(states))
             .map(|(plan, state)| StripCell {
-                taps: AtomicRefCell::new(Taps::new(plan.width, frames)),
+                taps: AtomicRefCell::new(Taps::new(plan.width, frames, plan.pre_insert)),
                 state: AtomicRefCell::new(state),
             })
             .collect();
         let fx = (layout.fx.iter())
             .map(|plan| {
-                let insert = match show.fx(plan.id) {
-                    Ok(instance) => Insert::new(rate, frames, instance),
-                    Err(_) => Insert::new(
-                        rate,
-                        frames,
-                        &FxInstance::new(plan.id, plan.kind, plan.width),
-                    ),
+                let insert = if plan.active {
+                    match show.fx(plan.id) {
+                        Ok(instance) => Insert::new(rate, frames, instance),
+                        Err(_) => Insert::new(
+                            rate,
+                            frames,
+                            &FxInstance::new(plan.id, plan.kind, plan.width),
+                        ),
+                    }
+                } else {
+                    Insert::placeholder()
                 };
                 AtomicRefCell::new(insert)
             })
@@ -249,19 +271,7 @@ impl Plan {
         let outputs = layout
             .outputs
             .iter()
-            .map(|output| {
-                let channels = if output.source.is_some() {
-                    output.channels
-                } else {
-                    0
-                };
-                AtomicRefCell::new(OutputState {
-                    scratch: Planar::new(channels, frames),
-                    delays: (0..channels)
-                        .map(|_| Compensation::new(rate, output.delay))
-                        .collect(),
-                })
-            })
+            .map(|output| AtomicRefCell::new(OutputState::new(output, rate, frames)))
             .collect();
         let carry = previous.map_or_else(Carry::default, |old| Carry::new(old, &layout, rate));
 
@@ -448,8 +458,8 @@ impl Plan {
 
     /// Assembles the I/O output block and returns it. The lead calls it
     /// after the block, when every task is done: it clears the block, then
-    /// copies each output patch entry in patch order (the delayed bus
-    /// signal of its output task, or the cue bus). The result does not
+    /// copies each output patch entry in patch order (the delayed bus or
+    /// direct signal of its output task, or the cue bus). The result does not
     /// change until the next block. No allocation.
     pub(crate) fn output(&self) -> AtomicRef<'_, Planar> {
         {
@@ -458,8 +468,8 @@ impl Plan {
             let cue = self.cue.borrow();
             for (plan, state) in self.layout.outputs.iter().zip(&self.outputs) {
                 match plan.source {
-                    Some(_) => copy_out(&mut output, plan, &state.borrow().scratch),
-                    None => copy_out(&mut output, plan, &cue.bus),
+                    OutputSignal::Cue => copy_out(&mut output, plan, &cue.bus),
+                    _ => copy_out(&mut output, plan, &state.borrow().scratch),
                 }
             }
         }
@@ -502,6 +512,11 @@ impl Plan {
                 delay.process(channel);
             }
         }
+        if let Some(pre_insert) = &mut taps.pre_insert {
+            for (destination, source) in pre_insert.iter_mut().zip(&taps.pre) {
+                destination.copy_from_slice(source);
+            }
+        }
         self.finish(index, taps, state);
     }
 
@@ -524,17 +539,23 @@ impl Plan {
         self.finish(index, &mut taps, &mut state);
     }
 
-    /// The common strip end: inserts, pre-fader tap, mute, fader, pan,
-    /// post-fader tap, meters. The post-fader meter reads before pan on a
+    /// The common strip end: inserts, pre-fader tap, mute, fader,
+    /// post-fader tap, pan, meters. The post-fader meter reads before pan on a
     /// mono strip and after balance on a stereo strip.
     fn finish(&self, index: usize, taps: &mut Taps, state: &mut StripState) {
         let inserts = &self.fx[self.layout.strips[index].inserts.clone()];
         for (position, insert) in inserts.iter().enumerate() {
             let mut insert = insert.borrow_mut();
             insert.process(&mut taps.pre);
-            if !insert.bypass {
-                (self.meters).reduction(index, position, insert.fx.gain_reduction_db());
-            }
+            let reduction = if insert.bypass {
+                0.0
+            } else {
+                insert
+                    .fx
+                    .as_ref()
+                    .map_or(0.0, lambda_dsp::Fx::gain_reduction_db)
+            };
+            self.meters.reduction(index, position, reduction);
         }
         self.peak(index, MeterTap::PreFader, &taps.pre);
         for (post, pre) in taps.post.iter_mut().zip(&taps.pre) {
@@ -588,19 +609,40 @@ impl Plan {
         linked_gain(bus, || level.next_gain());
     }
 
-    /// The bus entries of the output patch in `entries`: each bus signal
-    /// through its output compensation delay.
+    /// The non-cue output entries: each bus or channel tap through its
+    /// output compensation delay.
     fn run_outputs(&self, entries: Range<usize>) {
         let plans = &self.layout.outputs[entries.clone()];
         for (plan, state) in plans.iter().zip(&self.outputs[entries]) {
-            let Some(strip) = plan.source else {
-                continue;
+            let strip = match plan.source {
+                OutputSignal::Cue => continue,
+                OutputSignal::Bus(strip) | OutputSignal::Direct { channel: strip, .. } => strip,
             };
             let taps = self.strips[strip].taps.borrow();
+            let signal = match plan.source {
+                OutputSignal::Bus(_) => taps.output(),
+                OutputSignal::Direct {
+                    tap: DirectTap::PreInsert,
+                    ..
+                } => {
+                    let Some(signal) = &taps.pre_insert else {
+                        continue;
+                    };
+                    signal
+                }
+                OutputSignal::Direct {
+                    tap: DirectTap::PreFader,
+                    ..
+                } => &taps.pre,
+                OutputSignal::Direct {
+                    tap: DirectTap::PostFader,
+                    ..
+                } => &taps.post,
+                OutputSignal::Cue => continue,
+            };
             let mut state = state.borrow_mut();
             let OutputState { scratch, delays } = &mut *state;
-            for ((destination, source), delay) in scratch.iter_mut().zip(taps.output()).zip(delays)
-            {
+            for ((destination, source), delay) in scratch.iter_mut().zip(signal).zip(delays) {
                 destination.copy_from_slice(source);
                 delay.process(destination);
             }

@@ -45,6 +45,7 @@ fn config(history: usize, store: Option<ShowStore>) -> EngineConfig {
     EngineConfig {
         engine: EngineId(ShowId::generate().0),
         plan,
+        fx: crate::FxKinds::default(),
         policy: Policy {
             pool: NonZeroU16::new(1).unwrap(),
             workers: WorkerChoice::Fewest,
@@ -272,6 +273,63 @@ fn budget_rejections_name_added_objects_and_do_not_publish_a_plan() {
     assert_eq!(budget.objects, vec![from.into(), ObjectRef::Bus(to)]);
     assert_eq!(engine.control.show(), &show);
     assert_eq!(engine.control.plans.len(), 1);
+}
+
+/// Direct output budget failures identify the channel and leave the live plan alone.
+#[test]
+fn direct_output_budget_rejections_name_the_channel() {
+    for tap in lambda_model::DirectTap::ALL {
+        let ch = channel("Near budget");
+        let id = ch.id;
+        let show = show_with_channel(ch);
+        let mut config = config(8, None);
+        let budget_ns = u64::try_from(
+            config.plan.period().as_nanos() * u128::from(config.policy.budget.get()) / 100,
+        )
+        .unwrap();
+        config.costs = CostModel::measured(
+            config.plan.rate,
+            config.plan.block,
+            HashMap::from([
+                (Op::Strip(Width::Mono), budget_ns - 1),
+                (Op::Source(Width::Mono), 2),
+                (Op::IoChannel, 0),
+            ]),
+            vec![0],
+        );
+        let mut engine = start(config, show.clone(), ()).unwrap();
+        let patch = lambda_model::OutputPatch {
+            source: OutputSource::Direct { channel: id, tap },
+            output: lambda_model::IoChannel(0),
+        };
+        let mut out = Vec::new();
+        let response = engine.control.handle(
+            Origin::Local,
+            Request::Transaction(Transaction {
+                base: Revision(0),
+                edits: vec![Edit::PatchOutput(patch)],
+            }),
+            Instant::now(),
+            &mut out,
+        );
+        let Response::Rejected(rejected) = response else {
+            panic!("expected direct output budget rejection for {tap:?}");
+        };
+        assert_eq!(rejected.reasons.len(), 1);
+        assert_eq!(rejected.reasons[0].limit, Limit::DspBudget);
+        assert_eq!(rejected.reasons[0].objects, [ObjectRef::Channel(id)]);
+        assert_eq!(engine.control.show(), &show);
+        assert_eq!(engine.control.revision(), Revision(0));
+        assert_eq!(engine.control.plans.len(), 1);
+        assert!(out.is_empty());
+
+        let mut patched = show;
+        patched.patch.outputs.push(patch);
+        assert_eq!(
+            touched_objects(&[Edit::UnpatchOutput(patch.output)], &patched),
+            [ObjectRef::Channel(id)]
+        );
+    }
 }
 
 #[test]

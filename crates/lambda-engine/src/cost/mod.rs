@@ -35,9 +35,6 @@ pub const INSERT_COUNTS: &[InsertCount] = InsertCount::ALL;
 /// The bus input profiles that the PC engine runs.
 pub const BUS_PROFILES: &[BusProfile] = BusProfile::ALL;
 
-/// The FX kinds that the PC engine runs.
-pub const FX_KINDS: &[FxKind] = &FxKind::ALL;
-
 /// One unit of DSP work that the cost model prices. Each op runs one block
 /// at the model's rate and block size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

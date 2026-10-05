@@ -54,6 +54,10 @@ impl EngineLink for LocalLink {
     fn failure(&self) -> Option<ConnectError> {
         self.closed.then_some(ConnectError::Closed)
     }
+
+    fn is_local(&self) -> bool {
+        true
+    }
 }
 
 const CONNECTING: u8 = 0;
@@ -285,6 +289,8 @@ mod tests {
         let handle = hub.attach();
         let id = handle.id();
         let mut link = LocalLink::new(handle);
+        // The UI offers to restart the engine only on this link.
+        assert!(link.is_local());
         let hello = ClientMessage::Hello(ClientHello {
             version: PROTOCOL_VERSION,
             token: None,

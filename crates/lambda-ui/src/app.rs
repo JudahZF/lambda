@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use egui::{Align2, Pos2, Sense, Ui, Vec2};
 use lambda_model::{
-    BusId, ChannelId, Edit, FxId, InsertSlot, IoChannel, MidiPattern, OutputSource, ParamRef,
-    ParamSet, ParamValue, SceneId, ShowId, SourceSide, StripRef,
+    BusId, ChannelId, DirectTap, Edit, FxId, InsertSlot, IoChannel, MidiPattern, OutputSource,
+    ParamRef, ParamSet, ParamValue, SceneId, ShowId, SourceSide, StripRef,
 };
 use lambda_protocol::{ClientToken, EngineKind, Request, ShowRequest};
 
@@ -35,7 +35,8 @@ pub enum Screen {
     Mixer,
     /// One strip in full: base parameters, sends, inserts and FX.
     Strip,
-    /// Backend inputs to channel sources; buses and cue to outputs.
+    /// Backend inputs to channel sources; buses, cue and channel direct
+    /// outputs to outputs.
     Patch,
     /// Scenes, recall scopes and recall safes.
     Scenes,
@@ -90,9 +91,13 @@ pub enum Overlay {
     RemoveStrip(StripRef),
     /// The backend inputs for one source of a channel.
     InputPicker(ChannelId, SourceSide),
-    /// The outputs for a bus or the cue bus: a new output, or with
-    /// `Some(output)`, another output in place of that one, or none.
+    /// The outputs for a bus, the cue bus or a direct output: a new
+    /// output, or with `Some(output)`, another output in place of that
+    /// one, or none.
     OutputPicker(OutputSource, Option<IoChannel>),
+    /// A new channel direct output: the tap, then the channel. The channel
+    /// opens the [`Overlay::OutputPicker`] of that direct output.
+    AddDirect(DirectTap),
     /// The source of the cue bus when no strip is soloed.
     CueSource,
     /// Every reason of the notice on the fault line.
@@ -138,6 +143,9 @@ pub struct View {
     pub network: NetworkView,
     /// The state of the Connect screen.
     pub connect: ConnectView,
+    /// The tap that the operator last picked in Add direct output. The
+    /// form opens with it, so many direct outputs patch with one tap.
+    pub direct_tap: Option<DirectTap>,
 }
 
 impl Default for View {
@@ -153,6 +161,7 @@ impl Default for View {
             setup: SetupView::default(),
             network: NetworkView::default(),
             connect: ConnectView::default(),
+            direct_tap: None,
         }
     }
 }
@@ -192,11 +201,9 @@ pub struct Cx<'a> {
     pub now: f64,
     /// True while the link is open and the show is live.
     pub online: bool,
-    /// The first MIDI message that the engine received this frame, if the
-    /// link reports MIDI.
+    /// The first MIDI message that the engine's inputs received this
+    /// frame, for MIDI learn.
     pub midi: Option<MidiPattern>,
-    /// True if the link reports MIDI, so MIDI learn works.
-    pub reports_midi: bool,
 }
 
 impl Cx<'_> {
@@ -228,8 +235,8 @@ pub enum NoticeLevel {
 /// What the operator can do about a [`HostNotice`], from its fault line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeAction {
-    /// Start the local engine again, for example after it halted on DSP
-    /// faults.
+    /// Start the engine that this process hosts again, for example after
+    /// it halted on DSP faults.
     RestartEngine,
 }
 
@@ -242,14 +249,15 @@ impl NoticeAction {
     }
 }
 
-/// A state of the program around the app, such as a fault of the local
-/// engine or a failed MIDI input. It shows on its own fault line while
-/// the host gives it.
+/// A state of an engine's host, such as an engine fault or a failed MIDI
+/// input. It shows on its own fault line while the state lasts. The app
+/// makes these from the host report of its engine; the program around the
+/// app adds its own in [`HostState`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostNotice {
     /// The colour of the title.
     pub level: NoticeLevel,
-    /// What the notice is about, such as `Local engine` or `MIDI input`.
+    /// What the notice is about, such as `Engine` or `MIDI input`.
     pub title: &'static str,
     /// The message, in plain words.
     pub message: String,
@@ -291,7 +299,8 @@ pub enum HostAction {
 /// What the program around the app shows through it in one frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostState {
-    /// One fault line each, under the notice of the engine.
+    /// One fault line each, under the notice of the engine and the notices
+    /// of its host report.
     pub notices: Vec<HostNotice>,
     /// A pairing request, shown as a modal popover.
     pub pairing: Option<PairingRequest>,
@@ -360,6 +369,15 @@ impl LambdaApp {
         &self.session
     }
 
+    /// True if the notices show the host report of an engine in this
+    /// process. Until then, the app that hosts the engine shows its state
+    /// itself: a hello waits while the engine is down, so no report comes.
+    pub fn shows_local_report(&self) -> bool {
+        self.session.is_local()
+            && self.session.link_state() == LinkState::Connected
+            && self.session.mirror().host().is_some()
+    }
+
     /// The session, to send requests from outside the screens.
     pub fn session_mut(&mut self) -> &mut Session {
         &mut self.session
@@ -376,9 +394,9 @@ impl LambdaApp {
     }
 
     /// Runs one frame: talks to the engine, then draws the app into `ui`,
-    /// with the notices and pairing request of `host`. Returns what the
-    /// operator asked of the host: an answer to the pairing request or the
-    /// action of a notice.
+    /// with the notices of the engine's host report, then the notices and
+    /// pairing request of `host`. Returns what the operator asked of the
+    /// host: an answer to the pairing request or the action of a notice.
     pub fn frame_with_host(&mut self, ui: &mut Ui, host: &HostState) -> Option<HostAction> {
         let now = ui.input(|input| input.time);
         self.session.pump(now);
@@ -393,6 +411,7 @@ impl LambdaApp {
         let link = self.session.link_state();
         let failure = self.session.link_failure();
         let midi = self.session.take_midi();
+        let engine_notices = self.report_notices(link, now);
         // While the pairing modal shows, Esc is for it alone.
         if host.pairing.is_none()
             && ui.input(|input| input.key_pressed(egui::Key::Escape))
@@ -409,7 +428,6 @@ impl LambdaApp {
             now,
             online: link == LinkState::Connected && self.session.mirror().is_live(),
             midi,
-            reports_midi: self.session.reports_midi(),
         };
         egui::Panel::top("head")
             .exact_size(HEAD)
@@ -438,7 +456,7 @@ impl LambdaApp {
                 .show_inside(ui, |ui| dismiss = screens::notice::fault_line(ui, &mut cx));
         }
         let mut host_action = None;
-        for (index, notice) in host.notices.iter().enumerate() {
+        for (index, notice) in engine_notices.iter().chain(&host.notices).enumerate() {
             fault_panel(egui::Id::new(("host-fault", index))).show_inside(ui, |ui| {
                 if let Some(action) = screens::notice::host_line(ui, notice) {
                     host_action = Some(HostAction::Notice(action));
@@ -486,6 +504,20 @@ impl LambdaApp {
 }
 
 impl LambdaApp {
+    /// The notices of the engine's host report while the link is open.
+    fn report_notices(&self, link: LinkState, now: f64) -> Vec<HostNotice> {
+        let mirror = self.session.mirror();
+        match (link, mirror.host()) {
+            (LinkState::Connected, Some((report, at))) => screens::notice::report_notices(
+                report,
+                now - at,
+                mirror.show(),
+                self.session.is_local(),
+            ),
+            _ => Vec::new(),
+        }
+    }
+
     /// Gives the show library the answer to its request, once it came or
     /// was lost with the link.
     fn take_show_answer(&mut self) {

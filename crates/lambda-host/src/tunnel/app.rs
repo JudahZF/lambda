@@ -281,6 +281,7 @@ mod tests {
             EngineConfig {
                 engine: EngineId(show.id.0),
                 plan: config,
+                fx: lambda_engine::FxKinds::default(),
                 policy: Policy {
                     pool: NonZeroU16::MIN,
                     workers: WorkerChoice::All,

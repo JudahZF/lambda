@@ -8,7 +8,7 @@
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    Bus, BusParam, Channel, ChannelParam, Colour, FxId, ParamRef, ParamValue, Show, Solo,
+    Bus, BusParam, Channel, ChannelParam, Colour, FxId, FxKind, ParamRef, ParamValue, Show, Solo,
     SourceSide, StripRef, Width,
 };
 
@@ -327,7 +327,8 @@ fn input_meter(ui: &mut Ui, cx: &Cx<'_>, input: &[Peak]) {
 }
 
 /// The filled insert positions, at most four rows. A row shows the FX
-/// kind, `BYP` when bypassed and the gain reduction. Click opens the strip
+/// kind, `BYP` when bypassed and the gain reduction; a placeholder shows
+/// faint with `Not running`, as in the editor. Click opens the strip
 /// editor at that position.
 fn insert_summary(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
     let filled: Vec<(u8, FxId)> = (0u8..)
@@ -350,6 +351,11 @@ fn insert_summary(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_
         }
         let (text, token, right) = match entry {
             Some((_, fx)) => match show.fx(*fx) {
+                Ok(instance) if !cx.mirror.runs_fx(instance.kind) => (
+                    instance.kind.name().to_owned(),
+                    Token::Faint,
+                    Some(("Not running".to_owned(), Token::Dim)),
+                ),
                 Ok(instance) => {
                     let reduction = cx
                         .mirror
@@ -400,12 +406,27 @@ fn insert_summary(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_
             token,
             (text_right - rect.left()).max(0.0),
         );
+        let placeholder = entry
+            .and_then(|(_, fx)| show.fx(*fx).ok())
+            .filter(|instance| !cx.mirror.runs_fx(instance.kind));
+        let response = match placeholder {
+            Some(instance) => response.on_hover_text(placeholder_text(instance.kind)),
+            None => response,
+        };
         if response.clicked() {
             cx.view.select(view.strip);
             cx.view.insert = entry.map(|(index, _)| *index);
             cx.view.screen = Screen::Strip;
         }
     }
+}
+
+/// Why a placeholder does nothing, for operators.
+pub fn placeholder_text(kind: FxKind) -> String {
+    format!(
+        "This engine does not run {}. Audio passes through; the settings are kept.",
+        kind.name()
+    )
 }
 
 /// Mute on one row; PFL and AFL on the next.

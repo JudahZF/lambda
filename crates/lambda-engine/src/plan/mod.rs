@@ -15,7 +15,7 @@
 //! - Layer 0: channel batches of [`BATCH_CHANNELS`] channels per task. A
 //!   channel task runs: patch input (source A or B), trim, polarity,
 //!   alignment delay, inserts in order (bypass selects the delayed dry path), the
-//!   pre-fader tap, mute, fader, pan or balance, the post-fader tap, meters.
+//!   pre-fader tap, mute, fader, post-fader tap, pan or balance, meters.
 //! - Layers 1 to D: one layer per bus depth. Depth 1 holds the buses fed
 //!   only by channels (and buses with no source), depth 2 the buses fed by
 //!   depth-1 buses, and so on. A bus task gathers its own sources in a fixed
@@ -25,8 +25,8 @@
 //! - The last layer: parallel tasks. The cue task sums the cue bus (PFL or
 //!   AFL of the soloed strips, or its idle source); it exists only if an
 //!   output plays the cue bus. Each output task takes up to
-//!   [`OUTPUT_BATCH`] bus entries of the output patch and delays each bus
-//!   signal by its output compensation.
+//!   [`OUTPUT_BATCH`] bus or direct entries of the output patch and delays
+//!   each signal by its output compensation.
 //! - After the pool, the lead assembles the output block
 //!   ([`Plan::output`]): silence, then each patch entry in patch order (a
 //!   later entry overwrites an earlier one on the same output channel).
@@ -59,6 +59,9 @@
 //!   `(left + right) / 2`. The send pan has no effect.
 //! - An output of a mono bus is its post-fader signal before pan; an output
 //!   of a stereo bus is its signal after balance.
+//! - Channel direct outputs have channel width and never pan. Pre-insert
+//!   reads after trim, polarity and alignment; pre-fader reads after inserts;
+//!   post-fader reads after mute and fader, before pan.
 //! - The cue bus is stereo. A mono strip feeds both sides at its PFL tap;
 //!   channel AFL is the panned tap. Bus AFL and the idle source use the bus
 //!   output signal; a mono bus feeds both cue sides before pan.
@@ -71,10 +74,13 @@
 //! - Each bus source has a compensation delay, so that all sources of a bus
 //!   arrive aligned.
 //! - Every output plays at the plan latency ([`Layout::latency`]): the
-//!   longest path to any output. A bus output delays the bus signal; the
+//!   longest path to any output. A bus or direct output delays its signal; the
 //!   cue bus delays each solo source and its idle source. If an output plays
 //!   the cue bus, the plan latency covers every strip, because any strip can
 //!   be soloed. The runtime adds one block.
+//! - A pre-insert direct tap has zero compensated latency. Other direct
+//!   taps have the channel insert latency. Placeholder inserts have no
+//!   kernel, latency or cost and leave samples unchanged.
 //! - Compensation does not cover the alignment delay: that is the
 //!   operator's deliberate offset. It is not part of the plan latency, and a
 //!   change to it does not compile.

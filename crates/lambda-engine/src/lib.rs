@@ -53,7 +53,7 @@
 //!    and picks the fewest workers that fit. If the show does not fit, the
 //!    client gets `Rejected` and the running plan continues.
 //! 4. The compiler builds the plan ([`plan::Plan::build`]): every buffer and
-//!    every new FX instance, and the carry-over map from the previous plan.
+//!    every enabled FX kernel, and the carry-over map from the previous plan.
 //! 5. The control thread sends the plan on the plan ring, commits the show,
 //!    increments the revision, records the change as a delta and sends it
 //!    to every subscribed client. The store autosaves 1 s later.
@@ -64,6 +64,14 @@
 //! A parameter set needs no admission: the control thread applies it to the
 //! show, resolves it to a plan slot and pushes a record into the parameter
 //! ring. Long ramps run on the control thread as a series of targets.
+//!
+//! Channel direct outputs read the pre-insert, pre-fader or post-fader
+//! signal at channel width, without pan, with output latency compensation.
+//! Only channels with a pre-insert output keep an extra tap buffer.
+//!
+//! [`EngineConfig::fx`] selects the kernels. Other FX instances stay in the
+//! show with editable settings, but pass audio through bit-exactly, with no
+//! latency, kernel cost or gain reduction.
 //!
 //! # Modules and owners
 //!
@@ -86,4 +94,4 @@ pub mod runtime;
 pub mod store;
 
 pub use control::EngineControl;
-pub use engine::{DEFAULT_HISTORY, Engine, EngineConfig, StartError, start, start_strict};
+pub use engine::{DEFAULT_HISTORY, Engine, EngineConfig, FxKinds, StartError, start, start_strict};

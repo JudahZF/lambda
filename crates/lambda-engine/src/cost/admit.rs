@@ -33,7 +33,7 @@ impl Admission {
 /// Checks hard caps and picks workers for the layered schedule. Control thread.
 ///
 /// Every failing limit is reported, in this order: rate, I/O channels,
-/// inserts, bus inputs, unsupported FX, DSP budget. A stereo patch uses two
+/// inserts, bus inputs, DSP budget. A stereo patch uses two
 /// consecutive I/O channels. Sends count even while off.
 ///
 /// Each layer with `w` workers costs the list-scheduling bound
@@ -41,7 +41,7 @@ impl Admission {
 /// `total / w + (1 - 1 / w) * largest`, plus one barrier. Workers claim
 /// tasks greedily, so no layer takes longer. [`WorkerChoice::Fewest`] picks the first count that fits. [`WorkerChoice::All`]
 /// uses the pool size. An incompatible model (rate or block size) cannot admit
-/// a plan. DSP-budget objects stay empty; control names the added objects.
+/// a plan. DSP-budget objects stay empty; control names added or touched objects.
 ///
 /// # Errors
 ///
@@ -319,7 +319,9 @@ mod tests {
             Width::Mono,
             InsertCount::Four,
         ));
-        let costs = Layout::new(&show, plan).costs().to_vec();
+        let costs = Layout::new(&show, plan, crate::FxKinds::ALL)
+            .costs()
+            .to_vec();
         assert!(
             admit(
                 &show,

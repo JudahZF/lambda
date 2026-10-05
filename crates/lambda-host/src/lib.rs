@@ -1,6 +1,7 @@
 //! Hosts the Lambda engine: audio backends, Tunnel, MIDI, OSC, the WebSocket
 //! server, pairing and storage paths. The async runtime lives here only
-//! (docs/architecture.md section 1).
+//! (docs/architecture.md section 1). Host status and opt-in MIDI learn
+//! messages use the same protocol for local and remote clients.
 //!
 //! | Module | Contents |
 //! | --- | --- |

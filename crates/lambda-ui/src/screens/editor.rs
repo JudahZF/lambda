@@ -15,9 +15,9 @@ use crate::app::{Armed, Cx, Overlay};
 use crate::scale::Scale;
 use crate::screens::fx;
 use crate::screens::notice::reason_text;
-use crate::screens::strip::{Base, base_param, rail_colour, width_name};
+use crate::screens::strip::{Base, base_param, placeholder_text, rail_colour, width_name};
 use crate::theme::widgets::{
-    action, list_row, paint_text, section, slider, text, text_field, toggle, two_step,
+    action, list_row, note, paint_text, section, slider, text, text_field, toggle, two_step,
 };
 use crate::theme::{HAIRLINE, LINE, Role, Token, space};
 
@@ -501,8 +501,9 @@ fn send_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, sen
     ui.add_space(space::S12);
 }
 
-/// The insert positions: kind, BYP, gain reduction and REJ. Click a filled
-/// one to edit it; click an empty one to pick an FX.
+/// The insert positions: kind, BYP, gain reduction, REJ, and Not running
+/// for a placeholder. Click a filled one to edit it; click an empty one to
+/// pick an FX.
 fn inserts(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
     let Ok(view) = show.strip(strip) else { return };
     section(ui, "Inserts");
@@ -521,6 +522,8 @@ fn inserts(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
         );
         let detail = if rejected.contains(&(strip, index)) {
             "REJ".to_owned()
+        } else if instance.is_some_and(|fx| !cx.mirror.runs_fx(fx.kind)) {
+            "Not running".to_owned()
         } else if let Some(fx) = instance {
             let reduction = cx
                 .mirror
@@ -577,6 +580,15 @@ fn fx_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
         ui,
         &format!("{}, insert {}", instance.kind.name(), index + 1),
     );
+    let running = cx.mirror.runs_fx(instance.kind);
+    if !running {
+        note(
+            ui,
+            &format!("Not running. {}", placeholder_text(instance.kind)),
+            Token::Warn,
+        );
+        ui.add_space(space::S8);
+    }
     if cx.mirror.reasons_for(ObjectRef::Fx(fx_id)).next().is_some() {
         text(
             ui,
@@ -585,7 +597,7 @@ fn fx_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
             Token::Fault,
         );
     }
-    if fx::panel(ui, cx, instance) {
+    if fx::panel(ui, cx, instance, running) {
         cx.transact(vec![Edit::RemoveFx(fx_id)]);
         cx.view.insert = None;
     }

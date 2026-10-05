@@ -181,7 +181,8 @@ fn serve(options: cli::Serve) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Any other fault: the engine stays down.
+/// A halted DSP or a start failure ends `serve`. The host itself retries
+/// start failures, but the headless app does not hide them.
 fn report_fault(
     fault: Option<Arc<HostError>>,
     reported: &mut Option<Arc<HostError>>,

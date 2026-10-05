@@ -18,8 +18,8 @@ use lambda_protocol::{
 use super::history::History;
 use super::ramp::Ramps;
 use super::{ClientId, METER_INTERVAL, Origin, Outgoing, Restart, TELEMETRY_INTERVAL};
-use crate::cost::{self, Admission, BUS_PROFILES, CostModel, FX_KINDS, INSERT_COUNTS, Policy};
-use crate::engine::EngineConfig;
+use crate::cost::{self, Admission, BUS_PROFILES, CostModel, INSERT_COUNTS, Policy};
+use crate::engine::{EngineConfig, FxKinds};
 use crate::plan::{Layout, ParamRecord, Plan, PlanConfig, PlanId};
 use crate::runtime::RuntimeLink;
 use crate::store::{Autosave, ShowStore, StoreError, Upload};
@@ -42,6 +42,7 @@ pub struct EngineControl {
     structural: Revision,
     history: History,
     plan_config: PlanConfig,
+    fx: FxKinds,
     policy: Policy,
     costs: CostModel,
     backends: Vec<Backend>,
@@ -102,6 +103,7 @@ impl EngineControl {
             structural: Revision::default(),
             history: History::new(config.history),
             plan_config: config.plan,
+            fx: config.fx,
             policy: config.policy,
             costs: config.costs,
             backends: config.backends,
@@ -174,8 +176,9 @@ impl EngineControl {
             block_frames: self.plan_config.block.get(),
             latency: self.latency(),
             backends: self.backends.clone(),
-            fx: FX_KINDS
+            fx: lambda_dsp::FxKind::ALL
                 .iter()
+                .filter(|&&kind| self.fx.contains(kind))
                 .map(|&kind| FxSupport { kind, schema: 1 })
                 .collect(),
             insert_counts: INSERT_COUNTS.to_vec(),
@@ -418,7 +421,7 @@ impl EngineControl {
                 rate: candidate.rate,
                 ..self.plan_config
             };
-            let layout = Layout::new(candidate, plan);
+            let layout = Layout::new(candidate, plan, self.fx);
             let costs = CostModel::free(plan.rate, plan.block);
             return cost::admit(candidate, layout.costs(), &costs, &plan, &self.policy)
                 .map(drop)
@@ -438,7 +441,7 @@ impl EngineControl {
                 ramp: None,
             }]);
         }
-        let layout = Layout::new(&dsp_show, self.plan_config);
+        let layout = Layout::new(&dsp_show, self.plan_config, self.fx);
         let admission = match cost::admit(
             candidate,
             layout.costs(),
@@ -981,17 +984,21 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
                 objects.push(ObjectRef::Bus(*bus));
             }
             Edit::MoveFx { fx, .. } | Edit::RemoveFx(fx) => objects.push(ObjectRef::Fx(*fx)),
-            Edit::PatchOutput(patch) => {
-                if let OutputSource::Bus(bus) = patch.source {
-                    objects.push(ObjectRef::Bus(bus));
-                }
-            }
+            Edit::PatchOutput(patch) => match patch.source {
+                OutputSource::Bus(bus) => objects.push(ObjectRef::Bus(bus)),
+                OutputSource::Direct { channel, .. } => objects.push(ObjectRef::Channel(channel)),
+                OutputSource::Cue => {}
+            },
             Edit::UnpatchOutput(output) => {
                 for patch in &before.patch.outputs {
-                    if patch.output == *output
-                        && let OutputSource::Bus(bus) = patch.source
-                    {
-                        objects.push(ObjectRef::Bus(bus));
+                    if patch.output == *output {
+                        match patch.source {
+                            OutputSource::Bus(bus) => objects.push(ObjectRef::Bus(bus)),
+                            OutputSource::Direct { channel, .. } => {
+                                objects.push(ObjectRef::Channel(channel));
+                            }
+                            OutputSource::Cue => {}
+                        }
                     }
                 }
             }

@@ -7,15 +7,20 @@
 //! from a new engine run also makes it take a snapshot; a hello from the
 //! same run replays the deltas that it missed.
 //!
+//! It also keeps the latest host report of the engine, for as long as the
+//! session lasts: a link that drops for a moment keeps it until the host
+//! sends a new one.
+//!
 //! The mirror never changes the show on its own: an edit shows only after
 //! the engine commits it and the delta comes back.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use lambda_model::{Edit, FxId, InsertSlot, ModelError, ObjectRef, Show, StripRef};
+use lambda_model::{Edit, FxId, FxKind, InsertSlot, ModelError, ObjectRef, Show, StripRef};
 use lambda_protocol::{
-    Capabilities, Delta, DspLoad, EngineHello, EngineMessage, Failure, MeterFrame, Reason,
-    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, StateMode, Telemetry,
+    Capabilities, Delta, DspLoad, EngineHello, EngineMessage, Failure, HostReport, MeterFrame,
+    Reason, RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, StateMode,
+    Telemetry,
 };
 
 use crate::meters::{Peak, StripLevels};
@@ -150,6 +155,7 @@ pub struct Mirror {
     meters: HashMap<StripRef, StripLevels>,
     reduction: HashMap<FxId, Peak>,
     telemetry: Option<Telemetry>,
+    host: Option<(HostReport, f64)>,
 }
 
 impl Mirror {
@@ -161,6 +167,20 @@ impl Mirror {
     /// The latest capabilities.
     pub fn capabilities(&self) -> Option<&Capabilities> {
         self.capabilities.as_ref()
+    }
+
+    /// True if the engine runs FX of `kind`. A show can hold other kinds:
+    /// the engine passes audio through them and keeps their settings
+    /// (placeholders). True before the capabilities come.
+    pub fn runs_fx(&self, kind: FxKind) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_none_or(|caps| caps.fx.iter().any(|support| support.kind == kind))
+    }
+
+    /// The latest host report and the UI time when it came.
+    pub fn host(&self) -> Option<(&HostReport, f64)> {
+        self.host.as_ref().map(|(report, at)| (report, *at))
     }
 
     /// The local copy of the running show, after the first snapshot. It
@@ -247,7 +267,7 @@ impl Mirror {
     }
 
     /// The link closed: no response will come, and deltas stop. The show
-    /// stays for display.
+    /// and the host report stay for display.
     pub fn disconnected(&mut self) {
         self.hello = None;
         self.subscribed = false;
@@ -283,8 +303,9 @@ impl Mirror {
             EngineMessage::Delta(delta) => return self.apply(&delta),
             EngineMessage::Meters(frame) => self.meter(&frame, now),
             EngineMessage::Telemetry(telemetry) => self.telemetry = Some(telemetry),
-            // UI AGENT: keep the host report; route MIDI to learn.
-            EngineMessage::Host(_) | EngineMessage::Midi(_) => {}
+            EngineMessage::Host(report) => self.host = Some((*report, now)),
+            // MIDI learn is not engine state: the session takes these.
+            EngineMessage::Midi(_) => {}
         }
         None
     }

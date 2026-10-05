@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use lambda_dsp::{FxKind, ParamId, SampleRate, Width};
 use lambda_model::{
-    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, FxId, FxInstance,
-    InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource, Show, ShowId, Solo, SourceSide,
-    StripRef, Tap,
+    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, DirectTap, FxId,
+    FxInstance, InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource, Show, ShowId, Solo,
+    SourceSide, StripRef, Tap,
 };
 
 use super::layout::Job;
@@ -37,7 +37,7 @@ fn compile(
     show.validate().expect("valid show");
     Plan::build(
         PlanId(id),
-        Layout::new(show, config),
+        Layout::new(show, config, crate::FxKinds::ALL),
         show,
         workers,
         previous,
@@ -221,7 +221,7 @@ fn layers_follow_bus_depth() {
     add_send(&mut show, channels[0], aux, Tap::PreFader, 0.0, 0.0);
     show.validate().expect("valid show");
 
-    let layout = Layout::new(&show, plan_config(9, 3));
+    let layout = Layout::new(&show, plan_config(9, 3), crate::FxKinds::ALL);
     // Strip indices: channels 0..9, matrix 9, main 10, group 11, aux 12,
     // unused 13.
     assert_eq!(
@@ -430,6 +430,19 @@ fn mixer_show() -> (Show, u16) {
         -4.0,
         0.0,
     );
+    for (tap, output) in [
+        (DirectTap::PreInsert, 7),
+        (DirectTap::PreFader, 9),
+        (DirectTap::PostFader, 11),
+    ] {
+        show.patch.outputs.push(OutputPatch {
+            source: OutputSource::Direct {
+                channel: show.channels[0].id,
+                tap,
+            },
+            output: IoChannel(output),
+        });
+    }
     (show, input)
 }
 
@@ -437,7 +450,7 @@ fn mixer_show() -> (Show, u16) {
 #[test]
 fn output_is_bit_identical_for_any_worker_count() {
     let (show, input) = mixer_show();
-    let config = plan_config(input, 7);
+    let config = plan_config(input, 13);
     let frames = usize::from(FRAMES);
     let mut state = 0x2545_F491_u32;
     let blocks: Vec<Planar> = (0..6)
@@ -545,12 +558,12 @@ fn a_cue_output_makes_latency_cover_every_strip() {
     let unrouted = add_channel(&mut show, Width::Mono, 0);
     add_fx(&mut show, unrouted, FxKind::ToneSaturation, &[]);
     let config = plan_config(1, 3);
-    assert_eq!(Layout::new(&show, config).latency(), 0);
+    assert_eq!(Layout::new(&show, config, crate::FxKinds::ALL).latency(), 0);
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: IoChannel(1),
     });
-    let layout = Layout::new(&show, config);
+    let layout = Layout::new(&show, config, crate::FxKinds::ALL);
     assert_eq!(layout.latency(), 32);
     assert_eq!(layout.outputs[0].delay, 32);
 }
@@ -668,4 +681,163 @@ fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
             }
         }
     }
+}
+
+/// Direct taps align with bus outputs, retain channel width, and ignore pan.
+/// Pre-insert reads after the input stage; only post-fader follows mute/fader.
+#[test]
+fn channel_direct_taps_have_their_signal_and_the_declared_latency() {
+    for muted in [false, true] {
+        let mut show = new_show();
+        let channel = add_channel(&mut show, Width::Mono, 0);
+        let bus = add_bus(&mut show, Width::Mono, Some(0));
+        add_send(&mut show, channel, bus, Tap::PreFader, 0.0, 0.0);
+        add_fx(&mut show, channel, FxKind::ToneSaturation, &[(5, 0.0)]);
+        add_fx(&mut show, channel, FxKind::EqBand, &[(3, 6.0)]);
+        let ch = &mut show.channels[0];
+        ch.trim_db = 6.0;
+        ch.invert[0] = true;
+        ch.align_ms = 0.25;
+        ch.fader_db = -6.0;
+        ch.pan = 100.0;
+        ch.mute = muted;
+        for (tap, output) in DirectTap::ALL.into_iter().zip(1..) {
+            show.patch.outputs.push(OutputPatch {
+                source: OutputSource::Direct {
+                    channel: ch.id,
+                    tap,
+                },
+                output: IoChannel(output),
+            });
+        }
+        // A second channel without a pre-insert output keeps no extra buffer.
+        add_channel(&mut show, Width::Stereo, 1);
+        let config = plan_config(3, 5);
+        let layout = Layout::new(&show, config, crate::FxKinds::ALL);
+        assert_eq!(layout.latency(), 32, "alignment is not compensated");
+        assert_eq!(
+            layout
+                .outputs
+                .iter()
+                .map(|o| o.channels)
+                .collect::<Vec<_>>(),
+            [1; 4]
+        );
+        assert_eq!(
+            layout.outputs.iter().map(|o| o.delay).collect::<Vec<_>>(),
+            [0, 32, 0, 0]
+        );
+        assert_eq!(
+            layout.costs()[0][0]
+                .ops
+                .iter()
+                .find(|op| op.op == Op::IoChannel)
+                .unwrap()
+                .count,
+            4
+        );
+        assert!(layout.strips[0].pre_insert);
+        assert!(!layout.strips[1].pre_insert);
+        let mut rig = Rig::new(Plan::build(PlanId(1), layout, &show, 2, None), 2);
+        let mut impulse = Planar::new(3, usize::from(FRAMES));
+        impulse.channel_mut(0)[0] = 0.5;
+        let output = rig.block(&impulse);
+        for side in output.iter().take(3) {
+            assert_eq!(side.iter().position(|sample| sample.abs() > 1e-6), Some(44));
+        }
+        assert_eq!(
+            output.channel(0),
+            output.channel(2),
+            "bus and pre-fader see the inserts"
+        );
+        let pre_insert = output.channel(1);
+        let expected = -0.5 * lambda_dsp::db_to_gain(6.0);
+        assert!((pre_insert[44] - expected).abs() < 1e-6);
+        assert!(
+            pre_insert
+                .iter()
+                .enumerate()
+                .all(|(i, sample)| i == 44 || *sample == 0.0)
+        );
+        assert_ne!(pre_insert[44].to_bits(), output.channel(2)[44].to_bits());
+        let gain = if muted {
+            0.0
+        } else {
+            lambda_dsp::db_to_gain(-6.0)
+        };
+        for (post, pre) in output.channel(3).iter().zip(output.channel(2)) {
+            assert!((*post - *pre * gain).abs() < 1e-6);
+        }
+        assert!(
+            output.channel(4).iter().all(|sample| *sample == 0.0),
+            "mono direct outputs write only one channel"
+        );
+        show.patch.outputs.remove(0);
+        assert_eq!(
+            Layout::new(&show, config, crate::FxKinds::ALL).latency(),
+            32,
+            "a direct output alone sets the longest path"
+        );
+    }
+}
+
+/// Output delay history carries only for the same channel, tap and destination.
+#[test]
+fn direct_output_compensation_carries_by_channel_tap_and_destination() {
+    let mut show = new_show();
+    let channel = add_channel(&mut show, Width::Stereo, 0);
+    let StripRef::Channel(id) = channel else {
+        unreachable!()
+    };
+    let bus = add_bus(&mut show, Width::Mono, Some(6));
+    add_fx(
+        &mut show,
+        StripRef::Bus(bus),
+        FxKind::ToneSaturation,
+        &[(5, 0.0)],
+    );
+    add_fx(&mut show, channel, FxKind::EqBand, &[(3, 6.0)]);
+    show.channels[0].pan = 100.0;
+    for (tap, output) in DirectTap::ALL.into_iter().zip([0, 2, 4]) {
+        show.patch.outputs.push(OutputPatch {
+            source: OutputSource::Direct { channel: id, tap },
+            output: IoChannel(output),
+        });
+    }
+    let config = plan_config(2, 7);
+    let mut rig = Rig::new(compile(1, &show, config, 2, None), 2);
+    let mut input = Planar::new(2, usize::from(FRAMES));
+    input.channel_mut(0)[63] = 0.5;
+    input.channel_mut(1)[63] = -0.25;
+    rig.block(&input);
+    add_bus(&mut show, Width::Mono, None);
+    rig.switch(compile(2, &show, config, 2, Some(&rig.plan)));
+    input.fill(0.0);
+    let output = rig.block(&input);
+    assert!((output.channel(0)[31] - 0.5).abs() < 1e-6);
+    assert!((output.channel(1)[31] + 0.25).abs() < 1e-6);
+    assert_eq!(output.channel(2), output.channel(4));
+    assert_eq!(
+        output.channel(3),
+        output.channel(5),
+        "stereo direct outputs ignore balance"
+    );
+    assert!(output.channel(3)[31].abs() > 0.1);
+    input.channel_mut(0)[63] = 0.5;
+    rig.block(&input);
+    show.patch.outputs[1].source = OutputSource::Direct {
+        channel: id,
+        tap: DirectTap::PostFader,
+    };
+    rig.switch(compile(3, &show, config, 2, Some(&rig.plan)));
+    input.fill(0.0);
+    let output = rig.block(&input);
+    assert!(
+        output.channel(0)[..32].iter().all(|sample| *sample == 0.0),
+        "a changed tap starts with fresh compensation history"
+    );
+    assert!(
+        output.channel(2)[31].abs() > 0.1,
+        "unchanged taps keep their history"
+    );
 }

@@ -1,14 +1,17 @@
-//! The patch: backend inputs to channel sources A and B, and buses and the
-//! cue bus to backend outputs.
+//! The patch: backend inputs to channel sources A and B, and buses, the
+//! cue bus and channel direct outputs to backend outputs.
 //!
 //! The I/O channels are those of the show's clock source: a local device,
 //! or the engine's Tunnel endpoints. A stereo object takes a pair. Every
 //! change is a transaction; the A/B switch is a parameter set.
+//!
+//! A show can have 128 channels, so direct outputs list only the channels
+//! and taps that feed outputs; Add direct output picks a tap and a channel.
 
 use egui::{Ui, Vec2};
 use lambda_model::{
-    Bus, Channel, ChannelParam, ClockSource, IoChannel, OutputSource, ParamRef, ParamValue, Show,
-    SourceSide, Width, channel_count,
+    Bus, Channel, ChannelId, ChannelParam, ClockSource, DirectTap, Edit, IoChannel, OutputPatch,
+    OutputSource, ParamRef, ParamValue, Show, SourceSide, Width, channel_count,
 };
 use lambda_protocol::{Backend, BackendKind, Capabilities};
 
@@ -67,6 +70,29 @@ pub fn covers(first: IoChannel, width: Width, channel: IoChannel) -> bool {
     (first.0..first.0.saturating_add(channel_count(width))).contains(&channel.0)
 }
 
+/// The operator name of a direct output tap.
+pub const fn tap_name(tap: DirectTap) -> &'static str {
+    match tap {
+        DirectTap::PreInsert => "Pre-insert",
+        DirectTap::PreFader => "Pre-fader",
+        DirectTap::PostFader => "Post-fader",
+    }
+}
+
+/// The direct output taps that the engine runs, in signal order. Every tap
+/// before the capabilities come.
+pub fn offered_taps(caps: Option<&Capabilities>) -> Vec<DirectTap> {
+    caps.map_or_else(
+        || DirectTap::ALL.to_vec(),
+        |caps| {
+            DirectTap::ALL
+                .into_iter()
+                .filter(|tap| caps.direct_taps.contains(tap))
+                .collect()
+        },
+    )
+}
+
 /// The width of an output source.
 pub fn source_width(show: &Show, source: OutputSource) -> Width {
     match source {
@@ -78,16 +104,21 @@ pub fn source_width(show: &Show, source: OutputSource) -> Width {
     }
 }
 
-/// The name of an output source.
+/// The name of an output source. A direct output names its tap, so a
+/// picker shows which signal it patches: `Vox direct, post-fader`.
 pub fn source_name(show: &Show, source: OutputSource) -> String {
     match source {
         OutputSource::Bus(id) => show
             .bus(id)
             .map_or_else(|_| "A removed bus".to_owned(), |bus| bus.name.clone()),
         OutputSource::Cue => "Cue".to_owned(),
-        OutputSource::Direct { channel, .. } => show
-            .channel(channel)
-            .map_or_else(|_| "A removed channel".to_owned(), |ch| ch.name.clone()),
+        OutputSource::Direct { channel, tap } => {
+            let tap = tap_name(tap).to_lowercase();
+            show.channel(channel).map_or_else(
+                |_| format!("A removed channel, {tap}"),
+                |ch| format!("{} direct, {tap}", ch.name),
+            )
+        }
     }
 }
 
@@ -112,6 +143,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                     ui.set_width(ui.available_width().max(NAME) - space::S16);
                     ui.add_space(space::S16 + LINE * 2.0);
                     outputs(ui, cx, show);
+                    direct_outputs(ui, cx, show);
                 });
             });
             ui.add_space(space::S24);
@@ -231,28 +263,158 @@ fn outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         .map(|bus: &Bus| OutputSource::Bus(bus.id))
         .chain([OutputSource::Cue]);
     for source in sources {
-        output_row(ui, cx, show, source);
+        let detail = match source {
+            OutputSource::Bus(id) => show.bus(id).map_or("", |bus| bus.preset.default_name()),
+            _ => "Cue bus",
+        };
+        output_row(ui, cx, show, source, |ui, _| {
+            cell(
+                ui,
+                &source_name(show, source),
+                NAME,
+                Role::Title,
+                Token::Text,
+            );
+            cell(ui, detail, 72.0, Role::Body, Token::Dim);
+            cell(
+                ui,
+                width_name(source_width(show, source)),
+                WIDTH,
+                Role::Body,
+                Token::Dim,
+            );
+        });
     }
 }
 
-fn output_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, source: OutputSource) {
-    let width = source_width(show, source);
-    let detail = match source {
-        OutputSource::Bus(id) => show.bus(id).map_or("", |bus| bus.preset.default_name()),
-        OutputSource::Cue => "Cue bus",
-        OutputSource::Direct { .. } => "Direct",
+/// The direct outputs that feed outputs, one row per channel and tap in
+/// channel order, then Add direct output. Hidden when the engine has no
+/// direct outputs and the show patches none.
+fn direct_outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    let taps = offered_taps(cx.mirror.capabilities());
+    let mut sources: Vec<(ChannelId, DirectTap)> = Vec::new();
+    for output in &show.patch.outputs {
+        if let OutputSource::Direct { channel, tap } = output.source
+            && !sources.contains(&(channel, tap))
+        {
+            sources.push((channel, tap));
+        }
+    }
+    if taps.is_empty() && sources.is_empty() {
+        return;
+    }
+    sources.sort_by_key(|(channel, tap)| {
+        (
+            show.channels.iter().position(|ch| ch.id == *channel),
+            DirectTap::ALL.iter().position(|each| each == tap),
+        )
+    });
+    section(ui, "Direct outputs");
+    if taps.is_empty() {
+        note(
+            ui,
+            "This engine has no direct outputs. Unpatch these here.",
+            Token::Warn,
+        );
+    } else if sources.is_empty() {
+        note(
+            ui,
+            "A direct output feeds one channel to outputs at its width, never panned.",
+            Token::Dim,
+        );
+    }
+    for (channel, tap) in sources {
+        let source = OutputSource::Direct { channel, tap };
+        output_row(ui, cx, show, source, |ui, cx| {
+            let (name, width) = show
+                .channel(channel)
+                .map_or(("A removed channel", Width::Mono), |ch| {
+                    (ch.name.as_str(), ch.width)
+                });
+            cell(ui, name, NAME, Role::Title, Token::Text);
+            cell(ui, width_name(width), WIDTH, Role::Body, Token::Dim);
+            tap_choice(ui, cx, show, source, &taps);
+        });
+    }
+    let tap = cx
+        .view
+        .direct_tap
+        .filter(|tap| taps.contains(tap))
+        .or_else(|| taps.first().copied());
+    if let Some(tap) = tap {
+        ui.add_space(space::S4);
+        let add = action(
+            ui,
+            "Add direct output",
+            cx.online && !show.channels.is_empty(),
+            false,
+        );
+        if add.clicked() {
+            cx.view.overlay = Some((Overlay::AddDirect(tap), add.rect.left_bottom()));
+        }
+    }
+}
+
+/// The tap toggles of a direct output: the offered taps and its own. A
+/// new tap moves every output of the direct output to it.
+fn tap_choice(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, source: OutputSource, taps: &[DirectTap]) {
+    let OutputSource::Direct {
+        channel,
+        tap: current,
+    } = source
+    else {
+        return;
     };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S4;
+        for tap in DirectTap::ALL {
+            let offered = taps.contains(&tap);
+            if !offered && tap != current {
+                continue;
+            }
+            let on = tap == current;
+            if toggle(
+                ui,
+                tap_name(tap),
+                cx.online && offered,
+                on,
+                Token::Text,
+                None,
+            )
+            .clicked()
+                && !on
+            {
+                let edits = show
+                    .patch
+                    .outputs
+                    .iter()
+                    .filter(|output| output.source == source)
+                    .map(|output| {
+                        Edit::PatchOutput(OutputPatch {
+                            source: OutputSource::Direct { channel, tap },
+                            output: output.output,
+                        })
+                    })
+                    .collect();
+                cx.transact(edits);
+            }
+        }
+    });
+}
+
+/// One output source: the cells of `head`, then a picker per output it
+/// feeds, then Add output.
+fn output_row(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    source: OutputSource,
+    head: impl FnOnce(&mut Ui, &mut Cx<'_>),
+) {
+    let width = source_width(show, source);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(space::S8, space::S4);
-        cell(
-            ui,
-            &source_name(show, source),
-            NAME,
-            Role::Title,
-            Token::Text,
-        );
-        cell(ui, detail, 72.0, Role::Body, Token::Dim);
-        cell(ui, width_name(width), WIDTH, Role::Body, Token::Dim);
+        head(ui, cx);
         let feeds = show
             .patch
             .outputs

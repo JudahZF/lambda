@@ -212,6 +212,11 @@ impl eframe::App for DesktopApp {
 }
 
 impl DesktopApp {
+    /// The desktop's own notices and pairing request. The app shows the
+    /// host report of the engine it talks to. While that engine is remote,
+    /// or the local link has no report yet (a hello waits while the local
+    /// engine is down), the local engine's state shows from the host here,
+    /// so a fault keeps its Restart action.
     fn host_state(&self) -> HostState {
         let mut state = HostState {
             pairing: self.pairing.as_ref().map(|pairing| PairingRequest {
@@ -229,29 +234,52 @@ impl DesktopApp {
                 message: error.clone(),
             });
         }
+        if !self.server.is_running() {
+            state.notices.push(HostNotice {
+                action: None,
+                level: NoticeLevel::Fault,
+                title: "Remote control",
+                message: "The server stopped.".into(),
+            });
+        }
+        if self
+            .ui
+            .as_ref()
+            .is_some_and(|app| !app.shows_local_report())
+        {
+            state.notices.extend(self.local_notices());
+        }
+        state
+    }
+
+    /// The state of the engine that this process hosts.
+    fn local_notices(&self) -> Vec<HostNotice> {
+        let mut notices = Vec::new();
         let status = self.host.status();
         if let Some(error) = status.fault {
-            state.notices.push(HostNotice {
+            notices.push(HostNotice {
                 level: NoticeLevel::Fault,
                 title: "Local engine",
                 message: error.to_string(),
                 action: Some(NoticeAction::RestartEngine),
             });
         } else if let ClockStatus::Waiting { error, .. } = status.clock {
-            state.notices.push(HostNotice {
+            notices.push(HostNotice {
                 action: None,
                 level: NoticeLevel::Warn,
                 title: "Local audio",
-                message: format!("Waiting: {error}. Engine control remains available."),
+                message: format!("Waiting for the clock: {error}. Controls work; audio is silent."),
             });
         }
         if let Some(reasons) = status.unadmitted {
-            state.notices.push(HostNotice {
+            notices.push(HostNotice {
                 action: None,
                 level: NoticeLevel::Fault,
                 title: "Local show",
+                // Names come from the UI's show where it holds the same
+                // objects; others show as short IDs.
                 message: format!(
-                    "Cannot run on this device; audio is silent. {}",
+                    "Cannot run on this engine; audio is silent. {}",
                     lambda_ui::screens::notice::reasons_line(
                         &reasons,
                         self.ui
@@ -261,30 +289,22 @@ impl DesktopApp {
                 ),
             });
         }
-        if !self.server.is_running() {
-            state.notices.push(HostNotice {
-                action: None,
-                level: NoticeLevel::Fault,
-                title: "Remote control",
-                message: "The server stopped.".into(),
-            });
-        }
         if let InputStatus::Failed(error) = status.midi {
-            state.notices.push(HostNotice {
+            notices.push(HostNotice {
                 action: None,
                 level: NoticeLevel::Warn,
-                title: "MIDI input",
+                title: "Local MIDI input",
                 message: error.to_string(),
             });
         }
         if let InputStatus::Failed(error) = status.osc {
-            state.notices.push(HostNotice {
+            notices.push(HostNotice {
                 action: None,
                 level: NoticeLevel::Warn,
-                title: "OSC input",
+                title: "Local OSC input",
                 message: error.to_string(),
             });
         }
-        state
+        notices
     }
 }

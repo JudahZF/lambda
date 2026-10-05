@@ -5,7 +5,9 @@ use lambda_model::{
     BusId, BusParam, ChannelParam, Edit, FxId, FxKind, InsertSlot, IoChannel, ModelError,
     ObjectRef, ParamRef, SceneId, SendParam, Show, SourceSide, StripRef, TemplateId,
 };
-use lambda_protocol::{Failure, Limit, Reason, RefusalReason};
+use lambda_protocol::{
+    ClockReport, Failure, HostFault, HostReport, InputReport, Limit, Reason, RefusalReason,
+};
 use uuid::Uuid;
 
 use crate::app::{Cx, HostNotice, NoticeAction, NoticeLevel, Overlay};
@@ -422,6 +424,78 @@ pub fn reasons_line(reasons: &[Reason], show: Option<&Show>) -> String {
         1 => format!("{line}. 1 more reason"),
         more => format!("{line}. {more} more reasons"),
     }
+}
+
+/// The notices of an engine's host report, `age` seconds after it came:
+/// an engine fault or else a clock wait, a show that does not run, and
+/// failed MIDI and OSC inputs. Names come from `show`. With `local`, this
+/// process hosts the engine, so a fault offers
+/// [`NoticeAction::RestartEngine`]; a remote engine restarts on its own
+/// machine.
+pub fn report_notices(
+    report: &HostReport,
+    age: f64,
+    show: Option<&Show>,
+    local: bool,
+) -> Vec<HostNotice> {
+    let mut notices = Vec::new();
+    if let Some(fault) = &report.fault {
+        let message = match fault {
+            HostFault::Dsp { retry_ms } => {
+                let left = (f64::from(*retry_ms) / 1_000.0 - age).ceil();
+                if left > 0.0 {
+                    format!("A DSP task failed. The engine restarts in {left:.0} s.")
+                } else {
+                    "A DSP task failed. The engine is restarting.".to_owned()
+                }
+            }
+            HostFault::DspHalted if local => {
+                "DSP tasks failed too often. The engine stays down until a restart.".to_owned()
+            }
+            HostFault::DspHalted => "DSP tasks failed too often. The engine stays down until \
+                 it is restarted on its machine."
+                .to_owned(),
+            // The reason is the host's error, which says what did not start.
+            HostFault::Start(reason) => {
+                format!("{}. The host tries again.", capitalized(reason.clone()))
+            }
+        };
+        notices.push(HostNotice {
+            level: NoticeLevel::Fault,
+            title: "Engine",
+            message,
+            action: local.then_some(NoticeAction::RestartEngine),
+        });
+    } else if let ClockReport::Waiting(reason) = &report.clock {
+        notices.push(HostNotice {
+            level: NoticeLevel::Warn,
+            title: "Audio",
+            message: format!("Waiting for the clock: {reason}. Controls work; audio is silent."),
+            action: None,
+        });
+    }
+    if !report.unadmitted.is_empty() {
+        notices.push(HostNotice {
+            level: NoticeLevel::Fault,
+            title: "Show",
+            message: format!(
+                "Cannot run on this engine; audio is silent. {}",
+                reasons_line(&report.unadmitted, show)
+            ),
+            action: None,
+        });
+    }
+    for (title, input) in [("MIDI input", &report.midi), ("OSC input", &report.osc)] {
+        if let InputReport::Failed(reason) = input {
+            notices.push(HostNotice {
+                level: NoticeLevel::Warn,
+                title,
+                message: reason.clone(),
+                action: None,
+            });
+        }
+    }
+    notices
 }
 
 /// Names as a list: `Vox`, `Vox and Bass`, `Vox, Bass and Keys`. After

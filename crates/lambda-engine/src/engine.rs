@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use lambda_dsp::FxKind;
 use lambda_model::{ModelError, Show, ShowId};
 use lambda_protocol::{Backend, EngineId, Reason};
 
@@ -15,6 +16,51 @@ use crate::store::ShowStore;
 /// The default length of the delta history, in deltas.
 pub const DEFAULT_HISTORY: usize = 1024;
 
+/// The FX kinds this engine runs. Other kinds remain pass-through placeholders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FxKinds(u16);
+
+impl FxKinds {
+    /// No kernels enabled.
+    pub const NONE: Self = Self(0);
+    /// Every kernel in the catalogue enabled.
+    pub const ALL: Self = {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < FxKind::ALL.len() {
+            bits |= 1 << FxKind::ALL[i] as u16;
+            i += 1;
+        }
+        Self(bits)
+    };
+
+    /// True when this kind runs a kernel.
+    pub const fn contains(self, kind: FxKind) -> bool {
+        self.0 & (1 << kind as u16) != 0
+    }
+
+    /// Enables or disables one kind.
+    #[must_use]
+    pub const fn with(self, kind: FxKind, enabled: bool) -> Self {
+        let bit = 1 << kind as u16;
+        Self(if enabled { self.0 | bit } else { self.0 & !bit })
+    }
+}
+
+impl Default for FxKinds {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl FromIterator<FxKind> for FxKinds {
+    fn from_iter<T: IntoIterator<Item = FxKind>>(kinds: T) -> Self {
+        kinds
+            .into_iter()
+            .fold(Self::NONE, |set, kind| set.with(kind, true))
+    }
+}
+
 /// How to start an engine. The host fills it from the active backend and
 /// its settings.
 #[derive(Debug)]
@@ -24,6 +70,8 @@ pub struct EngineConfig {
     /// The device rate, block size and I/O channel counts. Fixed for the
     /// life of the engine: the host restarts the engine when they change.
     pub plan: PlanConfig,
+    /// Enabled kernels. The default runs every catalogue kind.
+    pub fx: FxKinds,
     /// The pool size, worker choice and DSP budget.
     pub policy: Policy,
     /// Real-time priority for the pool helpers, or `None` (offline).
@@ -106,7 +154,7 @@ fn start_inner<H: WorkerHooks>(
     strict: bool,
 ) -> Result<Engine, StartError> {
     show.validate()?;
-    let layout = Layout::new(&show, config.plan);
+    let layout = Layout::new(&show, config.plan, config.fx);
     let admitted = cost::admit(
         &show,
         layout.costs(),
@@ -136,7 +184,7 @@ fn start_inner<H: WorkerHooks>(
                 config.plan.rate,
                 show.clock.clone(),
             );
-            let layout = Layout::new(&silent, config.plan);
+            let layout = Layout::new(&silent, config.plan, config.fx);
             // The silence task only clears preallocated output buffers. It can
             // run even when the host's stored cost table is incompatible.
             let admission = cost::Admission {

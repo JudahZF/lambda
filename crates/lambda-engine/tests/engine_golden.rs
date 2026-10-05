@@ -253,6 +253,7 @@ fn fnv1a(output: &Planar) -> u64 {
 
 fn render(show: &Show, input: &Planar, workers: u16) -> Planar {
     let config = OfflineConfig {
+        fx: lambda_engine::FxKinds::default(),
         block: BlockFrames::new(BLOCK).expect("a valid block size"),
         io: IoChannels {
             inputs: INPUTS,

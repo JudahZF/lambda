@@ -205,19 +205,48 @@ worker. It does not reconnect automatically or silently replace a pin.
 The host restarts its engine when the clock fails or changes, when the show
 selects another clock or rate, after a DSP fault, and on an operator restart
 (architecture section 8.3). The WebSocket stays open. The client receives a new
-`EngineMessage::Hello` with a new run ID, then `Capabilities`. Its
-subscriptions are gone: subscribe again with a snapshot. Requests sent while no
-engine runs wait and go to the next engine.
+`EngineMessage::Hello` with a new run ID, then `Capabilities`, then the current
+`EngineMessage::Host` report. Its subscriptions are gone, MIDI learn included:
+subscribe again with a snapshot. Requests sent while no engine runs wait and go
+to the next engine.
+
+### Host report
+
+`EngineMessage::Host(HostReport)` tells a client the state of the engine's
+host (architecture section 8.4):
+
+- `clock`: `Running`, or `Waiting` with the reason. While the clock waits,
+  controls work and audio is silent.
+- `fault`: absent while the engine runs. `Dsp { retry_ms }`: a DSP task
+  failed and the host starts the engine again after `retry_ms` milliseconds,
+  counted from when it sent the report. Each resend gives the time left
+  until the same retry deadline. Elapsed time alone does not trigger reports.
+  `DspHalted`: DSP tasks failed too often, and the engine stays down until an
+  operator restarts it on its machine. `Start`: the engine did not start, with
+  the reason; the host tries again.
+- `unadmitted`: why the show does not run on this engine. Empty: it runs.
+- `midi` and `osc`: `Off`, `Running`, or `Failed` with the reason.
+
+The host sends the report after each hello and capabilities, and again to every
+client with an accepted hello whenever it changes, also while the engine is
+down. A client hello received while the engine is down is checked at once:
+an accepted hello gets the current host report without an engine hello or
+capabilities. The next session sends the full greeting in the normal order.
+A refused hello clears waiting requests and MIDI learn. A remote client cannot
+restart the engine.
+
+### MIDI learn
+
+To learn a MIDI binding, subscribe with `Subscribe::midi` set to `true`. The
+host then sends `EngineMessage::Midi(MidiPattern)` for each MIDI message that
+its inputs receive: the channel and the controller, note or program, without
+the value. Only clients whose current subscription has `midi` set get these
+messages. Each new subscription replaces the setting, and an engine restart
+clears it. The host sends each pattern at most once per 250 ms and drops repeats
+in that time. Bind a pattern with `Edit::SetMidiMap`.
 
 ### Not in version 1
 
-- **Remote MIDI learn.** The protocol has no message for the MIDI input that
-  the engine receives. A remote UI can edit the MIDI map
-  (`Edit::SetMidiMap`), but only a UI in the same process as the host can learn
-  a binding.
-- **Host status.** The protocol has no host-status message. A remote client
-  does not see a clock wait, a DSP fault or a halted engine; it sees only that
-  the engine does not answer until the next hello.
 - Per-client permissions. Every paired client has full control.
 
 ## Discovery

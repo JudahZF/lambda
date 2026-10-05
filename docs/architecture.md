@@ -95,13 +95,35 @@ call. They match Tunnel `docs/architecture.md` section 10.
   without freezing or resetting either history. An operator's
   alignment delay is a deliberate offset: it is not compensated, it is not
   part of the declared latency, and changing it does not recompile.
+- A channel **direct output** (`OutputSource::Direct`) sends one channel to
+  outputs at the channel's width. It is never panned. Its tap
+  (`DirectTap`) is one of:
+  - `PreInsert`: after trim, polarity and alignment, before the inserts;
+  - `PreFader`: after the inserts, before mute and fader;
+  - `PostFader`: after mute and fader, before pan.
+
+  A pre-insert tap has no insert latency; the other taps have the channel's
+  insert latency. The output task delays each direct output to the declared
+  latency, as it does for a bus output. Only a channel with a patched
+  pre-insert output keeps an extra tap buffer. Removing a channel removes
+  its direct outputs. The PC engine runs all three taps
+  (`Capabilities::direct_taps`).
+- An FX instance whose kind the engine does not run is a **placeholder**.
+  `EngineConfig::fx` (and `OfflineConfig::fx`) selects the kinds that run;
+  the default (`FxKinds::ALL`) runs the whole catalogue, and the host uses
+  the default. The compiler (`Layout::new(show, config, fx)`) gives a
+  placeholder no kernel, no latency and no cost. Audio passes through it
+  bit-exactly and its gain reduction is zero. It keeps its settings and its
+  parameter and bypass slots, so edits and recompiles keep them.
+  Admission does not reject it. `Capabilities::fx` lists the kinds that
+  run; a client derives "placeholder" from that list.
 - The compiler turns the model into a plan of **task layers**. Layer 0 holds
   channel batches (`BATCH_CHANNELS`, 8 channels per task). Then there is one
   layer per bus depth: buses fed only by channels, then buses fed by those
   buses. The last layer holds parallel tasks: the cue bus task (only if an
   output plays the cue bus) and the output tasks (`OUTPUT_BATCH`, up to 8
-  output patch entries per task). After the pool run, the lead builds the
-  output block in output patch order (`Plan::output`).
+  bus or direct output patch entries per task). After the pool run, the
+  lead builds the output block in output patch order (`Plan::output`).
 - Workers claim tasks in a layer with one atomic counter. A barrier ends each
   layer: a worker spins at a wait, then also yields its core
   (`SPINS_BEFORE_YIELD`), so a pool with more workers than free cores does
@@ -235,8 +257,13 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
 - A request from a client without an accepted hello gets
   `Refused(Unauthorized)`. The transport authenticates a client before it
   forwards the hello; in-process clients need no token.
-- While no engine runs, client messages wait in the inbox. The next session
-  answers them.
+- While no engine runs, the loop checks hellos at once. An accepted hello
+  gets the current host report, without an engine hello or capabilities;
+  the next session sends those in the normal order. Requests from accepted
+  clients wait in arrival order for that session. A refused hello or a
+  detach clears MIDI learn and drops that client's waiting requests. The
+  loop still publishes host changes (section 8.4) and sends MIDI learn
+  messages to existing subscribers (section 8.5).
 
 ### 8.3 Clocks and sessions
 
@@ -278,7 +305,9 @@ The host stops the session and starts a new one with the current show when:
 - the operator calls `Host::restart`.
 
 Every session has a new run ID. The host sends each client with an accepted
-hello a new `EngineHello` and `Capabilities`. Clients must subscribe again.
+hello a new `EngineHello`, `Capabilities` and the current host report
+(`EngineMessage::Host`), in this order. Clients must subscribe again; this
+also turns MIDI learn off until a new subscription asks for it.
 Stopping a session flushes the show, stops the runtime, joins the lead and
 the helpers, and then drops the clock.
 
@@ -298,10 +327,21 @@ stops the session and keeps the engine down:
 A session that does not start (for example, a calibration write failure)
 also sets `HostStatus::fault`; the host tries again at the next check.
 
-The protocol has no host-status message. Remote clients see no fault; they
-see only that the engine does not answer until the next hello. The desktop
-shows the fault as the "Local engine" notice, and `lambda-engine serve`
-prints it.
+**Host report.** Every client, local or remote, sees the host state
+through the protocol: `EngineMessage::Host(HostReport)`. The report holds
+the clock (`Running` or `Waiting` with the reason), the fault (none,
+`Dsp { retry_ms }`, `DspHalted` or `Start` with the reason), the reasons why
+the show does not run (empty: it runs), and the MIDI and OSC input states
+(`Off`, `Running` or `Failed` with the reason). `retry_ms` is the time
+left until the retry deadline when the host sends the report. A report
+resent for another change, or sent to a new client, uses the same deadline;
+elapsed time alone does not trigger reports. The host sends the report to
+a client after each `EngineHello` and `Capabilities` (section 8.3), or at
+once after an accepted client hello while the engine is down. It sends
+changes to every client with an accepted hello, also while the engine is
+down. `HostStatus` stays the in-process view; it also has the priorities
+and the restart count, which the report does not carry. `lambda-engine
+serve` prints each DSP fault once (section 9).
 
 ### 8.5 Tunnel, MIDI and OSC
 
@@ -328,12 +368,17 @@ re-plugged device (new port ID) is opened again. A missing input shows as
 `InputStatus::Failed(MissingPort)` while the host retries. The show's MIDI
 map turns messages into parameter sets, mute toggles and scene recalls.
 
-The inputs also feed a learn queue of at most 64 messages
-(`LEARN_CAPACITY`). `Host::midi_events` takes the messages that came since
-the last call; newer messages are dropped while the queue is full.
-`MidiEvent::pattern` gives the MIDI map pattern of a message. The protocol
-has no MIDI message, so MIDI learn works only for a UI in the same process
-as the host.
+**MIDI learn.** The inputs also feed a learn queue of at most 64 messages
+(`LEARN_CAPACITY`); newer messages are dropped while the queue is full.
+The control loop drains it at every pass, also while the engine is down.
+It sends the MIDI map pattern of each message (`MidiEvent::pattern`) as
+`EngineMessage::Midi` only to the clients whose current subscription has
+`Subscribe::midi` set. A new subscription replaces the setting; a new
+hello, a refused hello and a detach clear it. The loop sends each pattern at
+most once per 250 ms (`MIDI_LEARN_INTERVAL`) and drops repeats in that
+time. With no learn subscriber, it drops the messages. MIDI learn works the
+same on every link, local or remote. The desktop UI always subscribes with
+`midi` set.
 
 **OSC.** The show's `OscSettings` turn the UDP listener on or off and set
 its port. The host restarts the listener when the settings change.
@@ -387,9 +432,17 @@ the UI. With no `--remote`, the UI uses an in-process link to the local
 host. The Connect screen opens remote links (`RemoteLink`) on a background
 thread, lists saved and discovered engines, and keeps "Use this machine"
 for the local engine. The desktop shows pairing prompts from its own server
-in a modal, with the code and a Reset pairing action. It shows host faults,
-clock waits, unadmitted shows, a stopped server and input failures as
-notices. When Tunnel interfaces are set, it attaches the Network screen once
+in a modal, with the code and a Reset pairing action. The UI shows the host
+report of the engine that it is linked to as notices ("Engine", "Audio",
+"Show", "MIDI input", "OSC input"), only while the link is connected. On
+the in-process link (`EngineLink::is_local`), an engine fault has a
+"Restart engine" action; a remote link has no restart action. The desktop
+always shows a stopped server. While the UI is linked to a remote engine,
+or its local link has no host report yet (`LambdaApp::shows_local_report`),
+it also shows the state of its own host as "Local engine", "Local audio",
+"Local show", "Local MIDI input" and "Local OSC input" notices, with
+"Restart engine" on a fault. When Tunnel
+interfaces are set, it attaches the Network screen once
 `Host::tunnel_control` succeeds.
 
 **Headless (`apps/lambda-engine`, binary `lambda-engine`).**
@@ -407,11 +460,20 @@ notices. When Tunnel interfaces are set, it attaches the Network screen once
 
 ## 10. Recorded plan choices and deferred work
 
-- There is no channel direct output in v1. Output sources are buses and cue.
+- v1 has channel direct outputs at the pre-insert, pre-fader and
+  post-fader taps (section 5). Output sources are buses, the cue bus and
+  channel direct outputs. An engine declares its taps in
+  `Capabilities::direct_taps`; the PC engine runs all three.
 - Channel alignment is 0 to 10 ms. Reverb is the eight-line FDN in
   `spec/dsp/reverb.md`; delay is the manual/tempo-sync stereo delay in
   `spec/dsp/delay.md`. Tap tempo and incoming MIDI clock are not implemented.
-- Unsupported FX are rejected by admission, not loaded as placeholders.
-  A new nested wire-enum value requires a protocol major version.
+- An FX kind that the engine does not run is a placeholder (section 5):
+  the show keeps it with all its settings and admission does not reject
+  it. A new nested wire-enum value, including a new FX kind, requires a
+  protocol major version.
+- Protocol 1.0 is not released yet, so until the first release it changes
+  in place (direct outputs, the host report and MIDI learn messages were
+  added this way). After the first release, the version rules in
+  `spec/protocol.cddl` apply.
 - `quanta-audio-io` is still a sibling path dependency. Pinning its published
   git revision is a distribution task; Tunnel already has a pinned revision.

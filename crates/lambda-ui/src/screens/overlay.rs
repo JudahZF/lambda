@@ -1,18 +1,22 @@
-//! Popovers: the add-channels and add-bus forms, the FX, send, input,
-//! output and cue source pickers, the remove confirmation, the notice
+//! Popovers: the add-channels, add-bus and add-direct-output forms, the
+//! FX, send, input, output and cue source pickers, the remove confirmation, the notice
 //! reasons and the pairing request. A transparent scrim under an overlay closes it on an
 //! outside click.
 
 use egui::{Align2, Id, Pos2, Sense, Ui};
 use lambda_model::{
-    BusPreset, BusProfile, BusSend, ChannelId, CueSource, Edit, FxKind, InputPatch, InsertCount,
-    InsertSlot, IoChannel, OutputPatch, OutputSource, Show, SourceSide, StripRef, Width,
+    BusPreset, BusProfile, BusSend, ChannelId, CueSource, DirectTap, Edit, FxKind, InputPatch,
+    InsertCount, InsertSlot, IoChannel, OutputPatch, OutputSource, Show, SourceSide, StripRef,
+    Width,
 };
 
 use crate::app::{Cx, Overlay, PairingAction, PairingRequest};
 use crate::edits::{NewBus, NewChannels, add_bus, add_channels, create_fx, remove_strip};
 use crate::screens::notice::{NoticeText, object_name};
-use crate::screens::patch::{active_backend, covers, io_label, source_name, source_width, starts};
+use crate::screens::patch::{
+    active_backend, covers, io_label, offered_taps, source_name, source_width, starts, tap_name,
+};
+use crate::screens::strip::width_name;
 use crate::theme::widgets::{action, list_row, modal, note, popover, popover_title, text, toggle};
 use crate::theme::{LINE, Role, Token, space};
 
@@ -29,6 +33,8 @@ enum Outcome {
     Close,
     /// Send these edits as one transaction, then close.
     Commit(Vec<Edit>),
+    /// Show this overlay in place of the popover, at the same place.
+    Next(Overlay),
 }
 
 /// Draws the open overlay, if any.
@@ -67,6 +73,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             (Overlay::OutputPicker(source, current), Some(show)) => {
                 output_picker(ui, cx, show, *source, *current)
             }
+            (Overlay::AddDirect(tap), Some(show)) => direct_form(ui, cx, show, tap),
             (Overlay::CueSource, Some(show)) => cue_source_picker(ui, cx, show),
         },
     )
@@ -74,6 +81,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
     match outcome {
         Outcome::Open => cx.view.overlay = Some((overlay, pos)),
         Outcome::Close => cx.view.overlay = None,
+        Outcome::Next(next) => cx.view.overlay = Some((next, pos)),
         Outcome::Commit(edits) => {
             if let Overlay::RemoveStrip(strip) = overlay
                 && cx.view.selected == Some(strip)
@@ -179,8 +187,20 @@ fn channels_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewChannels) 
     }
     for template in &show.templates {
         let filled = template.inserts.iter().flatten().count();
+        // A template applies as it is; the engine keeps kinds it does not
+        // run as placeholders.
+        let idle = template
+            .inserts
+            .iter()
+            .flatten()
+            .filter(|fx| !cx.mirror.runs_fx(fx.kind))
+            .count();
+        let detail = match idle {
+            0 => format!("{filled} FX"),
+            idle => format!("{filled} FX, {idle} not running"),
+        };
         let current = form.template == Some(template.id);
-        if list_row(ui, &template.name, &format!("{filled} FX"), current, true).clicked() {
+        if list_row(ui, &template.name, &detail, current, true).clicked() {
             form.template = Some(template.id);
         }
     }
@@ -243,21 +263,16 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
     buttons(ui, cx.online, || Some(vec![add_bus(show, *form)]))
 }
 
-/// The FX kinds that the engine runs, from its capabilities. Every kind
-/// before the capabilities come.
-fn supported(cx: &Cx<'_>) -> Vec<FxKind> {
-    cx.mirror.capabilities().map_or_else(
-        || FxKind::ALL.to_vec(),
-        |caps| caps.fx.iter().map(|support| support.kind).collect(),
-    )
-}
-
 fn fx_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome {
     let strip = object_name(Some(show), &[], slot.strip.into());
     popover_title(ui, "Add FX", &format!("{strip}, insert {}", slot.index + 1));
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut outcome = Outcome::Open;
-    for kind in supported(cx) {
+    // Only kinds that the engine runs: others would be placeholders.
+    for kind in FxKind::ALL
+        .into_iter()
+        .filter(|kind| cx.mirror.runs_fx(*kind))
+    {
         let detail = if kind.in_qubit_baseline() {
             ""
         } else {
@@ -516,25 +531,35 @@ fn output_picker(
     {
         outcome = Outcome::Commit(vec![Edit::UnpatchOutput(output)]);
     }
+    // Widths once per frame: a direct output looks up its channel.
+    let patched: Vec<(IoChannel, Width, OutputSource)> = show
+        .patch
+        .outputs
+        .iter()
+        .map(|output| {
+            (
+                output.output,
+                source_width(show, output.source),
+                output.source,
+            )
+        })
+        .collect();
     egui::ScrollArea::vertical()
         .max_height(LIST_HEIGHT)
         .show(ui, |ui| {
             for first in starts(count, width) {
                 let mut feeds_here = false;
-                let users: Vec<String> = show
-                    .patch
-                    .outputs
+                let users: Vec<String> = patched
                     .iter()
-                    .filter(|output| {
-                        let other = source_width(show, output.source);
-                        covers(output.output, other, first) || covers(first, width, output.output)
+                    .filter(|(output, other, _)| {
+                        covers(*output, *other, first) || covers(first, width, *output)
                     })
-                    .filter_map(|output| {
-                        if output.source == source {
+                    .filter_map(|(_, _, other)| {
+                        if *other == source {
                             feeds_here = true;
                             None
                         } else {
-                            Some(source_name(show, output.source))
+                            Some(source_name(show, *other))
                         }
                     })
                     .collect();
@@ -553,6 +578,58 @@ fn output_picker(
                         Some(old) => vec![Edit::UnpatchOutput(old), patch],
                         None => vec![patch],
                     });
+                }
+            }
+        });
+    cancel(ui, outcome)
+}
+
+/// The add-direct-output form: a tap of those the engine runs, then a
+/// channel, which opens the output picker of that direct output. The view
+/// keeps the picked tap for the next form.
+fn direct_form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, tap: &mut DirectTap) -> Outcome {
+    popover_title(ui, "Add direct output", "never panned");
+    choice_row(ui, "Tap", |ui| {
+        for choice in offered_taps(cx.mirror.capabilities()) {
+            if toggle(
+                ui,
+                tap_name(choice),
+                true,
+                *tap == choice,
+                Token::Text,
+                None,
+            )
+            .clicked()
+            {
+                *tap = choice;
+                cx.view.direct_tap = Some(choice);
+            }
+        }
+    });
+    text(ui, "Channel", Role::Label, Token::Dim);
+    let mut outcome = Outcome::Open;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical()
+        .max_height(LIST_HEIGHT)
+        .show(ui, |ui| {
+            for channel in &show.channels {
+                let source = OutputSource::Direct {
+                    channel: channel.id,
+                    tap: *tap,
+                };
+                let patched = show
+                    .patch
+                    .outputs
+                    .iter()
+                    .any(|output| output.source == source);
+                let width = width_name(channel.width);
+                let detail = if patched {
+                    format!("{width}, patched")
+                } else {
+                    width.to_owned()
+                };
+                if list_row(ui, &channel.name, &detail, false, cx.online).clicked() {
+                    outcome = Outcome::Next(Overlay::OutputPicker(source, None));
                 }
             }
         });

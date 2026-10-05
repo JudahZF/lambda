@@ -3,13 +3,15 @@
 //! [`Session::pump`] runs once per UI frame. It sends the hello when the
 //! link opens, feeds every waiting engine message to the [`Mirror`],
 //! subscribes again when the mirror asks, and keeps the meter subscription
-//! equal to the strips of the show. Screens read [`Session::mirror`] and
-//! send requests with [`Session::request`] and [`Session::transact`].
+//! equal to the strips of the show. It also subscribes to the MIDI
+//! messages that the engine's inputs receive, for MIDI learn. Screens read
+//! [`Session::mirror`] and send requests with [`Session::request`] and
+//! [`Session::transact`].
 
 use lambda_model::{Edit, MidiPattern, Strip, StripRef};
 use lambda_protocol::{
-    ClientHello, ClientMessage, ClientToken, PROTOCOL_VERSION, Request, RequestId, Response,
-    StateMode, Subscribe, Transaction,
+    ClientHello, ClientMessage, ClientToken, EngineMessage, PROTOCOL_VERSION, Request, RequestId,
+    Response, StateMode, Subscribe, Transaction,
 };
 
 use crate::connect::ConnectError;
@@ -24,6 +26,8 @@ pub struct Session {
     next_id: u32,
     greeted: bool,
     metered: Option<Vec<StripRef>>,
+    /// The first MIDI message since the last [`Session::take_midi`].
+    midi: Option<MidiPattern>,
 }
 
 impl Session {
@@ -37,6 +41,7 @@ impl Session {
             next_id: 1,
             greeted: false,
             metered: None,
+            midi: None,
         }
     }
 
@@ -55,17 +60,15 @@ impl Session {
         self.link.failure()
     }
 
-    /// True if the link reports MIDI messages, so MIDI learn works.
-    pub fn reports_midi(&self) -> bool {
-        self.link.reports_midi()
+    /// True if this process hosts the engine of the link.
+    pub fn is_local(&self) -> bool {
+        self.link.is_local()
     }
 
-    /// The first MIDI message that came since the last call. Drops the
-    /// others: MIDI learn binds only the next message.
+    /// The first MIDI message that the engine's inputs received since the
+    /// last call. Drops the others: MIDI learn binds only the next message.
     pub fn take_midi(&mut self) -> Option<MidiPattern> {
-        let first = self.link.poll_midi();
-        while self.link.poll_midi().is_some() {}
-        first
+        self.midi.take()
     }
 
     /// Clears the notice.
@@ -94,7 +97,9 @@ impl Session {
             self.mirror.disconnected();
         }
         while let Some(message) = self.link.poll() {
-            if let Some(state) = self.mirror.receive(message, now) {
+            if let EngineMessage::Midi(pattern) = message {
+                self.midi.get_or_insert(pattern);
+            } else if let Some(state) = self.mirror.receive(message, now) {
                 self.subscribe(state);
             }
         }
@@ -151,7 +156,8 @@ impl Session {
             state,
             meters: meters.clone(),
             telemetry: true,
-            midi: false,
+            // The host limits the rate, so learn can listen all the time.
+            midi: true,
         };
         if self.request(Request::Subscribe(subscribe)).is_ok() {
             self.metered = Some(meters);

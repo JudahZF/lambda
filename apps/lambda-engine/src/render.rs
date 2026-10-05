@@ -57,6 +57,7 @@ pub(crate) fn render(args: &Render) -> Result<Rendered> {
     let mut engine = Offline::new(
         show,
         OfflineConfig {
+            fx: lambda_engine::FxKinds::default(),
             block: BLOCK,
             io: IoChannels { inputs, outputs },
             workers: args.workers,
@@ -391,5 +392,21 @@ mod tests {
                 expected.map(f32::to_bits)
             );
         }
+    }
+
+    #[test]
+    fn direct_outputs_use_channel_width_for_wav_sizing() {
+        let mut show = show();
+        show.patch.outputs.clear();
+        show.patch.outputs.push(OutputPatch {
+            source: OutputSource::Direct {
+                channel: show.channels[0].id,
+                tap: lambda_model::DirectTap::PostFader,
+            },
+            output: IoChannel(3),
+        });
+        assert_eq!(output_channels(&show).unwrap(), 4);
+        show.channels[0].width = Width::Stereo;
+        assert_eq!(output_channels(&show).unwrap(), 5);
     }
 }

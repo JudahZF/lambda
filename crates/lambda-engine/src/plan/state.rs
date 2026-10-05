@@ -15,6 +15,8 @@ use super::Planar;
 /// later layers read them.
 #[derive(Debug)]
 pub(super) struct Taps {
+    /// After trim, polarity and alignment, before inserts; direct outputs only.
+    pub(super) pre_insert: Option<Planar>,
     /// After the inserts, before mute: the pre-fader (PFL) tap, at the strip
     /// width. The strip task processes in place here up to this tap.
     pub(super) pre: Planar,
@@ -26,8 +28,9 @@ pub(super) struct Taps {
 }
 
 impl Taps {
-    pub(super) fn new(width: Width, frames: usize) -> Self {
+    pub(super) fn new(width: Width, frames: usize, pre_insert: bool) -> Self {
         Self {
+            pre_insert: pre_insert.then(|| Planar::new(width.channels(), frames)),
             pre: Planar::new(width.channels(), frames),
             post: Planar::new(width.channels(), frames),
             panned: Planar::new(2, frames),
@@ -117,7 +120,7 @@ impl StripState {
 /// its latency while it is bypassed. It carries over by FX ID.
 #[derive(Debug)]
 pub(super) struct Insert {
-    pub(super) fx: Fx,
+    pub(super) fx: Option<Fx>,
     pub(super) bypass: bool,
     /// Last applied targets. They carry with the kernel and do not restart equal ramps.
     params: Box<[(ParamId, f32)]>,
@@ -145,7 +148,7 @@ impl Insert {
                 .collect()
         };
         Self {
-            fx,
+            fx: Some(fx),
             bypass: instance.bypass,
             params: instance
                 .kind
@@ -158,12 +161,25 @@ impl Insert {
         }
     }
 
+    /// A pass-through insert with no kernel, buffers or compensation.
+    pub(super) fn placeholder() -> Self {
+        Self {
+            fx: None,
+            bypass: false,
+            params: Box::default(),
+            hold: Box::default(),
+            dry: Planar::new(0, 1),
+        }
+    }
+
     /// Sets a changed target without restarting an equal target's smoother.
     pub(super) fn set_param(&mut self, param: ParamId, value: f32) {
         if let Some((_, applied)) = self.params.iter_mut().find(|(id, _)| *id == param)
             && applied.to_bits() != value.to_bits()
         {
-            self.fx.set_param(param, value);
+            if let Some(fx) = &mut self.fx {
+                fx.set_param(param, value);
+            }
             *applied = value;
         }
     }
@@ -175,6 +191,7 @@ impl Insert {
 
     /// Feeds both paths so their histories stay current through bypass.
     pub(super) fn process(&mut self, signal: &mut Planar) {
+        let Some(fx) = &mut self.fx else { return };
         for (dry, input) in self.dry.iter_mut().zip(signal.iter()) {
             dry.copy_from_slice(input);
         }
@@ -183,8 +200,8 @@ impl Insert {
         }
         let mut sides = signal.iter_mut();
         match (sides.next(), sides.next()) {
-            (Some(left), Some(right)) => self.fx.process(&mut [left, right]),
-            (Some(mono), None) => self.fx.process(&mut [mono]),
+            (Some(left), Some(right)) => fx.process(&mut [left, right]),
+            (Some(mono), None) => fx.process(&mut [mono]),
             _ => {}
         }
         if self.bypass {
@@ -498,7 +515,7 @@ mod tests {
             32,
             false,
         );
-        let mut taps = Taps::new(Width::Mono, 64);
+        let mut taps = Taps::new(Width::Mono, 64, false);
         taps.pre.fill(1.0);
         taps.post.fill(1.0);
         let mut scratch = Planar::new(2, 64);
@@ -541,7 +558,7 @@ mod tests {
             32,
             false,
         );
-        let mut taps = Taps::new(Width::Mono, 64);
+        let mut taps = Taps::new(Width::Mono, 64, false);
         taps.pre.fill(1.0);
         taps.panned.fill(1.0);
         let mut scratch = Planar::new(2, 64);

@@ -42,6 +42,8 @@ repository holds the PC engine, its host, the operator UI and the apps.
 - An insert position and an allocated FX instance are different things.
   Keep them apart in the model, the protocol and the UI.
 - Every object has a stable ID. Names and order are not identity.
+- An FX kind that an engine does not run is a placeholder: keep it and
+  its settings, and pass audio through. Never drop or reject it.
 - The PC engine has no fixed capacity. It admits a show against the device,
   the measured cost and the structural caps.
 

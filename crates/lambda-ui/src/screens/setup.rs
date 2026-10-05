@@ -5,7 +5,7 @@
 //! show, so each change is a transaction. A new clock source restarts the
 //! engine, so it needs a confirmation. The show library uses show
 //! requests: list, save and load. MIDI learn binds the next MIDI message
-//! that the engine receives, when the link reports MIDI.
+//! that the engine's inputs receive; the host report says if they run.
 
 use std::num::NonZeroU16;
 
@@ -15,8 +15,8 @@ use lambda_model::{
     ParamRef, Show, ShowId, Strip, StripRef,
 };
 use lambda_protocol::{
-    BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, RequestId, Response, ShowEntry,
-    ShowRequest,
+    BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, InputReport, RequestId, Response,
+    ShowEntry, ShowRequest,
 };
 
 use crate::app::{Armed, Command, Cx};
@@ -733,18 +733,37 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     ui.add_space(space::S8);
     let pattern = form.pattern();
     let control = form.control;
+    learn_and_add(ui, cx, show, pattern, control);
+}
+
+/// Learn, Add binding, and a hint that says what Learn can hear.
+fn learn_and_add(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    pattern: Option<MidiPattern>,
+    control: Option<MidiControl>,
+) {
     let online = cx.online;
+    let midi = cx.mirror.host().map(|(report, _)| &report.midi);
+    // With no MIDI input set, no message can come.
+    let can_learn = online && midi != Some(&InputReport::Off);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
-        if cx.reports_midi {
-            let learning = cx.view.setup.learning;
-            let label = if learning { "Listening" } else { "Learn" };
-            if toggle(ui, label, true, learning, Token::Warn, None)
-                .on_hover_text("Bind the next MIDI message that the engine receives")
-                .clicked()
-            {
-                cx.view.setup.learning = !learning && online;
-            }
+        let learning = cx.view.setup.learning;
+        let label = if learning { "Listening" } else { "Learn" };
+        if toggle(
+            ui,
+            label,
+            can_learn || learning,
+            learning,
+            Token::Warn,
+            None,
+        )
+        .on_hover_text("Bind the next MIDI message that the engine receives")
+        .clicked()
+        {
+            cx.view.setup.learning = !learning && can_learn;
         }
         let ready = online && control.is_some() && pattern.is_some();
         if action(ui, "Add binding", ready, false).clicked()
@@ -754,11 +773,24 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         }
     });
     ui.add_space(space::S4);
-    let hint = match (cx.reports_midi, cx.view.setup.learning, control) {
-        (false, ..) => "This link does not report MIDI. Enter the message by hand.",
-        (true, true, None) => "Move a control. Pick what it controls, then Add binding.",
-        (true, true, Some(_)) => "Move a control on the MIDI device to bind it.",
-        (true, false, _) => "Learn binds the next MIDI message, or enter it by hand.",
+    // A failed input can be one of several: the others still feed Learn.
+    if let Some(InputReport::Failed(reason)) = midi {
+        note(
+            ui,
+            &format!(
+                "An engine MIDI input failed: {reason}. Learn hears only the inputs that run."
+            ),
+            Token::Warn,
+        );
+    }
+    let hint = match (midi, cx.view.setup.learning, control) {
+        (Some(InputReport::Off), ..) => {
+            "The engine has no MIDI input set, so Learn hears nothing. \
+             Enter the message by hand."
+        }
+        (_, true, None) => "Move a control. Pick what it controls, then Add binding.",
+        (_, true, Some(_)) => "Move a control on the MIDI device to bind it.",
+        (_, false, _) => "Learn binds the next MIDI message, or enter it by hand.",
     };
     note(ui, hint, Token::Dim);
 }

@@ -100,6 +100,7 @@ impl Link {
         let config = EngineConfig {
             engine: EngineId(show.id.0),
             plan,
+            fx: lambda_engine::FxKinds::default(),
             policy: Policy {
                 pool: NonZeroU16::MIN,
                 workers: WorkerChoice::Fewest,

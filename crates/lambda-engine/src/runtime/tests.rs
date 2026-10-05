@@ -106,7 +106,7 @@ impl Fixture {
     }
 
     fn plan(&self, id: u64, workers: usize, previous: Option<&Plan>) -> Arc<Plan> {
-        let layout = Layout::new(&self.show, self.config);
+        let layout = Layout::new(&self.show, self.config, crate::FxKinds::ALL);
         Arc::new(Plan::build(
             PlanId(id),
             layout,

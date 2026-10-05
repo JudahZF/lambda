@@ -4,7 +4,6 @@
 //! remote WebSocket connection to [`EngineLink`]. Both carry the same typed
 //! messages. `lambda-ui` does not depend on the host or the engine.
 
-use lambda_model::MidiPattern;
 use lambda_protocol::{ClientMessage, EngineMessage};
 
 use crate::connect::ConnectError;
@@ -58,17 +57,9 @@ pub trait EngineLink {
         None
     }
 
-    /// True if the link reports the MIDI messages that the engine
-    /// receives, so MIDI learn works.
-    fn reports_midi(&self) -> bool {
+    /// True if this process hosts the engine, so the app can restart it.
+    /// A remote link keeps the default.
+    fn is_local(&self) -> bool {
         false
-    }
-
-    /// Takes the next MIDI message that the engine received, if one is
-    /// waiting. The session calls it every frame until it gives `None`
-    /// and keeps only the first message, so a link can give the first of
-    /// a batch and drop the rest.
-    fn poll_midi(&mut self) -> Option<MidiPattern> {
-        None
     }
 }

@@ -5,12 +5,14 @@ mod support;
 
 use egui::{Event, Pos2, RawInput, Rect, Shape, Vec2};
 use lambda_model::{
-    Change, ChannelParam, ClockSource, CueSource, Edit, FxKind, InputPatch, InsertSlot, IoChannel,
-    MidiAction, MidiChannel, MidiMessage, MidiPattern, OutputPatch, OutputSource, ParamGroup,
-    ParamRef, ParamSet, ParamValue, SendParam, SourceSide, StripRef, U7,
+    Change, ChannelParam, ClockSource, CueSource, DirectTap, Edit, FxKind, InputPatch, InsertSlot,
+    IoChannel, MidiAction, MidiChannel, MidiMessage, MidiPattern, ObjectRef, OutputPatch,
+    OutputSource, ParamGroup, ParamRef, ParamSet, ParamValue, SendParam, SourceSide, StripRef, U7,
 };
-use lambda_protocol::Request;
-use lambda_protocol::{DspTime, EngineMessage, MeterFrame, StripMeters, Telemetry, TunnelCounters};
+use lambda_protocol::{
+    ClockReport, DspTime, EngineMessage, HostFault, HostReport, InputReport, Limit, MeterFrame,
+    Reason, Request, StripMeters, Telemetry, TunnelCounters,
+};
 use lambda_ui::edits::{MIDI_FLOOR_DB, NewBus, NewChannels, create_fx};
 use lambda_ui::fake::cost;
 use lambda_ui::{
@@ -242,6 +244,7 @@ fn every_screen_and_overlay_draws() {
         ),
         (Overlay::InputPicker(KEYS, SourceSide::B), "In 15–16"),
         (Overlay::OutputPicker(OutputSource::Cue, None), "Out 1–2"),
+        (Overlay::AddDirect(DirectTap::PreInsert), "Pre-insert"),
         (Overlay::CueSource, "Silent"),
     ];
     for (overlay, text) in overlays {
@@ -272,6 +275,8 @@ fn every_screen_and_overlay_draws() {
                 "Source A",
                 "Add output",
                 "Cue",
+                "Direct outputs",
+                "Add direct output",
             ],
         ),
         (
@@ -495,24 +500,27 @@ fn scene_editor_stores_scopes_and_recalls() {
     assert_eq!(show.channels[1].fader_db, -20.0, "Vox's fader is safe");
 }
 
-/// MIDI learn binds the next MIDI message that the engine receives to the
-/// chosen control, as one transaction.
+/// MIDI learn binds the first MIDI message that the engine reports after
+/// Learn is armed, not one that came before, as one transaction.
 #[test]
 fn midi_learn_binds_the_next_message() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.open(Screen::Setup);
+    let pattern = |cc| MidiPattern {
+        channel: MidiChannel::new(0).expect("channel 1"),
+        message: MidiMessage::ControlChange(U7::new(cc).expect("a CC number")),
+    };
+    fake.send_midi(pattern(1));
+    ui.frames(2);
     ui.click_text("Fader");
     ui.click_text("Learn");
-    let pattern = MidiPattern {
-        channel: MidiChannel::new(0).expect("channel 1"),
-        message: MidiMessage::ControlChange(U7::new(7).expect("CC 7")),
-    };
-    fake.send_midi(pattern);
+    fake.send_midi(pattern(7));
+    fake.send_midi(pattern(8));
     let painted = ui.frames(3);
     let map = fake.show().midi;
     assert_eq!(map.0.len(), 1);
-    assert_eq!(map.0[0].pattern, pattern);
+    assert_eq!(map.0[0].pattern, pattern(7));
     assert_eq!(
         map.0[0].action,
         MidiAction::SetParam {
@@ -522,6 +530,174 @@ fn midi_learn_binds_the_next_message() {
         }
     );
     assert!(contains(&painted, "Ch 1  CC 7") && contains(&painted, "Kick fader"));
+}
+
+/// The host report of the engine shows as notices. A fault offers a
+/// restart only where this process hosts the engine; a remote UI says
+/// where to restart it. Until a local link has a report, the desktop shows
+/// its host's state itself: a hello waits while the engine is down. A
+/// show that does not run names its objects. A failed MIDI input does not
+/// stop Learn: other inputs can still run.
+#[test]
+fn the_host_report_shows_as_notices() {
+    let fake = FakeLink::new(demo_show());
+    fake.set_local(true);
+    let mut ui = Harness::new(&fake);
+    assert!(!ui.app.shows_local_report());
+    ui.frames(4);
+    fake.send_host(HostReport {
+        clock: ClockReport::Running,
+        fault: Some(HostFault::DspHalted),
+        unadmitted: vec![Reason {
+            limit: Limit::DspBudget,
+            needed: 450_000,
+            available: 400_000,
+            objects: vec![ObjectRef::Channel(VOX)],
+        }],
+        midi: InputReport::Failed("no input named \"X-Touch\"".to_owned()),
+        osc: InputReport::Off,
+    });
+    let painted = ui.frames(2);
+    assert!(ui.app.shows_local_report());
+    assert!(contains(&painted, "stays down until a restart"));
+    assert!(contains(&painted, "audio is silent. DSP budget"));
+    assert!(contains(&painted, "Change Vox"), "the notice names Vox");
+    assert!(contains(&painted, "no input named \"X-Touch\""));
+    ui.click_text("Restart engine");
+    assert_eq!(
+        ui.action,
+        Some(HostAction::Notice(NoticeAction::RestartEngine))
+    );
+
+    let setup = ui.open(Screen::Setup);
+    assert!(contains(&setup, "Learn hears only the inputs that run"));
+    assert!(contains(&setup, "Learn binds the next MIDI message"));
+
+    fake.set_local(false);
+    let painted = ui.frames(2);
+    assert!(!ui.app.shows_local_report());
+    assert!(!contains(&painted, "Restart engine"));
+    assert!(contains(&painted, "restarted on its machine"));
+}
+
+/// A start fault gives the host's error, which already says what did not
+/// start, once.
+#[test]
+fn a_start_fault_says_once_what_did_not_start() {
+    let report = HostReport {
+        clock: ClockReport::Running,
+        fault: Some(HostFault::Start(
+            "the engine did not start: the show is not valid".to_owned(),
+        )),
+        unadmitted: Vec::new(),
+        midi: InputReport::Off,
+        osc: InputReport::Off,
+    };
+    let notices = lambda_ui::screens::notice::report_notices(&report, 0.0, None, true);
+    assert_eq!(
+        notices[0].message,
+        "The engine did not start: the show is not valid. The host tries again."
+    );
+}
+
+/// A direct output is patched from a tap and a channel, moves to another
+/// tap on the same outputs, and is unpatched, each as one transaction.
+#[test]
+fn direct_outputs_patch_change_tap_and_unpatch() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.open(Screen::Patch);
+    ui.click_text("Add direct output");
+    ui.click_text("Pre-fader");
+    let painted = ui.frames(1);
+    // The form opens under its action, so its title is the lower one.
+    let title = painted
+        .iter()
+        .filter(|line| line.text == "Add direct output")
+        .map(|line| line.rect.bottom())
+        .fold(f32::MIN, f32::max);
+    let vox = painted
+        .iter()
+        .filter(|line| line.text == "Vox" && line.rect.top() > title)
+        .map(|line| line.rect.center())
+        .next()
+        .expect("the form lists Vox");
+    ui.click(vox);
+    // The output picker sizes itself for a frame before it shows.
+    let picker = ui.frames(2);
+    assert!(
+        contains(&picker, "Vox direct, pre-fader to output"),
+        "the picker names the tap"
+    );
+    ui.click_text("Out 3");
+    let direct = |tap| OutputPatch {
+        source: OutputSource::Direct { channel: VOX, tap },
+        output: IoChannel(2),
+    };
+    assert_eq!(fake.show().patch.outputs, vec![direct(DirectTap::PreFader)]);
+
+    ui.click_text("Post-fader");
+    assert_eq!(
+        fake.show().patch.outputs,
+        vec![direct(DirectTap::PostFader)]
+    );
+
+    ui.click_text("Out 3");
+    let picker = ui.frames(1);
+    ui.click(in_row(&picker, "remove this output", "None"));
+    ui.frames(2);
+    assert!(fake.show().patch.outputs.is_empty());
+
+    // The next direct output starts from the tap picked last.
+    ui.click_text("Add direct output");
+    assert!(matches!(
+        ui.app.view_mut().overlay,
+        Some((Overlay::AddDirect(DirectTap::PreFader), _))
+    ));
+}
+
+/// An FX kind that the engine does not run stays in its insert as a
+/// placeholder: marked as not running, its settings read-only. The FX
+/// picker does not offer the kind.
+#[test]
+fn a_placeholder_fx_shows_as_not_running() {
+    let fake = FakeLink::new(demo_show());
+    let runs: Vec<FxKind> = FxKind::ALL
+        .into_iter()
+        .filter(|kind| *kind != FxKind::Compressor)
+        .collect();
+    fake.set_fx(&runs);
+    let mut ui = Harness::new(&fake);
+    let mixer = ui.frames(4);
+    assert!(
+        contains(&mixer, "Not running"),
+        "Kick's Compressor is a placeholder"
+    );
+
+    let view = ui.app.view_mut();
+    view.select(StripRef::Channel(KICK));
+    view.insert = Some(1);
+    let editor = ui.open(Screen::Strip);
+    assert!(contains(&editor, "Not running"));
+    assert!(contains(&editor, "This engine does not run Compressor"));
+    ui.click_text("Bypass");
+    assert!(
+        !fake
+            .show()
+            .fx(support::COMP)
+            .expect("Kick's Compressor")
+            .bypass,
+        "a placeholder's settings are read-only"
+    );
+
+    let slot = InsertSlot {
+        strip: StripRef::Channel(KICK),
+        index: 0,
+    };
+    ui.app.view_mut().screen = Screen::Setup;
+    ui.app.view_mut().overlay = Some((Overlay::FxPicker(slot), Pos2::new(400.0, 200.0)));
+    let picker = ui.frames(2);
+    assert!(contains(&picker, "Gate") && !contains(&picker, "Compressor"));
 }
 
 /// A click on a strip's Mute goes to the engine as a parameter set, and

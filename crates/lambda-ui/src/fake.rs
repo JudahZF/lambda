@@ -6,8 +6,10 @@
 //! deltas to the subscriber. Scene requests store, update, scope and
 //! recall scenes in the show (a recall applies its values at once, with no
 //! ramp). Show requests list, save and load shows in a library in memory;
-//! uploads and downloads fail with [`Failure::Unsupported`]. It also
-//! reports MIDI messages and connection failures.
+//! uploads and downloads fail with [`Failure::Unsupported`]. After each
+//! hello it sends its host report. Tests can send other host reports, MIDI
+//! messages (to a subscriber that asks for MIDI), and connection failures,
+//! limit the FX kinds that it runs, and mark the link as local.
 //!
 //! Clones share one fake engine, so a test keeps a clone to drive it while
 //! the session owns the other.
@@ -22,10 +24,10 @@ use lambda_model::{
 };
 use lambda_protocol::{
     Accepted, Backend, BackendKind, Budget, BudgetBasis, Capabilities, ClientHello, ClientMessage,
-    Delta, DspLoad, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxSupport, Limit,
-    MeterFrame, PROTOCOL_VERSION, Reason, Refusal, RefusalReason, Rejected, Request, RequestId,
-    Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, Subscribe,
-    Subscribed, Transaction,
+    ClockReport, Delta, DspLoad, EngineHello, EngineId, EngineKind, EngineMessage, Failure,
+    FxSupport, HostReport, InputReport, Limit, MeterFrame, PROTOCOL_VERSION, Reason, Refusal,
+    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
+    ShowEntry, ShowRequest, StateMode, Subscribe, Subscribed, Transaction,
 };
 use uuid::Uuid;
 
@@ -59,8 +61,10 @@ struct FakeEngine {
     subscription: Option<Subscribe>,
     staged: Vec<Delta>,
     outbox: VecDeque<EngineMessage>,
-    midi: VecDeque<MidiPattern>,
     failure: Option<ConnectError>,
+    host: HostReport,
+    fx: Vec<FxKind>,
+    local: bool,
 }
 
 impl FakeLink {
@@ -79,8 +83,16 @@ impl FakeLink {
             subscription: None,
             staged: Vec::new(),
             outbox: VecDeque::new(),
-            midi: VecDeque::new(),
             failure: None,
+            host: HostReport {
+                clock: ClockReport::Running,
+                fault: None,
+                unadmitted: Vec::new(),
+                midi: InputReport::Running,
+                osc: InputReport::Off,
+            },
+            fx: FxKind::ALL.to_vec(),
+            local: false,
         })))
     }
 
@@ -132,9 +144,39 @@ impl FakeLink {
         self.0.borrow_mut().outbox.push_back(message);
     }
 
-    /// Reports a MIDI message that the engine received.
+    /// Reports a MIDI message that the engine received, if the subscriber
+    /// asks for MIDI.
     pub fn send_midi(&self, pattern: MidiPattern) {
-        self.0.borrow_mut().midi.push_back(pattern);
+        let mut engine = self.0.borrow_mut();
+        if engine
+            .subscription
+            .as_ref()
+            .is_some_and(|subscribe| subscribe.midi)
+        {
+            engine.outbox.push_back(EngineMessage::Midi(pattern));
+        }
+    }
+
+    /// Sends a new host report while the link is open, and after each
+    /// later hello.
+    pub fn send_host(&self, report: HostReport) {
+        let mut engine = self.0.borrow_mut();
+        if engine.state == LinkState::Connected {
+            engine
+                .outbox
+                .push_back(EngineMessage::Host(Box::new(report.clone())));
+        }
+        engine.host = report;
+    }
+
+    /// Runs only the FX kinds in `kinds`, from the next hello.
+    pub fn set_fx(&self, kinds: &[FxKind]) {
+        self.0.borrow_mut().fx = kinds.to_vec();
+    }
+
+    /// Marks the link as local: this process hosts the engine.
+    pub fn set_local(&self, local: bool) {
+        self.0.borrow_mut().local = local;
     }
 
     /// Closes the link because of `failure`.
@@ -167,10 +209,11 @@ impl FakeLink {
         engine.outbox.clear();
     }
 
-    /// The capabilities of the fake: a PC engine that runs every FX kind,
-    /// insert count and bus profile at the show's rate, with a JACK device
-    /// and Tunnel of [`IO_CHANNELS`] in and out each.
-    pub fn capabilities(show: &Show) -> Capabilities {
+    /// The capabilities of the fake: a PC engine that runs the FX kinds
+    /// `fx`, every insert count, bus profile and direct output tap, at the
+    /// show's rate, with a JACK device and Tunnel of [`IO_CHANNELS`] in and
+    /// out each.
+    pub fn capabilities(show: &Show, fx: &[FxKind]) -> Capabilities {
         let load = DspLoad {
             used_ns: 0,
             budget_ns: 933_333,
@@ -194,9 +237,9 @@ impl FakeLink {
                     outputs: IO_CHANNELS,
                 },
             ],
-            fx: FxKind::ALL
-                .into_iter()
-                .map(|kind| FxSupport { kind, schema: 1 })
+            fx: fx
+                .iter()
+                .map(|&kind| FxSupport { kind, schema: 1 })
                 .collect(),
             insert_counts: InsertCount::ALL.to_vec(),
             bus_profiles: BusProfile::ALL.to_vec(),
@@ -235,12 +278,8 @@ impl EngineLink for FakeLink {
         self.0.borrow().failure
     }
 
-    fn reports_midi(&self) -> bool {
-        true
-    }
-
-    fn poll_midi(&mut self) -> Option<MidiPattern> {
-        self.0.borrow_mut().midi.pop_front()
+    fn is_local(&self) -> bool {
+        self.0.borrow().local
     }
 }
 
@@ -258,9 +297,11 @@ impl FakeEngine {
             engine: self.engine,
             run: self.run,
         }));
-        let capabilities = FakeLink::capabilities(&self.show);
+        let capabilities = FakeLink::capabilities(&self.show, &self.fx);
         self.outbox
             .push_back(EngineMessage::Capabilities(Box::new(capabilities)));
+        self.outbox
+            .push_back(EngineMessage::Host(Box::new(self.host.clone())));
     }
 
     fn request(&mut self, id: RequestId, request: Request) {

@@ -39,9 +39,12 @@
 //! [`FAULT_BACKOFF_MAX`], then restarts. A fault more than
 //! [`FAULT_WINDOW`] after the last one starts again at [`FAULT_BACKOFF`].
 //! After [`FAULT_LIMIT`] faults within [`FAULT_WINDOW`], the engine stays
-//! down until [`Host::restart`]. [`HostStatus::fault`] tells why.
+//! down until [`Host::restart`]. [`HostStatus::fault`] tells why. Clients
+//! receive a protocol host report after each hello and when it changes,
+//! including while the engine is down. MIDI learn uses protocol messages
+//! only for clients whose current subscription enables MIDI.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::num::NonZeroU16;
 use std::path::Path;
@@ -57,9 +60,10 @@ use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
 use lambda_engine::runtime::Lead;
 use lambda_engine::store::{ShowStore, StoreError};
 use lambda_engine::{DEFAULT_HISTORY, EngineConfig, EngineControl, StartError};
-use lambda_model::{ClockSource, OscSettings, SampleRate, Show, ShowId};
+use lambda_model::{ClockSource, MidiPattern, OscSettings, SampleRate, Show, ShowId};
 use lambda_protocol::{
-    BudgetBasis, ClientMessage, EngineMessage, PROTOCOL_VERSION, Refusal, RefusalReason, RunId,
+    BudgetBasis, ClientMessage, ClockReport, EngineMessage, HostFault, HostReport, InputReport,
+    PROTOCOL_VERSION, Refusal, RefusalReason, Request, RunId,
 };
 use quanta_audio_io::{MAX_CHANNELS, Workgroup};
 
@@ -95,6 +99,9 @@ const CLOCKLESS_BLOCK: BlockFrames = match BlockFrames::new(audio::REQUESTED_FRA
     Some(block) => block,
     None => panic!("the requested block size is valid"),
 };
+
+/// The minimum interval between MIDI learn messages for the same pattern.
+const MIDI_LEARN_INTERVAL: Duration = Duration::from_millis(250);
 
 /// When the host measures the cost model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -202,6 +209,40 @@ pub struct HostStatus {
     pub osc: InputStatus<OscError>,
 }
 
+impl HostStatus {
+    /// The protocol fields. Clients adjust DSP retry to the time left when sending.
+    fn report(&self) -> HostReport {
+        let clock = match &self.clock {
+            ClockStatus::Running(_) => ClockReport::Running,
+            ClockStatus::Waiting { error, .. } => ClockReport::Waiting(error.to_string()),
+        };
+        let fault = self.fault.as_deref().map(|error| match error {
+            HostError::DspFault { retry } => HostFault::Dsp {
+                retry_ms: u32::try_from(retry.as_millis()).unwrap_or(u32::MAX),
+            },
+            HostError::DspHalted => HostFault::DspHalted,
+            error => HostFault::Start(error.to_string()),
+        });
+        HostReport {
+            clock,
+            fault,
+            unadmitted: self.unadmitted.clone().unwrap_or_default(),
+            midi: self.midi.report(),
+            osc: self.osc.report(),
+        }
+    }
+}
+
+impl<E: std::fmt::Display> InputStatus<E> {
+    fn report(&self) -> InputReport {
+        match self {
+            Self::Off => InputReport::Off,
+            Self::Running => InputReport::Running,
+            Self::Failed(error) => InputReport::Failed(error.to_string()),
+        }
+    }
+}
+
 /// The host or its engine did not start, or the engine stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -286,7 +327,9 @@ impl Host {
         let (learn_tx, learn) = mpsc::sync_channel(LEARN_CAPACITY);
         let mut inputs = Inputs::start(hub.clone(), &settings.midi_inputs, learn_tx);
         inputs.follow(session.control.show().osc);
-        let status = Arc::new(Mutex::new(inputs.report(&session.status)));
+        let status = inputs.report(&session.status);
+        let report = status.report();
+        let status = Arc::new(Mutex::new(status));
         let stop = Arc::new(AtomicBool::new(false));
         let restart = Arc::new(AtomicBool::new(false));
         let control = ControlLoop {
@@ -295,6 +338,10 @@ impl Host {
             clients: Clients {
                 inbox,
                 greeted: HashSet::new(),
+                midi: HashSet::new(),
+                report,
+                retry: None,
+                pending: Vec::new(),
                 out: Vec::new(),
             },
             status: Arc::clone(&status),
@@ -303,6 +350,7 @@ impl Host {
             restarts: 0,
             faults: Faults::default(),
             learn,
+            learned: HashMap::new(),
         };
         let control = thread::Builder::new()
             .name("lambda-control".into())
@@ -570,6 +618,7 @@ impl Session {
         let config = EngineConfig {
             engine: context.settings.engine,
             plan,
+            fx: lambda_engine::FxKinds::default(),
             policy: Policy {
                 pool: context.pool,
                 workers: WorkerChoice::Fewest,
@@ -584,13 +633,10 @@ impl Session {
             store: Some(context.store.clone()),
             history: DEFAULT_HISTORY,
         };
-        let mut engine = lambda_engine::start(
-            config,
-            show,
-            Hooks {
-                workgroup: workgroup.clone(),
-            },
-        )?;
+        let hooks = Hooks {
+            workgroup: workgroup.clone(),
+        };
+        let mut engine = lambda_engine::start(config, show, hooks)?;
         let helpers = engine.lead.priorities().to_vec();
         let (lead, lead_priority) = spawn_lead(engine.lead, realtime, workgroup)?;
         if let Some(running) = &mut clock
@@ -748,6 +794,14 @@ struct Clients {
     inbox: Inbox,
     /// Clients with an accepted hello.
     greeted: HashSet<ClientId>,
+    /// Clients whose current subscription enables MIDI learn.
+    midi: HashSet<ClientId>,
+    /// The last published fields, with the original DSP backoff for change detection.
+    report: HostReport,
+    /// The DSP retry deadline. Reports carry the time left when sent.
+    retry: Option<Instant>,
+    /// Requests received while the engine is down, in arrival order.
+    pending: Vec<Inbound>,
     out: Vec<Outgoing>,
 }
 
@@ -765,6 +819,8 @@ impl Clients {
                     }
                     Err(refusal) => {
                         self.greeted.remove(&id);
+                        self.midi.remove(&id);
+                        control.disconnect(id);
                         self.inbox.send(id, EngineMessage::Refused(refusal));
                     }
                 }
@@ -778,6 +834,13 @@ impl Clients {
                     self.inbox.send(id, EngineMessage::Refused(refusal));
                     return;
                 }
+                if let Request::Subscribe(subscribe) = &body {
+                    if subscribe.midi {
+                        self.midi.insert(id);
+                    } else {
+                        self.midi.remove(&id);
+                    }
+                }
                 let response =
                     control.handle(Origin::Client(id), body, Instant::now(), &mut self.out);
                 self.inbox
@@ -786,23 +849,106 @@ impl Clients {
             }
             Inbound::Detached(id) => {
                 self.greeted.remove(&id);
+                self.midi.remove(&id);
                 control.disconnect(id);
             }
         }
     }
 
-    /// Sends an engine hello and the capabilities.
+    /// Sends an engine hello, capabilities and the current host report.
     fn greet(
         &mut self,
         control: &EngineControl,
         id: ClientId,
         hello: lambda_protocol::EngineHello,
     ) {
+        self.midi.remove(&id);
         self.inbox.send(id, EngineMessage::Hello(hello));
         self.inbox.send(
             id,
             EngineMessage::Capabilities(Box::new(control.capabilities())),
         );
+        self.inbox.send(
+            id,
+            EngineMessage::Host(Box::new(self.report_at(Instant::now()))),
+        );
+    }
+
+    /// Accepts hellos and reports status now; queues requests for the next session.
+    fn wait_down(&mut self) {
+        for event in self.inbox.wait(TICK) {
+            match event {
+                Inbound::Detached(id) => {
+                    self.greeted.remove(&id);
+                    self.midi.remove(&id);
+                    self.pending.retain(
+                        |event| !matches!(event, Inbound::Message(client, _) if *client == id),
+                    );
+                }
+                Inbound::Message(id, ClientMessage::Hello(hello)) => {
+                    self.midi.remove(&id);
+                    // As with a running engine, transport authentication precedes the hello.
+                    if PROTOCOL_VERSION.is_compatible(hello.version) {
+                        self.greeted.insert(id);
+                        self.inbox.send(
+                            id,
+                            EngineMessage::Host(Box::new(self.report_at(Instant::now()))),
+                        );
+                    } else {
+                        self.greeted.remove(&id);
+                        self.pending.retain(
+                            |event| !matches!(event, Inbound::Message(client, _) if *client == id),
+                        );
+                        self.inbox.send(
+                            id,
+                            EngineMessage::Refused(Refusal {
+                                version: PROTOCOL_VERSION,
+                                reason: RefusalReason::UnsupportedVersion,
+                            }),
+                        );
+                    }
+                }
+                message @ Inbound::Message(id, _) => {
+                    if self.greeted.contains(&id) {
+                        self.pending.push(message);
+                    } else {
+                        self.inbox.send(
+                            id,
+                            EngineMessage::Refused(Refusal {
+                                version: PROTOCOL_VERSION,
+                                reason: RefusalReason::Unauthorized,
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Builds a report relative to its send time, without publishing a countdown.
+    fn report_at(&self, now: Instant) -> HostReport {
+        let mut report = self.report.clone();
+        if let Some(HostFault::Dsp { retry_ms }) = &mut report.fault
+            && let Some(retry) = self.retry
+        {
+            *retry_ms =
+                u32::try_from(retry.saturating_duration_since(now).as_millis()).unwrap_or(u32::MAX);
+        }
+        report
+    }
+
+    /// Broadcasts field changes, even when no engine session runs.
+    fn publish(&mut self, report: HostReport, retry: Option<Instant>, now: Instant) {
+        let changed = report != self.report || retry != self.retry;
+        self.report = report;
+        self.retry = retry;
+        if changed {
+            let report = self.report_at(now);
+            for &id in &self.greeted {
+                self.inbox
+                    .send(id, EngineMessage::Host(Box::new(report.clone())));
+            }
+        }
     }
 }
 
@@ -904,6 +1050,8 @@ struct ControlLoop {
     faults: Faults,
     /// The MIDI messages that the inputs received, for MIDI learn.
     learn: mpsc::Receiver<MidiEvent>,
+    /// Recently sent patterns, shared by the current listeners.
+    learned: HashMap<MidiPattern, Instant>,
 }
 
 impl ControlLoop {
@@ -915,7 +1063,9 @@ impl ControlLoop {
             match &mut state {
                 State::Running(session) => {
                     let wait = next_tick.saturating_duration_since(Instant::now());
-                    for event in self.clients.inbox.wait(wait) {
+                    let mut events = std::mem::take(&mut self.clients.pending);
+                    events.extend(self.clients.inbox.wait(wait));
+                    for event in events {
                         self.clients.handle(&mut session.control, event);
                     }
                     let now = Instant::now();
@@ -925,11 +1075,9 @@ impl ControlLoop {
                         next_tick = now + TICK;
                     }
                 }
-                // Client messages wait in the inbox for the next engine.
-                State::Down { .. } => thread::sleep(TICK),
+                State::Down { .. } => self.clients.wait_down(),
             }
-            // HOST AGENT: send these to the clients that subscribe to MIDI.
-            for _ in self.learn.try_iter() {}
+            self.send_midi(Instant::now());
             if self.manual.swap(false, Ordering::AcqRel) {
                 state = self.manual_restart(state, Instant::now());
             }
@@ -942,6 +1090,26 @@ impl ControlLoop {
         drop(self.inputs);
         if let State::Running(session) = state {
             session.stop();
+        }
+    }
+
+    /// Drains MIDI learn without blocking. A pattern is sent at most once per interval.
+    fn send_midi(&mut self, now: Instant) {
+        if self.clients.midi.is_empty() {
+            for _ in self.learn.try_iter() {}
+            self.learned.clear();
+            return;
+        }
+        self.learned
+            .retain(|_, sent| now.saturating_duration_since(*sent) < MIDI_LEARN_INTERVAL);
+        for event in self.learn.try_iter() {
+            let pattern = event.pattern();
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.learned.entry(pattern) {
+                entry.insert(now);
+                for &id in &self.clients.midi {
+                    self.clients.inbox.send(id, EngineMessage::Midi(pattern));
+                }
+            }
         }
     }
 
@@ -966,7 +1134,7 @@ impl ControlLoop {
             } if now >= retry => self.restart(*show, None, now),
             down @ State::Down { .. } => down,
         };
-        self.publish(&state);
+        self.publish(&state, now);
         state
     }
 
@@ -979,17 +1147,30 @@ impl ControlLoop {
             State::Down { show, .. } => *show,
         };
         let state = self.restart(show, None, now);
-        self.publish(&state);
+        self.publish(&state, now);
         state
     }
 
-    /// Publishes the status of a running session.
-    fn publish(&mut self, state: &State) {
-        if let State::Running(session) = state {
-            self.inputs.follow(session.control.show().osc);
-            *self.status.lock().unwrap_or_else(PoisonError::into_inner) =
-                self.inputs.report(&session.status);
-        }
+    /// Publishes status and input changes, including while the engine is down.
+    fn publish(&mut self, state: &State, now: Instant) {
+        let settings = match state {
+            State::Running(session) => session.control.show().osc,
+            State::Down { show, .. } => show.osc,
+        };
+        self.inputs.follow(settings);
+        let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = match state {
+            State::Running(session) => &session.status,
+            State::Down { .. } => &*status,
+        };
+        *status = self.inputs.report(current);
+        let report = status.report();
+        let retry = match (state, &report.fault) {
+            (State::Down { retry, .. }, Some(HostFault::Dsp { .. })) => *retry,
+            _ => None,
+        };
+        drop(status);
+        self.clients.publish(report, retry, now);
     }
 
     /// Records a DSP fault and keeps the engine down for the backoff, or
@@ -1017,6 +1198,12 @@ impl ControlLoop {
         let clock = clock.map_or_else(|| self.context.open_clock(&show), Ok);
         match Session::start(&mut self.context, show.clone(), clock, self.restarts) {
             Ok(session) => {
+                self.inputs.follow(session.control.show().osc);
+                let status = self.inputs.report(&session.status);
+                self.clients.report = status.report();
+                self.clients.retry = None;
+                *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
+                self.learned.clear();
                 let greeted: Vec<ClientId> = self.clients.greeted.iter().copied().collect();
                 for id in greeted {
                     self.clients
@@ -1435,9 +1622,8 @@ mod tests {
         );
     }
 
-    fn dsp_faults_back_off() {
-        let root = std::env::temp_dir().join(format!("lambda-faults-{}", uuid::Uuid::now_v7()));
-        let mut context = context(&root);
+    fn test_loop(root: &Path) -> (ControlLoop, Session, Hub, mpsc::SyncSender<MidiEvent>) {
+        let mut context = context(root);
         let show = Show::new(
             ShowId::generate(),
             "Faults",
@@ -1447,15 +1633,21 @@ mod tests {
         let clock = context.open_clock(&show);
         let session = Session::start(&mut context, show, clock, 0).unwrap();
         let (hub, inbox) = Inbox::new();
-        let (learn_tx, learn) = mpsc::sync_channel(1);
-        let inputs = Inputs::start(hub, &[], learn_tx);
-        let mut control = ControlLoop {
+        let (learn_tx, learn) = mpsc::sync_channel(LEARN_CAPACITY);
+        let mut inputs = Inputs::start(hub.clone(), &[], learn_tx.clone());
+        inputs.follow(session.control.show().osc);
+        let report = inputs.report(&session.status).report();
+        let control = ControlLoop {
             status: Arc::new(Mutex::new(inputs.report(&session.status))),
             inputs,
             context,
             clients: Clients {
                 inbox,
                 greeted: HashSet::new(),
+                midi: HashSet::new(),
+                report,
+                retry: None,
+                pending: Vec::new(),
                 out: Vec::new(),
             },
             stop: Arc::new(AtomicBool::new(false)),
@@ -1463,7 +1655,58 @@ mod tests {
             restarts: 0,
             faults: Faults::default(),
             learn,
+            learned: HashMap::new(),
         };
+        (control, session, hub, learn_tx)
+    }
+
+    fn client_hello() -> ClientMessage {
+        ClientMessage::Hello(lambda_protocol::ClientHello {
+            version: PROTOCOL_VERSION,
+            token: None,
+        })
+    }
+
+    fn subscribe_midi(enabled: bool) -> ClientMessage {
+        ClientMessage::Request(
+            lambda_protocol::RequestId(1),
+            Request::Subscribe(lambda_protocol::Subscribe {
+                state: lambda_protocol::StateMode::Off,
+                meters: Vec::new(),
+                telemetry: false,
+                midi: enabled,
+            }),
+        )
+    }
+
+    fn handle_pending(control: &mut ControlLoop, session: &mut Session) {
+        for event in control.clients.inbox.drain() {
+            control.clients.handle(&mut session.control, event);
+        }
+    }
+
+    fn assert_greeting(client: &ClientHandle) -> HostReport {
+        assert!(matches!(
+            client.try_recv().unwrap(),
+            Some(EngineMessage::Hello(_))
+        ));
+        assert!(matches!(
+            client.try_recv().unwrap(),
+            Some(EngineMessage::Capabilities(_))
+        ));
+        let Some(EngineMessage::Host(report)) = client.try_recv().unwrap() else {
+            panic!("the host report must follow capabilities");
+        };
+        *report
+    }
+
+    fn dsp_faults_back_off() {
+        let root = std::env::temp_dir().join(format!("lambda-faults-{}", uuid::Uuid::now_v7()));
+        let (mut control, mut session, hub, _learn_tx) = test_loop(&root);
+        let client = hub.attach();
+        client.send(client_hello()).unwrap();
+        handle_pending(&mut control, &mut session);
+        assert_eq!(assert_greeting(&client), control.clients.report);
         let start = Instant::now();
         let at = |seconds: u64| start + Duration::from_secs(seconds);
         let before = |seconds: u64| start + Duration::from_millis(seconds * 1000 - 1);
@@ -1476,11 +1719,31 @@ mod tests {
                 fault(&control).as_deref(),
                 Some(HostError::DspFault { retry }) if retry.as_secs() == backoff
             ));
+            assert!(
+                matches!(client.try_recv().unwrap(), Some(EngineMessage::Host(report))
+                if report.fault == Some(HostFault::Dsp { retry_ms: u32::try_from(backoff * 1000).unwrap() }))
+            );
+            let halfway = at(fault_at) + Duration::from_millis(backoff * 500);
+            control.inputs.midi_status = if backoff == 1 {
+                InputStatus::Running
+            } else {
+                InputStatus::Off
+            };
+            state = control.check(state, halfway);
+            assert!(
+                matches!(client.try_recv().unwrap(), Some(EngineMessage::Host(report))
+                if report.fault == Some(HostFault::Dsp { retry_ms: u32::try_from(backoff * 500).unwrap() }))
+            );
             state = control.check(state, before(fault_at + backoff));
             assert!(matches!(state, State::Down { .. }));
+            assert!(
+                client.try_recv().unwrap().is_none(),
+                "backoff is not a countdown"
+            );
             state = control.check(state, at(fault_at + backoff));
             assert!(matches!(state, State::Running(_)));
             assert!(fault(&control).is_none());
+            assert_eq!(assert_greeting(&client).fault, None);
         }
         panic_lead(&mut state);
         state = control.check(state, at(5));
@@ -1488,12 +1751,18 @@ mod tests {
             fault(&control).as_deref(),
             Some(HostError::DspHalted)
         ));
+        assert!(
+            matches!(client.try_recv().unwrap(), Some(EngineMessage::Host(report))
+            if report.fault == Some(HostFault::DspHalted))
+        );
         state = control.check(state, at(600));
+        assert!(client.try_recv().unwrap().is_none());
         assert!(matches!(state, State::Down { retry: None, .. }));
         state = control.manual_restart(state, at(601));
         assert!(matches!(state, State::Running(_)));
         assert!(fault(&control).is_none());
         assert_eq!(control.status.lock().unwrap().restarts, 3);
+        assert_eq!(assert_greeting(&client).fault, None);
         // The manual restart forgot the faults: the next one waits 1 s.
         panic_lead(&mut state);
         state = control.check(state, at(602));
@@ -1514,6 +1783,432 @@ mod tests {
             [1, 2, 4, 8, 16, 30, 30, 30].map(Some),
             "faults 40 s apart never reach the limit"
         );
+    }
+
+    /// Reports retain error text and admission reasons, but omit local-only counters.
+    #[test]
+    fn host_reports_include_start_input_and_admission_changes() {
+        without_jack(
+            "host::tests::host_reports_include_start_input_and_admission_changes",
+            host_report_changes,
+        );
+    }
+
+    fn host_report_changes() {
+        let root = std::env::temp_dir().join(format!("lambda-report-{}", uuid::Uuid::now_v7()));
+        let (mut control, mut session, hub, _learn) = test_loop(&root);
+        let client = hub.attach();
+        client.send(client_hello()).unwrap();
+        handle_pending(&mut control, &mut session);
+        let initial = assert_greeting(&client);
+        assert!(matches!(initial.clock, ClockReport::Waiting(ref reason) if !reason.is_empty()));
+        assert_eq!(initial.midi, InputReport::Off);
+        assert_eq!(initial.osc, InputReport::Off);
+        assert!(initial.unadmitted.is_empty());
+        let error = MidiError::MissingPort("Test input".into());
+        let reason = error.to_string();
+        control.inputs.midi_status = InputStatus::Failed(Arc::new(error));
+        control.inputs.osc_status = InputStatus::Running;
+        let state = State::Running(Box::new(session));
+        control.publish(&state, Instant::now());
+        let mut expected = initial.clone();
+        expected.midi = InputReport::Failed(reason);
+        expected.osc = InputReport::Running;
+        assert_eq!(
+            client.try_recv().unwrap(),
+            Some(EngineMessage::Host(Box::new(expected.clone())))
+        );
+        control.publish(&state, Instant::now());
+        assert!(client.try_recv().unwrap().is_none());
+        let State::Running(session) = state else {
+            unreachable!()
+        };
+        let show = session.stop();
+        let state = State::Down {
+            show: Box::new(show),
+            retry: None,
+        };
+        {
+            let mut status = control.status.lock().unwrap();
+            status.fault = Some(Arc::new(HostError::Thread(std::io::Error::other(
+                "Test start failure",
+            ))));
+            status.unadmitted = Some(vec![lambda_protocol::Reason {
+                limit: lambda_protocol::Limit::IoChannels,
+                needed: 2,
+                available: 1,
+                objects: Vec::new(),
+            }]);
+            expected.fault = Some(HostFault::Start(status.fault.as_ref().unwrap().to_string()));
+            expected.unadmitted = status.unadmitted.clone().unwrap();
+        }
+        control.publish(&state, Instant::now());
+        assert_eq!(
+            client.try_recv().unwrap(),
+            Some(EngineMessage::Host(Box::new(expected.clone())))
+        );
+        let waiting = hub.attach();
+        waiting.send(client_hello()).unwrap();
+        waiting.send(subscribe_midi(true)).unwrap();
+        control.clients.wait_down();
+        assert_eq!(
+            waiting.try_recv().unwrap(),
+            Some(EngineMessage::Host(Box::new(expected.clone())))
+        );
+        assert!(control.clients.greeted.contains(&waiting.id()));
+        assert_eq!(control.clients.pending.len(), 1);
+        control.status.lock().unwrap().fault = Some(Arc::new(HostError::DspHalted));
+        control.publish(&state, Instant::now());
+        expected.fault = Some(HostFault::DspHalted);
+        for client in [&client, &waiting] {
+            assert_eq!(
+                client.try_recv().unwrap(),
+                Some(EngineMessage::Host(Box::new(expected.clone())))
+            );
+        }
+        // A new hello while halted reports the fault without inventing an engine run.
+        let halted = hub.attach();
+        halted.send(client_hello()).unwrap();
+        control.clients.wait_down();
+        assert_eq!(
+            halted.try_recv().unwrap(),
+            Some(EngineMessage::Host(Box::new(expected)))
+        );
+        assert!(halted.try_recv().unwrap().is_none());
+        let state = control.manual_restart(state, Instant::now());
+        for client in [&client, &waiting, &halted] {
+            assert_eq!(assert_greeting(client).fault, None);
+        }
+        let State::Running(mut session) = state else {
+            panic!("manual restart must recover the engine");
+        };
+        for event in std::mem::take(&mut control.clients.pending) {
+            control.clients.handle(&mut session.control, event);
+        }
+        assert!(matches!(
+            waiting.try_recv().unwrap(),
+            Some(EngineMessage::Response(_, response))
+                if matches!(*response, lambda_protocol::Response::Subscribed(_))
+        ));
+        assert!(control.clients.midi.contains(&waiting.id()));
+        drop(session);
+        drop(control);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Hellos are checked while down, and refused or detached clients retain no work.
+    #[test]
+    fn down_clients_check_hellos_and_drop_refused_or_detached_requests() {
+        let (hub, inbox) = Inbox::new();
+        let report = HostReport {
+            clock: ClockReport::Waiting("Test clock".into()),
+            fault: Some(HostFault::DspHalted),
+            unadmitted: Vec::new(),
+            midi: InputReport::Off,
+            osc: InputReport::Off,
+        };
+        let mut clients = Clients {
+            inbox,
+            greeted: HashSet::new(),
+            midi: HashSet::new(),
+            report: report.clone(),
+            retry: None,
+            pending: Vec::new(),
+            out: Vec::new(),
+        };
+        let client = hub.attach();
+        client.send(subscribe_midi(true)).unwrap();
+        clients.wait_down();
+        assert!(matches!(
+            client.try_recv().unwrap(),
+            Some(EngineMessage::Refused(Refusal {
+                reason: RefusalReason::Unauthorized,
+                ..
+            }))
+        ));
+        client.send(client_hello()).unwrap();
+        client.send(subscribe_midi(true)).unwrap();
+        clients.wait_down();
+        assert_eq!(
+            client.try_recv().unwrap(),
+            Some(EngineMessage::Host(Box::new(report.clone())))
+        );
+        assert_eq!(clients.pending.len(), 1);
+        clients.midi.insert(client.id());
+        client
+            .send(ClientMessage::Hello(lambda_protocol::ClientHello {
+                version: lambda_protocol::ProtocolVersion {
+                    major: 99,
+                    minor: 0,
+                },
+                token: None,
+            }))
+            .unwrap();
+        clients.wait_down();
+        assert!(matches!(
+            client.try_recv().unwrap(),
+            Some(EngineMessage::Refused(Refusal {
+                reason: RefusalReason::UnsupportedVersion,
+                ..
+            }))
+        ));
+        assert!(!clients.greeted.contains(&client.id()));
+        assert!(!clients.midi.contains(&client.id()));
+        assert!(clients.pending.is_empty());
+        let changed = HostReport {
+            midi: InputReport::Running,
+            ..report
+        };
+        clients.publish(changed, None, Instant::now());
+        assert!(client.try_recv().unwrap().is_none());
+        client.send(client_hello()).unwrap();
+        client.send(subscribe_midi(true)).unwrap();
+        clients.wait_down();
+        assert!(matches!(
+            client.try_recv().unwrap(),
+            Some(EngineMessage::Host(_))
+        ));
+        assert_eq!(clients.pending.len(), 1);
+        let id = client.id();
+        drop(client);
+        clients.wait_down();
+        assert!(!clients.greeted.contains(&id));
+        assert!(clients.pending.is_empty());
+    }
+
+    /// Report resends use the same retry deadline, not a fresh backoff.
+    #[test]
+    fn dsp_retry_reports_use_the_time_left_when_sent() {
+        let (hub, inbox) = Inbox::new();
+        let client = hub.attach();
+        let start = Instant::now();
+        let report = HostReport {
+            clock: ClockReport::Waiting("Test clock".into()),
+            fault: Some(HostFault::Dsp { retry_ms: 2000 }),
+            unadmitted: Vec::new(),
+            midi: InputReport::Off,
+            osc: InputReport::Off,
+        };
+        let mut clients = Clients {
+            inbox,
+            greeted: HashSet::from([client.id()]),
+            midi: HashSet::new(),
+            report: report.clone(),
+            retry: Some(start + Duration::from_secs(2)),
+            pending: Vec::new(),
+            out: Vec::new(),
+        };
+        let halfway = start + Duration::from_secs(1);
+        clients.publish(report.clone(), clients.retry, halfway);
+        assert!(
+            client.try_recv().unwrap().is_none(),
+            "no periodic countdown"
+        );
+        assert_eq!(
+            clients.report_at(halfway).fault,
+            Some(HostFault::Dsp { retry_ms: 1000 })
+        );
+        let changed = HostReport {
+            midi: InputReport::Running,
+            ..report
+        };
+        clients.publish(changed.clone(), clients.retry, halfway);
+        let expected = HostReport {
+            fault: Some(HostFault::Dsp { retry_ms: 1000 }),
+            ..changed
+        };
+        assert_eq!(
+            client.try_recv().unwrap(),
+            Some(EngineMessage::Host(Box::new(expected)))
+        );
+        assert_eq!(
+            clients.report_at(start + Duration::from_secs(3)).fault,
+            Some(HostFault::Dsp { retry_ms: 0 })
+        );
+    }
+
+    fn midi_event(controller: u8, value: u8) -> MidiEvent {
+        MidiEvent::ControlChange {
+            channel: lambda_model::MidiChannel::new(0).unwrap(),
+            controller: lambda_model::U7::new(controller).unwrap(),
+            value: lambda_model::U7::new(value).unwrap(),
+        }
+    }
+
+    fn set_midi(
+        control: &mut ControlLoop,
+        session: &mut Session,
+        client: &ClientHandle,
+        enabled: bool,
+    ) {
+        client.send(subscribe_midi(enabled)).unwrap();
+        handle_pending(control, session);
+        assert!(
+            matches!(client.try_recv().unwrap(), Some(EngineMessage::Response(_, response))
+            if matches!(*response, lambda_protocol::Response::Subscribed(_)))
+        );
+    }
+
+    /// Learn is opt-in, deduplicated by pattern, and reset on a new greeting.
+    #[test]
+    fn midi_learn_follows_subscriptions_and_limits_repeated_patterns() {
+        without_jack(
+            "host::tests::midi_learn_follows_subscriptions_and_limits_repeated_patterns",
+            midi_learn,
+        );
+    }
+
+    fn midi_learn() {
+        let root = std::env::temp_dir().join(format!("lambda-learn-{}", uuid::Uuid::now_v7()));
+        let (mut control, mut session, hub, learn) = test_loop(&root);
+        let learner = hub.attach();
+        let observer = hub.attach();
+        for client in [&learner, &observer] {
+            client.send(client_hello()).unwrap();
+        }
+        handle_pending(&mut control, &mut session);
+        for client in [&learner, &observer] {
+            assert_greeting(client);
+        }
+        let start = Instant::now();
+        learn.send(midi_event(7, 0)).unwrap();
+        control.send_midi(start); // No listeners: do not save old gestures for a later learner.
+        set_midi(&mut control, &mut session, &learner, true);
+        set_midi(&mut control, &mut session, &observer, false);
+        control.send_midi(start);
+        assert!(learner.try_recv().unwrap().is_none());
+        for (controller, value) in [(7, 1), (8, 2), (7, 3), (8, 4)] {
+            learn.send(midi_event(controller, value)).unwrap();
+        }
+        control.send_midi(start);
+        for controller in [7, 8] {
+            assert_eq!(
+                learner.try_recv().unwrap(),
+                Some(EngineMessage::Midi(midi_event(controller, 0).pattern()))
+            );
+        }
+        assert!(learner.try_recv().unwrap().is_none());
+        assert!(observer.try_recv().unwrap().is_none());
+        learn.send(midi_event(7, 127)).unwrap();
+        control.send_midi(start + MIDI_LEARN_INTERVAL.saturating_sub(Duration::from_millis(1)));
+        assert!(learner.try_recv().unwrap().is_none());
+        learn.send(midi_event(7, 126)).unwrap();
+        control.send_midi(start + MIDI_LEARN_INTERVAL);
+        assert_eq!(
+            learner.try_recv().unwrap(),
+            Some(EngineMessage::Midi(midi_event(7, 0).pattern()))
+        );
+        set_midi(&mut control, &mut session, &learner, false);
+        learn.send(midi_event(9, 0)).unwrap();
+        control.send_midi(start + MIDI_LEARN_INTERVAL);
+        assert!(learner.try_recv().unwrap().is_none());
+        set_midi(&mut control, &mut session, &learner, true);
+        control
+            .clients
+            .greet(&session.control, learner.id(), session.control.hello());
+        assert_greeting(&learner);
+        learn.send(midi_event(10, 0)).unwrap();
+        control.send_midi(start + MIDI_LEARN_INTERVAL);
+        assert!(learner.try_recv().unwrap().is_none());
+        set_midi(&mut control, &mut session, &learner, true);
+        learner
+            .send(ClientMessage::Hello(lambda_protocol::ClientHello {
+                version: lambda_protocol::ProtocolVersion {
+                    major: 99,
+                    minor: 0,
+                },
+                token: None,
+            }))
+            .unwrap();
+        handle_pending(&mut control, &mut session);
+        assert!(matches!(
+            learner.try_recv().unwrap(),
+            Some(EngineMessage::Refused(_))
+        ));
+        assert!(!control.clients.midi.contains(&learner.id()));
+        set_midi(&mut control, &mut session, &observer, true);
+        let id = observer.id();
+        drop(observer);
+        control.clients.wait_down();
+        assert!(!control.clients.greeted.contains(&id));
+        assert!(!control.clients.midi.contains(&id));
+        drop(session);
+        drop(control);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Host and MIDI messages use the real TLS WebSocket path, without MIDI devices.
+    #[test]
+    fn remote_client_receives_host_report_and_midi_learn() {
+        without_jack(
+            "host::tests::remote_client_receives_host_report_and_midi_learn",
+            remote_host_and_midi,
+        );
+    }
+
+    fn remote_host_and_midi() {
+        use crate::remote::{RemoteError, RemoteLink};
+        use crate::server::{Server, ServerConfig};
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        let root =
+            std::env::temp_dir().join(format!("lambda-remote-learn-{}", uuid::Uuid::now_v7()));
+        let (control, session, hub, learn) = test_loop(&root);
+        let report = control.clients.report.clone();
+        let stop = Arc::clone(&control.stop);
+        let engine = control.context.settings.engine;
+        let control = thread::spawn(move || control.run(session));
+        let mut server = Server::start(
+            hub,
+            ServerConfig {
+                bind: Ipv4Addr::LOCALHOST,
+                advertise: false,
+                pairing: true,
+                data_dir: root.join("server"),
+                port: 0,
+                engine_name: "Learn test".into(),
+                engine_id: engine,
+            },
+        )
+        .unwrap();
+        let wait = Duration::from_secs(5);
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, server.local_addr().port()));
+        assert!(matches!(
+            RemoteLink::connect(address, None, "Learner", root.join("client")),
+            Err(RemoteError::PairingRequired)
+        ));
+        let code = server.recv_pairing_timeout(wait).unwrap().code;
+        let link =
+            RemoteLink::connect(address, Some(code), "Learner", root.join("client")).unwrap();
+        link.send(client_hello()).unwrap();
+        assert!(matches!(
+            link.recv_timeout(wait).unwrap(),
+            Some(EngineMessage::Hello(_))
+        ));
+        assert!(matches!(
+            link.recv_timeout(wait).unwrap(),
+            Some(EngineMessage::Capabilities(_))
+        ));
+        assert_eq!(
+            link.recv_timeout(wait).unwrap(),
+            Some(EngineMessage::Host(Box::new(report)))
+        );
+        link.send(subscribe_midi(true)).unwrap();
+        assert!(
+            matches!(link.recv_timeout(wait).unwrap(), Some(EngineMessage::Response(_, response))
+            if matches!(*response, lambda_protocol::Response::Subscribed(_)))
+        );
+        let event = midi_event(7, 64);
+        learn.send(event).unwrap();
+        assert_eq!(
+            link.recv_timeout(wait).unwrap(),
+            Some(EngineMessage::Midi(event.pattern()))
+        );
+        drop(link);
+        server.stop().unwrap();
+        stop.store(true, Ordering::Release);
+        control.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
