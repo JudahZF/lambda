@@ -147,6 +147,9 @@ fn output_channels(show: &Show) -> Result<u16> {
         let width = match patch.source {
             OutputSource::Bus(id) => u16::try_from(show.bus(id)?.width.channels())?,
             OutputSource::Cue => 2,
+            OutputSource::Direct { channel, .. } => {
+                u16::try_from(show.channel(channel)?.width.channels())?
+            }
         };
         let end = patch
             .output

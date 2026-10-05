@@ -595,6 +595,12 @@ fn removal_purges_references() {
     );
     assert!(show.channels[0].sends.iter().all(|s| s.bus != VERB));
     assert!(show.patch.inputs.iter().all(|p| p.channel != KICK));
+    assert!(
+        show.patch
+            .outputs
+            .iter()
+            .all(|p| !matches!(p.source, OutputSource::Direct { channel: KICK, .. }))
+    );
     let scene = &show.scenes[0];
     assert!(scene.values.iter().all(|setting| {
         !matches!(

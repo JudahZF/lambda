@@ -470,6 +470,9 @@ impl Show {
         let index = self.channel_index(id)?;
         let channel = self.channels.remove(index);
         self.patch.inputs.retain(|input| input.channel != id);
+        self.patch.outputs.retain(
+            |output| !matches!(output.source, OutputSource::Direct { channel, .. } if channel == id),
+        );
         self.remove_strip_fx(&channel.inserts);
         self.purge(StripRef::Channel(id), &channel.inserts);
         Ok(())
@@ -603,11 +606,14 @@ impl Show {
     }
 
     /// The number of output channels that `source` feeds: its width. A
-    /// missing bus counts 1; validation rejects its patch.
+    /// missing bus or channel counts 1; validation rejects its patch.
     pub(crate) fn output_width(&self, source: OutputSource) -> u16 {
         match source {
             OutputSource::Bus(id) => self.bus(id).map_or(1, |bus| channel_count(bus.width)),
             OutputSource::Cue => 2,
+            OutputSource::Direct { channel, .. } => self
+                .channel(channel)
+                .map_or(1, |ch| channel_count(ch.width)),
         }
     }
 }

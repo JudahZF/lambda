@@ -1,5 +1,5 @@
-//! The patch: backend I/O channels to channel sources, and buses and the
-//! cue bus to output channels.
+//! The patch: backend I/O channels to channel sources, and buses, the cue
+//! bus and channel direct outputs to output channels.
 //!
 //! The I/O channels are those of the active backend: the channels of the
 //! local device, or of the engine's Tunnel input and output endpoints. A
@@ -43,9 +43,40 @@ pub enum OutputSource {
     /// The cue bus (stereo).
     #[n(1)]
     Cue,
+    /// The direct output of a channel, at the channel's width. It is never
+    /// panned.
+    #[n(2)]
+    Direct {
+        /// The channel.
+        #[n(0)]
+        channel: ChannelId,
+        /// Where the output takes the channel's signal.
+        #[n(1)]
+        tap: DirectTap,
+    },
 }
 
-/// An output fed by a bus or the cue bus. CDDL `output-patch`.
+/// Where a channel direct output takes its signal. CDDL `direct-tap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum DirectTap {
+    /// After trim, polarity and alignment, before the inserts.
+    #[n(0)]
+    PreInsert,
+    /// After the inserts, before mute and the fader.
+    #[n(1)]
+    PreFader,
+    /// After mute and the fader, before pan.
+    #[n(2)]
+    PostFader,
+}
+
+impl DirectTap {
+    /// Every tap, in signal order.
+    pub const ALL: [Self; 3] = [Self::PreInsert, Self::PreFader, Self::PostFader];
+}
+
+/// An output fed by a bus, the cue bus or a channel. CDDL `output-patch`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub struct OutputPatch {

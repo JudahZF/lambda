@@ -87,12 +87,8 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
             engine_id: host.settings().engine,
         },
     )?;
-    let learn_host = Arc::clone(&host);
-    let mut connector = DesktopConnector::new(
-        host.hub(),
-        host.paths().remote_clients().to_owned(),
-        Arc::new(move || learn_host.midi_events()),
-    )?;
+    let mut connector =
+        DesktopConnector::new(host.hub(), host.paths().remote_clients().to_owned())?;
     let link = match &options.remote {
         Some(address) => connector.connect(address, None),
         None => connector.local(),

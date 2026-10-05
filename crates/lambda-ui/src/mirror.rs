@@ -283,6 +283,8 @@ impl Mirror {
             EngineMessage::Delta(delta) => return self.apply(&delta),
             EngineMessage::Meters(frame) => self.meter(&frame, now),
             EngineMessage::Telemetry(telemetry) => self.telemetry = Some(telemetry),
+            // UI AGENT: keep the host report; route MIDI to learn.
+            EngineMessage::Host(_) | EngineMessage::Midi(_) => {}
         }
         None
     }

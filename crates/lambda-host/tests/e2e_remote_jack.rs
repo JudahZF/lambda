@@ -317,6 +317,7 @@ fn subscribe(
         state,
         meters: vec![StripRef::Bus(main)],
         telemetry: false,
+        midi: false,
     }));
     let Response::Subscribed(subscribed) = response else {
         panic!("subscribe failed: {response:?}");
@@ -394,6 +395,7 @@ fn remote_client_mixes_live_audio() {
             state: StateMode::Off,
             meters: Vec::new(),
             telemetry: true,
+            midi: false,
         }));
         assert!(matches!(baseline, Response::Subscribed(_)));
         let underruns = local.expect(|message| match message {

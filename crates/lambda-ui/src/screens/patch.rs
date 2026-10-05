@@ -72,6 +72,9 @@ pub fn source_width(show: &Show, source: OutputSource) -> Width {
     match source {
         OutputSource::Bus(id) => show.bus(id).map_or(Width::Stereo, |bus| bus.width),
         OutputSource::Cue => Width::Stereo,
+        OutputSource::Direct { channel, .. } => {
+            show.channel(channel).map_or(Width::Mono, |ch| ch.width)
+        }
     }
 }
 
@@ -82,6 +85,9 @@ pub fn source_name(show: &Show, source: OutputSource) -> String {
             .bus(id)
             .map_or_else(|_| "A removed bus".to_owned(), |bus| bus.name.clone()),
         OutputSource::Cue => "Cue".to_owned(),
+        OutputSource::Direct { channel, .. } => show
+            .channel(channel)
+            .map_or_else(|_| "A removed channel".to_owned(), |ch| ch.name.clone()),
     }
 }
 
@@ -234,6 +240,7 @@ fn output_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, source: OutputSource) {
     let detail = match source {
         OutputSource::Bus(id) => show.bus(id).map_or("", |bus| bus.preset.default_name()),
         OutputSource::Cue => "Cue bus",
+        OutputSource::Direct { .. } => "Direct",
     };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(space::S8, space::S4);

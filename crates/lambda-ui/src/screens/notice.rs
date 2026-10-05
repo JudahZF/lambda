@@ -308,7 +308,6 @@ pub fn reason_text(reason: &Reason) -> String {
         Limit::BusInputs => {
             format!("Bus inputs: needs {needed} connections, the profile has {available}")
         }
-        Limit::UnsupportedFx => "FX kind: this engine does not run it".to_owned(),
         Limit::Rate => format!("Rate: this engine does not run {needed} Hz"),
     }
 }

@@ -243,7 +243,6 @@ pub struct Host {
     status: Arc<Mutex<HostStatus>>,
     stop: Arc<AtomicBool>,
     restart: Arc<AtomicBool>,
-    learn: Mutex<mpsc::Receiver<MidiEvent>>,
     control: Option<JoinHandle<()>>,
     paths: Paths,
     settings: Settings,
@@ -303,6 +302,7 @@ impl Host {
             manual: Arc::clone(&restart),
             restarts: 0,
             faults: Faults::default(),
+            learn,
         };
         let control = thread::Builder::new()
             .name("lambda-control".into())
@@ -312,7 +312,6 @@ impl Host {
             status,
             stop,
             restart,
-            learn: Mutex::new(learn),
             control: Some(control),
             paths,
             settings,
@@ -343,17 +342,6 @@ impl Host {
     /// repeated faults ([`HostError::DspHalted`]).
     pub fn restart(&self) {
         self.restart.store(true, Ordering::Release);
-    }
-
-    /// Takes the MIDI messages that the inputs received since the last
-    /// call, oldest first, for MIDI learn. At most [`LEARN_CAPACITY`]
-    /// messages wait; later ones are dropped until the next call.
-    pub fn midi_events(&self) -> Vec<MidiEvent> {
-        self.learn
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .try_iter()
-            .collect()
     }
 
     /// A route control for the host's Tunnel device, once it is adopted.
@@ -914,6 +902,8 @@ struct ControlLoop {
     manual: Arc<AtomicBool>,
     restarts: u64,
     faults: Faults,
+    /// The MIDI messages that the inputs received, for MIDI learn.
+    learn: mpsc::Receiver<MidiEvent>,
 }
 
 impl ControlLoop {
@@ -938,6 +928,8 @@ impl ControlLoop {
                 // Client messages wait in the inbox for the next engine.
                 State::Down { .. } => thread::sleep(TICK),
             }
+            // HOST AGENT: send these to the clients that subscribe to MIDI.
+            for _ in self.learn.try_iter() {}
             if self.manual.swap(false, Ordering::AcqRel) {
                 state = self.manual_restart(state, Instant::now());
             }
@@ -1251,6 +1243,7 @@ mod tests {
                             state: StateMode::Snapshot,
                             meters: Vec::new(),
                             telemetry: false,
+                            midi: false,
                         }),
                     ) else {
                         panic!("snapshot request failed");
@@ -1454,8 +1447,8 @@ mod tests {
         let clock = context.open_clock(&show);
         let session = Session::start(&mut context, show, clock, 0).unwrap();
         let (hub, inbox) = Inbox::new();
-        let (learn, _) = mpsc::sync_channel(1);
-        let inputs = Inputs::start(hub, &[], learn);
+        let (learn_tx, learn) = mpsc::sync_channel(1);
+        let inputs = Inputs::start(hub, &[], learn_tx);
         let mut control = ControlLoop {
             status: Arc::new(Mutex::new(inputs.report(&session.status))),
             inputs,
@@ -1469,6 +1462,7 @@ mod tests {
             manual: Arc::new(AtomicBool::new(false)),
             restarts: 0,
             faults: Faults::default(),
+            learn,
         };
         let start = Instant::now();
         let at = |seconds: u64| start + Duration::from_secs(seconds);

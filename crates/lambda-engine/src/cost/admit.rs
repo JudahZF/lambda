@@ -1,12 +1,12 @@
 //! Admission: hard caps and the DSP budget.
 
-use lambda_dsp::{FxKind, Width};
+use lambda_dsp::Width;
 use lambda_model::{
     BUS_INSERTS, BusProfile, InsertCount, ObjectRef, OutputSource, Show, channel_count,
 };
 use lambda_protocol::{DspLoad, Limit, Reason};
 
-use super::{BUS_PROFILES, CostModel, FX_KINDS, INSERT_COUNTS, Policy, TaskCost, WorkerChoice};
+use super::{BUS_PROFILES, CostModel, INSERT_COUNTS, Policy, TaskCost, WorkerChoice};
 use crate::plan::PlanConfig;
 
 /// An admitted plan: its worker count and schedule bound.
@@ -54,7 +54,7 @@ pub fn admit(
     plan: &PlanConfig,
     policy: &Policy,
 ) -> Result<Admission, Vec<Reason>> {
-    let mut reasons = check_caps(show, *plan, INSERT_COUNTS, BUS_PROFILES, FX_KINDS);
+    let mut reasons = check_caps(show, *plan, INSERT_COUNTS, BUS_PROFILES);
     let budget_ns = u64::try_from(plan.period().as_nanos() * u128::from(policy.budget.get()) / 100)
         .unwrap_or(u64::MAX);
     let layers: Vec<_> = costs
@@ -125,7 +125,6 @@ fn check_caps(
     plan: PlanConfig,
     insert_counts: &[InsertCount],
     bus_profiles: &[BusProfile],
-    fx_kinds: &[FxKind],
 ) -> Vec<Reason> {
     let mut reasons = Vec::new();
     if show.rate != plan.rate {
@@ -193,16 +192,6 @@ fn check_caps(
             });
         }
     }
-    for fx in &show.fx {
-        if !fx_kinds.contains(&fx.kind) {
-            reasons.push(Reason {
-                limit: Limit::UnsupportedFx,
-                needed: u64::from(u16::from(fx.kind)),
-                available: 0,
-                objects: vec![ObjectRef::Fx(fx.id)],
-            });
-        }
-    }
     reasons
 }
 
@@ -238,6 +227,17 @@ fn check_patch(show: &Show, plan: PlanConfig, reasons: &mut Vec<Reason>) {
                 plan.io.outputs,
                 None,
             ),
+            OutputSource::Direct { channel, .. } => {
+                if let Ok(channel) = show.channel(channel) {
+                    check_io(
+                        reasons,
+                        patch.output.0,
+                        channel.width,
+                        plan.io.outputs,
+                        Some(ObjectRef::Channel(channel.id)),
+                    );
+                }
+            }
         }
     }
 }
@@ -267,8 +267,8 @@ mod tests {
 
     use lambda_dsp::SampleRate;
     use lambda_model::{
-        Bus, BusId, BusPreset, BusSend, Channel, ChannelId, ClockSource, FxId, FxInstance,
-        InputPatch, IoChannel, OutputPatch, ShowId, SourceSide, Tap,
+        Bus, BusId, BusPreset, BusSend, Channel, ChannelId, ClockSource, InputPatch, IoChannel,
+        OutputPatch, ShowId, SourceSide, Tap,
     };
 
     use super::*;
@@ -410,7 +410,7 @@ mod tests {
     fn all_caps_report_in_order_with_the_objects_at_fault() {
         let (mut show, plan, policy) = setup();
         show.rate = SampleRate::Hz96000;
-        let mut bus = Bus::new(
+        let bus = Bus::new(
             BusId::generate(),
             BusPreset::Main,
             Width::Stereo,
@@ -438,13 +438,9 @@ mod tests {
             source: OutputSource::Bus(bus.id),
             output: IoChannel(u16::MAX),
         });
-        let fx = FxInstance::new(FxId::generate(), FxKind::Reverb, Width::Stereo);
-        bus.inserts[0] = Some(fx.id);
         let bus_id = bus.id;
-        let fx_id = fx.id;
         show.buses.push(bus);
-        show.fx.push(fx);
-        let mut reasons = check_caps(&show, plan, INSERT_COUNTS, BUS_PROFILES, &[FxKind::EqBand]);
+        let reasons = check_caps(&show, plan, INSERT_COUNTS, BUS_PROFILES);
         assert_eq!(
             reasons
                 .iter()
@@ -456,7 +452,6 @@ mod tests {
                 Limit::IoChannels,
                 Limit::Inserts,
                 Limit::BusInputs,
-                Limit::UnsupportedFx
             ]
         );
         assert_eq!(reasons[1].needed, 3);
@@ -467,7 +462,6 @@ mod tests {
         assert_eq!(reasons[4].needed, 34);
         assert_eq!(reasons[4].available, 32);
         assert_eq!(reasons[4].objects, [ObjectRef::Bus(bus_id)]);
-        assert_eq!(reasons.pop().unwrap().objects, [ObjectRef::Fx(fx_id)]);
         let free = CostModel::free(plan.rate, plan.block);
         let live = admit(&show, &[], &free, &plan, &policy).unwrap_err();
         assert_eq!(live, reasons);

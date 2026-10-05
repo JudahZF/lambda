@@ -1,9 +1,11 @@
 //! The top-level messages of each direction.
 
+use lambda_model::MidiPattern;
 use minicbor::{Decode, Encode};
 
 use crate::capabilities::Capabilities;
 use crate::hello::{ClientHello, EngineHello, Refusal};
+use crate::host::HostReport;
 use crate::request::{Request, RequestId};
 use crate::response::Response;
 use crate::stream::{Delta, MeterFrame, Telemetry};
@@ -45,4 +47,12 @@ pub enum EngineMessage {
     /// A telemetry report.
     #[n(6)]
     Telemetry(#[n(0)] Telemetry),
+    /// The state of the engine's host. Sent to every client with an
+    /// accepted hello.
+    #[n(7)]
+    Host(#[n(0)] Box<HostReport>),
+    /// A MIDI message that the engine's inputs received, for MIDI learn.
+    /// Sent only to clients that subscribe to it.
+    #[n(8)]
+    Midi(#[n(0)] MidiPattern),
 }

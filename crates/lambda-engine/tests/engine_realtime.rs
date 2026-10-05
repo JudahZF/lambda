@@ -529,6 +529,7 @@ fn live_engine_takes_transactions_and_sets_during_audio_without_allocation_or_gl
         state: StateMode::Off,
         meters: added.iter().map(|&id| StripRef::Channel(id)).collect(),
         telemetry: false,
+        midi: false,
     }));
     assert!(
         matches!(subscribed, Response::Subscribed(_)),

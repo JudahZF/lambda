@@ -54,11 +54,8 @@ pub enum Limit {
     /// The input connections of a bus.
     #[n(3)]
     BusInputs,
-    /// An FX kind that the engine does not run.
-    #[n(4)]
-    UnsupportedFx,
     /// The system rate.
-    #[n(5)]
+    #[n(4)]
     Rate,
 }
 

@@ -26,7 +26,6 @@ struct Store {
 /// Address records live apart from the host's hashed server tokens.
 pub struct DesktopConnector {
     hub: Hub,
-    midi: Arc<dyn Fn() -> Vec<lambda_host::midi::MidiEvent> + Send + Sync>,
     store: Arc<Store>,
     discovery: Discovery,
 }
@@ -36,11 +35,7 @@ impl DesktopConnector {
     ///
     /// # Errors
     /// A directory or saved address record cannot be read.
-    pub fn new(
-        hub: Hub,
-        directory: PathBuf,
-        midi: Arc<dyn Fn() -> Vec<lambda_host::midi::MidiEvent> + Send + Sync>,
-    ) -> io::Result<Self> {
+    pub fn new(hub: Hub, directory: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&directory)?;
         let mut saved = Vec::new();
         for entry in fs::read_dir(&directory)? {
@@ -62,7 +57,6 @@ impl DesktopConnector {
         saved.dedup_by(|a, b| a.address == b.address);
         Ok(Self {
             hub,
-            midi,
             discovery: Discovery::start(!cfg!(test))?,
             store: Arc::new(Store {
                 root: directory,
@@ -183,7 +177,7 @@ impl Connector for DesktopConnector {
     }
 
     fn local(&mut self) -> Box<dyn EngineLink> {
-        Box::new(LocalLink::new(self.hub.attach(), Arc::clone(&self.midi)))
+        Box::new(LocalLink::new(self.hub.attach()))
     }
 
     fn forget(&mut self, address: &str) {
@@ -249,8 +243,7 @@ mod tests {
         write_address(&client_dir, address).unwrap();
         fs::write(client_dir.join("test.client"), b"pin and token").unwrap();
         let (hub, _inbox) = Inbox::new();
-        let mut connector =
-            DesktopConnector::new(hub, directory.path().to_owned(), Arc::new(Vec::new)).unwrap();
+        let mut connector = DesktopConnector::new(hub, directory.path().to_owned()).unwrap();
         assert_eq!(connector.saved()[0].address, address);
         connector.forget(address);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);

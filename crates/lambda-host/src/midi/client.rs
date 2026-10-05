@@ -89,7 +89,9 @@ impl ControlLink {
                 }
                 EngineMessage::Capabilities(_)
                 | EngineMessage::Meters(_)
-                | EngineMessage::Telemetry(_) => {}
+                | EngineMessage::Telemetry(_)
+                | EngineMessage::Host(_)
+                | EngineMessage::Midi(_) => {}
             }
             if let Some(Pending::Commit(revision)) = self.pending
                 && self.revision >= revision
@@ -126,6 +128,7 @@ impl ControlLink {
                 state: StateMode::Snapshot,
                 meters: Vec::new(),
                 telemetry: false,
+                midi: false,
             }),
         ))?;
         self.pending = Some(Pending::Subscribe(id));

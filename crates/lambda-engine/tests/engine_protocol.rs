@@ -143,6 +143,7 @@ impl Link {
                 state,
                 meters: Vec::new(),
                 telemetry: false,
+                midi: false,
             }),
         );
         let Response::Subscribed(subscribed) = response else {

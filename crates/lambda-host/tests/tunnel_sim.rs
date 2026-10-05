@@ -356,6 +356,7 @@ fn routed_pattern_passes_the_engine_intact_at_the_declared_latency() {
             state: lambda_protocol::StateMode::Off,
             meters: Vec::new(),
             telemetry: true,
+            midi: false,
         }),
         std::time::Instant::now(),
         &mut messages,

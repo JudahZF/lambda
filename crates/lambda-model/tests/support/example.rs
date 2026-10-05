@@ -3,11 +3,11 @@
 
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam, ChannelTemplate,
-    ClockSource, CueSource, FxId, FxInstance, FxKind, GroupSet, InputPatch, InsertCount, IoChannel,
-    MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, OutputPatch,
-    OutputSource, ParamGroup, ParamRef, ParamValues, Ramp, RecallScope, SampleRate, Scene, SceneId,
-    ScopeRule, Show, ShowId, Solo, SourceSide, StripRef, StripSet, Tap, TemplateFx, TemplateId, U7,
-    Width,
+    ClockSource, CueSource, DirectTap, FxId, FxInstance, FxKind, GroupSet, InputPatch, InsertCount,
+    IoChannel, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern,
+    OutputPatch, OutputSource, ParamGroup, ParamRef, ParamValues, Ramp, RecallScope, SampleRate,
+    Scene, SceneId, ScopeRule, Show, ShowId, Solo, SourceSide, StripRef, StripSet, Tap, TemplateFx,
+    TemplateId, U7, Width,
 };
 use uuid::Uuid;
 
@@ -97,6 +97,13 @@ pub fn example_show() -> Show {
         output(OutputSource::Bus(MAIN), 0),
         output(OutputSource::Bus(MON), 2),
         output(OutputSource::Cue, 4),
+        output(
+            OutputSource::Direct {
+                channel: KICK,
+                tap: DirectTap::PreInsert,
+            },
+            6,
+        ),
     ];
 
     show.templates = vec![ChannelTemplate {

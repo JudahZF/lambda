@@ -1,6 +1,6 @@
 //! Engine capabilities: what an engine runs and what it admits.
 
-use lambda_model::{BusProfile, FxKind, InsertCount, SampleRate};
+use lambda_model::{BusProfile, DirectTap, FxKind, InsertCount, SampleRate};
 use minicbor::{Decode, Encode};
 
 /// The kind of engine. CDDL `engine-kind`.
@@ -121,9 +121,10 @@ pub struct Capabilities {
     /// Key 4: the I/O backends.
     #[n(4)]
     pub backends: Vec<Backend>,
-    /// Key 5: the FX kinds that it runs. A show may hold other known kinds;
-    /// the engine keeps them as bypassed placeholders. A new FX kind is a
-    /// major protocol change until a tolerant decoder exists.
+    /// Key 5: the FX kinds that it runs. A show may hold other known kinds:
+    /// the engine keeps their settings and passes audio through them
+    /// (placeholders). A new FX kind is a major protocol change until a
+    /// tolerant decoder exists.
     #[n(5)]
     pub fx: Vec<FxSupport>,
     /// Key 6: the channel insert counts that it runs.
@@ -138,6 +139,10 @@ pub struct Capabilities {
     /// Key 9: the admission budget and its use.
     #[n(9)]
     pub budget: Budget,
+    /// Key 10: the taps that a channel direct output can use. Empty: the
+    /// engine has no direct outputs.
+    #[n(10)]
+    pub direct_taps: Vec<DirectTap>,
 }
 
 /// Codec for a list of rates, each as `lambda_model::cbor::rate`.

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lambda_model::{
-    Change, Edit, ModelError, ObjectRef, OutputSource, ParamRef, ParamSet, ParamValue, Ramp,
-    RecallPlan, Scene, Show, StripRef,
+    Change, DirectTap, Edit, ModelError, ObjectRef, OutputSource, ParamRef, ParamSet, ParamValue,
+    Ramp, RecallPlan, Scene, Show, StripRef,
 };
 use lambda_protocol::{
     Accepted, Backend, Budget, Capabilities, ClientHello, Delta, DspTime, EngineHello, EngineId,
@@ -185,6 +185,7 @@ impl EngineControl {
                 basis: self.costs.basis(),
                 load: self.admission.load(),
             },
+            direct_taps: DirectTap::ALL.to_vec(),
         }
     }
 

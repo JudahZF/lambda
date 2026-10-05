@@ -12,6 +12,7 @@
 
 mod capabilities;
 mod hello;
+mod host;
 mod message;
 mod request;
 mod response;
@@ -24,6 +25,7 @@ pub use hello::{
     ClientHello, ClientToken, EngineHello, EngineId, PROTOCOL_VERSION, ProtocolVersion, Refusal,
     RefusalReason, RunId,
 };
+pub use host::{ClockReport, HostFault, HostReport, InputReport};
 pub use message::{ClientMessage, EngineMessage};
 pub use request::{
     Chunk, MAX_CHUNK, MAX_SHOW_BYTES, Request, RequestId, SceneRequest, ShowRequest, StateMode,

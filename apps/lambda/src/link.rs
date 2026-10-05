@@ -14,35 +14,19 @@ use lambda_ui::{ConnectError, EngineLink, LinkClosed, LinkState};
 pub struct LocalLink {
     handle: ClientHandle,
     closed: bool,
-    midi: Arc<dyn Fn() -> Vec<lambda_host::midi::MidiEvent> + Send + Sync>,
 }
 
 impl LocalLink {
     /// Uses an attached host client. The UI sends its own hello.
-    pub fn new(
-        handle: ClientHandle,
-        midi: Arc<dyn Fn() -> Vec<lambda_host::midi::MidiEvent> + Send + Sync>,
-    ) -> Self {
+    pub fn new(handle: ClientHandle) -> Self {
         Self {
             handle,
             closed: false,
-            midi,
         }
     }
 }
 
 impl EngineLink for LocalLink {
-    fn reports_midi(&self) -> bool {
-        true
-    }
-
-    fn poll_midi(&mut self) -> Option<lambda_model::MidiPattern> {
-        (self.midi)()
-            .into_iter()
-            .next()
-            .map(lambda_host::midi::MidiEvent::pattern)
-    }
-
     fn send(&mut self, message: ClientMessage) -> Result<(), LinkClosed> {
         self.handle.send(message).map_err(|_| {
             self.closed = true;
@@ -300,18 +284,7 @@ mod tests {
         let (hub, mut inbox) = Inbox::new();
         let handle = hub.attach();
         let id = handle.id();
-        let event = lambda_host::midi::MidiEvent::ProgramChange {
-            channel: lambda_model::MidiChannel::new(1).unwrap(),
-            program: lambda_model::U7::new(7).unwrap(),
-        };
-        let events = Arc::new(Mutex::new(vec![event]));
-        let mut link = LocalLink::new(
-            handle,
-            Arc::new(move || std::mem::take(&mut *events.lock().unwrap())),
-        );
-        assert!(link.reports_midi());
-        assert_eq!(link.poll_midi(), Some(event.pattern()));
-        assert_eq!(link.poll_midi(), None);
+        let mut link = LocalLink::new(handle);
         let hello = ClientMessage::Hello(ClientHello {
             version: PROTOCOL_VERSION,
             token: None,

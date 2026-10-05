@@ -652,6 +652,7 @@ fn a_nonreading_meter_client_is_detached_within_the_write_deadline() {
                         state: lambda_protocol::StateMode::Off,
                         meters: Vec::new(),
                         telemetry: false,
+                        midi: false,
                     }),
                 ))
                 .into(),

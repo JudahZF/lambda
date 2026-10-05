@@ -43,7 +43,7 @@ pub use param::{
     BusParam, ChannelParam, MAX_RAMP_MS, ParamGroup, ParamRef, ParamSet, ParamValue, Ramp,
     SendParam, ValueSpec, range,
 };
-pub use patch::{InputPatch, IoChannel, OutputPatch, OutputSource, Patch};
+pub use patch::{DirectTap, InputPatch, IoChannel, OutputPatch, OutputSource, Patch};
 pub use scene::{GroupSet, RecallPlan, RecallScope, Scene, ScopeRule, Setting, StripSet};
 pub use show::{ClockSource, CueBus, CueSource, FORMAT_VERSION, Format, Show};
 pub use strip::{

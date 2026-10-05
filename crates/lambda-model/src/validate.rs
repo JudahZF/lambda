@@ -188,8 +188,14 @@ impl Show {
         }
         let mut used = HashSet::new();
         for output in &self.patch.outputs {
-            if let crate::patch::OutputSource::Bus(id) = output.source {
-                self.bus(id)?;
+            match output.source {
+                crate::patch::OutputSource::Bus(id) => {
+                    self.bus(id)?;
+                }
+                crate::patch::OutputSource::Direct { channel, .. } => {
+                    self.channel(channel)?;
+                }
+                crate::patch::OutputSource::Cue => {}
             }
             for offset in 0..self.output_width(output.source) {
                 let channel = output

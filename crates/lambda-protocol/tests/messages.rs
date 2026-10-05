@@ -14,17 +14,17 @@ mod example;
 
 use lambda_model::cbor::{self, CborError};
 use lambda_model::{
-    BusProfile, Change, ChannelParam, Colour, Edit, FxKind, InsertCount, InsertSlot, IoChannel,
-    ModelError, ObjectRef, ParamId, ParamRef, ParamSet, ParamValue, Ramp, RecallScope, SampleRate,
-    ShowId, SourceSide, StripRef,
+    BusProfile, Change, ChannelParam, Colour, DirectTap, Edit, FxKind, InsertCount, InsertSlot,
+    IoChannel, MidiChannel, MidiMessage, MidiPattern, ModelError, ObjectRef, ParamId, ParamRef,
+    ParamSet, ParamValue, Ramp, RecallScope, SampleRate, ShowId, SourceSide, StripRef, U7,
 };
 use lambda_protocol::{
     Accepted, Backend, BackendKind, Budget, BudgetBasis, Capabilities, Chunk, ClientHello,
-    ClientMessage, ClientToken, Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind,
-    EngineMessage, Failure, FxReduction, FxSupport, Limit, MeterFrame, PROTOCOL_VERSION,
-    ProtocolVersion, Reason, Refusal, RefusalReason, Rejected, Request, RequestId, Response,
-    Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StripMeters, Subscribe,
-    Subscribed, Telemetry, Transaction, TunnelCounters,
+    ClientMessage, ClientToken, ClockReport, Delta, DspLoad, DspTime, EngineHello, EngineId,
+    EngineKind, EngineMessage, Failure, FxReduction, FxSupport, HostFault, HostReport, InputReport,
+    Limit, MeterFrame, PROTOCOL_VERSION, ProtocolVersion, Reason, Refusal, RefusalReason, Rejected,
+    Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
+    StripMeters, Subscribe, Subscribed, Telemetry, Transaction, TunnelCounters,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
@@ -60,6 +60,7 @@ fn client_messages() -> Vec<ClientMessage> {
                 },
                 meters: vec![StripRef::Channel(KICK), StripRef::Bus(MAIN)],
                 telemetry: true,
+                midi: true,
             }),
         ),
         request(
@@ -68,6 +69,7 @@ fn client_messages() -> Vec<ClientMessage> {
                 state: StateMode::Snapshot,
                 meters: vec![],
                 telemetry: false,
+                midi: false,
             }),
         ),
         request(
@@ -76,6 +78,7 @@ fn client_messages() -> Vec<ClientMessage> {
                 state: StateMode::Off,
                 meters: vec![],
                 telemetry: false,
+                midi: false,
             }),
         ),
         request(
@@ -183,6 +186,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 basis: BudgetBasis::Measured,
                 load,
             },
+            direct_taps: DirectTap::ALL.to_vec(),
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -285,6 +289,29 @@ fn engine_messages() -> Vec<EngineMessage> {
             underruns: 2,
             tunnel: Some(TunnelCounters { late: 1, lost: 0 }),
         }),
+        EngineMessage::Host(Box::new(HostReport {
+            clock: ClockReport::Waiting("the device is not present".into()),
+            fault: Some(HostFault::Dsp { retry_ms: 2_000 }),
+            unadmitted: vec![Reason {
+                limit: Limit::Rate,
+                needed: 96_000,
+                available: 48_000,
+                objects: vec![],
+            }],
+            midi: InputReport::Failed("no input named \"X-Touch\"".into()),
+            osc: InputReport::Off,
+        })),
+        EngineMessage::Host(Box::new(HostReport {
+            clock: ClockReport::Running,
+            fault: None,
+            unadmitted: vec![],
+            midi: InputReport::Running,
+            osc: InputReport::Running,
+        })),
+        EngineMessage::Midi(MidiPattern {
+            channel: MidiChannel::new(9).unwrap(),
+            message: MidiMessage::ControlChange(U7::new(7).unwrap()),
+        }),
     ]
 }
 
@@ -345,6 +372,7 @@ fn all_edits() -> Vec<Edit> {
             side: SourceSide::B,
         },
         Edit::PatchOutput(show.patch.outputs[0]),
+        Edit::PatchOutput(show.patch.outputs[3]),
         Edit::UnpatchOutput(IoChannel(0)),
         Edit::SetCueSource(show.cue.idle),
         Edit::SetRate(SampleRate::Hz48000),
@@ -569,8 +597,8 @@ fn decoding_rejects_schema_breaks() {
         available: 0,
         objects: vec![],
     });
-    // {0: 5, ...}: the limit follows the map head and key 0.
-    assert_eq!(reason[..3], [0xa4, 0x00, 0x05]);
+    // {0: 4, ...}: the limit follows the map head and key 0.
+    assert_eq!(reason[..3], [0xa4, 0x00, 0x04]);
     reason[2] = 0x17;
     assert_eq!(
         cbor::decode::<Reason>(&reason),

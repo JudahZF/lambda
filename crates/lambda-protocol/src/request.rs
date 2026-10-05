@@ -50,6 +50,10 @@ pub struct Subscribe {
     /// Key 2: true for telemetry.
     #[n(2)]
     pub telemetry: bool,
+    /// Key 3: true for the MIDI messages that the engine's inputs receive,
+    /// for MIDI learn.
+    #[n(3)]
+    pub midi: bool,
 }
 
 /// Structural edits that commit together or not at all. CDDL

@@ -17,7 +17,8 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use lambda_model::{
-    BusProfile, Change, Edit, FxKind, InsertCount, MidiPattern, ModelError, ObjectRef, Scene, Show,
+    BusProfile, Change, DirectTap, Edit, FxKind, InsertCount, MidiPattern, ModelError, ObjectRef,
+    Scene, Show,
 };
 use lambda_protocol::{
     Accepted, Backend, BackendKind, Budget, BudgetBasis, Capabilities, ClientHello, ClientMessage,
@@ -204,6 +205,7 @@ impl FakeLink {
                 basis: BudgetBasis::Estimate,
                 load,
             },
+            direct_taps: DirectTap::ALL.to_vec(),
         }
     }
 }

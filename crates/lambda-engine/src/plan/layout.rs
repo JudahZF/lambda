@@ -345,6 +345,8 @@ fn patch(
                     (Some(i), strips[i].width)
                 }
                 OutputSource::Cue => (None, Width::Stereo),
+                // ENGINE AGENT: lay out channel direct outputs.
+                OutputSource::Direct { .. } => return None,
             };
             let first = usize::from(patch.output.0);
             let channels = width.channels().min(io_outputs.saturating_sub(first));

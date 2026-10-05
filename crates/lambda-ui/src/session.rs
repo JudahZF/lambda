@@ -151,6 +151,7 @@ impl Session {
             state,
             meters: meters.clone(),
             telemetry: true,
+            midi: false,
         };
         if self.request(Request::Subscribe(subscribe)).is_ok() {
             self.metered = Some(meters);
