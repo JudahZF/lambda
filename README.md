@@ -62,7 +62,7 @@ Dependencies outside this repository:
 ## Build and test
 
 Build only inside the Nix dev shell. It pins Rust 1.95 and provides JACK,
-`jackd`, ALSA, pkg-config and the GUI libraries.
+`jackd`, `pw-jack`, ALSA, pkg-config and the GUI libraries.
 
 ```sh
 nix develop -c cargo build --workspace
@@ -98,6 +98,36 @@ The desktop app, with its local engine:
 nix develop -c cargo run -p lambda
 nix develop -c cargo run -p lambda -- --remote HOST[:PORT]
 ```
+
+### Audio on Linux
+
+On Linux, Lambda's audio device is a JACK server. Most desktops run
+PipeWire, not `jackd`. Start Lambda under `pw-jack` to use PipeWire's JACK
+library:
+
+```sh
+nix develop -c pw-jack cargo run -p lambda
+```
+
+Without a JACK server, the engine starts and reports "no JACK server is
+running". If the server stops later, the engine waits and reconnects when
+the server returns.
+
+The server owns the rate and the block size. Lambda runs at the server's
+rate if it is 48 or 96 kHz, and at its block size from 1 to 1024 frames. A
+show that is not empty must have the server's rate. Lambda connects its
+inputs and outputs to the server's physical ports in order. A device with
+no physical ports, such as PipeWire's "Dummy Output", gives no channels.
+
+PipeWire often runs a block of 1024 frames (21 ms at 48 kHz). For lower
+latency, set a smaller block for the whole desktop, and reset it after:
+
+```sh
+pw-metadata -n settings 0 clock.force-quantum 128
+pw-metadata -n settings 0 clock.force-quantum 0
+```
+
+### Headless engine
 
 The headless engine:
 
@@ -176,6 +206,21 @@ Verified by tests on Linux (x86_64):
 - All 128 Tunnel inputs and outputs in a simulated system at 96 kHz, at
   the declared latency, with receive counters in telemetry.
 - The UI draws every screen and overlay without a window.
+
+Checked by hand on Linux on 11 October 2026, with a private PipeWire 1.6.9
+daemon and virtual devices (no audio hardware):
+
+- Through `pw-jack`, the headless engine connects to the physical ports and
+  passes a 1 kHz sine from input 1 to output 1 at unity gain (−12.04 dBFS in
+  and out), at 48 kHz with 256- and 64-frame blocks. A 2.5-second recording
+  at 64 frames has no dropouts.
+- The desktop app opens on Wayland, runs its local engine at 3 % of the DSP
+  budget with no misses or underruns, and meters the signal.
+- With `jackd`, the engine survives a server stop during first-start
+  calibration and while audio runs, and reconnects when the server returns.
+  Before the `quanta-audio-io` fix of 11 October, a stop during calibration
+  crashed the engine.
+- Ctrl-C stops the headless engine with exit code 0.
 
 macOS: from Linux, `cargo check --target aarch64-apple-darwin` passes for
 `lambda-dsp`, `lambda-model`, `lambda-protocol`, `lambda-engine`, `lambda-ui`

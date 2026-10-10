@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use lambda_host::audio::ClockError;
 use lambda_host::server::{Server, ServerConfig};
 use lambda_host::{Calibration, DataDir, Host, HostConfig, Paths, Settings};
 use lambda_host::{ClockStatus, CostSource, HostError, InputStatus};
@@ -38,7 +39,7 @@ fn run(command: cli::Command) -> Result<()> {
         cli::Command::Serve(options) => serve(options)?,
         cli::Command::Calibrate(data) => calibrate(data)?,
         cli::Command::Devices => {
-            let devices = quanta_audio_io::enumerate_devices()?;
+            let devices = quanta_audio_io::enumerate_devices().map_err(ClockError::from)?;
             if devices.is_empty() {
                 println!("No audio devices found.");
             }

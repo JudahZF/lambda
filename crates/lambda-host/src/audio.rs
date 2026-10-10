@@ -134,9 +134,17 @@ pub enum ClockError {
     /// The device block size is outside `1..=MAX_BLOCK_FRAMES`.
     #[error("the device block size is {0} frames; Lambda runs 1 to 1024")]
     UnsupportedBlock(u32),
+    /// No JACK server runs (Linux).
+    #[error(
+        "no JACK server is running: start one, or on a PipeWire desktop start Lambda with pw-jack"
+    )]
+    NoServer,
+    /// The JACK server stopped. The host opens a new clock when it returns.
+    #[error("the JACK server stopped; audio resumes when it returns")]
+    ServerStopped,
     /// The device layer failed.
     #[error(transparent)]
-    Device(#[from] quanta_audio_io::Error),
+    Device(quanta_audio_io::Error),
     /// Tunnel needs explicit network interfaces in the settings.
     #[error("Tunnel needs --tunnel-interface IPv4[/PREFIX] in the host settings")]
     TunnelUnavailable,
@@ -172,6 +180,18 @@ pub trait Clock: Send {
 
     /// Reads the counters. Control thread, about once a second.
     fn counters(&self) -> ClockCounters;
+}
+
+impl From<quanta_audio_io::Error> for ClockError {
+    fn from(error: quanta_audio_io::Error) -> Self {
+        match error {
+            quanta_audio_io::Error::ServerUnavailable => Self::NoServer,
+            quanta_audio_io::Error::StreamFailed(FailureReason::ServerShutdown) => {
+                Self::ServerStopped
+            }
+            error => Self::Device(error),
+        }
+    }
 }
 
 /// A local device stream as the engine's clock.

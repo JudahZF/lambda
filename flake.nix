@@ -63,6 +63,7 @@
                 [
                   pkgs.alsa-lib # MIDI (midir)
                   pkgs.jack2 # JACK library, and jackd for dummy-driver tests
+                  pkgs.pipewire.jack # pw-jack: run on a PipeWire desktop through its JACK library
                 ]
                 ++ guiLibs
               );
