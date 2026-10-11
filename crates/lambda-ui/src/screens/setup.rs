@@ -1,0 +1,796 @@
+//! Setup: engine status and capabilities, the running show and the show
+//! library, the clock source, the MIDI map and the OSC settings.
+//!
+//! The show name, the clock source, the MIDI map and OSC are part of the
+//! show, so each change is a transaction. A new clock source restarts the
+//! engine, so it needs a confirmation. The show library uses show
+//! requests: list, save and load. MIDI learn binds the next MIDI message
+//! that the engine's inputs receive; the host report says if they run.
+
+use std::num::NonZeroU16;
+
+use egui::{Rect, Sense, Ui, Vec2};
+use lambda_model::{
+    BusParam, ChannelParam, ClockSource, Edit, MidiAction, MidiMessage, MidiPattern, OscSettings,
+    ParamRef, Show, ShowId, Strip, StripRef,
+};
+use lambda_protocol::{
+    BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, InputReport, RequestId, Response,
+    ShowEntry, ShowRequest,
+};
+
+use crate::app::{Armed, Command, Cx};
+use crate::edits::{MessageKind, MidiControl, NewBinding, bind};
+use crate::screens::notice::object_name;
+use crate::screens::patch::backend_kind;
+use crate::theme::widgets::{
+    action, cell, list_row, note, number, section, text, text_field, toggle, two_step,
+};
+use crate::theme::{LINE, Role, Token, space};
+
+/// The width of the engine and clock columns.
+const COLUMN: f32 = 320.0;
+/// The width of a label in a status row.
+const LABEL: f32 = 128.0;
+/// The width of a load bar.
+const BAR: f32 = 96.0;
+/// A load at or above this share of its budget shows as a warning.
+const WARN_LOAD: f64 = 0.85;
+
+/// The state of the Setup screen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetupView {
+    /// The new MIDI binding.
+    pub binding: NewBinding,
+    /// True while MIDI learn waits for a message.
+    pub learning: bool,
+    /// The OSC port draft, while it differs from the show.
+    pub osc_port: Option<u16>,
+    /// The clock source that the operator picked, until they switch to it
+    /// or cancel.
+    pub clock: Option<ClockSource>,
+    /// The name draft while the operator renames the show.
+    pub show_name: Option<String>,
+    /// The engine's show library.
+    pub library: ShowLibrary,
+}
+
+impl SetupView {
+    /// Forgets what belongs to the engine of the old link: learn, drafts
+    /// and the show library. The binding form stays.
+    pub fn forget_engine(&mut self) {
+        // A link can give MIDI messages that came before it was in use.
+        self.learning = false;
+        self.clock = None;
+        self.show_name = None;
+        self.library = ShowLibrary::default();
+    }
+}
+
+/// What a show request of the library asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    List,
+    Save,
+    Load,
+}
+
+/// The engine's stored shows, as the last list gave them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShowLibrary {
+    /// The stored shows. `None` until a list comes, and after a save or a
+    /// load, so the screen asks again.
+    entries: Option<Vec<ShowEntry>>,
+    /// The show request that waits for its answer.
+    waiting: Option<(RequestId, Asked)>,
+    /// The selected stored show.
+    selected: Option<ShowId>,
+}
+
+impl ShowLibrary {
+    /// The show request that waits for its answer.
+    pub fn waiting(&self) -> Option<RequestId> {
+        self.waiting.map(|(id, _)| id)
+    }
+
+    /// Records a show request that went to the engine as `id`.
+    pub fn sent(&mut self, id: RequestId, request: &ShowRequest) {
+        let asked = match request {
+            ShowRequest::List => Asked::List,
+            ShowRequest::Save => Asked::Save,
+            ShowRequest::Load(_) => Asked::Load,
+            ShowRequest::Upload(_) | ShowRequest::Download { .. } => return,
+        };
+        self.waiting = Some((id, asked));
+    }
+
+    /// Takes the answer to the waiting request; `None` when no answer will
+    /// come because the link closed. A failure is the mirror's notice; a
+    /// failed list leaves the library empty, so the screen does not ask
+    /// again at once.
+    pub fn answered(&mut self, answer: Option<&Response>) {
+        let Some((_, asked)) = self.waiting.take() else {
+            return;
+        };
+        self.entries = match (asked, answer) {
+            (Asked::List, Some(Response::ShowList(entries))) => Some(entries.clone()),
+            (Asked::List, Some(_)) => Some(Vec::new()),
+            _ => None,
+        };
+    }
+}
+
+/// Draws the Setup screen.
+pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let Some(show) = cx.mirror.show() else {
+        text(ui, "No show yet.", Role::Body, Token::Dim);
+        return;
+    };
+    learn(cx, show);
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.add_space(space::S16);
+                ui.spacing_mut().item_spacing.x = space::S24;
+                ui.vertical(|ui| {
+                    ui.set_width(COLUMN);
+                    engine(ui, cx, show);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(COLUMN);
+                    running_show(ui, cx, show);
+                    library(ui, cx, show);
+                    clock(ui, cx, show);
+                    osc(ui, cx, show);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width((ui.available_width() - space::S16).max(COLUMN));
+                    midi_map(ui, cx, show);
+                    new_binding(ui, cx, show);
+                });
+            });
+            ui.add_space(space::S24);
+        });
+}
+
+/// Binds the MIDI message that came while learn waits.
+fn learn(cx: &mut Cx<'_>, show: &Show) {
+    let setup = &mut cx.view.setup;
+    let Some(pattern) = cx.midi.filter(|_| setup.learning) else {
+        return;
+    };
+    setup.binding.learn(pattern);
+    setup.learning = false;
+    if let Some(control) = setup.binding.control {
+        cx.transact(vec![bind(show, pattern, control)]);
+    }
+}
+
+/// A status row: a dim label and a value.
+fn status(ui: &mut Ui, label: &str, value: &str, token: Token) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        cell(ui, label, LABEL, Role::Body, Token::Dim);
+        cell(ui, value, COLUMN - LABEL - space::S8, Role::Body, token);
+    });
+}
+
+/// A status row with a load bar: `share` of the budget, then the reading.
+fn load(ui: &mut Ui, label: &str, share: f64, value: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        cell(ui, label, LABEL, Role::Body, Token::Dim);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(BAR, LINE), Sense::hover());
+        let track = Rect::from_center_size(rect.center(), Vec2::new(BAR, 6.0));
+        let warn = share >= WARN_LOAD;
+        #[allow(clippy::cast_possible_truncation, reason = "a share of 0 to 1")]
+        let filled = track.width() * share.clamp(0.0, 1.0) as f32;
+        let painter = ui.painter();
+        painter.rect_filled(track, 0.0, Token::SegmentOff.color());
+        painter.rect_filled(
+            Rect::from_min_size(track.min, Vec2::new(filled, track.height())),
+            0.0,
+            if warn { Token::Warn } else { Token::Text }.color(),
+        );
+        let token = if warn { Token::Warn } else { Token::Text };
+        cell(
+            ui,
+            value,
+            COLUMN - LABEL - BAR - space::S16,
+            Role::Body,
+            token,
+        );
+    });
+}
+
+/// Microseconds from nanoseconds, as text.
+fn micros(ns: u32) -> String {
+    format!("{:.0} µs", f64::from(ns) / 1_000.0)
+}
+
+/// The engine status: capabilities, admitted load, telemetry, backends.
+fn engine(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
+    section(ui, "Engine");
+    let Some(caps) = cx.mirror.capabilities() else {
+        text(ui, "No capabilities yet.", Role::Body, Token::Dim);
+        return;
+    };
+    let hz = show.rate.hz();
+    let ms = |samples: u32| f64::from(samples) * 1_000.0 / f64::from(hz);
+    let kind = match caps.kind {
+        EngineKind::Pc => "PC engine",
+        EngineKind::Qubit => "Qubit",
+    };
+    status(ui, "Kind", kind, Token::Text);
+    let rates: Vec<String> = caps
+        .rates
+        .iter()
+        .map(|rate| format!("{}", rate.hz() / 1_000))
+        .collect();
+    status(
+        ui,
+        "Rates",
+        &format!("{} kHz", rates.join(", ")),
+        Token::Text,
+    );
+    let block = u32::from(caps.block_frames);
+    status(
+        ui,
+        "Block",
+        &format!("{block} frames, {:.2} ms", ms(block)),
+        Token::Text,
+    );
+    status(
+        ui,
+        "Latency",
+        &format!("{} samples, {:.2} ms", caps.latency, ms(caps.latency)),
+        Token::Text,
+    );
+    status(ui, "Workers", &caps.workers.to_string(), Token::Text);
+    let basis = match caps.budget.basis {
+        BudgetBasis::Estimate => ("Estimated costs", Token::Warn),
+        BudgetBasis::Measured => ("Measured on this machine", Token::Text),
+    };
+    status(ui, "Costs", basis.0, basis.1);
+    if let Some(admitted) = cx.mirror.load().filter(|load| load.budget_ns > 0) {
+        let share = f64::from(admitted.used_ns) / f64::from(admitted.budget_ns);
+        load(
+            ui,
+            "Admitted",
+            share,
+            &format!("{:.0}% of budget", share * 100.0),
+        );
+    }
+    telemetry(ui, cx, caps, ms(block));
+    section(ui, "Backends");
+    if caps.backends.is_empty() {
+        text(ui, "None reported.", Role::Body, Token::Dim);
+    }
+    for backend in &caps.backends {
+        status(
+            ui,
+            backend_kind(backend.kind),
+            &format!(
+                "{}, {} in, {} out",
+                backend.name, backend.inputs, backend.outputs
+            ),
+            Token::Text,
+        );
+    }
+}
+
+/// DSP time per block and per worker, deadline misses, underruns and the
+/// Tunnel counters, from the latest telemetry.
+fn telemetry(ui: &mut Ui, cx: &Cx<'_>, caps: &Capabilities, block_ms: f64) {
+    section(ui, "DSP time");
+    let Some(telemetry) = cx.mirror.telemetry() else {
+        text(ui, "No telemetry yet.", Role::Body, Token::Dim);
+        return;
+    };
+    let period_ns = block_ms * 1_000_000.0;
+    let row = |ui: &mut Ui, label: &str, time: DspTime| {
+        let share = f64::from(time.max_ns) / period_ns;
+        let value = format!("{} avg, {} max", micros(time.mean_ns), micros(time.max_ns));
+        load(ui, label, share, &value);
+    };
+    row(ui, "Per block", telemetry.block);
+    for (index, worker) in telemetry.workers.iter().enumerate() {
+        row(ui, &format!("Worker {}", index + 1), *worker);
+    }
+    if telemetry.workers.len() != usize::from(caps.workers) {
+        text(
+            ui,
+            "Telemetry does not cover every worker.",
+            Role::Body,
+            Token::Dim,
+        );
+    }
+    let count = |n: u64| if n > 0 { Token::Warn } else { Token::Text };
+    let misses = telemetry.deadline_misses;
+    status(ui, "Deadline misses", &misses.to_string(), count(misses));
+    let underruns = telemetry.underruns;
+    status(ui, "Underruns", &underruns.to_string(), count(underruns));
+    if let Some(tunnel) = telemetry.tunnel {
+        status(
+            ui,
+            "Tunnel late",
+            &tunnel.late.to_string(),
+            count(tunnel.late),
+        );
+        status(
+            ui,
+            "Tunnel lost",
+            &tunnel.lost.to_string(),
+            count(tunnel.lost),
+        );
+    }
+}
+
+/// The running show: its name, Rename and Save to the library.
+fn running_show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "Show");
+    let online = cx.online;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        if let Some(draft) = &mut cx.view.setup.show_name {
+            let field = text_field(ui, draft, "Show name", COLUMN - 120.0);
+            let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if action(ui, "Done", online, false).clicked() || enter {
+                let name = draft.trim().to_owned();
+                cx.view.setup.show_name = None;
+                if !name.is_empty() && name != show.name {
+                    cx.transact(vec![Edit::RenameShow(name)]);
+                }
+            } else if action(ui, "Cancel", true, false).clicked() {
+                cx.view.setup.show_name = None;
+            }
+        } else {
+            cell(ui, &show.name, COLUMN - 136.0, Role::Title, Token::Text);
+            if action(ui, "Rename", online, false).clicked() {
+                cx.view.setup.show_name = Some(show.name.clone());
+            }
+            if action(ui, "Save", online, false)
+                .on_hover_text("Store the running show in the engine's show library")
+                .clicked()
+            {
+                cx.commands.push(Command::Show(ShowRequest::Save));
+            }
+        }
+    });
+    ui.add_space(space::S4);
+    note(
+        ui,
+        "The engine keeps the running show on its own. Save stores a copy in the library.",
+        Token::Dim,
+    );
+}
+
+/// The show library: the stored shows, Load with a confirmation, and
+/// Refresh. Asks for the list when it has none.
+fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "Show library");
+    let online = cx.online;
+    let library = &mut cx.view.setup.library;
+    if online && library.entries.is_none() && library.waiting.is_none() {
+        cx.commands.push(Command::Show(ShowRequest::List));
+    }
+    let library = &mut cx.view.setup.library;
+    let Some(entries) = &library.entries else {
+        let message = if online {
+            "Reading the library."
+        } else {
+            "No engine."
+        };
+        text(ui, message, Role::Body, Token::Dim);
+        return;
+    };
+    if entries.is_empty() {
+        text(ui, "No stored shows.", Role::Body, Token::Dim);
+    }
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for entry in entries {
+        let detail = if entry.id == show.id { "running" } else { "" };
+        let current = library.selected == Some(entry.id);
+        if list_row(ui, &entry.name, detail, current, true).clicked() {
+            library.selected = Some(entry.id);
+        }
+    }
+    let selected = library
+        .selected
+        .filter(|id| entries.iter().any(|entry| entry.id == *id));
+    ui.add_space(space::S8);
+    ui.spacing_mut().item_spacing.y = space::S4;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        if let Some(id) = selected {
+            let load = Armed::LoadShow(id);
+            if two_step(ui, &mut cx.view.armed, load, "Load", "Confirm load", online) {
+                cx.commands.push(Command::Show(ShowRequest::Load(id)));
+            }
+        } else {
+            action(ui, "Load", false, false);
+        }
+        if action(ui, "Refresh", online, false).clicked() {
+            cx.view.setup.library.entries = None;
+        }
+    });
+    if selected.is_some_and(|id| cx.view.armed == Some(Armed::LoadShow(id))) {
+        note(
+            ui,
+            "Load replaces the running show, with its scenes and patch. \
+             Save first to keep it. Esc cancels.",
+            Token::Warn,
+        );
+    }
+}
+
+/// The clock source: a local device by name, or Tunnel.
+fn clock(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "Clock source");
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut choices: Vec<(ClockSource, String, String)> = cx
+        .mirror
+        .capabilities()
+        .map(|caps| {
+            caps.backends
+                .iter()
+                .filter(|backend| backend.kind != BackendKind::Tunnel)
+                .map(|backend| {
+                    let detail = format!(
+                        "{}, {} in, {} out",
+                        backend_kind(backend.kind),
+                        backend.inputs,
+                        backend.outputs
+                    );
+                    (
+                        ClockSource::Local(backend.name.clone()),
+                        backend.name.clone(),
+                        detail,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let ClockSource::Local(name) = &show.clock
+        && !choices.iter().any(|(source, ..)| *source == show.clock)
+    {
+        choices.push((show.clock.clone(), name.clone(), "not found".to_owned()));
+    }
+    choices.push((
+        ClockSource::Tunnel,
+        "Tunnel".to_owned(),
+        "network clock".to_owned(),
+    ));
+    let mut picked = None;
+    for (source, label, detail) in choices {
+        let current = show.clock == source;
+        if list_row(ui, &label, &detail, current, cx.online).clicked() {
+            cx.view.setup.clock = (!current).then(|| source.clone());
+        }
+        if cx.view.setup.clock.as_ref() == Some(&source) {
+            picked = Some((source, label));
+        }
+    }
+    ui.add_space(space::S8);
+    ui.spacing_mut().item_spacing.y = space::S4;
+    if let Some((source, label)) = picked {
+        note(
+            ui,
+            &format!("Switch the clock to {label}? Audio stops while the engine restarts."),
+            Token::Warn,
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
+            if action(ui, "Switch", cx.online, true).clicked() {
+                cx.transact(vec![Edit::SetClock(source)]);
+                cx.view.setup.clock = None;
+            }
+            if action(ui, "Cancel", true, false).clicked() {
+                cx.view.setup.clock = None;
+            }
+        });
+        ui.add_space(space::S4);
+    }
+    note(
+        ui,
+        "One clock domain per show: the other backend is not available in this show.",
+        Token::Dim,
+    );
+}
+
+/// The OSC settings: listen on or off, and the UDP port.
+fn osc(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "OSC");
+    let settings = show.osc;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        cell(ui, "Listen", LABEL, Role::Body, Token::Dim);
+        let label = if settings.enabled { "On" } else { "Off" };
+        if toggle(
+            ui,
+            label,
+            cx.online,
+            settings.enabled,
+            Token::Text,
+            Some(48.0),
+        )
+        .clicked()
+        {
+            cx.transact(vec![Edit::SetOsc(OscSettings {
+                enabled: !settings.enabled,
+                ..settings
+            })]);
+        }
+    });
+    ui.add_space(space::S4);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        cell(ui, "UDP port", LABEL, Role::Body, Token::Dim);
+        let mut port = cx.view.setup.osc_port.unwrap_or(settings.port.get());
+        number(ui, &mut port, 1..=u16::MAX, 64.0);
+        cx.view.setup.osc_port = (port != settings.port.get()).then_some(port);
+        if let Some(port) = cx.view.setup.osc_port.and_then(NonZeroU16::new)
+            && action(ui, "Apply", cx.online, false).clicked()
+        {
+            cx.transact(vec![Edit::SetOsc(OscSettings { port, ..settings })]);
+            cx.view.setup.osc_port = None;
+        }
+    });
+}
+
+/// A MIDI pattern as operators read it: `Ch 1  CC 7`.
+pub fn pattern_text(pattern: MidiPattern) -> String {
+    let (kind, number) = match pattern.message {
+        MidiMessage::ControlChange(n) => ("CC", n),
+        MidiMessage::Note(n) => ("Note", n),
+        MidiMessage::ProgramChange(n) => ("PC", n),
+    };
+    format!("Ch {}  {kind} {}", pattern.channel.get() + 1, number.get())
+}
+
+/// What a MIDI action does, in words: `Kick fader`, `Recall 3 Verse`.
+pub fn action_text(show: &Show, action: &MidiAction) -> String {
+    let strip = |strip: StripRef| object_name(Some(show), &[], strip.into());
+    match *action {
+        MidiAction::SetParam { target, .. } => {
+            let what = match target {
+                ParamRef::Channel(_, ChannelParam::Fader) | ParamRef::Bus(_, BusParam::Fader) => {
+                    "fader"
+                }
+                ParamRef::Channel(_, ChannelParam::Pan) | ParamRef::Bus(_, BusParam::Pan) => "pan",
+                _ => "parameter",
+            };
+            match (target, show.owner(&target)) {
+                (ParamRef::CueLevel, _) => "Cue level".to_owned(),
+                (_, Some(owner)) => format!("{} {what}", strip(owner)),
+                (_, None) => "A removed parameter".to_owned(),
+            }
+        }
+        MidiAction::ToggleMute(target) => format!("{} mute", strip(target)),
+        MidiAction::RecallScene(id) => show.scene(id).map_or_else(
+            |_| "Recall a removed scene".to_owned(),
+            |scene| format!("Recall {} {}", scene.number, scene.name),
+        ),
+    }
+}
+
+/// The MIDI map: one row per binding, in match order.
+fn midi_map(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "MIDI map");
+    if show.midi.0.is_empty() {
+        text(ui, "No bindings.", Role::Body, Token::Dim);
+    }
+    for binding in &show.midi.0 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
+            cell(
+                ui,
+                &pattern_text(binding.pattern),
+                120.0,
+                Role::Body,
+                Token::Text,
+            );
+            cell(
+                ui,
+                &action_text(show, &binding.action),
+                240.0,
+                Role::Body,
+                Token::Text,
+            );
+            if action(ui, "Remove", cx.online, false).clicked() {
+                let mut map = show.midi.clone();
+                map.0.retain(|other| other != binding);
+                cx.transact(vec![Edit::SetMidiMap(map)]);
+            }
+        });
+        ui.add_space(space::S4);
+    }
+}
+
+/// The kind of a control, for the control toggles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlKind {
+    Fader,
+    Pan,
+    Mute,
+    Scene,
+    CueLevel,
+}
+
+impl ControlKind {
+    const ALL: [(Self, &'static str); 5] = [
+        (Self::Fader, "Fader"),
+        (Self::Pan, "Pan"),
+        (Self::Mute, "Mute"),
+        (Self::Scene, "Scene"),
+        (Self::CueLevel, "Cue level"),
+    ];
+
+    const fn of(control: MidiControl) -> Self {
+        match control {
+            MidiControl::Fader(_) => Self::Fader,
+            MidiControl::Pan(_) => Self::Pan,
+            MidiControl::Mute(_) => Self::Mute,
+            MidiControl::Scene(_) => Self::Scene,
+            MidiControl::CueLevel => Self::CueLevel,
+        }
+    }
+
+    /// The control of this kind on `strip`, or on the first scene.
+    fn control(self, show: &Show, strip: Option<StripRef>) -> Option<MidiControl> {
+        let strip = strip.or_else(|| show.strips().next().map(Strip::strip_ref));
+        match self {
+            Self::Fader => strip.map(MidiControl::Fader),
+            Self::Pan => strip.map(MidiControl::Pan),
+            Self::Mute => strip.map(MidiControl::Mute),
+            Self::Scene => show
+                .scenes
+                .first()
+                .map(|scene| MidiControl::Scene(scene.id)),
+            Self::CueLevel => Some(MidiControl::CueLevel),
+        }
+    }
+}
+
+/// The strip of a strip control.
+const fn control_strip(control: Option<MidiControl>) -> Option<StripRef> {
+    match control {
+        Some(MidiControl::Fader(strip) | MidiControl::Pan(strip) | MidiControl::Mute(strip)) => {
+            Some(strip)
+        }
+        _ => None,
+    }
+}
+
+/// The form for a new binding: the control, then the message by hand or
+/// by MIDI learn.
+fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "New binding");
+    let form = &mut cx.view.setup.binding;
+    let strip = control_strip(form.control);
+    let kind = form.control.map(ControlKind::of);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
+        for (choice, label) in ControlKind::ALL {
+            if toggle(ui, label, true, kind == Some(choice), Token::Text, None).clicked() {
+                form.control = choice.control(show, strip);
+            }
+        }
+    });
+    ui.add_space(space::S8);
+    egui::ScrollArea::vertical()
+        .id_salt("midi-targets")
+        .max_height(LINE * 8.0)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            match form.control {
+                Some(MidiControl::Fader(_) | MidiControl::Pan(_) | MidiControl::Mute(_)) => {
+                    let Some(kind) = kind else { return };
+                    for target in show.strips() {
+                        let target = target.strip_ref();
+                        let name = object_name(Some(show), &[], target.into());
+                        if list_row(ui, &name, "", strip == Some(target), true).clicked() {
+                            form.control = kind.control(show, Some(target));
+                        }
+                    }
+                }
+                Some(MidiControl::Scene(current)) => {
+                    for scene in &show.scenes {
+                        let label = format!("{:>3}  {}", scene.number, scene.name);
+                        if list_row(ui, &label, "", current == scene.id, true).clicked() {
+                            form.control = Some(MidiControl::Scene(scene.id));
+                        }
+                    }
+                }
+                Some(MidiControl::CueLevel) => {}
+                None => text(
+                    ui,
+                    "Pick what the binding controls.",
+                    Role::Body,
+                    Token::Dim,
+                ),
+            }
+        });
+    ui.add_space(space::S8);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S4;
+        text(ui, "Ch", Role::Body, Token::Dim);
+        number(ui, &mut form.channel, 1..=16, 40.0);
+        ui.add_space(space::S8);
+        for (choice, label) in [
+            (MessageKind::ControlChange, "CC"),
+            (MessageKind::Note, "Note"),
+            (MessageKind::ProgramChange, "PC"),
+        ] {
+            if toggle(ui, label, true, form.kind == choice, Token::Text, None).clicked() {
+                form.kind = choice;
+            }
+        }
+        ui.add_space(space::S8);
+        number(ui, &mut form.number, 0..=127, 48.0);
+    });
+    ui.add_space(space::S8);
+    let pattern = form.pattern();
+    let control = form.control;
+    learn_and_add(ui, cx, show, pattern, control);
+}
+
+/// Learn, Add binding, and a hint that says what Learn can hear.
+fn learn_and_add(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    pattern: Option<MidiPattern>,
+    control: Option<MidiControl>,
+) {
+    let online = cx.online;
+    let midi = cx.mirror.host().map(|(report, _)| &report.midi);
+    // With no MIDI input set, no message can come.
+    let can_learn = online && midi != Some(&InputReport::Off);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        let learning = cx.view.setup.learning;
+        let label = if learning { "Listening" } else { "Learn" };
+        if toggle(
+            ui,
+            label,
+            can_learn || learning,
+            learning,
+            Token::Warn,
+            None,
+        )
+        .on_hover_text("Bind the next MIDI message that the engine receives")
+        .clicked()
+        {
+            cx.view.setup.learning = !learning && can_learn;
+        }
+        let ready = online && control.is_some() && pattern.is_some();
+        if action(ui, "Add binding", ready, false).clicked()
+            && let (Some(pattern), Some(control)) = (pattern, control)
+        {
+            cx.transact(vec![bind(show, pattern, control)]);
+        }
+    });
+    ui.add_space(space::S4);
+    // A failed input can be one of several: the others still feed Learn.
+    if let Some(InputReport::Failed(reason)) = midi {
+        note(
+            ui,
+            &format!(
+                "An engine MIDI input failed: {reason}. Learn hears only the inputs that run."
+            ),
+            Token::Warn,
+        );
+    }
+    let hint = match (midi, cx.view.setup.learning, control) {
+        (Some(InputReport::Off), ..) => {
+            "The engine has no MIDI input set, so Learn hears nothing. \
+             Enter the message by hand."
+        }
+        (_, true, None) => "Move a control. Pick what it controls, then Add binding.",
+        (_, true, Some(_)) => "Move a control on the MIDI device to bind it.",
+        (_, false, _) => "Learn binds the next MIDI message, or enter it by hand.",
+    };
+    note(ui, hint, Token::Dim);
+}

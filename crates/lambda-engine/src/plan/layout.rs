@@ -1,0 +1,641 @@
+//! The plan layout: the structure of a plan, without DSP state.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use lambda_dsp::{FxKind, ParamId, SampleRate, Width};
+use lambda_model::{
+    BusId, BusParam, ChannelParam, CueSource, DirectTap, FxId, OutputSource, ParamRef, ParamValue,
+    SendParam, Show, SourceSide, StripRef,
+};
+
+use crate::cost::{Op, OpCount, TaskCost};
+
+use super::{BATCH_CHANNELS, OUTPUT_BATCH, ParamSlot, PlanConfig};
+
+/// The structure of a plan for one show: which task runs what, in which
+/// layer, and what each task costs.
+///
+/// Made on the control thread. It allocates its tables but no DSP state,
+/// so the control thread can lay out a transaction, ask admission, and
+/// drop the layout if the transaction does not fit.
+#[derive(Debug)]
+pub struct Layout {
+    config: PlanConfig,
+    costs: Vec<Vec<TaskCost>>,
+    latency: u32,
+    /// The channel count. Strips `0..channels` are channels.
+    pub(super) channels: usize,
+    /// Every strip: the channels, then the buses, in show order. The
+    /// position is the strip index (also for meters).
+    pub(super) strips: Vec<StripPlan>,
+    /// Every placed FX instance, by strip, then in insert order.
+    pub(super) fx: Vec<FxPlan>,
+    /// Every bus source, by bus, then in source order.
+    pub(super) sources: Vec<SourcePlan>,
+    /// The output patch.
+    pub(super) outputs: Vec<OutputPlan>,
+    /// The strip index of the cue bus idle source, if it is a bus.
+    pub(super) cue_idle: Option<usize>,
+    /// The job of each task, by layer then task index.
+    pub(super) layers: Vec<Vec<Job>>,
+    /// The parameter slot index.
+    pub(super) slots: HashMap<ParamRef, ParamSlot>,
+    /// The target of each slot, in slot order.
+    pub(super) targets: Vec<Target>,
+    /// The show value of each slot, in slot order.
+    pub(super) values: Vec<ParamValue>,
+}
+
+/// One channel or bus of a layout.
+#[derive(Debug)]
+pub(super) struct StripPlan {
+    pub(super) strip: StripRef,
+    pub(super) width: Width,
+    /// The FX instances of the strip in [`Layout::fx`], in insert order.
+    pub(super) inserts: Range<usize>,
+    /// The sources of a bus in [`Layout::sources`]. Empty for a channel.
+    pub(super) sources: Range<usize>,
+    /// The first input channel of source A and source B of a channel. `None`
+    /// if the side is not patched or does not fit in the I/O.
+    pub(super) inputs: [Option<usize>; 2],
+    /// The latency from the I/O input to the taps of the strip, in frames.
+    pub(super) latency: u32,
+    /// The compensation delay of the strip's path into the cue bus (solo,
+    /// or idle source), in frames. Zero when no output plays the cue bus.
+    pub(super) cue_delay: u32,
+    /// Keep the pre-insert signal only when an output needs it.
+    pub(super) pre_insert: bool,
+}
+
+/// One FX instance of a layout.
+#[derive(Debug)]
+pub(super) struct FxPlan {
+    pub(super) id: FxId,
+    pub(super) kind: FxKind,
+    pub(super) active: bool,
+    pub(super) width: Width,
+}
+
+/// One source of a bus: a strip that has a send to the bus.
+#[derive(Debug)]
+pub(super) struct SourcePlan {
+    /// The strip index of the sending strip.
+    pub(super) from: usize,
+    /// The receiving bus.
+    pub(super) bus: BusId,
+    /// The compensation delay, in frames, so that all sources of the bus
+    /// arrive aligned.
+    pub(super) delay: u32,
+}
+
+/// One output patch entry, clipped to the I/O outputs.
+#[derive(Debug)]
+pub(super) struct OutputPlan {
+    /// The signal of this output.
+    pub(super) source: OutputSignal,
+    /// The stable source identity for state carry-over.
+    pub(super) origin: OutputSource,
+    /// The output compensation delay. A cue output uses zero: the cue bus
+    /// compensates each of its sources.
+    pub(super) delay: u32,
+    /// The first output channel.
+    pub(super) first: usize,
+    /// The output channels that the entry writes.
+    pub(super) channels: usize,
+}
+
+/// The compiled source of an output patch entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutputSignal {
+    Bus(usize),
+    Cue,
+    Direct { channel: usize, tap: DirectTap },
+}
+
+impl OutputSignal {
+    fn latency(self, strips: &[StripPlan]) -> u32 {
+        match self {
+            Self::Cue
+            | Self::Direct {
+                tap: DirectTap::PreInsert,
+                ..
+            } => 0,
+            Self::Bus(strip) | Self::Direct { channel: strip, .. } => strips[strip].latency,
+        }
+    }
+}
+
+/// What one task does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Job {
+    /// The channels with these strip indices.
+    Channels(Range<usize>),
+    /// The bus with this strip index.
+    Bus(usize),
+    /// The cue bus.
+    Cue,
+    /// The output patch entries with these indices that are not cue entries.
+    Outputs(Range<usize>),
+}
+
+/// What a parameter slot controls. Indices are strip, FX or source indices
+/// of the layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Target {
+    Source(usize),
+    Trim(usize),
+    /// Strip index and side (0 left or mono, 1 right).
+    Invert(usize, usize),
+    Align(usize),
+    Mute(usize),
+    Fader(usize),
+    Pan(usize),
+    SendLevel(usize),
+    SendPan(usize),
+    SendTap(usize),
+    SendOn(usize),
+    Fx(usize, ParamId),
+    Bypass(usize),
+    Solo(usize),
+    CueLevel,
+}
+
+impl Layout {
+    /// Lays out `show` for `config`.
+    ///
+    /// The show has passed [`Show::validate`] (so the bus graph has no
+    /// cycle). Layout does not check engine limits: [`crate::cost::admit`]
+    /// does. Channels whose patched input lies outside `config.io` read
+    /// silence; outputs outside it are not written.
+    ///
+    /// Latency compensation covers the fixed FX latency of each path
+    /// (`FxKind::latency`, also when an insert is bypassed), so every output
+    /// plays at [`Layout::latency`]. It does not cover the alignment delay:
+    /// that is the operator's offset.
+    /// Kinds outside `supported` are pass-through placeholders with no
+    /// latency or DSP cost.
+    pub fn new(show: &Show, config: PlanConfig, supported: crate::FxKinds) -> Self {
+        let rate = config.rate;
+        let channels = show.channels.len();
+        let views: Vec<_> = show.strips().collect();
+        let index: HashMap<StripRef, usize> = views
+            .iter()
+            .enumerate()
+            .map(|(i, view)| (view.strip_ref(), i))
+            .collect();
+
+        let (mut strips, fx) = strip_plans(show, rate, supported);
+
+        // The sources of each bus, in strip order.
+        let mut feeds = vec![Vec::new(); views.len()];
+        for (from, view) in views.iter().enumerate() {
+            for send in view.sends() {
+                if let Some(&to) = index.get(&StripRef::Bus(send.bus)) {
+                    feeds[to].push(from);
+                }
+            }
+        }
+        let mut depth = vec![0; views.len()];
+        let mut arrival = vec![0; views.len()];
+        for bus in channels..views.len() {
+            visit(bus, &feeds, channels, &mut strips, &mut depth, &mut arrival);
+        }
+
+        let mut sources = Vec::new();
+        let mut source_index = HashMap::new();
+        for (bus, plan) in show.buses.iter().zip(channels..) {
+            let start = sources.len();
+            for &from in &feeds[plan] {
+                source_index.insert((strips[from].strip, bus.id), sources.len());
+                sources.push(SourcePlan {
+                    from,
+                    bus: bus.id,
+                    delay: arrival[plan] - strips[from].latency,
+                });
+            }
+            strips[plan].sources = start..sources.len();
+        }
+
+        let mut outputs = patch(show, config, &index, &mut strips);
+        let cue_idle = match show.cue.idle {
+            CueSource::Bus(id) => index.get(&StripRef::Bus(id)).copied(),
+            CueSource::Silent => None,
+        };
+        let cue = outputs
+            .iter()
+            .any(|output| output.source == OutputSignal::Cue);
+        let latency = compensate_outputs(&mut outputs, &mut strips, cue);
+
+        let layers = layers(channels, &depth, cue, &outputs);
+        let fx_index = fx.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+        let (slots, targets, values) = slot_table(show, &index, &fx_index, &source_index);
+
+        let mut costs: Vec<Vec<TaskCost>> = layers
+            .iter()
+            .map(|layer| {
+                layer
+                    .iter()
+                    .map(|job| job_cost(job, &strips, &fx, &sources, &outputs, cue_idle))
+                    .collect()
+            })
+            .collect();
+        costs.push(vec![assembly_cost(&outputs)]);
+
+        Self {
+            config,
+            costs,
+            latency,
+            channels,
+            strips,
+            fx,
+            sources,
+            outputs,
+            cue_idle,
+            layers,
+            slots,
+            targets,
+            values,
+        }
+    }
+
+    /// The facts that the layout was made for.
+    pub fn config(&self) -> &PlanConfig {
+        &self.config
+    }
+
+    /// The cost items of each task, by layer then task index: the layers
+    /// and tasks of the plan, then one last layer with one task, the output
+    /// assembly that the lead runs after the pool
+    /// ([`Plan::output`](super::Plan::output)). Admission prices them; it
+    /// also adds a barrier for the assembly, which is conservative.
+    pub fn costs(&self) -> &[Vec<TaskCost>] {
+        &self.costs
+    }
+
+    /// The longest compensated path from an input to an output, in frames.
+    /// Every output plays at this latency. The paths are those of the bus
+    /// and channel taps with an output and, if an output plays the cue bus, those of every
+    /// strip (any strip can be soloed). The declared engine latency is one
+    /// block plus this.
+    pub fn latency(&self) -> u32 {
+        self.latency
+    }
+}
+
+/// The strips and their insert ranges, including disabled placeholders.
+fn strip_plans(
+    show: &Show,
+    rate: SampleRate,
+    supported: crate::FxKinds,
+) -> (Vec<StripPlan>, Vec<FxPlan>) {
+    let mut fx = Vec::new();
+    let mut strips: Vec<StripPlan> = Vec::with_capacity(show.channels.len() + show.buses.len());
+    for view in show.strips() {
+        let start = fx.len();
+        fx.extend(
+            view.inserts()
+                .iter()
+                .flatten()
+                .filter_map(|id| show.fx(*id).ok())
+                .map(|instance| FxPlan {
+                    id: instance.id,
+                    kind: instance.kind,
+                    active: supported.contains(instance.kind),
+                    width: instance.width,
+                }),
+        );
+        let latency = fx[start..]
+            .iter()
+            .filter(|f| f.active)
+            .map(|f| f.kind.latency(rate))
+            .sum();
+        strips.push(StripPlan {
+            strip: view.strip_ref(),
+            width: view.width(),
+            inserts: start..fx.len(),
+            sources: 0..0,
+            inputs: [None; 2],
+            latency,
+            cue_delay: 0,
+            pre_insert: false,
+        });
+    }
+
+    (strips, fx)
+}
+
+/// The index of a source side in [`StripPlan::inputs`].
+pub(super) const fn side_index(side: SourceSide) -> usize {
+    match side {
+        SourceSide::A => 0,
+        SourceSide::B => 1,
+    }
+}
+
+/// Sets the depth and arrival latency of `bus`, after every bus that feeds
+/// it, and adds the arrival latency to the bus's own latency. Depth 1 is a
+/// bus fed by channels only, or by nothing.
+fn visit(
+    bus: usize,
+    feeds: &[Vec<usize>],
+    channels: usize,
+    strips: &mut [StripPlan],
+    depth: &mut [usize],
+    arrival: &mut [u32],
+) {
+    if depth[bus] != 0 {
+        return;
+    }
+    // Provisional: stops the search if an invalid show has a cycle.
+    depth[bus] = 1;
+    let mut level = 1;
+    let mut latest = 0;
+    for &from in &feeds[bus] {
+        if from >= channels {
+            visit(from, feeds, channels, strips, depth, arrival);
+            level = level.max(depth[from] + 1);
+        }
+        latest = latest.max(strips[from].latency);
+    }
+    depth[bus] = level;
+    arrival[bus] = latest;
+    strips[bus].latency += latest;
+}
+
+/// Sets the patched inputs of each channel and returns the output patch.
+/// Patch entries that do not fit in `config.io` are left out.
+fn patch(
+    show: &Show,
+    config: PlanConfig,
+    index: &HashMap<StripRef, usize>,
+    strips: &mut [StripPlan],
+) -> Vec<OutputPlan> {
+    let io_inputs = usize::from(config.io.inputs);
+    for patch in &show.patch.inputs {
+        let Some(&i) = index.get(&StripRef::Channel(patch.channel)) else {
+            continue;
+        };
+        let first = usize::from(patch.input.0);
+        if first + strips[i].width.channels() <= io_inputs {
+            strips[i].inputs[side_index(patch.side)] = Some(first);
+        }
+    }
+    let io_outputs = usize::from(config.io.outputs);
+    (show.patch.outputs.iter())
+        .filter_map(|patch| {
+            let (source, width) = match patch.source {
+                OutputSource::Bus(id) => {
+                    let i = *index.get(&StripRef::Bus(id))?;
+                    (OutputSignal::Bus(i), strips[i].width)
+                }
+                OutputSource::Cue => (OutputSignal::Cue, Width::Stereo),
+                OutputSource::Direct { channel, tap } => {
+                    let i = *index.get(&StripRef::Channel(channel))?;
+                    (OutputSignal::Direct { channel: i, tap }, strips[i].width)
+                }
+            };
+            let first = usize::from(patch.output.0);
+            let channels = width.channels().min(io_outputs.saturating_sub(first));
+            if channels > 0
+                && let OutputSignal::Direct {
+                    channel,
+                    tap: DirectTap::PreInsert,
+                } = source
+            {
+                strips[channel].pre_insert = true;
+            }
+            (channels > 0).then_some(OutputPlan {
+                source,
+                origin: patch.source,
+                delay: 0,
+                first,
+                channels,
+            })
+        })
+        .collect()
+}
+
+/// Delays every output path to the longest one and returns that latency.
+/// Bus and direct outputs delay their tapped signal. With `cue` (an output plays the cue
+/// bus), the cue bus delays each of its sources ([`StripPlan::cue_delay`]),
+/// so the cue output needs no delay.
+fn compensate_outputs(outputs: &mut [OutputPlan], strips: &mut [StripPlan], cue: bool) -> u32 {
+    let output_latency = outputs
+        .iter()
+        .map(|output| output.source.latency(strips))
+        .max()
+        .unwrap_or(0);
+    let latency = if cue {
+        output_latency.max(strips.iter().map(|strip| strip.latency).max().unwrap_or(0))
+    } else {
+        output_latency
+    };
+    for output in outputs {
+        if output.source != OutputSignal::Cue {
+            output.delay = latency - output.source.latency(strips);
+        }
+    }
+    if cue {
+        for strip in strips {
+            strip.cue_delay = latency - strip.latency;
+        }
+    }
+    latency
+}
+
+/// The jobs of each layer: channel batches, then one layer per bus depth,
+/// then the cue bus (if an output plays it) beside the output batches.
+/// `depth` is by strip index (0 for a channel).
+fn layers(channels: usize, depth: &[usize], cue: bool, outputs: &[OutputPlan]) -> Vec<Vec<Job>> {
+    let mut layers = Vec::new();
+    if channels > 0 {
+        layers.push(
+            (0..channels)
+                .step_by(BATCH_CHANNELS)
+                .map(|start| Job::Channels(start..(start + BATCH_CHANNELS).min(channels)))
+                .collect(),
+        );
+    }
+    let deepest = depth.iter().copied().max().unwrap_or(0);
+    for level in 1..=deepest {
+        let buses: Vec<Job> = (channels..depth.len())
+            .filter(|&bus| depth[bus] == level)
+            .map(Job::Bus)
+            .collect();
+        if !buses.is_empty() {
+            layers.push(buses);
+        }
+    }
+    let delayed_outputs: Vec<usize> = (outputs.iter().enumerate())
+        .filter_map(|(index, output)| (output.source != OutputSignal::Cue).then_some(index))
+        .collect();
+    let last: Vec<Job> = (cue.then_some(Job::Cue).into_iter())
+        .chain(
+            delayed_outputs
+                .chunks(OUTPUT_BATCH)
+                .filter_map(|batch| Some(Job::Outputs(*batch.first()?..*batch.last()? + 1))),
+        )
+        .collect();
+    if !last.is_empty() {
+        layers.push(last);
+    }
+    layers
+}
+
+/// The slot index, the slot targets and the show values: every parameter
+/// of every strip, then the cue level.
+fn slot_table(
+    show: &Show,
+    strips: &HashMap<StripRef, usize>,
+    fx: &HashMap<FxId, usize>,
+    sources: &HashMap<(StripRef, BusId), usize>,
+) -> (HashMap<ParamRef, ParamSlot>, Vec<Target>, Vec<ParamValue>) {
+    let strip = |strip: StripRef| strips.get(&strip).copied();
+    let resolve = |param: &ParamRef| -> Option<Target> {
+        Some(match *param {
+            ParamRef::Channel(id, param) => {
+                let i = strip(StripRef::Channel(id))?;
+                match param {
+                    ChannelParam::Source => Target::Source(i),
+                    ChannelParam::Trim => Target::Trim(i),
+                    ChannelParam::InvertLeft => Target::Invert(i, 0),
+                    ChannelParam::InvertRight => Target::Invert(i, 1),
+                    ChannelParam::Align => Target::Align(i),
+                    ChannelParam::Mute => Target::Mute(i),
+                    ChannelParam::Fader => Target::Fader(i),
+                    ChannelParam::Pan => Target::Pan(i),
+                }
+            }
+            ParamRef::Bus(id, param) => {
+                let i = strip(StripRef::Bus(id))?;
+                match param {
+                    BusParam::Mute => Target::Mute(i),
+                    BusParam::Fader => Target::Fader(i),
+                    BusParam::Pan => Target::Pan(i),
+                }
+            }
+            ParamRef::Send { from, to, param } => {
+                let s = *sources.get(&(from, to))?;
+                match param {
+                    SendParam::Level => Target::SendLevel(s),
+                    SendParam::Pan => Target::SendPan(s),
+                    SendParam::Tap => Target::SendTap(s),
+                    SendParam::On => Target::SendOn(s),
+                }
+            }
+            ParamRef::Fx(id, param) => Target::Fx(*fx.get(&id)?, param),
+            ParamRef::FxBypass(id) => Target::Bypass(*fx.get(&id)?),
+            ParamRef::Solo(solo) => Target::Solo(strip(solo)?),
+            ParamRef::CueLevel => Target::CueLevel,
+        })
+    };
+    let mut slots = HashMap::new();
+    let mut targets = Vec::new();
+    let mut values = Vec::new();
+    let params = (show.strips())
+        .flat_map(|view| show.strip_params(view.strip_ref()))
+        .chain([ParamRef::CueLevel]);
+    for param in params {
+        let (Ok((value, _)), Some(target), Ok(slot)) = (
+            show.param(&param),
+            resolve(&param),
+            u32::try_from(targets.len()),
+        ) else {
+            continue;
+        };
+        slots.insert(param, ParamSlot(slot));
+        targets.push(target);
+        values.push(value);
+    }
+    (slots, targets, values)
+}
+
+/// The cost items of one task.
+fn job_cost(
+    job: &Job,
+    strips: &[StripPlan],
+    fx: &[FxPlan],
+    sources: &[SourcePlan],
+    outputs: &[OutputPlan],
+    cue_idle: Option<usize>,
+) -> TaskCost {
+    let mut ops = Vec::new();
+    let strip_ops = |ops: &mut Vec<OpCount>, strip: &StripPlan| {
+        add(ops, Op::Strip(strip.width), 1);
+        for insert in &fx[strip.inserts.clone()] {
+            if insert.active {
+                add(ops, Op::Fx(insert.kind, insert.width), 1);
+            }
+        }
+        if strip.pre_insert {
+            add(ops, Op::IoChannel, strip.width.channels());
+        }
+    };
+    match job {
+        Job::Channels(range) => {
+            for strip in &strips[range.clone()] {
+                strip_ops(&mut ops, strip);
+                add(&mut ops, Op::IoChannel, strip.width.channels());
+            }
+        }
+        Job::Bus(bus) => {
+            strip_ops(&mut ops, &strips[*bus]);
+            for source in &sources[strips[*bus].sources.clone()] {
+                add(&mut ops, Op::Source(strips[source.from].width), 1);
+            }
+        }
+        Job::Cue => {
+            // Any strip may be soloed without a compile. A channel may solo
+            // its stereo AFL tap; a bus solos at its width.
+            for strip in strips {
+                let width = match strip.strip {
+                    StripRef::Channel(_) => Width::Stereo,
+                    StripRef::Bus(_) => strip.width,
+                };
+                add(&mut ops, Op::Source(width), 1);
+            }
+            if cue_idle.is_some() {
+                add(&mut ops, Op::Source(Width::Stereo), 1);
+            }
+        }
+        Job::Outputs(range) => {
+            // A source op covers the copy and the compensation delay.
+            for output in &outputs[range.clone()] {
+                if output.source != OutputSignal::Cue {
+                    let width = if output.channels == 1 {
+                        Width::Mono
+                    } else {
+                        Width::Stereo
+                    };
+                    add(&mut ops, Op::Source(width), 1);
+                }
+            }
+        }
+    }
+    TaskCost { ops }
+}
+
+/// The cost items of the output assembly: one copy per patched output
+/// channel. Clearing the block is cheap and not counted.
+fn assembly_cost(outputs: &[OutputPlan]) -> TaskCost {
+    let mut ops = Vec::new();
+    add(
+        &mut ops,
+        Op::IoChannel,
+        outputs.iter().map(|output| output.channels).sum(),
+    );
+    TaskCost { ops }
+}
+
+/// Adds `count` times `op` to `ops`, with one entry per op.
+fn add(ops: &mut Vec<OpCount>, op: Op, count: usize) {
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    if count == 0 {
+        return;
+    }
+    match ops.iter_mut().find(|item| item.op == op) {
+        Some(item) => item.count = item.count.saturating_add(count),
+        None => ops.push(OpCount { op, count }),
+    }
+}

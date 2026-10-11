@@ -1,0 +1,1019 @@
+//! The engine control state and its request handling.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lambda_model::{
+    Change, DirectTap, Edit, ModelError, ObjectRef, OutputSource, ParamRef, ParamSet, ParamValue,
+    Ramp, RecallPlan, Scene, Show, StripRef,
+};
+use lambda_protocol::{
+    Accepted, Backend, Budget, Capabilities, ClientHello, Delta, DspTime, EngineHello, EngineId,
+    EngineKind, EngineMessage, Failure, FxSupport, Limit, MeterFrame, PROTOCOL_VERSION, Reason,
+    Refusal, RefusalReason, Rejected, Request, Response, Revision, RunId, SceneRequest,
+    ShowRequest, StateMode, Subscribe, Subscribed, Telemetry,
+};
+
+use super::history::History;
+use super::ramp::Ramps;
+use super::{ClientId, METER_INTERVAL, Origin, Outgoing, Restart, TELEMETRY_INTERVAL};
+use crate::cost::{self, Admission, BUS_PROFILES, CostModel, INSERT_COUNTS, Policy};
+use crate::engine::{EngineConfig, FxKinds};
+use crate::plan::{Layout, ParamRecord, Plan, PlanConfig, PlanId};
+use crate::runtime::RuntimeLink;
+use crate::store::{Autosave, ShowStore, StoreError, Upload};
+
+/// What one client receives.
+#[derive(Debug, Default)]
+struct Client {
+    state: bool,
+    meters: Vec<StripRef>,
+    telemetry: bool,
+    upload: Option<Upload>,
+}
+
+/// The engine's control side. It owns the show and may allocate and do storage I/O.
+pub struct EngineControl {
+    engine: EngineId,
+    run: RunId,
+    show: Show,
+    revision: Revision,
+    structural: Revision,
+    history: History,
+    plan_config: PlanConfig,
+    fx: FxKinds,
+    policy: Policy,
+    costs: CostModel,
+    backends: Vec<Backend>,
+    link: RuntimeLink,
+    /// Keeps every plan alive until the lead returns it.
+    plans: VecDeque<Arc<Plan>>,
+    /// Full plan rings never lose a committed graph. Retry in order.
+    pending_plans: VecDeque<Arc<Plan>>,
+    next_plan: PlanId,
+    admission: Admission,
+    /// Startup rejection while the runtime runs the silence plan.
+    unadmitted: Option<Vec<Reason>>,
+    /// Startup alone must not overwrite the last saved show.
+    committed: bool,
+    clients: HashMap<ClientId, Client>,
+    local_upload: Option<Upload>,
+    ramps: Ramps,
+    waiting: Vec<ParamRecord>,
+    recall_ends: Vec<(Instant, Vec<ParamSet>)>,
+    store: Option<ShowStore>,
+    autosave: Option<Autosave>,
+    storage_failures: u64,
+    last_storage_attempt: Option<Instant>,
+    last_meters: Option<Instant>,
+    last_telemetry: Option<Instant>,
+    report_blocks: u64,
+    report_time: Duration,
+    report_pool_blocks: u64,
+    report_busy: Vec<Duration>,
+    tunnel_counters: Option<lambda_protocol::TunnelCounters>,
+}
+
+impl EngineControl {
+    /// Makes the control side with the first plan already installed.
+    pub(crate) fn new(
+        config: EngineConfig,
+        show: Show,
+        link: RuntimeLink,
+        plan: Arc<Plan>,
+        admission: Admission,
+        unadmitted: Option<Vec<Reason>>,
+    ) -> Self {
+        let (autosave, storage_failures) = match config
+            .store
+            .as_ref()
+            .map(|store| Autosave::start(store.clone()))
+        {
+            Some(Ok(autosave)) => (Some(autosave), 0),
+            Some(Err(_)) => (None, 1),
+            None => (None, 0),
+        };
+        let next_plan = PlanId(plan.id().0 + 1);
+        Self {
+            engine: config.engine,
+            run: RunId::generate(),
+            show,
+            revision: Revision::default(),
+            structural: Revision::default(),
+            history: History::new(config.history),
+            plan_config: config.plan,
+            fx: config.fx,
+            policy: config.policy,
+            costs: config.costs,
+            backends: config.backends,
+            link,
+            plans: VecDeque::from([plan]),
+            pending_plans: VecDeque::new(),
+            next_plan,
+            admission,
+            unadmitted,
+            committed: false,
+            clients: HashMap::new(),
+            local_upload: None,
+            ramps: Ramps::default(),
+            waiting: Vec::new(),
+            recall_ends: Vec::new(),
+            store: config.store,
+            autosave,
+            storage_failures,
+            last_storage_attempt: None,
+            last_meters: None,
+            last_telemetry: None,
+            report_blocks: 0,
+            report_time: Duration::ZERO,
+            report_pool_blocks: 0,
+            report_busy: Vec::new(),
+            tunnel_counters: None,
+        }
+    }
+
+    /// The engine hello. Capabilities follow on the host's link.
+    pub fn hello(&self) -> EngineHello {
+        EngineHello {
+            version: PROTOCOL_VERSION,
+            engine: self.engine,
+            run: self.run,
+        }
+    }
+
+    /// Checks a hello. The host checks pairing and supplies `authorized`.
+    ///
+    /// # Errors
+    ///
+    /// The major version differs, or the host did not authorize this client.
+    pub fn accept_hello(
+        &self,
+        hello: ClientHello,
+        authorized: bool,
+    ) -> Result<EngineHello, Refusal> {
+        let reason = if !PROTOCOL_VERSION.is_compatible(hello.version) {
+            Some(RefusalReason::UnsupportedVersion)
+        } else if !authorized {
+            Some(RefusalReason::Unauthorized)
+        } else {
+            None
+        };
+        match reason {
+            Some(reason) => Err(Refusal {
+                version: PROTOCOL_VERSION,
+                reason,
+            }),
+            None => Ok(self.hello()),
+        }
+    }
+
+    /// Current PC engine limits, admitted use and declared latency.
+    pub fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            kind: EngineKind::Pc,
+            rates: vec![self.plan_config.rate],
+            block_frames: self.plan_config.block.get(),
+            latency: self.latency(),
+            backends: self.backends.clone(),
+            fx: lambda_dsp::FxKind::ALL
+                .iter()
+                .filter(|&&kind| self.fx.contains(kind))
+                .map(|&kind| FxSupport { kind, schema: 1 })
+                .collect(),
+            insert_counts: INSERT_COUNTS.to_vec(),
+            bus_profiles: BUS_PROFILES.to_vec(),
+            workers: self.policy.pool.get(),
+            budget: Budget {
+                basis: self.costs.basis(),
+                load: self.admission.load(),
+            },
+            direct_taps: DirectTap::ALL.to_vec(),
+        }
+    }
+
+    /// The show. Continuous values hold ramp targets, not intermediate DSP values.
+    pub fn show(&self) -> &Show {
+        &self.show
+    }
+
+    /// Why the startup show does not fit, while the runtime runs silence.
+    /// The host can show these reasons to clients. A fitting transaction or
+    /// show load clears them. The control side always keeps the real show.
+    pub fn unadmitted(&self) -> Option<&[Reason]> {
+        self.unadmitted.as_deref()
+    }
+
+    /// Why the host must start a new engine, or `None`. A committed rate
+    /// change runs on the old plan until the host starts an engine at the
+    /// show's rate.
+    pub fn restart(&self) -> Option<Restart> {
+        (self.show.rate != self.plan_config.rate).then_some(Restart::Rate(self.show.rate))
+    }
+
+    /// The revision of the show.
+    pub fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    /// The run ID, new at each engine start.
+    pub fn run(&self) -> RunId {
+        self.run
+    }
+
+    /// One block plus the longest compensated path of the latest committed graph.
+    pub fn latency(&self) -> u32 {
+        u32::from(self.plan_config.block.get()) + self.plans.back().map_or(0, |plan| plan.latency())
+    }
+
+    /// Autosave failures, including storage-thread start failures.
+    pub fn autosave_failures(&self) -> u64 {
+        self.storage_failures
+            .saturating_add(self.autosave.as_ref().map_or(0, Autosave::failures))
+    }
+
+    /// Handles a request. The host sends the response before the ordered `out` list.
+    pub fn handle(
+        &mut self,
+        from: Origin,
+        request: Request,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        match request {
+            Request::Subscribe(subscribe) => self.subscribe(from, subscribe, out),
+            Request::Transaction(transaction) => {
+                if transaction.base < self.structural || transaction.base > self.revision {
+                    return Response::Stale(self.revision);
+                }
+                self.edits(transaction.edits, now, out, true)
+            }
+            Request::Set(sets) => self.sets(sets, now, out),
+            Request::Show(request) => self.show_request(from, request, now, out),
+            Request::Scene(request) => self.scene_request(request, now, out),
+        }
+    }
+
+    /// Removes a client's subscriptions and upload.
+    pub fn disconnect(&mut self, client: ClientId) {
+        self.clients.remove(&client);
+    }
+
+    /// Retries rings, steps recalls, reads meters and telemetry, and polls autosave.
+    pub fn tick(&mut self, now: Instant, out: &mut Vec<Outgoing>) {
+        let returned = self.link.collect_returned();
+        for _ in 0..returned {
+            self.plans.pop_front();
+        }
+        self.send_plans();
+        let mut intermediate = Vec::new();
+        self.ramps.step(now, |target, value| {
+            intermediate.push((target, ParamValue::Number(value)));
+        });
+        for (target, value) in intermediate {
+            self.queue_param(target, value);
+        }
+        let mut due = Vec::new();
+        self.recall_ends.retain_mut(|(at, sets)| {
+            if now >= *at {
+                due.append(sets);
+                false
+            } else {
+                true
+            }
+        });
+        // A structural edit can remove an object while its recall is running.
+        due.retain(|set| self.show.check_set(set).is_ok());
+        if !due.is_empty() {
+            self.sets(due, now, out);
+        }
+        self.send_params();
+        if interval_due(self.last_meters, now, METER_INTERVAL) {
+            self.last_meters = Some(now);
+            self.publish_meters(out);
+        }
+        if interval_due(self.last_telemetry, now, TELEMETRY_INTERVAL) {
+            self.last_telemetry = Some(now);
+            self.publish_telemetry(out);
+        }
+        self.poll_autosave(now);
+    }
+
+    /// Flushes autosave, then stops the runtime. The host joins the lead afterwards.
+    pub fn shutdown(mut self) {
+        self.stop();
+    }
+
+    /// Flushes autosave and stops the runtime. Safe to call before drop.
+    pub fn stop(&mut self) {
+        if let Some(autosave) = self.autosave.take() {
+            autosave.flush(&self.show);
+        } else if self.committed
+            && let Some(store) = &self.store
+        {
+            // Retry persistence even if the OS could not start the storage thread.
+            let document = lambda_model::cbor::encode(&self.show);
+            let _ = store.write_running(&document);
+        }
+        self.link.stop();
+    }
+
+    fn subscribe(
+        &mut self,
+        from: Origin,
+        subscribe: Subscribe,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        let Origin::Client(client) = from else {
+            return Response::Subscribed(Subscribed {
+                revision: self.revision,
+                snapshot: None,
+            });
+        };
+        let mut meters = subscribe.meters;
+        meters.sort_unstable();
+        meters.dedup();
+        let entry = self.clients.entry(client).or_default();
+        entry.state = !matches!(subscribe.state, StateMode::Off);
+        entry.meters = meters;
+        entry.telemetry = subscribe.telemetry;
+        let snapshot = match subscribe.state {
+            StateMode::Off => None,
+            StateMode::Since { run, revision } if run == self.run => {
+                if let Some(deltas) = self.history.since(revision) {
+                    out.extend(deltas.into_iter().map(|delta| Outgoing {
+                        to: client,
+                        message: EngineMessage::Delta(delta),
+                    }));
+                    None
+                } else {
+                    Some(Box::new(self.show.clone()))
+                }
+            }
+            StateMode::Snapshot | StateMode::Since { .. } => Some(Box::new(self.show.clone())),
+        };
+        Response::Subscribed(Subscribed {
+            revision: self.revision,
+            snapshot,
+        })
+    }
+
+    fn invalid(&self, error: ModelError) -> Response {
+        Response::Invalid {
+            revision: self.revision,
+            error,
+        }
+    }
+
+    fn edits(
+        &mut self,
+        edits: Vec<Edit>,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+        transaction: bool,
+    ) -> Response {
+        let mut candidate = self.show.clone();
+        if let Err(error) = candidate.apply(&edits) {
+            return self.invalid(error);
+        }
+        let previous_capabilities = (self.unadmitted.is_some() || edits.iter().any(needs_plan))
+            .then(|| self.capabilities());
+        if previous_capabilities.is_some() {
+            let mut objects = added_objects(&self.show, &candidate);
+            if objects.is_empty() {
+                objects = touched_objects(&edits, &self.show);
+            }
+            if let Err(response) = self.compile(&candidate, &objects, now) {
+                return response;
+            }
+        }
+        self.show = candidate;
+        self.commit(Change::Edits(edits), now, out);
+        if let Some(previous) = previous_capabilities
+            && previous != self.capabilities()
+        {
+            self.publish_capabilities(out);
+        }
+        if transaction {
+            Response::Accepted(Accepted {
+                revision: self.revision,
+                load: self.admission.load(),
+                latency: self.latency(),
+            })
+        } else {
+            Response::Committed(self.revision)
+        }
+    }
+
+    /// Compiles only after admission. The plan chain also covers ring backpressure.
+    ///
+    /// A runtime has one rate. A show at another rate gets only the hard caps
+    /// at that rate and no plan: the old plan runs until the host restarts the
+    /// engine ([`EngineControl::restart`]).
+    fn compile(
+        &mut self,
+        candidate: &Show,
+        added: &[ObjectRef],
+        now: Instant,
+    ) -> Result<(), Response> {
+        if candidate.rate != self.plan_config.rate {
+            let plan = PlanConfig {
+                rate: candidate.rate,
+                ..self.plan_config
+            };
+            let layout = Layout::new(candidate, plan, self.fx);
+            let costs = CostModel::free(plan.rate, plan.block);
+            return cost::admit(candidate, layout.costs(), &costs, &plan, &self.policy)
+                .map(drop)
+                .map_err(|reasons| {
+                    Response::Rejected(Rejected {
+                        revision: self.revision,
+                        reasons,
+                    })
+                });
+        }
+        // Layout holds install targets too, so it must use current ramp values.
+        let mut dsp_show = candidate.clone();
+        for (target, value) in self.ramps.values(now) {
+            let _ = dsp_show.apply_sets(&[ParamSet {
+                target,
+                value: ParamValue::Number(value),
+                ramp: None,
+            }]);
+        }
+        let layout = Layout::new(&dsp_show, self.plan_config, self.fx);
+        let admission = match cost::admit(
+            candidate,
+            layout.costs(),
+            &self.costs,
+            &self.plan_config,
+            &self.policy,
+        ) {
+            Ok(admission) => admission,
+            Err(mut reasons) => {
+                for reason in &mut reasons {
+                    if reason.limit == Limit::DspBudget {
+                        reason.objects = added.to_vec();
+                    }
+                }
+                return Err(Response::Rejected(Rejected {
+                    revision: self.revision,
+                    reasons,
+                }));
+            }
+        };
+        let plan = Arc::new(Plan::build(
+            self.next_plan,
+            layout,
+            &dsp_show,
+            admission.workers,
+            self.plans.back().map(AsRef::as_ref),
+        ));
+        self.next_plan.0 += 1;
+        self.admission = admission;
+        self.unadmitted = None;
+        self.waiting.clear();
+        self.plans.push_back(Arc::clone(&plan));
+        self.pending_plans.push_back(plan);
+        self.send_plans();
+        Ok(())
+    }
+
+    fn commit(&mut self, change: Change, now: Instant, out: &mut Vec<Outgoing>) {
+        self.committed = true;
+        self.revision = self.revision.next();
+        if matches!(&change, Change::Edits(_) | Change::Show(_)) {
+            self.structural = self.revision;
+        }
+        let delta = Delta {
+            revision: self.revision,
+            change,
+        };
+        self.history.push(delta.clone());
+        let mut clients: Vec<_> = self
+            .clients
+            .iter()
+            .filter_map(|(&id, client)| client.state.then_some(id))
+            .collect();
+        clients.sort_unstable();
+        out.extend(clients.into_iter().map(|to| Outgoing {
+            to,
+            message: EngineMessage::Delta(delta.clone()),
+        }));
+        if let Some(autosave) = &mut self.autosave {
+            autosave.committed(now);
+        }
+    }
+
+    fn publish_capabilities(&self, out: &mut Vec<Outgoing>) {
+        let capabilities = self.capabilities();
+        out.extend(self.client_ids().into_iter().map(|to| Outgoing {
+            to,
+            message: EngineMessage::Capabilities(Box::new(capabilities.clone())),
+        }));
+    }
+
+    fn sets(&mut self, sets: Vec<ParamSet>, now: Instant, out: &mut Vec<Outgoing>) -> Response {
+        let previous: Vec<_> = sets
+            .iter()
+            .map(|set| {
+                self.ramps
+                    .value(&set.target, now)
+                    .map(ParamValue::Number)
+                    .or_else(|| self.show.param(&set.target).ok().map(|(value, _)| value))
+            })
+            .collect();
+        self.sets_from(sets, previous, now, out)
+    }
+
+    fn sets_from(
+        &mut self,
+        sets: Vec<ParamSet>,
+        previous: Vec<Option<ParamValue>>,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        if let Err(error) = self.show.apply_sets(&sets) {
+            return self.invalid(error);
+        }
+        for (set, previous) in sets.iter().zip(previous) {
+            self.cancel_target(&set.target);
+            if let (Some(ramp), Some(ParamValue::Number(from)), ParamValue::Number(to)) =
+                (set.ramp, previous, set.value)
+                && ramp != Ramp::ZERO
+            {
+                self.ramps.start(
+                    set.target,
+                    from,
+                    to,
+                    Duration::from_millis(u64::from(ramp.ms())),
+                    now,
+                );
+                self.queue_param(set.target, ParamValue::Number(from));
+            } else {
+                self.queue_param(set.target, set.value);
+            }
+        }
+        self.send_params();
+        self.commit(Change::Sets(sets), now, out);
+        Response::Committed(self.revision)
+    }
+
+    fn cancel_target(&mut self, target: &ParamRef) {
+        self.ramps.cancel(target);
+        for (_, sets) in &mut self.recall_ends {
+            sets.retain(|set| &set.target != target);
+        }
+        self.recall_ends.retain(|(_, sets)| !sets.is_empty());
+    }
+
+    fn queue_param(&mut self, target: ParamRef, value: ParamValue) {
+        let Some(plan) = self.plans.back() else {
+            return;
+        };
+        let Some(slot) = plan.param_slot(&target) else {
+            return;
+        };
+        let record = ParamRecord {
+            plan: plan.id(),
+            slot,
+            value,
+        };
+        if let Some(old) = self
+            .waiting
+            .iter_mut()
+            .find(|old| old.plan == record.plan && old.slot == record.slot)
+        {
+            *old = record;
+        } else {
+            self.waiting.push(record);
+        }
+    }
+
+    fn send_plans(&mut self) {
+        while let Some(plan) = self.pending_plans.pop_front() {
+            if let Err(plan) = self.link.send_plan(plan) {
+                self.pending_plans.push_front(plan);
+                break;
+            }
+        }
+    }
+
+    fn send_params(&mut self) {
+        // Keep records of unsent plans on the control side, not in front of older records.
+        let unsent = &self.pending_plans;
+        self.waiting.retain(|record| {
+            unsent.iter().any(|plan| plan.id() == record.plan)
+                || self.link.send_param(*record).is_err()
+        });
+    }
+
+    fn show_request(
+        &mut self,
+        from: Origin,
+        request: ShowRequest,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        let Some(store) = self.store.clone() else {
+            return Response::Failed(Failure::Storage);
+        };
+        match request {
+            ShowRequest::List => store.list().map_or_else(
+                |error| Response::Failed(error.failure()),
+                Response::ShowList,
+            ),
+            ShowRequest::Save => store.save(&self.show).map_or_else(
+                |error| Response::Failed(error.failure()),
+                |()| Response::Done,
+            ),
+            ShowRequest::Download { show, offset } => store.chunk(show, offset).map_or_else(
+                |error| Response::Failed(error.failure()),
+                Response::ShowChunk,
+            ),
+            ShowRequest::Load(id) => {
+                let candidate = match store.load(id) {
+                    Ok(show) => show,
+                    Err(error) => return Response::Failed(error.failure()),
+                };
+                if let Err(error) = candidate.validate() {
+                    return self.invalid(error);
+                }
+                let previous_capabilities = self.capabilities();
+                let added = added_objects(&self.show, &candidate);
+                // Show loads cancel all ramps. Do not carry their values to the loaded show.
+                let ramps = std::mem::take(&mut self.ramps);
+                if let Err(response) = self.compile(&candidate, &added, now) {
+                    self.ramps = ramps;
+                    return response;
+                }
+                self.recall_ends.clear();
+                self.show = candidate;
+                self.commit(Change::Show(Box::new(self.show.clone())), now, out);
+                if previous_capabilities != self.capabilities() {
+                    self.publish_capabilities(out);
+                }
+                Response::Committed(self.revision)
+            }
+            ShowRequest::Upload(chunk) => {
+                let upload = match from {
+                    Origin::Client(client) => &mut self.clients.entry(client).or_default().upload,
+                    Origin::Local => &mut self.local_upload,
+                };
+                // Offset zero starts a fresh transfer, including after a failed transfer.
+                if chunk.offset == 0 {
+                    *upload = Some(Upload::default());
+                }
+                let result = upload
+                    .as_mut()
+                    .ok_or(StoreError::ChunkOrder)
+                    .and_then(|upload| upload.push(chunk));
+                match result {
+                    Ok(Some(document)) => {
+                        *upload = None;
+                        store.store_document(&document).map_or_else(
+                            |error| Response::Failed(error.failure()),
+                            |_| Response::Done,
+                        )
+                    }
+                    Ok(None) => Response::Done,
+                    Err(error) => {
+                        *upload = None;
+                        Response::Failed(error.failure())
+                    }
+                }
+            }
+        }
+    }
+
+    fn scene_request(
+        &mut self,
+        request: SceneRequest,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        let edit = match request {
+            SceneRequest::Store {
+                id,
+                number,
+                name,
+                ramp,
+                scope,
+            } => {
+                if self.show.scenes.iter().any(|scene| scene.id == id) {
+                    return self.invalid(ModelError::DuplicateId(ObjectRef::Scene(id)));
+                }
+                Edit::PutScene(Scene::capture(&self.show, id, number, name, ramp, scope))
+            }
+            SceneRequest::Update(id) => {
+                let scene = match self.show.scene(id) {
+                    Ok(scene) => scene,
+                    Err(error) => return self.invalid(error),
+                };
+                Edit::PutScene(Scene::capture(
+                    &self.show,
+                    id,
+                    scene.number,
+                    scene.name.clone(),
+                    scene.ramp,
+                    scene.scope.clone(),
+                ))
+            }
+            SceneRequest::Scope { scene, scope } => {
+                let mut scene = match self.show.scene(scene) {
+                    Ok(scene) => scene.clone(),
+                    Err(error) => return self.invalid(error),
+                };
+                scene.scope = scope;
+                Edit::PutScene(scene)
+            }
+            SceneRequest::Safes(safes) => Edit::SetSafes(safes),
+            SceneRequest::Recall(id) => {
+                let scene = match self.show.scene(id) {
+                    Ok(scene) => scene.clone(),
+                    Err(error) => return self.invalid(error),
+                };
+                return self.recall(&scene, now, out);
+            }
+        };
+        self.edits(vec![edit], now, out, false)
+    }
+
+    fn recall(&mut self, scene: &Scene, now: Instant, out: &mut Vec<Outgoing>) -> Response {
+        let mut current = self.show.clone();
+        for (target, value) in self.ramps.values(now) {
+            let _ = current.apply_sets(&[ParamSet {
+                target,
+                value: ParamValue::Number(value),
+                ramp: None,
+            }]);
+        }
+        // The model plan puts continuous values and mute-on at the start and
+        // every other switch at the end.
+        let mut recall = current.plan_recall(scene);
+        // A scene can match the intermediate value but not the show's old target.
+        let model_recall = self.show.plan_recall(scene);
+        let planned = |recall: &RecallPlan, set: &ParamSet| {
+            recall
+                .start
+                .iter()
+                .chain(&recall.end)
+                .any(|existing| existing.target == set.target)
+        };
+        for set in model_recall.start {
+            if !planned(&recall, &set) {
+                recall.start.push(set);
+            }
+        }
+        for set in model_recall.end {
+            if !planned(&recall, &set) {
+                recall.end.push(set);
+            }
+        }
+        let mut start = recall.start;
+        for setting in &scene.values {
+            if let Some(strip) = self.show.owner(&setting.target)
+                && let Some(group) = setting.target.group()
+                && scene.scope.contains(strip, group)
+                && !self.show.safes.contains(strip, group)
+                && self
+                    .show
+                    .param(&setting.target)
+                    .is_ok_and(|(_, spec)| spec.accepts(setting.value))
+            {
+                // The endpoint may be due but not sent by a tick yet.
+                if let Some(value) = self.ramps.value(&setting.target, now) {
+                    self.queue_param(setting.target, ParamValue::Number(value));
+                }
+                self.cancel_target(&setting.target);
+            }
+        }
+        if scene.ramp == Ramp::ZERO {
+            start.extend(recall.end);
+            return self.sets(start, now, out);
+        }
+        let previous = start
+            .iter()
+            .map(|set| current.param(&set.target).ok().map(|(value, _)| value))
+            .collect();
+        let response = self.sets_from(start, previous, now, out);
+        if !recall.end.is_empty() {
+            self.recall_ends.push((
+                now + Duration::from_millis(u64::from(scene.ramp.ms())),
+                recall.end,
+            ));
+        }
+        response
+    }
+
+    fn publish_meters(&self, out: &mut Vec<Outgoing>) {
+        let installed = self.link.installed();
+        let Some(plan) = self.plans.iter().find(|plan| plan.id() == installed) else {
+            return;
+        };
+        // Drain every installed strip each interval, even with no subscriber.
+        let meters = plan.meters().read_all();
+        for to in self.client_ids() {
+            let client = &self.clients[&to];
+            if !client.meters.is_empty() {
+                let strips = meters
+                    .iter()
+                    .filter(|meter| client.meters.contains(&meter.strip))
+                    .cloned()
+                    .collect();
+                out.push(Outgoing {
+                    to,
+                    message: EngineMessage::Meters(MeterFrame { strips }),
+                });
+            }
+        }
+    }
+
+    /// Sets the clock's cumulative Tunnel receive counters. Control thread.
+    pub fn set_tunnel_counters(&mut self, counters: lambda_protocol::TunnelCounters) {
+        self.tunnel_counters = Some(counters);
+    }
+
+    fn publish_telemetry(&mut self, out: &mut Vec<Outgoing>) {
+        let counters = self.link.counters();
+        let pool = self.link.telemetry().read();
+        let blocks = counters.blocks.saturating_sub(self.report_blocks);
+        let mean = average_ns(counters.block_time.saturating_sub(self.report_time), blocks);
+        let pool_blocks = pool.blocks.saturating_sub(self.report_pool_blocks);
+        let workers = pool
+            .busy
+            .iter()
+            .enumerate()
+            .map(|(index, &busy)| {
+                let before = self
+                    .report_busy
+                    .get(index)
+                    .copied()
+                    .unwrap_or(Duration::ZERO);
+                let mean_ns = average_ns(busy.saturating_sub(before), pool_blocks);
+                DspTime {
+                    mean_ns,
+                    max_ns: nanos_u32(pool.peak_busy[index]).max(mean_ns),
+                }
+            })
+            .collect();
+        let telemetry = Telemetry {
+            block: DspTime {
+                mean_ns: mean,
+                max_ns: nanos_u32(pool.peak_block).max(mean),
+            },
+            workers,
+            deadline_misses: counters.deadline_misses,
+            underruns: counters.underruns,
+            tunnel: self.tunnel_counters,
+        };
+        self.report_blocks = counters.blocks;
+        self.report_time = counters.block_time;
+        self.report_pool_blocks = pool.blocks;
+        self.report_busy = pool.busy;
+        for to in self.client_ids() {
+            if self.clients[&to].telemetry {
+                out.push(Outgoing {
+                    to,
+                    message: EngineMessage::Telemetry(telemetry.clone()),
+                });
+            }
+        }
+    }
+
+    fn client_ids(&self) -> Vec<ClientId> {
+        let mut ids: Vec<_> = self.clients.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn poll_autosave(&mut self, now: Instant) {
+        if self.autosave.is_none()
+            && interval_due(self.last_storage_attempt, now, TELEMETRY_INTERVAL)
+            && let Some(store) = &self.store
+        {
+            self.last_storage_attempt = Some(now);
+            match Autosave::start(store.clone()) {
+                Ok(mut autosave) => {
+                    if self.committed {
+                        autosave.committed(now);
+                    }
+                    self.autosave = Some(autosave);
+                }
+                Err(_) => self.storage_failures = self.storage_failures.saturating_add(1),
+            }
+        }
+        if let Some(autosave) = &mut self.autosave {
+            autosave.poll(now, &self.show);
+        }
+    }
+}
+
+fn interval_due(previous: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    previous.is_none_or(|previous| now.saturating_duration_since(previous) >= interval)
+}
+
+fn nanos_u32(time: Duration) -> u32 {
+    u32::try_from(time.as_nanos()).unwrap_or(u32::MAX)
+}
+
+fn average_ns(time: Duration, blocks: u64) -> u32 {
+    if blocks == 0 {
+        0
+    } else {
+        u32::try_from(time.as_nanos() / u128::from(blocks)).unwrap_or(u32::MAX)
+    }
+}
+
+fn needs_plan(edit: &Edit) -> bool {
+    !matches!(
+        edit,
+        Edit::RenameStrip { .. }
+            | Edit::SetColour { .. }
+            | Edit::RenameShow(_)
+            | Edit::PutTemplate(_)
+            | Edit::RemoveTemplate(_)
+            | Edit::PutScene(_)
+            | Edit::RemoveScene(_)
+            | Edit::SetSafes(_)
+            | Edit::SetMidiMap(_)
+            | Edit::SetOsc(_)
+            | Edit::SetClock(_)
+    )
+}
+
+fn added_objects(before: &Show, after: &Show) -> Vec<ObjectRef> {
+    let mut added = Vec::new();
+    added.extend(
+        after
+            .channels
+            .iter()
+            .filter(|channel| !before.channels.iter().any(|old| old.id == channel.id))
+            .map(|channel| ObjectRef::Channel(channel.id)),
+    );
+    added.extend(
+        after
+            .buses
+            .iter()
+            .filter(|bus| !before.buses.iter().any(|old| old.id == bus.id))
+            .map(|bus| ObjectRef::Bus(bus.id)),
+    );
+    added.extend(
+        after
+            .fx
+            .iter()
+            .filter(|fx| !before.fx.iter().any(|old| old.id == fx.id))
+            .map(|fx| ObjectRef::Fx(fx.id)),
+    );
+    added
+}
+
+/// Objects touched by edits that change cost without adding an object.
+fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
+    let mut objects = Vec::new();
+    for edit in edits {
+        match edit {
+            Edit::AddSend { from, send } => {
+                objects.extend([(*from).into(), ObjectRef::Bus(send.bus)]);
+            }
+            Edit::RemoveSend { from, to } => objects.extend([(*from).into(), ObjectRef::Bus(*to)]),
+            Edit::SetBusProfile { bus, .. }
+            | Edit::MoveBus { bus, .. }
+            | Edit::RemoveBus(bus)
+            | Edit::SetCueSource(lambda_model::CueSource::Bus(bus)) => {
+                objects.push(ObjectRef::Bus(*bus));
+            }
+            Edit::MoveFx { fx, .. } | Edit::RemoveFx(fx) => objects.push(ObjectRef::Fx(*fx)),
+            Edit::PatchOutput(patch) => match patch.source {
+                OutputSource::Bus(bus) => objects.push(ObjectRef::Bus(bus)),
+                OutputSource::Direct { channel, .. } => objects.push(ObjectRef::Channel(channel)),
+                OutputSource::Cue => {}
+            },
+            Edit::UnpatchOutput(output) => {
+                for patch in &before.patch.outputs {
+                    if patch.output == *output {
+                        match patch.source {
+                            OutputSource::Bus(bus) => objects.push(ObjectRef::Bus(bus)),
+                            OutputSource::Direct { channel, .. } => {
+                                objects.push(ObjectRef::Channel(channel));
+                            }
+                            OutputSource::Cue => {}
+                        }
+                    }
+                }
+            }
+            Edit::PatchInput(patch) => objects.push(ObjectRef::Channel(patch.channel)),
+            Edit::UnpatchInput { channel, .. }
+            | Edit::MoveChannel { channel, .. }
+            | Edit::RemoveChannel(channel) => objects.push(ObjectRef::Channel(*channel)),
+            _ => {}
+        }
+    }
+    objects.sort_unstable();
+    objects.dedup();
+    objects
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

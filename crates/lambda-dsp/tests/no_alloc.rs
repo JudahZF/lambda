@@ -1,0 +1,179 @@
+//! Real-time rule: FX and base controls, processing and reset do not allocate
+//! or free. Instances and buffers are made outside the allocation guard.
+
+use std::hint::black_box;
+
+use assert_no_alloc::{AllocDisabler, assert_no_alloc};
+use lambda_dsp::base::{
+    AlignmentDelay, Base, GainStage, Mute, Pan, PeakMeter, Polarity, Send, alignment_samples,
+    balance_gains, pan_gains, sum_into,
+};
+use lambda_dsp::{
+    Fx, FxKind, Kernel, KernelConfig, MAX_BLOCK_FRAMES, ParamDesc, ParamId, SampleRate, Width,
+};
+
+#[global_allocator]
+static ALLOCATOR: AllocDisabler = AllocDisabler;
+
+const BLOCK_SIZES: [usize; 4] = [1, 12, 64, MAX_BLOCK_FRAMES];
+
+fn check_parameters(params: &[ParamDesc], mut run: impl FnMut(ParamId, f32, usize)) {
+    for param in params {
+        for value in [param.min, param.max, param.default] {
+            for frames in BLOCK_SIZES {
+                assert_no_alloc(|| run(param.id, value, frames));
+            }
+        }
+    }
+}
+
+#[test]
+fn every_fx_control_process_and_reset_is_allocation_free() {
+    for kind in FxKind::ALL {
+        for rate in SampleRate::ALL {
+            for width in Width::ALL {
+                let config = KernelConfig::new(rate, width, MAX_BLOCK_FRAMES).unwrap();
+                let mut fx = Fx::new(kind, &config);
+                let mut left = [0.0; MAX_BLOCK_FRAMES];
+                let mut right = [0.0; MAX_BLOCK_FRAMES];
+                check_parameters(kind.params(), |id, value, frames| {
+                    fx.set_param(id, value);
+                    left[..frames].fill(0.25);
+                    right[..frames].fill(-0.125);
+                    let mut channels = [&mut left[..frames], &mut right[..frames]];
+                    fx.process(&mut channels[..width.channels()]);
+                    black_box(fx.gain_reduction_db());
+                    black_box(&channels);
+                });
+                assert_no_alloc(|| {
+                    fx.reset();
+                    black_box(fx.latency());
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn base_strip_controls_process_and_reset_are_allocation_free() {
+    for rate in SampleRate::ALL {
+        for width in Width::ALL {
+            let config = KernelConfig::new(rate, width, MAX_BLOCK_FRAMES).unwrap();
+            let mut base = Base::new(&config);
+            let input = [0.25; MAX_BLOCK_FRAMES];
+            let mut left = [0.0; MAX_BLOCK_FRAMES];
+            let mut right = [0.0; MAX_BLOCK_FRAMES];
+            check_parameters(Base::PARAMS, |id, value, frames| {
+                base.set_param(id, value);
+                left[..frames].fill(0.25);
+                right[..frames].fill(-0.125);
+                let mut channels = [&mut left[..frames], &mut right[..frames]];
+                base.process(&mut channels[..width.channels()]);
+                black_box(&channels);
+                if width == Width::Mono {
+                    base.process_mono_to_stereo(
+                        &input[..frames],
+                        &mut left[..frames],
+                        &mut right[..frames],
+                    );
+                }
+                black_box(base.meter.read_and_reset());
+            });
+            assert_no_alloc(|| base.reset());
+        }
+    }
+}
+
+#[test]
+fn direct_base_primitives_are_allocation_free_at_control_endpoints() {
+    for rate in SampleRate::ALL {
+        for width in Width::ALL {
+            let mut gains = [GainStage::new(rate, 0.0), GainStage::new(rate, 0.0)];
+            let mut delays = [AlignmentDelay::new(rate), AlignmentDelay::new(rate)];
+            let mut mutes = [Mute::new(rate), Mute::new(rate)];
+            let mut pan = Pan::new(rate);
+            let mut send = Send::new(rate);
+            let mut meter = PeakMeter::new(width);
+            let source_left = [0.25; MAX_BLOCK_FRAMES];
+            let source_right = [-0.125; MAX_BLOCK_FRAMES];
+            let mut left = [0.0; MAX_BLOCK_FRAMES];
+            let mut right = [0.0; MAX_BLOCK_FRAMES];
+            let mut sum_left = [0.0; MAX_BLOCK_FRAMES];
+            let mut sum_right = [0.0; MAX_BLOCK_FRAMES];
+            for (gain_db, delay_ms, position, polarity, muted, sum_gain) in [
+                (f32::NEG_INFINITY, 0.0, -1.0, Polarity::Normal, false, 0.0),
+                (24.0, 10.0, 1.0, Polarity::Inverted, true, 1.0),
+                (0.0, 0.0, 0.0, Polarity::Normal, false, 1.0),
+            ] {
+                for frames in BLOCK_SIZES {
+                    assert_no_alloc(|| {
+                        let delay_samples = alignment_samples(rate, delay_ms);
+                        for side in 0..width.channels() {
+                            gains[side].set_gain_db(gain_db);
+                            delays[side].set_delay_samples(delay_samples);
+                            mutes[side].set_muted(muted);
+                        }
+                        pan.set_position(position);
+                        send.gain.set_gain_db(gain_db);
+                        send.pan.set_position(position);
+                        black_box(pan_gains(position));
+                        black_box(balance_gains(position));
+
+                        left[..frames].copy_from_slice(&source_left[..frames]);
+                        right[..frames].copy_from_slice(&source_right[..frames]);
+                        let mut channels = [&mut left[..frames], &mut right[..frames]];
+                        for (side, samples) in channels[..width.channels()].iter_mut().enumerate() {
+                            gains[side].process(samples);
+                            polarity.process(samples);
+                            delays[side].process(samples);
+                            mutes[side].process(samples);
+                        }
+                        let (left, right) = channels.split_at_mut(1);
+                        for (left, right) in left[0].iter_mut().zip(right[0].iter_mut()) {
+                            let [left_gain, right_gain] = pan.next_gains(width);
+                            *left *= left_gain;
+                            if width == Width::Stereo {
+                                *right *= right_gain;
+                            }
+                        }
+                        let taps = [&channels[0][..], &channels[1][..]];
+                        meter.accumulate(&taps[..width.channels()]);
+                        black_box(meter.read_and_reset());
+
+                        sum_left[..frames].fill(0.0);
+                        sum_right[..frames].fill(0.0);
+                        if width == Width::Mono {
+                            send.add_mono(
+                                &source_left[..frames],
+                                &mut sum_left[..frames],
+                                &mut sum_right[..frames],
+                            );
+                        } else {
+                            send.add_stereo(
+                                &source_left[..frames],
+                                &source_right[..frames],
+                                &mut sum_left[..frames],
+                                &mut sum_right[..frames],
+                            );
+                        }
+                        sum_into(&source_left[..frames], sum_gain, &mut sum_left[..frames]);
+                        sum_into(&source_right[..frames], sum_gain, &mut sum_right[..frames]);
+                        black_box(&sum_left[..frames]);
+                        black_box(&sum_right[..frames]);
+                    });
+                }
+            }
+            assert_no_alloc(|| {
+                for side in 0..width.channels() {
+                    gains[side].reset();
+                    delays[side].reset();
+                    mutes[side].reset();
+                    black_box(delays[side].max_delay_samples());
+                }
+                pan.reset();
+                send.reset();
+                meter.reset();
+            });
+        }
+    }
+}

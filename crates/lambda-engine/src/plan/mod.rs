@@ -1,0 +1,195 @@
+//! The plan compiler and the plan (owner: compiler).
+//!
+//! The compiler turns a validated show into a [`Plan`] in two steps, both on
+//! the control thread:
+//!
+//! 1. [`Layout::new`] decides the structure: layers, tasks, the source order
+//!    of each bus, latency compensation, the parameter slot index and the
+//!    cost items of each task ([`Layout::costs`], for [`crate::cost::admit`]).
+//!    It allocates no DSP state, so a rejected transaction costs little.
+//! 2. [`Plan::build`] makes every buffer, every FX instance and all strip
+//!    state, and the carry-over map from the previous plan.
+//!
+//! The plan implements [`Program`](crate::exec::Program):
+//!
+//! - Layer 0: channel batches of [`BATCH_CHANNELS`] channels per task. A
+//!   channel task runs: patch input (source A or B), trim, polarity,
+//!   alignment delay, inserts in order (bypass selects the delayed dry path), the
+//!   pre-fader tap, mute, fader, post-fader tap, pan or balance, meters.
+//! - Layers 1 to D: one layer per bus depth. Depth 1 holds the buses fed
+//!   only by channels (and buses with no source), depth 2 the buses fed by
+//!   depth-1 buses, and so on. A bus task gathers its own sources in a fixed
+//!   order: each channel or bus send at its tap, with its level and pan,
+//!   through a compensation delay so that all sources arrive aligned. Then
+//!   inserts, mute, fader, pan, taps and meters.
+//! - The last layer: parallel tasks. The cue task sums the cue bus (PFL or
+//!   AFL of the soloed strips, or its idle source); it exists only if an
+//!   output plays the cue bus. Each output task takes up to
+//!   [`OUTPUT_BATCH`] bus or direct entries of the output patch and delays
+//!   each signal by its output compensation.
+//! - After the pool, the lead assembles the output block
+//!   ([`Plan::output`]): silence, then each patch entry in patch order (a
+//!   later entry overwrites an earlier one on the same output channel).
+//!
+//! Rules:
+//!
+//! - A task writes only buffers that it owns. Shared buffers and FX state
+//!   sit in `AtomicRefCell`; the layer schedule rules out conflicts, and a
+//!   conflict panics (a bug).
+//! - Each bus sums its sources in a fixed order (the show order of the
+//!   sending strips: channels, then buses), so the output is bit-identical
+//!   for any worker count.
+//! - Use the `lambda_dsp::base` primitives (`GainStage`, `Polarity`,
+//!   `AlignmentDelay`, `Mute`, `Pan`, `Send`, `PeakMeter`, `sum_into`); do
+//!   not reimplement them.
+//! - Parameters that may change without a compile (source side, send tap,
+//!   send on, bypass, solo) select paths at run time. So a bus gathers every
+//!   strip that has a send to it, and the cue task can read the PFL and AFL
+//!   tap of every strip.
+//!
+//! Signal widths (the contract with the exact arithmetic is
+//! `spec/dsp/base.md`, "Engine signal widths"):
+//!
+//! - A strip has three taps: pre-fader (strip width), post-fader before pan
+//!   (strip width) and post-fader after pan or balance (always stereo).
+//! - Into a stereo bus, a pre-fader send uses the send pan (mono source) or
+//!   balance (stereo source). A post-fader send takes the strip's panned
+//!   signal and uses the send pan as balance.
+//! - Into a mono bus, a send takes the tap before pan. A stereo source adds
+//!   `(left + right) / 2`. The send pan has no effect.
+//! - An output of a mono bus is its post-fader signal before pan; an output
+//!   of a stereo bus is its signal after balance.
+//! - Channel direct outputs have channel width and never pan. Pre-insert
+//!   reads after trim, polarity and alignment; pre-fader reads after inserts;
+//!   post-fader reads after mute and fader, before pan.
+//! - The cue bus is stereo. A mono strip feeds both sides at its PFL tap;
+//!   channel AFL is the panned tap. Bus AFL and the idle source use the bus
+//!   output signal; a mono bus feeds both cue sides before pan.
+//!
+//! Latency:
+//!
+//! - The latency of a strip is the fixed FX latency of its inserts (also
+//!   when bypassed: a bypassed insert delays by its latency) plus, for a
+//!   bus, the latest arrival of its sources.
+//! - Each bus source has a compensation delay, so that all sources of a bus
+//!   arrive aligned.
+//! - Every output plays at the plan latency ([`Layout::latency`]): the
+//!   longest path to any output. A bus or direct output delays its signal; the
+//!   cue bus delays each solo source and its idle source. If an output plays
+//!   the cue bus, the plan latency covers every strip, because any strip can
+//!   be soloed. The runtime adds one block.
+//! - A pre-insert direct tap has zero compensated latency. Other direct
+//!   taps have the channel insert latency. Placeholder inserts have no
+//!   kernel, latency or cost and leave samples unchanged.
+//! - Compensation does not cover the alignment delay: that is the
+//!   operator's deliberate offset. It is not part of the plan latency, and a
+//!   change to it does not compile.
+//! - A cue solo delay runs only while its strip is soloed; a new solo starts
+//!   with a clear delay, so it plays silence for its delay length first.
+//!
+//! Carry-over: [`Plan::build`] pairs the state of surviving objects with
+//! the previous plan; `Plan::install` swaps it in, so effects, delay
+//! lines (also output and cue compensation) and ramps continue. A new strip
+//! or send fades in.
+
+mod buffer;
+mod build;
+mod layout;
+mod meters;
+mod state;
+#[cfg(test)]
+mod tests;
+
+use std::time::Duration;
+
+use lambda_dsp::{MAX_BLOCK_FRAMES, SampleRate};
+use lambda_model::ParamValue;
+
+pub use buffer::Planar;
+pub use build::Plan;
+pub use layout::Layout;
+pub use meters::{MeterTap, Meters};
+
+/// The number of channels in one layer-0 task.
+pub const BATCH_CHANNELS: usize = 8;
+
+/// The most output patch entries in one output task of the last layer.
+pub const OUTPUT_BATCH: usize = 8;
+
+/// The ID of a plan. The control thread gives each plan the next ID, so
+/// later plans have larger IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PlanId(pub u64);
+
+/// The frames of one block, `1..=MAX_BLOCK_FRAMES`. Fixed for the life of a
+/// runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BlockFrames(u16);
+
+impl BlockFrames {
+    /// A block size, or `None` outside `1..=MAX_BLOCK_FRAMES`.
+    pub const fn new(frames: u16) -> Option<Self> {
+        if frames == 0 || frames as usize > MAX_BLOCK_FRAMES {
+            None
+        } else {
+            Some(Self(frames))
+        }
+    }
+
+    /// The frames, as on the wire.
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+
+    /// The frames, for indexing.
+    pub const fn frames(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// The I/O channel counts of the active backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IoChannels {
+    /// Input channels.
+    pub inputs: u16,
+    /// Output channels.
+    pub outputs: u16,
+}
+
+/// The fixed facts that a plan is built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanConfig {
+    /// The system rate of the running device.
+    pub rate: SampleRate,
+    /// The block size.
+    pub block: BlockFrames,
+    /// The I/O channels of the active backend.
+    pub io: IoChannels,
+}
+
+impl PlanConfig {
+    /// The time of one block.
+    pub fn period(&self) -> Duration {
+        Duration::from_nanos(
+            u64::from(self.block.get()) * 1_000_000_000 / u64::from(self.rate.hz()),
+        )
+    }
+}
+
+/// The index of one parameter target in a plan. Valid only for the plan
+/// that made it ([`Plan::param_slot`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ParamSlot(pub u32);
+
+/// One parameter change for the lead. The control thread makes it and
+/// pushes it into the parameter ring; the lead applies it before the next
+/// block. Fixed size and `Copy`: no allocation on either side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParamRecord {
+    /// The plan whose slot index `slot` comes from.
+    pub plan: PlanId,
+    /// The target.
+    pub slot: ParamSlot,
+    /// The new target value. Kernels and base primitives smooth it.
+    pub value: ParamValue,
+}

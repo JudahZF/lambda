@@ -1,0 +1,326 @@
+//! Builds the transactions of the screens: new channels (with a
+//! template), new buses, new FX instances and MIDI bindings. Pure: the
+//! engine admits and commits them.
+
+use lambda_model::{
+    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, Edit, FxId, FxInstance, FxKind,
+    InsertCount, InsertSlot, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage,
+    MidiPattern, ModelError, ParamRef, SceneId, Show, StripRef, TemplateId, U7, Width, range,
+};
+
+use crate::screens::strip::{Base, base_param};
+
+/// What the add-channels form asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewChannels {
+    /// How many channels, 1 or more.
+    pub count: u8,
+    /// Mono or stereo.
+    pub width: Width,
+    /// The insert count, fixed from now on.
+    pub inserts: InsertCount,
+    /// The template that fills the inserts.
+    pub template: Option<TemplateId>,
+    /// True to add a send to every main bus.
+    pub send_to_main: bool,
+}
+
+impl Default for NewChannels {
+    fn default() -> Self {
+        Self {
+            count: 1,
+            width: Width::Mono,
+            inserts: InsertCount::Four,
+            template: None,
+            send_to_main: true,
+        }
+    }
+}
+
+/// What the add-bus form asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewBus {
+    /// The preset.
+    pub preset: BusPreset,
+    /// Mono or stereo.
+    pub width: Width,
+    /// The input profile.
+    pub profile: BusProfile,
+}
+
+impl Default for NewBus {
+    fn default() -> Self {
+        Self {
+            preset: BusPreset::Aux,
+            width: Width::Stereo,
+            profile: BusProfile::In64,
+        }
+    }
+}
+
+/// Sends from a new strip to every main bus of `show`.
+fn main_sends(show: &Show) -> impl Iterator<Item = BusSend> + '_ {
+    show.buses
+        .iter()
+        .filter(|bus| bus.preset == BusPreset::Main)
+        .map(|bus| BusSend::new(bus.id, bus.preset.default_tap()))
+}
+
+/// The edits that add channels at the end of the channel order, named
+/// `Ch n` after the last channel.
+///
+/// # Errors
+///
+/// [`ModelError::NotFound`] for an unknown template, and
+/// [`ModelError::TemplateTooLong`] when the template fills more positions
+/// than the channel has.
+pub fn add_channels(show: &Show, form: &NewChannels) -> Result<Vec<Edit>, ModelError> {
+    let template = form
+        .template
+        .map(|id| {
+            show.templates
+                .iter()
+                .find(|template| template.id == id)
+                .ok_or(lambda_model::ObjectRef::Template(id))
+        })
+        .transpose()
+        .map_err(ModelError::NotFound)?;
+    let mut edits = Vec::new();
+    for offset in 0..u32::from(form.count) {
+        let at = u32::try_from(show.channels.len()).unwrap_or(u32::MAX) + offset;
+        let mut channel = Channel::new(
+            ChannelId::generate(),
+            format!("Ch {}", at + 1),
+            form.width,
+            form.inserts,
+        );
+        if form.send_to_main {
+            channel.sends.extend(main_sends(show));
+        }
+        match template {
+            Some(template) => edits.extend(template.edits(channel, at, FxId::generate)?),
+            None => edits.push(Edit::AddChannel { channel, at }),
+        }
+    }
+    Ok(edits)
+}
+
+/// The edit that adds a bus at the end of the bus order. A group or FX
+/// return sends to every main bus; its name counts the buses of its preset.
+pub fn add_bus(show: &Show, form: NewBus) -> Edit {
+    let mut bus = Bus::new(BusId::generate(), form.preset, form.width, form.profile);
+    let same = show
+        .buses
+        .iter()
+        .filter(|other| other.preset == form.preset)
+        .count();
+    if same > 0 {
+        bus.name = format!("{} {}", form.preset.default_name(), same + 1);
+    }
+    if matches!(form.preset, BusPreset::Group | BusPreset::FxReturn) {
+        bus.sends.extend(main_sends(show));
+    }
+    Edit::AddBus {
+        at: u32::try_from(show.buses.len()).unwrap_or(u32::MAX),
+        bus,
+    }
+}
+
+/// The edit that creates an FX instance of `kind` in an empty insert
+/// position. The instance takes the width of the strip.
+///
+/// # Errors
+///
+/// [`ModelError::NotFound`] when the strip does not exist.
+pub fn create_fx(show: &Show, slot: InsertSlot, kind: FxKind) -> Result<Edit, ModelError> {
+    let width = show.strip(slot.strip)?.width();
+    Ok(Edit::CreateFx {
+        fx: FxInstance::new(FxId::generate(), kind, width),
+        slot,
+    })
+}
+
+/// The edit that removes `strip`.
+pub fn remove_strip(strip: StripRef) -> Edit {
+    match strip {
+        StripRef::Channel(id) => Edit::RemoveChannel(id),
+        StripRef::Bus(id) => Edit::RemoveBus(id),
+    }
+}
+
+/// The level that MIDI data 0 sets on a fader or the cue level, in dB.
+/// MIDI cannot set "Off": a binding's range is finite.
+pub const MIDI_FLOOR_DB: f32 = -80.0;
+
+/// What a MIDI binding controls, as the MIDI map editor offers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MidiControl {
+    /// The fader of a strip, [`MIDI_FLOOR_DB`] to the top.
+    Fader(StripRef),
+    /// The pan of a strip, left to right.
+    Pan(StripRef),
+    /// Toggles the mute of a strip.
+    Mute(StripRef),
+    /// Recalls a scene.
+    Scene(SceneId),
+    /// The cue level, [`MIDI_FLOOR_DB`] to the top.
+    CueLevel,
+}
+
+impl MidiControl {
+    /// The action of a binding for this control.
+    pub fn action(self) -> MidiAction {
+        let level = |target| MidiAction::SetParam {
+            target,
+            min: MIDI_FLOOR_DB,
+            max: *range::FADER_DB.end(),
+        };
+        match self {
+            Self::Fader(strip) => level(base_param(strip, Base::Fader)),
+            Self::Pan(strip) => MidiAction::SetParam {
+                target: base_param(strip, Base::Pan),
+                min: *range::PAN.start(),
+                max: *range::PAN.end(),
+            },
+            Self::Mute(strip) => MidiAction::ToggleMute(strip),
+            Self::Scene(scene) => MidiAction::RecallScene(scene),
+            Self::CueLevel => level(ParamRef::CueLevel),
+        }
+    }
+}
+
+/// The kind of a MIDI message, without its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageKind {
+    /// A control change.
+    ControlChange,
+    /// A note.
+    Note,
+    /// A program change.
+    ProgramChange,
+}
+
+/// The MIDI map editor's form for a new binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewBinding {
+    /// The control to bind, once the operator picks one.
+    pub control: Option<MidiControl>,
+    /// The MIDI channel as operators count it, 1 to 16.
+    pub channel: u8,
+    /// The message kind.
+    pub kind: MessageKind,
+    /// The controller, note or program number, 0 to 127.
+    pub number: u8,
+}
+
+impl Default for NewBinding {
+    fn default() -> Self {
+        Self {
+            control: None,
+            channel: 1,
+            kind: MessageKind::ControlChange,
+            number: 0,
+        }
+    }
+}
+
+impl NewBinding {
+    /// The pattern of the form, or `None` when a number is out of range.
+    pub fn pattern(&self) -> Option<MidiPattern> {
+        let number = U7::new(self.number)?;
+        Some(MidiPattern {
+            channel: MidiChannel::new(self.channel.checked_sub(1)?)?,
+            message: match self.kind {
+                MessageKind::ControlChange => MidiMessage::ControlChange(number),
+                MessageKind::Note => MidiMessage::Note(number),
+                MessageKind::ProgramChange => MidiMessage::ProgramChange(number),
+            },
+        })
+    }
+
+    /// Fills the pattern fields from a message that MIDI learn heard.
+    pub fn learn(&mut self, pattern: MidiPattern) {
+        self.channel = pattern.channel.get() + 1;
+        (self.kind, self.number) = match pattern.message {
+            MidiMessage::ControlChange(n) => (MessageKind::ControlChange, n.get()),
+            MidiMessage::Note(n) => (MessageKind::Note, n.get()),
+            MidiMessage::ProgramChange(n) => (MessageKind::ProgramChange, n.get()),
+        };
+    }
+}
+
+/// The edit that binds `pattern` to `control`. An earlier binding of the
+/// same pattern goes, so the new one is the binding that matches.
+pub fn bind(show: &Show, pattern: MidiPattern, control: MidiControl) -> Edit {
+    let mut map: Vec<MidiBinding> = show
+        .midi
+        .0
+        .iter()
+        .filter(|binding| binding.pattern != pattern)
+        .copied()
+        .collect();
+    map.push(MidiBinding {
+        pattern,
+        action: control.action(),
+    });
+    Edit::SetMidiMap(MidiMap(map))
+}
+
+#[cfg(test)]
+mod tests {
+    use lambda_model::{ChannelTemplate, ClockSource, ParamValues, SampleRate, ShowId, TemplateFx};
+
+    use super::*;
+
+    /// A templated channel with main sends is one valid transaction: the
+    /// model applies it, the template fills the inserts, and the channel
+    /// sends to main.
+    #[test]
+    fn templated_channels_apply_as_one_transaction() {
+        let mut show = Show::new(
+            ShowId::generate(),
+            "Test",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        let main = add_bus(
+            &show,
+            NewBus {
+                preset: BusPreset::Main,
+                ..NewBus::default()
+            },
+        );
+        show.apply(&[main]).expect("a main bus applies");
+        let template = ChannelTemplate {
+            id: TemplateId::generate(),
+            name: "Vocal".into(),
+            inserts: vec![
+                Some(TemplateFx {
+                    kind: FxKind::HpLp,
+                    params: ParamValues::default(),
+                }),
+                None,
+                Some(TemplateFx {
+                    kind: FxKind::Compressor,
+                    params: ParamValues::default(),
+                }),
+            ],
+        };
+        show.apply(&[Edit::PutTemplate(template.clone())])
+            .expect("the template applies");
+        let form = NewChannels {
+            count: 2,
+            template: Some(template.id),
+            ..NewChannels::default()
+        };
+        let edits = add_channels(&show, &form).expect("the edits build");
+        show.apply(&edits).expect("the transaction applies");
+        assert_eq!(show.channels.len(), 2);
+        assert_eq!(show.fx.len(), 4);
+        let channel = &show.channels[1];
+        assert_eq!(channel.name, "Ch 2");
+        assert!(channel.inserts[0].is_some() && channel.inserts[1].is_none());
+        assert_eq!(channel.sends.len(), 1);
+        assert_eq!(channel.sends[0].bus, show.buses[0].id);
+    }
+}

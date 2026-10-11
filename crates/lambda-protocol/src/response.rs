@@ -1,0 +1,200 @@
+//! Engine responses to requests.
+
+use lambda_model::{ModelError, ObjectRef, Show, ShowId};
+use minicbor::decode::{Decoder, Error as DecodeError};
+use minicbor::{Decode, Encode};
+
+use crate::capabilities::DspLoad;
+use crate::request::Chunk;
+
+/// The revision of the running show within one [`crate::RunId`]. It
+/// increases by one per commit, structural or parameter. It is not stored
+/// in the show document. Revisions from different runs cannot be compared.
+/// CDDL `revision`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[cbor(transparent)]
+pub struct Revision(#[n(0)] pub u64);
+
+impl Revision {
+    /// The revision after this one.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
+/// The reply to an admitted transaction. CDDL `accepted`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct Accepted {
+    /// Key 0: the new revision.
+    #[n(0)]
+    pub revision: Revision,
+    /// Key 1: the DSP use of the new graph.
+    #[n(1)]
+    pub load: DspLoad,
+    /// Key 2: the engine latency of the new graph, in samples.
+    #[n(2)]
+    pub latency: u32,
+}
+
+/// An engine limit that a transaction breaks. CDDL `limit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum Limit {
+    /// The DSP budget, in nanoseconds per block.
+    #[n(0)]
+    DspBudget,
+    /// The I/O channels of the backend.
+    #[n(1)]
+    IoChannels,
+    /// The insert positions that the engine runs.
+    #[n(2)]
+    Inserts,
+    /// The input connections of a bus.
+    #[n(3)]
+    BusInputs,
+    /// The system rate.
+    #[n(4)]
+    Rate,
+}
+
+/// One reason for a rejection. CDDL `reason`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct Reason {
+    /// Key 0: the limit.
+    #[n(0)]
+    pub limit: Limit,
+    /// Key 1: what the transaction needs, in the limit's unit.
+    #[n(1)]
+    pub needed: u64,
+    /// Key 2: what the engine has.
+    #[n(2)]
+    pub available: u64,
+    /// Key 3: the objects that the operator must change.
+    #[n(3)]
+    pub objects: Vec<ObjectRef>,
+}
+
+/// The reply to a transaction that does not fit. The running graph is
+/// unchanged. CDDL `rejected`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct Rejected {
+    /// Key 0: the revision of the running show.
+    #[n(0)]
+    pub revision: Revision,
+    /// Key 1: the reasons, at least one.
+    #[cbor(n(1), decode_with = "non_empty")]
+    pub reasons: Vec<Reason>,
+}
+
+/// Decodes an array with at least one element.
+fn non_empty<'b, Ctx, T: Decode<'b, Ctx>>(
+    d: &mut Decoder<'b>,
+    ctx: &mut Ctx,
+) -> Result<Vec<T>, DecodeError> {
+    let position = d.position();
+    let items: Vec<T> = Decode::decode(d, ctx)?;
+    if items.is_empty() {
+        Err(DecodeError::message("array must have at least one element").at(position))
+    } else {
+        Ok(items)
+    }
+}
+
+/// The reply to a subscription. CDDL `subscribed`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct Subscribed {
+    /// Key 0: the revision of the running show.
+    #[n(0)]
+    pub revision: Revision,
+    /// Key 1: the running show, if the client asked for a snapshot, its run
+    /// ID differs, or its revision is past the history. Absent when deltas
+    /// replay.
+    #[n(1)]
+    pub snapshot: Option<Box<Show>>,
+}
+
+/// A stored show. CDDL `show-entry`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct ShowEntry {
+    /// Key 0: the ID.
+    #[n(0)]
+    pub id: ShowId,
+    /// Key 1: the name.
+    #[n(1)]
+    pub name: String,
+}
+
+/// Why a request failed for a reason outside the model. CDDL `failure`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(index_only)]
+pub enum Failure {
+    /// No stored show has the ID.
+    #[n(0)]
+    ShowNotFound,
+    /// The show store failed.
+    #[n(1)]
+    Storage,
+    /// An upload chunk does not follow the previous one, or a download
+    /// offset is past the end.
+    #[n(2)]
+    ChunkOrder,
+    /// An uploaded document is not a show of a supported format version.
+    #[n(3)]
+    BadDocument,
+    /// A request contains a value this engine does not support.
+    #[n(4)]
+    Unsupported,
+}
+
+/// The engine's response to a request. CDDL `response`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(flat)]
+pub enum Response {
+    /// Done, with no change to the running show (save, an upload chunk).
+    #[n(0)]
+    Done,
+    /// Committed with no admission (parameter sets, scene requests, show
+    /// load), at this revision.
+    #[n(1)]
+    Committed(#[n(0)] Revision),
+    /// A transaction is admitted and committed.
+    #[n(2)]
+    Accepted(#[n(0)] Accepted),
+    /// A transaction does not fit the engine.
+    #[n(3)]
+    Rejected(#[n(0)] Rejected),
+    /// The request breaks a model rule. Nothing changed.
+    #[n(4)]
+    Invalid {
+        /// The revision of the running show.
+        #[n(0)]
+        revision: Revision,
+        /// The rule.
+        #[n(1)]
+        error: ModelError,
+    },
+    /// A structural change (`Change::Edits` or `Change::Show`) was committed
+    /// after the transaction's `base`. The engine records the revision of
+    /// the last structural commit. Parameter commits alone do not make a
+    /// transaction stale. Carries the current revision. Nothing changed.
+    #[n(5)]
+    Stale(#[n(0)] Revision),
+    /// The subscription is in place.
+    #[n(6)]
+    Subscribed(#[n(0)] Subscribed),
+    /// The stored shows.
+    #[n(7)]
+    ShowList(#[n(0)] Vec<ShowEntry>),
+    /// A chunk of a stored show.
+    #[n(8)]
+    ShowChunk(#[n(0)] Chunk),
+    /// The request failed.
+    #[n(9)]
+    Failed(#[n(0)] Failure),
+}

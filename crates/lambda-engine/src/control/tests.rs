@@ -1,0 +1,1392 @@
+//! Control contract regressions.
+
+#![allow(
+    clippy::float_cmp,
+    reason = "Model targets and unchanged values must be exact."
+)]
+
+use std::num::NonZeroU16;
+
+use lambda_model::{
+    Channel, ChannelId, ClockSource, GroupSet, InsertCount, ParamGroup, RecallScope, SceneId,
+    ScopeRule, ShowId, SourceSide, StripSet,
+};
+use lambda_protocol::{Chunk, ProtocolVersion, Transaction};
+
+use super::*;
+use crate::cost::{BudgetPercent, Op, WorkerChoice};
+use crate::plan::{BlockFrames, IoChannels, MeterTap, ParamSlot};
+use crate::runtime::{PARAM_RING, PLAN_RING, Step};
+use crate::{Engine, start};
+use lambda_model::{ChannelParam, SampleRate, Width};
+
+fn empty_show() -> Show {
+    Show::new(
+        ShowId::generate(),
+        "Test",
+        SampleRate::Hz48000,
+        ClockSource::Local("Test".into()),
+    )
+}
+
+fn channel(name: &str) -> Channel {
+    Channel::new(ChannelId::generate(), name, Width::Mono, InsertCount::Four)
+}
+
+fn config(history: usize, store: Option<ShowStore>) -> EngineConfig {
+    let plan = PlanConfig {
+        rate: SampleRate::Hz48000,
+        block: BlockFrames::new(128).unwrap(),
+        io: IoChannels {
+            inputs: 2,
+            outputs: 2,
+        },
+    };
+    EngineConfig {
+        engine: EngineId(ShowId::generate().0),
+        plan,
+        fx: crate::FxKinds::default(),
+        policy: Policy {
+            pool: NonZeroU16::new(1).unwrap(),
+            workers: WorkerChoice::Fewest,
+            budget: BudgetPercent::DEFAULT,
+        },
+        realtime: None,
+        costs: CostModel::free(plan.rate, plan.block),
+        backends: vec![],
+        store,
+        history,
+    }
+}
+
+fn engine(show: Show, history: usize) -> Engine {
+    start(config(history, None), show, ()).unwrap()
+}
+
+fn set(target: ParamRef, value: ParamValue) -> ParamSet {
+    ParamSet {
+        target,
+        value,
+        ramp: None,
+    }
+}
+
+fn request(control: &mut EngineControl, request: Request, now: Instant) -> Response {
+    control.handle(Origin::Local, request, now, &mut vec![])
+}
+
+fn fill_params(control: &mut EngineControl) {
+    for _ in 0..PARAM_RING {
+        control
+            .link
+            .send_param(ParamRecord {
+                plan: control.plans.back().unwrap().id(),
+                slot: ParamSlot(u32::MAX),
+                value: ParamValue::Switch(false),
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn rejection_and_invalid_sets_leave_the_show_revision_and_ramps_unchanged() {
+    let mut show = empty_show();
+    let ch = channel("One");
+    let id = ch.id;
+    let target = ParamRef::Channel(id, ChannelParam::Fader);
+    show.channels.push(ch);
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let ramped = ParamSet {
+        target,
+        value: ParamValue::Number(-20.0),
+        ramp: Ramp::from_ms(1000),
+    };
+    assert_eq!(
+        request(&mut engine.control, Request::Set(vec![ramped]), now),
+        Response::Committed(Revision(1))
+    );
+    let before = engine.control.show().clone();
+    let rejected = request(
+        &mut engine.control,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::PatchInput(lambda_model::InputPatch {
+                channel: id,
+                side: SourceSide::A,
+                input: lambda_model::IoChannel(50),
+            })],
+        }),
+        now,
+    );
+    assert!(
+        matches!(rejected, Response::Rejected(Rejected { ref reasons, .. }) if reasons.iter().any(|reason| reason.limit == Limit::IoChannels))
+    );
+    assert_eq!(engine.control.show(), &before);
+    assert_eq!(engine.control.revision(), Revision(1));
+    let invalid = request(
+        &mut engine.control,
+        Request::Set(vec![
+            set(target, ParamValue::Number(-10.0)),
+            set(target, ParamValue::Number(11.0)),
+        ]),
+        now,
+    );
+    assert!(matches!(invalid, Response::Invalid { .. }));
+    assert_eq!(engine.control.show(), &before);
+    assert_eq!(engine.control.revision(), Revision(1));
+    assert!(engine.control.ramps.value(&target, now).is_some());
+}
+
+/// The runtime has one rate: a rate change commits without a plan, the
+/// old plan keeps running, and the host gets a typed restart signal. Caps
+/// still apply at the new rate.
+#[test]
+fn rate_change_commits_without_a_plan_and_asks_for_a_restart() {
+    let mut show = empty_show();
+    let ch = channel("One");
+    let id = ch.id;
+    show.channels.push(ch);
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let plan = engine.control.plans.back().unwrap().id();
+    let latency = engine.control.latency();
+    assert_eq!(engine.control.restart(), None);
+    let too_wide = Edit::PatchInput(lambda_model::InputPatch {
+        channel: id,
+        side: SourceSide::A,
+        input: lambda_model::IoChannel(50),
+    });
+    let rejected = request(
+        &mut engine.control,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::SetRate(SampleRate::Hz96000), too_wide],
+        }),
+        now,
+    );
+    assert!(
+        matches!(rejected, Response::Rejected(Rejected { ref reasons, .. }) if reasons.iter().all(|reason| reason.limit == Limit::IoChannels))
+    );
+    assert_eq!(engine.control.restart(), None);
+    let accepted = request(
+        &mut engine.control,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::SetRate(SampleRate::Hz96000)],
+        }),
+        now,
+    );
+    assert!(matches!(
+        accepted,
+        Response::Accepted(Accepted {
+            revision: Revision(1),
+            ..
+        })
+    ));
+    assert_eq!(engine.control.show().rate, SampleRate::Hz96000);
+    assert_eq!(
+        engine.control.restart(),
+        Some(Restart::Rate(SampleRate::Hz96000))
+    );
+    assert_eq!(engine.control.plans.back().unwrap().id(), plan);
+    assert_eq!(engine.control.latency(), latency);
+    assert_eq!(engine.control.capabilities().rates, [SampleRate::Hz48000]);
+}
+
+#[test]
+fn budget_rejections_name_added_objects_and_do_not_publish_a_plan() {
+    let mut engine = engine(empty_show(), 8);
+    let mut ops = HashMap::new();
+    ops.insert(Op::Strip(Width::Mono), 1_000_000_000);
+    engine.control.costs = CostModel::measured(
+        engine.control.plan_config.rate,
+        engine.control.plan_config.block,
+        ops,
+        vec![0],
+    );
+    let ch = channel("Too costly");
+    let id = ch.id;
+    let before = engine.control.show().clone();
+    let mut out = vec![];
+    let response = engine.control.handle(
+        Origin::Local,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::AddChannel { channel: ch, at: 0 }],
+        }),
+        Instant::now(),
+        &mut out,
+    );
+    let Response::Rejected(rejected) = response else {
+        panic!("expected rejection");
+    };
+    let budget = rejected
+        .reasons
+        .iter()
+        .find(|reason| reason.limit == Limit::DspBudget)
+        .unwrap();
+    assert_eq!(budget.objects, vec![ObjectRef::Channel(id)]);
+    assert_eq!(engine.control.show(), &before);
+    assert_eq!(engine.control.revision(), Revision(0));
+    assert_eq!(engine.control.plans.len(), 1);
+    assert!(out.is_empty());
+
+    let mut show = show_with_channel(channel("Sender"));
+    let bus = lambda_model::Bus::new(
+        lambda_model::BusId::generate(),
+        lambda_model::BusPreset::Aux,
+        Width::Mono,
+        lambda_model::BusProfile::In32,
+    );
+    let from = StripRef::Channel(show.channels[0].id);
+    let to = bus.id;
+    show.buses.push(bus);
+    let mut engine = super::tests::engine(show.clone(), 8);
+    let mut ops = HashMap::new();
+    ops.insert(Op::Source(Width::Mono), 1_000_000_000);
+    engine.control.costs = CostModel::measured(
+        engine.control.plan_config.rate,
+        engine.control.plan_config.block,
+        ops,
+        vec![0],
+    );
+    let response = request(
+        &mut engine.control,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::AddSend {
+                from,
+                send: lambda_model::BusSend::new(to, lambda_model::Tap::PreFader),
+            }],
+        }),
+        Instant::now(),
+    );
+    let Response::Rejected(rejected) = response else {
+        panic!("expected AddSend budget rejection");
+    };
+    let budget = rejected
+        .reasons
+        .iter()
+        .find(|reason| reason.limit == Limit::DspBudget)
+        .unwrap();
+    assert_eq!(budget.objects, vec![from.into(), ObjectRef::Bus(to)]);
+    assert_eq!(engine.control.show(), &show);
+    assert_eq!(engine.control.plans.len(), 1);
+}
+
+/// Direct output budget failures identify the channel and leave the live plan alone.
+#[test]
+fn direct_output_budget_rejections_name_the_channel() {
+    for tap in lambda_model::DirectTap::ALL {
+        let ch = channel("Near budget");
+        let id = ch.id;
+        let show = show_with_channel(ch);
+        let mut config = config(8, None);
+        let budget_ns = u64::try_from(
+            config.plan.period().as_nanos() * u128::from(config.policy.budget.get()) / 100,
+        )
+        .unwrap();
+        config.costs = CostModel::measured(
+            config.plan.rate,
+            config.plan.block,
+            HashMap::from([
+                (Op::Strip(Width::Mono), budget_ns - 1),
+                (Op::Source(Width::Mono), 2),
+                (Op::IoChannel, 0),
+            ]),
+            vec![0],
+        );
+        let mut engine = start(config, show.clone(), ()).unwrap();
+        let patch = lambda_model::OutputPatch {
+            source: OutputSource::Direct { channel: id, tap },
+            output: lambda_model::IoChannel(0),
+        };
+        let mut out = Vec::new();
+        let response = engine.control.handle(
+            Origin::Local,
+            Request::Transaction(Transaction {
+                base: Revision(0),
+                edits: vec![Edit::PatchOutput(patch)],
+            }),
+            Instant::now(),
+            &mut out,
+        );
+        let Response::Rejected(rejected) = response else {
+            panic!("expected direct output budget rejection for {tap:?}");
+        };
+        assert_eq!(rejected.reasons.len(), 1);
+        assert_eq!(rejected.reasons[0].limit, Limit::DspBudget);
+        assert_eq!(rejected.reasons[0].objects, [ObjectRef::Channel(id)]);
+        assert_eq!(engine.control.show(), &show);
+        assert_eq!(engine.control.revision(), Revision(0));
+        assert_eq!(engine.control.plans.len(), 1);
+        assert!(out.is_empty());
+
+        let mut patched = show;
+        patched.patch.outputs.push(patch);
+        assert_eq!(
+            touched_objects(&[Edit::UnpatchOutput(patch.output)], &patched),
+            [ObjectRef::Channel(id)]
+        );
+    }
+}
+
+#[test]
+fn deltas_replay_exactly_and_only_structural_commits_make_transactions_stale() {
+    let mut show = empty_show();
+    let ch = channel("One");
+    let target = ParamRef::Channel(ch.id, ChannelParam::Fader);
+    show.channels.push(ch);
+    let mut copy = show.clone();
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let client = ClientId(1);
+    let mut out = vec![];
+    engine.control.handle(
+        Origin::Client(client),
+        Request::Subscribe(Subscribe {
+            state: StateMode::Snapshot,
+            meters: vec![],
+            telemetry: false,
+            midi: false,
+        }),
+        now,
+        &mut out,
+    );
+    engine.control.handle(
+        Origin::Local,
+        Request::Set(vec![set(target, ParamValue::Number(-3.0))]),
+        now,
+        &mut out,
+    );
+    let response = engine.control.handle(
+        Origin::Local,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::RenameShow("New name".into())],
+        }),
+        now,
+        &mut out,
+    );
+    assert!(matches!(
+        response,
+        Response::Accepted(Accepted {
+            revision: Revision(2),
+            ..
+        })
+    ));
+    assert_eq!(engine.control.plans.len(), 1, "metadata must not compile");
+    assert_eq!(
+        request(
+            &mut engine.control,
+            Request::Transaction(Transaction {
+                base: Revision(1),
+                edits: vec![Edit::RenameShow("Stale".into())]
+            }),
+            now
+        ),
+        Response::Stale(Revision(2))
+    );
+    assert_eq!(
+        request(
+            &mut engine.control,
+            Request::Transaction(Transaction {
+                base: Revision(3),
+                edits: vec![Edit::RenameShow("Future base".into())]
+            }),
+            now
+        ),
+        Response::Stale(Revision(2))
+    );
+    for outgoing in out {
+        if let EngineMessage::Delta(delta) = outgoing.message {
+            assert_eq!(outgoing.to, client);
+            copy.apply_change(&delta.change).unwrap();
+        }
+    }
+    assert_eq!(&copy, engine.control.show());
+}
+
+#[test]
+fn reconnect_replays_only_missing_deltas_or_returns_a_snapshot() {
+    let mut engine = engine(empty_show(), 2);
+    let now = Instant::now();
+    for number in 1..=3_i16 {
+        request(
+            &mut engine.control,
+            Request::Set(vec![set(
+                ParamRef::CueLevel,
+                ParamValue::Number(-f32::from(number)),
+            )]),
+            now,
+        );
+    }
+    let run = engine.control.run();
+    for (state, snapshot, revisions) in [
+        (
+            StateMode::Since {
+                run,
+                revision: Revision(1),
+            },
+            false,
+            vec![Revision(2), Revision(3)],
+        ),
+        (
+            StateMode::Since {
+                run,
+                revision: Revision(3),
+            },
+            false,
+            vec![],
+        ),
+        (
+            StateMode::Since {
+                run,
+                revision: Revision(0),
+            },
+            true,
+            vec![],
+        ),
+        (
+            StateMode::Since {
+                run,
+                revision: Revision(4),
+            },
+            true,
+            vec![],
+        ),
+        (
+            StateMode::Since {
+                run: RunId::generate(),
+                revision: Revision(1),
+            },
+            true,
+            vec![],
+        ),
+        (StateMode::Off, false, vec![]),
+    ] {
+        let mut out = vec![];
+        let response = engine.control.handle(
+            Origin::Client(ClientId(1)),
+            Request::Subscribe(Subscribe {
+                state,
+                meters: vec![],
+                telemetry: false,
+                midi: false,
+            }),
+            now,
+            &mut out,
+        );
+        let Response::Subscribed(subscribed) = response else {
+            panic!("expected subscription");
+        };
+        assert_eq!(subscribed.revision, Revision(3));
+        assert_eq!(subscribed.snapshot.is_some(), snapshot);
+        assert_eq!(
+            out.into_iter()
+                .filter_map(|outgoing| match outgoing.message {
+                    EngineMessage::Delta(delta) => Some(delta.revision),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            revisions
+        );
+    }
+    let mut out = vec![];
+    engine.control.handle(
+        Origin::Local,
+        Request::Set(vec![set(ParamRef::CueLevel, ParamValue::Number(-9.0))]),
+        now,
+        &mut out,
+    );
+    assert!(out.is_empty(), "state-off must not receive deltas");
+}
+
+fn recall_fixture() -> (Show, SceneId, ChannelId, ChannelId) {
+    let mut show = empty_show();
+    let mut first = channel("Mute on");
+    let mut second = channel("Mute off");
+    first.mute = true;
+    first.trim_db = 6.0;
+    first.pan = 30.0;
+    second.source = SourceSide::B;
+    let first_id = first.id;
+    let second_id = second.id;
+    show.channels.extend([first, second]);
+    let id = SceneId::generate();
+    let mut scene = Scene::capture(
+        &show,
+        id,
+        1,
+        "Scene",
+        Ramp::from_ms(1000).unwrap(),
+        RecallScope::everything(),
+    );
+    scene.scope = RecallScope(vec![ScopeRule {
+        strips: StripSet::All,
+        groups: GroupSet::EMPTY
+            .with(ParamGroup::FaderMute)
+            .with(ParamGroup::Input),
+    }]);
+    show.scenes.push(scene);
+    show.safes = RecallScope(vec![ScopeRule {
+        strips: StripSet::Only(vec![StripRef::Channel(first_id)]),
+        groups: GroupSet::EMPTY.with(ParamGroup::Input),
+    }]);
+    show.channels[0].mute = false;
+    show.channels[0].trim_db = -6.0;
+    show.channels[0].pan = -30.0;
+    show.channels[0].fader_db = -20.0;
+    show.channels[1].mute = true;
+    show.channels[1].source = SourceSide::A;
+    (show, id, first_id, second_id)
+}
+
+#[test]
+fn scene_ramp_emits_intermediate_targets_and_respects_mutes_switches_scope_and_safes() {
+    let now = Instant::now();
+    let (show, id, first_id, second_id) = recall_fixture();
+    let mut engine = engine(show, 8);
+    let mut copy = engine.control.show().clone();
+    let mut out = vec![];
+    engine.control.handle(
+        Origin::Client(ClientId(1)),
+        Request::Subscribe(Subscribe {
+            state: StateMode::Snapshot,
+            meters: vec![],
+            telemetry: false,
+            midi: false,
+        }),
+        now,
+        &mut out,
+    );
+    fill_params(&mut engine.control);
+    assert!(matches!(
+        engine.control.handle(
+            Origin::Local,
+            Request::Scene(SceneRequest::Recall(id)),
+            now,
+            &mut out
+        ),
+        Response::Committed(_)
+    ));
+    assert!(engine.control.show().channels[0].mute);
+    assert!(engine.control.show().channels[1].mute);
+    assert_eq!(engine.control.show().channels[1].source, SourceSide::A);
+    assert_eq!(
+        engine.control.show().channels[0].trim_db,
+        -6.0,
+        "recall safe"
+    );
+    assert_eq!(
+        engine.control.show().channels[0].pan,
+        -30.0,
+        "outside scene scope"
+    );
+    let fader = ParamRef::Channel(first_id, ChannelParam::Fader);
+    let slot = engine
+        .control
+        .plans
+        .back()
+        .unwrap()
+        .param_slot(&fader)
+        .unwrap();
+    engine
+        .control
+        .tick(now + Duration::from_millis(500), &mut out);
+    let record = engine
+        .control
+        .waiting
+        .iter()
+        .find(|record| record.slot == slot)
+        .unwrap();
+    assert_eq!(record.value, ParamValue::Number(-10.0));
+    assert!(engine.control.show().channels[1].mute);
+    engine.control.tick(now + Duration::from_secs(1), &mut out);
+    let record = engine
+        .control
+        .waiting
+        .iter()
+        .find(|record| record.slot == slot)
+        .unwrap();
+    assert_eq!(record.value, ParamValue::Number(0.0));
+    assert!(!engine.control.show().channels[1].mute);
+    assert_eq!(engine.control.show().channels[1].source, SourceSide::B);
+    assert!(
+        engine
+            .control
+            .ramps
+            .value(&fader, now + Duration::from_secs(1))
+            .is_none()
+    );
+    assert!(engine.control.recall_ends.is_empty());
+    for outgoing in out {
+        if let EngineMessage::Delta(delta) = outgoing.message {
+            copy.apply_change(&delta.change).unwrap();
+        }
+    }
+    assert_eq!(&copy, engine.control.show());
+    assert_eq!(
+        engine.control.show().channel(second_id).unwrap().source,
+        SourceSide::B
+    );
+}
+
+#[test]
+fn later_sets_replace_waiting_values_and_cancel_deferred_recall_switches() {
+    let now = Instant::now();
+    let mut show = empty_show();
+    let mut ch = channel("One");
+    let id = ch.id;
+    let scene = Scene::capture(
+        &show_with_channel(ch.clone()),
+        SceneId::generate(),
+        1,
+        "Scene",
+        Ramp::from_ms(1000).unwrap(),
+        RecallScope::everything(),
+    );
+    let scene_id = scene.id;
+    ch.mute = true;
+    ch.fader_db = -20.0;
+    show.channels.push(ch);
+    show.scenes.push(scene);
+    let mut engine = engine(show, 8);
+    fill_params(&mut engine.control);
+    request(
+        &mut engine.control,
+        Request::Scene(SceneRequest::Recall(scene_id)),
+        now,
+    );
+    let mute = ParamRef::Channel(id, ChannelParam::Mute);
+    let fader = ParamRef::Channel(id, ChannelParam::Fader);
+    request(
+        &mut engine.control,
+        Request::Set(vec![
+            set(mute, ParamValue::Switch(true)),
+            set(fader, ParamValue::Number(-7.0)),
+        ]),
+        now + Duration::from_millis(200),
+    );
+    request(
+        &mut engine.control,
+        Request::Set(vec![set(fader, ParamValue::Number(-3.0))]),
+        now + Duration::from_millis(300),
+    );
+    let slot = engine
+        .control
+        .plans
+        .back()
+        .unwrap()
+        .param_slot(&fader)
+        .unwrap();
+    let records: Vec<_> = engine
+        .control
+        .waiting
+        .iter()
+        .filter(|record| record.slot == slot)
+        .collect();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].value, ParamValue::Number(-3.0));
+    engine
+        .control
+        .tick(now + Duration::from_secs(2), &mut vec![]);
+    assert!(
+        engine.control.show().channels[0].mute,
+        "later mute wins over deferred recall"
+    );
+    assert_eq!(engine.control.show().channels[0].fader_db, -3.0);
+}
+
+fn show_with_channel(channel: Channel) -> Show {
+    let mut show = empty_show();
+    show.channels.push(channel);
+    show
+}
+
+#[test]
+fn later_recalls_use_in_flight_values_and_commit_matching_intermediate_targets() {
+    let now = Instant::now();
+    for (second_target, halfway) in [(0.0, -5.0), (-10.0, -10.0)] {
+        let mut show = show_with_channel(channel("One"));
+        let target = ParamRef::Channel(show.channels[0].id, ChannelParam::Fader);
+        let first = Scene::capture(
+            &show,
+            SceneId::generate(),
+            1,
+            "Zero",
+            Ramp::from_ms(1000).unwrap(),
+            RecallScope::everything(),
+        );
+        let first_id = first.id;
+        show.channels[0].fader_db = second_target;
+        let second = Scene::capture(
+            &show,
+            SceneId::generate(),
+            2,
+            "Second",
+            Ramp::from_ms(1000).unwrap(),
+            RecallScope::everything(),
+        );
+        let second_id = second.id;
+        show.scenes.extend([first, second]);
+        show.channels[0].fader_db = -20.0;
+        let mut engine = engine(show, 8);
+        request(
+            &mut engine.control,
+            Request::Scene(SceneRequest::Recall(first_id)),
+            now,
+        );
+        request(
+            &mut engine.control,
+            Request::Scene(SceneRequest::Recall(second_id)),
+            now + Duration::from_millis(500),
+        );
+        assert_eq!(
+            engine.control.show().param(&target).unwrap().0,
+            ParamValue::Number(second_target)
+        );
+        assert_eq!(
+            engine
+                .control
+                .ramps
+                .value(&target, now + Duration::from_millis(500)),
+            Some(-10.0)
+        );
+        assert_eq!(
+            engine
+                .control
+                .ramps
+                .value(&target, now + Duration::from_secs(1)),
+            Some(halfway)
+        );
+    }
+}
+
+#[test]
+fn plan_ring_backpressure_preserves_order_and_retries_without_losing_commits() {
+    let mut engine = engine(empty_show(), 64);
+    let now = Instant::now();
+    for index in 0..PLAN_RING + 3 {
+        let revision = engine.control.revision();
+        let response = request(
+            &mut engine.control,
+            Request::Transaction(Transaction {
+                base: revision,
+                edits: vec![Edit::AddChannel {
+                    channel: channel("New"),
+                    at: u32::try_from(index).unwrap(),
+                }],
+            }),
+            now,
+        );
+        assert!(matches!(response, Response::Accepted(_)));
+    }
+    assert_eq!(engine.control.pending_plans.len(), 3);
+    let newest = engine.control.plans.back().unwrap().id();
+    request(
+        &mut engine.control,
+        Request::Set(vec![set(ParamRef::CueLevel, ParamValue::Number(-6.0))]),
+        now,
+    );
+    assert_eq!(engine.control.waiting.len(), 1);
+    assert_eq!(engine.control.waiting[0].plan, newest);
+    for block in 0..3_u32 {
+        let input = [0.0; 128];
+        let mut left = [0.0; 128];
+        let mut right = [0.0; 128];
+        engine
+            .io
+            .process_planar(&[&input, &input], &mut [&mut left, &mut right]);
+        assert_eq!(engine.lead.step(), Step::Ran);
+        engine.control.tick(
+            now + Duration::from_millis(u64::from(block) * 10),
+            &mut vec![],
+        );
+    }
+    assert!(engine.control.pending_plans.is_empty());
+    assert!(engine.control.waiting.is_empty());
+    assert_eq!(engine.control.link.installed(), newest);
+    assert_eq!(engine.control.plans.len(), 1);
+    assert_eq!(engine.control.show().channels.len(), PLAN_RING + 3);
+}
+
+#[test]
+fn meters_read_the_installed_plan_once_for_all_clients_and_telemetry_has_a_cadence() {
+    let mut engine = engine(show_with_channel(channel("One")), 8);
+    let strip = StripRef::Channel(engine.control.show().channels[0].id);
+    let now = Instant::now();
+    for client in [ClientId(1), ClientId(2)] {
+        engine.control.handle(
+            Origin::Client(client),
+            Request::Subscribe(Subscribe {
+                state: StateMode::Off,
+                meters: vec![strip, strip],
+                telemetry: true,
+                midi: false,
+            }),
+            now,
+            &mut vec![],
+        );
+    }
+    let meters = engine.control.plans[0].meters();
+    meters.peak(meters.index(strip).unwrap(), MeterTap::Input, [0.5, 0.0]);
+    let revision = engine.control.revision();
+    request(
+        &mut engine.control,
+        Request::Transaction(Transaction {
+            base: revision,
+            edits: vec![Edit::AddChannel {
+                channel: channel("Pending"),
+                at: 1,
+            }],
+        }),
+        now,
+    );
+    let mut out = vec![];
+    engine.control.tick(now, &mut out);
+    let frames: Vec<_> = out
+        .iter()
+        .filter_map(|outgoing| match &outgoing.message {
+            EngineMessage::Meters(frame) => Some(frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0], frames[1]);
+    assert_eq!(frames[0].strips.len(), 1);
+    assert!((frames[0].strips[0].input[0] + 6.0206).abs() < 0.0001);
+    assert_eq!(
+        out.iter()
+            .filter(|outgoing| matches!(outgoing.message, EngineMessage::Telemetry(_)))
+            .count(),
+        2
+    );
+    out.clear();
+    engine
+        .control
+        .tick(now + Duration::from_millis(10), &mut out);
+    assert!(out.is_empty());
+    engine
+        .control
+        .tick(now + Duration::from_millis(33), &mut out);
+    assert!(
+        out.iter()
+            .all(|outgoing| matches!(outgoing.message, EngineMessage::Meters(_)))
+    );
+}
+
+#[test]
+fn hello_checks_major_version_and_host_authorization() {
+    let engine = engine(empty_show(), 0);
+    let hello = ClientHello {
+        version: PROTOCOL_VERSION,
+        token: None,
+    };
+    assert_eq!(
+        engine.control.accept_hello(hello, true),
+        Ok(engine.control.hello())
+    );
+    assert_eq!(
+        engine
+            .control
+            .accept_hello(hello, false)
+            .unwrap_err()
+            .reason,
+        RefusalReason::Unauthorized
+    );
+    let incompatible = ClientHello {
+        version: ProtocolVersion {
+            major: PROTOCOL_VERSION.major + 1,
+            minor: 0,
+        },
+        token: None,
+    };
+    assert_eq!(
+        engine
+            .control
+            .accept_hello(incompatible, true)
+            .unwrap_err()
+            .reason,
+        RefusalReason::UnsupportedVersion
+    );
+}
+
+#[test]
+fn show_library_requests_and_shutdown_autosave_use_the_store() {
+    let path = std::env::temp_dir().join(format!("lambda-control-store-{}", ShowId::generate()));
+    let store = ShowStore::open(&path).unwrap();
+    let original = empty_show();
+    let id = original.id;
+    let mut engine = start(config(8, Some(store.clone())), original.clone(), ()).unwrap();
+    let now = Instant::now();
+    assert_eq!(
+        request(&mut engine.control, Request::Show(ShowRequest::Save), now),
+        Response::Done
+    );
+    assert!(
+        matches!(request(&mut engine.control, Request::Show(ShowRequest::List), now), Response::ShowList(entries) if entries.len() == 1 && entries[0].id == id)
+    );
+    let document = lambda_model::cbor::encode(&original);
+    let response = request(
+        &mut engine.control,
+        Request::Show(ShowRequest::Download {
+            show: id,
+            offset: 0,
+        }),
+        now,
+    );
+    assert!(matches!(response, Response::ShowChunk(chunk) if chunk.data == document));
+    request(
+        &mut engine.control,
+        Request::Set(vec![set(ParamRef::CueLevel, ParamValue::Number(-9.0))]),
+        now,
+    );
+    assert!(matches!(
+        request(
+            &mut engine.control,
+            Request::Show(ShowRequest::Load(id)),
+            now
+        ),
+        Response::Committed(_)
+    ));
+    assert_eq!(engine.control.show(), &original);
+    let mut uploaded = empty_show();
+    uploaded.name = "Uploaded".into();
+    let bytes = lambda_model::cbor::encode(&uploaded);
+    let chunk = Chunk {
+        offset: 0,
+        total: u64::try_from(bytes.len()).unwrap(),
+        data: bytes,
+    };
+    assert_eq!(
+        request(
+            &mut engine.control,
+            Request::Show(ShowRequest::Upload(chunk)),
+            now
+        ),
+        Response::Done
+    );
+    assert_eq!(store.load(uploaded.id).unwrap(), uploaded);
+    assert_eq!(
+        engine.control.show(),
+        &original,
+        "upload does not change the running show"
+    );
+    engine
+        .control
+        .tick(now + Duration::from_secs(2), &mut vec![]);
+    engine.control.shutdown();
+    assert_eq!(store.load_running().unwrap(), Some(original));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn scene_store_update_scope_and_safes_commit_without_compilation() {
+    let mut engine = engine(show_with_channel(channel("One")), 16);
+    let now = Instant::now();
+    let scene = SceneId::generate();
+    let target = ParamRef::Channel(engine.control.show().channels[0].id, ChannelParam::Fader);
+    let scope = RecallScope(vec![ScopeRule {
+        strips: StripSet::All,
+        groups: GroupSet::EMPTY.with(ParamGroup::FaderMute),
+    }]);
+    assert_eq!(
+        request(
+            &mut engine.control,
+            Request::Scene(SceneRequest::Store {
+                id: scene,
+                number: 7,
+                name: "Scene".into(),
+                ramp: Ramp::ZERO,
+                scope: scope.clone()
+            }),
+            now
+        ),
+        Response::Committed(Revision(1))
+    );
+    request(
+        &mut engine.control,
+        Request::Set(vec![set(target, ParamValue::Number(-8.0))]),
+        now,
+    );
+    assert_eq!(
+        request(
+            &mut engine.control,
+            Request::Scene(SceneRequest::Update(scene)),
+            now
+        ),
+        Response::Committed(Revision(3))
+    );
+    assert!(
+        engine
+            .control
+            .show()
+            .scene(scene)
+            .unwrap()
+            .values
+            .iter()
+            .any(|setting| setting.target == target && setting.value == ParamValue::Number(-8.0))
+    );
+    let stored = engine.control.show().scene(scene).unwrap().values.clone();
+    assert_eq!(
+        request(
+            &mut engine.control,
+            Request::Scene(SceneRequest::Scope {
+                scene,
+                scope: RecallScope::default()
+            }),
+            now
+        ),
+        Response::Committed(Revision(4))
+    );
+    assert_eq!(
+        engine.control.show().scene(scene).unwrap().values,
+        stored,
+        "scope edits must not recapture"
+    );
+    assert_eq!(
+        request(
+            &mut engine.control,
+            Request::Scene(SceneRequest::Safes(scope.clone())),
+            now
+        ),
+        Response::Committed(Revision(5))
+    );
+    assert_eq!(engine.control.show().safes, scope);
+    assert_eq!(engine.control.plans.len(), 1);
+}
+
+#[test]
+fn uploads_are_per_client_and_disconnect_discards_only_that_transfer() {
+    let path = std::env::temp_dir().join(format!("lambda-control-uploads-{}", ShowId::generate()));
+    let store = ShowStore::open(&path).unwrap();
+    let show = empty_show();
+    let bytes = lambda_model::cbor::encode(&show);
+    let split = bytes.len() / 2;
+    let first = Chunk {
+        offset: 0,
+        total: u64::try_from(bytes.len()).unwrap(),
+        data: bytes[..split].to_vec(),
+    };
+    let second = Chunk {
+        offset: u64::try_from(split).unwrap(),
+        total: first.total,
+        data: bytes[split..].to_vec(),
+    };
+    let mut engine = start(config(8, Some(store.clone())), empty_show(), ()).unwrap();
+    let now = Instant::now();
+    for client in [ClientId(1), ClientId(2)] {
+        assert_eq!(
+            engine.control.handle(
+                Origin::Client(client),
+                Request::Show(ShowRequest::Upload(first.clone())),
+                now,
+                &mut vec![]
+            ),
+            Response::Done
+        );
+    }
+    engine.control.disconnect(ClientId(1));
+    assert_eq!(
+        engine.control.handle(
+            Origin::Client(ClientId(1)),
+            Request::Show(ShowRequest::Upload(second.clone())),
+            now,
+            &mut vec![]
+        ),
+        Response::Failed(Failure::ChunkOrder)
+    );
+    assert_eq!(
+        engine.control.handle(
+            Origin::Client(ClientId(2)),
+            Request::Show(ShowRequest::Upload(second)),
+            now,
+            &mut vec![]
+        ),
+        Response::Done
+    );
+    assert_eq!(store.load(show.id).unwrap(), show);
+    assert_eq!(engine.control.revision(), Revision(0));
+    engine.control.shutdown();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn installing_a_graph_keeps_active_ramps_at_their_current_value() {
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("One"));
+    let id = show.channels[0].id;
+    let target = ParamRef::Channel(id, ChannelParam::Fader);
+    show.channels[0].fader_db = -20.0;
+    show.channels[0].pan = -100.0;
+    show.patch.inputs.push(lambda_model::InputPatch {
+        channel: id,
+        side: SourceSide::A,
+        input: lambda_model::IoChannel(0),
+    });
+    let mut engine = engine(show, 8);
+    request(
+        &mut engine.control,
+        Request::Set(vec![ParamSet {
+            target,
+            value: ParamValue::Number(0.0),
+            ramp: Ramp::from_ms(1000),
+        }]),
+        now,
+    );
+    let halfway = now + Duration::from_millis(500);
+    engine.control.tick(halfway, &mut vec![]);
+    let revision = engine.control.revision();
+    assert!(matches!(
+        request(
+            &mut engine.control,
+            Request::Transaction(Transaction {
+                base: revision,
+                edits: vec![Edit::AddChannel {
+                    channel: channel("New"),
+                    at: 1
+                }]
+            }),
+            halfway
+        ),
+        Response::Accepted(_)
+    ));
+    // Hold the control clock at halfway while the smoother reaches the install target.
+    for _ in 0..64 {
+        let input = [1.0; 128];
+        let mut left = [0.0; 128];
+        let mut right = [0.0; 128];
+        engine
+            .io
+            .process_planar(&[&input, &input], &mut [&mut left, &mut right]);
+        assert_eq!(engine.lead.step(), Step::Ran);
+    }
+    let meters = engine
+        .control
+        .plans
+        .back()
+        .unwrap()
+        .meters()
+        .read(&[StripRef::Channel(id)]);
+    assert!(
+        (meters[0].post_fader[0] + 10.0).abs() < 0.01,
+        "a plan install must not apply the final 0 dB target halfway through the ramp"
+    );
+    assert_eq!(engine.control.show().channels[0].fader_db, 0.0);
+}
+
+/// An elapsed ramp has to send its endpoint even if another recall matches it.
+#[test]
+fn matching_recall_sends_the_endpoint_before_cancelling_an_elapsed_ramp() {
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("One"));
+    let target = ParamRef::Channel(show.channels[0].id, ChannelParam::Fader);
+    let scene = Scene::capture(
+        &show,
+        SceneId::generate(),
+        1,
+        "Zero",
+        Ramp::from_ms(1000).unwrap(),
+        RecallScope::everything(),
+    );
+    let id = scene.id;
+    show.scenes.push(scene);
+    show.channels[0].fader_db = -20.0;
+    let mut engine = engine(show, 8);
+    fill_params(&mut engine.control);
+    request(
+        &mut engine.control,
+        Request::Scene(SceneRequest::Recall(id)),
+        now,
+    );
+    engine
+        .control
+        .tick(now + Duration::from_millis(990), &mut vec![]);
+    request(
+        &mut engine.control,
+        Request::Scene(SceneRequest::Recall(id)),
+        now + Duration::from_secs(1),
+    );
+    assert!(
+        engine
+            .control
+            .ramps
+            .value(&target, now + Duration::from_secs(1))
+            .is_none()
+    );
+    let slot = engine
+        .control
+        .plans
+        .back()
+        .unwrap()
+        .param_slot(&target)
+        .unwrap();
+    let record = engine
+        .control
+        .waiting
+        .iter()
+        .find(|record| record.slot == slot)
+        .unwrap();
+    assert_eq!(record.value, ParamValue::Number(0.0));
+}
+
+/// A new subscriber sees this interval, not a historical peak from before subscription.
+#[test]
+fn meter_intervals_drain_strips_without_subscribers() {
+    let mut engine = engine(show_with_channel(channel("One")), 8);
+    let strip = StripRef::Channel(engine.control.show().channels[0].id);
+    let now = Instant::now();
+    let meters = engine.control.plans[0].meters();
+    meters.peak(meters.index(strip).unwrap(), MeterTap::Input, [1.0, 0.0]);
+    engine.control.tick(now, &mut vec![]);
+    engine.control.handle(
+        Origin::Client(ClientId(1)),
+        Request::Subscribe(Subscribe {
+            state: StateMode::Off,
+            meters: vec![strip],
+            telemetry: false,
+            midi: false,
+        }),
+        now,
+        &mut vec![],
+    );
+    let mut out = vec![];
+    engine.control.tick(now + METER_INTERVAL, &mut out);
+    let frame = out
+        .iter()
+        .find_map(|message| match &message.message {
+            EngineMessage::Meters(frame) => Some(frame),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(frame.strips[0].input, [f32::NEG_INFINITY]);
+}
+
+/// Device changes can leave the stored show unadmitted, without losing it or control.
+#[test]
+fn unadmitted_start_keeps_the_show_runs_silence_and_recovers_after_an_edit() {
+    let test = crate::store::test_support::TestStore::new();
+    let mut show = show_with_channel(channel("One"));
+    let channel = show.channels[0].id;
+    let bus = lambda_model::Bus::new(
+        lambda_model::BusId::generate(),
+        lambda_model::BusPreset::Main,
+        Width::Mono,
+        lambda_model::BusProfile::In32,
+    );
+    let bus_id = bus.id;
+    show.channels[0].sends.push(lambda_model::BusSend::new(
+        bus_id,
+        lambda_model::Tap::PostFader,
+    ));
+    show.patch.inputs.push(lambda_model::InputPatch {
+        channel,
+        side: SourceSide::A,
+        input: lambda_model::IoChannel(0),
+    });
+    for output in [0, 2] {
+        show.patch.outputs.push(lambda_model::OutputPatch {
+            source: OutputSource::Bus(bus_id),
+            output: lambda_model::IoChannel(output),
+        });
+    }
+    show.buses.push(bus);
+    let disk = show.clone();
+    test.store
+        .write_running(&lambda_model::cbor::encode(&disk))
+        .unwrap();
+    show.name = "Unsaved startup state".into();
+    assert!(matches!(
+        crate::start_strict(config(8, None), show.clone(), ()),
+        Err(crate::StartError::Rejected(_))
+    ));
+    let mut engine = start(config(8, Some(test.store.clone())), show.clone(), ()).unwrap();
+    assert_eq!(engine.control.show(), &show);
+    assert!(
+        engine
+            .control
+            .unadmitted()
+            .unwrap()
+            .iter()
+            .any(|reason| reason.limit == Limit::IoChannels)
+    );
+    let input = [0.5; 128];
+    let mut left = [1.0; 128];
+    let mut right = [1.0; 128];
+    for _ in 0..2 {
+        engine
+            .io
+            .process_planar(&[&input], &mut [&mut left, &mut right]);
+        assert_eq!(engine.lead.step(), Step::Ran);
+        assert!(
+            left.iter()
+                .chain(&right)
+                .all(|sample| sample.to_bits() == 0.0_f32.to_bits())
+        );
+    }
+    let now = Instant::now();
+    engine
+        .control
+        .tick(now + Duration::from_secs(2), &mut vec![]);
+    assert_eq!(test.store.load_running().unwrap(), Some(disk.clone()));
+    engine.control.shutdown();
+    assert_eq!(test.store.load_running().unwrap(), Some(disk));
+    // A fresh fallback run accepts an unpatch against the real show, then installs it.
+    let mut engine = start(config(8, Some(test.store.clone())), show, ()).unwrap();
+    assert!(matches!(
+        request(
+            &mut engine.control,
+            Request::Transaction(Transaction {
+                base: Revision(0),
+                edits: vec![Edit::UnpatchOutput(lambda_model::IoChannel(2))],
+            }),
+            now
+        ),
+        Response::Accepted(_)
+    ));
+    assert!(engine.control.unadmitted().is_none());
+    for _ in 0..32 {
+        engine
+            .io
+            .process_planar(&[&input], &mut [&mut left, &mut right]);
+        assert_eq!(engine.lead.step(), Step::Ran);
+    }
+    assert!((left[127] - 0.5).abs() < 1e-5);
+    let committed = engine.control.show().clone();
+    engine.control.shutdown();
+    assert_eq!(test.store.load_running().unwrap(), Some(committed));
+}
+
+/// A budget failure also starts silently and names the saved objects to repair.
+#[test]
+fn unadmitted_budget_start_recovers_after_removing_the_costly_strip() {
+    let show = show_with_channel(channel("Too costly"));
+    let channel = show.channels[0].id;
+    let mut config = config(8, None);
+    let ops = HashMap::from([(Op::Strip(Width::Mono), 1_000_000_000)]);
+    config.costs = CostModel::measured(config.plan.rate, config.plan.block, ops, vec![0]);
+    let mut engine = start(config, show, ()).unwrap();
+    assert!(
+        engine
+            .control
+            .unadmitted()
+            .unwrap()
+            .iter()
+            .any(|reason| reason.limit == Limit::DspBudget
+                && reason.objects.contains(&ObjectRef::Channel(channel)))
+    );
+    assert!(matches!(
+        request(
+            &mut engine.control,
+            Request::Transaction(Transaction {
+                base: Revision(0),
+                edits: vec![Edit::RemoveChannel(channel)],
+            }),
+            Instant::now()
+        ),
+        Response::Accepted(_)
+    ));
+    assert!(engine.control.unadmitted().is_none());
+}

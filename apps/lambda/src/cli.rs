@@ -1,0 +1,196 @@
+//! Desktop command-line arguments.
+
+use lambda_host::DataDir;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+pub(crate) const HELP: &str = "Lambda
+
+Usage: lambda [--remote host[:port]] [--data-dir D] [--port P]
+    [--midi-input NAME ...] [--tunnel-interface IPv4[/PREFIX] ...]
+    [--workers N] [--budget PERCENT]
+
+With no --remote, the UI controls its in-process engine.
+--remote opens a pinned TLS connection in the background. If pairing is needed,
+use the Connect screen to enter the code shown by the remote engine.
+The local engine remains available through Use this machine.
+--port, --midi-input, --tunnel-interface, --workers and --budget are saved in
+the data directory settings. MIDI input names are exact. Use lambda-engine midi
+to list them. Give at most two Tunnel interfaces, for paths A and B.
+The worker default is performance cores minus one on macOS; budget defaults to 70%. Use separate ports and data
+directories when the desktop and headless engines run on the same machine.
+LAMBDA_DATA_DIR overrides the default data directory.";
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Options {
+    pub remote: Option<String>,
+    pub data: DataDir,
+    pub help: bool,
+    pub port: Option<u16>,
+    pub midi_inputs: Vec<String>,
+    pub tunnel_interfaces: Vec<tunnel_types::Interface>,
+    pub workers: Option<std::num::NonZeroU16>,
+    pub budget: Option<u8>,
+}
+
+pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> {
+    let mut options = Options::default();
+    let mut directory = None;
+    let mut args = args.into_iter();
+    while let Some(flag) = args.next() {
+        if flag == "--help" || flag == "-h" {
+            options.help = true;
+            continue;
+        }
+        if ![
+            "--remote",
+            "--data-dir",
+            "--port",
+            "--midi-input",
+            "--tunnel-interface",
+            "--workers",
+            "--budget",
+        ]
+        .iter()
+        .any(|allowed| flag == *allowed)
+        {
+            return Err(format!("unknown option {}", flag.to_string_lossy()));
+        }
+        let value = args
+            .next()
+            .filter(|value| !value.is_empty() && !value.to_string_lossy().starts_with("--"))
+            .ok_or_else(|| format!("{} needs a value", flag.to_string_lossy()))?;
+        if flag == "--port" {
+            if options.port.is_some() {
+                return Err("--port was given more than once".into());
+            }
+            options.port = Some(
+                value
+                    .to_str()
+                    .and_then(|value| value.parse().ok())
+                    .filter(|port| *port != 0)
+                    .ok_or("--port must be between 1 and 65535")?,
+            );
+        } else if flag == "--workers" {
+            if options.workers.is_some() {
+                return Err("--workers was given more than once".into());
+            }
+            options.workers = Some(
+                value
+                    .to_str()
+                    .and_then(|text| text.parse().ok())
+                    .ok_or("--workers must be between 1 and 65535")?,
+            );
+        } else if flag == "--budget" {
+            if options.budget.is_some() {
+                return Err("--budget was given more than once".into());
+            }
+            options.budget = Some(lambda_host::options::budget(
+                value.to_str().ok_or("--budget must be text")?,
+            )?);
+        } else if flag == "--midi-input" {
+            let name = value
+                .into_string()
+                .map_err(|_| "--midi-input must be text")?;
+            if name.chars().any(char::is_control) {
+                return Err("--midi-input must not contain control characters".into());
+            }
+            if !options.midi_inputs.contains(&name) {
+                options.midi_inputs.push(name);
+            }
+        } else if flag == "--tunnel-interface" {
+            if options.tunnel_interfaces.len() == 2 {
+                return Err("Tunnel has at most two interfaces (A and B)".into());
+            }
+            options
+                .tunnel_interfaces
+                .push(lambda_host::options::tunnel_interface(
+                    value.to_str().ok_or("--tunnel-interface must be text")?,
+                )?);
+        } else if flag == "--remote" {
+            if options.remote.is_some() {
+                return Err("--remote was given more than once".into());
+            }
+            let address = value
+                .into_string()
+                .map_err(|_| "the remote address must be text")?;
+            options.remote = Some(address);
+        } else {
+            if directory.is_some() {
+                return Err("--data-dir was given more than once".into());
+            }
+            directory = Some(PathBuf::from(value));
+        }
+    }
+    options.data = directory.map_or(DataDir::Default, DataDir::At);
+    Ok(options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arguments(args: &[&str]) -> Result<Options, String> {
+        parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn desktop_host_inputs_and_admission_options_parse() {
+        let options = arguments(&[
+            "--midi-input",
+            "Faders",
+            "--midi-input",
+            "Keys",
+            "--tunnel-interface",
+            "10.0.0.2/24",
+            "--tunnel-interface",
+            "10.1.0.2",
+            "--workers",
+            "3",
+            "--budget",
+            "60",
+        ])
+        .unwrap();
+        assert_eq!(options.midi_inputs, vec!["Faders", "Keys"]);
+        assert_eq!(options.tunnel_interfaces.len(), 2);
+        assert_eq!(options.tunnel_interfaces[1].prefix, 24);
+        assert_eq!(options.workers.unwrap().get(), 3);
+        assert_eq!(options.budget, Some(60));
+        for args in [
+            vec!["--workers", "0"],
+            vec!["--budget", "0"],
+            vec!["--budget", "101"],
+            vec!["--workers", "1", "--workers", "2"],
+            vec!["--budget", "60", "--budget", "70"],
+            vec!["--tunnel-interface", "not-an-address"],
+            vec!["--tunnel-interface", "10.0.0.2/33"],
+        ] {
+            assert!(arguments(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn local_remote_and_help_modes_parse() {
+        assert_eq!(arguments(&[]).unwrap(), Options::default());
+        assert_eq!(
+            arguments(&["--remote", "[::1]:5190", "--data-dir", "/tmp/lambda"]).unwrap(),
+            Options {
+                remote: Some("[::1]:5190".into()),
+                data: DataDir::At("/tmp/lambda".into()),
+                help: false,
+                port: None,
+                ..Options::default()
+            }
+        );
+        assert!(arguments(&["--help"]).unwrap().help);
+        for args in [
+            vec!["--remote"],
+            vec!["--remote", "--data-dir"],
+            vec!["--bogus"],
+            vec!["--remote", "a", "--remote", "b"],
+            vec!["--data-dir", "a", "--data-dir", "b"],
+        ] {
+            assert!(arguments(&args).is_err());
+        }
+    }
+}

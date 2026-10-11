@@ -1,0 +1,552 @@
+; Lambda control protocol and show document (RFC 8610 CDDL).
+;
+; A minor version adds only optional map keys and new top-level message
+; variants. A receiver drops a top-level message that decodes as
+; CborError::UnknownValue. A new value of any nested enum, including
+; fx-kind, needs a new major version. These rules apply from the first
+; release; until then version 1.0 changes in place.
+;
+; Encoding: deterministic CBOR (RFC 8949 section 4.2.1), as Tunnel uses.
+; - Records are maps with small unsigned integer keys in ascending order.
+;   An absent optional key is left out. Receivers ignore unknown keys.
+; - Small tuples are arrays. An enum with data is an array whose first
+;   element is the variant code; an enum with no data is its code.
+; - Integers and lengths use their shortest form; lengths are definite.
+; - A float uses the shortest of half and single precision that holds it
+;   exactly. A NaN is f97e00 (and is never valid in a show).
+;
+; The Rust types of crates/lambda-model and crates/lambda-protocol are the
+; reference encoding. Each rule names its Rust type in a comment where the
+; names differ. The tests validate encoded examples against this file.
+
+lambda = client-message / engine-message / show
+
+; ================================================================ messages
+
+client-message = [0, client-hello]             ; ClientMessage::Hello
+               / [1, request-id, request]      ; ClientMessage::Request
+
+engine-message = [0, engine-hello]             ; EngineMessage::Hello
+               / [1, refusal]
+               / [2, capabilities]
+               / [3, request-id, response]
+               / [4, delta]
+               / [5, meter-frame]
+               / [6, telemetry]
+               / [7, host-report]              ; EngineMessage::Host
+               / [8, midi-pattern]             ; EngineMessage::Midi; learn subscribers only,
+                                               ; each pattern at most once per 250 ms;
+                                               ; repeats in that time are dropped
+
+; ---------------------------------------------------------------- hello
+
+version      = [major: u16, minor: u16]       ; ProtocolVersion; same major talks
+engine-id    = uuid
+run-id       = uuid                          ; new at each engine start
+client-token = bstr .size 32
+
+client-hello = {
+  0 => version,
+  ? 1 => client-token,                        ; absent on the in-process link
+}
+
+engine-hello = {
+  0 => version,
+  1 => engine-id,
+  2 => run-id,
+}
+
+refusal-reason = &( unsupported-version: 0, unauthorized: 1 )
+
+refusal = {
+  0 => version,                               ; the engine's version
+  1 => refusal-reason,
+}
+
+; ---------------------------------------------------------------- capabilities
+
+engine-kind  = &( pc: 0, qubit: 1 )
+backend-kind = &( core-audio: 0, jack: 1, tunnel: 2 )
+
+backend = {
+  0 => backend-kind,
+  1 => tstr,                                  ; device name
+  2 => u16,                                   ; most input channels
+  3 => u16,                                   ; most output channels
+}
+
+fx-support = {
+  0 => fx-kind,
+  1 => u16,                                   ; parameter schema version, from 1
+}
+
+dsp-load = {
+  0 => u32,                                   ; used: schedule bound, ns per block
+  1 => u32,                                   ; budget, ns per block
+}
+
+budget-basis = &( estimate: 0, measured: 1 )
+
+budget = {
+  0 => budget-basis,
+  1 => dsp-load,
+}
+
+capabilities = {
+  0 => engine-kind,
+  1 => [* rate],
+  2 => u16,                                   ; block size, frames
+  3 => u32,                                   ; declared engine latency, samples
+  4 => [* backend],
+  5 => [* fx-support],                        ; kinds that run; others are placeholders
+  6 => [* insert-count],
+  7 => [* bus-profile],
+  8 => u16,                                   ; DSP worker count
+  9 => budget,
+  10 => [* direct-tap],                       ; empty: no channel direct outputs
+}
+
+; ---------------------------------------------------------------- requests
+
+request-id = u32                              ; chosen by the client, echoed
+revision   = u64                              ; +1 per commit within one run-id
+
+request = [0, subscribe]
+        / [1, transaction]
+        / [2, [* param-set]]                  ; Request::Set; all or none
+        / [3, show-request]
+        / [4, scene-request]
+
+state-mode = [0]                              ; Off
+           / [1]                              ; Snapshot
+           / [2, run-id, revision]            ; Since; another run needs a snapshot
+
+subscribe = {
+  0 => state-mode,
+  1 => [* strip-ref],                         ; strips to meter
+  2 => bool,                                  ; telemetry
+  3 => bool,                                  ; MIDI messages, for MIDI learn
+}
+
+transaction = {
+  0 => revision,                              ; base; stale only after a structural commit
+  1 => [* edit],
+}
+
+chunk = {
+  0 => u64,                                   ; offset
+  1 => u64,                                   ; total size; uploads capped at MAX_SHOW_BYTES = 16777216
+  2 => bstr .size (0..65536),                 ; data, at most MAX_CHUNK
+}
+
+show-request = [0]                            ; List
+             / [1, show-id]                   ; Load
+             / [2]                            ; Save
+             / [3, chunk]                     ; Upload
+             / [4, show-id, u64]              ; Download: show, offset
+
+scene-request = [0, scene-id, u16, tstr, ramp, recall-scope]   ; Store
+              / [1, scene-id]                                  ; Update
+              / [2, scene-id]                                  ; Recall
+              / [3, scene-id, recall-scope]                    ; Scope
+              / [4, recall-scope]                              ; Safes
+
+; ---------------------------------------------------------------- responses
+
+response = [0]                                ; Done
+         / [1, revision]                      ; Committed
+         / [2, accepted]
+         / [3, rejected]
+         / [4, revision, model-error]         ; Invalid
+         / [5, revision]                      ; Stale; current revision after structural conflict
+         / [6, subscribed]
+         / [7, [* show-entry]]                ; ShowList
+         / [8, chunk]                         ; ShowChunk
+         / [9, failure]                       ; Failed
+
+accepted = {
+  0 => revision,
+  1 => dsp-load,
+  2 => u32,                                   ; engine latency, samples
+}
+
+limit = &( dsp-budget: 0, io-channels: 1, inserts: 2, bus-inputs: 3,
+           rate: 4 )
+
+reason = {
+  0 => limit,
+  1 => u64,                                   ; needed
+  2 => u64,                                   ; available
+  3 => [* object-ref],                        ; what the operator must change
+}
+
+rejected = {
+  0 => revision,                              ; the running graph, unchanged
+  1 => [+ reason],
+}
+
+subscribed = {
+  0 => revision,
+  ? 1 => show,                                ; snapshot on run mismatch or history gap
+}
+
+show-entry = {
+  0 => show-id,
+  1 => tstr,
+}
+
+failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4 )
+
+; ---------------------------------------------------------------- pushed
+
+delta = {
+  0 => revision,                              ; after the change
+  1 => change,
+}
+
+fx-reduction = [fx: fx-id, db: f32]
+
+strip-meters = {
+  0 => strip-ref,
+  1 => [* f32],                               ; input peaks, dBFS, per channel
+  2 => [* f32],                               ; pre-fader peaks
+  3 => [* f32],                               ; post-fader peaks
+  4 => [* fx-reduction],
+}
+
+meter-frame = {
+  0 => [* strip-meters],
+}
+
+dsp-time = [mean: u32, max: u32]              ; ns
+
+tunnel-counters = {
+  0 => u64,                                   ; late packets
+  1 => u64,                                   ; lost packets
+}
+
+telemetry = {
+  0 => dsp-time,                              ; per block, all workers
+  1 => [* dsp-time],                          ; per worker
+  2 => u64,                                   ; deadline misses
+  3 => u64,                                   ; I/O underruns
+  ? 4 => tunnel-counters,
+}
+
+; Sent after each engine hello and capabilities, and to every client with an
+; accepted hello on every change, also while the engine is down. An accepted
+; client hello while down gets this report alone; the next engine sends the full greeting.
+host-report = {
+  0 => clock-report,
+  ? 1 => host-fault,                          ; absent while the engine runs
+  2 => [* reason],                            ; why the show does not run; empty: it runs
+  3 => input-report,                          ; MIDI
+  4 => input-report,                          ; OSC
+}
+
+clock-report = [0]                            ; Running
+             / [1, tstr]                      ; Waiting: why the clock did not open
+
+; Dsp resends use the time left until the same deadline; no periodic countdown.
+host-fault = [0, u32]                         ; Dsp: restart in ms from sending
+           / [1]                              ; DspHalted: down until an operator restarts it
+           / [2, tstr]                        ; Start: why the engine did not start
+
+input-report = [0]                            ; Off
+             / [1]                            ; Running
+             / [2, tstr]                      ; Failed: why
+
+; ================================================================ show model
+
+; ---------------------------------------------------------------- helpers
+
+u8  = uint .size 1
+u16 = uint .size 2
+u32 = uint .size 4
+u64 = uint .size 8
+f32 = float16-32                              ; shortest exact form
+uuid = bstr .size 16                          ; UUIDv7
+
+; ---------------------------------------------------------------- identifiers
+
+show-id     = uuid
+channel-id  = uuid
+bus-id      = uuid
+fx-id       = uuid
+scene-id    = uuid
+template-id = uuid
+
+strip-ref  = [0, channel-id] / [1, bus-id]
+object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
+           / [4, template-id]
+
+; ---------------------------------------------------------------- values
+
+rate          = 48000 / 96000                 ; Hz
+width         = 1 / 2                         ; mono, stereo
+fx-kind       = 1..11                         ; new kind needs a new major protocol version
+param-id      = u16                           ; catalogue parameter ID
+insert-count  = 4 / 8
+bus-profile   = 32 / 64 / 128 / 256           ; mono input connections
+colour        = 0..16777215                   ; 0xRRGGBB
+io-channel    = u16                           ; 0-based backend channel
+ramp          = 0..600000                     ; ms
+source-side   = &( a: 0, b: 1 )
+tap           = &( pre-fader: 0, post-fader: 1 )
+solo          = &( off: 0, pfl: 1, afl: 2 )
+bus-preset    = &( main: 0, aux: 1, group: 2, fx-return: 3, matrix: 4 )
+
+; ---------------------------------------------------------------- show
+
+show = {
+  0 => 1,                                     ; format version
+  1 => show-id,
+  2 => tstr,                                  ; name
+  3 => rate,
+  4 => clock-source,
+  5 => [* channel],                           ; operator order
+  6 => [* bus],                               ; operator order
+  7 => [* fx],
+  8 => cue-bus,
+  9 => patch,
+  10 => [* template],
+  11 => [* scene],
+  12 => recall-scope,                         ; recall safes
+  13 => midi-map,
+  14 => osc,
+}
+
+clock-source = [0, tstr]                      ; Local: device name
+             / [1]                            ; Tunnel
+
+send = {
+  0 => bus-id,
+  1 => f32,                                   ; level, dB, -inf..10
+  2 => f32,                                   ; pan, -100..100
+  3 => tap,
+  4 => bool,                                  ; on
+}
+
+channel = {
+  0 => channel-id,
+  1 => tstr,                                  ; name
+  2 => colour,
+  3 => width,
+  4 => [* fx-id / null],                      ; inserts; 4 or 8 positions
+  5 => source-side,                           ; active source
+  6 => f32,                                   ; trim, dB, -24..24
+  7 => [bool, bool],                          ; polarity invert: left, right
+  8 => f32,                                   ; alignment delay, ms, 0..10
+  9 => bool,                                  ; mute
+  10 => f32,                                  ; fader, dB, -inf..10
+  11 => f32,                                  ; pan or balance, -100..100
+  12 => [* send],
+  13 => solo,
+}
+
+bus = {
+  0 => bus-id,
+  1 => tstr,                                  ; name
+  2 => colour,
+  3 => bus-preset,
+  4 => width,
+  5 => bus-profile,
+  6 => [* fx-id / null],                      ; inserts; 4 positions
+  7 => bool,                                  ; mute
+  8 => f32,                                   ; fader, dB, -inf..10
+  9 => f32,                                   ; pan or balance, -100..100
+  10 => [* send],
+  11 => solo,
+}
+
+; Keys are param-id values in ascending order. The key type is written as
+; uint because the cddl 0.10 validator mishandles a named or constrained
+; map key type; decoders reject a key above u16.
+param-values = { * uint => f32 }
+
+fx = {
+  0 => fx-id,
+  1 => fx-kind,
+  2 => width,
+  3 => param-values,
+  4 => bool,                                  ; bypass
+}
+
+cue-source = [0]                              ; Silent
+           / [1, bus-id]
+
+cue-bus = {
+  0 => cue-source,                            ; when no strip is soloed
+  1 => f32,                                   ; level, dB, -inf..10
+}
+
+input-patch = {
+  0 => channel-id,
+  1 => source-side,
+  2 => io-channel,                            ; first input; stereo takes two
+}
+
+direct-tap    = &( pre-insert: 0, pre-fader: 1, post-fader: 2 )
+
+output-source = [0, bus-id]                   ; a bus
+              / [1]                           ; the cue bus
+              / [2, channel-id, direct-tap]   ; Direct: a channel, never panned
+
+output-patch = {
+  0 => output-source,
+  1 => io-channel,                            ; first output; stereo takes two
+}
+
+patch = {
+  0 => [* input-patch],
+  1 => [* output-patch],
+}
+
+template-fx = {
+  0 => fx-kind,
+  1 => param-values,
+}
+
+template = {
+  0 => template-id,
+  1 => tstr,                                  ; name
+  2 => [* template-fx / null],                ; at most 8 positions
+}
+
+; ---------------------------------------------------------------- parameters
+
+channel-param = &( source: 0, trim: 1, invert-left: 2, invert-right: 3,
+                   align: 4, mute: 5, fader: 6, pan: 7 )
+bus-param     = &( mute: 0, fader: 1, pan: 2 )
+send-param    = &( level: 0, pan: 1, tap: 2, on: 3 )
+
+param-ref = [0, channel-id, channel-param]
+          / [1, bus-id, bus-param]
+          / [2, strip-ref, bus-id, send-param]   ; Send: from, to, param
+          / [3, fx-id, param-id]                 ; Fx
+          / [4, fx-id]                           ; FxBypass
+          / [5, strip-ref]                       ; Solo
+          / [6]                                  ; CueLevel
+
+param-value = [0, f32]                        ; Number
+            / [1, bool]                       ; Switch
+            / [2, source-side]
+            / [3, tap]
+            / [4, solo]
+
+param-set = {
+  0 => param-ref,
+  1 => param-value,
+  ? 2 => ramp,                                ; absent: default smoothing
+}
+
+; ---------------------------------------------------------------- scenes
+
+param-group  = &( input: 0, inserts: 1, fader-mute: 2, sends: 3, pan: 4 )
+group-set    = 0..31                          ; bit n is the group with code n
+strip-set    = [0]                            ; All
+             / [1, [* strip-ref]]             ; Only
+scope-rule   = [strips: strip-set, groups: group-set]
+recall-scope = [* scope-rule]                 ; union of the rules
+setting      = [target: param-ref, value: param-value]
+
+scene = {
+  0 => scene-id,
+  1 => u16,                                   ; number, unique in the show
+  2 => tstr,                                  ; name
+  3 => ramp,
+  4 => recall-scope,
+  5 => [* setting],                           ; each target occurs at most once
+}
+
+; ---------------------------------------------------------------- control
+
+midi-channel = 0..15
+u7           = 0..127
+midi-message = [0, u7]                        ; ControlChange: controller
+             / [1, u7]                        ; Note: note number
+             / [2, u7]                        ; ProgramChange: program
+midi-pattern = [channel: midi-channel, message: midi-message]
+midi-action  = [0, param-ref, f32, f32]       ; SetParam: target, min, max
+             / [1, strip-ref]                 ; ToggleMute
+             / [2, scene-id]                  ; RecallScene
+
+midi-binding = {
+  0 => midi-pattern,
+  1 => midi-action,
+}
+
+midi-map = [* midi-binding]
+
+osc = {
+  0 => bool,                                  ; enabled
+  1 => 1..65535,                              ; UDP port
+}
+
+; ---------------------------------------------------------------- edits
+
+insert-slot = [strip: strip-ref, index: u8]
+
+edit = [0, channel, u32]                      ; AddChannel: channel, at
+     / [1, channel-id]                        ; RemoveChannel
+     / [2, channel-id, u32]                   ; MoveChannel: channel, to
+     / [3, bus, u32]                          ; AddBus: bus, at
+     / [4, bus-id]                            ; RemoveBus
+     / [5, bus-id, u32]                       ; MoveBus: bus, to
+     / [6, strip-ref, tstr]                   ; RenameStrip
+     / [7, strip-ref, colour]                 ; SetColour
+     / [8, tstr]                              ; RenameShow
+     / [9, fx, insert-slot]                   ; CreateFx
+     / [10, fx-id]                            ; RemoveFx
+     / [11, fx-id, insert-slot]               ; MoveFx
+     / [12, strip-ref, send]                  ; AddSend
+     / [13, strip-ref, bus-id]                ; RemoveSend
+     / [14, bus-id, bus-profile]              ; SetBusProfile
+     / [15, input-patch]                      ; PatchInput
+     / [16, channel-id, source-side]          ; UnpatchInput
+     / [17, output-patch]                     ; PatchOutput
+     / [18, io-channel]                       ; UnpatchOutput
+     / [19, cue-source]                       ; SetCueSource
+     / [20, rate]                             ; SetRate
+     / [21, clock-source]                     ; SetClock
+     / [22, template]                         ; PutTemplate
+     / [23, template-id]                      ; RemoveTemplate
+     / [24, scene]                            ; PutScene
+     / [25, scene-id]                         ; RemoveScene
+     / [26, recall-scope]                     ; SetSafes
+     / [27, midi-map]                         ; SetMidiMap
+     / [28, osc]                              ; SetOsc
+
+change = [0, [* edit]]                        ; Edits
+       / [1, [* param-set]]                   ; Sets
+       / [2, show]                            ; Show
+
+; ---------------------------------------------------------------- errors
+
+model-error = [0, object-ref]                         ; DuplicateId
+            / [1, object-ref]                         ; NotFound
+            / [2, object-ref, object-ref]             ; Dangling: from, to
+            / [3, strip-ref, u32]                     ; InsertCount
+            / [4, insert-slot]                        ; NoSuchSlot
+            / [5, insert-slot]                        ; SlotOccupied
+            / [6, fx-id]                              ; FxPlacedTwice
+            / [7, fx-id]                              ; FxUnplaced
+            / [8, fx-id, strip-ref]                   ; WidthMismatch
+            / [9, param-ref]                          ; NoSuchParam
+            / [10, param-ref]                         ; WrongValueKind
+            / [11, param-ref, f32]                    ; OutOfRange
+            / [12, param-ref]                         ; RampNotAllowed
+            / [13, scene-id, param-ref]               ; NotSceneParam
+            / [14, template-id, u8, u16]              ; TemplateParam
+            / [15, template-id, u32]                  ; TemplateTooLong
+            / [16, [* bus-id]]                        ; BusCycle
+            / [17, bus-id, u32, u32]                  ; BusFanIn
+            / [18, strip-ref, bus-id]                 ; DuplicateSend
+            / [19, channel-id, source-side]           ; DuplicateInputPatch
+            / [20, io-channel]                        ; OutputConflict
+            / [21, io-channel]                        ; IoChannelRange
+            / [22, scene-id, u16]                     ; DuplicateSceneNumber
+            / [23, param-ref]                         ; MidiTarget
+            / [24, u32, u32]                          ; Position: index, len
+            / [25, strip-ref, bus-id]                 ; NoSuchSend
+            / [26, scene-id, param-ref]               ; DuplicateSetting

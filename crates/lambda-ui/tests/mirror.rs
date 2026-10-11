@@ -1,0 +1,191 @@
+//! The state mirror against the fake engine: it stays equal to the engine's
+//! show through every kind of change, resynchronises after a gap, a
+//! reconnect and a restart (keeping the host report), and records
+//! rejections with the objects they name.
+
+mod support;
+
+use lambda_model::{
+    Change, ChannelParam, Edit, FxKind, InsertSlot, ObjectRef, ParamRef, ParamSet, ParamValue,
+    Show, StripRef,
+};
+use lambda_protocol::{Delta, EngineMessage, Limit, Request, Revision};
+use lambda_ui::edits::{NewChannels, add_channels, create_fx};
+use lambda_ui::fake::cost;
+use lambda_ui::{FakeLink, LinkState, Notice, Session};
+use support::{KEYS, KICK, VOCAL, VOX, demo_show};
+
+/// Pumps until the link is quiet: hello, subscription and the meter
+/// subscription take a few round trips.
+fn settle(session: &mut Session) {
+    for _ in 0..4 {
+        session.pump(0.0);
+    }
+}
+
+fn assert_synced(session: &Session, fake: &FakeLink) {
+    let mirror = session.mirror();
+    assert_eq!(mirror.show(), Some(&fake.show()), "the show copies differ");
+    assert_eq!(mirror.revision(), fake.revision());
+    assert!(mirror.is_live());
+}
+
+fn set(target: ParamRef, value: ParamValue) -> Request {
+    Request::Set(vec![ParamSet {
+        target,
+        value,
+        ramp: None,
+    }])
+}
+
+/// The mirror's show equals the engine's after this client's transactions
+/// and sets, another client's changes and a show load; and it equals a
+/// model that replays the same deltas from the first snapshot.
+#[test]
+fn mirror_equals_a_model_that_applies_the_same_deltas() {
+    let initial = demo_show();
+    let fake = FakeLink::new(initial.clone());
+    let mut session = Session::new(Box::new(fake.clone()), None);
+    settle(&mut session);
+    assert_synced(&session, &fake);
+
+    let form = NewChannels {
+        count: 2,
+        template: Some(VOCAL),
+        ..NewChannels::default()
+    };
+    let edits = add_channels(&fake.show(), &form).expect("the template fits");
+    session.transact(edits).expect("the link is open");
+    // The mirror changes only when the delta comes back.
+    assert_eq!(session.mirror().show(), Some(&initial));
+    settle(&mut session);
+    assert_synced(&session, &fake);
+    assert_eq!(fake.show().channels.len(), 5);
+
+    let fader = ParamRef::Channel(KICK, ChannelParam::Fader);
+    session
+        .request(set(fader, ParamValue::Number(-6.5)))
+        .expect("the link is open");
+    let slot = InsertSlot {
+        strip: StripRef::Channel(VOX),
+        index: 3,
+    };
+    let edit = create_fx(&fake.show(), slot, FxKind::Eq4).expect("Vox exists");
+    session.transact(vec![edit]).expect("the link is open");
+    session
+        .transact(vec![Edit::RemoveChannel(KEYS)])
+        .expect("the link is open");
+    settle(&mut session);
+    assert_synced(&session, &fake);
+
+    let mute = ParamRef::Channel(VOX, ChannelParam::Mute);
+    fake.commit(Change::Sets(vec![ParamSet {
+        target: mute,
+        value: ParamValue::Switch(true),
+        ramp: None,
+    }]));
+    fake.commit(Change::Edits(vec![Edit::RenameShow("Other client".into())]));
+    let mut loaded = demo_show();
+    loaded.name = "Loaded".into();
+    fake.commit(Change::Show(Box::new(loaded)));
+    settle(&mut session);
+    assert_synced(&session, &fake);
+
+    let mut model: Show = initial;
+    for delta in fake.history() {
+        model
+            .apply_change(&delta.change)
+            .expect("every delta applies");
+    }
+    assert_eq!(session.mirror().show(), Some(&model));
+}
+
+/// A gap in the delta revisions, a reconnect in the same run and an engine
+/// restart each end with the mirror equal to the engine again.
+#[test]
+fn mirror_resyncs_after_a_gap_a_reconnect_and_a_restart() {
+    let fake = FakeLink::new(demo_show());
+    let mut session = Session::new(Box::new(fake.clone()), None);
+    settle(&mut session);
+
+    // A delta that skips revisions: the mirror takes a new snapshot.
+    let skipped = Delta {
+        revision: Revision(fake.revision().0 + 5),
+        change: Change::Edits(vec![Edit::RenameShow("Never committed".into())]),
+    };
+    fake.push(EngineMessage::Delta(skipped));
+    settle(&mut session);
+    assert_synced(&session, &fake);
+
+    // Changes while the link is down replay after the reconnect.
+    fake.set_state(LinkState::Disconnected);
+    settle(&mut session);
+    assert!(!session.mirror().is_live());
+    assert!(
+        session.mirror().host().is_some(),
+        "a dropped link keeps the host report"
+    );
+    let trim = ParamRef::Channel(KICK, ChannelParam::Trim);
+    fake.commit(Change::Sets(vec![ParamSet {
+        target: trim,
+        value: ParamValue::Number(4.0),
+        ramp: None,
+    }]));
+    fake.commit(Change::Edits(vec![Edit::RenameShow("Offline edit".into())]));
+    fake.set_state(LinkState::Connected);
+    settle(&mut session);
+    assert_synced(&session, &fake);
+    let run = session.mirror().run();
+
+    // A restart starts a new run: revisions count again from 0, so the
+    // mirror must take a snapshot, not replay.
+    fake.set_state(LinkState::Disconnected);
+    settle(&mut session);
+    fake.restart();
+    fake.commit(Change::Edits(vec![Edit::RenameShow(
+        "After restart".into(),
+    )]));
+    fake.set_state(LinkState::Connected);
+    settle(&mut session);
+    assert_synced(&session, &fake);
+    assert_ne!(session.mirror().run(), run);
+    assert_eq!(session.mirror().revision(), Revision(1));
+}
+
+/// A transaction that does not fit is rejected: the show stays as it was,
+/// and the mirror keeps the reasons with the objects they name, including
+/// an FX instance that does not exist yet and the strip it was for.
+#[test]
+fn rejected_transaction_keeps_its_reasons() {
+    let fake = FakeLink::new(demo_show());
+    fake.set_budget(Some(cost(&fake.show())));
+    let mut session = Session::new(Box::new(fake.clone()), None);
+    settle(&mut session);
+    let before = fake.show();
+
+    let slot = InsertSlot {
+        strip: StripRef::Channel(KEYS),
+        index: 0,
+    };
+    let edit = create_fx(&before, slot, FxKind::Compressor).expect("Keys exists");
+    let Edit::CreateFx { fx, .. } = &edit else {
+        unreachable!("create_fx makes a CreateFx edit")
+    };
+    let new_fx = fx.id;
+    session.transact(vec![edit]).expect("the link is open");
+    settle(&mut session);
+
+    assert_eq!(fake.show(), before);
+    assert_synced(&session, &fake);
+    let mirror = session.mirror();
+    let Some(Notice::Rejected(rejection)) = mirror.notice() else {
+        panic!("expected a rejection, got {:?}", mirror.notice());
+    };
+    let reasons: Vec<_> = mirror.reasons_for(ObjectRef::Fx(new_fx)).collect();
+    assert_eq!(reasons.len(), 1);
+    assert_eq!(reasons[0].limit, Limit::DspBudget);
+    assert!(reasons[0].needed > reasons[0].available);
+    assert!(rejection.strips(&before).contains(&slot.strip));
+    assert!(rejection.slots(&before).contains(&(slot.strip, slot.index)));
+    assert!(mirror.pending().is_empty());
+}

@@ -1,0 +1,171 @@
+//! Engine capabilities: what an engine runs and what it admits.
+
+use lambda_model::{BusProfile, DirectTap, FxKind, InsertCount, SampleRate};
+use minicbor::{Decode, Encode};
+
+/// The kind of engine. CDDL `engine-kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum EngineKind {
+    /// The CPU engine on macOS or Linux.
+    #[n(0)]
+    Pc,
+    /// The Qubit Lambda Mixer role (FPGA).
+    #[n(1)]
+    Qubit,
+}
+
+/// An audio backend kind. CDDL `backend-kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum BackendKind {
+    /// A Core Audio device through AUHAL (macOS).
+    #[n(0)]
+    CoreAudio,
+    /// A JACK server, also `pipewire-jack` (Linux).
+    #[n(1)]
+    Jack,
+    /// The engine's Tunnel input and output endpoints.
+    #[n(2)]
+    Tunnel,
+}
+
+/// One I/O backend that the engine can use. CDDL `backend`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct Backend {
+    /// Key 0: the kind.
+    #[n(0)]
+    pub kind: BackendKind,
+    /// Key 1: the device name. A show's local clock source names it.
+    #[n(1)]
+    pub name: String,
+    /// Key 2: the most input channels.
+    #[n(2)]
+    pub inputs: u16,
+    /// Key 3: the most output channels.
+    #[n(3)]
+    pub outputs: u16,
+}
+
+/// An FX kind that the engine runs. CDDL `fx-support`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct FxSupport {
+    /// Key 0: the kind.
+    #[cbor(n(0), with = "lambda_model::cbor::fx_kind")]
+    pub kind: FxKind,
+    /// Key 1: the version of the kind's parameter list, from 1. It changes
+    /// when parameters are added, removed or change range.
+    #[n(1)]
+    pub schema: u16,
+}
+
+/// DSP time per block: the admitted schedule bound and the budget. CDDL
+/// `dsp-load`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct DspLoad {
+    /// Key 0: the schedule bound of the running graph, in nanoseconds.
+    #[n(0)]
+    pub used_ns: u32,
+    /// Key 1: the admission budget (on the PC, 70% of a block period), in
+    /// nanoseconds.
+    #[n(1)]
+    pub budget_ns: u32,
+}
+
+/// Where the admission costs come from. CDDL `budget-basis`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(index_only)]
+pub enum BudgetBasis {
+    /// Planning estimates, not yet measured on this machine or image.
+    #[n(0)]
+    Estimate,
+    /// Measured costs: a calibration on this machine, or measured image
+    /// limits.
+    #[n(1)]
+    Measured,
+}
+
+/// The admission budget and its use. CDDL `budget`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct Budget {
+    /// Key 0: where the costs come from.
+    #[n(0)]
+    pub basis: BudgetBasis,
+    /// Key 1: the use and the budget.
+    #[n(1)]
+    pub load: DspLoad,
+}
+
+/// What an engine runs. The engine sends it after its hello, and again
+/// when it changes. CDDL `capabilities`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct Capabilities {
+    /// Key 0: the engine kind.
+    #[n(0)]
+    pub kind: EngineKind,
+    /// Key 1: the system rates that it runs.
+    #[cbor(n(1), with = "rates")]
+    pub rates: Vec<SampleRate>,
+    /// Key 2: the block size, in frames.
+    #[n(2)]
+    pub block_frames: u16,
+    /// Key 3: the declared engine latency, input to output, in samples.
+    /// Path alignment and Tunnel flow budgets use it.
+    #[n(3)]
+    pub latency: u32,
+    /// Key 4: the I/O backends.
+    #[n(4)]
+    pub backends: Vec<Backend>,
+    /// Key 5: the FX kinds that it runs. A show may hold other known kinds:
+    /// the engine keeps their settings and passes audio through them
+    /// (placeholders). A new FX kind is a major protocol change until a
+    /// tolerant decoder exists.
+    #[n(5)]
+    pub fx: Vec<FxSupport>,
+    /// Key 6: the channel insert counts that it runs.
+    #[n(6)]
+    pub insert_counts: Vec<InsertCount>,
+    /// Key 7: the bus input profiles that it runs.
+    #[n(7)]
+    pub bus_profiles: Vec<BusProfile>,
+    /// Key 8: the DSP worker count.
+    #[n(8)]
+    pub workers: u16,
+    /// Key 9: the admission budget and its use.
+    #[n(9)]
+    pub budget: Budget,
+    /// Key 10: the taps that a channel direct output can use. Empty: the
+    /// engine has no direct outputs.
+    #[n(10)]
+    pub direct_taps: Vec<DirectTap>,
+}
+
+/// Codec for a list of rates, each as `lambda_model::cbor::rate`.
+mod rates {
+    use lambda_model::SampleRate;
+    use lambda_model::cbor::rate;
+    use minicbor::decode::{Decoder, Error as DecodeError};
+    use minicbor::encode::{Encoder, Error as EncodeError, Write};
+
+    pub fn encode<Ctx, W: Write>(
+        rates: &[SampleRate],
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        e.array(rates.len() as u64)?;
+        rates.iter().try_for_each(|r| rate::encode(r, e, ctx))
+    }
+
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<Vec<SampleRate>, DecodeError> {
+        let position = d.position();
+        let len = d
+            .array()?
+            .ok_or_else(|| DecodeError::message("indefinite array").at(position))?;
+        (0..len).map(|_| rate::decode(d, ctx)).collect()
+    }
+}

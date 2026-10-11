@@ -1,0 +1,296 @@
+//! CBOR helpers: encode, decode with a typed error, and field codecs.
+//!
+//! Every type of the model and the protocol encodes deterministically, as
+//! Tunnel does (RFC 8949 section 4.2.1): maps use small unsigned integer
+//! keys in ascending order, absent optional keys are left out, integers and
+//! lengths use their shortest form, every length is definite, and a float
+//! uses the shortest of half and single precision that holds it exactly.
+//! Decoders ignore unknown map keys.
+//!
+//! The field codecs are for types that `lambda-dsp` owns. Use them with
+//! `#[cbor(with = "...")]`.
+
+use minicbor::decode::{Decoder, Error as DecodeError};
+use minicbor::encode::{Encoder, Error as EncodeError, Write};
+use minicbor::{Decode, Encode};
+
+/// An error of CBOR decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CborError {
+    /// The bytes are not well-formed CBOR, or do not match the schema.
+    #[error("CBOR does not match the schema")]
+    Malformed,
+    /// An enum value is unknown.
+    #[error("unknown enum value")]
+    UnknownValue,
+    /// Bytes follow the data item.
+    #[error("bytes follow the CBOR data item")]
+    TrailingBytes,
+}
+
+impl From<DecodeError> for CborError {
+    fn from(error: DecodeError) -> Self {
+        if error.is_unknown_variant() {
+            Self::UnknownValue
+        } else {
+            Self::Malformed
+        }
+    }
+}
+
+/// Encodes `value` to deterministic CBOR.
+///
+/// # Panics
+///
+/// Only if an `Encode` impl reports an error. No impl of this crate or of
+/// `lambda-protocol` does, and writing to a vector cannot fail.
+pub fn encode<T: Encode<()>>(value: &T) -> Vec<u8> {
+    minicbor::to_vec(value).expect("encoding to a Vec does not fail")
+}
+
+/// Decodes one `T` that fills all of `bytes`.
+///
+/// # Errors
+///
+/// [`CborError::UnknownValue`] for an unknown enum value,
+/// [`CborError::TrailingBytes`] when bytes follow the value, and
+/// [`CborError::Malformed`] for all other failures.
+pub fn decode<'b, T: Decode<'b, ()>>(bytes: &'b [u8]) -> Result<T, CborError> {
+    let mut decoder = Decoder::new(bytes);
+    let value = decoder.decode()?;
+    if decoder.position() == bytes.len() {
+        Ok(value)
+    } else {
+        Err(CborError::TrailingBytes)
+    }
+}
+
+/// Codec for an `f32` in its shortest exact form: half precision when the
+/// value fits, else single. A NaN encodes as `f97e00`. Decoding accepts
+/// half and single precision.
+pub mod float {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+
+    /// Encodes `value`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &f32,
+        e: &mut Encoder<W>,
+        _: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        let value = if value.is_nan() { f32::NAN } else { *value };
+        if value.is_nan() || half::f16::from_f32(value).to_f32().to_bits() == value.to_bits() {
+            e.f16(value)?;
+        } else {
+            e.f32(value)?;
+        }
+        Ok(())
+    }
+
+    /// Decodes a value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error, also for a double-precision float.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<f32, DecodeError> {
+        d.f32()
+    }
+}
+
+/// Codec for a list of `f32` values, each as [`float`] encodes it.
+pub mod floats {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
+
+    /// Encodes `values` as an array.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        values: &[f32],
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        e.array(values.len() as u64)?;
+        values
+            .iter()
+            .try_for_each(|value| float::encode(value, e, ctx))
+    }
+
+    /// Decodes an array of floats. Only definite lengths decode.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<Vec<f32>, DecodeError> {
+        let position = d.position();
+        let len = d
+            .array()?
+            .ok_or_else(|| DecodeError::message("indefinite array").at(position))?;
+        (0..len).map(|_| float::decode(d, ctx)).collect()
+    }
+}
+
+/// Codec for [`lambda_dsp::SampleRate`]: the rate in hertz, 48 000 or
+/// 96 000. CDDL `rate`.
+pub mod rate {
+    use lambda_dsp::SampleRate;
+
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+
+    /// Encodes `rate`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        rate: &SampleRate,
+        e: &mut Encoder<W>,
+        _: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        e.u32(rate.hz())?.ok()
+    }
+
+    /// Decodes a rate. Any other rate is an unknown value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error, or an unknown-variant error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<SampleRate, DecodeError> {
+        let position = d.position();
+        let hz = d.u32()?;
+        SampleRate::try_from(hz)
+            .map_err(|_| DecodeError::unknown_variant(i64::from(hz)).at(position))
+    }
+}
+
+/// Codec for [`lambda_dsp::Width`]: the channel count, 1 or 2. CDDL
+/// `width`.
+pub mod width {
+    use lambda_dsp::Width;
+
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+
+    /// Encodes `width`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        width: &Width,
+        e: &mut Encoder<W>,
+        _: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        e.u8(match width {
+            Width::Mono => 1,
+            Width::Stereo => 2,
+        })?
+        .ok()
+    }
+
+    /// Decodes a width.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error, or an unknown-variant error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<Width, DecodeError> {
+        let position = d.position();
+        match d.u8()? {
+            1 => Ok(Width::Mono),
+            2 => Ok(Width::Stereo),
+            other => Err(DecodeError::unknown_variant(i64::from(other)).at(position)),
+        }
+    }
+}
+
+/// Codec for [`lambda_dsp::FxKind`]: its wire code. CDDL `fx-kind`.
+pub mod fx_kind {
+    use lambda_dsp::FxKind;
+
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+
+    /// Encodes `kind`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        kind: &FxKind,
+        e: &mut Encoder<W>,
+        _: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        e.u16(u16::from(*kind))?.ok()
+    }
+
+    /// Decodes a kind.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error, or an unknown-variant error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<FxKind, DecodeError> {
+        let position = d.position();
+        let code = d.u16()?;
+        FxKind::try_from(code)
+            .map_err(|_| DecodeError::unknown_variant(i64::from(code)).at(position))
+    }
+}
+
+/// Codec for [`lambda_dsp::ParamId`]: its number. CDDL `param-id`.
+pub mod param_id {
+    use lambda_dsp::ParamId;
+
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+
+    /// Encodes `id`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        id: &ParamId,
+        e: &mut Encoder<W>,
+        _: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        e.u16(id.0)?.ok()
+    }
+
+    /// Decodes an ID.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<ParamId, DecodeError> {
+        d.u16().map(ParamId)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A float field in a test struct.
+    #[derive(Debug, PartialEq, Encode, Decode)]
+    #[cbor(transparent)]
+    struct Float(#[cbor(n(0), with = "float")] f32);
+
+    /// RFC 8949 section 4.2.1: a float uses the shortest exact form.
+    #[test]
+    fn floats_use_shortest_exact_form() {
+        let cases: [(f32, &[u8]); 6] = [
+            (0.0, &[0xf9, 0x00, 0x00]),
+            (-6.0, &[0xf9, 0xc6, 0x00]),
+            (f32::NEG_INFINITY, &[0xf9, 0xfc, 0x00]),
+            (f32::NAN, &[0xf9, 0x7e, 0x00]),
+            (0.1, &[0xfa, 0x3d, 0xcc, 0xcc, 0xcd]),
+            (100_000.0, &[0xfa, 0x47, 0xc3, 0x50, 0x00]),
+        ];
+        for (value, bytes) in cases {
+            assert_eq!(encode(&Float(value)), bytes, "{value}");
+            let back: Float = decode(bytes).unwrap();
+            assert_eq!(back.0.to_bits(), value.to_bits(), "{value}");
+        }
+    }
+}

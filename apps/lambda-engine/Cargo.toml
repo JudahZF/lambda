@@ -1,0 +1,26 @@
+[package]
+name = "lambda-engine-bin"
+description = "Headless Lambda engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+lambda-host.workspace = true
+lambda-engine.workspace = true
+lambda-model.workspace = true
+lambda-protocol.workspace = true
+hound = "3.5.1"
+ctrlc = { version = "3.5", features = ["termination"] }
+tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "170499eddadac58b36eee0c00e3477c40156fa24" }
+quanta-audio-io.workspace = true
+tempfile = "3.27"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "lambda-engine"
+path = "src/main.rs"

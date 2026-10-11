@@ -1,0 +1,55 @@
+# Lambda DSP specification
+
+Status: **draft**, 3 October 2026. Source of decisions: [the PC engine plan](../../plans/2026-10-03-lambda-pc-engine-plan.html), section 07.
+
+A DSP spec is the contract for one kernel. Two implementations follow it:
+
+- the PC kernels in `crates/lambda-dsp` (the first implementation and the reference), and
+- the Qubit RTL of the Lambda Mixer role (the second implementation).
+
+`tools/lambda-vectors` renders reference vectors from the PC kernels. Qubit tests run the same inputs and compare the outputs against the tolerances in each spec. Vectors are per kernel, not per engine, so engine latency does not change them. Reverb and delay have specs and vectors, but Qubit does not run them yet.
+
+The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119 and RFC 8174.
+
+## Documents
+
+| File | Kernels | FX kinds (wire code) |
+| --- | --- | --- |
+| [base.md](base.md) | Base strip: trim, polarity, alignment delay, ramped mute, fader, pan or balance | none |
+| [eq.md](eq.md) | EQ band, HP/LP section, 4-band and 8-band EQ | `EqBand` (1), `HpLp` (2), `Eq4` (3), `Eq8` (4) |
+| [dynamics.md](dynamics.md) | Compressor, gate, expander | `Compressor` (5), `Gate` (6), `Expander` (7) |
+| [deesser.md](deesser.md) | Wideband de-esser | `DeEsser` (8) |
+| [saturation.md](saturation.md) | Tone + 2× oversampled saturation | `ToneSaturation` (9) |
+| [reverb.md](reverb.md) | Reverb (PC only) | `Reverb` (10) |
+| [delay.md](delay.md) | Delay (PC only) | `Delay` (11) |
+
+## Document format
+
+Each document has these sections, in this order. A document that covers several kernels repeats the sections for each kernel, or states once what they share.
+
+1. **Purpose.** What the kernel does, in one paragraph.
+2. **Parameters.** One table with the columns: ID, key, name, unit, min, max, default, taper, kind (continuous, toggle, or choice with its labels), smoothing. It MUST match the `PARAMS` list of the kernel type in `lambda-dsp`. Say how each parameter is smoothed (ramp time and domain) or that it is not.
+3. **Signal flow.** The order of operations from input to output, as a list or a diagram. Name the detector path and the gain path of dynamics kernels.
+4. **Equations.** The filter designs, static curves, ballistics and gain laws, with enough detail to implement them again: coefficient formulas, the domain of each value (linear or dB), and where state is flushed.
+5. **Latency.** The latency in frames at 48 kHz and 96 kHz. It MUST be fixed for the kind and rate and MUST NOT depend on parameter values.
+6. **Stereo behaviour.** For a stereo instance: independent channels or linked, and how they are linked (for example, the detector uses the larger of the two channel levels).
+7. **Reset and warm-up.** The state after `reset` and after creation, and how many frames the kernel needs before its output meets the tolerances.
+8. **Vector tolerances.** The checks that compare an implementation with the vectors: stimuli, parameter points, measured values (magnitude response at named frequencies, static curve points, time constants, residual error) and the tolerance of each.
+
+## Conventions
+
+These follow `docs/architecture.md` section 3.
+
+- Audio samples are `f32`, nominal full scale ±1.0. Coefficients are computed in `f64` and stored as `f32` unless the kernel spec says otherwise.
+- Gains are in dB. `-inf` dB (`f32::NEG_INFINITY`) is off. Kernels convert to linear gain.
+- Times are in milliseconds. Frequencies are in hertz.
+- System rates are 48 000 and 96 000 Hz. A block has 1 to 1024 (`MAX_BLOCK_FRAMES`) frames. A kernel's output MUST NOT depend on how the input is split into blocks.
+- Buffers are planar: one slice per channel. An instance is mono or stereo; its input width equals its output width.
+- Kernels keep their state free of subnormal numbers. `flush_subnormal` sets values below 1e-20 in magnitude to zero.
+- Parameter IDs and keys are stable. A new parameter gets a new ID; a removed ID is never reused. Keys are `snake_case` and end in the unit where there is one (`freq_hz`, `threshold_db`, `attack_ms`).
+- Gain reduction for meters is a positive number of dB: the largest reduction in the last block.
+- Unless the spec says otherwise, a continuous parameter change ramps linearly over 20 ms (`PARAM_RAMP_MS`), per sample, and the ramp ends exactly on the target.
+
+## Real-time rules
+
+Kernels follow `docs/architecture.md` section 4. A kernel allocates only when it is created. Processing, parameter changes and reset do not allocate, lock, do I/O, block or panic on valid input.

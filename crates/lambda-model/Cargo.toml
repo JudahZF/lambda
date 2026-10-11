@@ -1,0 +1,19 @@
+[package]
+name = "lambda-model"
+description = "Versioned Lambda show model: channels, buses, inserts, FX instances, patch, cue bus, scenes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+lambda-dsp.workspace = true
+# `half` gives the shortest-form float encoding of RFC 8949 section 4.2.1.
+minicbor = { workspace = true, features = ["half"] }
+half = { version = "2.4", default-features = false }
+uuid.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

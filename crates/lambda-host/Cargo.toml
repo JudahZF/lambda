@@ -1,0 +1,43 @@
+[package]
+name = "lambda-host"
+description = "Hosts the Lambda engine: audio backends, Tunnel, MIDI, OSC, WebSocket server, storage."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+lambda-dsp.workspace = true
+lambda-engine.workspace = true
+lambda-model.workspace = true
+lambda-protocol.workspace = true
+quanta-audio-io.workspace = true
+tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "170499eddadac58b36eee0c00e3477c40156fa24" }
+tunnel-host = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "170499eddadac58b36eee0c00e3477c40156fa24" }
+tunnel-device = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "170499eddadac58b36eee0c00e3477c40156fa24" }
+thiserror.workspace = true
+uuid.workspace = true
+rtrb.workspace = true
+tokio = { version = "1.53.2", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = "0.14.10"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+sha2 = "0.11.0"
+getrandom = "0.4.3"
+midir = "0.11.0"
+rosc = "0.11.4"
+directories = "6.0.0"
+mdns-sd = { version = "0.21", default-features = false }
+minicbor.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["thread"] }
+
+[dev-dependencies]
+assert_no_alloc = "1.1.2"
+
+[lints]
+workspace = true

@@ -1,0 +1,531 @@
+//! Admission: hard caps and the DSP budget.
+
+use lambda_dsp::Width;
+use lambda_model::{
+    BUS_INSERTS, BusProfile, InsertCount, ObjectRef, OutputSource, Show, channel_count,
+};
+use lambda_protocol::{DspLoad, Limit, Reason};
+
+use super::{BUS_PROFILES, CostModel, INSERT_COUNTS, Policy, TaskCost, WorkerChoice};
+use crate::plan::PlanConfig;
+
+/// An admitted plan: its worker count and schedule bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Admission {
+    /// The worker count, with the lead: `1..=policy.pool`.
+    pub workers: usize,
+    /// The schedule bound at that worker count, in nanoseconds per block.
+    pub bound_ns: u64,
+    /// The budget, in nanoseconds per block.
+    pub budget_ns: u64,
+}
+
+impl Admission {
+    /// The protocol load, saturated to `u32`.
+    pub fn load(&self) -> DspLoad {
+        DspLoad {
+            used_ns: u32::try_from(self.bound_ns).unwrap_or(u32::MAX),
+            budget_ns: u32::try_from(self.budget_ns).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// Checks hard caps and picks workers for the layered schedule. Control thread.
+///
+/// Every failing limit is reported, in this order: rate, I/O channels,
+/// inserts, bus inputs, DSP budget. A stereo patch uses two
+/// consecutive I/O channels. Sends count even while off.
+///
+/// Each layer with `w` workers costs the list-scheduling bound
+/// `ceil((total + (w - 1) * largest) / w)`, that is
+/// `total / w + (1 - 1 / w) * largest`, plus one barrier. Workers claim
+/// tasks greedily, so no layer takes longer. [`WorkerChoice::Fewest`] picks the first count that fits. [`WorkerChoice::All`]
+/// uses the pool size. An incompatible model (rate or block size) cannot admit
+/// a plan. DSP-budget objects stay empty; control names added or touched objects.
+///
+/// # Errors
+///
+/// All failing limits. A DSP-budget reason gives the smallest schedule bound
+/// and the budget, in nanoseconds.
+pub fn admit(
+    show: &Show,
+    costs: &[Vec<TaskCost>],
+    model: &CostModel,
+    plan: &PlanConfig,
+    policy: &Policy,
+) -> Result<Admission, Vec<Reason>> {
+    let mut reasons = check_caps(show, *plan, INSERT_COUNTS, BUS_PROFILES);
+    let budget_ns = u64::try_from(plan.period().as_nanos() * u128::from(policy.budget.get()) / 100)
+        .unwrap_or(u64::MAX);
+    let layers: Vec<_> = costs
+        .iter()
+        .map(|layer| {
+            layer
+                .iter()
+                .map(|task| model.task_ns(task))
+                .fold((0_u64, 0_u64), |(total, largest), task| {
+                    (total.saturating_add(task), largest.max(task))
+                })
+        })
+        .collect();
+    let compatible = model.rate() == plan.rate && model.block() == plan.block;
+    let pool = usize::from(policy.pool.get());
+    let mut smallest = u64::MAX;
+    let mut chosen = None;
+    for workers in 1..=pool {
+        let bound_ns = if compatible {
+            bound(&layers, model, workers)
+        } else {
+            u64::MAX
+        };
+        smallest = smallest.min(bound_ns);
+        if bound_ns <= budget_ns
+            && chosen.is_none()
+            && (policy.workers == WorkerChoice::Fewest || workers == pool)
+        {
+            chosen = Some(Admission {
+                workers,
+                bound_ns,
+                budget_ns,
+            });
+        }
+    }
+    if chosen.is_none() {
+        reasons.push(Reason {
+            limit: Limit::DspBudget,
+            needed: smallest,
+            available: budget_ns,
+            objects: Vec::new(),
+        });
+    }
+    if reasons.is_empty() {
+        // The absence of a budget reason means that a worker count was found.
+        chosen.ok_or(reasons)
+    } else {
+        Err(reasons)
+    }
+}
+
+/// The schedule bound of `(total, largest task)` layers at `workers`.
+fn bound(layers: &[(u64, u64)], model: &CostModel, workers: usize) -> u64 {
+    let workers_u128 = u128::try_from(workers).unwrap_or(u128::MAX).max(1);
+    layers
+        .iter()
+        .map(|&(total, largest)| {
+            let work = u128::from(total) + (workers_u128 - 1) * u128::from(largest);
+            u64::try_from(work.div_ceil(workers_u128))
+                .unwrap_or(u64::MAX)
+                .saturating_add(model.barrier_ns(workers))
+        })
+        .fold(0, u64::saturating_add)
+}
+
+fn check_caps(
+    show: &Show,
+    plan: PlanConfig,
+    insert_counts: &[InsertCount],
+    bus_profiles: &[BusProfile],
+) -> Vec<Reason> {
+    let mut reasons = Vec::new();
+    if show.rate != plan.rate {
+        reasons.push(Reason {
+            limit: Limit::Rate,
+            needed: u64::from(show.rate.hz()),
+            available: u64::from(plan.rate.hz()),
+            objects: Vec::new(),
+        });
+    }
+    check_patch(show, plan, &mut reasons);
+    for channel in &show.channels {
+        if !insert_counts
+            .iter()
+            .any(|count| usize::from(count.get()) == channel.inserts.len())
+        {
+            reasons.push(Reason {
+                limit: Limit::Inserts,
+                needed: u64::try_from(channel.inserts.len()).unwrap_or(u64::MAX),
+                available: insert_counts
+                    .iter()
+                    .map(|count| u64::from(count.get()))
+                    .max()
+                    .unwrap_or(0),
+                objects: vec![ObjectRef::Channel(channel.id)],
+            });
+        }
+    }
+    for bus in &show.buses {
+        if bus.inserts.len() != BUS_INSERTS {
+            reasons.push(Reason {
+                limit: Limit::Inserts,
+                needed: u64::try_from(bus.inserts.len()).unwrap_or(u64::MAX),
+                available: u64::try_from(BUS_INSERTS).unwrap_or(u64::MAX),
+                objects: vec![ObjectRef::Bus(bus.id)],
+            });
+        }
+    }
+    for bus in &show.buses {
+        let inputs = show
+            .strips()
+            .filter(|strip| strip.sends().iter().any(|send| send.bus == bus.id))
+            .map(|strip| u64::from(channel_count(strip.width())))
+            .fold(0, u64::saturating_add);
+        let supported = bus_profiles.contains(&bus.profile);
+        let available = if supported {
+            u64::from(bus.profile.get())
+        } else {
+            bus_profiles
+                .iter()
+                .map(|profile| u64::from(profile.get()))
+                .max()
+                .unwrap_or(0)
+        };
+        if !supported || inputs > available {
+            reasons.push(Reason {
+                limit: Limit::BusInputs,
+                needed: if supported {
+                    inputs
+                } else {
+                    inputs.max(u64::from(bus.profile.get()))
+                },
+                available,
+                objects: vec![ObjectRef::Bus(bus.id)],
+            });
+        }
+    }
+    reasons
+}
+
+fn check_patch(show: &Show, plan: PlanConfig, reasons: &mut Vec<Reason>) {
+    for patch in &show.patch.inputs {
+        if let Ok(channel) = show.channel(patch.channel) {
+            check_io(
+                reasons,
+                patch.input.0,
+                channel.width,
+                plan.io.inputs,
+                Some(ObjectRef::Channel(channel.id)),
+            );
+        }
+    }
+    for patch in &show.patch.outputs {
+        match patch.source {
+            OutputSource::Bus(id) => {
+                if let Ok(bus) = show.bus(id) {
+                    check_io(
+                        reasons,
+                        patch.output.0,
+                        bus.width,
+                        plan.io.outputs,
+                        Some(ObjectRef::Bus(id)),
+                    );
+                }
+            }
+            OutputSource::Cue => check_io(
+                reasons,
+                patch.output.0,
+                Width::Stereo,
+                plan.io.outputs,
+                None,
+            ),
+            OutputSource::Direct { channel, .. } => {
+                if let Ok(channel) = show.channel(channel) {
+                    check_io(
+                        reasons,
+                        patch.output.0,
+                        channel.width,
+                        plan.io.outputs,
+                        Some(ObjectRef::Channel(channel.id)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn check_io(
+    reasons: &mut Vec<Reason>,
+    first: u16,
+    width: Width,
+    available: u16,
+    object: Option<ObjectRef>,
+) {
+    let needed = u64::from(first) + u64::from(channel_count(width));
+    if needed > u64::from(available) {
+        reasons.push(Reason {
+            limit: Limit::IoChannels,
+            needed,
+            available: u64::from(available),
+            objects: object.into_iter().collect(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::num::NonZeroU16;
+
+    use lambda_dsp::SampleRate;
+    use lambda_model::{
+        Bus, BusId, BusPreset, BusSend, Channel, ChannelId, ClockSource, InputPatch, IoChannel,
+        OutputPatch, ShowId, SourceSide, Tap,
+    };
+
+    use super::*;
+    use crate::cost::{BudgetPercent, Op, OpCount};
+    use crate::plan::{BlockFrames, IoChannels, Layout};
+
+    fn setup() -> (Show, PlanConfig, Policy) {
+        let show = Show::new(
+            ShowId::generate(),
+            "Admission",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        let plan = PlanConfig {
+            rate: show.rate,
+            block: BlockFrames::new(48).unwrap(),
+            io: IoChannels {
+                inputs: 2,
+                outputs: 2,
+            },
+        };
+        let policy = Policy {
+            pool: NonZeroU16::new(4).unwrap(),
+            workers: WorkerChoice::Fewest,
+            budget: BudgetPercent::DEFAULT,
+        };
+        (show, plan, policy)
+    }
+
+    fn tasks(count: usize) -> Vec<Vec<TaskCost>> {
+        vec![vec![
+            TaskCost {
+                ops: vec![OpCount {
+                    op: Op::Strip(Width::Mono),
+                    count: 1
+                }]
+            };
+            count
+        ]]
+    }
+
+    #[test]
+    fn small_show_fits_and_large_schedule_reports_the_smallest_bound() {
+        let (mut show, plan, policy) = setup();
+        show.channels.push(Channel::new(
+            ChannelId::generate(),
+            "Input",
+            Width::Mono,
+            InsertCount::Four,
+        ));
+        let costs = Layout::new(&show, plan, crate::FxKinds::ALL)
+            .costs()
+            .to_vec();
+        assert!(
+            admit(
+                &show,
+                &costs,
+                &CostModel::estimate(plan.rate, plan.block),
+                &plan,
+                &policy
+            )
+            .is_ok()
+        );
+        let model = CostModel::measured(
+            plan.rate,
+            plan.block,
+            HashMap::from([(Op::Strip(Width::Mono), 100_000)]),
+            vec![0, 10_000, 10_000, 10_000],
+        );
+        let reasons = admit(&show, &tasks(32), &model, &plan, &policy).unwrap_err();
+        assert_eq!(
+            reasons,
+            vec![Reason {
+                limit: Limit::DspBudget,
+                needed: 885_000,
+                available: 700_000,
+                objects: vec![]
+            }]
+        );
+    }
+
+    #[test]
+    fn chooses_the_minimal_worker_count_and_all_uses_the_pool() {
+        let (show, plan, mut policy) = setup();
+        let model = CostModel::measured(
+            plan.rate,
+            plan.block,
+            HashMap::from([(Op::Strip(Width::Mono), 100_000)]),
+            vec![0, 10_000, 10_000, 10_000],
+        );
+        let layers = [(800_000, 100_000)];
+        assert_eq!(bound(&layers, &model, 1), 800_000);
+        assert_eq!(bound(&layers, &model, 2), 460_000);
+        assert_eq!(bound(&layers, &model, 4), 285_000);
+        let admitted = admit(&show, &tasks(8), &model, &plan, &policy).unwrap();
+        assert_eq!(admitted.workers, 2);
+        assert_eq!(
+            admitted.load(),
+            DspLoad {
+                used_ns: 460_000,
+                budget_ns: 700_000
+            }
+        );
+        policy.workers = WorkerChoice::All;
+        assert_eq!(
+            admit(&show, &tasks(8), &model, &plan, &policy)
+                .unwrap()
+                .workers,
+            4
+        );
+        // A slow barrier must not make Fewest assume a monotonic bound.
+        let model = CostModel::measured(
+            plan.rate,
+            plan.block,
+            HashMap::from([(Op::Strip(Width::Mono), 100_000)]),
+            vec![0, 300_000, 10_000, 900_000],
+        );
+        policy.workers = WorkerChoice::Fewest;
+        assert_eq!(
+            admit(&show, &tasks(8), &model, &plan, &policy)
+                .unwrap()
+                .workers,
+            3
+        );
+        policy.workers = WorkerChoice::All;
+        assert!(admit(&show, &tasks(8), &model, &plan, &policy).is_err());
+    }
+
+    #[test]
+    fn bound_is_list_scheduling_rounded_up_with_empty_layer_barriers() {
+        let (_, plan, _) = setup();
+        let model = CostModel::measured(plan.rate, plan.block, HashMap::new(), vec![0, 7, 11]);
+        assert_eq!(
+            bound(&[(5, 3), (0, 0), (8, 8)], &model, 3),
+            (4 + 11) + 11 + (8 + 11)
+        );
+        assert_eq!(bound(&[(u64::MAX, u64::MAX)], &model, 2), u64::MAX);
+    }
+
+    #[test]
+    fn all_caps_report_in_order_with_the_objects_at_fault() {
+        let (mut show, plan, policy) = setup();
+        show.rate = SampleRate::Hz96000;
+        let bus = Bus::new(
+            BusId::generate(),
+            BusPreset::Main,
+            Width::Stereo,
+            BusProfile::In32,
+        );
+        for _ in 0..17 {
+            let mut channel = Channel::new(
+                ChannelId::generate(),
+                "Stereo",
+                Width::Stereo,
+                InsertCount::Four,
+            );
+            channel.sends.push(BusSend::new(bus.id, Tap::PostFader));
+            channel.sends[0].on = false;
+            show.channels.push(channel);
+        }
+        let channel_id = show.channels[0].id;
+        show.channels[0].inserts.push(None);
+        show.patch.inputs.push(InputPatch {
+            channel: channel_id,
+            side: SourceSide::B,
+            input: IoChannel(1),
+        });
+        show.patch.outputs.push(OutputPatch {
+            source: OutputSource::Bus(bus.id),
+            output: IoChannel(u16::MAX),
+        });
+        let bus_id = bus.id;
+        show.buses.push(bus);
+        let reasons = check_caps(&show, plan, INSERT_COUNTS, BUS_PROFILES);
+        assert_eq!(
+            reasons
+                .iter()
+                .map(|reason| reason.limit)
+                .collect::<Vec<_>>(),
+            [
+                Limit::Rate,
+                Limit::IoChannels,
+                Limit::IoChannels,
+                Limit::Inserts,
+                Limit::BusInputs,
+            ]
+        );
+        assert_eq!(reasons[1].needed, 3);
+        assert_eq!(reasons[1].objects, [ObjectRef::Channel(channel_id)]);
+        assert_eq!(reasons[2].needed, 65_537);
+        assert_eq!(reasons[2].objects, [ObjectRef::Bus(bus_id)]);
+        assert_eq!(reasons[3].objects, [ObjectRef::Channel(channel_id)]);
+        assert_eq!(reasons[4].needed, 34);
+        assert_eq!(reasons[4].available, 32);
+        assert_eq!(reasons[4].objects, [ObjectRef::Bus(bus_id)]);
+        let free = CostModel::free(plan.rate, plan.block);
+        let live = admit(&show, &[], &free, &plan, &policy).unwrap_err();
+        assert_eq!(live, reasons);
+    }
+
+    #[test]
+    fn stereo_patch_endpoints_and_bus_profile_boundaries_are_exact() {
+        let (mut show, plan, policy) = setup();
+        let mut channel = Channel::new(
+            ChannelId::generate(),
+            "Stereo",
+            Width::Stereo,
+            InsertCount::Eight,
+        );
+        let bus = Bus::new(
+            BusId::generate(),
+            BusPreset::Main,
+            Width::Stereo,
+            BusProfile::In32,
+        );
+        channel.sends.push(BusSend::new(bus.id, Tap::PreFader));
+        show.patch.inputs.push(InputPatch {
+            channel: channel.id,
+            side: SourceSide::A,
+            input: IoChannel(0),
+        });
+        show.patch.outputs.push(OutputPatch {
+            source: OutputSource::Cue,
+            output: IoChannel(0),
+        });
+        for _ in 0..16 {
+            let mut source = channel.clone();
+            source.id = ChannelId::generate();
+            show.channels.push(source);
+        }
+        show.patch.inputs[0].channel = show.channels[0].id;
+        show.buses.push(bus);
+        let free = CostModel::free(plan.rate, plan.block);
+        assert!(admit(&show, &[], &free, &plan, &policy).is_ok());
+        show.patch.outputs[0].output = IoChannel(1);
+        let reasons = admit(&show, &[], &free, &plan, &policy).unwrap_err();
+        assert_eq!(
+            reasons[0],
+            Reason {
+                limit: Limit::IoChannels,
+                needed: 3,
+                available: 2,
+                objects: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn wrong_calibration_dimensions_are_not_used_for_admission() {
+        let (show, plan, policy) = setup();
+        for model in [
+            CostModel::free(SampleRate::Hz96000, plan.block),
+            CostModel::free(plan.rate, BlockFrames::new(96).unwrap()),
+        ] {
+            let reasons = admit(&show, &[], &model, &plan, &policy).unwrap_err();
+            assert_eq!(reasons[0].limit, Limit::DspBudget);
+            assert_eq!(reasons[0].needed, u64::MAX);
+        }
+    }
+}

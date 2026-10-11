@@ -1,0 +1,574 @@
+//! The DSP state of a plan and the block steps that tasks share. Every
+//! constructor allocates (control thread); every other function is
+//! real-time safe.
+
+use lambda_dsp::base::{
+    AlignmentDelay, GainStage, MAX_ALIGNMENT_MS, Mute, Pan, Polarity, Send, alignment_samples,
+    sum_into,
+};
+use lambda_dsp::{Fx, KernelConfig, ParamId, SampleRate, Width, flush_subnormal};
+use lambda_model::{Bus, BusSend, Channel, FxInstance, Solo, SourceSide, Tap};
+
+use super::Planar;
+
+/// The tap buffers of one strip. The strip's task writes them; tasks of
+/// later layers read them.
+#[derive(Debug)]
+pub(super) struct Taps {
+    /// After trim, polarity and alignment, before inserts; direct outputs only.
+    pub(super) pre_insert: Option<Planar>,
+    /// After the inserts, before mute: the pre-fader (PFL) tap, at the strip
+    /// width. The strip task processes in place here up to this tap.
+    pub(super) pre: Planar,
+    /// After mute and fader, before pan, at the strip width.
+    pub(super) post: Planar,
+    /// After pan (mono) or balance (stereo): the post-fader (AFL) tap.
+    /// Always stereo.
+    pub(super) panned: Planar,
+}
+
+impl Taps {
+    pub(super) fn new(width: Width, frames: usize, pre_insert: bool) -> Self {
+        Self {
+            pre_insert: pre_insert.then(|| Planar::new(width.channels(), frames)),
+            pre: Planar::new(width.channels(), frames),
+            post: Planar::new(width.channels(), frames),
+            panned: Planar::new(2, frames),
+        }
+    }
+
+    /// The signal that a bus sends to outputs and to the cue bus idle path:
+    /// the panned signal of a stereo bus, the post-fader signal of a mono
+    /// bus.
+    pub(super) fn output(&self) -> &Planar {
+        if self.pre.channels() == 1 {
+            &self.post
+        } else {
+            &self.panned
+        }
+    }
+}
+
+/// The input stage of a channel: source selection, trim, polarity and
+/// alignment delay.
+#[derive(Debug)]
+pub(super) struct InputStage {
+    pub(super) source: SourceSide,
+    pub(super) trim: GainStage,
+    pub(super) polarity: [Polarity; 2],
+    /// One delay per side.
+    pub(super) align: Box<[AlignmentDelay]>,
+}
+
+/// The state of one channel or bus strip. It carries over to the next plan
+/// by strip ID.
+#[derive(Debug)]
+pub(super) struct StripState {
+    /// `Some` for a channel.
+    pub(super) input: Option<InputStage>,
+    pub(super) mute: Mute,
+    pub(super) fader: GainStage,
+    pub(super) pan: Pan,
+}
+
+impl StripState {
+    /// The state of `channel`, settled at its show values. With `fade`, the
+    /// fader ramps up from off.
+    pub(super) fn channel(rate: SampleRate, channel: &Channel, fade: bool) -> Self {
+        let samples = alignment_samples(rate, channel.align_ms);
+        let input = InputStage {
+            source: channel.source,
+            trim: GainStage::new(rate, channel.trim_db),
+            polarity: channel.invert.map(polarity),
+            align: (0..channel.width.channels())
+                .map(|_| {
+                    let mut delay = AlignmentDelay::new(rate);
+                    delay.set_delay_samples(samples);
+                    delay.reset();
+                    delay
+                })
+                .collect(),
+        };
+        let mut state = Self::base(rate, channel.mute, channel.fader_db, channel.pan, fade);
+        state.input = Some(input);
+        state
+    }
+
+    /// The state of `bus`, settled at its show values. With `fade`, the
+    /// fader ramps up from off.
+    pub(super) fn bus(rate: SampleRate, bus: &Bus, fade: bool) -> Self {
+        Self::base(rate, bus.mute, bus.fader_db, bus.pan, fade)
+    }
+
+    fn base(rate: SampleRate, muted: bool, fader_db: f32, pan: f32, fade: bool) -> Self {
+        let mut mute = Mute::new(rate);
+        mute.set_muted(muted);
+        mute.reset();
+        let mut panner = Pan::new(rate);
+        panner.set_position(pan / 100.0);
+        panner.reset();
+        Self {
+            input: None,
+            mute,
+            fader: faded_gain(rate, fader_db, fade),
+            pan: panner,
+        }
+    }
+}
+
+/// One insert: an FX instance, its bypass switch, and the delay that keeps
+/// its latency while it is bypassed. It carries over by FX ID.
+#[derive(Debug)]
+pub(super) struct Insert {
+    pub(super) fx: Option<Fx>,
+    pub(super) bypass: bool,
+    /// Last applied targets. They carry with the kernel and do not restart equal ramps.
+    params: Box<[(ParamId, f32)]>,
+    /// One per side; empty for a kind with no latency.
+    hold: Box<[Compensation]>,
+    dry: Planar,
+}
+
+impl Insert {
+    /// An instance of `instance`, settled at its show values.
+    pub(super) fn new(rate: SampleRate, frames: usize, instance: &FxInstance) -> Self {
+        let config = KernelConfig::new(rate, instance.width, frames)
+            .expect("BlockFrames is in 1..=MAX_BLOCK_FRAMES");
+        let mut fx = Fx::new(instance.kind, &config);
+        for desc in instance.kind.params() {
+            fx.set_param(desc.id, instance.params.value(desc));
+        }
+        fx.reset();
+        let latency = fx.latency();
+        let hold = if latency == 0 {
+            Box::default()
+        } else {
+            (0..instance.width.channels())
+                .map(|_| Compensation::new(rate, latency))
+                .collect()
+        };
+        Self {
+            fx: Some(fx),
+            bypass: instance.bypass,
+            params: instance
+                .kind
+                .params()
+                .iter()
+                .map(|desc| (desc.id, instance.params.value(desc)))
+                .collect(),
+            hold,
+            dry: Planar::new(instance.width.channels(), frames),
+        }
+    }
+
+    /// A pass-through insert with no kernel, buffers or compensation.
+    pub(super) fn placeholder() -> Self {
+        Self {
+            fx: None,
+            bypass: false,
+            params: Box::default(),
+            hold: Box::default(),
+            dry: Planar::new(0, 1),
+        }
+    }
+
+    /// Sets a changed target without restarting an equal target's smoother.
+    pub(super) fn set_param(&mut self, param: ParamId, value: f32) {
+        if let Some((_, applied)) = self.params.iter_mut().find(|(id, _)| *id == param)
+            && applied.to_bits() != value.to_bits()
+        {
+            if let Some(fx) = &mut self.fx {
+                fx.set_param(param, value);
+            }
+            *applied = value;
+        }
+    }
+
+    /// Selects the delayed dry path without resetting either path.
+    pub(super) fn set_bypass(&mut self, bypass: bool) {
+        self.bypass = bypass;
+    }
+
+    /// Feeds both paths so their histories stay current through bypass.
+    pub(super) fn process(&mut self, signal: &mut Planar) {
+        let Some(fx) = &mut self.fx else { return };
+        for (dry, input) in self.dry.iter_mut().zip(signal.iter()) {
+            dry.copy_from_slice(input);
+        }
+        for (channel, hold) in self.dry.iter_mut().zip(&mut self.hold) {
+            hold.process(channel);
+        }
+        let mut sides = signal.iter_mut();
+        match (sides.next(), sides.next()) {
+            (Some(left), Some(right)) => fx.process(&mut [left, right]),
+            (Some(mono), None) => fx.process(&mut [mono]),
+            _ => {}
+        }
+        if self.bypass {
+            for (output, dry) in signal.iter_mut().zip(&self.dry) {
+                output.copy_from_slice(dry);
+            }
+        }
+    }
+}
+
+/// One source of a bus: the send state and the compensation delay. It
+/// carries over by (sending strip, bus).
+#[derive(Debug)]
+pub(super) struct Source {
+    pub(super) send: Send,
+    tap: Tap,
+    mute: Mute,
+    /// Width of the previous tapped signal, for its right-side history.
+    channels: Option<usize>,
+    /// One per side of the tapped signal.
+    delay: [Compensation; 2],
+}
+
+impl Source {
+    /// The state of `send`, settled at its show values, with `delay` frames
+    /// of compensation. With `fade`, the level ramps up from off.
+    pub(super) fn new(rate: SampleRate, send: &BusSend, delay: u32, fade: bool) -> Self {
+        let mut state = Send::new(rate);
+        state.gain = faded_gain(rate, send.level_db, fade);
+        state.pan.set_position(send.pan / 100.0);
+        state.pan.reset();
+        let mut mute = Mute::new(rate);
+        mute.set_muted(!send.on);
+        mute.reset();
+        Self {
+            send: state,
+            tap: send.tap,
+            mute,
+            channels: None,
+            delay: [
+                Compensation::new(rate, delay),
+                Compensation::new(rate, delay),
+            ],
+        }
+    }
+
+    /// Sets the compensation delay. A change crossfades.
+    pub(super) fn set_delay(&mut self, frames: u32) {
+        for delay in &mut self.delay {
+            delay.set(frames);
+        }
+    }
+
+    /// Sets the tap without clearing the common delay history.
+    pub(super) fn set_tap(&mut self, tap: Tap) {
+        self.tap = tap;
+    }
+
+    /// Turns the send on or off with a 5 ms mute ramp.
+    pub(super) fn set_on(&mut self, on: bool) {
+        self.mute.set_muted(!on);
+    }
+
+    /// Adds the source to `bus` (the bus width), through `scratch` (two
+    /// channels). Off sends add nothing.
+    ///
+    /// - Into a stereo bus: the pre-fader tap with the send pan (mono) or
+    ///   balance (stereo); or the post-fader tap after the strip's pan, with
+    ///   the send pan as balance.
+    /// - Into a mono bus: the tap before pan. A stereo source adds
+    ///   `(left + right) / 2`; the send pan has no effect.
+    pub(super) fn mix(&mut self, from: &Taps, scratch: &mut Planar, bus: &mut Planar) {
+        let stereo_bus = bus.channels() == 2;
+        let signal = match (self.tap, stereo_bus) {
+            (Tap::PreFader, _) => &from.pre,
+            (Tap::PostFader, true) => &from.panned,
+            (Tap::PostFader, false) => &from.post,
+        };
+        let channels = signal.channels();
+        if self.channels.is_some_and(|previous| previous != channels) {
+            self.delay[1].reset();
+        }
+        self.channels = Some(channels);
+        let mono_signal = channels == 1;
+        scratch.fill(0.0);
+        for ((side, source), delay) in scratch.iter_mut().zip(signal).zip(&mut self.delay) {
+            side.copy_from_slice(source);
+            delay.process(side);
+        }
+        // Keep the delay filled while off, and mix the complete fade-out.
+        let mut audible = false;
+        linked_gain(scratch, || {
+            let gain = self.mute.next_gain();
+            audible |= gain > 0.0;
+            gain
+        });
+        if !audible {
+            return;
+        }
+        let mut sides = scratch.iter_mut();
+        let (Some(left), Some(right)) = (sides.next(), sides.next()) else {
+            return;
+        };
+        let mut outputs = bus.iter_mut();
+        match (outputs.next(), outputs.next()) {
+            (Some(bus_left), Some(bus_right)) if mono_signal => {
+                self.send.add_mono(left, bus_left, bus_right);
+            }
+            (Some(bus_left), Some(bus_right)) => {
+                self.send.add_stereo(left, right, bus_left, bus_right);
+            }
+            (Some(bus), None) if mono_signal => {
+                self.send.gain.process(left);
+                sum_into(left, 1.0, bus);
+            }
+            (Some(bus), None) => {
+                sum_into(right, 1.0, left);
+                self.send.gain.process(left);
+                sum_into(left, 0.5, bus);
+            }
+            (None, _) => {}
+        }
+    }
+}
+
+/// The cue bus: the solo state of every strip, the level, the bus and the
+/// compensation of each cue source.
+#[derive(Debug)]
+pub(super) struct Cue {
+    /// By strip index.
+    pub(super) solos: Box<[Solo]>,
+    pub(super) level: GainStage,
+    /// Stereo.
+    pub(super) bus: Planar,
+    /// Stereo work buffer for one delayed source.
+    pub(super) scratch: Planar,
+    /// The solo compensation of each strip, by strip index. It runs only
+    /// while the strip is soloed.
+    pub(super) delays: Box<[CueDelay]>,
+    /// The compensation of the idle source. It runs every block, so its
+    /// history is ready when the last solo ends.
+    pub(super) idle: CueDelay,
+}
+
+/// The stereo compensation delay of one cue source.
+#[derive(Debug)]
+pub(super) struct CueDelay([Compensation; 2]);
+
+impl CueDelay {
+    /// A delay of `frames`, settled. Allocates.
+    pub(super) fn new(rate: SampleRate, frames: u32) -> Self {
+        Self([
+            Compensation::new(rate, frames),
+            Compensation::new(rate, frames),
+        ])
+    }
+
+    /// Sets the delay. A change crossfades.
+    pub(super) fn set(&mut self, frames: u32) {
+        self.0.iter_mut().for_each(|side| side.set(frames));
+    }
+
+    /// Clears the delay lines.
+    pub(super) fn reset(&mut self) {
+        self.0.iter_mut().for_each(Compensation::reset);
+    }
+
+    /// Writes `signal` into `scratch` (stereo), delayed. A mono signal
+    /// feeds both sides.
+    pub(super) fn process(&mut self, signal: &Planar, scratch: &mut Planar) {
+        let mut sides = signal.iter();
+        let Some(left) = sides.next() else {
+            scratch.fill(0.0);
+            return;
+        };
+        let right = sides.next().unwrap_or(left);
+        for ((out, side), delay) in scratch.iter_mut().zip([left, right]).zip(&mut self.0) {
+            out.copy_from_slice(side);
+            delay.process(out);
+        }
+    }
+}
+
+/// A whole-sample delay of any length: a chain of [`AlignmentDelay`]s,
+/// each up to its 10 ms maximum. A change crossfades.
+#[derive(Debug)]
+pub(super) struct Compensation {
+    stages: Box<[AlignmentDelay]>,
+}
+
+impl Compensation {
+    /// A delay of `frames`, settled. Allocates.
+    pub(super) fn new(rate: SampleRate, frames: u32) -> Self {
+        let mut delay = Self {
+            stages: (0..Self::stages(rate, frames))
+                .map(|_| AlignmentDelay::new(rate))
+                .collect(),
+        };
+        delay.set(frames);
+        delay.reset();
+        delay
+    }
+
+    /// The stage count for `frames`: at least 1.
+    pub(super) fn stages(rate: SampleRate, frames: u32) -> usize {
+        let frames = usize::try_from(frames).unwrap_or(usize::MAX);
+        frames
+            .div_ceil(alignment_samples(rate, MAX_ALIGNMENT_MS))
+            .max(1)
+    }
+
+    /// Sets the delay, up to the capacity of the stages.
+    pub(super) fn set(&mut self, frames: u32) {
+        let mut rest = usize::try_from(frames).unwrap_or(usize::MAX);
+        for stage in &mut self.stages {
+            let part = rest.min(stage.max_delay_samples());
+            stage.set_delay_samples(part);
+            rest -= part;
+        }
+    }
+
+    pub(super) fn process(&mut self, samples: &mut [f32]) {
+        for stage in &mut self.stages {
+            stage.process(samples);
+        }
+    }
+
+    /// Clears the delay lines and ends any crossfade.
+    pub(super) fn reset(&mut self) {
+        self.stages.iter_mut().for_each(AlignmentDelay::reset);
+    }
+}
+
+/// A gain stage at `db`. With `fade`, it starts off and ramps to `db`.
+fn faded_gain(rate: SampleRate, db: f32, fade: bool) -> GainStage {
+    let mut gain = GainStage::new(rate, if fade { f32::NEG_INFINITY } else { db });
+    gain.set_gain_db(db);
+    gain
+}
+
+/// The polarity for an invert switch.
+pub(super) const fn polarity(invert: bool) -> Polarity {
+    if invert {
+        Polarity::Inverted
+    } else {
+        Polarity::Normal
+    }
+}
+
+/// Applies one gain per frame from `next` to every side of `signal` in
+/// place: a stereo-linked trim, mute, fader or cue level.
+pub(super) fn linked_gain(signal: &mut Planar, mut next: impl FnMut() -> f32) {
+    let mut sides = signal.iter_mut();
+    match (sides.next(), sides.next()) {
+        (Some(left), Some(right)) => {
+            for (left, right) in left.iter_mut().zip(right) {
+                let gain = next();
+                *left = flush_subnormal(*left * gain);
+                *right = flush_subnormal(*right * gain);
+            }
+        }
+        (Some(mono), None) => {
+            for sample in mono {
+                *sample = flush_subnormal(*sample * next());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Writes `signal` after pan (mono) or balance (stereo) into `panned`
+/// (stereo).
+pub(super) fn pan_into(pan: &mut Pan, signal: &Planar, panned: &mut Planar) {
+    let mut outputs = panned.iter_mut();
+    let (Some(out_left), Some(out_right)) = (outputs.next(), outputs.next()) else {
+        return;
+    };
+    let mut sides = signal.iter();
+    match (sides.next(), sides.next()) {
+        (Some(left), Some(right)) => {
+            let frames = left.iter().zip(right).zip(out_left).zip(out_right);
+            for (((left, right), out_left), out_right) in frames {
+                let [left_gain, right_gain] = pan.next_gains(Width::Stereo);
+                *out_left = flush_subnormal(left * left_gain);
+                *out_right = flush_subnormal(right * right_gain);
+            }
+        }
+        (Some(mono), None) => {
+            for ((sample, out_left), out_right) in mono.iter().zip(out_left).zip(out_right) {
+                let [left_gain, right_gain] = pan.next_gains(Width::Mono);
+                *out_left = flush_subnormal(sample * left_gain);
+                *out_right = flush_subnormal(sample * right_gain);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lambda_model::BusId;
+
+    /// A tap change retains the common delay; on/off follows the 5 ms mute ramp.
+    #[test]
+    fn send_switches_keep_delay_history_and_ramp_on_off() {
+        let rate = SampleRate::Hz48000;
+        let mut send = Source::new(
+            rate,
+            &BusSend::new(BusId::generate(), Tap::PreFader),
+            32,
+            false,
+        );
+        let mut taps = Taps::new(Width::Mono, 64, false);
+        taps.pre.fill(1.0);
+        taps.post.fill(1.0);
+        let mut scratch = Planar::new(2, 64);
+        let mut bus = Planar::new(1, 64);
+        send.mix(&taps, &mut scratch, &mut bus);
+        assert_eq!(bus.channel(0)[0].to_bits(), 0.0_f32.to_bits());
+        send.set_tap(Tap::PostFader);
+        bus.fill(0.0);
+        send.mix(&taps, &mut scratch, &mut bus);
+        assert!(
+            bus.channel(0)
+                .iter()
+                .all(|sample| sample.to_bits() == 1.0_f32.to_bits())
+        );
+        send.set_on(false);
+        let mut fade = Vec::new();
+        for _ in 0..4 {
+            bus.fill(0.0);
+            send.mix(&taps, &mut scratch, &mut bus);
+            fade.extend_from_slice(bus.channel(0));
+        }
+        assert!(fade[0] > 0.99 && fade[0] < 1.0);
+        assert!(fade.windows(2).all(|pair| pair[0] >= pair[1]));
+        assert_eq!(fade[239].to_bits(), 0.0_f32.to_bits());
+        // Inputs remain in the delay while off. Turning on must not add 32 frames of silence.
+        send.set_on(true);
+        bus.fill(0.0);
+        send.mix(&taps, &mut scratch, &mut bus);
+        assert!(bus.channel(0)[0] > 0.0 && bus.channel(0)[0] < 0.01);
+        assert!(bus.channel(0).windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    /// Mono pre-fader to stereo post-fader clears only the new right-side history.
+    #[test]
+    fn tap_width_changes_keep_the_left_delay() {
+        let rate = SampleRate::Hz48000;
+        let mut send = Source::new(
+            rate,
+            &BusSend::new(BusId::generate(), Tap::PreFader),
+            32,
+            false,
+        );
+        let mut taps = Taps::new(Width::Mono, 64, false);
+        taps.pre.fill(1.0);
+        taps.panned.fill(1.0);
+        let mut scratch = Planar::new(2, 64);
+        let mut bus = Planar::new(2, 64);
+        send.mix(&taps, &mut scratch, &mut bus);
+        send.set_tap(Tap::PostFader);
+        bus.fill(0.0);
+        send.mix(&taps, &mut scratch, &mut bus);
+        assert_eq!(bus.channel(0)[0].to_bits(), 1.0_f32.to_bits());
+        assert_eq!(bus.channel(1)[0].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(bus.channel(1)[32].to_bits(), 1.0_f32.to_bits());
+    }
+}

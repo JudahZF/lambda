@@ -1,0 +1,550 @@
+//! [`FakeLink`]: a test double that answers like an engine.
+//!
+//! It runs the control contract on `lambda-model` alone: hello and
+//! capabilities, subscriptions with snapshots and delta replay, stale
+//! checks, transactions with a simple admission rule, parameter sets, and
+//! deltas to the subscriber. Scene requests store, update, scope and
+//! recall scenes in the show (a recall applies its values at once, with no
+//! ramp). Show requests list, save and load shows in a library in memory;
+//! uploads and downloads fail with [`Failure::Unsupported`]. After each
+//! hello it sends its host report. Tests can send other host reports, MIDI
+//! messages (to a subscriber that asks for MIDI), and connection failures,
+//! limit the FX kinds that it runs, and mark the link as local.
+//!
+//! Clones share one fake engine, so a test keeps a clone to drive it while
+//! the session owns the other.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use lambda_model::{
+    BusProfile, Change, DirectTap, Edit, FxKind, InsertCount, MidiPattern, ModelError, ObjectRef,
+    Scene, Show,
+};
+use lambda_protocol::{
+    Accepted, Backend, BackendKind, Budget, BudgetBasis, Capabilities, ClientHello, ClientMessage,
+    ClockReport, Delta, DspLoad, EngineHello, EngineId, EngineKind, EngineMessage, Failure,
+    FxSupport, HostReport, InputReport, Limit, MeterFrame, PROTOCOL_VERSION, Reason, Refusal,
+    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
+    ShowEntry, ShowRequest, StateMode, Subscribe, Subscribed, Transaction,
+};
+use uuid::Uuid;
+
+use crate::connect::ConnectError;
+use crate::link::{EngineLink, LinkClosed, LinkState};
+
+/// The block size that the fake declares, in frames.
+const BLOCK_FRAMES: u16 = 64;
+/// The fake DSP cost of one channel, bus or FX instance, in nanoseconds per
+/// block.
+pub const OBJECT_COST_NS: u64 = 50_000;
+/// The name of the fake's local device.
+pub const LOCAL_DEVICE: &str = "fake-device";
+/// The I/O channels of each fake backend, in and out.
+pub const IO_CHANNELS: u16 = 16;
+
+/// A fake engine behind an [`EngineLink`].
+#[derive(Clone)]
+pub struct FakeLink(Rc<RefCell<FakeEngine>>);
+
+struct FakeEngine {
+    state: LinkState,
+    engine: EngineId,
+    run: RunId,
+    show: Show,
+    library: Vec<Show>,
+    revision: Revision,
+    structural: Revision,
+    history: Vec<Delta>,
+    budget: Option<u64>,
+    subscription: Option<Subscribe>,
+    staged: Vec<Delta>,
+    outbox: VecDeque<EngineMessage>,
+    failure: Option<ConnectError>,
+    host: HostReport,
+    fx: Vec<FxKind>,
+    local: bool,
+}
+
+impl FakeLink {
+    /// A connected fake engine that runs `show`, at revision 0.
+    pub fn new(show: Show) -> Self {
+        Self(Rc::new(RefCell::new(FakeEngine {
+            state: LinkState::Connected,
+            engine: EngineId(Uuid::now_v7()),
+            run: RunId::generate(),
+            show,
+            library: Vec::new(),
+            revision: Revision(0),
+            structural: Revision(0),
+            history: Vec::new(),
+            budget: None,
+            subscription: None,
+            staged: Vec::new(),
+            outbox: VecDeque::new(),
+            failure: None,
+            host: HostReport {
+                clock: ClockReport::Running,
+                fault: None,
+                unadmitted: Vec::new(),
+                midi: InputReport::Running,
+                osc: InputReport::Off,
+            },
+            fx: FxKind::ALL.to_vec(),
+            local: false,
+        })))
+    }
+
+    /// The running show.
+    pub fn show(&self) -> Show {
+        self.0.borrow().show.clone()
+    }
+
+    /// The revision of the running show.
+    pub fn revision(&self) -> Revision {
+        self.0.borrow().revision
+    }
+
+    /// Every delta that the fake committed in this run, in order.
+    pub fn history(&self) -> Vec<Delta> {
+        self.0.borrow().history.clone()
+    }
+
+    /// Sets the DSP budget in nanoseconds per block. Every channel, bus and
+    /// FX instance costs [`OBJECT_COST_NS`]. A transaction above the budget
+    /// is rejected and names the objects it adds. `None`: no limit.
+    pub fn set_budget(&self, budget_ns: Option<u64>) {
+        self.0.borrow_mut().budget = budget_ns;
+    }
+
+    /// Commits a change from another client, MIDI or a recall.
+    ///
+    /// # Panics
+    ///
+    /// The change does not apply to the running show (a test error).
+    pub fn commit(&self, change: Change) {
+        let mut engine = self.0.borrow_mut();
+        let applied = engine.show.apply_change(&change);
+        assert_eq!(applied, Ok(()), "a fake commit must apply");
+        engine.commit(change);
+        engine.flush();
+    }
+
+    /// Sends a meter frame to the subscriber.
+    pub fn send_meters(&self, frame: MeterFrame) {
+        self.0
+            .borrow_mut()
+            .outbox
+            .push_back(EngineMessage::Meters(frame));
+    }
+
+    /// Sends any message, for example a delta out of order.
+    pub fn push(&self, message: EngineMessage) {
+        self.0.borrow_mut().outbox.push_back(message);
+    }
+
+    /// Reports a MIDI message that the engine received, if the subscriber
+    /// asks for MIDI.
+    pub fn send_midi(&self, pattern: MidiPattern) {
+        let mut engine = self.0.borrow_mut();
+        if engine
+            .subscription
+            .as_ref()
+            .is_some_and(|subscribe| subscribe.midi)
+        {
+            engine.outbox.push_back(EngineMessage::Midi(pattern));
+        }
+    }
+
+    /// Sends a new host report while the link is open, and after each
+    /// later hello.
+    pub fn send_host(&self, report: HostReport) {
+        let mut engine = self.0.borrow_mut();
+        if engine.state == LinkState::Connected {
+            engine
+                .outbox
+                .push_back(EngineMessage::Host(Box::new(report.clone())));
+        }
+        engine.host = report;
+    }
+
+    /// Runs only the FX kinds in `kinds`, from the next hello.
+    pub fn set_fx(&self, kinds: &[FxKind]) {
+        self.0.borrow_mut().fx = kinds.to_vec();
+    }
+
+    /// Marks the link as local: this process hosts the engine.
+    pub fn set_local(&self, local: bool) {
+        self.0.borrow_mut().local = local;
+    }
+
+    /// Closes the link because of `failure`.
+    pub fn fail(&self, failure: ConnectError) {
+        self.set_state(LinkState::Disconnected);
+        self.0.borrow_mut().failure = Some(failure);
+    }
+
+    /// Opens or closes the link. Closing drops the subscription and every
+    /// message in flight.
+    pub fn set_state(&self, state: LinkState) {
+        let mut engine = self.0.borrow_mut();
+        engine.state = state;
+        engine.failure = None;
+        if state != LinkState::Connected {
+            engine.subscription = None;
+            engine.outbox.clear();
+        }
+    }
+
+    /// Restarts the engine: a new run ID and an empty delta history. The
+    /// revision counts from 0 again. The link stays as it is.
+    pub fn restart(&self) {
+        let mut engine = self.0.borrow_mut();
+        engine.run = RunId::generate();
+        engine.revision = Revision(0);
+        engine.structural = Revision(0);
+        engine.history.clear();
+        engine.subscription = None;
+        engine.outbox.clear();
+    }
+
+    /// The capabilities of the fake: a PC engine that runs the FX kinds
+    /// `fx`, every insert count, bus profile and direct output tap, at the
+    /// show's rate, with a JACK device and Tunnel of [`IO_CHANNELS`] in and
+    /// out each.
+    pub fn capabilities(show: &Show, fx: &[FxKind]) -> Capabilities {
+        let load = DspLoad {
+            used_ns: 0,
+            budget_ns: 933_333,
+        };
+        Capabilities {
+            kind: EngineKind::Pc,
+            rates: vec![show.rate],
+            block_frames: BLOCK_FRAMES,
+            latency: u32::from(BLOCK_FRAMES),
+            backends: vec![
+                Backend {
+                    kind: BackendKind::Jack,
+                    name: LOCAL_DEVICE.to_owned(),
+                    inputs: IO_CHANNELS,
+                    outputs: IO_CHANNELS,
+                },
+                Backend {
+                    kind: BackendKind::Tunnel,
+                    name: "Tunnel".to_owned(),
+                    inputs: IO_CHANNELS,
+                    outputs: IO_CHANNELS,
+                },
+            ],
+            fx: fx
+                .iter()
+                .map(|&kind| FxSupport { kind, schema: 1 })
+                .collect(),
+            insert_counts: InsertCount::ALL.to_vec(),
+            bus_profiles: BusProfile::ALL.to_vec(),
+            workers: 1,
+            budget: Budget {
+                basis: BudgetBasis::Estimate,
+                load,
+            },
+            direct_taps: DirectTap::ALL.to_vec(),
+        }
+    }
+}
+
+impl EngineLink for FakeLink {
+    fn send(&mut self, message: ClientMessage) -> Result<(), LinkClosed> {
+        let mut engine = self.0.borrow_mut();
+        if engine.state != LinkState::Connected {
+            return Err(LinkClosed);
+        }
+        match message {
+            ClientMessage::Hello(hello) => engine.hello(hello),
+            ClientMessage::Request(id, request) => engine.request(id, request),
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Option<EngineMessage> {
+        self.0.borrow_mut().outbox.pop_front()
+    }
+
+    fn state(&self) -> LinkState {
+        self.0.borrow().state
+    }
+
+    fn failure(&self) -> Option<ConnectError> {
+        self.0.borrow().failure
+    }
+
+    fn is_local(&self) -> bool {
+        self.0.borrow().local
+    }
+}
+
+impl FakeEngine {
+    fn hello(&mut self, hello: ClientHello) {
+        if !PROTOCOL_VERSION.is_compatible(hello.version) {
+            self.outbox.push_back(EngineMessage::Refused(Refusal {
+                version: PROTOCOL_VERSION,
+                reason: RefusalReason::UnsupportedVersion,
+            }));
+            return;
+        }
+        self.outbox.push_back(EngineMessage::Hello(EngineHello {
+            version: PROTOCOL_VERSION,
+            engine: self.engine,
+            run: self.run,
+        }));
+        let capabilities = FakeLink::capabilities(&self.show, &self.fx);
+        self.outbox
+            .push_back(EngineMessage::Capabilities(Box::new(capabilities)));
+        self.outbox
+            .push_back(EngineMessage::Host(Box::new(self.host.clone())));
+    }
+
+    fn request(&mut self, id: RequestId, request: Request) {
+        let mut then = Vec::new();
+        let response = match request {
+            Request::Subscribe(subscribe) => self.subscribe(subscribe, &mut then),
+            Request::Transaction(transaction) => self.transaction(transaction),
+            Request::Set(sets) => match self.show.apply_sets(&sets) {
+                Ok(()) => {
+                    self.commit(Change::Sets(sets));
+                    Response::Committed(self.revision)
+                }
+                Err(error) => Response::Invalid {
+                    revision: self.revision,
+                    error,
+                },
+            },
+            Request::Scene(scene) => self.scene(scene),
+            Request::Show(show) => self.show_request(&show),
+        };
+        // The response goes before the deltas that the request committed.
+        self.outbox
+            .push_back(EngineMessage::Response(id, Box::new(response)));
+        self.flush();
+        self.outbox.extend(then);
+    }
+
+    /// Moves the staged deltas to the outbox.
+    fn flush(&mut self) {
+        let staged = std::mem::take(&mut self.staged);
+        self.outbox
+            .extend(staged.into_iter().map(EngineMessage::Delta));
+    }
+
+    fn subscribe(&mut self, subscribe: Subscribe, then: &mut Vec<EngineMessage>) -> Response {
+        let snapshot = match subscribe.state {
+            StateMode::Off => None,
+            StateMode::Since { run, revision }
+                if run == self.run
+                    && revision <= self.revision
+                    && self
+                        .history
+                        .first()
+                        .is_none_or(|first| first.revision <= revision.next()) =>
+            {
+                then.extend(
+                    self.history
+                        .iter()
+                        .filter(|delta| delta.revision > revision)
+                        .cloned()
+                        .map(EngineMessage::Delta),
+                );
+                None
+            }
+            StateMode::Snapshot | StateMode::Since { .. } => Some(Box::new(self.show.clone())),
+        };
+        self.subscription = Some(subscribe);
+        Response::Subscribed(Subscribed {
+            revision: self.revision,
+            snapshot,
+        })
+    }
+
+    fn transaction(&mut self, transaction: Transaction) -> Response {
+        if transaction.base < self.structural || transaction.base > self.revision {
+            return Response::Stale(self.revision);
+        }
+        let mut candidate = self.show.clone();
+        if let Err(error) = candidate.apply(&transaction.edits) {
+            return Response::Invalid {
+                revision: self.revision,
+                error,
+            };
+        }
+        let needed = cost(&candidate);
+        if let Some(available) = self.budget.filter(|budget| needed > *budget) {
+            return Response::Rejected(Rejected {
+                revision: self.revision,
+                reasons: vec![Reason {
+                    limit: Limit::DspBudget,
+                    needed,
+                    available,
+                    objects: added(&self.show, &candidate),
+                }],
+            });
+        }
+        self.show = candidate;
+        self.commit(Change::Edits(transaction.edits));
+        Response::Accepted(Accepted {
+            revision: self.revision,
+            load: DspLoad {
+                used_ns: 0,
+                budget_ns: 933_333,
+            },
+            latency: u32::from(BLOCK_FRAMES),
+        })
+    }
+
+    /// Runs a scene request as the engine does: as an edit, or as the
+    /// parameter sets of a recall.
+    fn scene(&mut self, request: SceneRequest) -> Response {
+        let edit = match request {
+            SceneRequest::Store {
+                id,
+                number,
+                name,
+                ramp,
+                scope,
+            } => Ok(Edit::PutScene(Scene::capture(
+                &self.show, id, number, name, ramp, scope,
+            ))),
+            SceneRequest::Update(id) => self.show.scene(id).map(|scene| {
+                Edit::PutScene(Scene {
+                    values: self.show.capture(&scene.scope),
+                    ..scene.clone()
+                })
+            }),
+            SceneRequest::Scope { scene, scope } => self.show.scene(scene).map(|scene| {
+                Edit::PutScene(Scene {
+                    scope,
+                    ..scene.clone()
+                })
+            }),
+            SceneRequest::Safes(scope) => Ok(Edit::SetSafes(scope)),
+            SceneRequest::Recall(id) => return self.recall(id),
+        };
+        let applied = edit.and_then(|edit| {
+            self.show.apply(std::slice::from_ref(&edit))?;
+            Ok(edit)
+        });
+        match applied {
+            Ok(edit) => {
+                self.commit(Change::Edits(vec![edit]));
+                Response::Committed(self.revision)
+            }
+            Err(error) => self.invalid(error),
+        }
+    }
+
+    /// Runs a show request on the library in memory.
+    fn show_request(&mut self, request: &ShowRequest) -> Response {
+        match request {
+            ShowRequest::List => Response::ShowList(
+                self.library
+                    .iter()
+                    .map(|show| ShowEntry {
+                        id: show.id,
+                        name: show.name.clone(),
+                    })
+                    .collect(),
+            ),
+            ShowRequest::Save => {
+                let id = self.show.id;
+                self.library.retain(|stored| stored.id != id);
+                self.library.push(self.show.clone());
+                Response::Done
+            }
+            ShowRequest::Load(id) => {
+                let Some(stored) = self.library.iter().find(|stored| stored.id == *id) else {
+                    return Response::Failed(Failure::ShowNotFound);
+                };
+                self.show = stored.clone();
+                self.commit(Change::Show(Box::new(stored.clone())));
+                Response::Committed(self.revision)
+            }
+            ShowRequest::Upload(_) | ShowRequest::Download { .. } => {
+                Response::Failed(Failure::Unsupported)
+            }
+        }
+    }
+
+    /// Applies the recall plan of a scene at once.
+    fn recall(&mut self, id: lambda_model::SceneId) -> Response {
+        let plan = match self.show.scene(id) {
+            Ok(scene) => self.show.plan_recall(scene),
+            Err(error) => return self.invalid(error),
+        };
+        let sets: Vec<_> = plan.start.into_iter().chain(plan.end).collect();
+        if sets.is_empty() {
+            return Response::Committed(self.revision);
+        }
+        match self.show.apply_sets(&sets) {
+            Ok(()) => {
+                self.commit(Change::Sets(sets));
+                Response::Committed(self.revision)
+            }
+            Err(error) => self.invalid(error),
+        }
+    }
+
+    fn invalid(&self, error: ModelError) -> Response {
+        Response::Invalid {
+            revision: self.revision,
+            error,
+        }
+    }
+
+    /// Records a change that the show already holds, and stages its delta
+    /// for the subscriber.
+    fn commit(&mut self, change: Change) {
+        self.revision = self.revision.next();
+        if matches!(change, Change::Edits(_) | Change::Show(_)) {
+            self.structural = self.revision;
+        }
+        let delta = Delta {
+            revision: self.revision,
+            change,
+        };
+        self.history.push(delta.clone());
+        let wants_state = self
+            .subscription
+            .as_ref()
+            .is_some_and(|subscribe| subscribe.state != StateMode::Off);
+        if wants_state {
+            self.staged.push(delta);
+        }
+    }
+}
+
+/// The fake DSP cost of a show, in nanoseconds per block.
+pub fn cost(show: &Show) -> u64 {
+    let objects = show.channels.len() + show.buses.len() + show.fx.len();
+    u64::try_from(objects)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(OBJECT_COST_NS)
+}
+
+/// The channels, buses and FX instances in `after` that `before` lacks.
+fn added(before: &Show, after: &Show) -> Vec<ObjectRef> {
+    let channels = after
+        .channels
+        .iter()
+        .filter(|ch| before.channel(ch.id).is_err())
+        .map(|ch| ObjectRef::Channel(ch.id));
+    let buses = after
+        .buses
+        .iter()
+        .filter(|bus| before.bus(bus.id).is_err())
+        .map(|bus| ObjectRef::Bus(bus.id));
+    let fx = after
+        .fx
+        .iter()
+        .filter(|fx| before.fx(fx.id).is_err())
+        .map(|fx| ObjectRef::Fx(fx.id));
+    channels.chain(buses).chain(fx).collect()
+}

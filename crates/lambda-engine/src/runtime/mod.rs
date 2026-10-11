@@ -1,0 +1,289 @@
+//! The real-time side: the I/O side, the lead loop, the rings between them
+//! and the control thread, plan install and return (owner: runtime).
+//!
+//! [`start`] makes three parts:
+//!
+//! - [`IoSide`]: the host's I/O callback calls [`IoSide::process`] once per
+//!   block.
+//! - [`Lead`]: the DSP lead worker. It owns the [`Pool`].
+//!   The host runs [`Lead::run`] on a real-time thread; the offline runner
+//!   calls [`Lead::step`].
+//! - [`RuntimeLink`]: the control thread's end. It sends plans and
+//!   parameter records, takes old plans back to drop them, and reads the
+//!   counters.
+//!
+//! Rings (all `rtrb`, single producer, single consumer):
+//!
+//! | Ring | From | To | Item | Capacity |
+//! | --- | --- | --- | --- | --- |
+//! | plan | control | lead | `Arc<Plan>` | [`PLAN_RING`] |
+//! | return | lead | control | `Arc<Plan>` | [`PLAN_RING`] |
+//! | parameter | control | lead | [`ParamRecord`] | [`PARAM_RING`] |
+//! | input, one per channel | I/O | lead | `f32` | 2 blocks |
+//! | output, one per channel | lead | I/O | `f32` | 2 blocks |
+//!
+//! The I/O rings move whole blocks only. Shared block counters tell
+//! each side how many whole blocks wait, so that all channels stay in step
+//! and a configuration with no input or no output channel still runs.
+//!
+//! Real-time rules (architecture section 4) apply to [`IoSide::process`],
+//! [`Lead::step`] and [`Lead::run`]: no allocation, no free, no lock, no
+//! I/O. The lead never drops the last reference to a plan: it takes a plan
+//! from the plan ring only when the return ring has room for the plan that
+//! it replaces.
+
+mod io;
+mod lead;
+#[cfg(test)]
+mod tests;
+
+use std::sync::atomic::Ordering::{Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, OnceLock};
+use std::thread::Thread;
+use std::time::Duration;
+
+use rtrb::{Consumer, Producer, PushError, RingBuffer};
+
+use crate::exec::{Pool, PoolConfig, StartError, Telemetry, WorkerHooks};
+use crate::plan::{ParamRecord, Plan, PlanConfig, PlanId};
+
+pub use io::{IoBlock, IoSide};
+pub use lead::{Lead, Step};
+
+/// Plans that may wait in the plan ring.
+pub const PLAN_RING: usize = 8;
+
+/// Parameter records that may wait in the parameter ring.
+pub const PARAM_RING: usize = 4096;
+
+/// Blocks that each I/O ring holds. The I/O side keeps one block of
+/// latency; the second block absorbs a late lead.
+const RING_BLOCKS: usize = 2;
+
+/// State that the I/O side, the lead and the control thread share. Atomics
+/// only, so no side waits for another.
+#[derive(Debug)]
+struct Shared {
+    /// Set by [`RuntimeLink::stop`]. The lead loop returns.
+    stop: AtomicBool,
+    /// The lead thread, set when [`Lead::run`] starts. The I/O side unparks
+    /// it.
+    lead: OnceLock<Thread>,
+    /// The ID of the plan that the lead runs.
+    installed: AtomicU64,
+    /// Input blocks that the I/O side wrote, all channels. Only the I/O
+    /// side writes it.
+    captured: AtomicU64,
+    /// Input blocks that the lead took. Only the lead writes it.
+    taken: AtomicU64,
+    /// Output blocks that the lead wrote, all channels. Only the lead
+    /// writes it.
+    published: AtomicU64,
+    /// Output blocks that the I/O side took (played or skipped). Only the
+    /// I/O side writes it.
+    played: AtomicU64,
+    /// I/O callbacks that found no output block ready.
+    underruns: AtomicU64,
+    /// I/O callbacks that found no room for the input block.
+    overruns: AtomicU64,
+    /// Blocks whose DSP time exceeded one block period.
+    deadline_misses: AtomicU64,
+    /// Blocks that the lead ran.
+    blocks: AtomicU64,
+    /// Total time of the blocks that the lead ran, from input to output, in
+    /// nanoseconds.
+    block_ns: AtomicU64,
+}
+
+/// A read of the runtime counters. Counts are from runtime start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeCounters {
+    /// The plan that the lead runs.
+    pub installed: PlanId,
+    /// Blocks that the lead ran.
+    pub blocks: u64,
+    /// Total lead time of those blocks: plan install, parameter apply,
+    /// input copy, the pool run and the output copy.
+    pub block_time: Duration,
+    /// I/O callbacks that found no output block ready (silence played).
+    pub underruns: u64,
+    /// I/O callbacks that found no room for the input block (input lost).
+    pub overruns: u64,
+    /// Blocks whose lead time exceeded one block period.
+    pub deadline_misses: u64,
+}
+
+/// The control thread's end of the runtime.
+pub struct RuntimeLink {
+    /// The configuration of every plan of this runtime.
+    config: PlanConfig,
+    plans: Producer<Arc<Plan>>,
+    returns: Consumer<Arc<Plan>>,
+    params: Producer<ParamRecord>,
+    shared: Arc<Shared>,
+    telemetry: Arc<Telemetry>,
+}
+
+impl RuntimeLink {
+    /// Sends a plan to the lead. The lead installs plans in the order sent,
+    /// so build each plan with the previous one sent as `previous`. No
+    /// wait.
+    ///
+    /// # Errors
+    ///
+    /// The plan ring is full: the plan comes back. Nothing was sent.
+    ///
+    /// # Panics
+    ///
+    /// If the plan's configuration is not the runtime's (a bug: the block
+    /// size and I/O channels are fixed for the life of a runtime).
+    pub fn send_plan(&mut self, plan: Arc<Plan>) -> Result<(), Arc<Plan>> {
+        assert_eq!(
+            plan.config(),
+            &self.config,
+            "a plan must have the configuration of its runtime"
+        );
+        self.plans
+            .push(plan)
+            .map_err(|PushError::Full(plan)| plan)?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if let Some(lead) = self.shared.lead.get() {
+            lead.unpark();
+        }
+        Ok(())
+    }
+
+    /// Sends one parameter record. No wait.
+    ///
+    /// # Errors
+    ///
+    /// The parameter ring is full: the record comes back. Keep it and send
+    /// it again later.
+    pub fn send_param(&mut self, record: ParamRecord) -> Result<(), ParamRecord> {
+        self.params
+            .push(record)
+            .map_err(|PushError::Full(record)| record)?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if let Some(lead) = self.shared.lead.get() {
+            lead.unpark();
+        }
+        Ok(())
+    }
+
+    /// Takes every plan that the lead returned and drops it here. Returns
+    /// how many. Call it on every control tick.
+    pub fn collect_returned(&mut self) -> usize {
+        let mut count = 0;
+        while let Ok(plan) = self.returns.pop() {
+            drop(plan);
+            count += 1;
+        }
+        if count > 0
+            && let Some(lead) = self.shared.lead.get()
+        {
+            lead.unpark();
+        }
+        count
+    }
+
+    /// The ID of the plan that the lead runs.
+    pub fn installed(&self) -> PlanId {
+        PlanId(self.shared.installed.load(Relaxed))
+    }
+
+    /// Reads the counters.
+    pub fn counters(&self) -> RuntimeCounters {
+        let shared = &*self.shared;
+        RuntimeCounters {
+            installed: PlanId(shared.installed.load(Relaxed)),
+            blocks: shared.blocks.load(Relaxed),
+            block_time: Duration::from_nanos(shared.block_ns.load(Relaxed)),
+            underruns: shared.underruns.load(Relaxed),
+            overruns: shared.overruns.load(Relaxed),
+            deadline_misses: shared.deadline_misses.load(Relaxed),
+        }
+    }
+
+    /// The pool telemetry: block and per-worker DSP time.
+    pub fn telemetry(&self) -> &Arc<Telemetry> {
+        &self.telemetry
+    }
+
+    /// Tells the lead to stop. [`Lead::run`] returns after its current
+    /// block; [`Lead::step`] returns [`Step::Stopped`]. The I/O side then
+    /// plays silence.
+    pub fn stop(&self) {
+        self.shared.stop.store(true, Release);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if let Some(lead) = self.shared.lead.get() {
+            lead.unpark();
+        }
+    }
+}
+
+/// Starts the runtime with `plan` installed. Starts the pool helpers (see
+/// [`Pool::start`]) and makes every ring. The block size and I/O channel
+/// counts come from `plan.config()` and stay fixed: to change them, the
+/// host stops this runtime and starts a new one.
+///
+/// Control thread; allocates.
+///
+/// # Errors
+///
+/// A pool helper did not start.
+pub fn start<H: WorkerHooks>(
+    plan: Arc<Plan>,
+    pool: PoolConfig,
+    hooks: H,
+) -> Result<(RuntimeLink, IoSide, Lead), StartError> {
+    let config = *plan.config();
+    let frames = config.block.frames();
+    let shared = Arc::new(Shared {
+        stop: AtomicBool::new(false),
+        lead: OnceLock::new(),
+        installed: AtomicU64::new(plan.id().0),
+        captured: AtomicU64::new(0),
+        taken: AtomicU64::new(0),
+        published: AtomicU64::new(0),
+        played: AtomicU64::new(0),
+        underruns: AtomicU64::new(0),
+        overruns: AtomicU64::new(0),
+        deadline_misses: AtomicU64::new(0),
+        blocks: AtomicU64::new(0),
+        block_ns: AtomicU64::new(0),
+    });
+    let (plans_tx, plans_rx) = RingBuffer::new(PLAN_RING);
+    let (returns_tx, returns_rx) = RingBuffer::new(PLAN_RING);
+    let (params_tx, params_rx) = RingBuffer::new(PARAM_RING);
+    let (input_tx, input_rx): (Vec<_>, Vec<_>) = (0..config.io.inputs)
+        .map(|_| RingBuffer::new(RING_BLOCKS * frames))
+        .unzip();
+    let (output_tx, output_rx): (Vec<_>, Vec<_>) = (0..config.io.outputs)
+        .map(|_| RingBuffer::new(RING_BLOCKS * frames))
+        .unzip();
+    let pool = Pool::start(pool, hooks, Arc::clone(&plan))?;
+    let link = RuntimeLink {
+        config,
+        plans: plans_tx,
+        returns: returns_rx,
+        params: params_tx,
+        shared: Arc::clone(&shared),
+        telemetry: Arc::clone(pool.telemetry()),
+    };
+    let io = IoSide::new(input_tx, output_rx, Arc::clone(&shared), frames);
+    let lead = Lead::new(
+        pool,
+        plan,
+        lead::Rings {
+            plans: plans_rx,
+            returns: returns_tx,
+            params: params_rx,
+            input: input_rx,
+            output: output_tx,
+        },
+        shared,
+        config.period(),
+    );
+    Ok((link, io, lead))
+}

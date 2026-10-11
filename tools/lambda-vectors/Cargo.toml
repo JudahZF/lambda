@@ -1,0 +1,18 @@
+[package]
+name = "lambda-vectors"
+description = "Renders Lambda DSP reference vectors."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+lambda-dsp.workspace = true
+minicbor.workspace = true
+thiserror.workspace = true
+libm = "=0.2.16"
+miniz_oxide = "=0.8.9"
+
+[lints]
+workspace = true

@@ -1,0 +1,466 @@
+//! The cost model: p99 times per op and per barrier.
+
+use std::collections::HashMap;
+
+use lambda_dsp::{FxKind, SampleRate, Width};
+use lambda_protocol::BudgetBasis;
+use minicbor::{Decode, Encode};
+
+use super::{Op, TaskCost};
+use crate::plan::BlockFrames;
+
+const FORMAT_VERSION: u16 = 1;
+
+/// A stored calibration could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum CalibrationError {
+    /// The bytes are not a calibration of this format.
+    #[error("the calibration is not readable: {0}")]
+    Format(String),
+}
+
+/// The p99 time of each op and one layer barrier, in nanoseconds.
+///
+/// Calibrate again when the rate, block size or machine changes. The host
+/// stores this table with [`CostModel::encode`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CostModel {
+    basis: BudgetBasis,
+    rate: SampleRate,
+    block: BlockFrames,
+    machine: String,
+    ops: HashMap<Op, u64>,
+    missing_ns: u64,
+    barriers: Vec<u64>,
+}
+
+impl CostModel {
+    /// The fallback for an unmeasured op. It must not be free by mistake.
+    pub const UNKNOWN_NS: u64 = 1_000_000;
+
+    /// A fallback table, not a calibration of this machine. The host must
+    /// load a stored table that matches the machine, rate and block size,
+    /// or [`calibrate`](super::calibrate) at first start and when the rate,
+    /// block size or hardware changes. Admission with this table is only
+    /// as good as its guess.
+    ///
+    /// The numbers are about twice the p99 that a release-build calibration
+    /// measured on a desktop x86-64 CPU (Ryzen 5 9600X) at 48 and 96 kHz and
+    /// 16 to 1024 frames: a fixed part plus a part per frame. They do not
+    /// depend on the rate; a higher rate has a shorter block period.
+    pub fn estimate(rate: SampleRate, block: BlockFrames) -> Self {
+        /// The fixed part of each DSP op, in nanoseconds.
+        const FIXED_NS: u64 = 500;
+        let frames = u64::from(block.get());
+        let mut ops = HashMap::new();
+        for width in Width::ALL {
+            let by_width = |[mono, stereo]: [u64; 2]| match width {
+                Width::Mono => mono,
+                Width::Stereo => stereo,
+            };
+            ops.insert(Op::Strip(width), FIXED_NS + frames * 70);
+            ops.insert(Op::Source(width), FIXED_NS + frames * 50);
+            for kind in FxKind::ALL {
+                let ns = by_width(match kind {
+                    FxKind::EqBand => [90, 95],
+                    FxKind::HpLp => [55, 80],
+                    FxKind::Eq4 => [350, 370],
+                    FxKind::Eq8 => [670, 810],
+                    FxKind::Compressor => [55, 60],
+                    FxKind::Gate => [45, 50],
+                    FxKind::Expander => [45, 45],
+                    FxKind::DeEsser => [95, 95],
+                    FxKind::ToneSaturation => [165, 260],
+                    FxKind::Reverb => [250, 280],
+                    FxKind::Delay => [65, 75],
+                });
+                ops.insert(Op::Fx(kind, width), FIXED_NS + frames * ns);
+            }
+        }
+        ops.insert(Op::IoChannel, 50 + frames / 8);
+        Self {
+            basis: BudgetBasis::Estimate,
+            rate,
+            block,
+            machine: machine_identity(),
+            ops,
+            missing_ns: Self::UNKNOWN_NS,
+            barriers: vec![0, 4_000, 8_000, 10_000, 10_000, 20_000],
+        }
+    }
+
+    /// Zero costs for offline renders. Hard caps still apply at admission.
+    pub fn free(rate: SampleRate, block: BlockFrames) -> Self {
+        Self {
+            basis: BudgetBasis::Estimate,
+            rate,
+            block,
+            machine: machine_identity(),
+            ops: HashMap::new(),
+            missing_ns: 0,
+            barriers: Vec::new(),
+        }
+    }
+
+    /// A measured table. Entry `i` of `barriers` is for `i + 1` workers.
+    pub fn measured(
+        rate: SampleRate,
+        block: BlockFrames,
+        ops: HashMap<Op, u64>,
+        barriers: Vec<u64>,
+    ) -> Self {
+        Self {
+            basis: BudgetBasis::Measured,
+            rate,
+            block,
+            machine: machine_identity(),
+            ops,
+            missing_ns: Self::UNKNOWN_NS,
+            barriers,
+        }
+    }
+
+    /// Where the times come from.
+    pub fn basis(&self) -> BudgetBasis {
+        self.basis
+    }
+
+    /// The rate that the times are for.
+    pub fn rate(&self) -> SampleRate {
+        self.rate
+    }
+
+    /// The block size that the times are for.
+    pub fn block(&self) -> BlockFrames {
+        self.block
+    }
+
+    /// The machine identity stored with this table: OS, architecture and CPU.
+    /// The host compares it with a new table before it reuses a calibration.
+    pub fn machine(&self) -> &str {
+        &self.machine
+    }
+
+    /// The p99 time of one op, or the model's conservative fallback.
+    pub fn op_ns(&self, op: Op) -> u64 {
+        self.ops.get(&op).copied().unwrap_or(self.missing_ns)
+    }
+
+    /// The p99 barrier cost. One worker needs no barrier.
+    /// Counts beyond the table use its last cost; an absent table uses the
+    /// model's fallback. Calibrate for the full pool before live use.
+    pub fn barrier_ns(&self, workers: usize) -> u64 {
+        if workers <= 1 {
+            return 0;
+        }
+        self.barriers
+            .get(workers - 1)
+            .or_else(|| self.barriers.last())
+            .copied()
+            .unwrap_or(self.missing_ns)
+    }
+
+    /// The task time: the saturating sum of its op times.
+    pub fn task_ns(&self, task: &TaskCost) -> u64 {
+        task.ops
+            .iter()
+            .map(|item| self.op_ns(item.op).saturating_mul(u64::from(item.count)))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// Encodes a versioned CBOR table. Op entries have a fixed order.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut ops: Vec<_> = self
+            .ops
+            .iter()
+            .map(|(&op, &ns)| StoredOp::new(op, ns))
+            .collect();
+        ops.sort_unstable_by_key(|op| (op.tag, op.width, op.kind));
+        let stored = StoredModel {
+            version: FORMAT_VERSION,
+            machine: self.machine.clone(),
+            basis: self.basis,
+            rate: self.rate.hz(),
+            block: self.block.get(),
+            ops,
+            missing_ns: self.missing_ns,
+            barriers: self.barriers.clone(),
+        };
+        let mut bytes = Vec::new();
+        // This derived record contains only infallibly encoded primitive fields.
+        if let Err(error) = minicbor::encode(stored, &mut bytes) {
+            unreachable!("encoding a calibration into a Vec cannot fail: {error}");
+        }
+        bytes
+    }
+
+    /// Decodes a stored table. This does not approve it for the current machine.
+    ///
+    /// # Errors
+    ///
+    /// [`CalibrationError::Format`] for an unknown version, invalid field,
+    /// duplicate op, truncated document or trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CalibrationError> {
+        let mut decoder = minicbor::Decoder::new(bytes);
+        let stored: StoredModel = decoder
+            .decode()
+            .map_err(|error| CalibrationError::Format(error.to_string()))?;
+        if decoder.position() != bytes.len() {
+            return Err(CalibrationError::Format("trailing bytes".into()));
+        }
+        if stored.version != FORMAT_VERSION {
+            return Err(CalibrationError::Format(
+                "unsupported format version".into(),
+            ));
+        }
+        let rate = SampleRate::try_from(stored.rate)
+            .map_err(|error| CalibrationError::Format(error.to_string()))?;
+        let block = BlockFrames::new(stored.block)
+            .ok_or_else(|| CalibrationError::Format("invalid block size".into()))?;
+        if stored.machine.is_empty() {
+            return Err(CalibrationError::Format("missing machine identity".into()));
+        }
+        if stored.missing_ns != 0 && stored.missing_ns != Self::UNKNOWN_NS {
+            return Err(CalibrationError::Format("invalid missing-op cost".into()));
+        }
+        if stored.basis == BudgetBasis::Measured && stored.missing_ns != Self::UNKNOWN_NS {
+            return Err(CalibrationError::Format(
+                "measured tables require a conservative fallback".into(),
+            ));
+        }
+        let mut ops = HashMap::new();
+        for entry in stored.ops {
+            let op = entry.op()?;
+            if ops.insert(op, entry.ns).is_some() {
+                return Err(CalibrationError::Format("duplicate op".into()));
+            }
+        }
+        Ok(Self {
+            basis: stored.basis,
+            rate,
+            block,
+            machine: stored.machine,
+            ops,
+            missing_ns: stored.missing_ns,
+            barriers: stored.barriers,
+        })
+    }
+}
+
+#[derive(Encode, Decode)]
+#[cbor(map)]
+struct StoredModel {
+    #[n(0)]
+    version: u16,
+    #[n(1)]
+    machine: String,
+    #[n(2)]
+    basis: BudgetBasis,
+    #[n(3)]
+    rate: u32,
+    #[n(4)]
+    block: u16,
+    #[n(5)]
+    ops: Vec<StoredOp>,
+    #[n(6)]
+    missing_ns: u64,
+    #[n(7)]
+    barriers: Vec<u64>,
+}
+
+#[derive(Clone, Encode, Decode)]
+struct StoredOp {
+    #[n(0)]
+    tag: u8,
+    #[n(1)]
+    width: u8,
+    #[n(2)]
+    kind: u16,
+    #[n(3)]
+    ns: u64,
+}
+
+impl StoredOp {
+    fn new(op: Op, ns: u64) -> Self {
+        let (tag, width, kind) = match op {
+            Op::Strip(width) => (0, width, 0),
+            Op::Fx(kind, width) => (1, width, u16::from(kind)),
+            Op::Source(width) => (2, width, 0),
+            Op::IoChannel => {
+                return Self {
+                    tag: 3,
+                    width: 0,
+                    kind: 0,
+                    ns,
+                };
+            }
+        };
+        Self {
+            tag,
+            width: match width {
+                Width::Mono => 1,
+                Width::Stereo => 2,
+            },
+            kind,
+            ns,
+        }
+    }
+
+    fn op(&self) -> Result<Op, CalibrationError> {
+        if self.tag == 3 && self.width == 0 && self.kind == 0 {
+            return Ok(Op::IoChannel);
+        }
+        let width = match self.width {
+            1 => Width::Mono,
+            2 => Width::Stereo,
+            _ => return Err(CalibrationError::Format("invalid op width".into())),
+        };
+        match (self.tag, self.kind) {
+            (0, 0) => Ok(Op::Strip(width)),
+            (1, kind) => FxKind::try_from(kind)
+                .map(|kind| Op::Fx(kind, width))
+                .map_err(|error| CalibrationError::Format(error.to_string())),
+            (2, 0) => Ok(Op::Source(width)),
+            _ => Err(CalibrationError::Format("invalid op code".into())),
+        }
+    }
+}
+
+fn machine_identity() -> String {
+    let cpu = cpu_identity().unwrap_or_else(|| "unknown CPU".into());
+    let cores = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
+    format!(
+        "{} / {} / {cpu} / {cores} logical CPUs",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn cpu_identity() -> Option<String> {
+    let info = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    info.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        matches!(key.trim(), "model name" | "Hardware" | "Processor")
+            .then(|| value.trim().to_owned())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn cpu_identity() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "machdep.cpu.brand_string", "hw.model"])
+        .output()
+        .ok()?;
+    output.status.success().then(|| {
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .replace('\n', " / ")
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn cpu_identity() -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cost::OpCount;
+
+    #[test]
+    fn tables_round_trip_and_encoding_does_not_depend_on_map_order() {
+        let block = BlockFrames::new(64).unwrap();
+        let mut ops = HashMap::new();
+        for width in Width::ALL {
+            ops.insert(Op::Strip(width), 123);
+            ops.insert(Op::Source(width), 456);
+            for kind in FxKind::ALL {
+                ops.insert(Op::Fx(kind, width), u64::from(u16::from(kind)) * 789);
+            }
+        }
+        ops.insert(Op::IoChannel, 12);
+        let measured = CostModel::measured(SampleRate::Hz96000, block, ops, vec![0, 890, 1_234]);
+        for model in [
+            &measured,
+            &CostModel::estimate(measured.rate, block),
+            &CostModel::free(measured.rate, block),
+        ] {
+            assert_eq!(&CostModel::decode(&model.encode()).unwrap(), model);
+        }
+        let mut reordered = measured.clone();
+        reordered.ops = measured
+            .ops
+            .iter()
+            .map(|(&key, &value)| (key, value))
+            .collect();
+        assert_eq!(measured.encode(), reordered.encode());
+        assert!(!measured.machine().is_empty());
+    }
+
+    #[test]
+    fn missing_measurements_and_overflow_cannot_be_free() {
+        let block = BlockFrames::new(64).unwrap();
+        let model = CostModel::measured(
+            SampleRate::Hz48000,
+            block,
+            HashMap::from([(Op::IoChannel, u64::MAX)]),
+            vec![77, 10, 20],
+        );
+        assert_eq!(model.barrier_ns(1), 0);
+        assert_eq!(model.barrier_ns(2), 10);
+        assert_eq!(model.barrier_ns(4), 20);
+        assert_eq!(model.op_ns(Op::Strip(Width::Stereo)), CostModel::UNKNOWN_NS);
+        assert_eq!(
+            model.task_ns(&TaskCost {
+                ops: vec![OpCount {
+                    op: Op::IoChannel,
+                    count: 2
+                }]
+            }),
+            u64::MAX
+        );
+        let free = CostModel::free(model.rate, block);
+        assert_eq!(free.op_ns(Op::Fx(FxKind::Reverb, Width::Stereo)), 0);
+        assert_eq!(free.barrier_ns(99), 0);
+    }
+
+    #[test]
+    fn corrupt_calibrations_are_rejected() {
+        let block = BlockFrames::new(64).unwrap();
+        let model = CostModel::measured(
+            SampleRate::Hz48000,
+            block,
+            HashMap::from([(Op::IoChannel, 123)]),
+            vec![0, 456],
+        );
+        let bytes = model.encode();
+        for length in 0..bytes.len() {
+            assert!(CostModel::decode(&bytes[..length]).is_err());
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(CostModel::decode(&trailing).is_err());
+        let mutate = |change: fn(&mut StoredModel)| {
+            let mut stored: StoredModel = minicbor::decode(&bytes).unwrap();
+            change(&mut stored);
+            let changed = minicbor::to_vec(stored).unwrap();
+            assert!(CostModel::decode(&changed).is_err());
+        };
+        mutate(|stored| stored.version += 1);
+        mutate(|stored| stored.rate = 44_100);
+        mutate(|stored| stored.block = 0);
+        mutate(|stored| stored.ops.push(stored.ops[0].clone()));
+        mutate(|stored| stored.ops[0].tag = 99);
+        mutate(|stored| {
+            stored.ops[0] = StoredOp {
+                tag: 1,
+                width: 1,
+                kind: 99,
+                ns: 123,
+            }
+        });
+        mutate(|stored| stored.missing_ns = 0);
+    }
+}
