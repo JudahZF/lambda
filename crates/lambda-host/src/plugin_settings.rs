@@ -1,0 +1,370 @@
+//! The plug-in settings: the plug-in cores, the worker cap and the
+//! qualification table (product plan sections 04 and 09, P1).
+//!
+//! They live in their own file, `plugins/settings`, in the data directory,
+//! apart from the host settings. `lambda-engine serve` writes them from its
+//! options.
+
+use std::fmt;
+use std::time::Duration;
+
+use lambda_engine::plan::BlockFrames;
+use lambda_engine::rack::{MixedQualification, Qualification, RackRules};
+use lambda_model::PluginPlatform;
+use lambda_model::cbor::{self, CborError};
+
+use crate::paths::{Paths, PathsError, write_atomic};
+
+/// The version of the plug-in settings document.
+const VERSION: u16 = 1;
+
+/// The default cap on plug-in worker processes (segments) for one show.
+pub const DEFAULT_MAX_WORKERS: u16 = 16;
+
+/// The platforms of a qualification row: one worker build, or mixed racks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum QualifiedPlatform {
+    /// Native VST3 workers.
+    Native,
+    /// Windows VST3 workers under Wine.
+    Windows,
+    /// Racks with native and Windows segments.
+    Mixed,
+}
+
+impl QualifiedPlatform {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Windows => "windows",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+/// One row of the qualification table: a platform at a block size passed
+/// with this window floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QualifiedBlock {
+    /// The platform.
+    pub platform: QualifiedPlatform,
+    /// The block size.
+    pub block: BlockFrames,
+    /// The least clean window for one segment. For mixed racks: the least
+    /// clean window of a two-segment rack less one hop margin.
+    pub floor: Duration,
+}
+
+/// The default qualification table: the P1 smoke runs on a Ryzen 5 9600X at
+/// 96 kHz (2-minute runs under load). These are smoke values; the 8-hour
+/// soaks replace them.
+///
+/// - Native: clean from 100 µs at 32 frames, 200 µs at 64, 267 µs at 128.
+///   Not clean at 12; at 24 only with a whole block.
+/// - Windows: clean from 200 µs at 64 and 133 µs at 128. At 32 only with a
+///   whole block (333 µs), so not qualified there.
+/// - Mixed: clean only at 128 frames, at 533 µs. The floor is that window
+///   less one hop margin (167 µs at 128 frames and 96 kHz).
+pub fn default_table() -> Vec<QualifiedBlock> {
+    [
+        (QualifiedPlatform::Native, 32, 100),
+        (QualifiedPlatform::Native, 64, 200),
+        (QualifiedPlatform::Native, 128, 267),
+        (QualifiedPlatform::Windows, 64, 200),
+        (QualifiedPlatform::Windows, 128, 133),
+        (QualifiedPlatform::Mixed, 128, 367),
+    ]
+    .into_iter()
+    .filter_map(|(platform, block, micros)| {
+        Some(QualifiedBlock {
+            platform,
+            block: BlockFrames::new(block)?,
+            floor: Duration::from_micros(micros),
+        })
+    })
+    .collect()
+}
+
+/// The plug-in settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginSettings {
+    /// The CPU cores for plug-in workers. The DSP pool does not use them.
+    /// Empty: racks are refused (`PluginCores`).
+    pub cores: Vec<usize>,
+    /// The most worker processes for one show.
+    pub max_workers: u16,
+    /// The qualification table. `None` uses [`default_table`].
+    pub table: Option<Vec<QualifiedBlock>>,
+}
+
+impl Default for PluginSettings {
+    fn default() -> Self {
+        Self {
+            cores: Vec::new(),
+            max_workers: DEFAULT_MAX_WORKERS,
+            table: None,
+        }
+    }
+}
+
+/// The settings document: version, cores, worker cap, and the table rows as
+/// (platform, block, floor in µs).
+type Document = (u16, Vec<u16>, u16, Option<Vec<(u8, u16, u32)>>);
+
+impl PluginSettings {
+    /// Reads the plug-in settings, or the defaults if there is no file.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read or is not a settings document.
+    pub fn load(paths: &Paths) -> Result<Self, PathsError> {
+        let path = paths.plugins().join("settings");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(source) => return Err(PathsError::Io { path, source }),
+        };
+        let malformed = || PathsError::Settings(CborError::Malformed);
+        let (version, cores, max_workers, table): Document =
+            cbor::decode(&bytes).map_err(PathsError::Settings)?;
+        if version != VERSION {
+            return Err(PathsError::Settings(CborError::UnknownValue));
+        }
+        let table = table
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(platform, block, micros)| {
+                        Ok(QualifiedBlock {
+                            platform: match platform {
+                                0 => QualifiedPlatform::Native,
+                                1 => QualifiedPlatform::Windows,
+                                2 => QualifiedPlatform::Mixed,
+                                _ => return Err(malformed()),
+                            },
+                            block: BlockFrames::new(block).ok_or_else(malformed)?,
+                            floor: Duration::from_micros(u64::from(micros)),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        Ok(Self {
+            cores: cores.into_iter().map(usize::from).collect(),
+            max_workers,
+            table,
+        })
+    }
+
+    /// Writes the plug-in settings atomically.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be written.
+    pub fn save(&self, paths: &Paths) -> Result<(), PathsError> {
+        let document: Document = (
+            VERSION,
+            self.cores
+                .iter()
+                .map(|&core| u16::try_from(core).unwrap_or(u16::MAX))
+                .collect(),
+            self.max_workers,
+            self.table.as_ref().map(|rows| {
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.platform as u8,
+                            row.block.get(),
+                            u32::try_from(row.floor.as_micros()).unwrap_or(u32::MAX),
+                        )
+                    })
+                    .collect()
+            }),
+        );
+        write_atomic(&paths.plugins().join("settings"), &cbor::encode(&document))
+    }
+
+    /// The qualification table in use.
+    pub fn table(&self) -> Vec<QualifiedBlock> {
+        self.table.clone().unwrap_or_else(default_table)
+    }
+
+    /// The admission rules for the engine.
+    pub fn rules(&self) -> RackRules {
+        let table = self.table();
+        let platform = |platform| match platform {
+            QualifiedPlatform::Native => Some(PluginPlatform::Native),
+            QualifiedPlatform::Windows => Some(PluginPlatform::Windows),
+            QualifiedPlatform::Mixed => None,
+        };
+        RackRules {
+            qualified: (table.iter())
+                .filter_map(|row| {
+                    Some(Qualification {
+                        platform: platform(row.platform)?,
+                        block: row.block,
+                        floor: row.floor,
+                    })
+                })
+                .collect(),
+            mixed: (table.iter())
+                .filter(|row| row.platform == QualifiedPlatform::Mixed)
+                .map(|row| MixedQualification {
+                    block: row.block,
+                    floor: row.floor,
+                })
+                .collect(),
+            max_workers: self.max_workers,
+            cores: self.cores.clone(),
+        }
+    }
+}
+
+/// The qualification table, for `lambda-engine serve`: one line per
+/// platform, with each block size and its floor.
+pub struct TableText<'a> {
+    /// The table.
+    pub table: &'a [QualifiedBlock],
+    /// True if it is the default (smoke) table.
+    pub default: bool,
+}
+
+impl fmt::Display for TableText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.default {
+            writeln!(
+                f,
+                "Plug-in qualification (P1 smoke values, 96 kHz, until the 8-hour soaks):"
+            )?;
+        } else {
+            writeln!(f, "Plug-in qualification (from the plug-in settings):")?;
+        }
+        for platform in [
+            QualifiedPlatform::Native,
+            QualifiedPlatform::Windows,
+            QualifiedPlatform::Mixed,
+        ] {
+            let rows: Vec<String> = (self.table.iter())
+                .filter(|row| row.platform == platform)
+                .map(|row| format!("{} ({} µs)", row.block.get(), row.floor.as_micros()))
+                .collect();
+            let rows = if rows.is_empty() {
+                "not qualified".to_owned()
+            } else {
+                rows.join(", ")
+            };
+            writeln!(f, "  {:<8} {rows}", format!("{}:", platform.name()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Parses a core list such as `6-11` or `2,3,8`.
+///
+/// # Errors
+///
+/// The list is empty or not numbers and ranges.
+pub fn parse_cores(text: &str) -> Result<Vec<usize>, String> {
+    let invalid = || format!("--plugin-cores needs a list such as 6-11 or 2,3; got {text}");
+    let mut cores = Vec::new();
+    for part in text.split(',').filter(|part| !part.is_empty()) {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let first: usize = first.trim().parse().map_err(|_| invalid())?;
+        let last: usize = last.trim().parse().map_err(|_| invalid())?;
+        if first > last {
+            return Err(invalid());
+        }
+        cores.extend(first..=last);
+    }
+    cores.sort_unstable();
+    cores.dedup();
+    if cores.is_empty() {
+        return Err(invalid());
+    }
+    Ok(cores)
+}
+
+/// Parses one qualification row, `PLATFORM:BLOCK:FLOOR_US`, for example
+/// `native:32:100`. The platform is `native`, `windows` or `mixed`.
+///
+/// # Errors
+///
+/// The row does not have that form.
+pub fn parse_row(text: &str) -> Result<QualifiedBlock, String> {
+    let invalid =
+        || format!("--qualify needs PLATFORM:BLOCK:FLOOR_US, such as native:32:100; got {text}");
+    let mut parts = text.split(':');
+    let (Some(platform), Some(block), Some(floor), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid());
+    };
+    let platform = match platform {
+        "native" => QualifiedPlatform::Native,
+        "windows" => QualifiedPlatform::Windows,
+        "mixed" => QualifiedPlatform::Mixed,
+        _ => return Err(invalid()),
+    };
+    let block = block
+        .parse()
+        .ok()
+        .and_then(BlockFrames::new)
+        .ok_or_else(invalid)?;
+    let floor = Duration::from_micros(floor.parse().map_err(|_| invalid())?);
+    Ok(QualifiedBlock {
+        platform,
+        block,
+        floor,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::DataDir;
+
+    /// Spec (P1 defaults): native at 32, 64 and 128 frames, Windows at 64
+    /// and 128 only, mixed racks at 128 only, with the measured floors.
+    #[test]
+    fn the_default_table_gives_the_p1_rules() {
+        let rules = PluginSettings::default().rules();
+        let block = |frames| BlockFrames::new(frames).unwrap();
+        let native = |frames| rules.floor(PluginPlatform::Native, block(frames));
+        let windows = |frames| rules.floor(PluginPlatform::Windows, block(frames));
+        let us = Duration::from_micros;
+        assert_eq!(
+            [12, 24, 32, 64, 128].map(native),
+            [None, None, Some(us(100)), Some(us(200)), Some(us(267))]
+        );
+        assert_eq!(
+            [12, 24, 32, 64, 128].map(windows),
+            [None, None, None, Some(us(200)), Some(us(133))]
+        );
+        assert_eq!(rules.mixed_floor(block(64)), None);
+        assert_eq!(rules.mixed_floor(block(128)), Some(us(367)));
+        assert!(rules.cores.is_empty(), "no plug-in cores until configured");
+    }
+
+    /// The settings survive a restart, and the options parse.
+    #[test]
+    fn plugin_settings_round_trip() {
+        let root = std::env::temp_dir().join(format!("lambda-plugins-{}", uuid::Uuid::now_v7()));
+        let paths = Paths::open(&DataDir::At(root.clone())).unwrap();
+        assert_eq!(
+            PluginSettings::load(&paths).unwrap(),
+            PluginSettings::default()
+        );
+        let settings = PluginSettings {
+            cores: parse_cores("6-8,11").unwrap(),
+            max_workers: 4,
+            table: Some(vec![parse_row("windows:32:333").unwrap()]),
+        };
+        assert_eq!(settings.cores, [6, 7, 8, 11]);
+        settings.save(&paths).unwrap();
+        assert_eq!(PluginSettings::load(&paths).unwrap(), settings);
+        assert!(parse_row("arm:32:1").is_err());
+        assert!(parse_cores("3-1").is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

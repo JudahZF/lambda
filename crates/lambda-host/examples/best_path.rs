@@ -138,6 +138,7 @@ fn run() -> Result<(), String> {
     let host = Host::start(HostConfig {
         data: DataDir::At(data.clone()),
         calibration: Calibration::IfMissing,
+        plugins: None,
     })
     .map_err(|e| e.to_string())?;
 

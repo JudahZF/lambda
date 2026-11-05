@@ -33,6 +33,15 @@ lambda-ui = { path = "crates/lambda-ui" }
 
 quanta-audio-io = { git = "ssh://git@origin.cursor.com/judahzf/quanta-audio-io.git", rev = "10b300ab60968af1e8fba79e35ba54b8ab88d796" }
 quanta-aes67 = { git = "ssh://git@origin.cursor.com/judahzf/quanta-aes67.git", rev = "a5e1fda7fcb371de9f7066474d0391bba76d3c77" }
+# Superposition's plug-in hosting: the rack lane, the banks, the supervisor and Wine (product
+# plan section 04). Revision 416270f is the `rack-lane` branch; README "Build" says how to build
+# it from a local checkout until it is on the remote.
+sp-rack-lane = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "416270f03fec33ec5df63765166bfaaba023eb1e" }
+sp-shared-memory = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "416270f03fec33ec5df63765166bfaaba023eb1e" }
+sp-shared-memory-os = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "416270f03fec33ec5df63765166bfaaba023eb1e" }
+sp-supervisor = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "416270f03fec33ec5df63765166bfaaba023eb1e" }
+sp-protocol = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "416270f03fec33ec5df63765166bfaaba023eb1e" }
+sp-wine = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "416270f03fec33ec5df63765166bfaaba023eb1e" }
 
 # Shared external crates. A crate that needs another dependency declares it
 # in its own Cargo.toml.

@@ -427,18 +427,30 @@ impl<const N: usize> IoBlock for PlanarBlock<'_, N> {
     }
 }
 
-/// The worker hooks of the host: each DSP helper joins the device's audio
-/// workgroup, if it has one, for the life of the thread.
+/// The worker hooks of the host: each DSP helper keeps off the plug-in
+/// cores and joins the device's audio workgroup, if it has one, for the
+/// life of the thread.
 #[derive(Clone, Default)]
 pub struct Hooks {
     /// The workgroup to join.
     pub workgroup: Option<Arc<Workgroup>>,
+    /// The plug-in cores, which DSP threads do not use.
+    pub avoid: Arc<[usize]>,
+}
+
+/// Keeps the calling DSP thread off the plug-in cores `avoid` (Linux).
+pub fn avoid_cores(avoid: &[usize]) {
+    #[cfg(target_os = "linux")]
+    crate::plugins::avoid_cores(avoid);
+    #[cfg(not(target_os = "linux"))]
+    let _ = avoid;
 }
 
 impl WorkerHooks for Hooks {
     type Guard<'a> = Option<WorkgroupMembership<'a>>;
 
     fn start(&self, _worker: usize) -> Self::Guard<'_> {
+        avoid_cores(&self.avoid);
         // A refused join leaves the thread at its promoted priority.
         self.workgroup
             .as_ref()

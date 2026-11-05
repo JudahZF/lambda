@@ -39,6 +39,16 @@ pub const PERIOD: u32 = 64;
 /// Children run one at a time: jack2 clients sometimes hang when several
 /// new servers start at once.
 pub fn in_private_jack(test: &str, tag: &str, body: impl FnOnce(&str)) {
+    in_private_jack_with(test, tag, &[], body);
+}
+
+/// [`in_private_jack`] with more environment variables for the child.
+pub fn in_private_jack_with(
+    test: &str,
+    tag: &str,
+    vars: &[(&str, std::ffi::OsString)],
+    body: impl FnOnce(&str),
+) {
     static ONE_SERVER: Mutex<()> = Mutex::new(());
     if env::var_os(CHILD).is_some() {
         body(&env::var(SERVER).unwrap());
@@ -49,6 +59,7 @@ pub fn in_private_jack(test: &str, tag: &str, body: impl FnOnce(&str)) {
         .args(["--exact", test, "--include-ignored", "--nocapture"])
         .env(CHILD, "1")
         .env(SERVER, format!("lh-{}-{tag}", process::id()))
+        .envs(vars.iter().map(|(key, value)| (*key, value)))
         .status()
         .unwrap();
     assert!(status.success(), "the child test process failed");
@@ -65,13 +76,18 @@ impl Jackd {
     /// Returns the server and its device name, as a show's clock source
     /// names it.
     pub fn start(name: &str, rate: SampleRate) -> (Self, String) {
+        Self::start_with(name, rate, PERIOD)
+    }
+
+    /// [`Jackd::start`] with another period.
+    pub fn start_with(name: &str, rate: SampleRate, period: u32) -> (Self, String) {
         let log = env::temp_dir().join(format!("{name}.log"));
         let file = File::create(&log).unwrap();
         // The dummy driver waits one period of real time per cycle.
-        let wait_us = u64::from(PERIOD) * 1_000_000 / u64::from(rate.hz());
+        let wait_us = u64::from(period) * 1_000_000 / u64::from(rate.hz());
         let child = Command::new("jackd")
             .args(["--no-realtime", "-n", name, "-d", "dummy"])
-            .args(["-r", &rate.hz().to_string(), "-p", &PERIOD.to_string()])
+            .args(["-r", &rate.hz().to_string(), "-p", &period.to_string()])
             .args(["-w", &wait_us.to_string()])
             .args(["-C", "8", "-P", "8"])
             .stdout(Stdio::from(file.try_clone().unwrap()))
@@ -129,6 +145,7 @@ impl DataRoot {
         HostConfig {
             data: DataDir::At(self.0.clone()),
             calibration,
+            plugins: None,
         }
     }
 }
@@ -140,8 +157,13 @@ impl Drop for DataRoot {
 }
 
 /// Polls `ready` until it gives a value. Panics after [`TIMEOUT`].
-pub fn wait_for<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + TIMEOUT;
+pub fn wait_for<T>(what: &str, ready: impl FnMut() -> Option<T>) -> T {
+    wait_long(what, TIMEOUT, ready)
+}
+
+/// Polls `ready` until it gives a value. Panics after `timeout`.
+pub fn wait_long<T>(what: &str, timeout: Duration, mut ready: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
     loop {
         if let Some(value) = ready() {
             return value;
