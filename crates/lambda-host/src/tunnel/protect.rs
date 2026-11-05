@@ -1,23 +1,29 @@
-//! Protected Tunnel flows (Tunnel spec 03 section 9): the three hooks that
-//! the Tunnel adapter implements for the redundancy role (architecture
-//! section 8.8).
+//! Protected Tunnel flows (Tunnel spec 03 section 9): the three hooks of
+//! the redundancy role (architecture section 8.8) and their Tunnel
+//! adapter.
 //!
 //! - [`CycleWithhold`]: the audio app marks a cycle as not rendered
 //!   (Tunnel AB-25). The device then sends no packet of a protected flow
 //!   for that cycle, so receivers do not play valid silence.
+//!   [`Withhold`] calls `Block::withhold`.
 //! - [`SwitchEvents`]: the device accepted a `ProtectSwitch` for a group and
-//!   a side (Tunnel AB-32).
+//!   a side (Tunnel AB-32). [`TunnelSwitches`] reads them from
+//!   `Device::take_protect_switches`.
 //! - [`ProtectSelect`]: the engine asks the master to switch a group to a
-//!   side (Tunnel ROUTE-92), for an operator's hand-over.
+//!   side (Tunnel ROUTE-92), for an operator's hand-over. [`ClientSelect`]
+//!   sends it through a Tunnel control client.
 //!
-//! The Tunnel library has no app API for these yet. [`hooks`] is the one
-//! place to wire it: today it gives no-ops, so an engine never withholds,
-//! never switches and cannot ask the master.
+//! A standalone engine never withholds ([`withhold`]). The device of a
+//! main or backup engine declares protected send and is not master-capable
+//! (`DeviceConfig::protected_sender`, Tunnel PROF-59).
 
 use std::num::NonZeroU16;
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tunnel_device::Client;
 use tunnel_host::audio::Block;
+use tunnel_types::GroupId;
 
 use super::TunnelIo;
 use crate::redundancy::Role;
@@ -72,13 +78,32 @@ pub trait ProtectSelect: Send {
 #[error("the command could not be sent to the Tunnel master")]
 pub struct SelectError;
 
-/// The withhold of a standalone engine, and of a device without the Tunnel
-/// API: it marks nothing.
+/// The withhold of a standalone engine: it marks nothing.
 #[derive(Debug, Default)]
 pub struct NoWithhold;
 
 impl CycleWithhold for NoWithhold {
     fn withhold(&mut self, _block: &mut Block<'_>) {}
+}
+
+/// The withhold of a main or backup engine: `Block::withhold` (Tunnel
+/// AB-25). It sets a flag in the block, so it is real-time.
+#[derive(Debug, Default)]
+pub struct Withhold;
+
+impl CycleWithhold for Withhold {
+    fn withhold(&mut self, block: &mut Block<'_>) {
+        block.withhold();
+    }
+}
+
+/// The withhold for the app of an engine with `role`. A standalone engine
+/// never withholds.
+pub(crate) fn withhold(role: &Role) -> Box<dyn CycleWithhold> {
+    match role {
+        Role::Standalone => Box::new(NoWithhold),
+        Role::Protected { .. } => Box::new(Withhold),
+    }
 }
 
 /// A switch source that never has a command.
@@ -91,7 +116,26 @@ impl SwitchEvents for NoSwitches {
     }
 }
 
-/// A master link that sends nothing: a device without the Tunnel API.
+/// The `ProtectSwitch` commands that a Tunnel device accepted, from
+/// `Device::take_protect_switches`. The device sends them for the groups
+/// whose main or backup endpoint it hosts; it never waits on them.
+#[derive(Debug)]
+pub struct TunnelSwitches(pub Receiver<tunnel_device::ProtectSwitch>);
+
+impl SwitchEvents for TunnelSwitches {
+    fn next_switch(&mut self) -> Option<ProtectSwitch> {
+        let switch = self.0.try_recv().ok()?;
+        Some(ProtectSwitch {
+            group: switch.group.0,
+            side: match switch.side {
+                tunnel_types::Side::Main => Side::Main,
+                tunnel_types::Side::Backup => Side::Backup,
+            },
+        })
+    }
+}
+
+/// A master link that sends nothing: a device that is not adopted.
 #[derive(Debug, Default)]
 pub struct NoSelect;
 
@@ -101,32 +145,23 @@ impl ProtectSelect for NoSelect {
     }
 }
 
-/// The hooks of one Tunnel device.
-pub(crate) struct Hooks {
-    /// For the audio app.
-    pub(crate) withhold: Box<dyn CycleWithhold>,
-    /// For the control thread.
-    pub(crate) switches: Box<dyn SwitchEvents>,
-    /// For the control thread.
-    pub(crate) select: Box<dyn ProtectSelect>,
-}
+/// Sends `ProtectSelect` through a Tunnel control client of the system.
+/// It does not wait for the master's Ack: the client sends and retries the
+/// request on its own thread, and the switch comes back as a
+/// `ProtectSwitch`. A master that refuses it (for example, a group that is
+/// not set) gives no switch, so the role does not change.
+#[derive(Debug)]
+pub struct ClientSelect(pub Client);
 
-/// The hooks for a device of an engine with `role`. A standalone engine
-/// never withholds.
-///
-/// Wire the Tunnel adapter here when the Tunnel library has the app API:
-/// for a protected role, a withhold that marks the cycle (AB-25), a source
-/// of the `ProtectSwitch` commands that the device accepted (AB-32) and a
-/// sender of `ProtectSelect` (ROUTE-92). The device must then also declare
-/// protected send (capabilities key 13) and master-capable false (Tunnel
-/// ROUTE-86).
-pub(crate) fn hooks(role: &Role) -> Hooks {
-    match role {
-        Role::Standalone | Role::Protected { .. } => Hooks {
-            withhold: Box::new(NoWithhold),
-            switches: Box::new(NoSwitches),
-            select: Box::new(NoSelect),
-        },
+impl ProtectSelect for ClientSelect {
+    fn select(&mut self, group: NonZeroU16, side: Side) -> Result<(), SelectError> {
+        let side = match side {
+            Side::Main => tunnel_types::Side::Main,
+            Side::Backup => tunnel_types::Side::Backup,
+        };
+        // The request stays in flight when its reply handle drops.
+        drop(self.0.protect_select(GroupId(group), side));
+        Ok(())
     }
 }
 

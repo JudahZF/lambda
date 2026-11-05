@@ -25,8 +25,9 @@
 //! as this device, for the UI.
 //!
 //! [`protect`] has the hooks for protected flows: the app marks the cycles
-//! that the engine did not render, and the control thread reads the
-//! `ProtectSwitch` commands that the device accepted.
+//! that the engine did not render, the control thread reads the
+//! `ProtectSwitch` commands that the device accepted, and it sends
+//! `ProtectSelect` to the master.
 
 mod app;
 pub(crate) mod clock;
@@ -96,7 +97,9 @@ pub struct TunnelIo {
     link: AppLink,
     endpoints: Endpoints,
     switches: Box<dyn protect::SwitchEvents>,
-    select: Box<dyn protect::ProtectSelect>,
+    /// Made at the first `select`: a client needs the system credentials,
+    /// which the device has only after adoption.
+    select: Option<protect::ClientSelect>,
 }
 
 impl std::fmt::Debug for TunnelIo {
@@ -111,8 +114,10 @@ impl TunnelIo {
     /// Starts the Tunnel clock: loads or makes the endpoint IDs in `dir`,
     /// then starts the device with its state in `dir` (the data directory's
     /// `tunnel/`). No engine is attached yet: the device plays silence.
-    /// `role` selects the protected-flow hooks ([`protect::hooks`]); the
-    /// role sets `send` while the engine may send its protected flows.
+    /// A main or backup `role` makes a protected sender: the device
+    /// declares protected send, is not master-capable, and its app
+    /// withholds each cycle that the engine did not render. The role sets
+    /// `send` while the engine may send its protected flows.
     ///
     /// # Errors
     ///
@@ -130,15 +135,21 @@ impl TunnelIo {
         device_config.info.model = "Lambda".into();
         device_config.info.firmware = env!("CARGO_PKG_VERSION").into();
         device_config.endpoints = endpoints.decls();
-        let hooks = protect::hooks(role);
-        let (app, link) = EngineApp::new(hooks.withhold, send);
-        let device = Device::start(device_config, dir, Box::new(app))?;
+        if matches!(role, crate::redundancy::Role::Protected { .. }) {
+            device_config = device_config.protected_sender();
+        }
+        let (app, link) = EngineApp::new(protect::withhold(role), send);
+        let mut device = Device::start(device_config, dir, Box::new(app))?;
+        let switches: Box<dyn protect::SwitchEvents> = match device.take_protect_switches() {
+            Some(switches) => Box::new(protect::TunnelSwitches(switches)),
+            None => Box::new(protect::NoSwitches),
+        };
         Ok(Self {
             device: Arc::new(Mutex::new(device)),
             link,
             endpoints,
-            switches: hooks.switches,
-            select: hooks.select,
+            switches,
+            select: None,
         })
     }
 
@@ -147,17 +158,29 @@ impl TunnelIo {
         self.switches.next_switch()
     }
 
-    /// Asks the Tunnel master to switch `group` to `side` (ROUTE-92).
+    /// Asks the Tunnel master to switch `group` to `side` (ROUTE-92). It
+    /// does not wait for the reply. The first call starts a control client
+    /// that acts as this device.
     ///
     /// # Errors
     ///
-    /// The command could not be sent.
+    /// The device is not adopted, or its client did not start.
     pub fn select(
         &mut self,
         group: std::num::NonZeroU16,
         side: protect::Side,
     ) -> Result<(), protect::SelectError> {
-        self.select.select(group, side)
+        use protect::ProtectSelect;
+        let select = match &mut self.select {
+            Some(select) => select,
+            slot @ None => {
+                let client = lock(&self.device)
+                    .client()
+                    .map_err(|_| protect::SelectError)?;
+                slot.insert(protect::ClientSelect(client))
+            }
+        };
+        select.select(group, side)
     }
 
     /// The configuration for the next engine: the system rate, the cycle
