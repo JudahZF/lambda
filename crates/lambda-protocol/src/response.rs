@@ -179,11 +179,21 @@ pub enum Failure {
     /// A request contains a value this engine does not support.
     #[n(4)]
     Unsupported,
-    /// The engine is not in control: a backup on standby, or a main that
-    /// the backup replaced. It refuses requests that change the running
-    /// show. The host report's redundancy state tells which.
+    /// The engine is not in control: it follows the other engine of its
+    /// protected group. It refuses requests that change the running show,
+    /// and `HandOver`.
     #[n(5)]
     NotInControl,
+    /// The engine has no redundancy role.
+    #[n(6)]
+    NotProtected,
+    /// The Tunnel master has not switched the group to the engine that
+    /// claims control. It asks again.
+    #[n(7)]
+    NotSwitched,
+    /// The engine could not send the request to the Tunnel master.
+    #[n(8)]
+    NoMaster,
 }
 
 /// The engine's response to a request. CDDL `response`.
@@ -241,4 +251,13 @@ pub enum Response {
     /// [`lambda_model::MAX_PLUGIN_STATE_BYTES`].
     #[n(12)]
     PluginState(#[cbor(n(0), with = "minicbor::bytes")] Vec<u8>),
+    /// The engine in control released control to the engine that claimed
+    /// it. It accepts no edits after this revision, its last.
+    #[n(13)]
+    Released(#[n(0)] Revision),
+    /// The other engine of the protected group is not ready, for these
+    /// reasons. Empty: it sent no status, so it does not follow this
+    /// engine.
+    #[n(14)]
+    PeerNotReady(#[n(0)] Vec<crate::NotReady>),
 }

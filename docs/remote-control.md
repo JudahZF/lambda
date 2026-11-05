@@ -81,24 +81,40 @@ The attempt budget is the same as for any code. Five wrong codes lock pairing,
 and `pair` then fails with "pairing is locked"; restart the service to clear
 the lock. A failed `pair` does not change the code or the counter.
 
-### Pairing a backup engine with its main
+### Pairing the two engines of a protected group
 
-A backup engine (architecture section 8.8) is a remote client of its main.
-It pairs once, like any client:
+The engine that follows (architecture section 8.8) is a remote client of
+the engine in control. Either engine can follow, so each pairs once with
+the other, like any client. On each engine in turn:
 
-1. On the main, run `lambda-engine pair` and read the code.
-2. On the backup, as the backup engine's user (on the NixOS appliance,
-   `sudo -u lambda`), run `lambda-engine pair-main --code DDDDDD`. It
-   connects to the main address in the backup's settings, pairs, and saves
-   the token and pin in `<data>/main-client/` with a `FileStore`. It
-   refuses a caller that does not own that directory, because the engine
-   could not read files that another user writes there.
-3. The running backup uses the saved credentials at its next attempt
-   (within 2 s). Its host report shows `Link` until then.
+1. On the other engine, run `lambda-engine pair` and read the code.
+2. On this engine, as its user (on the NixOS appliance, `sudo -u lambda`),
+   run `lambda-engine pair-peer --code DDDDDD`. It connects to the peer
+   address in this engine's settings, pairs, and saves the token and pin in
+   `<data>/peer-client/` with a `FileStore`. It refuses a caller that does
+   not own that directory, because the engine could not read files that
+   another user writes there.
+3. The running engine uses the saved credentials at its next attempt
+   (within 2 s). While it follows, its host report shows `Link` until then.
 
-The pin rules are the same as for every client: a changed main certificate
-stops the link until the operator removes the credential file and pairs
-again.
+The pin rules are the same as for every client: a changed certificate of
+the other engine stops the link until the operator removes the credential
+file and pairs again.
+
+### Hand-over
+
+On the engine in control, `lambda-engine hand-over` (as the engine's user
+or root; `sudo lambda-engine hand-over` on the appliance) asks the Tunnel
+master to switch the protected group to the other engine. It sends
+`Request::HandOver` to the engine through the local socket. The engine
+answers `Done` once the request is sent to the master; the switch comes
+later, and the other engine takes control only when it has every edit. It
+answers `PeerNotReady` with the reasons while the other engine is not
+ready (none: it does not follow this engine), `Failed(NotInControl)` on
+the engine that follows, `Failed(NotProtected)` on a standalone engine,
+and `Failed(NoMaster)` when the request could not be sent. A remote
+client sends the same request; the desktop shows it as "Return to main"
+on a backup in control whose main is ready.
 
 The local socket protocol is one ASCII request line and one reply line, each
 ending with `\n`. It is internal to `lambda-host` (`server::local`), and is
@@ -107,6 +123,7 @@ not part of the control protocol:
 | Request | Reply |
 | --- | --- |
 | `pair` | `code DDDDDD SECONDS`, or `locked` |
+| `hand-over` | `done`, `not-protected`, `not-in-control`, `no-master`, or `not-ready REASONS` |
 | other | `unknown` |
 
 A peer of another user gets `refused`; a failure in the engine gets `failed`.
@@ -335,14 +352,16 @@ host (architecture section 8.4):
   plug-ins report. `Fallback(Latency)` tells the operator that the plug-ins
   report more latency than the rack's reserve: raise the reserve with
   `Edit::SetLatencyReserve` (a recompile) to bring the rack back.
-- `redundancy`: absent on a standalone engine. The protected group, the
-  state (`main`, `retired`, `standby` or `in-control`) and, for a backup on
-  standby, why it is not ready: `Link` (no link to the main, with the
-  reason), `Syncing` (it waits for a snapshot), `Diverged` (a change of the
-  main did not apply on the backup, with the reason), `Inventory` (the
-  engines run different FX or plug-ins), `Latency` (the declared latencies
-  differ), `Inputs` (no clock, the engine is down, or the show is not
-  admitted). Empty: ready.
+- `redundancy`: absent on a standalone engine. The protected group, this
+  engine's side (`main` or `backup`), the state (`in-control` or
+  `following`) and, for an engine that follows, why it is not ready: `Link`
+  (no link to the engine in control, with the reason), `Syncing` (it waits
+  for a snapshot), `Diverged` (a change did not apply here, with the
+  reason), `Inventory` (the engines run different FX or plug-ins),
+  `Latency` (the declared latencies differ), `Inputs` (no clock, the engine
+  is down, or the show is not admitted). Empty: ready. For an engine in
+  control, `peer` is the other engine's last status in the same terms;
+  absent while the other engine does not follow it.
 
 The host sends the report after each hello and capabilities, and again to every
 client with an accepted hello whenever it changes, also while the engine is
@@ -386,16 +405,33 @@ set).
 
 ### Engines that are not in control
 
-A backup engine on standby and a main that its backup replaced are not in
-control (architecture section 8.8). They answer each request that changes
+An engine that follows the other engine of its protected group is not in
+control (architecture section 8.8). It answers each request that changes
 the running show with `Response::Failed(Failure::NotInControl)`: a
-transaction, parameter sets, a scene request and a show load. Nothing
-changes. Subscriptions, show lists, saves, uploads and downloads work, so a
-client can watch the engine. The host report's `redundancy` field tells which
-state the engine is in. A client edits the engine in control: the main, or
-the backup after the Tunnel master's takeover. After a takeover, a client of
-the old main reconnects to the backup from its saved engines; the backup
-accepts edits at once.
+transaction, parameter sets, a scene request and a show load, and also
+`HandOver`. Nothing changes. Subscriptions, show lists, saves, uploads and
+downloads work, so a client can watch the engine. The host report's
+`redundancy` field tells the state. A client edits the engine in control.
+After a takeover, a client of the old main reconnects to the backup from
+its saved engines; the backup accepts edits once it has the main's last
+edit.
+
+### Requests between the two engines
+
+The engine that follows sends `Request::Peer` to the engine in control on
+its follow link. Clients do not send them.
+
+- `PeerRequest::Status`: after each change, the run and revision of the
+  engine in control that its show is at (absent while it is not synced),
+  and why it is not ready. Answer: `Done`. The engine in control shows it
+  as `peer` in its host report and checks it for `HandOver`.
+- `PeerRequest::Claim`: the Tunnel master switched the group to the
+  follower. The engine in control answers `Released(revision)` and accepts
+  no edit after that revision, or `PeerNotReady` while the last status is
+  not ready at the current revision, or `Failed(NotSwitched)` while it has
+  not accepted the same switch. An engine that follows, because it already
+  gave up control at the switch, answers `Released` with its revision. The
+  follower asks again every 100 ms.
 
 ### MIDI learn
 

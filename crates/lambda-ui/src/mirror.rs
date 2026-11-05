@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use lambda_model::{Edit, FxId, FxKind, InsertSlot, ModelError, ObjectRef, Show, StripRef};
 use lambda_protocol::{
     Aes67Report, Capabilities, Delta, DspLoad, EngineHello, EngineMessage, Failure, HostReport,
-    MeterFrame, Reason, RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId,
-    StateMode, Telemetry,
+    MeterFrame, NotReady, Reason, RefusalReason, Rejected, Request, RequestId, Response, Revision,
+    RunId, StateMode, Telemetry,
 };
 
 use crate::meters::{Peak, StripLevels};
@@ -42,6 +42,9 @@ pub enum Pending {
     Scene,
     /// A plug-in request. Its response waits for [`Mirror::take_answer`].
     Plugin,
+    /// A hand-over or another redundancy request. Its result comes in the
+    /// host report; a refusal becomes the notice.
+    Redundancy,
 }
 
 impl Pending {
@@ -54,6 +57,7 @@ impl Pending {
             Request::Show(_) => Self::Show,
             Request::Scene(_) => Self::Scene,
             Request::Plugin(_) => Self::Plugin,
+            Request::HandOver | Request::Peer(_) => Self::Redundancy,
         }
     }
 }
@@ -140,6 +144,9 @@ pub enum Notice {
     Failed(Failure),
     /// The engine refused the hello.
     Refused(RefusalReason),
+    /// A hand-over was refused: the other engine is not ready, for these
+    /// reasons (none: it does not follow).
+    PeerNotReady(Vec<NotReady>),
 }
 
 /// The UI's copy of the engine state.
@@ -350,7 +357,11 @@ impl Mirror {
             Response::Invalid { error, .. } => self.notice = Some(Notice::Invalid(error.clone())),
             Response::Stale(_) => self.notice = Some(Notice::Stale),
             Response::Failed(failure) => self.notice = Some(Notice::Failed(*failure)),
+            Response::PeerNotReady(reasons) => {
+                self.notice = Some(Notice::PeerNotReady(reasons.clone()));
+            }
             Response::Done
+            | Response::Released(_)
             | Response::Committed(_)
             | Response::ShowList(_)
             | Response::ShowChunk(_)

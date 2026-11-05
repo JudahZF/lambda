@@ -86,6 +86,7 @@ struct FakeEngine {
     aes67: bool,
     ptp: PtpState,
     found: Vec<FoundStream>,
+    hand_overs: usize,
 }
 
 impl FakeLink {
@@ -120,7 +121,13 @@ impl FakeLink {
             aes67: true,
             ptp: PtpState::Following,
             found: found_streams(),
+            hand_overs: 0,
         })))
+    }
+
+    /// The `HandOver` requests that the fake answered.
+    pub fn hand_overs(&self) -> usize {
+        self.0.borrow().hand_overs
     }
 
     /// The running show.
@@ -409,6 +416,11 @@ impl FakeEngine {
             Request::Scene(scene) => self.scene(scene),
             Request::Show(show) => self.show_request(&show),
             Request::Plugin(plugin) => self.plugin_request(plugin),
+            Request::HandOver => {
+                self.hand_overs += 1;
+                Response::Done
+            }
+            Request::Peer(_) => Response::Failed(Failure::NotProtected),
         };
         // The response goes before the deltas that the request committed.
         self.outbox

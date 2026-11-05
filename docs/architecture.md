@@ -358,8 +358,9 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
 - A request from a client without an accepted hello gets
   `Refused(Unauthorized)`. The transport authenticates a client before it
   forwards the hello; in-process clients need no token.
-- While the engine is not in control (a backup on standby or a retired
-  main, section 8.8), a request that changes the running show gets
+- The redundancy role answers `HandOver` and the requests of the other
+  engine (`Peer`). While the engine follows the other engine of its group
+  (section 8.8), a request that changes the running show gets
   `Failed(NotInControl)`. Each pass also runs the redundancy role.
 - While no engine runs, the loop checks hellos at once. An accepted hello
   gets the current host report, without an engine hello or capabilities;
@@ -577,7 +578,7 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 
 | Path | Contents | Writer |
 | --- | --- | --- |
-| `settings` | Host settings, CBOR, version 5 | `Settings` |
+| `settings` | Host settings, CBOR, version 6 | `Settings` |
 | `shows/running.show` | The running show | autosave |
 | `shows/shows/<show-id>.show` | The show library | `ShowStore` |
 | `calibration/<rate>-<block>-<workers>.cbor` | Measured cost tables. A table from another machine is ignored. | host |
@@ -585,16 +586,20 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 | `clients/<sha256-token-hex>.token` | Hashed client tokens | server |
 | `local.sock` | The local socket, mode `0600`, while `lambda-engine serve` runs (section 8.7) | server |
 | `remote-clients/<sha256-address-hex>/` | The desktop's remote engines: saved address, token and certificate pin | desktop |
-| `main-client/` | A backup's token and certificate pin for its main (section 8.8) | `lambda-engine pair-main` |
-| `retired` | Present while a main is replaced by its backup (section 8.8) | host; `lambda-engine rejoin` removes it |
+| `peer-client/` | The token and certificate pin for the other engine of a protected group (section 8.8) | `lambda-engine pair-peer` |
+| `control-side` | The side of the protected group in control, `main` or `backup` (section 8.8) | host |
 | `tunnel/` | Tunnel device state and the `endpoints` ID file | Tunnel |
 
 The settings hold the stable engine ID (made at first start), the engine
 name, the control port (default 5190), the MIDI input names and the Tunnel
 interfaces, the optional worker pool size and admission budget, the AES67
 interface, the AES67 master priority1 (default 250; none: follow only) and
-the redundancy role (section 8.8). Version 1 to 4 settings migrate without
-a change of engine ID; they get the standalone role.
+the redundancy role (section 8.8). Version 1 to 5 settings migrate without
+a change of engine ID. Versions 1 to 4 get the standalone role. A version 5
+main keeps its side with no peer address: it cannot follow until `serve
+--peer` gives one. A version 5 backup's main address becomes its peer
+address. A `main-client/` directory becomes `peer-client/`, and a
+`retired` marker of a main becomes a `control-side` record of `backup`.
 
 Two engines on one machine need separate data directories and separate
 ports. A second engine on a data directory in use does not start: the local
@@ -628,48 +633,62 @@ listens on. It removes the socket when it stops.
 ### 8.8 Redundancy
 
 The [Lambda PC product plan](../plans/2026-11-05-lambda-pc-product-plan.html)
-(section 08, decisions D6, D9 and D11) gives the product rules. Tunnel's
-protected flows carry the audio (Tunnel spec `03-redundancy.md` section 9 and
-`05-authority-and-routing.md` section 8.8, accepted 5 November 2026): a
-receiver plays the main's flows and, at the first main slot that is missing,
-cuts to the backup's and stays there. The Tunnel master decides and tells
-both engines. `lambda_host::redundancy` is the engine's role. Redundancy
-needs the Tunnel clock.
+(section 08, decisions D6, D9 and D11, amended 5 November 2026) gives the
+product rules. Tunnel's protected flows carry the audio (Tunnel spec
+`03-redundancy.md` section 9 and `05-authority-and-routing.md` section 8.8,
+accepted 5 November 2026): a receiver plays the main side's flows and, at the
+first main slot that is missing, cuts to the backup side's and stays there
+(AB-27, AB-29). It returns to the main side only on a `ProtectSwitch` with
+side main, which the master sends on an operator's `ProtectSelect`
+(ROUTE-92). The Tunnel master decides every switch and tells both engines;
+an engine cannot refuse one at the Tunnel level. `lambda_host::redundancy`
+is the engine's role. Redundancy needs the Tunnel clock.
 
-The settings hold the role (`serve --role`, `--group`, `--main`; NixOS
-`services.lambda-engine.redundancy`): standalone (the default), main with a
-protected group, or backup with the same group and the main's control
-address. The group is the Tunnel protected group ID, 1 to 65535.
+**Settings.** The role settings are symmetric (`serve --role`, `--group`,
+`--peer`; NixOS `services.lambda-engine.redundancy`): standalone (the
+default), or a side (`main` or `backup`) of a protected group with the
+other engine's control address. The group is the Tunnel protected group
+ID, 1 to 65535; both engines have the same group. The side is fixed: it
+says which source endpoint of the group the engine's flows are. Which
+engine is in control changes.
 
-| Role | State | Edits | Protected flows |
-| --- | --- | --- | --- |
-| standalone | | yes | not protected; nothing is withheld |
-| main | main | yes | each rendered cycle of an admitted show |
-| main | retired | refused | none, until an operator adds it again |
-| backup | standby | refused | each rendered cycle, only while ready |
-| backup | in control | yes | each rendered cycle of an admitted show |
+| State | Edits | Protected flows |
+| --- | --- | --- |
+| standalone | yes | not protected; nothing is withheld |
+| in control | yes | each rendered cycle of an admitted show |
+| following | refused | each rendered cycle, only while ready |
 
-**Follow.** A backup on standby is a paired remote client of its main: a
-`lambda-client` `Connection` with the credentials in `main-client/`. On each
-new link it says hello and subscribes with a snapshot (no meters, no
-telemetry). It applies the snapshot and each delta to its own engine with
-`EngineControl::follow`, with admission as for a client's edit. The
-revisions of the two engines are separate. It takes a new snapshot after a
-delta whose revision is not the next one, after each engine hello (a new
-link or a new run of the main), 2 s (`RETRY`) after a change that did not
-apply, and when no hello or snapshot comes within 10 s (`SYNC_TIMEOUT`). A
-connection that closes (for example, before the backup is paired) starts
-again every 2 s.
+At start, the record `control-side` in the data directory gives the side in
+control; with none, the main side. The host writes it at each change of
+control. So a restart keeps the state of an engine that saw the last
+switch.
 
-**Ready.** A backup on standby is ready when all of these are true. The host
-report gives each one that is false (`not-ready`):
+**Follow.** The engine that follows is a paired remote client of the engine
+in control: a `lambda-client` `Connection` with the credentials in
+`peer-client/`. On each new link it says hello. It subscribes with a
+snapshot (no meters, no telemetry) only while the other engine's host
+report says that it is in control, and it stops applying changes when a
+report says otherwise. So two engines never follow each other. It applies
+the snapshot and each delta to its own engine with `EngineControl::follow`,
+with admission as for a client's edit. The revisions of the two engines
+are separate. It takes a new snapshot after a delta whose revision is not
+the next one, after each engine hello (a new link or a new run of the
+other engine), 2 s (`RETRY`) after a change that did not apply, and when no
+hello or snapshot comes within 10 s (`SYNC_TIMEOUT`). A connection that
+closes (for example, before the engines are paired) starts again every 2 s.
+After each change of its state, it sends `PeerRequest::Status` on the same
+link: the run and revision that its show is at, and why it is not ready.
+The host sends its report at once when the role's report changes.
 
-1. The link is open and the show is the main's: a snapshot, then contiguous
-   deltas, each applied.
-2. The same inventory: the main's capabilities give the same FX kinds that
-   run (not placeholders). Plugin FX adds the plug-in inventory to
-   `same_inventory`. The plug-in state is in the show, which the backup
-   follows.
+**Ready.** An engine that follows is ready when all of these are true. The
+host report gives each one that is false (`not-ready`):
+
+1. The link is open and the show is that of the engine in control: a
+   snapshot, then contiguous deltas, each applied.
+2. The same inventory: the capabilities of the engine in control give the
+   same FX kinds that run (not placeholders). Plugin FX adds the plug-in
+   inventory to `same_inventory`. The plug-in state is in the show, which
+   the follower follows.
 3. The same declared latency.
 4. Valid inputs: a session runs on its clock, and its show is admitted.
 
@@ -678,41 +697,66 @@ rendered. The Tunnel app calls `CycleWithhold::withhold` for each cycle
 without one: no engine (a start failure, a DSP fault backoff, `DspHalted`),
 a cycle of another size, a missed block (a late lead or a failed DSP task),
 and a stopped engine. It also withholds each cycle while the role's send
-flag is false. The role sets the flag at each control pass: a main while its
-show is admitted and it is not retired, a backup in control while its show
-is admitted, a backup on standby while it is ready. Attaching a new engine
-clears the flag, so a new session sends from the next pass. The flag is one
-atomic; the app reads it at each cycle. So a dead or unready engine gives
-missing slots, never valid silence.
+flag is false. The role sets the flag at each control pass: in control,
+while its show is admitted; following, while it is ready. Attaching a new
+engine clears the flag, so a new session sends from the next pass. The flag
+is one atomic; the app reads it at each cycle. So a dead or unready engine
+gives missing slots, never valid silence.
 
-**Takeover.** Only an accepted `ProtectSwitch` of the engine's group
+**Switches.** Only an accepted `ProtectSwitch` of the engine's group
 (`SwitchEvents`, Tunnel AB-32) changes the state. The control loop reads
-them at each pass:
+them at each pass, and before it answers a claim. Loss of the link between
+the two engines changes no state. Commands for another group have no
+effect.
 
-- side backup at a backup on standby: in control. It drops the link and
-  accepts edits.
-- side backup at a main: retired. The host writes `retired` in the data
-  directory. A retired main withholds every cycle and refuses edits, also
-  after a restart, until an operator runs `lambda-engine rejoin` on its
-  machine. The host sees the marker go at its next check (1 s).
-- side main at a backup in control (an operator returned the receivers):
-  standby. It follows the main again with a new snapshot; its edits since
-  the takeover are lost.
+- Side backup. The main side, if it is in control, gives up control at
+  once: it refuses edits and follows the backup side, with no operator
+  command. The backup side claims control (below) and takes it when the
+  main side releases, at once if its link is down, or after 1 s
+  (`CLAIM_TIMEOUT`) with no release. It must take control: receivers never
+  leave the backup by themselves (AB-29).
+- Side main (a return). The backup side, in control, keeps control. The
+  main side claims control only while it is ready, and takes it when the
+  backup side releases. A main side that is not ready stays out of control
+  and withholds its flows, because it is not ready. Receivers then see
+  missing main slots and valid backup slots, cut back to the backup by
+  themselves (AB-27) and report it, and the master switches the group to
+  the backup again (ROUTE-90). The backup side keeps control throughout.
 
-Loss of the link between the two engines changes no state. Commands for
-another group have no effect.
+**Claim.** The engine that the master selected sends `PeerRequest::Claim`
+on its follow link every 100 ms (`CLAIM_RETRY`) until it is released. The
+engine in control releases (`Response::Released(revision)`) only after it
+has accepted the same switch (else `Failed(NotSwitched)`) and only when the
+claimant's last status is ready at its current run and revision (else
+`PeerNotReady`). It then refuses edits and follows. The release is the last
+message that the claimant reads on that link, after every delta up to that
+revision, so the claimant takes control with every edit. An engine that
+already gave up control at a switch to the backup answers a claim with its
+last revision. After a return, the roles are as at the start, with the same
+rules, so control can go back and forth with no lost edit while both
+engines run and their link is open.
 
-**Edits.** While the engine is on standby or retired, the control loop
-answers each transaction, parameter set, scene request and show load with
+**Hand-over.** An operator asks for a switch with `Request::HandOver`
+(`lambda-engine hand-over` on the engine in control, or the UI's "Return to
+main" on a backup in control). The engine in control refuses it with
+`PeerNotReady` and the reasons while the other engine is not ready, and with
+`Failed(NotInControl)` on the engine that follows. Else it asks the master
+to select the other side (`ProtectSelect`, Tunnel ROUTE-92) and answers
+`Done`. The switch then comes back as a
+`ProtectSwitch`, as above. A `ProtectSelect` from elsewhere (for example,
+another master client) is a forced switch and follows the same rules.
+
+**Edits.** While the engine follows, the control loop answers each
+transaction, parameter set, scene request and show load with
 `Failure::NotInControl`. Subscriptions and the other show requests work, so
-a client can watch the backup. The MIDI and OSC inputs are hub clients, so
-they get the same refusal.
+a client can watch it. The MIDI and OSC inputs are hub clients, so they get
+the same refusal.
 
-**Tunnel adapter.** The Tunnel library has no app API for AB-25 and AB-32
-yet. `tunnel::protect::hooks` is the one place to wire it. Today it gives
-`NoWithhold` and `NoSwitches`: a main never withholds and a backup never
-takes over. A standalone engine always gets `NoWithhold`. The adapter
-implements:
+**Tunnel adapter.** The Tunnel library has no app API for AB-25, AB-32 and
+ROUTE-92 yet. `tunnel::protect::hooks` is the one place to wire it. Today it
+gives `NoWithhold`, `NoSwitches` and `NoSelect`: an engine never withholds,
+never switches, and a hand-over fails with `NoMaster`. A standalone engine
+always gets `NoWithhold`. The adapter implements:
 
 ```rust,ignore
 pub trait CycleWithhold: Send {
@@ -723,21 +767,37 @@ pub trait SwitchEvents: Send {
     /// Control thread, at each pass.
     fn next_switch(&mut self) -> Option<ProtectSwitch>; // group, side
 }
+pub trait ProtectSelect: Send {
+    /// Control thread. Sends ProtectSelect(group, side); must not wait.
+    fn select(&mut self, group: NonZeroU16, side: Side) -> Result<(), SelectError>;
+}
 ```
 
 The device must also declare protected send (capabilities key 13) and
 master-capable false (Tunnel ROUTE-86).
 
 **Clients.** Each engine has its own server, pairing and saved-engine entry
-on the desktop. Pair the desktop with both. After the main fails, connect to
+on the desktop. Pair the desktop with both. After a takeover, connect to
 the backup from the saved engines (a manual reconnect, plan P5). Pair the
-backup with its main once: `lambda-engine pair` on the main, then
-`lambda-engine pair-main --code CODE` on the backup, as the backup engine's
+two engines with each other once, each way: `lambda-engine pair` on one,
+then `lambda-engine pair-peer --code CODE` on the other, as that engine's
 user.
 
-**Not in v1.** Parameter changes at a media time (D11): the two engines'
-outputs do not match, and the cut is hard. An automatic return of the old
-main, and a role swap that makes the old main the new backup.
+**Known limits.**
+
+- An engine that is down during a switch (kill -9 or power loss of the
+  main) does not learn it: at its next start it does not ask the master for
+  the group's side. It starts from its `control-side` record, so a main
+  that died in control starts in control again while the backup is in
+  control: both accept edits. The operator stops the old main, or the
+  Tunnel adapter adds the question at start later. The same holds for an
+  engine whose Tunnel device misses the command while the master cannot
+  reach it (Tunnel section 9.8).
+- A takeover while the main is down loses the edits that did not reach the
+  backup. A takeover with the main alive and the link open loses none,
+  unless the release takes more than `CLAIM_TIMEOUT`.
+- Parameter changes at a media time (D11): the two engines' outputs do not
+  match, and the cut is hard.
 
 ## 9. Applications
 
@@ -786,11 +846,13 @@ interfaces are set, it attaches the Network screen once
   sends nothing.
 - `pair` connects to the local socket of the `serve` that uses the same
   data directory, and prints the code and its time left.
-- `serve --role`, `--group` and `--main` set the redundancy role (section
-  8.8); `serve` prints each change of the redundancy state. `pair-main
-  --code` pairs a backup with its main and stores the credentials in
-  `main-client/`; it refuses a caller that does not own that directory.
-  `rejoin` removes the `retired` marker of a retired main.
+- `serve --role`, `--group` and `--peer` set the redundancy role (section
+  8.8); `serve` prints each change of the redundancy state. `pair-peer
+  --code` pairs the engine with the other engine of its group and stores
+  the credentials in `peer-client/`; it refuses a caller that does not own
+  that directory. `hand-over` sends `HandOver` through the local socket of
+  the `serve` that uses the same data directory, and prints the reason of
+  a refusal.
 - `calibrate` starts the host with `Calibration::Always` and stores a new
   table for the show's clock format.
 - `devices` lists audio devices; `midi` lists MIDI input names.

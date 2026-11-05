@@ -1,9 +1,10 @@
-//! A main and a backup host in one process, on loopback: the backup pairs
-//! with the main as an operator would, follows it over the remote-client
-//! link, refuses edits on standby, and stays on standby when the main
-//! stops. Both run without a clock (a Tunnel show without Tunnel
-//! interfaces), in a child process with a JACK server name that does not
-//! exist, so no test touches the user's audio server.
+//! A main and a backup host in one process, on loopback: each pairs with
+//! the other as an operator would, the backup follows the main over the
+//! remote-client link, refuses edits while it follows, and keeps following
+//! when the main stops. The hand-over command works on the local socket.
+//! Both run without a clock (a Tunnel show without Tunnel interfaces), in a
+//! child process with a JACK server name that does not exist, so no test
+//! touches the user's audio server.
 
 #[allow(dead_code, reason = "this test starts no private jackd")]
 mod support;
@@ -12,8 +13,9 @@ use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 
 use lambda_engine::store::ShowStore;
-use lambda_host::redundancy::{Role, pair_main};
+use lambda_host::redundancy::{Role, pair_peer};
 use lambda_host::server::{Server, ServerConfig, local};
+use lambda_host::tunnel::protect::Side;
 use lambda_host::{Calibration, Host, Paths, Settings};
 use lambda_model::{ClockSource, Edit, SampleRate, Show, ShowId, cbor};
 use lambda_protocol::{
@@ -23,6 +25,44 @@ use lambda_protocol::{
 use support::{DataRoot, TestClient, in_private_jack, wait_for};
 
 const GROUP: NonZeroU16 = NonZeroU16::new(7).unwrap();
+
+/// The role of `side` in the test group.
+fn protected(side: Side, peer: String) -> Role {
+    Role::Protected {
+        group: GROUP,
+        side,
+        peer: Some(peer),
+    }
+}
+
+/// A server for `host` on a loopback `port` (0: a free one), with the
+/// local socket.
+fn serve(host: &Host, paths: &Paths, settings: &Settings, port: u16) -> Server {
+    let mut server = Server::start(
+        host.hub(),
+        ServerConfig {
+            bind: Ipv4Addr::LOCALHOST,
+            advertise: false,
+            pairing: false,
+            data_dir: paths.root().to_owned(),
+            port,
+            engine_name: settings.name.clone(),
+            engine_id: settings.engine,
+        },
+    )
+    .unwrap();
+    server.listen_local().unwrap();
+    server
+}
+
+/// The port of a free loopback socket, for an engine that starts later.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
 
 /// A data directory with `role` and a Tunnel show.
 fn data(role: Role, name: &str) -> (DataRoot, Paths, Settings) {
@@ -73,45 +113,39 @@ fn show_name<L: support::Link>(client: &mut TestClient<L>) -> String {
 }
 
 /// Architecture section 8.8 and plan section 08, end to end on the
-/// network link: a paired backup follows the main's edits, reports its
-/// state, refuses client edits with `NotInControl`, and the loss of the
-/// main is not a takeover.
+/// network link: the two engines pair with each other, the backup follows
+/// the main's edits, reports its state, refuses client edits with
+/// `NotInControl`, the main refuses a hand-over to a backup that is not
+/// ready, and the loss of the main is not a takeover.
 #[test]
 fn a_backup_host_follows_its_main_over_the_network() {
     in_private_jack(
         "a_backup_host_follows_its_main_over_the_network",
         "backup",
         |_| {
-            let (main_root, main_paths, main_settings) = data(Role::Main { group: GROUP }, "Main");
-            let main = Host::start(main_root.config(Calibration::Never)).unwrap();
-            let mut server = Server::start(
-                main.hub(),
-                ServerConfig {
-                    bind: Ipv4Addr::LOCALHOST,
-                    advertise: false,
-                    pairing: false,
-                    data_dir: main_paths.root().to_owned(),
-                    port: 0,
-                    engine_name: main_settings.name.clone(),
-                    engine_id: main_settings.engine,
-                },
-            )
-            .unwrap();
-            server.listen_local().unwrap();
-            let address = format!("127.0.0.1:{}", server.local_addr().port());
-
-            // The operator flow: `lambda-engine pair` on the main, then
-            // `lambda-engine pair-main --code` on the backup.
-            let (backup_root, backup_paths, backup_settings) = data(
-                Role::Backup {
-                    group: GROUP,
-                    main: address,
-                },
-                "Backup",
+            let backup_port = free_port();
+            let (main_root, main_paths, main_settings) = data(
+                protected(Side::Main, format!("127.0.0.1:{backup_port}")),
+                "Main",
             );
-            let code = local::open_pairing(main_paths.root()).unwrap().code;
-            pair_main(&backup_paths, &backup_settings, code).unwrap();
+            let main = Host::start(main_root.config(Calibration::Never)).unwrap();
+            let mut main_server = serve(&main, &main_paths, &main_settings, 0);
+            let address = format!("127.0.0.1:{}", main_server.local_addr().port());
+
+            let (backup_root, backup_paths, mut backup_settings) =
+                data(protected(Side::Backup, address), "Backup");
+            backup_settings.port = backup_port;
+            backup_settings.save(&backup_paths).unwrap();
             let backup = Host::start(backup_root.config(Calibration::Never)).unwrap();
+            let mut backup_server = serve(&backup, &backup_paths, &backup_settings, backup_port);
+
+            // The operator flow on each machine: `lambda-engine pair` on
+            // one engine, then `lambda-engine pair-peer --code` on the
+            // other.
+            let code = local::open_pairing(main_paths.root()).unwrap().code;
+            pair_peer(&backup_paths, &backup_settings, code).unwrap();
+            let code = local::open_pairing(backup_paths.root()).unwrap().code;
+            pair_peer(&main_paths, &main_settings, code).unwrap();
 
             let (mut operator, _) = TestClient::hello(main.attach());
             assert!(matches!(
@@ -128,24 +162,38 @@ fn a_backup_host_follows_its_main_over_the_network() {
                     .redundancy
                     .filter(|report| report.not_ready == [NotReady::Inputs])
             });
-            assert_eq!(report.state, RedundancyState::Standby);
+            assert_eq!(report.state, RedundancyState::Following);
+            assert_eq!(report.side, Side::Backup);
             assert_eq!(report.group, GROUP);
             client.expect(|message| match message {
                 EngineMessage::Host(report) => report.redundancy.clone(),
                 _ => None,
             });
-            assert_eq!(
-                main.status().redundancy.unwrap().state,
-                RedundancyState::Main
-            );
+            let report = wait_for("the main to see the backup's status", || {
+                main.status()
+                    .redundancy
+                    .filter(|report| report.peer.is_some())
+            });
+            assert_eq!(report.state, RedundancyState::InControl);
+            assert_eq!(report.peer, Some(vec![NotReady::Inputs]));
 
             assert_eq!(
                 rename(&mut client, "Edited on the backup"),
                 Response::Failed(Failure::NotInControl)
             );
 
-            // The main stops. The backup loses its link and stays on standby.
-            server.stop().unwrap();
+            // `lambda-engine hand-over` on each machine.
+            assert!(matches!(
+                local::hand_over(main_paths.root()),
+                Err(local::LocalError::NotReady(reason)) if reason.contains("clock")
+            ));
+            assert!(matches!(
+                local::hand_over(backup_paths.root()),
+                Err(local::LocalError::NotInControl)
+            ));
+
+            // The main stops. The backup loses its link and keeps following.
+            main_server.stop().unwrap();
             main.shutdown();
             let report = wait_for("the backup to see the main go", || {
                 backup
@@ -153,12 +201,13 @@ fn a_backup_host_follows_its_main_over_the_network() {
                     .redundancy
                     .filter(|report| matches!(report.not_ready.first(), Some(NotReady::Link(_))))
             });
-            assert_eq!(report.state, RedundancyState::Standby);
+            assert_eq!(report.state, RedundancyState::Following);
             assert_eq!(
                 rename(&mut client, "Edited on the backup"),
                 Response::Failed(Failure::NotInControl)
             );
             assert_eq!(show_name(&mut client), "Followed");
+            backup_server.stop().unwrap();
             backup.shutdown();
         },
     );

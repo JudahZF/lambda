@@ -28,11 +28,12 @@ use lambda_protocol::{
     Capabilities, Chunk, ClientHello, ClientMessage, ClientToken, ClockIdentity, ClockReport,
     Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure,
     FoundStream, FxReduction, FxSupport, HostFault, HostReport, InputReport, Limit, MeterFrame,
-    NotReady, PROTOCOL_VERSION, PluginParam, PluginRequest, ProtocolVersion, PtpState, RackFault,
-    RackReport, RackState, Reason, RedundancyReport, RedundancyState, RefClock, Refusal,
-    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
-    ShowEntry, ShowRequest, StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState,
-    StripMeters, Subscribe, Subscribed, Telemetry, Transaction, TunnelCounters,
+    NotReady, PROTOCOL_VERSION, PeerRequest, PeerStatus, PluginParam, PluginRequest, ProtectSide,
+    ProtocolVersion, PtpState, RackFault, RackReport, RackState, Reason, RedundancyReport,
+    RedundancyState, RefClock, Refusal, RefusalReason, Rejected, Request, RequestId, Response,
+    Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StreamCounters,
+    StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed, Telemetry,
+    Transaction, TunnelCounters,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
@@ -159,6 +160,22 @@ fn client_messages() -> Vec<ClientMessage> {
                 ramp: Ramp::from_ms(100),
             }]),
         ),
+        request(20, Request::HandOver),
+        request(
+            21,
+            Request::Peer(PeerRequest::Status(PeerStatus {
+                synced: Some((RUN, Revision(48))),
+                not_ready: vec![],
+            })),
+        ),
+        request(
+            22,
+            Request::Peer(PeerRequest::Status(PeerStatus {
+                synced: None,
+                not_ready: vec![NotReady::Syncing, NotReady::Inputs],
+            })),
+        ),
+        request(23, Request::Peer(PeerRequest::Claim)),
     ]
 }
 
@@ -329,6 +346,12 @@ fn engine_messages() -> Vec<EngineMessage> {
         response(14, Response::PluginState(vec![1, 2, 3])),
         response(15, Response::Plugins(vec![])),
         response(16, Response::Failed(Failure::NotInControl)),
+        response(17, Response::Failed(Failure::NotProtected)),
+        response(18, Response::Failed(Failure::NotSwitched)),
+        response(19, Response::Failed(Failure::NoMaster)),
+        response(20, Response::Released(Revision(48))),
+        response(21, Response::PeerNotReady(vec![NotReady::Inputs])),
+        response(22, Response::PeerNotReady(vec![])),
         EngineMessage::Delta(Delta {
             revision: Revision(45),
             change: Change::Edits(edits),
@@ -435,15 +458,17 @@ fn engine_messages() -> Vec<EngineMessage> {
             }),
             redundancy: Some(RedundancyReport {
                 group: NonZeroU16::new(7).unwrap(),
-                state: RedundancyState::Standby,
+                state: RedundancyState::Following,
+                side: ProtectSide::Main,
+                peer: None,
                 not_ready: vec![
                     NotReady::Link("the main engine disconnected".into()),
                     NotReady::Syncing,
                     NotReady::Diverged("the DSP budget".into()),
                     NotReady::Inventory,
                     NotReady::Latency {
-                        main: 160,
-                        backup: 172,
+                        control: 160,
+                        own: 172,
                     },
                     NotReady::Inputs,
                 ],
@@ -512,6 +537,8 @@ fn engine_messages() -> Vec<EngineMessage> {
                 group: NonZeroU16::MAX,
                 state: RedundancyState::InControl,
                 not_ready: vec![],
+                side: ProtectSide::Backup,
+                peer: Some(vec![NotReady::Syncing]),
             }),
         })),
         EngineMessage::Host(Box::new(HostReport {

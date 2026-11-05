@@ -51,10 +51,8 @@ let
       ++ lib.optionals (r.role != "standalone") [
         "--group"
         (toString r.group)
-      ]
-      ++ lib.optionals (r.role == "backup") [
-        "--main"
-        r.main
+        "--peer"
+        r.peer
       ]
     );
 in
@@ -103,8 +101,9 @@ in
       description = "More `lambda-engine serve` options, such as the Tunnel or AES67 interfaces.";
     };
 
-    # Redundancy (product plan section 08): a backup engine follows its main and takes over when
-    # the Tunnel master switches the protected group. It needs the Tunnel clock.
+    # Redundancy (product plan section 08, architecture section 8.8): two engines of one protected
+    # group. The engine in control accepts edits; the other follows it. They change roles when the
+    # Tunnel master switches the group. It needs the Tunnel clock.
     redundancy = {
       role = mkOption {
         type = types.nullOr (
@@ -115,21 +114,25 @@ in
           ]
         );
         default = null;
-        description = "The engine's role. Null keeps the role in the settings (standalone at first).";
+        description = ''
+          The engine's side of the protected group: `main` or `backup`, or `standalone`. Null keeps
+          the role in the settings (standalone at first).
+        '';
       };
       group = mkOption {
         type = types.nullOr (types.ints.between 1 65535);
         default = null;
-        description = "The Tunnel protected group of the main and the backup. Both use the same group.";
+        description = "The Tunnel protected group of the two engines. Both use the same group.";
       };
-      main = mkOption {
+      peer = mkOption {
         type = types.nullOr types.str;
         default = null;
-        example = "10.0.0.10:5190";
+        example = "10.0.0.11:5190";
         description = ''
-          The main engine's control address, for a backup. Pair the backup once with
-          `sudo -u lambda lambda-engine pair-main --code CODE`, with a code from
-          `lambda-engine pair` on the main.
+          The other engine's control address, for a main and for a backup. Pair each engine once
+          with the other: `sudo -u lambda lambda-engine pair-peer --code CODE`, with a code from
+          `sudo lambda-engine pair` on the other engine. `sudo lambda-engine hand-over`
+          on the engine in control asks the Tunnel master to switch the group to the other one.
         '';
       };
     };
@@ -265,8 +268,13 @@ in
         message = "services.lambda-engine.redundancy.group is needed for a main or a backup.";
       }
       {
-        assertion = cfg.redundancy.role != "backup" || cfg.redundancy.main != null;
-        message = "services.lambda-engine.redundancy.main is needed for a backup.";
+        assertion =
+          lib.elem cfg.redundancy.role [
+            null
+            "standalone"
+          ]
+          || cfg.redundancy.peer != null;
+        message = "services.lambda-engine.redundancy.peer is needed for a main or a backup.";
       }
     ];
 

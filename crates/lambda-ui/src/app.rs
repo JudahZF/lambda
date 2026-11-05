@@ -263,6 +263,9 @@ pub enum NoticeAction {
     /// Start the engine that this process hosts again, for example after
     /// it halted on DSP faults.
     RestartEngine,
+    /// Return control to the main engine of a protected group: the app
+    /// sends `Request::HandOver` to the backup engine in control.
+    ReturnToMain,
 }
 
 impl NoticeAction {
@@ -270,6 +273,7 @@ impl NoticeAction {
     pub const fn label(self) -> &'static str {
         match self {
             Self::RestartEngine => "Restart engine",
+            Self::ReturnToMain => "Return to main",
         }
     }
 }
@@ -525,7 +529,18 @@ impl LambdaApp {
         }
         // Meters move at the engine's 30 Hz frame rate.
         ui.ctx().request_repaint_after(Duration::from_millis(33));
-        pairing.or(host_action)
+        pairing.or(self.engine_action(host_action))
+    }
+
+    /// Sends the engine's own notice action to the engine; gives the others
+    /// to the program around the app.
+    fn engine_action(&mut self, action: Option<HostAction>) -> Option<HostAction> {
+        if action == Some(HostAction::Notice(NoticeAction::ReturnToMain)) {
+            // A closed link drops it; the head shows the link state.
+            let _ = self.session.request(Request::HandOver);
+            return None;
+        }
+        action
     }
 }
 

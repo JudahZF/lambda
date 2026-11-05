@@ -6,8 +6,8 @@ use lambda_model::{
     ObjectRef, ParamRef, SceneId, SendParam, Show, SourceSide, StreamId, StripRef, TemplateId,
 };
 use lambda_protocol::{
-    ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, PtpState, Reason,
-    RedundancyReport, RedundancyState, RefusalReason,
+    ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, ProtectSide,
+    PtpState, Reason, RedundancyReport, RedundancyState, RefusalReason,
 };
 use uuid::Uuid;
 
@@ -428,8 +428,20 @@ impl NoticeText {
                     Failure::NotInControl => {
                         "This engine is not in control. Edit the engine whose audio plays."
                     }
+                    Failure::NotProtected => "This engine has no redundancy role.",
+                    Failure::NotSwitched => "The Tunnel master has not switched the group.",
+                    Failure::NoMaster => "The engine could not reach the Tunnel master.",
                 }
                 .to_owned(),
+            ),
+            Notice::PeerNotReady(reasons) => (
+                "Not handed over",
+                if reasons.is_empty() {
+                    "The other engine does not follow this engine.".to_owned()
+                } else {
+                    let reasons: Vec<String> = reasons.iter().map(not_ready_text).collect();
+                    format!("The other engine is not ready: {}.", reasons.join("; "))
+                },
             ),
             Notice::Refused(reason) => (
                 "Refused",
@@ -597,53 +609,66 @@ pub fn report_notices(
     notices
 }
 
-/// The notice of an engine that is not in control, or of a backup after a
-/// takeover. A main in control has none.
+/// The notice of an engine in a protected group: one that follows, a
+/// backup in control (with the return to the main once the main is
+/// ready), and a main whose backup is not ready. A main in control with a
+/// ready backup has none.
 fn redundancy_notice(report: &RedundancyReport) -> Option<HostNotice> {
-    let (level, message) = match report.state {
-        RedundancyState::Main => return None,
-        RedundancyState::Retired => (
-            NoticeLevel::Fault,
-            "The backup engine took over. This engine sends no protected audio and \
-             accepts no edits until an operator adds it again."
-                .to_owned(),
-        ),
-        RedundancyState::Standby if report.not_ready.is_empty() => (
-            NoticeLevel::Warn,
-            "Backup on standby, ready. It accepts no edits; edit the main engine.".to_owned(),
-        ),
-        RedundancyState::Standby => {
-            let reasons: Vec<String> = report.not_ready.iter().map(not_ready_text).collect();
-            (
-                NoticeLevel::Warn,
-                format!(
-                    "Backup on standby, not ready: {}. It accepts no edits; edit the main engine.",
-                    reasons.join("; ")
-                ),
-            )
+    let reasons = |reasons: &[NotReady]| {
+        let reasons: Vec<String> = reasons.iter().map(not_ready_text).collect();
+        reasons.join("; ")
+    };
+    let mut action = None;
+    let message = match (report.state, report.side, report.peer.as_deref()) {
+        (RedundancyState::Following, ..) if report.not_ready.is_empty() => {
+            "Following the engine in control, ready. It accepts no edits; edit the engine in \
+             control."
+                .to_owned()
         }
-        RedundancyState::InControl => (
-            NoticeLevel::Warn,
-            "The backup engine is in control after a takeover.".to_owned(),
+        (RedundancyState::Following, ..) => format!(
+            "Following the engine in control, not ready: {}. It accepts no edits; edit the \
+             engine in control.",
+            reasons(&report.not_ready)
+        ),
+        (RedundancyState::InControl, ProtectSide::Main, Some([])) => return None,
+        (RedundancyState::InControl, ProtectSide::Main, None) => {
+            "No protection: the backup engine does not follow this engine.".to_owned()
+        }
+        (RedundancyState::InControl, ProtectSide::Main, Some(peer)) => {
+            format!("The backup engine is not ready: {}.", reasons(peer))
+        }
+        (RedundancyState::InControl, ProtectSide::Backup, Some([])) => {
+            action = Some(NoticeAction::ReturnToMain);
+            "The backup engine is in control after a takeover. The main follows it and is \
+             ready."
+                .to_owned()
+        }
+        (RedundancyState::InControl, ProtectSide::Backup, None) => {
+            "The backup engine is in control after a takeover. The main does not follow it."
+                .to_owned()
+        }
+        (RedundancyState::InControl, ProtectSide::Backup, Some(peer)) => format!(
+            "The backup engine is in control after a takeover. The main is not ready: {}.",
+            reasons(peer)
         ),
     };
     Some(HostNotice {
-        level,
+        level: NoticeLevel::Warn,
         title: "Redundancy",
         message,
-        action: None,
+        action,
     })
 }
 
-/// Why a backup is not ready, in a few words.
+/// Why an engine that follows is not ready, in a few words.
 fn not_ready_text(reason: &NotReady) -> String {
     match reason {
-        NotReady::Link(reason) => format!("no link to the main engine ({reason})"),
-        NotReady::Syncing => "it waits for the main's show".to_owned(),
-        NotReady::Diverged(reason) => format!("a change of the main did not apply ({reason})"),
+        NotReady::Link(reason) => format!("no link to the other engine ({reason})"),
+        NotReady::Syncing => "it waits for the show of the engine in control".to_owned(),
+        NotReady::Diverged(reason) => format!("a change did not apply ({reason})"),
         NotReady::Inventory => "the engines run different FX or plug-ins".to_owned(),
-        NotReady::Latency { main, backup } => {
-            format!("its latency is {backup} samples, the main's {main}")
+        NotReady::Latency { control, own } => {
+            format!("its latency is {own} samples, the other engine's {control}")
         }
         NotReady::Inputs => "its inputs are not valid".to_owned(),
     }

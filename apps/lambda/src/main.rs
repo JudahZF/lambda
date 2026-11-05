@@ -206,7 +206,8 @@ impl eframe::App for DesktopApp {
             }
             Some(HostAction::Pairing(PairingAction::Dismiss)) => self.pairing = None,
             Some(HostAction::Notice(NoticeAction::RestartEngine)) => self.host.restart(),
-            None => {}
+            // The app sends the return to its engine itself.
+            Some(HostAction::Notice(NoticeAction::ReturnToMain)) | None => {}
         }
         // Both links and pairing prompts are polled, also while the pointer is idle.
         ui.ctx().request_repaint_after(Duration::from_millis(16));

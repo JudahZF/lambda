@@ -363,8 +363,8 @@ mod tests {
         assert_eq!(engine.lead.step(), Step::Ran);
         assert_eq!(marked(&mut app, 12), 0);
 
-        // The role does not let it send: a show that is not admitted, a
-        // retired main, a backup that is not ready.
+        // The role does not let it send: a show that is not admitted, or
+        // an engine that follows and is not ready.
         send.store(false, Relaxed);
         assert_eq!(engine.lead.step(), Step::Ran);
         assert_eq!(marked(&mut app, 12), 1);

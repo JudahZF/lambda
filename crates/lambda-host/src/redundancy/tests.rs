@@ -1,12 +1,13 @@
-//! Role tests: a main and a backup engine in one process, without a clock,
-//! with an in-process link and a fake source of `ProtectSwitch` commands.
+//! Role tests: the two engines of a protected group in one process,
+//! without a clock, with in-process links, a fake Tunnel master and a test
+//! clock. Each node answers the other's link as the host does.
 
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use lambda_engine::control::{ClientId, Origin, Outgoing};
 use lambda_engine::cost::{BudgetPercent, CostModel, Policy, WorkerChoice};
@@ -14,12 +15,15 @@ use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
 use lambda_engine::{DEFAULT_HISTORY, EngineConfig, EngineControl};
 use lambda_model::{ClockSource, Edit, SampleRate, Show, ShowId};
 use lambda_protocol::{
-    ClientMessage, EngineId, EngineMessage, NotReady, RedundancyState, Request, Response,
-    ShowRequest, StateMode, Subscribe, Transaction,
+    ClientMessage, ClockReport, EngineId, EngineMessage, Failure, HostReport, InputReport,
+    NotReady, RedundancyState, Request, Response, ShowRequest, StateMode, Subscribe, Transaction,
 };
 
-use super::{Health, LinkState, MainLink, Redundancy, Role};
-use crate::tunnel::protect::{ProtectSwitch, Side, SwitchEvents};
+use RedundancyState::{Following, InControl};
+
+use super::{CLAIM_RETRY, CLAIM_TIMEOUT, Health, LinkState, Master, PeerLink, Redundancy, Role};
+use crate::paths::{DataDir, Paths};
+use crate::tunnel::protect::{ProtectSelect, ProtectSwitch, SelectError, Side, SwitchEvents};
 
 const GROUP: NonZeroU16 = NonZeroU16::new(7).unwrap();
 
@@ -29,10 +33,10 @@ const HEALTHY: Health = Health {
     admitted: true,
 };
 
-/// The backup's client ID at the main.
-const BACKUP: ClientId = ClientId(1);
+/// The other engine's client ID at each node.
+const PEER: ClientId = ClientId(1);
 
-/// An operator's client at the main.
+/// An operator's client at each node.
 const OPERATOR: ClientId = ClientId(2);
 
 fn engine(frames: u16) -> EngineControl {
@@ -70,24 +74,65 @@ fn engine(frames: u16) -> EngineControl {
     .control
 }
 
-/// The main engine and its end of the backup's link.
-struct Main {
+/// `ProtectSwitch` commands that the test gives.
+#[derive(Clone, Default)]
+struct Switches(Arc<Mutex<VecDeque<ProtectSwitch>>>);
+
+impl SwitchEvents for Switches {
+    fn next_switch(&mut self) -> Option<ProtectSwitch> {
+        self.0.lock().unwrap().pop_front()
+    }
+}
+
+/// The `ProtectSelect` commands that the engine sent.
+#[derive(Clone, Default)]
+struct Selects(Arc<Mutex<Vec<(NonZeroU16, Side)>>>);
+
+impl ProtectSelect for Selects {
+    fn select(&mut self, group: NonZeroU16, side: Side) -> Result<(), SelectError> {
+        self.0.lock().unwrap().push((group, side));
+        Ok(())
+    }
+}
+
+/// One engine with its role, and its end of the other engine's link.
+struct Node {
     control: EngineControl,
-    /// Messages for the backup, in order.
-    queue: VecDeque<EngineMessage>,
+    role: Redundancy,
+    health: Health,
+    now: Instant,
+    send: Arc<AtomicBool>,
+    switches: Switches,
+    selects: Selects,
+    /// The link from the other engine to this one.
     up: bool,
     session: u64,
-    /// While true, the backup receives nothing.
+    /// Messages for the other engine, in order.
+    queue: VecDeque<EngineMessage>,
+    /// While true, the other engine receives nothing.
     held: bool,
-    /// Drops the next delta to the backup, as a lost message would.
+    /// Drops the next delta to the other engine, as a lost message would.
     drop_delta: bool,
     snapshots: usize,
 }
 
-impl Main {
+impl Node {
+    fn host_report(&self) -> HostReport {
+        HostReport {
+            clock: ClockReport::Running,
+            fault: None,
+            unadmitted: Vec::new(),
+            midi: InputReport::Off,
+            osc: InputReport::Off,
+            aes67: None,
+            racks: Vec::new(),
+            redundancy: self.role.report(),
+        }
+    }
+
     fn deliver(&mut self, out: Vec<Outgoing>) {
         for outgoing in out {
-            if outgoing.to != BACKUP || !self.up {
+            if outgoing.to != PEER || !self.up {
                 continue;
             }
             if matches!(outgoing.message, EngineMessage::Delta(_)) && self.drop_delta {
@@ -98,107 +143,153 @@ impl Main {
         }
     }
 
-    /// An operator edits the main's show.
-    fn rename(&mut self, name: &str) {
+    /// One control pass, as the host runs it: the role, then the host
+    /// report if it changed.
+    fn poll(&mut self) {
+        let mut out = Vec::new();
+        let health = self.health;
+        let control = health.running.then_some(&mut self.control);
+        let changed = self.role.poll(control, health, self.now, &mut out);
+        self.deliver(out);
+        if changed && self.up {
+            let report = self.host_report();
+            self.queue.push_back(EngineMessage::Host(Box::new(report)));
+        }
+    }
+
+    /// The host's answer to a request of `from`.
+    fn handle(&mut self, from: ClientId, request: Request, out: &mut Vec<Outgoing>) -> Response {
+        self.role
+            .answer(from, &request, &self.control, self.now)
+            .or_else(|| {
+                self.role
+                    .refuses(&request)
+                    .then_some(Response::Failed(Failure::NotInControl))
+            })
+            .unwrap_or_else(|| {
+                self.control
+                    .handle(Origin::Client(from), request, self.now, out)
+            })
+    }
+
+    /// A message from the other engine on its link.
+    fn serve(&mut self, message: ClientMessage) {
+        match message {
+            ClientMessage::Hello(hello) => {
+                let hello = self.control.accept_hello(hello, true).unwrap();
+                let capabilities = self.control.capabilities();
+                let report = self.host_report();
+                self.queue.push_back(EngineMessage::Hello(hello));
+                self.queue
+                    .push_back(EngineMessage::Capabilities(Box::new(capabilities)));
+                self.queue.push_back(EngineMessage::Host(Box::new(report)));
+            }
+            ClientMessage::Request(id, request) => {
+                if matches!(request, Request::Subscribe(_)) {
+                    self.snapshots += 1;
+                }
+                let mut out = Vec::new();
+                let response = self.handle(PEER, request, &mut out);
+                self.queue
+                    .push_back(EngineMessage::Response(id, Box::new(response)));
+                self.deliver(out);
+            }
+        }
+    }
+
+    /// The other engine's session ends.
+    fn close(&mut self) {
+        self.queue.clear();
+        self.session += 1;
+        self.control.disconnect(PEER);
+        self.role.detached(PEER);
+    }
+
+    /// An operator renames the show here.
+    fn rename(&mut self, name: &str) -> Response {
         let mut out = Vec::new();
         let base = self.control.revision();
-        let response = self.control.handle(
-            Origin::Client(OPERATOR),
+        let response = self.handle(
+            OPERATOR,
             Request::Transaction(Transaction {
                 base,
                 edits: vec![Edit::RenameShow(name.into())],
             }),
-            Instant::now(),
             &mut out,
         );
-        assert!(matches!(response, Response::Accepted(_)), "{response:?}");
         self.deliver(out);
+        response
     }
 
-    /// The link drops: the main forgets the backup's session.
-    fn cut(&mut self) {
-        self.up = false;
-        self.queue.clear();
-        self.control.disconnect(BACKUP);
+    fn hand_over(&mut self) -> Response {
+        self.handle(OPERATOR, Request::HandOver, &mut Vec::new())
     }
 
-    fn restore(&mut self) {
-        self.up = true;
-        self.session += 1;
+    fn state(&self) -> RedundancyState {
+        let report = self.role.report().unwrap();
+        assert_eq!(report.group, GROUP);
+        report.state
+    }
+
+    fn not_ready(&self) -> Vec<NotReady> {
+        self.role.report().unwrap().not_ready
+    }
+
+    fn sends(&self) -> bool {
+        self.send.load(Ordering::Acquire)
+    }
+
+    fn name(&self) -> String {
+        self.control.show().name.clone()
     }
 }
 
-type Shared = Arc<Mutex<Main>>;
+type Shared = Arc<Mutex<Node>>;
 
-/// The backup's link: it calls the main's control side at once.
-struct Pipe(Shared);
+/// A link to the node in the slot. It calls that node's host side at
+/// once. The slot fills after both nodes exist.
+struct Pipe(Arc<OnceLock<Shared>>);
 
-impl MainLink for Pipe {
+impl Pipe {
+    fn node(&self) -> Option<MutexGuard<'_, Node>> {
+        self.0.get().map(|node| node.lock().unwrap())
+    }
+}
+
+impl PeerLink for Pipe {
     fn state(&mut self) -> LinkState {
-        let main = self.0.lock().unwrap();
-        if main.up {
-            LinkState::Up {
-                session: main.session,
-            }
-        } else {
-            LinkState::Down("the link is cut".into())
+        match self.node() {
+            Some(node) if node.up => LinkState::Up {
+                session: node.session,
+            },
+            _ => LinkState::Down("the link is cut".into()),
         }
     }
 
     fn send(&mut self, message: ClientMessage) -> bool {
-        let mut main = self.0.lock().unwrap();
-        if !main.up {
-            return false;
-        }
-        match message {
-            ClientMessage::Hello(hello) => {
-                let hello = main.control.accept_hello(hello, true).unwrap();
-                let capabilities = main.control.capabilities();
-                main.queue.push_back(EngineMessage::Hello(hello));
-                main.queue
-                    .push_back(EngineMessage::Capabilities(Box::new(capabilities)));
+        match self.node() {
+            Some(mut node) if node.up => {
+                node.serve(message);
+                true
             }
-            ClientMessage::Request(id, request) => {
-                if matches!(request, Request::Subscribe(_)) {
-                    main.snapshots += 1;
-                }
-                let mut out = Vec::new();
-                let response =
-                    main.control
-                        .handle(Origin::Client(BACKUP), request, Instant::now(), &mut out);
-                main.queue
-                    .push_back(EngineMessage::Response(id, Box::new(response)));
-                main.deliver(out);
-            }
+            _ => false,
         }
-        true
     }
 
     fn recv(&mut self) -> Option<EngineMessage> {
-        let mut main = self.0.lock().unwrap();
-        if main.held {
+        let mut node = self.node()?;
+        if node.held {
             return None;
         }
-        main.queue.pop_front()
+        node.queue.pop_front()
     }
 }
 
-/// `ProtectSwitch` commands that the test gives.
-#[derive(Clone, Default)]
-struct Switches(Arc<Mutex<VecDeque<ProtectSwitch>>>);
-
-impl Switches {
-    fn push(&self, group: NonZeroU16, side: Side) {
-        self.0
-            .lock()
-            .unwrap()
-            .push_back(ProtectSwitch { group, side });
-    }
-}
-
-impl SwitchEvents for Switches {
-    fn next_switch(&mut self) -> Option<ProtectSwitch> {
-        self.0.lock().unwrap().pop_front()
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        if let Some(mut node) = self.node() {
+            node.close();
+        }
     }
 }
 
@@ -208,81 +299,130 @@ fn temp_dir() -> PathBuf {
     dir
 }
 
-/// A main, a backup engine on standby that follows it, and the backup's
-/// role.
+/// A role of `side` with its data directory at `dir` and a link to the
+/// node in `peer`.
+fn node(side: Side, frames: u16, dir: &std::path::Path, peer: &Arc<OnceLock<Shared>>) -> Node {
+    let paths = Paths::open(&DataDir::At(dir.to_owned())).unwrap();
+    let (switches, selects) = (Switches::default(), Selects::default());
+    let send = Arc::new(AtomicBool::new(false));
+    let now = Instant::now();
+    let peer = Arc::clone(peer);
+    let role = Redundancy::with_link(
+        &Role::Protected {
+            group: GROUP,
+            side,
+            peer: Some("peer".into()),
+        },
+        &paths,
+        Master {
+            switches: Box::new(switches.clone()),
+            select: Box::new(selects.clone()),
+        },
+        Arc::clone(&send),
+        Box::new(move || -> Box<dyn PeerLink> { Box::new(Pipe(Arc::clone(&peer))) }),
+        now,
+    );
+    Node {
+        control: engine(frames),
+        role,
+        health: HEALTHY,
+        now,
+        send,
+        switches,
+        selects,
+        up: true,
+        session: 1,
+        queue: VecDeque::new(),
+        held: false,
+        drop_delta: false,
+        snapshots: 0,
+    }
+}
+
+/// The two engines of the group. The main side starts in control.
 struct Pair {
     main: Shared,
-    backup: EngineControl,
-    role: Redundancy,
-    switches: Switches,
-    send: Arc<AtomicBool>,
-    dir: PathBuf,
+    backup: Shared,
+    dirs: [PathBuf; 2],
 }
 
 impl Pair {
     fn new(main_frames: u16, backup_frames: u16) -> Self {
-        let main = Arc::new(Mutex::new(Main {
-            control: engine(main_frames),
-            queue: VecDeque::new(),
-            up: true,
-            session: 1,
-            held: false,
-            drop_delta: false,
-            snapshots: 0,
-        }));
-        let switches = Switches::default();
-        let send = Arc::new(AtomicBool::new(false));
-        let dir = temp_dir();
-        let link_main = Arc::clone(&main);
-        let role = Redundancy::with_link(
-            &Role::Backup {
-                group: GROUP,
-                main: "main".into(),
-            },
-            dir.join("retired"),
-            Box::new(switches.clone()),
-            Arc::clone(&send),
-            Box::new(move || -> Box<dyn MainLink> { Box::new(Pipe(Arc::clone(&link_main))) }),
-            Instant::now(),
-        );
-        Self {
-            main,
-            backup: engine(backup_frames),
-            role,
-            switches,
-            send,
-            dir,
-        }
+        Self::with_dirs([temp_dir(), temp_dir()], main_frames, backup_frames)
     }
 
-    fn poll(&mut self, health: Health) {
-        let mut out = Vec::new();
-        self.role
-            .poll(Some(&mut self.backup), health, Instant::now(), &mut out);
+    /// Engines on the data directories `dirs`: a restart of both.
+    fn with_dirs(dirs: [PathBuf; 2], main_frames: u16, backup_frames: u16) -> Self {
+        let (to_main, to_backup) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
+        let main = Arc::new(Mutex::new(node(
+            Side::Main,
+            main_frames,
+            &dirs[0],
+            &to_backup,
+        )));
+        let backup = Arc::new(Mutex::new(node(
+            Side::Backup,
+            backup_frames,
+            &dirs[1],
+            &to_main,
+        )));
+        assert!(to_main.set(Arc::clone(&main)).is_ok());
+        assert!(to_backup.set(Arc::clone(&backup)).is_ok());
+        Self { main, backup, dirs }
     }
 
-    fn main(&self) -> std::sync::MutexGuard<'_, Main> {
+    fn main(&self) -> MutexGuard<'_, Node> {
         self.main.lock().unwrap()
     }
 
-    fn state(&self) -> (RedundancyState, Vec<NotReady>) {
-        let report = self.role.report().unwrap();
-        assert_eq!(report.group, GROUP);
-        (report.state, report.not_ready)
+    fn backup(&self) -> MutexGuard<'_, Node> {
+        self.backup.lock().unwrap()
     }
 
-    fn sends(&self) -> bool {
-        self.send.load(Ordering::Acquire)
+    /// One control pass of each engine.
+    fn poll(&self) {
+        self.main().poll();
+        self.backup().poll();
+    }
+
+    /// Enough passes for every message to arrive.
+    fn settle(&self) {
+        for _ in 0..4 {
+            self.poll();
+        }
+    }
+
+    fn tick(&self, duration: Duration) {
+        self.main().now += duration;
+        self.backup().now += duration;
+    }
+
+    /// The master switches the group: both engines accept the command.
+    fn switch(&self, side: Side) {
+        for node in [&self.main, &self.backup] {
+            let node = node.lock().unwrap();
+            node.switches
+                .0
+                .lock()
+                .unwrap()
+                .push_back(ProtectSwitch { group: GROUP, side });
+        }
+    }
+
+    fn states(&self) -> (RedundancyState, RedundancyState) {
+        (self.main().state(), self.backup().state())
     }
 
     fn synced(&self) -> bool {
-        self.backup.show() == self.main().control.show()
+        self.main().control.show() == self.backup().control.show()
     }
 }
 
 impl Drop for Pair {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        for dir in &self.dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -295,206 +435,381 @@ fn edit() -> Request {
 
 /// Plan section 08, "Ready means": a full snapshot plus contiguous deltas,
 /// the same inventory and latency, and valid inputs. Only then does the
-/// backup send its protected flows. Edits on the main reach the backup's
-/// own engine.
+/// follower send its protected flows. Edits on the engine in control reach
+/// the follower's own engine.
 #[test]
-fn a_backup_follows_the_main_and_sends_only_while_ready() {
-    let mut pair = Pair::new(12, 12);
-    pair.main().cut();
-    pair.poll(HEALTHY);
+fn a_follower_follows_and_sends_only_while_ready() {
+    let pair = Pair::new(12, 12);
+    pair.main().up = false;
+    pair.settle();
+    assert_eq!(pair.states(), (InControl, Following));
     assert_eq!(
-        pair.state(),
-        (
-            RedundancyState::Standby,
-            vec![NotReady::Link("the link is cut".into())]
-        )
+        pair.backup().not_ready(),
+        vec![NotReady::Link("the link is cut".into())]
     );
-    assert!(!pair.sends());
+    assert!(!pair.backup().sends());
+    assert!(pair.main().sends());
 
-    pair.main().restore();
+    pair.main().up = true;
     pair.main().held = true;
-    pair.main().rename("Before the snapshot");
-    pair.poll(HEALTHY);
-    assert_eq!(pair.state().1, vec![NotReady::Syncing]);
-    assert!(!pair.sends());
+    assert!(matches!(
+        pair.main().rename("Before the snapshot"),
+        Response::Accepted(_)
+    ));
+    pair.settle();
+    assert_eq!(pair.backup().not_ready(), vec![NotReady::Syncing]);
+    assert!(!pair.backup().sends());
 
     pair.main().held = false;
-    pair.poll(HEALTHY);
-    assert_eq!(pair.state().1, Vec::new());
-    assert!(pair.sends());
-    assert!(pair.synced());
-    assert_eq!(pair.backup.show().name, "Before the snapshot");
+    pair.settle();
+    assert_eq!(pair.backup().not_ready(), Vec::new());
+    assert!(pair.backup().sends());
+    assert_eq!(pair.backup().name(), "Before the snapshot");
+    assert_eq!(
+        pair.main().role.report().unwrap().peer,
+        Some(Vec::new()),
+        "the engine in control sees that its follower is ready"
+    );
 
     pair.main().rename("After the snapshot");
-    pair.poll(HEALTHY);
+    pair.settle();
     assert!(pair.synced());
     assert_eq!(
         pair.main().snapshots,
         1,
         "contiguous deltas need no snapshot"
     );
-    assert!(pair.sends());
+    assert!(pair.backup().sends());
 
-    // The backup's own clock and show are part of ready.
-    let no_clock = Health {
-        clock: false,
-        ..HEALTHY
-    };
-    pair.poll(no_clock);
-    assert_eq!(pair.state().1, vec![NotReady::Inputs]);
-    assert!(!pair.sends());
+    // The follower's own clock and show are part of ready.
+    pair.backup().health.clock = false;
+    pair.settle();
+    assert_eq!(pair.backup().not_ready(), vec![NotReady::Inputs]);
+    assert!(!pair.backup().sends());
+    assert_eq!(
+        pair.main().role.report().unwrap().peer,
+        Some(vec![NotReady::Inputs])
+    );
 }
 
-/// A backup whose declared latency differs from the main's is not ready:
-/// a receiver's cut would move the audio in time.
+/// A follower whose declared latency differs is not ready: a receiver's
+/// cut would move the audio in time.
 #[test]
-fn a_backup_with_another_latency_is_not_ready() {
-    let mut pair = Pair::new(12, 24);
-    pair.poll(HEALTHY);
+fn a_follower_with_another_latency_is_not_ready() {
+    let pair = Pair::new(12, 24);
+    pair.settle();
     assert!(pair.synced());
-    let main = pair.main().control.latency();
-    let backup = pair.backup.latency();
-    assert_eq!(pair.state().1, vec![NotReady::Latency { main, backup }]);
-    assert!(!pair.sends());
+    let control = pair.main().control.latency();
+    let own = pair.backup().control.latency();
+    assert_eq!(
+        pair.backup().not_ready(),
+        vec![NotReady::Latency { control, own }]
+    );
+    assert!(!pair.backup().sends());
 }
 
 /// A gap in the deltas and a new link each take a new snapshot, so the
-/// backup never applies a delta to the wrong show.
+/// follower never applies a delta to the wrong show.
 #[test]
 fn a_gap_or_a_reconnect_takes_a_new_snapshot() {
-    let mut pair = Pair::new(12, 12);
-    pair.poll(HEALTHY);
+    let pair = Pair::new(12, 12);
+    pair.settle();
     assert_eq!(pair.main().snapshots, 1);
 
     pair.main().drop_delta = true;
     pair.main().rename("Lost");
-    pair.poll(HEALTHY);
-    assert_eq!(pair.backup.show().name, "Show", "a lost delta is not seen");
+    pair.settle();
+    assert_eq!(pair.backup().name(), "Show", "a lost delta is not seen");
     pair.main().rename("After the gap");
-    pair.poll(HEALTHY);
+    pair.settle();
     assert_eq!(
         pair.main().snapshots,
         2,
         "the revision jump asks for a snapshot"
     );
     assert!(pair.synced());
-    assert!(pair.sends());
 
-    pair.main().cut();
-    pair.poll(HEALTHY);
-    assert!(!pair.sends());
+    {
+        let mut main = pair.main();
+        main.up = false;
+        main.close();
+    }
+    pair.settle();
+    assert!(!pair.backup().sends());
     pair.main().rename("While cut");
-    pair.main().restore();
-    pair.poll(HEALTHY);
+    pair.main().up = true;
+    pair.settle();
     assert_eq!(pair.main().snapshots, 3, "a new link asks for a snapshot");
     assert!(pair.synced());
-    assert!(pair.sends());
+    assert!(pair.backup().sends());
 }
 
-/// Plan section 08, "Edits": a backup accepts edits only after the master
-/// confirms the takeover. Loss of the link to the main alone is not a
-/// takeover. An operator's return to the main puts it on standby again.
+/// Plan section 08, "Edits": the backup accepts edits only after the
+/// master switches the group to it. Loss of the link alone is not a
+/// takeover, and a switch of another group does nothing. With no link,
+/// the backup side takes control at once: receivers stay on it.
 #[test]
-fn edits_wait_for_the_takeover_and_link_loss_is_not_one() {
-    let mut pair = Pair::new(12, 12);
-    pair.poll(HEALTHY);
+fn edits_wait_for_the_switch_and_link_loss_is_not_one() {
+    let pair = Pair::new(12, 12);
+    pair.settle();
     let subscribe = Request::Subscribe(Subscribe {
         state: StateMode::Snapshot,
         meters: Vec::new(),
         telemetry: false,
         midi: false,
     });
-    assert!(pair.role.refuses(&edit()));
-    assert!(
-        pair.role
-            .refuses(&Request::Show(ShowRequest::Load(ShowId::generate())))
-    );
-    assert!(!pair.role.refuses(&subscribe), "clients can still watch");
-    assert!(!pair.role.refuses(&Request::Show(ShowRequest::List)));
+    {
+        let backup = pair.backup();
+        assert!(backup.role.refuses(&edit()));
+        assert!(
+            backup
+                .role
+                .refuses(&Request::Show(ShowRequest::Load(ShowId::generate())))
+        );
+        assert!(!backup.role.refuses(&subscribe), "clients can still watch");
+        assert!(!backup.role.refuses(&Request::Show(ShowRequest::List)));
+    }
 
     // The main dies: the link goes down, and nothing else happens.
-    pair.main().cut();
+    pair.main().up = false;
+    pair.main().health.running = false;
     for _ in 0..3 {
-        pair.poll(HEALTHY);
+        pair.backup().poll();
     }
-    assert_eq!(pair.state().0, RedundancyState::Standby);
-    assert!(pair.role.refuses(&edit()));
+    assert_eq!(pair.backup().state(), Following);
+    assert!(pair.backup().role.refuses(&edit()));
 
-    pair.switches
-        .push(NonZeroU16::new(8).unwrap(), Side::Backup);
-    pair.poll(HEALTHY);
-    assert_eq!(pair.state().0, RedundancyState::Standby, "another group");
+    pair.backup()
+        .switches
+        .0
+        .lock()
+        .unwrap()
+        .push_back(ProtectSwitch {
+            group: NonZeroU16::new(8).unwrap(),
+            side: Side::Backup,
+        });
+    pair.backup().poll();
+    assert_eq!(pair.backup().state(), Following, "another group");
 
-    pair.switches.push(GROUP, Side::Backup);
-    pair.poll(HEALTHY);
-    assert_eq!(pair.state(), (RedundancyState::InControl, Vec::new()));
-    assert!(!pair.role.refuses(&edit()));
-    assert!(pair.sends(), "in control, it sends while it renders");
-
-    pair.main().restore();
-    pair.switches.push(GROUP, Side::Main);
-    pair.poll(HEALTHY);
-    assert_eq!(pair.state().0, RedundancyState::Standby);
-    assert!(pair.role.refuses(&edit()));
-    assert!(pair.synced(), "back on standby, it follows the main again");
+    pair.backup()
+        .switches
+        .0
+        .lock()
+        .unwrap()
+        .push_back(ProtectSwitch {
+            group: GROUP,
+            side: Side::Backup,
+        });
+    pair.backup().poll();
+    assert_eq!(pair.backup().state(), InControl);
+    assert!(!pair.backup().role.refuses(&edit()));
+    assert!(
+        pair.backup().sends(),
+        "in control, it sends while it renders"
+    );
 }
 
-/// Plan section 08: after a takeover the old main sends no protected flow
-/// and accepts no edit until an operator adds it again, also after its own
-/// restart. A return of the receivers to the main does not add it.
+/// Decision of 5 November 2026: after a takeover the old main follows the
+/// engine in control with no operator command. It takes the takeover's
+/// last edit, accepts no edit, and sends only while it is ready.
 #[test]
-fn a_retired_main_stays_out_until_an_operator_adds_it() {
-    let dir = temp_dir();
-    let marker = dir.join("retired");
-    let switches = Switches::default();
-    let send = Arc::new(AtomicBool::new(false));
-    let main = |switches: &Switches| {
-        Redundancy::with_link(
-            &Role::Main { group: GROUP },
-            marker.clone(),
-            Box::new(switches.clone()),
-            Arc::clone(&send),
-            Box::new(|| unreachable!("a main has no main")),
-            Instant::now(),
-        )
-    };
-    let mut control = engine(12);
-    let mut poll = |role: &mut Redundancy, health| {
-        role.poll(Some(&mut control), health, Instant::now(), &mut Vec::new());
-    };
-    let mut role = main(&switches);
-    poll(&mut role, HEALTHY);
-    assert_eq!(role.report().unwrap().state, RedundancyState::Main);
-    assert!(send.load(Ordering::Acquire));
-    assert!(!role.refuses(&edit()));
-    let unadmitted = Health {
-        admitted: false,
-        ..HEALTHY
-    };
-    poll(&mut role, unadmitted);
-    assert!(!send.load(Ordering::Acquire), "a show that is not admitted");
+fn the_old_main_follows_after_a_takeover_with_no_command() {
+    let pair = Pair::new(12, 12);
+    pair.settle();
+    pair.main().rename("Before the fault");
+    pair.settle();
 
-    switches.push(GROUP, Side::Backup);
-    poll(&mut role, HEALTHY);
-    assert_eq!(role.report().unwrap().state, RedundancyState::Retired);
-    assert!(!send.load(Ordering::Acquire));
-    assert!(role.refuses(&edit()));
+    // The main's DSP halts: it withholds, receivers cut, and the master
+    // switches the group. The process lives and gets the command.
+    pair.main().health.running = false;
+    pair.switch(Side::Backup);
+    pair.settle();
+    assert_eq!(pair.states(), (Following, InControl));
+    assert_eq!(pair.backup().name(), "Before the fault");
+    assert!(!pair.main().sends());
+    assert_eq!(
+        pair.main().rename("On the old main"),
+        Response::Failed(Failure::NotInControl)
+    );
+    assert_eq!(
+        pair.main().hand_over(),
+        Response::Failed(Failure::NotInControl)
+    );
 
-    // A restart keeps it out.
-    let mut role = main(&switches);
-    poll(&mut role, HEALTHY);
-    assert_eq!(role.report().unwrap().state, RedundancyState::Retired);
-    switches.push(GROUP, Side::Main);
-    poll(&mut role, HEALTHY);
-    role.check();
-    assert_eq!(role.report().unwrap().state, RedundancyState::Retired);
-    assert!(!send.load(Ordering::Acquire));
+    pair.main().health.running = true;
+    assert!(matches!(
+        pair.backup().rename("After the takeover"),
+        Response::Accepted(_)
+    ));
+    pair.settle();
+    assert_eq!(pair.main().name(), "After the takeover");
+    assert_eq!(pair.main().not_ready(), Vec::new());
+    assert!(pair.main().sends(), "the old main protects the backup now");
 
-    // `lambda-engine rejoin` removes the marker.
-    std::fs::remove_file(&marker).unwrap();
-    role.check();
-    poll(&mut role, HEALTHY);
-    assert_eq!(role.report().unwrap().state, RedundancyState::Main);
-    assert!(send.load(Ordering::Acquire));
-    std::fs::remove_dir_all(dir).unwrap();
+    // A restart keeps the roles: each engine recorded the side in control.
+    let dirs = pair.dirs.clone();
+    std::mem::forget(pair);
+    let pair = Pair::with_dirs(dirs, 12, 12);
+    pair.settle();
+    assert_eq!(pair.states(), (Following, InControl));
+}
+
+/// Decision of 5 November 2026: a return to the main side loses no edit.
+/// The operator's hand-over is refused while the other engine is not
+/// ready, and the engine in control asks the master only once it is.
+#[test]
+fn a_hand_over_waits_until_the_other_engine_is_ready() {
+    let pair = Pair::new(12, 12);
+    pair.settle();
+    pair.switch(Side::Backup);
+    pair.settle();
+    assert_eq!(pair.states(), (Following, InControl));
+
+    pair.main().health.clock = false;
+    pair.settle();
+    assert_eq!(
+        pair.backup().hand_over(),
+        Response::PeerNotReady(vec![NotReady::Inputs])
+    );
+    {
+        let mut main = pair.main();
+        main.health.clock = true;
+        main.up = false;
+        main.close();
+    }
+    pair.backup().up = false;
+    pair.backup().close();
+    pair.settle();
+    assert_eq!(
+        pair.backup().hand_over(),
+        Response::PeerNotReady(Vec::new()),
+        "no status: the main does not follow"
+    );
+    assert!(pair.backup().selects.0.lock().unwrap().is_empty());
+
+    pair.main().up = true;
+    pair.backup().up = true;
+    pair.backup().rename("Before the return");
+    pair.settle();
+    assert_eq!(pair.backup().hand_over(), Response::Done);
+    assert_eq!(
+        *pair.backup().selects.0.lock().unwrap(),
+        vec![(GROUP, Side::Main)]
+    );
+
+    // The master answers with the switch to the main.
+    pair.switch(Side::Main);
+    pair.settle();
+    assert_eq!(pair.states(), (InControl, Following));
+    assert_eq!(pair.main().name(), "Before the return");
+    assert!(pair.synced());
+    assert!(pair.backup().sends(), "the backup protects the main again");
+}
+
+/// Decision of 5 November 2026: a switch to the main side while the main
+/// is not ready (a master command from elsewhere) leaves edits with the
+/// engine in control. A main that misses an edit claims in vain until it
+/// has it. A main that is not ready stays out and withholds, so receivers
+/// cut back by themselves (Tunnel AB-27).
+#[test]
+fn an_early_return_leaves_edits_with_the_engine_in_control() {
+    let pair = Pair::new(12, 12);
+    pair.settle();
+    pair.switch(Side::Backup);
+    pair.settle();
+    assert_eq!(pair.states(), (Following, InControl));
+
+    // The main has not received the last edit when the master switches.
+    pair.backup().held = true;
+    pair.backup().rename("First");
+    pair.switch(Side::Main);
+    pair.settle();
+    assert_eq!(pair.states(), (Following, InControl));
+    assert!(matches!(
+        pair.backup().rename("Second"),
+        Response::Accepted(_)
+    ));
+    pair.backup().held = false;
+    pair.tick(CLAIM_RETRY);
+    pair.settle();
+    assert_eq!(pair.states(), (InControl, Following));
+    assert_eq!(pair.main().name(), "Second");
+
+    // Now a main that is not ready: its inputs fail.
+    pair.switch(Side::Backup);
+    pair.settle();
+    assert_eq!(pair.states(), (Following, InControl));
+    pair.main().health.clock = false;
+    pair.settle();
+    pair.switch(Side::Main);
+    for _ in 0..3 {
+        pair.tick(CLAIM_TIMEOUT);
+        pair.settle();
+    }
+    assert_eq!(pair.states(), (Following, InControl));
+    assert!(
+        !pair.main().sends(),
+        "the main withholds, so receivers cut back"
+    );
+    assert!(matches!(
+        pair.backup().rename("Still on the backup"),
+        Response::Accepted(_)
+    ));
+
+    // The receivers cut back and the master follows them. A main that is
+    // ready again protects the backup and does not claim.
+    pair.switch(Side::Backup);
+    pair.settle();
+    pair.main().health.clock = true;
+    pair.tick(CLAIM_RETRY);
+    pair.settle();
+    assert_eq!(pair.states(), (Following, InControl));
+    assert_eq!(pair.main().name(), "Still on the backup");
+    assert!(pair.main().sends());
+}
+
+/// Decision of 5 November 2026: control goes back and forth with the same
+/// rules each time, and no edit is lost, also an edit that has not yet
+/// reached the other engine when the switch comes.
+#[test]
+fn control_goes_back_and_forth_with_no_lost_edit() {
+    let pair = Pair::new(12, 12);
+    pair.settle();
+    let nodes = [&pair.main, &pair.backup];
+    let mut in_control = 0;
+    for round in 0..4 {
+        let (from, to) = (nodes[in_control], nodes[1 - in_control]);
+        let name = format!("Edit {round}");
+        assert!(matches!(
+            from.lock().unwrap().rename(&name),
+            Response::Accepted(_)
+        ));
+        pair.settle();
+        assert_eq!(from.lock().unwrap().hand_over(), Response::Done);
+        let (_, side) = from.lock().unwrap().selects.0.lock().unwrap()[round / 2];
+        // The last edit is still on its way when the master switches.
+        let late = format!("Late edit {round}");
+        from.lock().unwrap().held = true;
+        assert!(matches!(
+            from.lock().unwrap().rename(&late),
+            Response::Accepted(_)
+        ));
+        pair.switch(side);
+        pair.settle();
+        assert_ne!(
+            to.lock().unwrap().state(),
+            InControl,
+            "the last edit is missing"
+        );
+        from.lock().unwrap().held = false;
+        pair.tick(CLAIM_RETRY);
+        pair.settle();
+        pair.tick(CLAIM_RETRY);
+        pair.settle();
+        assert_eq!(to.lock().unwrap().state(), InControl);
+        assert_eq!(from.lock().unwrap().state(), Following);
+        assert_eq!(to.lock().unwrap().name(), late);
+        assert!(pair.synced());
+        in_control = 1 - in_control;
+    }
 }
