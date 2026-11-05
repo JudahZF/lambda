@@ -271,6 +271,7 @@ impl EngineControl {
             Request::Set(sets) => self.sets(sets, now, out),
             Request::Show(request) => self.show_request(from, request, now, out),
             Request::Scene(request) => self.scene_request(request, now, out),
+            Request::Plugin(_) => Response::Failed(Failure::Unsupported),
         }
     }
 

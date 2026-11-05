@@ -369,6 +369,25 @@ pub fn reason_text(reason: &Reason) -> String {
         }
         Limit::Rate => format!("Rate: this engine does not run {needed} Hz"),
         Limit::Aes67 => "AES67: this engine does not run AES67".to_owned(),
+        Limit::Racks => format!("Plug-in racks: needs {needed}, the engine runs {available}"),
+        Limit::RackPlugins => {
+            format!("Plug-ins in one rack: needs {needed}, a rack holds {available}")
+        }
+        Limit::RackBlock => format!(
+            "Plug-in racks: the block is {needed} frames, racks run at most {available}"
+        ),
+        Limit::PluginPlatform => {
+            format!("Plug-in platform: not qualified at {needed}-frame blocks")
+        }
+        Limit::RackWindow => format!(
+            "Plug-in rack time: needs {:.3} ms per block, the rack has {:.3} ms",
+            ms(needed),
+            ms(available)
+        ),
+        Limit::PluginWorkers => {
+            format!("Plug-in workers: needs {needed}, the engine allows {available}")
+        }
+        Limit::PluginCores => "Plug-in cores: no core is set for plug-in workers".to_owned(),
     }
 }
 

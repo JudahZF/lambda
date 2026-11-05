@@ -11,6 +11,10 @@
 //! messages (to a subscriber that asks for MIDI), and connection failures,
 //! limit the FX kinds that it runs, and mark the link as local.
 //!
+//! Plug-in requests answer from a fixed catalogue of two plug-ins
+//! ([`fake_plugins`]), each with three parameters; a state request returns
+//! the state that the show holds.
+//!
 //! It runs AES67 as a PC engine declares it. With the AES67 clock, its
 //! host report carries an AES67 part that it makes itself, as a host does:
 //! the PTP state, three streams that SAP finds, and the state of each show
@@ -28,13 +32,14 @@ use std::rc::Rc;
 use lambda_model::{
     AES67_CHANNELS, BusProfile, Change, ClockSource, DirectTap, Edit, FxKind, InsertCount,
     MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiPattern, ModelError, ObjectRef, PacketTime,
-    PtpDomain, Scene, Show,
+    PluginParamId, PluginPlatform, PluginRef, PtpDomain, Scene, Show,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
     ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EngineHello, EngineId,
     EngineKind, EngineMessage, Failure, FoundStream, FxSupport, HostReport, InputReport, Limit,
-    MeterFrame, PROTOCOL_VERSION, PtpState, Reason, RefClock, Refusal, RefusalReason, Rejected,
+    MeterFrame, PROTOCOL_VERSION, PluginParam, PluginRequest, PtpState, Reason, RefClock, Refusal,
+    RefusalReason, Rejected,
     Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
     StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
 };
@@ -107,6 +112,7 @@ impl FakeLink {
                 midi: InputReport::Running,
                 osc: InputReport::Off,
                 aes67: None,
+                racks: Vec::new(),
             },
             fx: FxKind::ALL.to_vec(),
             local: false,
@@ -401,6 +407,7 @@ impl FakeEngine {
             },
             Request::Scene(scene) => self.scene(scene),
             Request::Show(show) => self.show_request(&show),
+            Request::Plugin(plugin) => self.plugin_request(plugin),
         };
         // The response goes before the deltas that the request committed.
         self.outbox
@@ -569,6 +576,31 @@ impl FakeEngine {
     }
 
     /// Runs a show request on the library in memory.
+    fn plugin_request(&self, request: PluginRequest) -> Response {
+        let plugin_of = |fx| {
+            let instance = self.show.fx(fx).ok()?;
+            instance.plugin.as_deref()
+        };
+        match request {
+            PluginRequest::Catalog => {
+                Response::Plugins(fake_plugins().into_iter().map(|(p, _)| p).collect())
+            }
+            PluginRequest::Params(fx) => {
+                let params = plugin_of(fx).and_then(|data| {
+                    let (_, params) = fake_plugins()
+                        .into_iter()
+                        .find(|(plugin, _)| plugin.class_id == data.plugin.class_id)?;
+                    Some(params)
+                });
+                params.map_or(Response::Failed(Failure::Unsupported), Response::PluginParams)
+            }
+            PluginRequest::State(fx) => plugin_of(fx).map_or(
+                Response::Failed(Failure::Unsupported),
+                |data| Response::PluginState(data.state.clone()),
+            ),
+        }
+    }
+
     fn show_request(&mut self, request: &ShowRequest) -> Response {
         match request {
             ShowRequest::List => Response::ShowList(
@@ -674,4 +706,59 @@ fn added(before: &Show, after: &Show) -> Vec<ObjectRef> {
         .filter(|fx| before.fx(fx.id).is_err())
         .map(|fx| ObjectRef::Fx(fx.id));
     channels.chain(buses).chain(fx).collect()
+}
+
+/// The fake's plug-in catalogue: a native compressor and a Windows
+/// reverb, each with a gain, a mix and a two-step mode parameter.
+pub fn fake_plugins() -> Vec<(PluginRef, Vec<PluginParam>)> {
+    let params = |first: &str| {
+        vec![
+            PluginParam {
+                id: PluginParamId(1),
+                name: first.to_owned(),
+                unit: "dB".to_owned(),
+                default: 0.5,
+                steps: 0,
+                read_only: false,
+            },
+            PluginParam {
+                id: PluginParamId(2),
+                name: "Mix".to_owned(),
+                unit: "%".to_owned(),
+                default: 1.0,
+                steps: 0,
+                read_only: false,
+            },
+            PluginParam {
+                id: PluginParamId(3),
+                name: "Mode".to_owned(),
+                unit: String::new(),
+                default: 0.0,
+                steps: 1,
+                read_only: false,
+            },
+        ]
+    };
+    vec![
+        (
+            PluginRef {
+                class_id: "F00DC0DE000000000000000000000001".to_owned(),
+                name: "Glue Compressor".to_owned(),
+                vendor: "Fake Audio".to_owned(),
+                version: "2.1.0".to_owned(),
+                platform: PluginPlatform::Native,
+            },
+            params("Threshold"),
+        ),
+        (
+            PluginRef {
+                class_id: "F00DC0DE000000000000000000000002".to_owned(),
+                name: "Hall Reverb".to_owned(),
+                vendor: "Old Windows Audio".to_owned(),
+                version: "1.0.4".to_owned(),
+                platform: PluginPlatform::Windows,
+            },
+            params("Size"),
+        ),
+    ]
 }

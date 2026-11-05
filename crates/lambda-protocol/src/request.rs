@@ -4,7 +4,7 @@ use lambda_model::{Edit, ParamSet, Ramp, RecallScope, SceneId, ShowId, StripRef}
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::{Decode, Encode};
 
-use crate::{Revision, RunId};
+use crate::{PluginRequest, Revision, RunId};
 
 /// A request ID, chosen by the client. The response echoes it. CDDL
 /// `request-id`.
@@ -202,4 +202,8 @@ pub enum Request {
     /// A scene request.
     #[n(4)]
     Scene(#[n(0)] SceneRequest),
+    /// A plug-in request: the catalogue, a parameter list or a state.
+    /// Plug-in parameter values change with [`Request::Set`].
+    #[n(5)]
+    Plugin(#[n(0)] PluginRequest),
 }

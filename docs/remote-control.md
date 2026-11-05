@@ -230,6 +230,13 @@ host (architecture section 8.4):
   grandmaster, the streams that SAP announces (a client patches a receive
   by session name), and the state of each show stream. The host does not
   fill it yet (AES67 plan, phase A4).
+- `racks`: one entry per plug-in rack of the running plan, in strip order:
+  its plug-in instances, its state (`Starting`, `Running`, `Recovering`, or
+  `Fallback` with `Miss`, `Worker` or `Latency`), the counts of misses,
+  worker faults, fallbacks and replacements, and the latency that the
+  plug-ins report. `Fallback(Latency)` tells the operator that the plug-ins
+  report more latency than the rack's reserve: raise the reserve with
+  `Edit::SetLatencyReserve` (a recompile) to bring the rack back.
 
 The host sends the report after each hello and capabilities, and again to every
 client with an accepted hello whenever it changes, also while the engine is
@@ -238,6 +245,38 @@ an accepted hello gets the current host report without an engine hello or
 capabilities. The next session sends the full greeting in the normal order.
 A refused hello clears waiting requests and MIDI learn. A remote client cannot
 restart the engine.
+
+### Plug-ins
+
+A `FxKind::Plugin` instance hosts a VST3 plug-in. Its parameters are not in
+the static catalogue: the engine gives them.
+
+- `Request::Plugin(PluginRequest::Catalog)` answers `Response::Plugins` with
+  the plug-ins that the engine can load (class ID, name, vendor, version,
+  native or Windows). Create an instance with `Edit::CreateFx` and
+  `FxInstance::plugin`.
+- `Request::Plugin(PluginRequest::Params(fx))` answers
+  `Response::PluginParams` with the parameter list of that instance's
+  plug-in: VST3 parameter ID, name, unit, normalized default, steps and
+  read-only flag.
+- Change a value with `Request::Set` and `ParamRef::Plugin(fx, id)`. Values
+  are normalized, 0 to 1. The show keeps every value that a client sets;
+  scenes and MIDI bindings use them like other FX parameters.
+- `Request::Plugin(PluginRequest::State(fx))` saves the plug-in's current
+  state blob into the show (as a committed `Edit::SetPluginState` delta when
+  it changed) and answers `Response::PluginState`. `Edit::SetPluginState`
+  loads a state, for example a preset. A state blob is at most 256 KiB.
+- An engine that does not run plug-ins answers an empty catalogue and
+  `Failed(Unsupported)` for parameters; it keeps plug-in instances as
+  placeholders that pass audio through.
+
+A show that cannot run its racks is not admitted; `Rejected` or the host
+report's `unadmitted` gives the reason: `Racks` (more than 64),
+`RackPlugins` (more than 8 in one rack), `RackBlock` (block over 256
+frames), `PluginPlatform` (the platform is not qualified at this block
+size), `RackWindow` (too little worker time in the block), `PluginWorkers`
+(more worker processes than the cap) or `PluginCores` (no plug-in core
+set).
 
 ### MIDI learn
 

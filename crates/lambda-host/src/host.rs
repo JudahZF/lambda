@@ -239,6 +239,7 @@ impl HostStatus {
             midi: self.midi.report(),
             osc: self.osc.report(),
             aes67: self.aes67.clone(),
+            racks: Vec::new(),
         }
     }
 }
@@ -2036,6 +2037,7 @@ mod tests {
             midi: InputReport::Off,
             osc: InputReport::Off,
             aes67: None,
+            racks: Vec::new(),
         };
         let mut clients = Clients {
             inbox,
@@ -2119,6 +2121,7 @@ mod tests {
             midi: InputReport::Off,
             osc: InputReport::Off,
             aes67: None,
+            racks: Vec::new(),
         };
         let mut clients = Clients {
             inbox,

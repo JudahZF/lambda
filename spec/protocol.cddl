@@ -127,6 +127,7 @@ request = [0, subscribe]
         / [2, [* param-set]]                  ; Request::Set; all or none
         / [3, show-request]
         / [4, scene-request]
+        / [5, plugin-request]
 
 state-mode = [0]                              ; Off
            / [1]                              ; Snapshot
@@ -156,6 +157,10 @@ show-request = [0]                            ; List
              / [3, chunk]                     ; Upload
              / [4, show-id, u64]              ; Download: show, offset
 
+plugin-request = [0]                          ; Catalog: answer Plugins
+               / [1, fx-id]                   ; Params of a plug-in instance: answer PluginParams
+               / [2, fx-id]                   ; State: saves it in the show, answer PluginState
+
 scene-request = [0, scene-id, u16, tstr, ramp, recall-scope]   ; Store
               / [1, scene-id]                                  ; Update
               / [2, scene-id]                                  ; Recall
@@ -174,6 +179,9 @@ response = [0]                                ; Done
          / [7, [* show-entry]]                ; ShowList
          / [8, chunk]                         ; ShowChunk
          / [9, failure]                       ; Failed
+         / [10, [* plugin-ref]]               ; Plugins: the catalogue
+         / [11, [* plugin-param]]             ; PluginParams
+         / [12, bstr .size (0..262144)]       ; PluginState
 
 accepted = {
   0 => revision,
@@ -181,9 +189,16 @@ accepted = {
   2 => u32,                                   ; engine latency, samples
 }
 
+; aes67: AES67 clock on an engine without AES67; needed 1, available 0.
+; racks: rack count, at most 64. rack-plugins: plug-ins in one rack, at most 8.
+; rack-block: block frames, at most 256 with racks. plugin-platform: needed
+; the block size, available 0. rack-window: ns, needed (segments - 1) x hop
+; margin + floor. plugin-workers: worker processes (segments) against the cap.
+; plugin-cores: racks with no plug-in core set; needed 1, available 0.
 limit = &( dsp-budget: 0, io-channels: 1, inserts: 2, bus-inputs: 3,
-           rate: 4, aes67: 5 )                ; aes67: AES67 clock on an engine
-                                              ; without AES67; needed 1, available 0
+           rate: 4, aes67: 5, racks: 6, rack-plugins: 7, rack-block: 8,
+           plugin-platform: 9, rack-window: 10, plugin-workers: 11,
+           plugin-cores: 12 )
 
 reason = {
   0 => limit,
@@ -205,6 +220,15 @@ subscribed = {
 show-entry = {
   0 => show-id,
   1 => tstr,
+}
+
+plugin-param = {
+  0 => plugin-param-id,
+  1 => tstr,                                  ; name
+  2 => tstr,                                  ; unit label, may be empty
+  3 => f32,                                   ; default, normalized 0..1
+  4 => u32,                                   ; steps; 0: continuous
+  5 => bool,                                  ; read only
 }
 
 failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4 )
@@ -269,6 +293,27 @@ host-report = {
   3 => input-report,                          ; MIDI
   4 => input-report,                          ; OSC
   ? 5 => aes67-report,                        ; absent while the show clock is not AES67
+  6 => [* rack-report],                       ; racks of the running plan, in strip order
+}
+
+rack-fault = &( miss: 0, worker: 1, latency: 2 )  ; latency: above the rack's reserve
+
+rack-state = [0]                              ; Starting: waits for its first worker
+           / [1]                              ; Running: plays the plug-ins
+           / [2]                              ; Recovering: new worker, < 3 valid blocks
+           / [3, rack-fault]                  ; Fallback
+
+; A rack is a contiguous run of plug-in inserts on one strip. Counters run
+; from the rack's start. A rack in fallback plays dry audio delayed to its
+; declared latency, or silence when that is above the dry-delay capacity.
+rack-report = {
+  0 => [+ fx-id],                             ; plug-ins in signal order
+  1 => rack-state,
+  2 => u64,                                   ; misses
+  3 => u64,                                   ; worker faults
+  4 => u64,                                   ; fallbacks after it played the plug-ins
+  5 => u64,                                   ; replacements: new workers after a fault
+  6 => u32,                                   ; latency the plug-ins report, frames
 }
 
 clock-report = [0]                            ; Running

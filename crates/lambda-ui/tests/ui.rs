@@ -562,6 +562,7 @@ fn the_host_report_shows_as_notices() {
         midi: InputReport::Failed("no input named \"X-Touch\"".to_owned()),
         osc: InputReport::Off,
         aes67: None,
+        racks: Vec::new(),
     });
     let painted = ui.frames(2);
     assert!(ui.app.shows_local_report());
@@ -599,6 +600,7 @@ fn a_start_fault_says_once_what_did_not_start() {
         midi: InputReport::Off,
         osc: InputReport::Off,
         aes67: None,
+        racks: Vec::new(),
     };
     let notices = lambda_ui::screens::notice::report_notices(&report, 0.0, None, true);
     assert_eq!(
