@@ -373,9 +373,9 @@ pub fn reason_text(reason: &Reason) -> String {
         Limit::RackPlugins => {
             format!("Plug-ins in one rack: needs {needed}, a rack holds {available}")
         }
-        Limit::RackBlock => format!(
-            "Plug-in racks: the block is {needed} frames, racks run at most {available}"
-        ),
+        Limit::RackBlock => {
+            format!("Plug-in racks: the block is {needed} frames, racks run at most {available}")
+        }
         Limit::PluginPlatform => {
             format!("Plug-in platform: not qualified at {needed}-frame blocks")
         }

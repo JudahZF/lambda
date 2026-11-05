@@ -39,9 +39,9 @@ use lambda_protocol::{
     ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EngineHello, EngineId,
     EngineKind, EngineMessage, Failure, FoundStream, FxSupport, HostReport, InputReport, Limit,
     MeterFrame, PROTOCOL_VERSION, PluginParam, PluginRequest, PtpState, Reason, RefClock, Refusal,
-    RefusalReason, Rejected,
-    Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
-    StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
+    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
+    ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport, StreamState, Subscribe,
+    Subscribed, Transaction,
 };
 use uuid::Uuid;
 
@@ -592,12 +592,15 @@ impl FakeEngine {
                         .find(|(plugin, _)| plugin.class_id == data.plugin.class_id)?;
                     Some(params)
                 });
-                params.map_or(Response::Failed(Failure::Unsupported), Response::PluginParams)
+                params.map_or(
+                    Response::Failed(Failure::Unsupported),
+                    Response::PluginParams,
+                )
             }
-            PluginRequest::State(fx) => plugin_of(fx).map_or(
-                Response::Failed(Failure::Unsupported),
-                |data| Response::PluginState(data.state.clone()),
-            ),
+            PluginRequest::State(fx) => plugin_of(fx)
+                .map_or(Response::Failed(Failure::Unsupported), |data| {
+                    Response::PluginState(data.state.clone())
+                }),
         }
     }
 

@@ -28,18 +28,16 @@ use lambda_protocol::{
     Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure,
     FoundStream, FxReduction, FxSupport, HostFault, HostReport, InputReport, Limit, MeterFrame,
     PROTOCOL_VERSION, PluginParam, PluginRequest, ProtocolVersion, PtpState, RackFault, RackReport,
-    RackState, Reason, RefClock, Refusal, RefusalReason,
-    Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest,
-    StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe,
-    Subscribed, Telemetry, Transaction, TunnelCounters,
+    RackState, Reason, RefClock, Refusal, RefusalReason, Rejected, Request, RequestId, Response,
+    Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StreamCounters,
+    StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed, Telemetry,
+    Transaction, TunnelCounters,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
 
 use deterministic::assert_deterministic;
-use example::{
-    COMP, KICK, MAIN, MIX, MULTITRACK, PLUGIN, STAGE, VERSE, VOCAL, VOX, example_show,
-};
+use example::{COMP, KICK, MAIN, MIX, MULTITRACK, PLUGIN, STAGE, VERSE, VOCAL, VOX, example_show};
 
 const SCHEMA: &str = include_str!("../../../spec/protocol.cddl");
 const RUN: RunId = RunId(Uuid::from_u128(0xf));

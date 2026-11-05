@@ -10,9 +10,8 @@ use lambda_model::{
     GroupSet, InputPatch, InsertCount, IoChannel, MidiAction, MidiBinding, MidiChannel, MidiMap,
     MidiMessage, MidiPattern, MulticastGroup, OutputPatch, OutputSource, PacketTime, ParamGroup,
     ParamRef, ParamValues, PluginParamId, PluginPlatform, PluginRef, Ramp, RecallScope,
-    ReceiveDelay, SampleRate, Scene, SceneId, ScopeRule,
-    Show, ShowId, Solo, SourceSide, StreamId, StripRef, StripSet, Tap, TemplateFx, TemplateId, U7,
-    Width,
+    ReceiveDelay, SampleRate, Scene, SceneId, ScopeRule, Show, ShowId, Solo, SourceSide, StreamId,
+    StripRef, StripSet, Tap, TemplateFx, TemplateId, U7, Width,
 };
 use uuid::Uuid;
 

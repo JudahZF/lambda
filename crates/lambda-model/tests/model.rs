@@ -14,11 +14,11 @@ use lambda_model::cbor::{self, CborError};
 use lambda_model::{
     Aes67, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId,
     ChannelParam, ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertCount,
-    InsertSlot, IoChannel, LoadError, MidiAction, ModelError, ObjectRef, OutputPatch, OutputSource,
-    MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES, PacketTime, ParamGroup, ParamId, ParamKind,
-    ParamRef, ParamSet, ParamValue, PluginParamId, PluginRef, Ramp, RecallScope,
-    ReceiveDelay, SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo,
-    SourceSide, StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
+    InsertSlot, IoChannel, LoadError, MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES, MidiAction,
+    ModelError, ObjectRef, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind,
+    ParamRef, ParamSet, ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay,
+    SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo, SourceSide, StreamId,
+    StripRef, StripSet, Tap, TemplateFx, Width, load_show,
 };
 use uuid::Uuid;
 
@@ -789,7 +789,10 @@ fn plugin_values_and_edits_follow_the_model_rules() {
     });
     assert_eq!(
         refused,
-        Err(ModelError::NoSuchParam(ParamRef::Plugin(HPF, PluginParamId(1))))
+        Err(ModelError::NoSuchParam(ParamRef::Plugin(
+            HPF,
+            PluginParamId(1)
+        )))
     );
 
     show.apply(&[
@@ -804,17 +807,22 @@ fn plugin_values_and_edits_follow_the_model_rules() {
     ])
     .unwrap();
     let plugin = show.fx(PLUGIN).unwrap().plugin.as_deref().unwrap();
-    assert_eq!((plugin.state.as_slice(), plugin.reserve), (&[9, 9, 9][..], 128));
+    assert_eq!(
+        (plugin.state.as_slice(), plugin.reserve),
+        (&[9, 9, 9][..], 128)
+    );
     assert_eq!(
         show.apply(&[Edit::SetLatencyReserve { fx: HPF, frames: 1 }]),
         Err(ModelError::PluginData(HPF))
     );
 
     let scene = &show.scenes[0];
-    assert!(scene
-        .values
-        .iter()
-        .any(|setting| setting.target == ParamRef::Plugin(PLUGIN, PluginParamId(7))));
+    assert!(
+        scene
+            .values
+            .iter()
+            .any(|setting| setting.target == ParamRef::Plugin(PLUGIN, PluginParamId(7)))
+    );
     show.apply(&[Edit::RemoveFx(PLUGIN)]).unwrap();
     assert!(scene_targets(&show).all(|target| !matches!(target, ParamRef::Plugin(..))));
     let instance = FxInstance::plugin(FxId::generate(), Width::Mono, PluginRef::default());

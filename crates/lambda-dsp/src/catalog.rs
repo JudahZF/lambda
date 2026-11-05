@@ -147,7 +147,10 @@ mod tests {
     fn wire_codes_are_unique_and_round_trip() {
         assert!(FxKind::KERNELS.iter().all(|kind| kind.has_kernel()));
         assert_eq!(
-            FxKind::ALL.into_iter().filter(|kind| !kind.has_kernel()).collect::<Vec<_>>(),
+            FxKind::ALL
+                .into_iter()
+                .filter(|kind| !kind.has_kernel())
+                .collect::<Vec<_>>(),
             [FxKind::Plugin]
         );
         let codes: HashSet<u16> = FxKind::ALL.into_iter().map(u16::from).collect();
