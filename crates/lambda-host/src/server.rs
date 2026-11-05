@@ -1,6 +1,8 @@
 //! TLS WebSocket control server. Pairing precedes the Lambda hello on `/pair`.
 //! See `docs/remote-control.md` for the wire format and trust rules.
 
+#[cfg(unix)]
+pub mod local;
 pub(crate) mod wire;
 
 use std::fmt;
@@ -171,14 +173,20 @@ pub enum ServerError {
     /// DNS-SD could not start or advertise.
     #[error("mDNS failed: {0}")]
     Discovery(#[from] mdns_sd::Error),
+    /// Another engine listens on the local socket, or the path is not a socket.
+    #[error("{0} is in use: another engine runs with this data directory, or it is not a socket")]
+    LocalSocketInUse(PathBuf),
 }
 
+#[derive(Clone, Copy)]
 struct Challenge {
     code: PairingCode,
     expires: Instant,
 }
 
 struct PairingState {
+    /// Remote requests may make a code. When false, only a code that the
+    /// local socket opened can pair.
     enabled: bool,
     failures: u8,
     challenge: Option<Challenge>,
@@ -190,20 +198,13 @@ struct PairingState {
 impl PairingState {
     fn request(&mut self, client_name: String) -> Result<bool, ServerError> {
         let now = Instant::now();
-        if !self.enabled || self.failures >= MAX_PAIRING_ATTEMPTS {
+        let live = self
+            .challenge
+            .is_some_and(|challenge| challenge.expires > now);
+        if self.failures >= MAX_PAIRING_ATTEMPTS || !(self.enabled || live) {
             return Ok(false);
         }
-        if self
-            .challenge
-            .as_ref()
-            .is_none_or(|challenge| challenge.expires <= now)
-        {
-            self.challenge = Some(Challenge {
-                code: PairingCode::generate()?,
-                expires: now + PAIRING_LIFETIME,
-            });
-        }
-        let challenge = self.challenge.as_ref().ok_or(ServerError::WorkerFailed)?;
+        let challenge = self.live_challenge(now)?;
         let _ = self.prompts.try_send(PairingPrompt {
             client_name,
             code: challenge.code,
@@ -212,8 +213,30 @@ impl PairingState {
         Ok(true)
     }
 
+    /// Opens pairing for a local operator, also when `enabled` is false.
+    /// `None` while pairing is locked.
+    fn open(&mut self) -> Result<Option<Challenge>, ServerError> {
+        if self.failures >= MAX_PAIRING_ATTEMPTS {
+            return Ok(None);
+        }
+        self.live_challenge(Instant::now()).map(Some)
+    }
+
+    /// The live challenge, or a new one if there is none.
+    fn live_challenge(&mut self, now: Instant) -> Result<Challenge, ServerError> {
+        let challenge = match self.challenge {
+            Some(challenge) if challenge.expires > now => challenge,
+            _ => Challenge {
+                code: PairingCode::generate()?,
+                expires: now + PAIRING_LIFETIME,
+            },
+        };
+        Ok(*self.challenge.insert(challenge))
+    }
+
     fn submit(&mut self, input: &str) -> Result<ClientToken, u8> {
-        if !self.enabled || self.failures >= MAX_PAIRING_ATTEMPTS {
+        // `request` checks `enabled` before a client can submit.
+        if self.failures >= MAX_PAIRING_ATTEMPTS {
             return Err(wire::LOCKED);
         }
         let challenge = self.challenge.as_ref().ok_or(wire::EXPIRED)?;
@@ -269,6 +292,10 @@ pub struct Server {
     shutdown: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<Result<(), ServerError>>>,
     advertisement: Option<crate::discovery::Advertisement>,
+    runtime: tokio::runtime::Handle,
+    data_dir: PathBuf,
+    /// The bound local socket, removed at stop.
+    local: Option<PathBuf>,
 }
 
 impl Server {
@@ -347,6 +374,7 @@ impl Server {
             .build()?;
         let (shutdown, stop) = oneshot::channel();
         let state = Arc::clone(&pairing);
+        let handle = runtime.handle().clone();
         let worker = thread::Builder::new()
             .name("lambda-websocket".into())
             .spawn(move || {
@@ -371,7 +399,26 @@ impl Server {
             shutdown: Some(shutdown),
             worker: Some(worker),
             advertisement,
+            runtime: handle,
+            data_dir,
+            local: None,
         })
+    }
+
+    /// Listens on the local socket (`<data>/local.sock`), so that the engine's
+    /// user or root can open pairing with [`local::open_pairing`], also when
+    /// [`ServerConfig::pairing`] is false. It stops with the server.
+    ///
+    /// # Errors
+    /// Another engine listens there, or the socket could not be bound.
+    #[cfg(unix)]
+    pub fn listen_local(&mut self) -> Result<(), ServerError> {
+        let path = self.data_dir.join(local::SOCKET_NAME);
+        let listener = local::bind(&path)?;
+        self.local = Some(path);
+        self.runtime
+            .spawn(local::serve(listener, Arc::clone(&self.pairing)));
+        Ok(())
     }
 
     /// True while the listener thread runs.
@@ -422,10 +469,17 @@ impl Server {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
-        if let Some(worker) = self.worker.take() {
-            worker.join().map_err(|_| ServerError::WorkerFailed)??;
+        let joined = match self.worker.take() {
+            Some(worker) => worker
+                .join()
+                .map_err(|_| ServerError::WorkerFailed)
+                .and_then(|result| result),
+            None => Ok(()),
+        };
+        if let Some(path) = self.local.take() {
+            let _ = std::fs::remove_file(path);
         }
-        Ok(())
+        joined
     }
 }
 
