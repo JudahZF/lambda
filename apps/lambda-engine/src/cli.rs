@@ -19,6 +19,7 @@ Usage:
   lambda-engine pair [--data-dir D]
   lambda-engine pair-peer --code DDDDDD [--data-dir D]
   lambda-engine hand-over [--data-dir D]
+  lambda-engine protect [--peer-endpoint UUID] [--master IPv4:PORT] [--data-dir D]
   lambda-engine calibrate [--data-dir D]
   lambda-engine devices
   lambda-engine midi
@@ -50,6 +51,10 @@ windows or mixed racks at a block size with a window floor in microseconds; the 
 replace the default table (P1 smoke values). serve prints the table in use. Install
 plug-ins from the console or over SSH, into ~/.vst3 of the engine's user or the Wine
 prefix in the data directory, then restart serve. These options are saved too.
+protect sets the group on the Tunnel master once, from either engine, as that engine's
+user: with --peer-endpoint, the other engine's Lambda outputs ID, which protect with
+no options prints on that engine. It keeps the system's other groups. Without --master
+it finds the master by mDNS on the Tunnel interface.
 calibrate replaces the cost table for the configured device and format.
 render writes 32-bit float WAV at the show's rate. It keeps the input duration,
 including the engine's leading latency; it does not drain effect tails.
@@ -62,6 +67,7 @@ pub(crate) enum Command {
     Pair(DataDir),
     PairPeer(DataDir, String),
     HandOver(DataDir),
+    Protect(Protect),
     Calibrate(DataDir),
     Devices,
     Midi,
@@ -82,6 +88,14 @@ pub(crate) struct Serve {
     pub plugin_cores: Option<Vec<usize>>,
     pub plugin_workers: Option<u16>,
     pub qualify: Vec<lambda_host::plugin_settings::QualifiedBlock>,
+}
+
+/// `protect`: without `peer`, print this engine's outputs endpoint.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Protect {
+    pub data: DataDir,
+    pub peer: Option<tunnel_types::EndpointId>,
+    pub master: Option<std::net::SocketAddrV4>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -132,6 +146,33 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
                 data.map_or(DataDir::Default, DataDir::At),
                 code.ok_or("pair-peer needs --code, from lambda-engine pair on the other engine")?,
             ))
+        }
+        Some("protect") => {
+            let (mut data, mut peer, mut master) = (None, None, None);
+            while let Some(flag) = args.pop_front() {
+                let value = value(&mut args, &flag)?;
+                let text = value.to_str().unwrap_or_default();
+                match flag.to_str() {
+                    Some("--data-dir") => unique(&mut data, PathBuf::from(&value), "--data-dir")?,
+                    Some("--peer-endpoint") => {
+                        let id = endpoint_id(text)
+                            .ok_or("--peer-endpoint must be an endpoint ID (a UUID)")?;
+                        unique(&mut peer, id, "--peer-endpoint")?;
+                    }
+                    Some("--master") => {
+                        let address = text.parse().map_err(|_| "--master must be IPv4:PORT")?;
+                        unique(&mut master, address, "--master")?;
+                    }
+                    _ => {
+                        return Err(format!("unknown protect option {}", flag.to_string_lossy()));
+                    }
+                }
+            }
+            Ok(Command::Protect(Protect {
+                data: data.map_or(DataDir::Default, DataDir::At),
+                peer,
+                master,
+            }))
         }
         Some("devices") if args.is_empty() => Ok(Command::Devices),
         Some("midi") if args.is_empty() => Ok(Command::Midi),
@@ -275,6 +316,23 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
     options.data = data.map_or(DataDir::Default, DataDir::At);
     options.role.role()?;
     Ok(options)
+}
+
+/// An endpoint ID from its UUID text: 32 hex digits, hyphens allowed.
+fn endpoint_id(text: &str) -> Option<tunnel_types::EndpointId> {
+    let digits: Vec<u8> = text
+        .chars()
+        .filter(|c| *c != '-')
+        .map(|c| c.to_digit(16).and_then(|d| u8::try_from(d).ok()))
+        .collect::<Option<_>>()?;
+    let bytes: Vec<u8> = digits
+        .chunks(2)
+        .map(|pair| pair[0] << 4 | pair[1])
+        .collect();
+    (digits.len() == 32)
+        .then(|| bytes.try_into().ok())
+        .flatten()
+        .map(tunnel_types::EndpointId)
 }
 
 fn value(args: &mut VecDeque<OsString>, flag: &OsString) -> Result<OsString, String> {
@@ -507,5 +565,44 @@ mod tests {
             arguments(&["hand-over"]).unwrap(),
             Command::HandOver(DataDir::Default)
         );
+    }
+
+    /// The operator copies the other engine's endpoint ID as protect
+    /// prints it: a UUID.
+    #[test]
+    fn protect_takes_the_other_engine_endpoint_and_a_master() {
+        let id = "01934b2c-7e3f-7a10-8b2c-0123456789ab";
+        let Command::Protect(protect) = arguments(&[
+            "protect",
+            "--peer-endpoint",
+            id,
+            "--master",
+            "10.0.0.1:1337",
+        ])
+        .unwrap() else {
+            panic!("not protect");
+        };
+        let peer = protect.peer.unwrap();
+        assert_eq!(peer.to_string(), id);
+        assert_eq!(protect.master, Some("10.0.0.1:1337".parse().unwrap()));
+        assert_eq!(
+            arguments(&["protect"]).unwrap(),
+            Command::Protect(Protect {
+                data: DataDir::Default,
+                peer: None,
+                master: None,
+            })
+        );
+        for args in [
+            vec!["protect", "--peer-endpoint", "01934b2c"],
+            vec![
+                "protect",
+                "--peer-endpoint",
+                "zz934b2c-7e3f-7a10-8b2c-0123456789ab",
+            ],
+            vec!["protect", "--master", "host"],
+        ] {
+            assert!(arguments(&args).is_err(), "{args:?}");
+        }
     }
 }

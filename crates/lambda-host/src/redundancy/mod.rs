@@ -29,6 +29,7 @@
 //! state. The engine records the side in control in its data directory.
 
 mod follow;
+mod group;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +48,7 @@ use lambda_protocol::{
 };
 
 pub use follow::{CLAIM_RETRY, LinkState, PeerLink, RETRY, RemotePeer, SYNC_TIMEOUT};
+pub use group::{GroupError, own_endpoints, set_group};
 
 use crate::paths::{Paths, Settings};
 use crate::tunnel::protect::{ProtectSelect, ProtectSwitch, Side, SwitchEvents};
@@ -77,13 +79,13 @@ pub enum Role {
 
 /// What the host runs now, for the role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Health {
+pub struct Health {
     /// An engine session runs.
-    pub(crate) running: bool,
+    pub running: bool,
     /// Its clock runs.
-    pub(crate) clock: bool,
+    pub clock: bool,
     /// Its show is admitted.
-    pub(crate) admitted: bool,
+    pub admitted: bool,
 }
 
 impl Health {
@@ -102,10 +104,15 @@ enum State {
 }
 
 /// Makes a new link to the other engine for each follow.
-type LinkFactory = Box<dyn FnMut() -> Box<dyn PeerLink> + Send>;
+pub type LinkFactory = Box<dyn FnMut() -> Box<dyn PeerLink> + Send>;
 
 /// The role of a host. Control thread.
-pub(crate) struct Redundancy {
+///
+/// The host runs it in its control loop: [`Redundancy::poll`] at each pass,
+/// [`Redundancy::answer`] and [`Redundancy::refuses`] for each request,
+/// [`Redundancy::check`] once a second. A simulation can run it the same
+/// way in virtual time.
+pub struct Redundancy {
     group: Option<NonZeroU16>,
     /// This engine's side.
     side: Side,
@@ -124,6 +131,9 @@ pub(crate) struct Redundancy {
     /// The record on disk is current.
     saved: bool,
     not_ready: Vec<NotReady>,
+    /// Following: the engine was ready at its last pass with the link up,
+    /// so its show is that of the engine in control when the link went.
+    held: bool,
     /// The last status of the engine that follows this one.
     peer: Option<(ClientId, PeerStatus)>,
     /// The report at the last poll.
@@ -131,11 +141,11 @@ pub(crate) struct Redundancy {
 }
 
 /// The role's hooks to the Tunnel master, through the device.
-pub(crate) struct Master {
+pub struct Master {
     /// The `ProtectSwitch` commands that the device accepted.
-    pub(crate) switches: Box<dyn SwitchEvents>,
+    pub switches: Box<dyn SwitchEvents>,
     /// Sends `ProtectSelect` to the master.
-    pub(crate) select: Box<dyn ProtectSelect>,
+    pub select: Box<dyn ProtectSelect>,
 }
 
 impl Redundancy {
@@ -172,7 +182,7 @@ impl Redundancy {
     /// The role with a factory of its own for the links to the other
     /// engine (tests use in-process links). The record in `paths` gives the
     /// side in control; with none, the main side is in control.
-    pub(crate) fn with_link(
+    pub fn with_link(
         role: &Role,
         paths: &Paths,
         master: Master,
@@ -201,6 +211,7 @@ impl Redundancy {
             record,
             saved,
             not_ready: Vec::new(),
+            held: false,
             peer: None,
             published: None,
         };
@@ -219,7 +230,7 @@ impl Redundancy {
     /// runs), claims or takes control when the master selected this
     /// engine, and sets whether the engine may send its protected flows.
     /// True if the report changed.
-    pub(crate) fn poll(
+    pub fn poll(
         &mut self,
         control: Option<&mut EngineControl>,
         health: Health,
@@ -235,7 +246,12 @@ impl Redundancy {
                 &*control
             });
             follower.not_ready(&mut self.not_ready);
-            if let (Some(leader), Some(control)) = (follower.leader(), control) {
+            // The capabilities of the other engine are those of its last
+            // link. While the link is down they can be stale (it may be
+            // dead), so they are compared only on an open link.
+            if let (Some(leader), Some(control), true) =
+                (follower.leader(), control, follower.link_up())
+            {
                 if !same_inventory(leader, &control.capabilities()) {
                     self.not_ready.push(NotReady::Inventory);
                 }
@@ -272,10 +288,34 @@ impl Redundancy {
             self.enter(State::InControl);
             self.not_ready.clear();
         }
+        let renders = health.running && health.admitted;
         let send = match &self.state {
             State::Standalone => true,
-            State::InControl => health.running && health.admitted,
-            State::Following(_) => self.not_ready.is_empty(),
+            State::InControl => renders,
+            // Receivers never leave the backup by themselves (AB-29), so a
+            // withheld cycle there is silence. Once the master selected the
+            // backup side, it sends each rendered cycle while it waits for
+            // control: the main side stops being in control at the switch,
+            // so the backup is not synced until it takes control.
+            State::Following(_) if self.side == Side::Backup && self.selected == Side::Backup => {
+                renders
+            }
+            // A ready follower that loses its link keeps the show of the
+            // last link, and the engine in control may be dead. It sends on:
+            // receivers that are disarmed (a cycle change) or that missed
+            // the main's last slots can only cut to a backup that sends.
+            State::Following(_) => {
+                if self.not_ready.is_empty() {
+                    self.held = true;
+                } else if !self
+                    .not_ready
+                    .iter()
+                    .all(|reason| matches!(reason, NotReady::Link(_)))
+                {
+                    self.held = false;
+                }
+                self.not_ready.is_empty() || (self.held && renders)
+            }
         };
         self.send.store(send, Ordering::Release);
         let report = self.report();
@@ -325,12 +365,16 @@ impl Redundancy {
         };
         self.state = state;
         self.selected_at = None;
+        self.held = false;
         self.peer = None;
         self.saved = write_record(&self.record, control);
     }
 
-    /// Once a second: writes the record again if the last write failed.
-    pub(crate) fn check(&mut self) {
+    /// Once a second: lets the switch source ask the master (a repair of a
+    /// missed switch), and writes the record again if the last write
+    /// failed.
+    pub fn check(&mut self) {
+        self.switches.check();
         if !self.saved {
             let control = match self.state {
                 State::Following(_) => self.side.other(),
@@ -343,7 +387,7 @@ impl Redundancy {
     /// The answer to a request that the role handles: `HandOver` from an
     /// operator, or a request of the other engine. `None` for any other
     /// request.
-    pub(crate) fn answer(
+    pub fn answer(
         &mut self,
         from: ClientId,
         request: &Request,
@@ -415,7 +459,7 @@ impl Redundancy {
     }
 
     /// A client left. Its status goes.
-    pub(crate) fn detached(&mut self, id: ClientId) {
+    pub fn detached(&mut self, id: ClientId) {
         if self.peer.as_ref().is_some_and(|(peer, _)| *peer == id) {
             self.peer = None;
         }
@@ -423,7 +467,7 @@ impl Redundancy {
 
     /// True if `request` must get `Failure::NotInControl`: it changes the
     /// running show, and this engine follows.
-    pub(crate) fn refuses(&self, request: &Request) -> bool {
+    pub fn refuses(&self, request: &Request) -> bool {
         matches!(self.state, State::Following(_))
             && matches!(
                 request,
@@ -435,7 +479,7 @@ impl Redundancy {
     }
 
     /// The host report field. None for a standalone engine.
-    pub(crate) fn report(&self) -> Option<RedundancyReport> {
+    pub fn report(&self) -> Option<RedundancyReport> {
         let (state, peer) = match self.state {
             State::Standalone => return None,
             State::InControl => (

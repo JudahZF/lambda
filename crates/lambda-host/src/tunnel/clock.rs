@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lambda_engine::plan::PlanConfig;
+use lambda_engine::plan::{BlockFrames, PlanConfig};
 use lambda_engine::runtime::IoSide;
 use lambda_model::ClockSource;
 use lambda_protocol::BackendKind;
@@ -12,6 +12,10 @@ use crate::audio::{Clock, ClockCounters, ClockError, ClockFailure, ClockInfo};
 
 pub(crate) trait Backend: Send {
     fn plan(&self) -> Option<PlanConfig>;
+    /// The size of the last cycle. Cheap: no device lock.
+    fn block(&self) -> Option<BlockFrames> {
+        self.plan().map(|plan| plan.block)
+    }
     fn attach(&mut self, io: IoSide) -> Result<(), IoSide>;
     fn cycles(&self) -> u64;
     fn priority(&self) -> Option<i32>;
@@ -20,6 +24,9 @@ pub(crate) trait Backend: Send {
 impl Backend for TunnelIo {
     fn plan(&self) -> Option<PlanConfig> {
         self.plan_config()
+    }
+    fn block(&self) -> Option<BlockFrames> {
+        self.link.counters().block
     }
     fn attach(&mut self, io: IoSide) -> Result<(), IoSide> {
         self.attach(io)
@@ -87,5 +94,16 @@ impl<B: Backend> Clock for TunnelClock<B> {
                 plan.map_or(0, |plan| u32::from(plan.block.get())),
             )),
         }
+    }
+    /// A new cycle size. Receivers re-arm a protected group 1 s after the
+    /// commit of a cycle change (Tunnel AB-30), so the new session must not
+    /// wait for the next check to start.
+    fn failed(&self) -> bool {
+        let block = self
+            .backend
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .block();
+        block.is_some_and(|block| block != self.plan.block)
     }
 }

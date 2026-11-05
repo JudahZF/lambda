@@ -535,13 +535,52 @@ fn a_gap_or_a_reconnect_takes_a_new_snapshot() {
         main.close();
     }
     pair.settle();
-    assert!(!pair.backup().sends());
+    assert!(
+        pair.backup().sends(),
+        "a ready follower keeps the show of the last link: the main may be dead"
+    );
+    pair.backup().health.clock = false;
+    pair.poll();
+    assert!(!pair.backup().sends(), "any other reason withholds");
+    pair.backup().health.clock = true;
+    pair.poll();
+    assert!(!pair.backup().sends(), "until it is ready on a link again");
     pair.main().rename("While cut");
     pair.main().up = true;
     pair.settle();
     assert_eq!(pair.main().snapshots, 3, "a new link asks for a snapshot");
     assert!(pair.synced());
     assert!(pair.backup().sends());
+}
+
+/// Plan P5, a kill of the main during a cycle change: the backup's own
+/// session restarts with the new cycle while the link is down. The dead
+/// main's capabilities are stale, so the backup sends on; on an open link
+/// the latencies must match again.
+#[test]
+fn a_follower_without_a_link_ignores_the_stale_latency() {
+    let pair = Pair::new(12, 12);
+    pair.settle();
+    {
+        let mut main = pair.main();
+        main.up = false;
+        main.close();
+    }
+    pair.settle();
+    pair.backup().control = engine(24);
+    pair.settle();
+    assert_eq!(
+        pair.backup().not_ready(),
+        vec![NotReady::Link("the link is cut".into())]
+    );
+    assert!(pair.backup().sends());
+    pair.main().up = true;
+    pair.settle();
+    assert!(matches!(
+        pair.backup().not_ready()[..],
+        [NotReady::Latency { .. }]
+    ));
+    assert!(!pair.backup().sends());
 }
 
 /// Plan section 08, "Edits": the backup accepts edits only after the
@@ -651,6 +690,24 @@ fn the_old_main_follows_after_a_takeover_with_no_command() {
     std::mem::forget(pair);
     let pair = Pair::with_dirs(dirs, 12, 12);
     pair.settle();
+    assert_eq!(pair.states(), (Following, InControl));
+}
+
+/// Plan P5, 0 missing samples: receivers play the backup from the switch,
+/// so the backup sends at every pass until it takes control. The main side
+/// stops being in control at the switch, so the backup is not synced for
+/// a pass; a withhold then was silence at every receiver.
+#[test]
+fn a_selected_backup_sends_while_it_takes_control() {
+    let pair = Pair::new(12, 12);
+    pair.settle();
+    assert!(pair.backup().sends());
+    pair.main().health.running = false;
+    pair.switch(Side::Backup);
+    for _ in 0..4 {
+        pair.poll();
+        assert!(pair.backup().sends());
+    }
     assert_eq!(pair.states(), (Following, InControl));
 }
 

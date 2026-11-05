@@ -70,6 +70,8 @@ Dependencies outside this repository:
   plug-in racks, pinned to `416270f` (the `rack-lane` branch). The package
   ships its `sp-plugin-worker`, `sp-plugin-scanner` and Wine bridge
   (`nix/plugin-helpers.nix`).
+- Until Superposition `rack-lane` and Tunnel `protected-flows` are pushed,
+  build with the local overrides in "Build" below.
 
 ## Build and test
 
@@ -83,15 +85,19 @@ nix develop -c cargo clippy --workspace --all-targets
 nix develop -c cargo fmt --all --check
 ```
 
-Until Superposition `rack-lane` is pushed, its revision `416270f` is not on
-the remote. Build against a local checkout in `../superposition` (on
-`rack-lane`) with a git URL rewrite that is not committed, and give the Nix
-commands the same checkout:
+Until Superposition `rack-lane` and Tunnel `protected-flows` are pushed,
+their revisions (`416270f` and `473102d`) are not on the remotes. Build
+against local checkouts in `../superposition` (on `rack-lane`) and
+`../tunnel` (on `protected-flows-cycle-at-t`) with git URL rewrites that
+are not committed, and give the Nix commands the same Superposition
+checkout:
 
 ```sh
-export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_COUNT=1 \
+export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_COUNT=2 \
   GIT_CONFIG_KEY_0=url.file://$(realpath ../superposition).insteadOf \
-  GIT_CONFIG_VALUE_0=ssh://git@origin.cursor.com/judahzf/superposition.git
+  GIT_CONFIG_VALUE_0=ssh://git@origin.cursor.com/judahzf/superposition.git \
+  GIT_CONFIG_KEY_1=url.file://$(realpath ../tunnel).insteadOf \
+  GIT_CONFIG_VALUE_1=ssh://git@origin.cursor.com/judahzf/tunnel.git
 nix develop -c cargo test --workspace
 nix develop .#plugins --override-input superposition path:$(realpath ../superposition) \
   -c cargo test -p lambda-host --test plugins_jack -- --include-ignored
@@ -243,7 +249,11 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   engine's user. `hand-over`, on the engine in control, asks the Tunnel
   master to switch the group to the other engine; it is refused while that
   engine is not ready. After a takeover the old main follows the backup by
-  itself. See [architecture section 8.8](docs/architecture.md#88-redundancy).
+  itself. `protect` sets the group on the Tunnel master once: with no
+  options it prints this engine's "Lambda outputs" ID; on the other
+  engine, `protect --peer-endpoint ID [--master IPv4:PORT]` sends the
+  group and keeps the system's other groups. See
+  [architecture section 8.8](docs/architecture.md#88-redundancy).
 - `calibrate` measures and stores a new cost table for the show's clock.
   The engine also measures one by itself at the first start with a new
   rate, block size or pool size.
@@ -382,6 +392,19 @@ Verified by tests on Linux (x86_64):
 - MIDI from an ALSA virtual port, including reconnect, and OSC over UDP.
 - All 128 Tunnel inputs and outputs in a simulated system at 96 kHz, at
   the declared latency, with receive counters in telemetry.
+- Redundancy with Tunnel protected flows in a simulated system
+  (`protected_sim`, plan phase P5 in virtual time): two engines with the
+  same show, a Tunnel master that is neither, two receivers that check
+  every sample at 48 kHz. 0 missing samples at both receivers for a DSP
+  halt with the process alive, the loss of the main's links and a kill of
+  the main. Packet loss at one receiver moves both within 0.5 ms; a blocked
+  report raises split mix after 1.003 s. After a takeover the backup takes
+  edits and the old main follows; the return loses no edit. A cycle change
+  of both engines causes no switch and plays 7.2 ms after T; a kill of the
+  main during it switches 1.000 s after T. The outputs match sample for
+  sample, so a cut adds no step (click size 0; the step at the cut is the
+  signal's own, −21 to −26 dBFS for the test sines). See architecture
+  section 8.8.
 - AES67 in the show and the protocol: the AES67 clock source, receive and
   send streams with their validation, the AES67 capabilities, host report
   and telemetry round-trip through CBOR and match the schema. An engine
@@ -457,12 +480,12 @@ Not done:
 - The AES67 UI (plan phase A5): the Patch screen for streams and the AES67
   settings.
 - A Reset pairing control outside the pairing prompt.
-- Redundancy on a real Tunnel system (plan phase P5). The role, with the
-  automatic rejoin and the lossless return, is tested with two engines in
-  one process and on loopback, with fake Tunnel hooks. The Tunnel library
-  has no app API for withhold, ProtectSwitch and ProtectSelect yet, so on a
-  real system an engine never withholds or switches, and a hand-over fails.
-  None of the P5 "done when" checks has run.
+- Redundancy on a real Tunnel system (plan phase P5): two appliances on a
+  real switch, a real kill -9 and power loss, Phonon and Observer firmware
+  as receivers (the group rule runs only on the host-class CPU receiver
+  today), a full plug-in show through a cycle change, the real session
+  start time after a cycle change, and a client that reconnects to the
+  backup. The simulated checks above stand in for them until then.
 - Distribution: a signed macOS app. The Linux tarball needs a new glibc
   (2.43); a build against an older glibc is not done.
 - The appliance on its hardware (plan phase P3): the disk image, the BIOS and

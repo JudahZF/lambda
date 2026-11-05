@@ -65,6 +65,29 @@ fn run(command: cli::Command) -> Result<()> {
                  It takes control when it has every edit."
             );
         }
+        cli::Command::Protect(protect) => {
+            let paths = Paths::open(&protect.data)?;
+            match protect.peer {
+                None => println!(
+                    "This engine's \"Lambda outputs\": {}. On the other engine, run \
+                     lambda-engine protect --peer-endpoint with it.",
+                    lambda_host::redundancy::own_endpoints(&paths)?.outputs
+                ),
+                Some(peer) => {
+                    let settings = Settings::load(&paths)?;
+                    let reply = lambda_host::redundancy::set_group(
+                        &paths,
+                        &settings,
+                        peer,
+                        protect.master,
+                    )?;
+                    println!(
+                        "The Tunnel master has the protected group from media time {}.",
+                        reply.at.0
+                    );
+                }
+            }
+        }
         cli::Command::Calibrate(data) => calibrate(data)?,
         cli::Command::Devices => {
             let devices = quanta_audio_io::enumerate_devices().map_err(ClockError::from)?;

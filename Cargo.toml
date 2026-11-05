@@ -42,6 +42,14 @@ sp-shared-memory-os = { git = "ssh://git@origin.cursor.com/judahzf/superposition
 sp-supervisor = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "416270f03fec33ec5df63765166bfaaba023eb1e" }
 sp-protocol = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "416270f03fec33ec5df63765166bfaaba023eb1e" }
 sp-wine = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "416270f03fec33ec5df63765166bfaaba023eb1e" }
+# Tunnel. The rev is protected-flows (f80719b) and the cycle-size fix on
+# top of it (branch protected-flows-cycle-at-t). Until they are pushed, build
+# with the local override in the README.
+tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-host = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-device = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-ptp = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-os = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
 
 # Shared external crates. A crate that needs another dependency declares it
 # in its own Cargo.toml.
