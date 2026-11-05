@@ -277,9 +277,18 @@ impl Redundancy {
             self.enter(State::InControl);
             self.not_ready.clear();
         }
+        let renders = health.running && health.admitted;
         let send = match &self.state {
             State::Standalone => true,
-            State::InControl => health.running && health.admitted,
+            State::InControl => renders,
+            // Receivers never leave the backup by themselves (AB-29), so a
+            // withheld cycle there is silence. Once the master selected the
+            // backup side, it sends each rendered cycle while it waits for
+            // control: the main side stops being in control at the switch,
+            // so the backup is not synced until it takes control.
+            State::Following(_) if self.side == Side::Backup && self.selected == Side::Backup => {
+                renders
+            }
             State::Following(_) => self.not_ready.is_empty(),
         };
         self.send.store(send, Ordering::Release);

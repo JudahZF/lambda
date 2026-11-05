@@ -654,6 +654,24 @@ fn the_old_main_follows_after_a_takeover_with_no_command() {
     assert_eq!(pair.states(), (Following, InControl));
 }
 
+/// Plan P5, 0 missing samples: receivers play the backup from the switch,
+/// so the backup sends at every pass until it takes control. The main side
+/// stops being in control at the switch, so the backup is not synced for
+/// a pass; a withhold then was silence at every receiver.
+#[test]
+fn a_selected_backup_sends_while_it_takes_control() {
+    let pair = Pair::new(12, 12);
+    pair.settle();
+    assert!(pair.backup().sends());
+    pair.main().health.running = false;
+    pair.switch(Side::Backup);
+    for _ in 0..4 {
+        pair.poll();
+        assert!(pair.backup().sends());
+    }
+    assert_eq!(pair.states(), (Following, InControl));
+}
+
 /// Decision of 5 November 2026: a return to the main side loses no edit.
 /// The operator's hand-over is refused while the other engine is not
 /// ready, and the engine in control asks the master only once it is.
