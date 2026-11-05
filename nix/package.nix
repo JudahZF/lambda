@@ -6,6 +6,8 @@
   pkg-config,
   alsa-lib,
   jack2,
+  # Superposition's plug-in helpers (nix/plugin-helpers.nix), or null for no plug-ins.
+  pluginHelpers ? null,
 }:
 let
   rustPlatform = makeRustPlatform {
@@ -49,6 +51,11 @@ rustPlatform.buildRustPackage {
   # first.
   postFixup = ''
     patchelf --add-rpath ${lib.getLib jack2}/lib $out/bin/lambda-engine
+  ''
+  # The engine finds the plug-in helpers at ../libexec/lambda (lambda-host `plugins::helper_dir`).
+  + lib.optionalString (pluginHelpers != null) ''
+    mkdir -p $out/libexec
+    ln -s ${pluginHelpers}/libexec/lambda $out/libexec/lambda
   '';
   meta = {
     description = "Headless Lambda engine";
