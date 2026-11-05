@@ -40,6 +40,10 @@ minicbor.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", features = ["thread"] }
 
+[target.'cfg(unix)'.dependencies]
+# geteuid for the local socket's peer check.
+rustix = { version = "1.1", features = ["process"] }
+
 [dev-dependencies]
 assert_no_alloc = "1.1.2"
 

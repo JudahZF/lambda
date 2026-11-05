@@ -190,6 +190,7 @@ The headless engine:
 
 ```sh
 nix develop -c cargo run -p lambda-engine-bin -- serve
+nix develop -c cargo run -p lambda-engine-bin -- pair
 nix develop -c cargo run -p lambda-engine-bin -- calibrate
 nix develop -c cargo run -p lambda-engine-bin -- devices
 nix develop -c cargo run -p lambda-engine-bin -- midi
@@ -203,6 +204,10 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   `--budget PERCENT` (1 to 100, default 70). The host saves these options in
   the data directory settings. The desktop accepts the same MIDI, Tunnel,
   AES67, worker and budget options (but not `--name`).
+- Under systemd, `serve` reports readiness and sends watchdog keep-alives
+  while its control loop runs (`Type=notify`, `WatchdogSec`).
+- `pair` prints a pairing code of the `serve` that runs with the same data
+  directory (see Pairing).
 - `calibrate` measures and stores a new cost table for the show's clock.
   The engine also measures one by itself at the first start with a new
   rate, block size or pool size.
@@ -216,17 +221,63 @@ device. Use the desktop UI, or a remote UI, to build the show. To use the
 Tunnel clock, set the Tunnel interfaces, select Tunnel as the show's clock
 source, and adopt the engine into a Tunnel system.
 
+### Linux appliance and tarball
+
+The flake has a NixOS module for the Lambda appliance, the `lambda-engine`
+package and a Linux tarball:
+
+```nix
+# flake.nix of the machine
+inputs.lambda.url = "git+ssh://git@origin.cursor.com/judahzf/lamda.git";
+# In the NixOS configuration:
+imports = [ lambda.nixosModules.default ];
+services.lambda-engine = {
+  enable = true;
+  jack.device = "hw:1"; # the audio interface
+};
+```
+
+It runs `lambda-engine serve` as the `lambda` user with the data directory
+`/var/lib/lambda` (put it on its own partition with a `fileSystems` entry), a
+system JACK server at 48 kHz with a 32-frame quantum, and the settings of
+Superposition's module (rtprio 95, `preempt=full threadirqs`, `ntsync`, the
+pinned Wine, Xvfb). systemd restarts the engine when it fails or its control
+loop hangs, and drives the `sp5100_tco` hardware watchdog. SSH is on.
+`services.lambda-engine.kernel` has the kernel options of the BIOS and kernel
+profile (`isolcpus`, `nohz_full`, `amd_pstate`, the deepest C-state); they
+are off until the plan's phase P0 fixes them. See
+[nix/nixos-module.nix](nix/nixos-module.nix) for all options.
+
+```sh
+nix build .#lambda-engine-tarball   # lambda-engine-<version>-<system>.tar.gz
+nix flake check                     # builds the tarball and runs the appliance VM test
+```
+
+The tarball has the binary, a systemd unit and a README for other Linux
+distributions. The binary needs the glibc version that its README names
+(2.43 for the current build) and the distribution's `libasound` and
+`libjack`. The VM test needs KVM. It checks that the service reports ready
+on a dummy JACK server at 32 frames, that `pair` prints a code over the local
+socket for root and the service user and refuses another user, and that
+systemd restarts the engine when its keep-alives stop.
+
 ## Pairing
 
 A remote UI pairs once with each engine. Connect without a code: the engine
 then shows a six-digit code in the desktop window, or in the terminal that
 runs `lambda-engine serve` (only an interactive terminal; logs never contain
-codes). Non-terminal `serve` refuses new pairing; saved tokens still work.
-Enter the code on the remote UI and connect again. The client then
-keeps a token and pins the engine's certificate. Five wrong codes lock
-pairing until the engine operator resets it (desktop) or restarts the
-engine (headless). Pair on a trusted network. See
-[remote-control.md](docs/remote-control.md).
+codes). Enter the code on the remote UI and connect again. The client then
+keeps a token and pins the engine's certificate.
+
+A `serve` without a terminal, such as a systemd service, makes no code for a
+remote request. On the engine's machine, as the engine's user or root, run
+`lambda-engine pair` (with the same `--data-dir`, if the service has one;
+on the NixOS appliance, `sudo lambda-engine pair`). It prints a code that is
+valid for five minutes. Then connect from the remote UI and enter it.
+
+Five wrong codes lock pairing until the engine operator resets it (desktop)
+or restarts the engine (headless). Saved tokens still work. Pair on a
+trusted network. See [remote-control.md](docs/remote-control.md).
 
 ## Data directory
 
@@ -303,6 +354,15 @@ daemon and virtual devices (no audio hardware):
   crashed the engine.
 - Ctrl-C stops the headless engine with exit code 0.
 
+Verified in a NixOS VM (`checks.x86_64-linux.appliance`, 5 November 2026):
+the appliance service starts on a dummy JACK server at 32 frames, reports
+ready to systemd, and `lambda-engine pair` prints a code for root and the
+`lambda` user over the local socket; another user is refused, also with the
+file modes opened. After a SIGSTOP, systemd reports a watchdog timeout and
+restarts the engine. The data directory is on its own disk, and systemd runs
+QEMU's hardware watchdog with a 30 s timeout. A remote client that pairs with
+a code from the local socket is tested on loopback (`server_control`).
+
 macOS: from Linux, `cargo check --target aarch64-apple-darwin` passes for
 `lambda-dsp`, `lambda-model`, `lambda-protocol`, `lambda-engine`, `lambda-ui`
 and `quanta-audio-io` (Rust only; the AUHAL C shim is skipped).
@@ -329,7 +389,13 @@ Not done:
 - The AES67 UI (plan phase A5): the Patch screen for streams and the AES67
   settings.
 - A Reset pairing control outside the pairing prompt.
-- Distribution: a signed macOS app and a Linux tarball with a systemd unit.
+- Distribution: a signed macOS app. The Linux tarball needs a new glibc
+  (2.43); a build against an older glibc is not done.
+- The appliance on its hardware (plan phase P3): the disk image, the BIOS and
+  kernel profile values from P0, `sp5100_tco` on the chosen board, a forced
+  hang that reboots the box, a show that plays after AC power returns, a
+  desktop client that pairs through `lambda-engine pair` on the box, and the
+  P0 soak on the box.
 
 ## Qubit
 

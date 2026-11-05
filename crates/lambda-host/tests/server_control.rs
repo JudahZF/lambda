@@ -13,8 +13,9 @@ use lambda_client::{
     SILENCE_LIMIT,
 };
 use lambda_host::clients::{Hub, Inbound, Inbox};
+use lambda_host::server::local::{self, LocalError};
 use lambda_host::server::{
-    MAX_FRAME_BYTES, MAX_PAIRING_ATTEMPTS, PairingCode, Server, ServerConfig,
+    MAX_FRAME_BYTES, MAX_PAIRING_ATTEMPTS, PairingCode, Server, ServerConfig, ServerError,
 };
 use lambda_model::cbor;
 use lambda_protocol::{
@@ -328,6 +329,75 @@ fn wrong_codes_lock_pairing_even_for_the_right_code() {
     )
     .unwrap();
     assert_hello(&link, fixture.config.engine_id);
+}
+
+/// A service without a terminal pairs a client with a code from the local
+/// socket. A second engine on the same data directory cannot take the socket.
+#[test]
+fn the_local_socket_opens_pairing_on_a_server_without_pairing() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fixture = Fixture::configured(false, false);
+    fixture.server.listen_local().unwrap();
+    let data = fixture.config.data_dir.clone();
+    let socket = data.join(local::SOCKET_NAME);
+    let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let mut second = Server::start(fixture.hub.clone(), fixture.config.clone()).unwrap();
+    assert!(matches!(
+        second.listen_local(),
+        Err(ServerError::LocalSocketInUse(_))
+    ));
+    second.stop().unwrap();
+
+    let opened = local::open_pairing(&data).unwrap();
+    assert!(opened.valid_for > Duration::from_secs(290));
+    assert_eq!(local::open_pairing(&data).unwrap().code, opened.code);
+    let link = RemoteLink::connect(
+        fixture.address(),
+        Some(opened.code),
+        "Test client",
+        fixture.client_dir(),
+    )
+    .unwrap();
+    assert_hello(&link, fixture.config.engine_id);
+
+    fixture.server.stop().unwrap();
+    assert!(!socket.exists());
+    assert!(matches!(
+        local::open_pairing(&data),
+        Err(LocalError::NotRunning(_))
+    ));
+}
+
+/// The local socket does not reset the lock after five wrong codes.
+#[test]
+fn the_local_socket_keeps_the_pairing_lock() {
+    let mut fixture = Fixture::configured(false, false);
+    fixture.server.listen_local().unwrap();
+    let data = fixture.config.data_dir.clone();
+    let code = local::open_pairing(&data).unwrap().code;
+    let wrong = if code.to_string() == "000000" {
+        "000001"
+    } else {
+        "000000"
+    }
+    .parse()
+    .unwrap();
+    for _ in 0..MAX_PAIRING_ATTEMPTS {
+        assert!(
+            RemoteLink::connect(
+                fixture.address(),
+                Some(wrong),
+                "Test client",
+                fixture.client_dir()
+            )
+            .is_err()
+        );
+    }
+    assert!(matches!(
+        local::open_pairing(&data),
+        Err(LocalError::Locked)
+    ));
 }
 
 /// Supplying a code cannot bypass an existing, mismatched pin.

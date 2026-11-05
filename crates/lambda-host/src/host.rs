@@ -48,7 +48,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::num::NonZeroU16;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -294,6 +294,7 @@ pub struct Host {
     status: Arc<Mutex<HostStatus>>,
     stop: Arc<AtomicBool>,
     restart: Arc<AtomicBool>,
+    heartbeat: Arc<AtomicU64>,
     control: Option<JoinHandle<()>>,
     paths: Paths,
     settings: Settings,
@@ -343,6 +344,7 @@ impl Host {
         let status = Arc::new(Mutex::new(status));
         let stop = Arc::new(AtomicBool::new(false));
         let restart = Arc::new(AtomicBool::new(false));
+        let heartbeat = Arc::new(AtomicU64::new(0));
         let control = ControlLoop {
             inputs,
             context,
@@ -358,6 +360,7 @@ impl Host {
             status: Arc::clone(&status),
             stop: Arc::clone(&stop),
             manual: Arc::clone(&restart),
+            heartbeat: Arc::clone(&heartbeat),
             restarts: 0,
             faults: Faults::default(),
             learn,
@@ -371,6 +374,7 @@ impl Host {
             status,
             stop,
             restart,
+            heartbeat,
             control: Some(control),
             paths,
             settings,
@@ -394,6 +398,15 @@ impl Host {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The number of control loop passes so far. A pass takes at most
+    /// [`TICK`] while it waits, but a session start can take seconds when it
+    /// measures a cost table. A count that stops for longer means the control
+    /// thread is stuck. `lambda-engine serve` sends the systemd watchdog
+    /// keep-alive only while it moves.
+    pub fn heartbeat(&self) -> u64 {
+        self.heartbeat.load(Ordering::Relaxed)
     }
 
     /// Starts a new engine session at the next control loop pass, and
@@ -1149,6 +1162,8 @@ struct ControlLoop {
     stop: Arc<AtomicBool>,
     /// Set by [`Host::restart`].
     manual: Arc<AtomicBool>,
+    /// Counts passes, for [`Host::heartbeat`].
+    heartbeat: Arc<AtomicU64>,
     restarts: u64,
     faults: Faults,
     /// The MIDI messages that the inputs received, for MIDI learn.
@@ -1163,6 +1178,7 @@ impl ControlLoop {
         let mut next_tick = Instant::now();
         let mut next_check = Instant::now() + CHECK_INTERVAL;
         while !self.stop.load(Ordering::Acquire) {
+            self.heartbeat.fetch_add(1, Ordering::Relaxed);
             match &mut state {
                 State::Running(session) => {
                     let wait = next_tick.saturating_duration_since(Instant::now());
@@ -1781,6 +1797,7 @@ mod tests {
             },
             stop: Arc::new(AtomicBool::new(false)),
             manual: Arc::new(AtomicBool::new(false)),
+            heartbeat: Arc::new(AtomicU64::new(0)),
             restarts: 0,
             faults: Faults::default(),
             learn,

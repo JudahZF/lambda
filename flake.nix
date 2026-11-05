@@ -7,29 +7,68 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # The appliance module extends Superposition's module. Superposition keeps its own nixpkgs:
+    # it pins the Wine build.
+    superposition = {
+      url = "git+ssh://git@origin.cursor.com/judahzf/superposition.git";
+      inputs.rust-overlay.follows = "rust-overlay";
+    };
   };
 
   outputs =
-    { nixpkgs, rust-overlay, ... }:
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+      superposition,
+      ...
+    }:
     let
       systems = [
         "aarch64-darwin"
         "aarch64-linux"
         "x86_64-linux"
       ];
-      forAllSystems =
+      pkgsFor =
+        system:
+        import nixpkgs {
+          inherit system;
+          overlays = [ rust-overlay.overlays.default ];
+        };
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (pkgsFor system));
+      # The engine package and the appliance are Linux only.
+      forLinux =
         f:
-        nixpkgs.lib.genAttrs systems (
-          system:
-          f (
-            import nixpkgs {
-              inherit system;
-              overlays = [ rust-overlay.overlays.default ];
-            }
-          )
+        nixpkgs.lib.genAttrs (nixpkgs.lib.remove "aarch64-darwin" systems) (
+          system: f (pkgsFor system)
         );
     in
     {
+      packages = forLinux (pkgs: rec {
+        lambda-engine = pkgs.callPackage ./nix/package.nix {
+          rustToolchain = pkgs.rust-bin.stable."1.95.0".default;
+        };
+        lambda-engine-tarball = pkgs.callPackage ./nix/tarball.nix { inherit lambda-engine; };
+        default = lambda-engine;
+      });
+
+      # The Lambda appliance: services.lambda-engine. See nix/nixos-module.nix.
+      nixosModules.default = import ./nix/nixos-module.nix {
+        superpositionModule = superposition.nixosModules.default;
+        packagesFor = system: self.packages.${system};
+      };
+
+      checks.x86_64-linux =
+        let
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+        in
+        {
+          appliance = pkgs.testers.runNixOSTest (
+            import ./nix/vm-test.nix { module = self.nixosModules.default; }
+          );
+          inherit (self.packages.x86_64-linux) lambda-engine-tarball;
+        };
+
       devShells = forAllSystems (
         pkgs:
         let

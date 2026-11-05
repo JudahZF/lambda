@@ -14,13 +14,16 @@ Usage:
       [--workers N] [--budget PERCENT]
       [--midi-input NAME ...] [--tunnel-interface IPv4[/PREFIX] ...]
       [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off] [--aes67-priority1 N]
+  lambda-engine pair [--data-dir D]
   lambda-engine calibrate [--data-dir D]
   lambda-engine devices
   lambda-engine midi
   lambda-engine render --show S --input in.wav --output out.wav [--workers N]
 
-serve runs until Ctrl-C or SIGTERM. New pairing is enabled only in an interactive
-terminal. Saved tokens still work without a terminal. The budget defaults to 70%.
+serve runs until Ctrl-C or SIGTERM. In an interactive terminal it prints each new
+pairing code. Under systemd it reports readiness and sends watchdog keep-alives.
+pair prints a pairing code of the serve that runs with this data directory. Run it as
+the engine's user or root. Saved tokens still work. The budget defaults to 70%.
 --port, --name, --midi-input, --tunnel-interface, the --aes67 options, --workers and --budget
 are saved in the data directory settings.
 Repeat --midi-input for each input. midi lists the available input names.
@@ -38,6 +41,7 @@ LAMBDA_DATA_DIR overrides the default data directory.";
 pub(crate) enum Command {
     Help,
     Serve(Serve),
+    Pair(DataDir),
     Calibrate(DataDir),
     Devices,
     Midi,
@@ -79,25 +83,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
     }
     match command.to_str() {
         Some("serve") => parse_serve(args).map(Command::Serve),
-        Some("calibrate") => {
-            let mut data = None;
-            while let Some(flag) = args.pop_front() {
-                if flag != "--data-dir" {
-                    return Err(format!(
-                        "unknown calibrate option {}",
-                        flag.to_string_lossy()
-                    ));
-                }
-                unique(
-                    &mut data,
-                    PathBuf::from(value(&mut args, &flag)?),
-                    "--data-dir",
-                )?;
-            }
-            Ok(Command::Calibrate(
-                data.map_or(DataDir::Default, DataDir::At),
-            ))
-        }
+        Some("calibrate") => parse_data_dir(args, "calibrate").map(Command::Calibrate),
+        Some("pair") => parse_data_dir(args, "pair").map(Command::Pair),
         Some("devices") if args.is_empty() => Ok(Command::Devices),
         Some("midi") if args.is_empty() => Ok(Command::Midi),
         Some("render") => {
@@ -130,6 +117,25 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
             command.to_string_lossy()
         )),
     }
+}
+
+/// The options of a command that takes only `--data-dir`.
+fn parse_data_dir(mut args: VecDeque<OsString>, command: &str) -> Result<DataDir, String> {
+    let mut data = None;
+    while let Some(flag) = args.pop_front() {
+        if flag != "--data-dir" {
+            return Err(format!(
+                "unknown {command} option {}",
+                flag.to_string_lossy()
+            ));
+        }
+        unique(
+            &mut data,
+            PathBuf::from(value(&mut args, &flag)?),
+            "--data-dir",
+        )?;
+    }
+    Ok(data.map_or(DataDir::Default, DataDir::At))
 }
 
 fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
@@ -250,6 +256,10 @@ mod tests {
             Command::Calibrate(DataDir::At("/tmp/show".into()))
         );
         assert_eq!(
+            arguments(&["pair"]).unwrap(),
+            Command::Pair(DataDir::Default)
+        );
+        assert_eq!(
             arguments(&[
                 "serve",
                 "--name",
@@ -288,6 +298,7 @@ mod tests {
             vec!["serve", "--name", "bad\nname"],
             vec!["devices", "extra"],
             vec!["calibrate", "--port", "5190"],
+            vec!["pair", "--port", "5190"],
             vec!["render", "--show", "s", "--input", "i"],
             vec![
                 "render",

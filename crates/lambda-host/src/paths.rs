@@ -32,6 +32,29 @@ pub enum DataDir {
     At(PathBuf),
 }
 
+impl DataDir {
+    /// The data directory path. Creates nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`DataDir::Default`] without [`DATA_DIR_VAR`] on a platform with no
+    /// home directory.
+    pub fn resolve(&self) -> Result<PathBuf, PathsError> {
+        match self {
+            Self::At(path) => Ok(path.clone()),
+            Self::Default => match std::env::var_os(DATA_DIR_VAR) {
+                Some(path) => Ok(PathBuf::from(path)),
+                None => Ok(
+                    directories::ProjectDirs::from("uk.co", "Quanta Systems", "Lambda")
+                        .ok_or(PathsError::NoHome)?
+                        .data_dir()
+                        .to_owned(),
+                ),
+            },
+        }
+    }
+}
+
 /// A data directory operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum PathsError {
@@ -73,16 +96,7 @@ impl Paths {
     ///
     /// No home directory, or a directory could not be created.
     pub fn open(dir: &DataDir) -> Result<Self, PathsError> {
-        let root = match dir {
-            DataDir::At(path) => path.clone(),
-            DataDir::Default => match std::env::var_os(DATA_DIR_VAR) {
-                Some(path) => PathBuf::from(path),
-                None => directories::ProjectDirs::from("uk.co", "Quanta Systems", "Lambda")
-                    .ok_or(PathsError::NoHome)?
-                    .data_dir()
-                    .to_owned(),
-            },
-        };
+        let root = dir.resolve()?;
         let paths = Self {
             shows: root.join("shows"),
             calibration: root.join("calibration"),
