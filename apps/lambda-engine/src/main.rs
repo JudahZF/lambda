@@ -1,4 +1,4 @@
-//! Headless Lambda engine: serve, calibrate, enumerate devices and render WAV.
+//! Headless Lambda engine: serve, pair, calibrate, enumerate devices and render WAV.
 
 mod cli;
 mod render;
@@ -7,12 +7,13 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lambda_host::audio::ClockError;
 use lambda_host::server::{Server, ServerConfig};
 use lambda_host::{Calibration, DataDir, Host, HostConfig, Paths, Settings};
 use lambda_host::{ClockStatus, CostSource, HostError, InputStatus};
+use sd_notify::NotifyState;
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -37,6 +38,14 @@ fn run(command: cli::Command) -> Result<()> {
     match command {
         cli::Command::Help => println!("{}", cli::HELP),
         cli::Command::Serve(options) => serve(options)?,
+        cli::Command::Pair(data) => {
+            let opened = lambda_host::server::local::open_pairing(&data.resolve()?)?;
+            println!(
+                "Pairing code {} (valid for {} seconds). Enter it on the remote UI when it asks for a code.",
+                opened.code,
+                opened.valid_for.as_secs()
+            );
+        }
         cli::Command::Calibrate(data) => calibrate(data)?,
         cli::Command::Devices => {
             let devices = quanta_audio_io::enumerate_devices().map_err(ClockError::from)?;
@@ -76,8 +85,9 @@ fn run(command: cli::Command) -> Result<()> {
     Ok(())
 }
 
-fn serve(options: cli::Serve) -> Result<()> {
-    // Explicit settings options persist, so the hello and listener agree next run.
+/// Saves the explicit settings options, so the hello and the listener agree
+/// next run.
+fn save_settings(options: &cli::Serve) -> Result<()> {
     if options.workers.is_some()
         || options.budget.is_some()
         || options.port.is_some()
@@ -91,11 +101,11 @@ fn serve(options: cli::Serve) -> Result<()> {
         if let Some(port) = options.port {
             settings.port = port;
         }
-        if let Some(name) = options.name {
-            settings.name = name;
+        if let Some(name) = &options.name {
+            settings.name.clone_from(name);
         }
         if !options.midi_inputs.is_empty() {
-            settings.midi_inputs = options.midi_inputs;
+            settings.midi_inputs.clone_from(&options.midi_inputs);
         }
         if let Some(a) = options.tunnel_interfaces.first() {
             settings.tunnel_interfaces = Some(lambda_host::tunnel::Interfaces {
@@ -111,6 +121,11 @@ fn serve(options: cli::Serve) -> Result<()> {
             .or(settings.budget_percent);
         settings.save(&paths)?;
     }
+    Ok(())
+}
+
+fn serve(options: cli::Serve) -> Result<()> {
+    save_settings(&options)?;
     let stopped = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stopped);
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
@@ -130,11 +145,15 @@ fn serve(options: cli::Serve) -> Result<()> {
             engine_id: host.settings().engine,
         },
     )?;
+    server.listen_local()?;
+    let port = server.local_addr().port();
     println!(
-        "{} listening on port {}. Press Ctrl-C to stop.",
+        "{} listening on port {port}. Press Ctrl-C to stop.",
         host.settings().name,
-        server.local_addr().port()
     );
+    if !std::io::stdout().is_terminal() {
+        println!("To pair a new client, run lambda-engine pair as this user or root.");
+    }
     let status = host.status();
     if let ClockStatus::Waiting { error, .. } = status.clock {
         eprintln!("Audio is waiting: {error}. Control remains available.");
@@ -145,11 +164,25 @@ fn serve(options: cli::Serve) -> Result<()> {
     if let InputStatus::Failed(error) = status.osc {
         eprintln!("OSC input did not start: {error}.");
     }
+    // Without NOTIFY_SOCKET (not under systemd), notify sends nothing.
+    if let Err(error) = sd_notify::notify(&[
+        NotifyState::Ready,
+        NotifyState::Status(&format!("Listening on port {port}")),
+    ]) {
+        eprintln!("Cannot tell systemd that the engine is ready: {error}.");
+    }
+    let mut watchdog = Watchdog {
+        // Check four times per timeout, so one slow control pass does not miss it.
+        every: sd_notify::watchdog_enabled().map(|timeout| timeout / 4),
+        next: Instant::now(),
+        heartbeat: host.heartbeat(),
+    };
     let terminal = std::io::stdout().is_terminal();
     let mut shown_code = None;
     let mut unadmitted = None;
     let mut backoff = None;
     while !stopped.load(Ordering::Relaxed) {
+        watchdog.keep_alive(&host);
         if let Some(prompt) = server.recv_pairing_timeout(Duration::from_millis(100))
             && shown_code != Some(prompt.code)
         {
@@ -175,9 +208,38 @@ fn serve(options: cli::Serve) -> Result<()> {
             return Err("the remote-control server stopped".into());
         }
     }
+    let _ = sd_notify::notify(&[NotifyState::Stopping]);
     server.stop()?;
     host.shutdown();
     Ok(())
+}
+
+/// Sends the systemd watchdog keep-alive while the host control loop runs.
+/// systemd restarts the engine when the keep-alives stop.
+struct Watchdog {
+    /// How often to check, if systemd asks for keep-alives.
+    every: Option<Duration>,
+    next: Instant,
+    /// [`Host::heartbeat`] at the last check.
+    heartbeat: u64,
+}
+
+impl Watchdog {
+    fn keep_alive(&mut self, host: &Host) {
+        let Some(every) = self.every else {
+            return;
+        };
+        let now = Instant::now();
+        if now < self.next {
+            return;
+        }
+        self.next = now + every;
+        let heartbeat = host.heartbeat();
+        if heartbeat != self.heartbeat {
+            self.heartbeat = heartbeat;
+            let _ = sd_notify::notify(&[NotifyState::Watchdog]);
+        }
+    }
 }
 
 /// Reports each DSP fault that the host restarts after a backoff, once.

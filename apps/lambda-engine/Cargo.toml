@@ -17,6 +17,7 @@ ctrlc = { version = "3.5", features = ["termination"] }
 tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "902e08eebc01c4f0cd8e4da14f4c000f2b8ba53b" }
 quanta-audio-io.workspace = true
 tempfile = "3.27"
+sd-notify = "0.5"
 
 [lints]
 workspace = true
