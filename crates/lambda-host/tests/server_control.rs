@@ -3,13 +3,14 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use lambda_client::{
-    Connection, ConnectionState, FileStore, RECONNECT_MAX, RemoteError, RemoteLink,
+    Connection, ConnectionState, FileStore, PING_INTERVAL, RECONNECT_MAX, RemoteError, RemoteLink,
+    SILENCE_LIMIT,
 };
 use lambda_host::clients::{Hub, Inbound, Inbox};
 use lambda_host::server::{
@@ -751,6 +752,142 @@ fn a_connection_opens_again_after_the_server_drops_the_link() {
         ..fixture.config.clone()
     };
     fixture.server = Server::start(fixture.hub.clone(), config).unwrap();
+    wait_for(
+        &connection,
+        ConnectionState::Connected,
+        WAIT + RECONNECT_MAX,
+    );
+    connection_hello(&connection, fixture.config.engine_id);
+}
+
+/// A loopback TCP relay. [`Relay::cut`] makes its open links silent, as a
+/// lost Wi-Fi link is: they stay open but carry nothing. New links pass.
+struct Relay {
+    address: SocketAddr,
+    cut: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Relay {
+    fn start(target: SocketAddr) -> Self {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let cut = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (cuts, stopped) = (Arc::clone(&cut), Arc::clone(&stop));
+        let worker = thread::spawn(move || {
+            let mut pipes = Vec::new();
+            while !stopped.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        client.set_nonblocking(false).unwrap();
+                        let server = std::net::TcpStream::connect(target).unwrap();
+                        let generation = cuts.load(Ordering::Acquire);
+                        let directions = [
+                            (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                            (server, client),
+                        ];
+                        for (from, to) in directions {
+                            let (cuts, stopped) = (Arc::clone(&cuts), Arc::clone(&stopped));
+                            pipes.push(thread::spawn(move || {
+                                relay_pipe(from, to, generation, &cuts, &stopped);
+                            }));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("relay accept failed: {error}"),
+                }
+            }
+            for pipe in pipes {
+                pipe.join().unwrap();
+            }
+        });
+        Self {
+            address,
+            cut,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn cut(&self) {
+        self.cut.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            worker.join().unwrap();
+        }
+    }
+}
+
+fn relay_pipe(
+    mut from: std::net::TcpStream,
+    mut to: std::net::TcpStream,
+    generation: usize,
+    cut: &AtomicUsize,
+    stop: &AtomicBool,
+) {
+    use std::io::{Read, Write};
+    from.set_read_timeout(Some(Duration::from_millis(10)))
+        .unwrap();
+    let mut buffer = [0; 16 * 1024];
+    while !stop.load(Ordering::Relaxed) {
+        if cut.load(Ordering::Acquire) > generation {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        match from.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                if to.write_all(&buffer[..read]).is_err() {
+                    break;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Write);
+}
+
+/// A Wi-Fi loss leaves the TCP link open and silent. The keepalive must
+/// end it within the silence limit, and the connection must open again
+/// with no operator action.
+#[test]
+fn a_connection_opens_again_after_the_network_goes_silent() {
+    let fixture = Fixture::new();
+    let relay = Relay::start(fixture.address());
+    let address = relay.address;
+    let store = FileStore::new(fixture.client_dir());
+    assert!(matches!(
+        RemoteLink::connect(address, None, "Test client", &store),
+        Err(RemoteError::PairingRequired)
+    ));
+    let code = fixture.server.recv_pairing_timeout(WAIT).unwrap().code;
+    drop(RemoteLink::connect(address, Some(code), "Test client", &store).unwrap());
+    let connection =
+        Connection::start(move || RemoteLink::connect(address, None, "Test client", &store));
+    wait_for(&connection, ConnectionState::Connected, WAIT);
+    connection_hello(&connection, fixture.config.engine_id);
+
+    relay.cut();
+    wait_for(
+        &connection,
+        ConnectionState::Connecting,
+        SILENCE_LIMIT + PING_INTERVAL + WAIT,
+    );
     wait_for(
         &connection,
         ConnectionState::Connected,

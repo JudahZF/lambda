@@ -20,6 +20,6 @@ pub mod wire;
 
 pub use connection::{Connection, ConnectionState, RECONNECT_FIRST, RECONNECT_MAX};
 pub use discovery::{Browser, DiscoveredEngine, discover};
-pub use link::{RemoteError, RemoteLink};
+pub use link::{PING_INTERVAL, RemoteError, RemoteLink, SILENCE_LIMIT};
 pub use pairing::{InvalidPairingCode, PairingCode};
 pub use store::{CredentialStore, Credentials, FileStore};

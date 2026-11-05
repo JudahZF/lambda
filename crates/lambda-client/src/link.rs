@@ -6,7 +6,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use lambda_model::cbor;
 use lambda_protocol::{ClientMessage, ClientToken, EngineMessage};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -14,6 +14,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc as async_mpsc, oneshot};
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
@@ -24,6 +25,11 @@ use crate::wire::{self, MAX_FRAME_BYTES};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const QUEUE_SIZE: usize = 128;
+/// The link sends a WebSocket ping this often.
+pub const PING_INTERVAL: Duration = Duration::from_secs(2);
+/// The link closes when nothing arrives for this long, so a silent network
+/// loss (such as Wi-Fi) ends the link without a TCP timeout.
+pub const SILENCE_LIMIT: Duration = Duration::from_secs(6);
 
 /// A remote connection, pairing, or credential-store failure.
 #[derive(Debug, thiserror::Error)]
@@ -409,6 +415,9 @@ async fn run(
     incoming: mpsc::SyncSender<EngineMessage>,
     mut stop: oneshot::Receiver<()>,
 ) {
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut heard = Instant::now();
     loop {
         tokio::select! {
             _ = &mut stop => break,
@@ -419,7 +428,14 @@ async fn run(
                 }
                 if wire::write_binary(&mut socket, cbor::encode(&message)).await.is_err() { break }
             }
+            _ = ping.tick() => {
+                // The server answers every ping, so silence means the network is gone.
+                if heard.elapsed() > SILENCE_LIMIT { break }
+                let sent = tokio::time::timeout(PING_INTERVAL, socket.send(Message::Ping(Vec::new().into()))).await;
+                if !matches!(sent, Ok(Ok(()))) { break }
+            }
             message = socket.next() => {
+                heard = Instant::now();
                 match message {
                     Some(Ok(Message::Binary(bytes))) => {
                         match cbor::decode::<EngineMessage>(&bytes) {
