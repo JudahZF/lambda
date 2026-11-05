@@ -25,7 +25,7 @@ Other documents:
 | `lambda-protocol` | `lambda-model` | Control messages, their CBOR encoding, capabilities, admission results, revisions. No transport. The CDDL schema is `spec/protocol.cddl`. |
 | `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), plug-in racks (`rack`, the engine side only), scenes, show store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime, no worker processes. |
 | `lambda-client` | `lambda-model`, `lambda-protocol` | The remote engine link, with no audio: the TLS WebSocket + CBOR transport (`RemoteLink`), reconnect after link loss (`Connection`), pairing, DNS-SD browsing (`discover`, `Browser`), and token and pin storage behind `CredentialStore` (`FileStore` on the desktop). Its `wire` module is the wire format that the server shares. It must not depend on `lambda-host` or `lambda-engine`, and must build for `aarch64-linux-android` (section 2). |
-| `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `lambda-client` (`wire` only), `quanta-audio-io`, Tunnel | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, the DNS-SD advertisement, data directory. The async runtimes live here and in `lambda-client` only. |
+| `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `lambda-client` (`wire`, and a backup's link to its main), `quanta-audio-io`, Tunnel | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, the DNS-SD advertisement, data directory, the redundancy role. The async runtimes live here and in `lambda-client` only. |
 | `lambda-ui` | `lambda-model`, `lambda-protocol`, `lambda-dsp` | The egui operator UI. Talks to an engine through an `EngineLink` only. |
 | `apps/lambda` | `lambda-ui`, `lambda-client`, `lambda-host`, `lambda-model`, `lambda-protocol`, `tunnel-types`, `tunnel-device` | Desktop app (`lambda`): UI, host and server in one process, and remote engines through `lambda-client` (section 9). |
 | `apps/lambda-engine` | `lambda-host`, `lambda-engine`, `lambda-model`, `lambda-protocol`, `quanta-audio-io`, `tunnel-types` | Headless engine (package `lambda-engine-bin`, binary `lambda-engine`) (section 9). |
@@ -358,6 +358,9 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
 - A request from a client without an accepted hello gets
   `Refused(Unauthorized)`. The transport authenticates a client before it
   forwards the hello; in-process clients need no token.
+- While the engine is not in control (a backup on standby or a retired
+  main, section 8.8), a request that changes the running show gets
+  `Failed(NotInControl)`. Each pass also runs the redundancy role.
 - While no engine runs, the loop checks hellos at once. An accepted hello
   gets the current host report, without an engine hello or capabilities;
   the next session sends those in the normal order. Requests from accepted
@@ -437,7 +440,8 @@ the clock (`Running` or `Waiting` with the reason), the fault (none,
 the show does not run (empty: it runs), the MIDI and OSC input states
 (`Off`, `Running` or `Failed` with the reason), and, while the show clock is
 AES67, the AES67 state: PTP state, grandmaster, the streams that SAP
-announces, and the state of each show stream. Values that change all the
+announces, and the state of each show stream; and, on a main or a backup,
+the redundancy state (section 8.8). Values that change all the
 time go in telemetry, not in the report: the Tunnel counters, the PTP
 offset and the AES67 receive counters. `retry_ms` is the time
 left until the retry deadline when the host sends the report. A report
@@ -467,6 +471,8 @@ outputs", of 128 channels each; their IDs are kept in `tunnel/endpoints`.
   engine's `IoSide` (`TunnelBusy`), the host retries at a later check.
 - `Host::tunnel_control` gives the desktop Network screen a route control
   that acts as this device.
+- The app marks each cycle that did not carry a rendered engine block as
+  not rendered, for protected flows (section 8.8).
 
 **AES67 (Linux).** AES67 is off until the host settings contain the AES67
 interface (`--aes67-interface IPv4[/PREFIX]`). The first session with the
@@ -571,7 +577,7 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 
 | Path | Contents | Writer |
 | --- | --- | --- |
-| `settings` | Host settings, CBOR, version 4 | `Settings` |
+| `settings` | Host settings, CBOR, version 5 | `Settings` |
 | `shows/running.show` | The running show | autosave |
 | `shows/shows/<show-id>.show` | The show library | `ShowStore` |
 | `calibration/<rate>-<block>-<workers>.cbor` | Measured cost tables. A table from another machine is ignored. | host |
@@ -579,13 +585,16 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 | `clients/<sha256-token-hex>.token` | Hashed client tokens | server |
 | `local.sock` | The local socket, mode `0600`, while `lambda-engine serve` runs (section 8.7) | server |
 | `remote-clients/<sha256-address-hex>/` | The desktop's remote engines: saved address, token and certificate pin | desktop |
+| `main-client/` | A backup's token and certificate pin for its main (section 8.8) | `lambda-engine pair-main` |
+| `retired` | Present while a main is replaced by its backup (section 8.8) | host; `lambda-engine rejoin` removes it |
 | `tunnel/` | Tunnel device state and the `endpoints` ID file | Tunnel |
 
 The settings hold the stable engine ID (made at first start), the engine
 name, the control port (default 5190), the MIDI input names and the Tunnel
 interfaces, the optional worker pool size and admission budget, the AES67
-interface and the AES67 master priority1 (default 250; none: follow only).
-Version 1 to 3 settings migrate without a change of engine ID.
+interface, the AES67 master priority1 (default 250; none: follow only) and
+the redundancy role (section 8.8). Version 1 to 4 settings migrate without
+a change of engine ID; they get the standalone role.
 
 Two engines on one machine need separate data directories and separate
 ports. A second engine on a data directory in use does not start: the local
@@ -615,6 +624,120 @@ until it expires or a client pairs. The lock after five wrong codes still
 applies, and the socket cannot clear it. At start, the server removes a
 stale socket that no engine listens on; it refuses one that an engine
 listens on. It removes the socket when it stops.
+
+### 8.8 Redundancy
+
+The [Lambda PC product plan](../plans/2026-11-05-lambda-pc-product-plan.html)
+(section 08, decisions D6, D9 and D11) gives the product rules. Tunnel's
+protected flows carry the audio (Tunnel spec `03-redundancy.md` section 9 and
+`05-authority-and-routing.md` section 8.8, accepted 5 November 2026): a
+receiver plays the main's flows and, at the first main slot that is missing,
+cuts to the backup's and stays there. The Tunnel master decides and tells
+both engines. `lambda_host::redundancy` is the engine's role. Redundancy
+needs the Tunnel clock.
+
+The settings hold the role (`serve --role`, `--group`, `--main`; NixOS
+`services.lambda-engine.redundancy`): standalone (the default), main with a
+protected group, or backup with the same group and the main's control
+address. The group is the Tunnel protected group ID, 1 to 65535.
+
+| Role | State | Edits | Protected flows |
+| --- | --- | --- | --- |
+| standalone | | yes | not protected; nothing is withheld |
+| main | main | yes | each rendered cycle of an admitted show |
+| main | retired | refused | none, until an operator adds it again |
+| backup | standby | refused | each rendered cycle, only while ready |
+| backup | in control | yes | each rendered cycle of an admitted show |
+
+**Follow.** A backup on standby is a paired remote client of its main: a
+`lambda-client` `Connection` with the credentials in `main-client/`. On each
+new link it says hello and subscribes with a snapshot (no meters, no
+telemetry). It applies the snapshot and each delta to its own engine with
+`EngineControl::follow`, with admission as for a client's edit. The
+revisions of the two engines are separate. It takes a new snapshot after a
+delta whose revision is not the next one, after each engine hello (a new
+link or a new run of the main), 2 s (`RETRY`) after a change that did not
+apply, and when no hello or snapshot comes within 10 s (`SYNC_TIMEOUT`). A
+connection that closes (for example, before the backup is paired) starts
+again every 2 s.
+
+**Ready.** A backup on standby is ready when all of these are true. The host
+report gives each one that is false (`not-ready`):
+
+1. The link is open and the show is the main's: a snapshot, then contiguous
+   deltas, each applied.
+2. The same inventory: the main's capabilities give the same FX kinds that
+   run (not placeholders). Plugin FX adds the plug-in inventory to
+   `same_inventory`. The plug-in state is in the show, which the backup
+   follows.
+3. The same declared latency.
+4. Valid inputs: a session runs on its clock, and its show is admitted.
+
+**Withhold.** `IoSide::process` returns true only for a block that the lead
+rendered. The Tunnel app calls `CycleWithhold::withhold` for each cycle
+without one: no engine (a start failure, a DSP fault backoff, `DspHalted`),
+a cycle of another size, a missed block (a late lead or a failed DSP task),
+and a stopped engine. It also withholds each cycle while the role's send
+flag is false. The role sets the flag at each control pass: a main while its
+show is admitted and it is not retired, a backup in control while its show
+is admitted, a backup on standby while it is ready. Attaching a new engine
+clears the flag, so a new session sends from the next pass. The flag is one
+atomic; the app reads it at each cycle. So a dead or unready engine gives
+missing slots, never valid silence.
+
+**Takeover.** Only an accepted `ProtectSwitch` of the engine's group
+(`SwitchEvents`, Tunnel AB-32) changes the state. The control loop reads
+them at each pass:
+
+- side backup at a backup on standby: in control. It drops the link and
+  accepts edits.
+- side backup at a main: retired. The host writes `retired` in the data
+  directory. A retired main withholds every cycle and refuses edits, also
+  after a restart, until an operator runs `lambda-engine rejoin` on its
+  machine. The host sees the marker go at its next check (1 s).
+- side main at a backup in control (an operator returned the receivers):
+  standby. It follows the main again with a new snapshot; its edits since
+  the takeover are lost.
+
+Loss of the link between the two engines changes no state. Commands for
+another group have no effect.
+
+**Edits.** While the engine is on standby or retired, the control loop
+answers each transaction, parameter set, scene request and show load with
+`Failure::NotInControl`. Subscriptions and the other show requests work, so
+a client can watch the backup. The MIDI and OSC inputs are hub clients, so
+they get the same refusal.
+
+**Tunnel adapter.** The Tunnel library has no app API for AB-25 and AB-32
+yet. `tunnel::protect::hooks` is the one place to wire it. Today it gives
+`NoWithhold` and `NoSwitches`: a main never withholds and a backup never
+takes over. A standalone engine always gets `NoWithhold`. The adapter
+implements:
+
+```rust,ignore
+pub trait CycleWithhold: Send {
+    /// Network thread, at most once per cycle. Real-time.
+    fn withhold(&mut self, block: &mut tunnel_host::audio::Block<'_>);
+}
+pub trait SwitchEvents: Send {
+    /// Control thread, at each pass.
+    fn next_switch(&mut self) -> Option<ProtectSwitch>; // group, side
+}
+```
+
+The device must also declare protected send (capabilities key 13) and
+master-capable false (Tunnel ROUTE-86).
+
+**Clients.** Each engine has its own server, pairing and saved-engine entry
+on the desktop. Pair the desktop with both. After the main fails, connect to
+the backup from the saved engines (a manual reconnect, plan P5). Pair the
+backup with its main once: `lambda-engine pair` on the main, then
+`lambda-engine pair-main --code CODE` on the backup, as the backup engine's
+user.
+
+**Not in v1.** Parameter changes at a media time (D11): the two engines'
+outputs do not match, and the cut is hard. An automatic return of the old
+main, and a role swap that makes the old main the new backup.
 
 ## 9. Applications
 
@@ -663,6 +786,11 @@ interfaces are set, it attaches the Network screen once
   sends nothing.
 - `pair` connects to the local socket of the `serve` that uses the same
   data directory, and prints the code and its time left.
+- `serve --role`, `--group` and `--main` set the redundancy role (section
+  8.8); `serve` prints each change of the redundancy state. `pair-main
+  --code` pairs a backup with its main and stores the credentials in
+  `main-client/`; it refuses a caller that does not own that directory.
+  `rejoin` removes the `retired` marker of a retired main.
 - `calibrate` starts the host with `Calibration::Always` and stores a new
   table for the show's clock format.
 - `devices` lists audio devices; `midi` lists MIDI input names.
@@ -683,7 +811,9 @@ with no start limit, `LimitRTPRIO` from Superposition's limit,
 opens `libjack.so.0` at run time. The installed binary defaults to the
 service data directory, so `sudo lambda-engine pair` works. The module
 drives the hardware watchdog (`sp5100_tco`, `RuntimeWatchdogSec`), enables
-SSH, opens the control port and DNS-SD, and has options for the kernel part
+SSH, opens the control port and DNS-SD, passes the redundancy options
+(`services.lambda-engine.redundancy`: role, group, main) to `serve`, and has
+options for the kernel part
 of the BIOS and kernel profile (`isolcpus`, `nohz_full`, `amd_pstate`,
 `processor.max_cstate`), which are off until plan phase P0 fixes them. The
 tarball holds the binary with the system loader and no Nix library paths,

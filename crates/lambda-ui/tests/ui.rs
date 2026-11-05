@@ -14,7 +14,8 @@ use lambda_model::{
 };
 use lambda_protocol::{
     Aes67Telemetry, ClockReport, DspTime, EngineMessage, HostFault, HostReport, InputReport, Limit,
-    MeterFrame, PtpState, Reason, Request, StreamCounters, StripMeters, Telemetry, TunnelCounters,
+    MeterFrame, NotReady, PtpState, Reason, RedundancyReport, RedundancyState, Request,
+    StreamCounters, StripMeters, Telemetry, TunnelCounters,
 };
 use lambda_ui::edits::{MIDI_FLOOR_DB, NewBus, NewChannels, create_fx};
 use lambda_ui::fake::cost;
@@ -563,6 +564,7 @@ fn the_host_report_shows_as_notices() {
         osc: InputReport::Off,
         aes67: None,
         racks: Vec::new(),
+        redundancy: None,
     });
     let painted = ui.frames(2);
     assert!(ui.app.shows_local_report());
@@ -601,12 +603,52 @@ fn a_start_fault_says_once_what_did_not_start() {
         osc: InputReport::Off,
         aes67: None,
         racks: Vec::new(),
+        redundancy: None,
     };
     let notices = lambda_ui::screens::notice::report_notices(&report, 0.0, None, true);
     assert_eq!(
         notices[0].message,
         "The engine did not start: the show is not valid. The host tries again."
     );
+}
+
+/// An engine that is not in control says so and why, so that an operator
+/// on a backup knows that edits go to the main; a main in control has no
+/// notice.
+#[test]
+fn redundancy_notices_say_who_is_in_control() {
+    let report = |state, not_ready| HostReport {
+        clock: ClockReport::Running,
+        fault: None,
+        unadmitted: Vec::new(),
+        midi: InputReport::Off,
+        osc: InputReport::Off,
+        aes67: None,
+        redundancy: Some(RedundancyReport {
+            group: std::num::NonZeroU16::MIN,
+            state,
+            not_ready,
+        }),
+    };
+    let notices = |report| lambda_ui::screens::notice::report_notices(&report, 0.0, None, false);
+    assert!(notices(report(RedundancyState::Main, Vec::new())).is_empty());
+    let standby = notices(report(
+        RedundancyState::Standby,
+        vec![
+            NotReady::Syncing,
+            NotReady::Latency {
+                main: 160,
+                backup: 172,
+            },
+        ],
+    ));
+    assert_eq!(
+        standby[0].message,
+        "Backup on standby, not ready: it waits for the main's show; its latency is 172 \
+         samples, the main's 160. It accepts no edits; edit the main engine."
+    );
+    let retired = notices(report(RedundancyState::Retired, Vec::new()));
+    assert_eq!(retired[0].level, NoticeLevel::Fault);
 }
 
 /// A direct output is patched from a tap and a channel, moves to another

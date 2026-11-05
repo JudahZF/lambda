@@ -266,6 +266,33 @@ fn underrun_plays_silence_counts_once_and_keeps_latency() {
     assert_eq!(link.counters().underruns, 1);
 }
 
+/// `IoSide::process` tells the host whether it played a rendered block, so
+/// that a host on protected Tunnel flows withholds every other block
+/// (Tunnel AB-25): the first call, an underrun and a stopped runtime are
+/// not rendered.
+#[test]
+fn process_reports_whether_the_block_was_rendered() {
+    let fixture = Fixture::new();
+    let (link, mut io, mut lead) = start(fixture.plan(1, 1, None), pool(1), ()).expect("starts");
+    let rendered = |io: &mut IoSide| {
+        let mut output = SILENT;
+        let [left, right] = &mut output;
+        io.process_planar(
+            &[SILENT[0].as_slice(), SILENT[1].as_slice()],
+            &mut [left.as_mut_slice(), right.as_mut_slice()],
+        )
+    };
+    assert!(!rendered(&mut io), "no block N-1 exists at the first call");
+    assert_eq!(lead.step(), Step::Ran);
+    assert!(rendered(&mut io));
+    assert!(!rendered(&mut io), "the lead missed the block");
+    assert_eq!(lead.step(), Step::Ran);
+    assert_eq!(lead.step(), Step::Ran);
+    assert!(rendered(&mut io));
+    link.stop();
+    assert!(!rendered(&mut io), "a stopped runtime plays silence");
+}
+
 /// Real-time rule 4: an old plan goes back to the control thread and is
 /// dropped there. The lead takes a plan only while the return ring has room
 /// for the plan that it replaces.

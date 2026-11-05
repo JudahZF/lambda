@@ -2,8 +2,8 @@
 //! thread.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 
 use lambda_dsp::SampleRate;
 use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
@@ -12,6 +12,7 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use tunnel_device::Adoption;
 use tunnel_host::audio::{AudioApp, Block, MAX_FRAMES, from_f32, to_f32};
 
+use super::protect::CycleWithhold;
 use super::{CHANNELS, INPUTS, OUTPUTS};
 use crate::audio::PlanarBlock;
 
@@ -27,6 +28,7 @@ const RETURN_RING: usize = 2;
 pub(super) struct Shared {
     cycles: AtomicU64,
     skipped: AtomicU64,
+    withheld: AtomicU64,
     /// The frames of the last cycle; 0 before the first.
     frames: AtomicUsize,
     #[cfg(target_os = "linux")]
@@ -38,6 +40,7 @@ impl Shared {
         AudioCounters {
             cycles: self.cycles.load(Relaxed),
             skipped: self.skipped.load(Relaxed),
+            withheld: self.withheld.load(Relaxed),
             block: u16::try_from(self.frames.load(Relaxed))
                 .ok()
                 .and_then(BlockFrames::new),
@@ -53,14 +56,25 @@ pub struct AudioCounters {
     /// Cycles that played silence because no engine was attached or the
     /// engine's block size was not the cycle size.
     pub skipped: u64,
+    /// Cycles marked as not rendered for the protected flows (Tunnel
+    /// AB-25), the skipped ones included.
+    pub withheld: u64,
     /// The size of the last cycle, or `None` before the first.
     pub block: Option<BlockFrames>,
 }
 
 /// The [`AudioApp`] of the Lambda device. Sink endpoint [`INPUTS`] feeds
 /// the engine inputs; the engine outputs feed source endpoint [`OUTPUTS`].
+///
+/// It marks each cycle that did not carry a rendered engine block as not
+/// rendered: no engine, another block size, a missed block (the lead was
+/// late or a DSP task failed), a stopped engine (a DSP fault, `DspHalted`),
+/// and every cycle while the role does not let the engine send (the `send`
+/// flag of [`EngineApp::new`]), for example a show that is not admitted.
 pub struct EngineApp {
     io: Option<IoSide>,
+    withhold: Box<dyn CycleWithhold>,
+    send: Arc<AtomicBool>,
     attach: Consumer<IoSide>,
     retired: Producer<IoSide>,
     /// One block per engine input, [`MAX_FRAMES`] frames each.
@@ -72,6 +86,7 @@ pub struct EngineApp {
 
 /// The control thread's end of an [`EngineApp`].
 pub struct AppLink {
+    send: Arc<AtomicBool>,
     attach: Producer<IoSide>,
     retired: Consumer<IoSide>,
     shared: Arc<Shared>,
@@ -79,13 +94,18 @@ pub struct AppLink {
 
 impl EngineApp {
     /// A new app with no engine and its link. Allocates every buffer.
-    pub fn new() -> (Self, AppLink) {
+    /// `withhold` marks the cycles that the engine did not render. The
+    /// redundancy role sets `send` while the engine may send its protected
+    /// flows; the app reads it at every cycle.
+    pub fn new(withhold: Box<dyn CycleWithhold>, send: Arc<AtomicBool>) -> (Self, AppLink) {
         let (attach_tx, attach_rx) = RingBuffer::new(ATTACH_RING);
         let (retired_tx, retired_rx) = RingBuffer::new(RETURN_RING);
         let shared = Arc::new(Shared::default());
         let channels = usize::from(CHANNELS);
         let app = Self {
             io: None,
+            withhold,
+            send: Arc::clone(&send),
             attach: attach_rx,
             retired: retired_tx,
             input: vec![[0.0; MAX_FRAMES]; channels],
@@ -93,6 +113,7 @@ impl EngineApp {
             shared: Arc::clone(&shared),
         };
         let link = AppLink {
+            send,
             attach: attach_tx,
             retired: retired_rx,
             shared,
@@ -119,7 +140,9 @@ impl AudioApp for EngineApp {
     /// Runs one engine block per Tunnel cycle: converts the sink channels
     /// to `f32`, runs [`IoSide::process`], converts the engine outputs to
     /// the source channels. Plays silence when no engine is attached or
-    /// its block is not the cycle size.
+    /// its block is not the cycle size. Marks every cycle that does not
+    /// carry a rendered block, or that the role does not let it send, as
+    /// not rendered.
     ///
     /// Real-time: no allocation, no free, no lock, no wait.
     fn process(&mut self, block: &mut Block<'_>) {
@@ -137,6 +160,8 @@ impl AudioApp for EngineApp {
         shared.frames.store(frames, Relaxed);
         let Some(io) = self.io.as_mut().filter(|io| io.frames() == frames) else {
             shared.skipped.fetch_add(1, Relaxed);
+            shared.withheld.fetch_add(1, Relaxed);
+            self.withhold.withhold(block);
             return;
         };
         for (channel, samples) in (0..).zip(&mut self.input) {
@@ -146,7 +171,7 @@ impl AudioApp for EngineApp {
                 None => samples.fill(0.0),
             }
         }
-        io.process(&mut PlanarBlock {
+        let rendered = io.process(&mut PlanarBlock {
             input: &self.input,
             output: &mut self.output,
             frames,
@@ -156,12 +181,18 @@ impl AudioApp for EngineApp {
                 from_f32(&samples[..frames], source);
             }
         }
+        if !(rendered && self.send.load(Acquire)) {
+            shared.withheld.fetch_add(1, Relaxed);
+            self.withhold.withhold(block);
+        }
     }
 }
 
 impl AppLink {
     /// Gives an engine's I/O side to the app. The app installs it at its
-    /// next cycle. First drops the I/O sides that the app gave back.
+    /// next cycle. First drops the I/O sides that the app gave back. It
+    /// clears `send`: the new engine sends no protected flow until the role
+    /// sets it again.
     ///
     /// # Errors
     ///
@@ -170,6 +201,7 @@ impl AppLink {
         while let Ok(old) = self.retired.pop() {
             drop(old);
         }
+        self.send.store(false, Release);
         self.attach.push(io).map_err(|PushError::Full(io)| io)
     }
 
@@ -241,6 +273,7 @@ mod tests {
 
     use super::*;
     use crate::tunnel::Endpoints;
+    use crate::tunnel::protect::NoWithhold;
 
     fn engine(frames: u16) -> Engine {
         let config = PlanConfig {
@@ -278,11 +311,72 @@ mod tests {
 
     /// Runs one cycle of `frames` and steps `lead`.
     fn cycle(app: &mut EngineApp, lead: &mut Lead, frames: usize) -> Step {
+        run(app, frames);
+        lead.step()
+    }
+
+    /// Runs one cycle of `frames`.
+    fn run(app: &mut EngineApp, frames: usize) {
         let endpoints = Endpoints::generate();
         let layout = AudioLayout::new(&endpoints.decls());
         let mut buffers = AudioBuffers::new(&layout);
         app.process(&mut buffers.block(&layout, MediaTime(0), frames));
-        lead.step()
+    }
+
+    /// Counts the cycles that the app marks as not rendered.
+    struct Marks(Arc<AtomicU64>);
+
+    impl CycleWithhold for Marks {
+        fn withhold(&mut self, _block: &mut Block<'_>) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Plan section 08, "Main health": every cycle that the engine did not
+    /// render is marked, so receivers never play valid silence from it.
+    #[test]
+    fn every_cycle_that_the_engine_did_not_render_is_withheld() {
+        let marks = Arc::new(AtomicU64::new(0));
+        let send = Arc::new(AtomicBool::new(true));
+        let (mut app, mut link) =
+            EngineApp::new(Box::new(Marks(Arc::clone(&marks))), Arc::clone(&send));
+        let marked = |app: &mut EngineApp, frames| {
+            let before = marks.load(Relaxed);
+            run(app, frames);
+            marks.load(Relaxed) - before
+        };
+
+        // The engine is down (a start failure, a DSP fault backoff, DspHalted).
+        assert_eq!(marked(&mut app, 12), 1);
+
+        let mut engine = engine(12);
+        link.attach(engine.io).map_err(|_| "attach").unwrap();
+        assert!(!send.load(Relaxed), "a new engine waits for the role");
+        send.store(true, Relaxed);
+        assert_eq!(marked(&mut app, 12), 1, "no block exists before the first");
+        assert_eq!(engine.lead.step(), Step::Ran);
+        assert_eq!(marked(&mut app, 12), 0, "a rendered cycle is sent");
+
+        // The lead missed its block: it was late, or a DSP task failed.
+        assert_eq!(marked(&mut app, 12), 1);
+        assert_eq!(engine.lead.step(), Step::Ran);
+        assert_eq!(engine.lead.step(), Step::Ran);
+        assert_eq!(marked(&mut app, 12), 0);
+
+        // The role does not let it send: a show that is not admitted, a
+        // retired main, a backup that is not ready.
+        send.store(false, Relaxed);
+        assert_eq!(engine.lead.step(), Step::Ran);
+        assert_eq!(marked(&mut app, 12), 1);
+        send.store(true, Relaxed);
+
+        // A cycle of another size.
+        assert_eq!(marked(&mut app, 24), 1);
+
+        // The host stopped the engine after a DSP fault.
+        engine.control.stop();
+        assert_eq!(marked(&mut app, 12), 1);
+        assert_eq!(link.counters().withheld, marks.load(Relaxed));
     }
 
     /// The host restarts the engine when the cycle size changes: a cycle
@@ -291,7 +385,8 @@ mod tests {
     /// size replaces the old one, which comes back to the control side.
     #[test]
     fn a_new_cycle_size_needs_a_new_engine() {
-        let (mut app, mut link) = EngineApp::new();
+        let (mut app, mut link) =
+            EngineApp::new(Box::new(NoWithhold), Arc::new(AtomicBool::new(true)));
         let adopted = Adoption::Adopted {
             system: SystemId([1; 16]),
             sample_rate: tunnel_types::SampleRate::Hz96000,

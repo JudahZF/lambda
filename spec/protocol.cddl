@@ -231,7 +231,9 @@ plugin-param = {
   5 => bool,                                  ; read only
 }
 
-failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4 )
+failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4,
+             not-in-control: 5 )            ; a backup on standby or a retired main
+                                            ; refuses requests that change the show
 
 ; ---------------------------------------------------------------- pushed
 
@@ -294,6 +296,7 @@ host-report = {
   4 => input-report,                          ; OSC
   ? 5 => aes67-report,                        ; absent while the show clock is not AES67
   6 => [* rack-report],                       ; racks of the running plan, in strip order
+  ? 7 => redundancy-report,                   ; absent on a standalone engine
 }
 
 rack-fault = &( miss: 0, worker: 1, latency: 2 )  ; latency: above the rack's reserve
@@ -315,6 +318,28 @@ rack-report = {
   5 => u64,                                   ; replacements: new workers after a fault
   6 => u32,                                   ; latency the plug-ins report, frames
 }
+
+; The role of an engine in a protected group of Tunnel flows (architecture
+; section 8.8). Only an engine in control accepts edits.
+redundancy-report = {
+  0 => protect-group,
+  1 => redundancy-state,
+  2 => [* not-ready],                         ; why a backup on standby is not ready
+}
+
+protect-group = 1..65535                      ; the Tunnel protected group (Tunnel ROUTE-85)
+
+redundancy-state = &( main: 0,                ; the main; in control
+                      retired: 1,             ; a main that the backup replaced
+                      standby: 2,             ; a backup that follows the main
+                      in-control: 3 )         ; a backup after the master's takeover
+
+not-ready = [0, tstr]                         ; Link: no link to the main, why
+          / [1]                               ; Syncing: waits for a snapshot
+          / [2, tstr]                         ; Diverged: a change of the main did not apply, why
+          / [3]                               ; Inventory: FX kinds or plug-ins differ
+          / [4, main: u32, backup: u32]       ; Latency: declared latencies differ, samples
+          / [5]                               ; Inputs: no clock, engine down or show not admitted
 
 clock-report = [0]                            ; Running
              / [1, tstr]                      ; Waiting: why the clock did not open

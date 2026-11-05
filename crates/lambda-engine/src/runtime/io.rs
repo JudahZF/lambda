@@ -90,25 +90,32 @@ impl IoSide {
     /// are ignored. After [`RuntimeLink::stop`](super::RuntimeLink::stop) it
     /// writes silence.
     ///
+    /// Returns true if `output` holds a block that the lead rendered. It
+    /// returns false when it wrote silence: at the first call, after an
+    /// underrun, and after a stop. A host that sends protected flows marks
+    /// such a block as not rendered.
+    ///
     /// Real-time: no allocation, no lock, no wait. The wake is
     /// `Thread::unpark`.
-    pub fn process(&mut self, block: &mut impl IoBlock) {
+    pub fn process(&mut self, block: &mut impl IoBlock) -> bool {
         if self.shared.stop.load(Acquire) {
             silence(block, 0);
-            return;
+            return false;
         }
         self.capture(block);
-        self.play(block);
+        let rendered = self.play(block);
         if let Some(lead) = self.shared.lead.get() {
             lead.unpark();
         }
+        rendered
     }
 
     /// Runs a block supplied as planar slice references. This adapter uses
     /// the same per-channel path as [`Self::process`] and does not allocate.
-    pub fn process_planar(&mut self, input: &[&[f32]], output: &mut [&mut [f32]]) {
+    /// Returns what [`Self::process`] returns.
+    pub fn process_planar(&mut self, input: &[&[f32]], output: &mut [&mut [f32]]) -> bool {
         let mut block = (input, output);
-        self.process(&mut block);
+        self.process(&mut block)
     }
 
     /// Writes one input block into every input ring, or counts an overrun
@@ -136,10 +143,12 @@ impl IoSide {
 
     /// Copies the newest whole output block into `output` and drops older
     /// ones, or writes silence and counts an underrun if no block is ready.
-    fn play(&mut self, block: &mut impl IoBlock) {
+    /// Returns true if it copied a block.
+    fn play(&mut self, block: &mut impl IoBlock) -> bool {
         let shared = &*self.shared;
         let published = shared.published.load(Acquire);
         let ready = published - self.played;
+        let rendered = ready > 0;
         if ready == 0 {
             silence(block, 0);
             if self.started {
@@ -170,6 +179,7 @@ impl IoSide {
             shared.played.store(published, Release);
         }
         self.started = true;
+        rendered
     }
 }
 

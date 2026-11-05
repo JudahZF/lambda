@@ -559,11 +559,13 @@ impl BlockThread {
     /// outputs are silence.
     fn process(&mut self, frames: usize) {
         match self.io.as_mut().filter(|io| io.frames() == frames) {
-            Some(io) => io.process(&mut PlanarBlock {
-                input: &self.input,
-                output: &mut self.output,
-                frames,
-            }),
+            Some(io) => {
+                io.process(&mut PlanarBlock {
+                    input: &self.input,
+                    output: &mut self.output,
+                    frames,
+                });
+            }
             None => {
                 for samples in &mut self.output {
                     samples[..frames].fill(0.0);

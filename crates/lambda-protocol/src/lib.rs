@@ -32,7 +32,9 @@ pub use hello::{
     ClientHello, ClientToken, EngineHello, EngineId, PROTOCOL_VERSION, ProtocolVersion, Refusal,
     RefusalReason, RunId,
 };
-pub use host::{ClockReport, HostFault, HostReport, InputReport};
+pub use host::{
+    ClockReport, HostFault, HostReport, InputReport, NotReady, RedundancyReport, RedundancyState,
+};
 pub use message::{ClientMessage, EngineMessage};
 pub use plugin::{PluginParam, PluginRequest, RackFault, RackReport, RackState};
 pub use request::{

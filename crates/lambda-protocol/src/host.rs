@@ -1,5 +1,7 @@
 //! The host report: the state of the host around an engine, for clients.
 
+use std::num::NonZeroU16;
+
 use minicbor::{Decode, Encode};
 
 use crate::aes67::Aes67Report;
@@ -8,7 +10,7 @@ use crate::response::Reason;
 
 /// What the host of an engine runs: its clock, why the engine is down, why
 /// the show does not run, its MIDI and OSC inputs, its AES67 state and its
-/// plug-in racks. The host sends it
+/// plug-in racks and the redundancy role. The host sends it
 /// after each engine hello and whenever it changes, also while the engine
 /// is down. CDDL `host-report`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -37,6 +39,82 @@ pub struct HostReport {
     /// without racks.
     #[n(6)]
     pub racks: Vec<RackReport>,
+    /// Key 7: the redundancy role and its state. Absent on a standalone
+    /// engine.
+    #[n(7)]
+    pub redundancy: Option<RedundancyReport>,
+}
+
+/// The role of an engine in a protected group of Tunnel flows, and its
+/// state. CDDL `redundancy-report`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct RedundancyReport {
+    /// Key 0: the protected group of the main and the backup.
+    #[n(0)]
+    pub group: NonZeroU16,
+    /// Key 1: the role and its state.
+    #[n(1)]
+    pub state: RedundancyState,
+    /// Key 2: why a backup on standby is not ready. Empty: it is ready, or
+    /// the engine is not a backup on standby.
+    #[n(2)]
+    pub not_ready: Vec<NotReady>,
+}
+
+/// The role of an engine and its state. Only an engine in control accepts
+/// edits. CDDL `redundancy-state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(index_only)]
+pub enum RedundancyState {
+    /// The main engine. It is in control.
+    #[n(0)]
+    Main,
+    /// A main engine that the backup replaced. It sends no protected flows
+    /// and accepts no edits until an operator adds it again.
+    #[n(1)]
+    Retired,
+    /// A backup engine that follows its main. It accepts no edits. It
+    /// sends its protected flows only while it is ready.
+    #[n(2)]
+    Standby,
+    /// A backup engine after the Tunnel master confirmed the takeover. It
+    /// is in control.
+    #[n(3)]
+    InControl,
+}
+
+/// Why a backup engine on standby is not ready. CDDL `not-ready`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(flat)]
+pub enum NotReady {
+    /// No link to the main engine, for this reason.
+    #[n(0)]
+    Link(#[n(0)] String),
+    /// The backup waits for a snapshot of the main's show.
+    #[n(1)]
+    Syncing,
+    /// The backup did not apply a change of the main, for this reason. It
+    /// takes a new snapshot later.
+    #[n(2)]
+    Diverged(#[n(0)] String),
+    /// The two engines do not run the same FX kinds and plug-ins.
+    #[n(3)]
+    Inventory,
+    /// The declared latencies differ, in samples.
+    #[n(4)]
+    Latency {
+        /// The main's declared latency.
+        #[n(0)]
+        main: u32,
+        /// The backup's declared latency.
+        #[n(1)]
+        backup: u32,
+    },
+    /// The backup's inputs are not valid: its clock does not run, its
+    /// engine is down, or its show is not admitted.
+    #[n(5)]
+    Inputs,
 }
 
 /// The state of the engine's clock. CDDL `clock-report`.

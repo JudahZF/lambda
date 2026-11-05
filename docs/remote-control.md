@@ -81,6 +81,25 @@ The attempt budget is the same as for any code. Five wrong codes lock pairing,
 and `pair` then fails with "pairing is locked"; restart the service to clear
 the lock. A failed `pair` does not change the code or the counter.
 
+### Pairing a backup engine with its main
+
+A backup engine (architecture section 8.8) is a remote client of its main.
+It pairs once, like any client:
+
+1. On the main, run `lambda-engine pair` and read the code.
+2. On the backup, as the backup engine's user (on the NixOS appliance,
+   `sudo -u lambda`), run `lambda-engine pair-main --code DDDDDD`. It
+   connects to the main address in the backup's settings, pairs, and saves
+   the token and pin in `<data>/main-client/` with a `FileStore`. It
+   refuses a caller that does not own that directory, because the engine
+   could not read files that another user writes there.
+3. The running backup uses the saved credentials at its next attempt
+   (within 2 s). Its host report shows `Link` until then.
+
+The pin rules are the same as for every client: a changed main certificate
+stops the link until the operator removes the credential file and pairs
+again.
+
 The local socket protocol is one ASCII request line and one reply line, each
 ending with `\n`. It is internal to `lambda-host` (`server::local`), and is
 not part of the control protocol:
@@ -316,6 +335,14 @@ host (architecture section 8.4):
   plug-ins report. `Fallback(Latency)` tells the operator that the plug-ins
   report more latency than the rack's reserve: raise the reserve with
   `Edit::SetLatencyReserve` (a recompile) to bring the rack back.
+- `redundancy`: absent on a standalone engine. The protected group, the
+  state (`main`, `retired`, `standby` or `in-control`) and, for a backup on
+  standby, why it is not ready: `Link` (no link to the main, with the
+  reason), `Syncing` (it waits for a snapshot), `Diverged` (a change of the
+  main did not apply on the backup, with the reason), `Inventory` (the
+  engines run different FX or plug-ins), `Latency` (the declared latencies
+  differ), `Inputs` (no clock, the engine is down, or the show is not
+  admitted). Empty: ready.
 
 The host sends the report after each hello and capabilities, and again to every
 client with an accepted hello whenever it changes, also while the engine is
@@ -356,6 +383,19 @@ frames), `PluginPlatform` (the platform is not qualified at this block
 size), `RackWindow` (too little worker time in the block), `PluginWorkers`
 (more worker processes than the cap) or `PluginCores` (no plug-in core
 set).
+
+### Engines that are not in control
+
+A backup engine on standby and a main that its backup replaced are not in
+control (architecture section 8.8). They answer each request that changes
+the running show with `Response::Failed(Failure::NotInControl)`: a
+transaction, parameter sets, a scene request and a show load. Nothing
+changes. Subscriptions, show lists, saves, uploads and downloads work, so a
+client can watch the engine. The host report's `redundancy` field tells which
+state the engine is in. A client edits the engine in control: the main, or
+the backup after the Tunnel master's takeover. After a takeover, a client of
+the old main reconnects to the backup from its saved engines; the backup
+accepts edits at once.
 
 ### MIDI learn
 

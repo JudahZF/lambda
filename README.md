@@ -191,6 +191,8 @@ The headless engine:
 ```sh
 nix develop -c cargo run -p lambda-engine-bin -- serve
 nix develop -c cargo run -p lambda-engine-bin -- pair
+nix develop -c cargo run -p lambda-engine-bin -- pair-main --code DDDDDD
+nix develop -c cargo run -p lambda-engine-bin -- rejoin
 nix develop -c cargo run -p lambda-engine-bin -- calibrate
 nix develop -c cargo run -p lambda-engine-bin -- devices
 nix develop -c cargo run -p lambda-engine-bin -- midi
@@ -200,14 +202,20 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
 - `serve` runs until Ctrl-C or SIGTERM. Options: `--data-dir D`, `--port P`
   (default 5190), `--name N`, `--midi-input NAME` (repeat for each input)
   and `--tunnel-interface IPv4[/PREFIX]` (once for Tunnel path A, again for
-  path B), the AES67 options (see above), `--workers N` and
-  `--budget PERCENT` (1 to 100, default 70). The host saves these options in
+  path B), the AES67 options (see above), `--workers N`,
+  `--budget PERCENT` (1 to 100, default 70) and the redundancy role
+  (`--role main --group N`, or `--role backup --group N --main HOST[:PORT]`).
+  The host saves these options in
   the data directory settings. The desktop accepts the same MIDI, Tunnel,
   AES67, worker and budget options (but not `--name`).
 - Under systemd, `serve` reports readiness and sends watchdog keep-alives
   while its control loop runs (`Type=notify`, `WatchdogSec`).
 - `pair` prints a pairing code of the `serve` that runs with the same data
   directory (see Pairing).
+- `pair-main` pairs a backup engine with its main, with a code from `pair`
+  on the main. Run it as the backup engine's user. `rejoin` adds a main
+  again after its backup took over. See
+  [architecture section 8.8](docs/architecture.md#88-redundancy).
 - `calibrate` measures and stores a new cost table for the show's clock.
   The engine also measures one by itself at the first start with a new
   rate, block size or pool size.
@@ -397,6 +405,11 @@ Not done:
 - The AES67 UI (plan phase A5): the Patch screen for streams and the AES67
   settings.
 - A Reset pairing control outside the pairing prompt.
+- Redundancy on a real Tunnel system (plan phase P5). The backup role is
+  tested with two engines in one process and on loopback, with fake Tunnel
+  hooks. The Tunnel library has no app API for withhold and ProtectSwitch
+  yet, so on a real system a main never withholds and a backup never takes
+  over. None of the P5 "done when" checks has run.
 - Distribution: a signed macOS app. The Linux tarball needs a new glibc
   (2.43); a build against an older glibc is not done.
 - The appliance on its hardware (plan phase P3): the disk image, the BIOS and

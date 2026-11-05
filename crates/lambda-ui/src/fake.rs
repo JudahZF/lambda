@@ -113,6 +113,7 @@ impl FakeLink {
                 osc: InputReport::Off,
                 aes67: None,
                 racks: Vec::new(),
+                redundancy: None,
             },
             fx: FxKind::ALL.to_vec(),
             local: false,

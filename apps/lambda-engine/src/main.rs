@@ -46,6 +46,30 @@ fn run(command: cli::Command) -> Result<()> {
                 opened.valid_for.as_secs()
             );
         }
+        cli::Command::PairMain(data, code) => {
+            let paths = Paths::open(&data)?;
+            let settings = Settings::load(&paths)?;
+            let code = code
+                .parse()
+                .map_err(|_| "the code must be the six digits that lambda-engine pair printed")?;
+            lambda_host::redundancy::pair_main(&paths, &settings, code)?;
+            println!(
+                "Paired with the main engine. The backup uses the saved token from its next attempt."
+            );
+        }
+        cli::Command::Rejoin(data) => {
+            let retired = Paths::open(&data)?.retired();
+            match std::fs::remove_file(&retired) {
+                Ok(()) => println!(
+                    "This main engine sends its protected flows again within a second. \
+                     Return the receivers with the Tunnel master (ProtectSelect main)."
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    println!("This engine is not a retired main.");
+                }
+                Err(error) => return Err(format!("{}: {error}", retired.display()).into()),
+            }
+        }
         cli::Command::Calibrate(data) => calibrate(data)?,
         cli::Command::Devices => {
             let devices = quanta_audio_io::enumerate_devices().map_err(ClockError::from)?;
@@ -95,6 +119,7 @@ fn save_settings(options: &cli::Serve) -> Result<()> {
         || !options.midi_inputs.is_empty()
         || !options.tunnel_interfaces.is_empty()
         || !options.aes67.is_empty()
+        || options.role != lambda_host::options::RoleOptions::default()
     {
         let paths = Paths::open(&options.data)?;
         let mut settings = Settings::load(&paths)?;
@@ -114,6 +139,9 @@ fn save_settings(options: &cli::Serve) -> Result<()> {
             });
         }
         options.aes67.apply(&mut settings)?;
+        if let Some(role) = options.role.role()? {
+            settings.role = role;
+        }
         settings.workers = options.workers.or(settings.workers);
         settings.budget_percent = options
             .budget
@@ -181,6 +209,7 @@ fn serve(options: cli::Serve) -> Result<()> {
     let mut shown_code = None;
     let mut unadmitted = None;
     let mut backoff = None;
+    let mut role = None;
     while !stopped.load(Ordering::Relaxed) {
         watchdog.keep_alive(&host);
         if let Some(prompt) = server.recv_pairing_timeout(Duration::from_millis(100))
@@ -203,6 +232,13 @@ fn serve(options: cli::Serve) -> Result<()> {
             }
             unadmitted = status.unadmitted;
         }
+        let state = status.redundancy.as_ref().map(|report| report.state);
+        if state != role {
+            if let Some(state) = state {
+                println!("Redundancy: {}.", role_text(state));
+            }
+            role = state;
+        }
         report_fault(status.fault, &mut backoff)?;
         if !server.is_running() {
             return Err("the remote-control server stopped".into());
@@ -212,6 +248,19 @@ fn serve(options: cli::Serve) -> Result<()> {
     server.stop()?;
     host.shutdown();
     Ok(())
+}
+
+/// The redundancy state, for the log.
+fn role_text(state: lambda_protocol::RedundancyState) -> &'static str {
+    use lambda_protocol::RedundancyState;
+    match state {
+        RedundancyState::Main => "main engine, in control",
+        RedundancyState::Retired => {
+            "the backup took over; this main sends no protected flows until lambda-engine rejoin"
+        }
+        RedundancyState::Standby => "backup on standby, following the main; edits are refused",
+        RedundancyState::InControl => "backup in control after the Tunnel master's takeover",
+    }
 }
 
 /// Sends the systemd watchdog keep-alive while the host control loop runs.

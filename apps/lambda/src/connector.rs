@@ -179,24 +179,36 @@ mod tests {
     use super::*;
     use lambda_host::clients::Inbox;
 
+    /// A main engine and its backup are two saved engines, so an operator
+    /// can reconnect to the backup after the main dies (plan P5). Forget
+    /// removes one and keeps the other.
     #[test]
     fn saved_addresses_reload_and_forget_removes_their_credentials() {
         let directory = tempfile::tempdir().unwrap();
-        let address = "rack.local:5190";
+        let (address, backup) = ("rack.local:5190", "rack-backup.local:5190");
+        for address in [address, backup] {
+            let client_dir = address_directory(directory.path(), address);
+            fs::create_dir_all(&client_dir).unwrap();
+            write_address(&client_dir, address).unwrap();
+            fs::write(client_dir.join("test.client"), b"pin and token").unwrap();
+        }
         let client_dir = address_directory(directory.path(), address);
-        fs::create_dir_all(&client_dir).unwrap();
-        write_address(&client_dir, address).unwrap();
-        fs::write(client_dir.join("test.client"), b"pin and token").unwrap();
         let (hub, _inbox) = Inbox::new();
         let mut connector = DesktopConnector::new(hub, directory.path().to_owned()).unwrap();
-        assert_eq!(connector.saved()[0].address, address);
+        let saved: Vec<_> = connector
+            .saved()
+            .into_iter()
+            .map(|saved| saved.address)
+            .collect();
+        assert_eq!(saved, [backup, address]);
         connector.forget(address);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !connector.saved().is_empty() {
+        while connector.saved().len() > 1 {
             assert!(std::time::Instant::now() < deadline);
             thread::park_timeout(std::time::Duration::from_millis(2));
         }
         assert!(!client_dir.exists());
+        assert_eq!(connector.saved()[0].address, backup);
         assert_eq!(
             address_directory(directory.path(), "../../outside")
                 .parent()
