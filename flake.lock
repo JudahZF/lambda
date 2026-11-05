@@ -16,10 +16,27 @@
         "type": "github"
       }
     },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1790822859,
+        "narHash": "sha256-69xHQhAeMAD2wDXO7T2pcOZIF9Sga2W+JkmY2a11Ops=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "c59305bab2065cfecc4944690d9eedbb56f3a9fa",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "nixpkgs": "nixpkgs",
-        "rust-overlay": "rust-overlay"
+        "rust-overlay": "rust-overlay",
+        "superposition": "superposition"
       }
     },
     "rust-overlay": {
@@ -40,6 +57,27 @@
         "owner": "oxalica",
         "repo": "rust-overlay",
         "type": "github"
+      }
+    },
+    "superposition": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2",
+        "rust-overlay": [
+          "rust-overlay"
+        ]
+      },
+      "locked": {
+        "lastModified": 1792704791,
+        "narHash": "sha256-eN7ACd34eEAV9xMrEQv1NclomQy6Bsm/ti38hU/mKTY=",
+        "ref": "refs/heads/main",
+        "rev": "8589975996e49dcda6651c6cbbb1c5128f532b6c",
+        "revCount": 104,
+        "type": "git",
+        "url": "ssh://git@origin.cursor.com/judahzf/superposition.git"
+      },
+      "original": {
+        "type": "git",
+        "url": "ssh://git@origin.cursor.com/judahzf/superposition.git"
       }
     }
   },
