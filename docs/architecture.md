@@ -468,12 +468,27 @@ outputs", of 128 channels each; their IDs are kept in `tunnel/endpoints`.
   is one engine block. The clock opens only after adoption and when cycles
   run (`ClockError::TunnelWaiting`).
 - A change of the system rate or cycle size fails the clock, and the host
-  starts a new session. If the network thread has not taken the earlier
-  engine's `IoSide` (`TunnelBusy`), the host retries at a later check.
+  starts a new session. The control loop reads the size of the last cycle
+  at each pass (`Clock::failed`, one atomic), so a new cycle size starts the
+  new session at once and not at the next check: receivers arm a protected
+  group again 1 s after the commit (Tunnel AB-30). If the network thread
+  has not taken the earlier engine's `IoSide` (`TunnelBusy`), the host
+  retries at a later check.
 - `Host::tunnel_control` gives the desktop Network screen a route control
   that acts as this device.
-- The app marks each cycle that did not carry a rendered engine block as
-  not rendered, for protected flows (section 8.8).
+- Protected flows (section 8.8). The device of a main or backup engine is a
+  protected sender (`DeviceConfig::protected_sender`: capabilities key 13,
+  and not master-capable, Tunnel PROF-59). Its app calls `Block::withhold`
+  for each cycle that did not carry a rendered engine block, or that the
+  role does not let it send. The control thread reads the `ProtectSwitch`
+  commands of `Device::take_protect_switches` and sends `ProtectSelect`
+  through a control client that acts as the device, made at the first need
+  after adoption. A standalone engine never withholds.
+- Dependency: the protected-flow API is on Tunnel's `protected-flows`
+  branch (`f80719b`), and Lambda pins `473102d` on top of it, which changes
+  the host cycle size at T of its commit (before, a cycle change switched
+  every receiver). Until Tunnel pushes both, build with the local override
+  in the README.
 
 **AES67 (Linux).** AES67 is off until the host settings contain the AES67
 interface (`--aes67-interface IPv4[/PREFIX]`). The first session with the
@@ -656,7 +671,7 @@ engine is in control changes.
 | --- | --- | --- |
 | standalone | yes | not protected; nothing is withheld |
 | in control | yes | each rendered cycle of an admitted show |
-| following | refused | each rendered cycle, only while ready |
+| following | refused | each rendered cycle while ready (two exceptions below) |
 
 At start, the record `control-side` in the data directory gives the side in
 control; with none, the main side. The host writes it at each change of
@@ -692,6 +707,10 @@ host report gives each one that is false (`not-ready`):
 3. The same declared latency.
 4. Valid inputs: a session runs on its clock, and its show is admitted.
 
+The other engine's capabilities (2 and 3) are those of its last link. While
+the link is down they can be stale (the other engine may be dead), so the
+role compares them only on an open link.
+
 **Withhold.** `IoSide::process` returns true only for a block that the lead
 rendered. The Tunnel app calls `CycleWithhold::withhold` for each cycle
 without one: no engine (a start failure, a DSP fault backoff, `DspHalted`),
@@ -703,11 +722,35 @@ engine clears the flag, so a new session sends from the next pass. The flag
 is one atomic; the app reads it at each cycle. So a dead or unready engine
 gives missing slots, never valid silence.
 
+A follower sends each rendered cycle in two more cases, because receivers
+can cut only to a side that sends:
+
+- The master selected the backup side, and this is it: receivers never
+  leave the backup by themselves (AB-29). The main side stops being in
+  control at the switch, so the backup is not synced until it takes
+  control; a withhold then was silence at every receiver.
+- The follower was ready when its link went down, and the link is the only
+  reason now: it keeps the show of the last link, and the engine in control
+  may be dead. A kill of the main also cuts the link, and during a cycle
+  change receivers are disarmed until T + 1 s; a withhold then left them no
+  valid side. Any other reason withholds until it is ready on a link
+  again.
+
 **Switches.** Only an accepted `ProtectSwitch` of the engine's group
 (`SwitchEvents`, Tunnel AB-32) changes the state. The control loop reads
 them at each pass, and before it answers a claim. Loss of the link between
 the two engines changes no state. Commands for another group have no
 effect.
+
+**Side repair.** The master does not repeat a switch to a sender that it
+could not reach, and repairs only receivers from their Status (ROUTE-91).
+So once a second (the host's check) the role asks the master for the side
+that it holds for each group (`Query protection`); a side that differs from
+the last one seen comes as a `ProtectSwitch`. A reply is dropped if a switch
+came while it was on its way. In the simulated system, after a 1 s loss of
+the main's links, the old main followed the backup 140 to 150 ms after its
+link came back; before this repair both engines stayed in control. The first
+reply also tells an engine that starts which side receivers play.
 
 - Side backup. The main side, if it is in control, gives up control at
   once: it refuses edits and follows the backup side, with no operator
@@ -752,11 +795,8 @@ transaction, parameter set, scene request and show load with
 a client can watch it. The MIDI and OSC inputs are hub clients, so they get
 the same refusal.
 
-**Tunnel adapter.** The Tunnel library has no app API for AB-25, AB-32 and
-ROUTE-92 yet. `tunnel::protect::hooks` is the one place to wire it. Today it
-gives `NoWithhold`, `NoSwitches` and `NoSelect`: an engine never withholds,
-never switches, and a hand-over fails with `NoMaster`. A standalone engine
-always gets `NoWithhold`. The adapter implements:
+**Tunnel adapter.** `tunnel::protect` implements the three hooks of the
+role with the Tunnel API (section 8.5):
 
 ```rust,ignore
 pub trait CycleWithhold: Send {
@@ -766,6 +806,8 @@ pub trait CycleWithhold: Send {
 pub trait SwitchEvents: Send {
     /// Control thread, at each pass.
     fn next_switch(&mut self) -> Option<ProtectSwitch>; // group, side
+    /// Control thread, once a second. Must not wait.
+    fn check(&mut self) {}
 }
 pub trait ProtectSelect: Send {
     /// Control thread. Sends ProtectSelect(group, side); must not wait.
@@ -773,8 +815,49 @@ pub trait ProtectSelect: Send {
 }
 ```
 
-The device must also declare protected send (capabilities key 13) and
-master-capable false (Tunnel ROUTE-86).
+- `Withhold` calls `Block::withhold` (a flag in the block). A standalone
+  engine gets `NoWithhold`.
+- `TunnelSwitches` reads `Device::take_protect_switches` and maps Tunnel's
+  `GroupId` and `Side` to `NonZeroU16` and the protocol's `ProtectSide`.
+  Its `check` is the side repair above.
+- `ClientSelect` calls `Client::protect_select` and drops the reply handle:
+  the client sends and retries the request on its own thread, and the
+  switch comes back as a `ProtectSwitch`. A master that refuses it (for
+  example, a group that is not set) gives no switch, so the role does not
+  change. Before adoption the hand-over fails with `NoMaster`.
+
+**Protected group.** The group is system state on the master
+(`SetProtection`, ROUTE-86), which replaces every group. Neither the Tunnel
+CLI nor the desktop Network screen sends it yet. `lambda-engine protect`
+does, from either engine, as that engine's user: with no options it prints
+the engine's "Lambda outputs" ID; on the other engine, `protect
+--peer-endpoint ID [--master IPv4:PORT]` reads the master's groups, keeps
+the others (it drops an old group with the same ID or one of the two
+endpoints) and sends them with this group (`redundancy::set_group`).
+
+**Simulated checks (plan P5).** `tests/protected_sim.rs` runs two engines
+with the same show, a Tunnel master that is neither engine, and two
+receivers that check every presented sample, in virtual time at 48 kHz. It
+uses the production app, withhold, role and Tunnel adapter; it models the
+host's control loop. Measured:
+
+| Case | Result |
+| --- | --- |
+| DSP halt with the process alive | 0 missing samples; both cut 84 samples after the halt; the backup in control 10 ms after it |
+| Takeover, then return | the backup takes edits, the old main follows; each return loses no edit and no sample (cut 24 samples after the hand-over) |
+| Main's links lost (1 s) | 0 missing; cut after 72 samples; the old main follows 140 to 150 ms after its link returns |
+| Loss at one receiver | 0 missing; every receiver on the backup 24 samples (0.5 ms) after the first cut |
+| Blocked report | split mix after 48 156 samples (1.003 s); no engine switches |
+| Main killed | 0 missing; cut after 72 samples; the backup takes edits 5 ms (one control pass) after the kill |
+| Cycle change of both engines | no switch; plays 348 samples (7.2 ms) after T |
+| Kill at T of a cycle change | every receiver switches 48 000 samples (1.000 s) after T (AB-30); silent before, by design |
+
+Click size: the two engines' outputs match sample for sample, so at every
+cut the step from the main's last sample to the backup's first is the
+signal's own step (here −21 to −26 dBFS, the step of the −6 dBFS test
+sines at 1 and 1.5 kHz), and the cut adds none. With D11 (no media time for parameter changes), a
+change that reaches the two engines at different times can make them
+differ; that click is not measured here.
 
 **Clients.** Each engine has its own server, pairing and saved-engine entry
 on the desktop. Pair the desktop with both. After a takeover, connect to
@@ -786,13 +869,26 @@ user.
 **Known limits.**
 
 - An engine that is down during a switch (kill -9 or power loss of the
-  main) does not learn it: at its next start it does not ask the master for
-  the group's side. It starts from its `control-side` record, so a main
-  that died in control starts in control again while the backup is in
-  control: both accept edits. The operator stops the old main, or the
-  Tunnel adapter adds the question at start later. The same holds for an
-  engine whose Tunnel device misses the command while the master cannot
-  reach it (Tunnel section 9.8).
+  main) starts from its `control-side` record, so a main that died in
+  control starts in control. The side repair corrects it at its first
+  check after adoption, about 1 s after the start; until then both engines
+  accept edits. An engine whose Tunnel device misses a command is corrected
+  the same way once it reaches the master again. When neither engine can
+  reach the master, each keeps its role (Tunnel section 9.8).
+- A return does not check the slot that it cuts at (Tunnel AB-31). If a
+  receiver has no valid main slot yet (the main has just started its
+  session, or the receiver's link has just come back), it presents one
+  slot of zeros and cuts back to the backup, and the master switches the
+  group back. The operator returns once the main plays again.
+- A cycle change of one engine only (a flow of another packet time to the
+  main alone) changes its block and its latency: the other engine is not
+  ready (`Latency`) and withholds until both run the same cycle, so the
+  group is not protected then. Route each input to both engines.
+- After a cycle change the new session must play within 1 s of T, or
+  receivers switch to the backup when they arm again. The host starts it at
+  the next pass; the engine start time counts, and a block size with no
+  calibration table measures one first. Calibrate each cycle size in
+  advance.
 - A takeover while the main is down loses the edits that did not reach the
   backup. A takeover with the main alive and the link open loses none,
   unless the release takes more than `CLAIM_TIMEOUT`.
