@@ -50,52 +50,78 @@ pub struct HostReport {
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub struct RedundancyReport {
-    /// Key 0: the protected group of the main and the backup.
+    /// Key 0: the protected group of the two engines.
     #[n(0)]
     pub group: NonZeroU16,
-    /// Key 1: the role and its state.
+    /// Key 1: the state.
     #[n(1)]
     pub state: RedundancyState,
-    /// Key 2: why a backup on standby is not ready. Empty: it is ready, or
-    /// the engine is not a backup on standby.
+    /// Key 2: why this engine, while it follows, is not ready. Empty: it
+    /// is ready, or it is in control.
     #[n(2)]
     pub not_ready: Vec<NotReady>,
+    /// Key 3: the side of the group that this engine's flows are.
+    #[n(3)]
+    pub side: ProtectSide,
+    /// Key 4: for an engine in control, the other engine's last status:
+    /// empty if it is ready, else why not. Absent while the other engine
+    /// does not follow this one, and on an engine that follows.
+    #[n(4)]
+    pub peer: Option<Vec<NotReady>>,
 }
 
-/// The role of an engine and its state. Only an engine in control accepts
-/// edits. CDDL `redundancy-state`.
+/// The side of a Tunnel protected group (Tunnel `protect-role`): which of
+/// the group's two source endpoints an engine sends. CDDL `protect-side`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum ProtectSide {
+    /// The main endpoint. Receivers play it first.
+    #[n(0)]
+    Main,
+    /// The backup endpoint.
+    #[n(1)]
+    Backup,
+}
+
+impl ProtectSide {
+    /// The other side.
+    #[must_use]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Main => Self::Backup,
+            Self::Backup => Self::Main,
+        }
+    }
+}
+
+/// The state of an engine in a protected group. Only the engine in
+/// control accepts edits. CDDL `redundancy-state`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(index_only)]
 pub enum RedundancyState {
-    /// The main engine. It is in control.
+    /// The engine accepts edits. Its flows are the ones that receivers
+    /// play, or they return to them by themselves.
     #[n(0)]
-    Main,
-    /// A main engine that the backup replaced. It sends no protected flows
-    /// and accepts no edits until an operator adds it again.
-    #[n(1)]
-    Retired,
-    /// A backup engine that follows its main. It accepts no edits. It
-    /// sends its protected flows only while it is ready.
-    #[n(2)]
-    Standby,
-    /// A backup engine after the Tunnel master confirmed the takeover. It
-    /// is in control.
-    #[n(3)]
     InControl,
+    /// The engine follows the engine in control. It accepts no edits. It
+    /// sends its protected flows only while it is ready.
+    #[n(1)]
+    Following,
 }
 
-/// Why a backup engine on standby is not ready. CDDL `not-ready`.
+/// Why an engine that follows is not ready. CDDL `not-ready`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(flat)]
 pub enum NotReady {
-    /// No link to the main engine, for this reason.
+    /// No link to the engine in control, for this reason.
     #[n(0)]
     Link(#[n(0)] String),
-    /// The backup waits for a snapshot of the main's show.
+    /// The engine waits for a snapshot of the show of the engine in
+    /// control.
     #[n(1)]
     Syncing,
-    /// The backup did not apply a change of the main, for this reason. It
-    /// takes a new snapshot later.
+    /// The engine did not apply a change of the engine in control, for
+    /// this reason. It takes a new snapshot later.
     #[n(2)]
     Diverged(#[n(0)] String),
     /// The two engines do not run the same FX kinds and plug-ins.
@@ -104,14 +130,14 @@ pub enum NotReady {
     /// The declared latencies differ, in samples.
     #[n(4)]
     Latency {
-        /// The main's declared latency.
+        /// The declared latency of the engine in control.
         #[n(0)]
-        main: u32,
-        /// The backup's declared latency.
+        control: u32,
+        /// This engine's declared latency.
         #[n(1)]
-        backup: u32,
+        own: u32,
     },
-    /// The backup's inputs are not valid: its clock does not run, its
+    /// The engine's inputs are not valid: its clock does not run, its
     /// engine is down, or its show is not admitted.
     #[n(5)]
     Inputs,

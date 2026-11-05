@@ -128,6 +128,9 @@ request = [0, subscribe]
         / [3, show-request]
         / [4, scene-request]
         / [5, plugin-request]
+        / [6]                                 ; HandOver: ask the Tunnel master to switch the
+                                              ; protected group to the other engine (ProtectSelect)
+        / [7, peer-request]                   ; between the two engines of a protected group
 
 state-mode = [0]                              ; Off
            / [1]                              ; Snapshot
@@ -161,6 +164,17 @@ plugin-request = [0]                          ; Catalog: answer Plugins
                / [1, fx-id]                   ; Params of a plug-in instance: answer PluginParams
                / [2, fx-id]                   ; State: saves it in the show, answer PluginState
 
+; The engine that follows sends Status after each change. Claim: the Tunnel
+; master switched the group to it; answer released, peer-not-ready or
+; failed not-switched.
+peer-request = [0, peer-status]               ; Status
+             / [1]                            ; Claim
+
+peer-status = {
+  ? 0 => [run-id, revision],                  ; the show of the engine in control; absent: not synced
+  1 => [* not-ready],                         ; empty: ready
+}
+
 scene-request = [0, scene-id, u16, tstr, ramp, recall-scope]   ; Store
               / [1, scene-id]                                  ; Update
               / [2, scene-id]                                  ; Recall
@@ -182,6 +196,8 @@ response = [0]                                ; Done
          / [10, [* plugin-ref]]               ; Plugins: the catalogue
          / [11, [* plugin-param]]             ; PluginParams
          / [12, bstr .size (0..262144)]       ; PluginState
+         / [13, revision]                     ; Released: control released after this revision
+         / [14, [* not-ready]]                ; PeerNotReady: the other engine; empty: no status
 
 accepted = {
   0 => revision,
@@ -231,9 +247,12 @@ plugin-param = {
   5 => bool,                                  ; read only
 }
 
+; not-in-control: the engine follows; it refuses requests that change the
+; show, and HandOver. not-protected: no redundancy role. not-switched: the
+; master has not switched the group to the engine that claims. no-master:
+; the request could not be sent to the Tunnel master.
 failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4,
-             not-in-control: 5 )            ; a backup on standby or a retired main
-                                            ; refuses requests that change the show
+             not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8 )
 
 ; ---------------------------------------------------------------- pushed
 
@@ -324,21 +343,24 @@ rack-report = {
 redundancy-report = {
   0 => protect-group,
   1 => redundancy-state,
-  2 => [* not-ready],                         ; why a backup on standby is not ready
+  2 => [* not-ready],                         ; why this engine, following, is not ready
+  3 => protect-side,                          ; the side that this engine's flows are
+  ? 4 => [* not-ready],                       ; in control: the other engine's last status;
+                                              ; empty: ready; absent: it does not follow
 }
+
+protect-side = &( main: 0, backup: 1 )        ; Tunnel protect-role
 
 protect-group = 1..65535                      ; the Tunnel protected group (Tunnel ROUTE-85)
 
-redundancy-state = &( main: 0,                ; the main; in control
-                      retired: 1,             ; a main that the backup replaced
-                      standby: 2,             ; a backup that follows the main
-                      in-control: 3 )         ; a backup after the master's takeover
+redundancy-state = &( in-control: 0,          ; accepts edits
+                      following: 1 )          ; follows the engine in control; refuses edits
 
-not-ready = [0, tstr]                         ; Link: no link to the main, why
+not-ready = [0, tstr]                         ; Link: no link to the engine in control, why
           / [1]                               ; Syncing: waits for a snapshot
-          / [2, tstr]                         ; Diverged: a change of the main did not apply, why
+          / [2, tstr]                         ; Diverged: a change did not apply, why
           / [3]                               ; Inventory: FX kinds or plug-ins differ
-          / [4, main: u32, backup: u32]       ; Latency: declared latencies differ, samples
+          / [4, control: u32, own: u32]       ; Latency: declared latencies differ, samples
           / [5]                               ; Inputs: no clock, engine down or show not admitted
 
 clock-report = [0]                            ; Running

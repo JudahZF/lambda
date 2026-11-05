@@ -284,13 +284,16 @@ impl EngineControl {
             Request::Show(request) => self.show_request(from, request, now, out),
             Request::Scene(request) => self.scene_request(request, now, out),
             Request::Plugin(request) => self.plugin_request(request, now, out),
+            // The host's redundancy role answers these; an engine alone has
+            // no role.
+            Request::HandOver | Request::Peer(_) => Response::Failed(Failure::NotProtected),
         }
     }
 
-    /// Applies a change that another engine committed: a backup engine
-    /// follows its main this way (architecture section 8.8). Edits and a
-    /// show need admission here; a show replaces the running show as a
-    /// show load does. The change commits as a new revision of this engine
+    /// Applies a change that another engine committed: an engine of a
+    /// protected group follows the engine in control this way
+    /// (architecture section 8.8). Edits and a show need admission here; a
+    /// show replaces the running show as a show load does. The change commits as a new revision of this engine
     /// and goes to its own subscribers.
     pub fn follow(&mut self, change: Change, now: Instant, out: &mut Vec<Outgoing>) -> Response {
         match change {

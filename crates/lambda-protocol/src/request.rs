@@ -206,4 +206,43 @@ pub enum Request {
     /// Plug-in parameter values change with [`Request::Set`].
     #[n(5)]
     Plugin(#[n(0)] PluginRequest),
+    /// Asks the Tunnel master to switch the protected group to the other
+    /// engine (Tunnel `ProtectSelect`). Only the engine in control accepts
+    /// it, and only while the other engine is ready. Answer: `Done` once
+    /// the request is sent to the master.
+    #[n(6)]
+    HandOver,
+    /// A request between the two engines of a protected group.
+    #[n(7)]
+    Peer(#[n(0)] PeerRequest),
+}
+
+/// A request from the engine that follows to the engine in control of a
+/// protected group (architecture section 8.8). CDDL `peer-request`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(flat)]
+pub enum PeerRequest {
+    /// The follower's state. It sends one after each change. Answer:
+    /// `Done`.
+    #[n(0)]
+    Status(#[n(0)] PeerStatus),
+    /// The Tunnel master switched the group to the follower: it asks the
+    /// engine in control to stop edits. Answer: `Released` with the last
+    /// revision, `PeerNotReady` while the last status is not ready at the
+    /// current revision, or `Failed(NotSwitched)`.
+    #[n(1)]
+    Claim,
+}
+
+/// The state of the engine that follows. CDDL `peer-status`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct PeerStatus {
+    /// Key 0: the run and the revision of the engine in control that the
+    /// follower's show is at. Absent while it is not synced.
+    #[n(0)]
+    pub synced: Option<(RunId, Revision)>,
+    /// Key 1: why the follower is not ready. Empty: it is ready.
+    #[n(1)]
+    pub not_ready: Vec<crate::NotReady>,
 }
