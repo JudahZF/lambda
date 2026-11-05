@@ -14,7 +14,10 @@ Usage:
       [--workers N] [--budget PERCENT]
       [--midi-input NAME ...] [--tunnel-interface IPv4[/PREFIX] ...]
       [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off] [--aes67-priority1 N]
+      [--role standalone|main|backup] [--group N] [--main HOST[:PORT]]
   lambda-engine pair [--data-dir D]
+  lambda-engine pair-main --code DDDDDD [--data-dir D]
+  lambda-engine rejoin [--data-dir D]
   lambda-engine calibrate [--data-dir D]
   lambda-engine devices
   lambda-engine midi
@@ -24,14 +27,20 @@ serve runs until Ctrl-C or SIGTERM. In an interactive terminal it prints each ne
 pairing code. Under systemd it reports readiness and sends watchdog keep-alives.
 pair prints a pairing code of the serve that runs with this data directory. Run it as
 the engine's user or root. Saved tokens still work. The budget defaults to 70%.
---port, --name, --midi-input, --tunnel-interface, the --aes67 options, --workers and --budget
-are saved in the data directory settings.
+--port, --name, --midi-input, --tunnel-interface, the --aes67 options, the role options,
+--workers and --budget are saved in the data directory settings.
 Repeat --midi-input for each input. midi lists the available input names.
 Give one or two --tunnel-interface addresses for paths A and B (default prefix 24).
 Tunnel is off until interfaces are configured and the device is adopted.
 AES67 (Linux) needs --aes67-interface. By default the engine may be the PTP
 grandmaster at priority1 250 (any real grandmaster wins); --aes67-master off
 only follows. PTP binds UDP 319 and 320: give the binary CAP_NET_BIND_SERVICE.
+Redundancy (Tunnel only): give the main --role main --group N and the backup
+--role backup --group N --main HOST[:PORT], with the same group. The backup follows the
+main and accepts edits only after the Tunnel master confirms a takeover. Pair the
+backup once: run lambda-engine pair on the main, then lambda-engine pair-main --code
+on the backup, as the backup engine's user. After a takeover the old main stays out
+until lambda-engine rejoin on its machine adds it again.
 calibrate replaces the cost table for the configured device and format.
 render writes 32-bit float WAV at the show's rate. It keeps the input duration,
 including the engine's leading latency; it does not drain effect tails.
@@ -42,6 +51,8 @@ pub(crate) enum Command {
     Help,
     Serve(Serve),
     Pair(DataDir),
+    PairMain(DataDir, String),
+    Rejoin(DataDir),
     Calibrate(DataDir),
     Devices,
     Midi,
@@ -58,6 +69,7 @@ pub(crate) struct Serve {
     pub midi_inputs: Vec<String>,
     pub tunnel_interfaces: Vec<tunnel_types::Interface>,
     pub aes67: lambda_host::options::Aes67Options,
+    pub role: lambda_host::options::RoleOptions,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -85,6 +97,30 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         Some("serve") => parse_serve(args).map(Command::Serve),
         Some("calibrate") => parse_data_dir(args, "calibrate").map(Command::Calibrate),
         Some("pair") => parse_data_dir(args, "pair").map(Command::Pair),
+        Some("rejoin") => parse_data_dir(args, "rejoin").map(Command::Rejoin),
+        Some("pair-main") => {
+            let (mut data, mut code) = (None, None);
+            while let Some(flag) = args.pop_front() {
+                let value = value(&mut args, &flag)?;
+                match flag.to_str() {
+                    Some("--data-dir") => unique(&mut data, PathBuf::from(value), "--data-dir")?,
+                    Some("--code") => {
+                        let text = value.into_string().map_err(|_| "--code must be text")?;
+                        unique(&mut code, text, "--code")?;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unknown pair-main option {}",
+                            flag.to_string_lossy()
+                        ));
+                    }
+                }
+            }
+            Ok(Command::PairMain(
+                data.map_or(DataDir::Default, DataDir::At),
+                code.ok_or("pair-main needs --code, from lambda-engine pair on the main")?,
+            ))
+        }
         Some("devices") if args.is_empty() => Ok(Command::Devices),
         Some("midi") if args.is_empty() => Ok(Command::Midi),
         Some("render") => {
@@ -191,6 +227,10 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
                 let value = value.to_str().ok_or(format!("{flag} must be text"))?;
                 options.aes67.parse(flag, value)?;
             }
+            Some(flag @ ("--role" | "--group" | "--main")) => {
+                let value = value.to_str().ok_or(format!("{flag} must be text"))?;
+                options.role.parse(flag, value)?;
+            }
             Some("--name") => {
                 let name = value.into_string().map_err(|_| "--name must be text")?;
                 if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
@@ -202,6 +242,7 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
         }
     }
     options.data = data.map_or(DataDir::Default, DataDir::At);
+    options.role.role()?;
     Ok(options)
 }
 
@@ -354,5 +395,48 @@ mod tests {
         };
         assert_eq!(options.aes67.master, Some(false));
         assert!(arguments(&["serve", "--aes67-master", "off", "--aes67-master", "on"]).is_err());
+    }
+
+    #[test]
+    fn role_options_need_their_group_and_main() {
+        let Command::Serve(options) = arguments(&[
+            "serve",
+            "--role",
+            "backup",
+            "--group",
+            "7",
+            "--main",
+            "10.0.0.10:5190",
+        ])
+        .unwrap() else {
+            panic!("expected serve")
+        };
+        assert_eq!(
+            options.role.role().unwrap(),
+            Some(lambda_host::redundancy::Role::Backup {
+                group: NonZeroU16::new(7).unwrap(),
+                main: "10.0.0.10:5190".into(),
+            })
+        );
+        for args in [
+            vec!["serve", "--role", "main"],
+            vec!["serve", "--role", "backup", "--group", "7"],
+            vec!["serve", "--role", "main", "--group", "7", "--main", "m"],
+            vec!["serve", "--role", "standalone", "--group", "7"],
+            vec!["serve", "--group", "7"],
+            vec!["serve", "--role", "main", "--group", "0"],
+            vec!["serve", "--role", "spare"],
+            vec!["pair-main"],
+        ] {
+            assert!(arguments(&args).is_err(), "{args:?}");
+        }
+        assert_eq!(
+            arguments(&["pair-main", "--code", "123456"]).unwrap(),
+            Command::PairMain(DataDir::Default, "123456".into())
+        );
+        assert_eq!(
+            arguments(&["rejoin"]).unwrap(),
+            Command::Rejoin(DataDir::Default)
+        );
     }
 }

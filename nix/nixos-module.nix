@@ -39,6 +39,24 @@ let
   ]
   ++ lib.optional (cfg.jack.driver == "alsa") "-n${toString cfg.jack.periods}";
   nullOrParam = name: value: lib.optional (value != null) "${name}=${toString value}";
+  roleArgs =
+    let
+      r = cfg.redundancy;
+    in
+    lib.optionals (r.role != null) (
+      [
+        "--role"
+        r.role
+      ]
+      ++ lib.optionals (r.role != "standalone") [
+        "--group"
+        (toString r.group)
+      ]
+      ++ lib.optionals (r.role == "backup") [
+        "--main"
+        r.main
+      ]
+    );
 in
 {
   imports = [ superpositionModule ];
@@ -83,6 +101,37 @@ in
         "10.0.0.2/24"
       ];
       description = "More `lambda-engine serve` options, such as the Tunnel or AES67 interfaces.";
+    };
+
+    # Redundancy (product plan section 08): a backup engine follows its main and takes over when
+    # the Tunnel master switches the protected group. It needs the Tunnel clock.
+    redundancy = {
+      role = mkOption {
+        type = types.nullOr (
+          types.enum [
+            "standalone"
+            "main"
+            "backup"
+          ]
+        );
+        default = null;
+        description = "The engine's role. Null keeps the role in the settings (standalone at first).";
+      };
+      group = mkOption {
+        type = types.nullOr (types.ints.between 1 65535);
+        default = null;
+        description = "The Tunnel protected group of the main and the backup. Both use the same group.";
+      };
+      main = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "10.0.0.10:5190";
+        description = ''
+          The main engine's control address, for a backup. Pair the backup once with
+          `sudo -u lambda lambda-engine pair-main --code CODE`, with a code from
+          `lambda-engine pair` on the main.
+        '';
+      };
     };
 
     openFirewall = mkOption {
@@ -205,6 +254,22 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion =
+          lib.elem cfg.redundancy.role [
+            null
+            "standalone"
+          ]
+          || cfg.redundancy.group != null;
+        message = "services.lambda-engine.redundancy.group is needed for a main or a backup.";
+      }
+      {
+        assertion = cfg.redundancy.role != "backup" || cfg.redundancy.main != null;
+        message = "services.lambda-engine.redundancy.main is needed for a backup.";
+      }
+    ];
+
     # rtprio 95 (its default), preempt=full threadirqs, ntsync, the pinned Wine and Xvfb.
     programs.superposition.enable = true;
 
@@ -288,6 +353,7 @@ in
             "--name"
             cfg.name
           ]
+          ++ roleArgs
           ++ cfg.extraArgs
         );
         User = "lambda";
