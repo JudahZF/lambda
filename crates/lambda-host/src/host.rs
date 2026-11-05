@@ -335,7 +335,10 @@ impl Host {
         let redundancy = Redundancy::new(
             &settings,
             &paths,
-            Box::new(crate::tunnel::protect::DeviceSwitches(Arc::clone(&tunnel))),
+            crate::redundancy::Master {
+                switches: Box::new(crate::tunnel::protect::DeviceSwitches(Arc::clone(&tunnel))),
+                select: Box::new(crate::tunnel::protect::DeviceSelect(Arc::clone(&tunnel))),
+            },
             Arc::clone(&send),
             Instant::now(),
         );
@@ -952,9 +955,10 @@ struct Clients {
 }
 
 impl Clients {
-    /// Handles one client event. A request that changes the show gets
+    /// Handles one client event. The role answers `HandOver` and the
+    /// requests of the other engine. A request that changes the show gets
     /// `Failure::NotInControl` while the role is not in control.
-    fn handle(&mut self, control: &mut EngineControl, redundancy: &Redundancy, event: Inbound) {
+    fn handle(&mut self, control: &mut EngineControl, redundancy: &mut Redundancy, event: Inbound) {
         match event {
             Inbound::Message(id, ClientMessage::Hello(hello)) => {
                 // The transport authenticates a client before it forwards
@@ -981,11 +985,18 @@ impl Clients {
                     self.inbox.send(id, EngineMessage::Refused(refusal));
                     return;
                 }
-                if redundancy.refuses(&body) {
-                    let refused =
-                        lambda_protocol::Response::Failed(lambda_protocol::Failure::NotInControl);
+                let answer = redundancy
+                    .answer(id, &body, control, Instant::now())
+                    .or_else(|| {
+                        redundancy
+                            .refuses(&body)
+                            .then_some(lambda_protocol::Response::Failed(
+                                lambda_protocol::Failure::NotInControl,
+                            ))
+                    });
+                if let Some(answer) = answer {
                     self.inbox
-                        .send(id, EngineMessage::Response(request, Box::new(refused)));
+                        .send(id, EngineMessage::Response(request, Box::new(answer)));
                     return;
                 }
                 if let Request::Subscribe(subscribe) = &body {
@@ -1004,6 +1015,7 @@ impl Clients {
             Inbound::Detached(id) => {
                 self.greeted.remove(&id);
                 self.midi.remove(&id);
+                redundancy.detached(id);
                 control.disconnect(id);
             }
         }
@@ -1218,6 +1230,7 @@ impl ControlLoop {
         let mut next_check = Instant::now() + CHECK_INTERVAL;
         while !self.stop.load(Ordering::Acquire) {
             self.heartbeat.fetch_add(1, Ordering::Relaxed);
+            let role_changed;
             match &mut state {
                 State::Running(session) => {
                     let wait = next_tick.saturating_duration_since(Instant::now());
@@ -1225,14 +1238,14 @@ impl ControlLoop {
                     events.extend(self.clients.inbox.wait(wait));
                     for event in events {
                         self.clients
-                            .handle(&mut session.control, &self.redundancy, event);
+                            .handle(&mut session.control, &mut self.redundancy, event);
                     }
                     let health = Health {
                         running: true,
                         clock: session.clock.is_some(),
                         admitted: session.control.unadmitted().is_none(),
                     };
-                    self.redundancy.poll(
+                    role_changed = self.redundancy.poll(
                         Some(&mut session.control),
                         health,
                         Instant::now(),
@@ -1253,9 +1266,14 @@ impl ControlLoop {
                         clock: false,
                         admitted: false,
                     };
-                    self.redundancy
-                        .poll(None, down, Instant::now(), &mut self.clients.out);
+                    role_changed =
+                        self.redundancy
+                            .poll(None, down, Instant::now(), &mut self.clients.out);
                 }
+            }
+            // A change of control reaches the other engine at once.
+            if role_changed {
+                self.publish(&state, Instant::now());
             }
             self.send_midi(Instant::now());
             if self.manual.swap(false, Ordering::AcqRel) {
@@ -1837,6 +1855,7 @@ mod tests {
 
     fn test_loop(root: &Path) -> (ControlLoop, Session, Hub, mpsc::SyncSender<MidiEvent>) {
         let mut context = context(root);
+        let paths = context.paths.clone();
         let show = Show::new(
             ShowId::generate(),
             "Faults",
@@ -1872,10 +1891,13 @@ mod tests {
             learned: HashMap::new(),
             redundancy: Redundancy::with_link(
                 &crate::redundancy::Role::Standalone,
-                root.join("retired"),
-                Box::new(crate::tunnel::protect::NoSwitches),
+                &paths,
+                crate::redundancy::Master {
+                    switches: Box::new(crate::tunnel::protect::NoSwitches),
+                    select: Box::new(crate::tunnel::protect::NoSelect),
+                },
                 Arc::new(AtomicBool::new(false)),
-                Box::new(|| unreachable!("a standalone engine has no main")),
+                Box::new(|| unreachable!("a standalone engine has no peer")),
                 Instant::now(),
             ),
         };
@@ -1905,7 +1927,7 @@ mod tests {
         for event in control.clients.inbox.drain() {
             control
                 .clients
-                .handle(&mut session.control, &control.redundancy, event);
+                .handle(&mut session.control, &mut control.redundancy, event);
         }
     }
 
@@ -2109,7 +2131,7 @@ mod tests {
         for event in std::mem::take(&mut control.clients.pending) {
             control
                 .clients
-                .handle(&mut session.control, &control.redundancy, event);
+                .handle(&mut session.control, &mut control.redundancy, event);
         }
         assert!(matches!(
             waiting.try_recv().unwrap(),

@@ -253,6 +253,8 @@ pub struct Server {
     data_dir: PathBuf,
     /// The bound local socket, removed at stop.
     local: Option<PathBuf>,
+    /// For the local socket's requests to the engine.
+    hub: Hub,
 }
 
 impl Server {
@@ -330,7 +332,7 @@ impl Server {
             .enable_all()
             .build()?;
         let (shutdown, stop) = oneshot::channel();
-        let state = Arc::clone(&pairing);
+        let (state, local_hub) = (Arc::clone(&pairing), hub.clone());
         let handle = runtime.handle().clone();
         let worker = thread::Builder::new()
             .name("lambda-websocket".into())
@@ -359,12 +361,14 @@ impl Server {
             runtime: handle,
             data_dir,
             local: None,
+            hub: local_hub,
         })
     }
 
     /// Listens on the local socket (`<data>/local.sock`), so that the engine's
     /// user or root can open pairing with [`local::open_pairing`], also when
-    /// [`ServerConfig::pairing`] is false. It stops with the server.
+    /// [`ServerConfig::pairing`] is false, and hand control to the other
+    /// engine with [`local::hand_over`]. It stops with the server.
     ///
     /// # Errors
     /// Another engine listens there, or the socket could not be bound.
@@ -373,8 +377,11 @@ impl Server {
         let path = self.data_dir.join(local::SOCKET_NAME);
         let listener = local::bind(&path)?;
         self.local = Some(path);
-        self.runtime
-            .spawn(local::serve(listener, Arc::clone(&self.pairing)));
+        self.runtime.spawn(local::serve(
+            listener,
+            Arc::clone(&self.pairing),
+            self.hub.clone(),
+        ));
         Ok(())
     }
 

@@ -7,8 +7,8 @@
 //! | `tls/` | The engine certificate and key |
 //! | `clients/` | Paired client tokens, hashed |
 //! | `remote-clients/` | Desktop remote addresses, bearer tokens and TLS pins |
-//! | `main-client/` | A backup engine's token and TLS pin for its main engine |
-//! | `retired` | Present while a main engine is replaced by its backup |
+//! | `peer-client/` | The token and TLS pin for the other engine of a protected group |
+//! | `control-side` | The side of the protected group in control: `main` or `backup` |
 //! | `tunnel/` | Tunnel device state and endpoint IDs |
 //! | `settings` | Host settings, CBOR |
 
@@ -21,6 +21,7 @@ use lambda_protocol::EngineId;
 use uuid::Uuid;
 
 use crate::redundancy::Role;
+use crate::tunnel::protect::Side;
 
 /// The environment variable that overrides the default data directory.
 pub const DATA_DIR_VAR: &str = "LAMBDA_DATA_DIR";
@@ -88,7 +89,7 @@ pub struct Paths {
     tls: PathBuf,
     clients: PathBuf,
     remote_clients: PathBuf,
-    main_client: PathBuf,
+    peer_client: PathBuf,
     tunnel: PathBuf,
     settings: PathBuf,
 }
@@ -108,18 +109,27 @@ impl Paths {
             tls: root.join("tls"),
             clients: root.join("clients"),
             remote_clients: root.join("remote-clients"),
-            main_client: root.join("main-client"),
+            peer_client: root.join("peer-client"),
             tunnel: root.join("tunnel"),
             settings: root.join("settings"),
             root,
         };
+        // Before settings version 6, only a backup had credentials, for
+        // its main.
+        let legacy = paths.root.join("main-client");
+        if legacy.is_dir() && !paths.peer_client.exists() {
+            fs::rename(&legacy, &paths.peer_client).map_err(|source| PathsError::Io {
+                path: legacy.clone(),
+                source,
+            })?;
+        }
         for dir in [
             &paths.shows,
             &paths.calibration,
             &paths.tls,
             &paths.clients,
             &paths.remote_clients,
-            &paths.main_client,
+            &paths.peer_client,
             &paths.tunnel,
         ] {
             fs::create_dir_all(dir).map_err(|source| PathsError::Io {
@@ -161,16 +171,16 @@ impl Paths {
         &self.remote_clients
     }
 
-    /// A backup engine's credential store for its main engine: the token
-    /// and the certificate pin.
-    pub fn main_client(&self) -> &Path {
-        &self.main_client
+    /// The credential store for the other engine of a protected group:
+    /// the token and the certificate pin.
+    pub fn peer_client(&self) -> &Path {
+        &self.peer_client
     }
 
-    /// The marker file of a main engine that its backup replaced. The
-    /// host writes it at the takeover; `lambda-engine rejoin` removes it.
-    pub fn retired(&self) -> PathBuf {
-        self.root.join("retired")
+    /// The record of the side of the protected group in control. The host
+    /// writes it at each change of control.
+    pub fn control_side(&self) -> PathBuf {
+        self.root.join("control-side")
     }
 
     /// The TLS directory: certificate and key.
@@ -195,7 +205,7 @@ impl Paths {
 }
 
 /// The version of the settings document.
-const SETTINGS_VERSION: u16 = 5;
+const SETTINGS_VERSION: u16 = 6;
 
 /// Version 1 settings, before explicit Tunnel interfaces.
 type LegacySettingsDocument = (u16, EngineId, String, u16, Vec<String>);
@@ -234,11 +244,13 @@ type Version4SettingsDocument = (
     Option<u8>,
 );
 
-/// The redundancy role: none for standalone, else `[0, group]` for a main
-/// and `[1, group, main address]` for a backup.
+/// The redundancy role: none for standalone, else `[side, group, peer
+/// address]`, with side 0 for main and 1 for backup. Version 5 has the
+/// same shape: a main has no peer address, a backup has its main's.
 type RoleDocument = (u8, u16, Option<String>);
 
-/// Version 5 adds the redundancy role.
+/// Version 5 adds the redundancy role; version 6 gives a main its peer
+/// address. The two have one shape.
 type SettingsDocument = (
     u16,
     EngineId,
@@ -402,8 +414,14 @@ impl Settings {
             self.aes67_master,
             match &self.role {
                 Role::Standalone => None,
-                Role::Main { group } => Some((0, group.get(), None)),
-                Role::Backup { group, main } => Some((1, group.get(), Some(main.clone()))),
+                Role::Protected { group, side, peer } => Some((
+                    match side {
+                        Side::Main => 0,
+                        Side::Backup => 1,
+                    },
+                    group.get(),
+                    peer.clone(),
+                )),
             },
         );
         write_atomic(paths.settings(), &cbor::encode(&document))
@@ -414,6 +432,12 @@ impl Settings {
 /// Versions 1 to 4 get the defaults of the fields that they lack.
 fn migrate(bytes: &[u8]) -> Result<SettingsDocument, CborError> {
     cbor::decode::<SettingsDocument>(bytes)
+    .map(|mut document| {
+        if document.0 == 5 {
+            document.0 = SETTINGS_VERSION;
+        }
+        document
+    })
     .or_else(|_| {
         let (version, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master): Version4SettingsDocument = cbor::decode(bytes)?;
         if version != 4 { return Err(CborError::UnknownValue); }
@@ -440,14 +464,15 @@ fn migrate(bytes: &[u8]) -> Result<SettingsDocument, CborError> {
 }
 
 /// The role of a role document.
-fn decode_role((kind, group, main): RoleDocument) -> Result<Role, PathsError> {
+fn decode_role((side, group, peer): RoleDocument) -> Result<Role, PathsError> {
     let malformed = || PathsError::Settings(CborError::Malformed);
     let group = std::num::NonZeroU16::new(group).ok_or_else(malformed)?;
-    match (kind, main) {
-        (0, None) => Ok(Role::Main { group }),
-        (1, Some(main)) => Ok(Role::Backup { group, main }),
-        _ => Err(malformed()),
-    }
+    let side = match side {
+        0 => Side::Main,
+        1 => Side::Backup,
+        _ => return Err(malformed()),
+    };
+    Ok(Role::Protected { group, side, peer })
 }
 
 /// Writes `bytes` to `path` atomically: a temporary file in the same
@@ -498,7 +523,23 @@ mod tests {
         assert_eq!(Settings::load(&paths).unwrap(), changed);
         fs::remove_dir_all(root).unwrap();
     }
+    /// A backup paired before version 6 keeps its pairing with the main.
     #[test]
+    fn main_credentials_become_peer_credentials() {
+        let root = std::env::temp_dir().join(format!("lambda-paths-{}", Uuid::now_v7()));
+        fs::create_dir_all(root.join("main-client")).unwrap();
+        fs::write(root.join("main-client/token"), b"token").unwrap();
+        let paths = Paths::open(&DataDir::At(root.clone())).unwrap();
+        assert_eq!(
+            fs::read(paths.peer_client().join("token")).unwrap(),
+            b"token"
+        );
+        assert!(!root.join("main-client").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "one document per settings version")]
     fn old_settings_migrate_and_network_settings_round_trip() {
         let root = std::env::temp_dir().join(format!("lambda-settings-{}", Uuid::now_v7()));
         let paths = Paths::open(&DataDir::At(root.clone())).unwrap();
@@ -574,19 +615,52 @@ mod tests {
         assert_eq!(Settings::load(&paths).unwrap(), settings);
         assert_eq!(settings.role, Role::Standalone);
         let group = std::num::NonZeroU16::new(7).unwrap();
-        for role in [
-            Role::Main { group },
-            Role::Backup {
-                group,
-                main: "10.0.0.10:5190".into(),
-            },
+        // Version 5: a main without its backup's address, a backup with
+        // its main's.
+        for (role, migrated) in [
+            (
+                (0, 7, None),
+                Role::Protected {
+                    group,
+                    side: Side::Main,
+                    peer: None,
+                },
+            ),
+            (
+                (1, 7, Some("10.0.0.10:5190".to_owned())),
+                Role::Protected {
+                    group,
+                    side: Side::Backup,
+                    peer: Some("10.0.0.10:5190".into()),
+                },
+            ),
         ] {
-            settings.role = role;
-            settings.save(&paths).unwrap();
+            let version5: SettingsDocument = (
+                5,
+                settings.engine,
+                settings.name.clone(),
+                settings.port,
+                settings.midi_inputs.clone(),
+                version2.5,
+                settings.workers,
+                Some(60),
+                Some((u32::from(Ipv4Addr::new(192, 168, 10, 2)), 24)),
+                None,
+                Some(role),
+            );
+            write_atomic(paths.settings(), &cbor::encode(&version5)).unwrap();
+            settings.role = migrated;
             assert_eq!(Settings::load(&paths).unwrap(), settings);
         }
+        settings.role = Role::Protected {
+            group,
+            side: Side::Main,
+            peer: Some("10.0.0.11:5190".into()),
+        };
+        settings.save(&paths).unwrap();
+        assert_eq!(Settings::load(&paths).unwrap(), settings);
         assert!(paths.remote_clients().is_dir());
-        assert!(paths.main_client().is_dir());
+        assert!(paths.peer_client().is_dir());
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -96,6 +96,7 @@ pub struct TunnelIo {
     link: AppLink,
     endpoints: Endpoints,
     switches: Box<dyn protect::SwitchEvents>,
+    select: Box<dyn protect::ProtectSelect>,
 }
 
 impl std::fmt::Debug for TunnelIo {
@@ -137,12 +138,26 @@ impl TunnelIo {
             link,
             endpoints,
             switches: hooks.switches,
+            select: hooks.select,
         })
     }
 
     /// The next `ProtectSwitch` that the device accepted, or `None`.
     pub fn next_switch(&mut self) -> Option<protect::ProtectSwitch> {
         self.switches.next_switch()
+    }
+
+    /// Asks the Tunnel master to switch `group` to `side` (ROUTE-92).
+    ///
+    /// # Errors
+    ///
+    /// The command could not be sent.
+    pub fn select(
+        &mut self,
+        group: std::num::NonZeroU16,
+        side: protect::Side,
+    ) -> Result<(), protect::SelectError> {
+        self.select.select(group, side)
     }
 
     /// The configuration for the next engine: the system rate, the cycle

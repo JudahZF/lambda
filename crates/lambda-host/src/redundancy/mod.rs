@@ -1,20 +1,32 @@
-//! The redundancy role: a main engine and a hot-standby backup engine on
-//! protected Tunnel flows (architecture section 8.8, product plan section
-//! 08).
+//! The redundancy role: two engines of one protected group of Tunnel flows,
+//! one in control and one that follows it (architecture section 8.8,
+//! product plan section 08).
 //!
-//! | Role | State | Edits | Protected flows |
-//! | --- | --- | --- | --- |
-//! | standalone | | yes | not protected; nothing is withheld |
-//! | main | main | yes | every rendered cycle of an admitted show |
-//! | main | retired | refused | none, until an operator adds it again |
-//! | backup | standby | refused | rendered cycles, only while ready |
-//! | backup | in control | yes | every rendered cycle of an admitted show |
+//! | State | Edits | Protected flows |
+//! | --- | --- | --- |
+//! | standalone | yes | not protected; nothing is withheld |
+//! | in control | yes | each rendered cycle of an admitted show |
+//! | following | refused | each rendered cycle, only while ready |
 //!
-//! A backup on standby follows its main as a paired remote client
-//! ([`follow`]). The Tunnel master decides a takeover: only a
-//! `ProtectSwitch` (group, backup) that the device accepted
-//! ([`SwitchEvents`]) moves a backup to in control and a main to retired.
-//! Loss of the link between the two engines alone changes no role.
+//! The role settings are symmetric: each engine has its Tunnel side, the
+//! group and the other engine's address. The engine that follows is a
+//! paired remote client of the engine in control ([`follow`]). The Tunnel
+//! master decides each switch (`ProtectSwitch`, [`SwitchEvents`]):
+//!
+//! - To the backup side: the main side gives up control at once. The
+//!   backup side claims control from it, and takes it when the main side
+//!   releases, or at once if the link is down, or after [`CLAIM_TIMEOUT`].
+//!   Receivers never leave the backup by themselves (Tunnel AB-29), so the
+//!   backup side must take control.
+//! - To the main side (a return): the backup side keeps control until the
+//!   main side is ready and claims it. A main side that is not ready stays
+//!   out and withholds, receivers cut back to the backup (AB-27), and the
+//!   engine in control keeps control.
+//!
+//! A claim is lossless: the engine in control releases only when the
+//! claimant's status shows the current revision, and it accepts no edit
+//! after it. Loss of the link between the two engines alone changes no
+//! state. The engine records the side in control in its data directory.
 
 mod follow;
 #[cfg(test)]
@@ -24,20 +36,26 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lambda_client::{FileStore, PairingCode, RemoteError, RemoteLink};
 use lambda_engine::EngineControl;
-use lambda_engine::control::Outgoing;
+use lambda_engine::control::{ClientId, Outgoing};
 use lambda_protocol::{
-    Capabilities, NotReady, RedundancyReport, RedundancyState, Request, ShowRequest,
+    Capabilities, Failure, NotReady, PeerRequest, PeerStatus, RedundancyReport, RedundancyState,
+    Request, Response, ShowRequest,
 };
 
-pub use follow::{LinkState, MainLink, RETRY, RemoteMain, SYNC_TIMEOUT};
+pub use follow::{CLAIM_RETRY, LinkState, PeerLink, RETRY, RemotePeer, SYNC_TIMEOUT};
 
 use crate::paths::{Paths, Settings};
-use crate::tunnel::protect::{ProtectSwitch, Side, SwitchEvents};
+use crate::tunnel::protect::{ProtectSelect, ProtectSwitch, Side, SwitchEvents};
 use follow::Follower;
+
+/// How long the backup side waits for the main side to release control
+/// after a switch to the backup, while the link is open. Then it takes
+/// control.
+pub const CLAIM_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The redundancy role of an engine, in the host settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -45,17 +63,15 @@ pub enum Role {
     /// No protected flows. The default.
     #[default]
     Standalone,
-    /// The main engine of a protected group.
-    Main {
+    /// One of the two engines of a protected group.
+    Protected {
         /// The Tunnel protected group.
         group: NonZeroU16,
-    },
-    /// The backup engine of a protected group.
-    Backup {
-        /// The Tunnel protected group.
-        group: NonZeroU16,
-        /// The control address of the main engine, `host[:port]`.
-        main: String,
+        /// The side of the group that this engine's flows are.
+        side: Side,
+        /// The other engine's control address, `host[:port]`. `None` only
+        /// for a main from settings before version 6: it cannot follow.
+        peer: Option<String>,
     },
 }
 
@@ -71,8 +87,8 @@ pub(crate) struct Health {
 }
 
 impl Health {
-    /// The engine plays its show on its clock, so the backup's inputs
-    /// reach the same show as the main's.
+    /// The engine plays its show on its clock, so its inputs reach the
+    /// same show as the other engine's.
     fn inputs_valid(self) -> bool {
         self.running && self.clock && self.admitted
     }
@@ -81,145 +97,197 @@ impl Health {
 /// The role state.
 enum State {
     Standalone,
-    /// A main. `saved` is true once the `retired` marker is on disk.
-    Main {
-        retired: bool,
-        saved: bool,
-    },
-    Standby(Box<Follower>),
     InControl,
+    Following(Box<Follower>),
 }
 
-/// Makes a new link to the main for each standby.
-type LinkFactory = Box<dyn FnMut() -> Box<dyn MainLink> + Send>;
+/// Makes a new link to the other engine for each follow.
+type LinkFactory = Box<dyn FnMut() -> Box<dyn PeerLink> + Send>;
 
 /// The role of a host. Control thread.
 pub(crate) struct Redundancy {
     group: Option<NonZeroU16>,
+    /// This engine's side.
+    side: Side,
+    /// The side of the last accepted `ProtectSwitch`.
+    selected: Side,
+    /// When the master selected this side while it followed.
+    selected_at: Option<Instant>,
     state: State,
     switches: Box<dyn SwitchEvents>,
+    select: Box<dyn ProtectSelect>,
     link: LinkFactory,
     /// Read by the Tunnel app at every cycle.
     send: Arc<AtomicBool>,
-    /// The marker file of a retired main.
-    retired: PathBuf,
+    /// The file that holds the side in control.
+    record: PathBuf,
+    /// The record on disk is current.
+    saved: bool,
     not_ready: Vec<NotReady>,
+    /// The last status of the engine that follows this one.
+    peer: Option<(ClientId, PeerStatus)>,
+    /// The report at the last poll.
+    published: Option<RedundancyReport>,
+}
+
+/// The role's hooks to the Tunnel master, through the device.
+pub(crate) struct Master {
+    /// The `ProtectSwitch` commands that the device accepted.
+    pub(crate) switches: Box<dyn SwitchEvents>,
+    /// Sends `ProtectSelect` to the master.
+    pub(crate) select: Box<dyn ProtectSelect>,
 }
 
 impl Redundancy {
-    /// The role in `settings`. A backup links to its main through
-    /// `lambda-client`, with the credentials in `paths.main_client()`.
-    /// `switches` gives the `ProtectSwitch` commands that the Tunnel device
-    /// accepted; the role writes `send` for the Tunnel app.
+    /// The role in `settings`. An engine that follows links to the other
+    /// engine through `lambda-client`, with the credentials in
+    /// `paths.peer_client()`. The role writes `send` for the Tunnel app.
     pub(crate) fn new(
         settings: &Settings,
         paths: &Paths,
-        switches: Box<dyn SwitchEvents>,
+        master: Master,
         send: Arc<AtomicBool>,
         now: Instant,
     ) -> Self {
         let link: LinkFactory = match &settings.role {
-            Role::Backup { main, .. } => {
-                let (main, name, store) = (
-                    main.clone(),
+            Role::Protected {
+                peer: Some(peer), ..
+            } => {
+                let (peer, name, store) = (
+                    peer.clone(),
                     settings.name.clone(),
-                    paths.main_client().to_owned(),
+                    paths.peer_client().to_owned(),
                 );
-                Box::new(move || -> Box<dyn MainLink> {
-                    Box::new(RemoteMain::new(main.clone(), name.clone(), store.clone()))
+                Box::new(move || -> Box<dyn PeerLink> {
+                    Box::new(RemotePeer::new(peer.clone(), name.clone(), store.clone()))
                 })
             }
-            Role::Standalone | Role::Main { .. } => {
-                Box::new(|| -> Box<dyn MainLink> { Box::new(NoLink) })
+            Role::Standalone | Role::Protected { peer: None, .. } => {
+                Box::new(|| -> Box<dyn PeerLink> { Box::new(NoLink) })
             }
         };
-        Self::with_link(&settings.role, paths.retired(), switches, send, link, now)
+        Self::with_link(&settings.role, paths, master, send, link, now)
     }
 
-    /// The role with a factory of its own for the backup's links to the
-    /// main (tests use in-process links). A main is retired if the
-    /// `retired` marker exists.
+    /// The role with a factory of its own for the links to the other
+    /// engine (tests use in-process links). The record in `paths` gives the
+    /// side in control; with none, the main side is in control.
     pub(crate) fn with_link(
         role: &Role,
-        retired: PathBuf,
-        switches: Box<dyn SwitchEvents>,
+        paths: &Paths,
+        master: Master,
         send: Arc<AtomicBool>,
-        mut link: LinkFactory,
+        link: LinkFactory,
         now: Instant,
     ) -> Self {
-        let (group, state) = match role {
-            Role::Standalone => (None, State::Standalone),
-            Role::Main { group } => {
-                let marked = retired.exists();
-                (
-                    Some(*group),
-                    State::Main {
-                        retired: marked,
-                        saved: marked,
-                    },
-                )
+        let record = paths.control_side();
+        let (group, side, control, saved) = match role {
+            Role::Standalone => (None, Side::Main, Side::Main, true),
+            Role::Protected { group, side, .. } => {
+                let (control, saved) = read_record(paths, *side);
+                (Some(*group), *side, control, saved)
             }
-            Role::Backup { group, .. } => (
-                Some(*group),
-                State::Standby(Box::new(Follower::new(link(), now))),
-            ),
         };
-        Self {
+        let mut role = Self {
             group,
-            state,
-            switches,
+            side,
+            selected: control,
+            selected_at: None,
+            state: State::Standalone,
+            switches: master.switches,
+            select: master.select,
             link,
             send,
-            retired,
+            record,
+            saved,
             not_ready: Vec::new(),
+            peer: None,
+            published: None,
+        };
+        if group.is_some() {
+            role.state = if control == side {
+                State::InControl
+            } else {
+                role.following(now)
+            };
         }
+        role
     }
 
-    /// One control pass: takes the accepted `ProtectSwitch` commands, follows
-    /// the main on standby (`control` is `None` while no engine runs), and
-    /// sets whether the engine may send its protected flows.
+    /// One control pass: takes the accepted `ProtectSwitch` commands,
+    /// follows the engine in control (`control` is `None` while no engine
+    /// runs), claims or takes control when the master selected this
+    /// engine, and sets whether the engine may send its protected flows.
+    /// True if the report changed.
     pub(crate) fn poll(
         &mut self,
         control: Option<&mut EngineControl>,
         health: Health,
         now: Instant,
         out: &mut Vec<Outgoing>,
-    ) {
-        while let Some(switch) = self.switches.next_switch() {
-            self.switch(switch, now);
-        }
+    ) -> bool {
+        self.take_switches(now);
         self.not_ready.clear();
-        if let State::Standby(follower) = &mut self.state {
+        let mut take = false;
+        if let State::Following(follower) = &mut self.state {
             let control = control.map(|control| {
                 follower.poll(control, now, out);
                 &*control
             });
             follower.not_ready(&mut self.not_ready);
-            if let (Some(main), Some(control)) = (follower.main(), control) {
-                if !same_inventory(main, &control.capabilities()) {
+            if let (Some(leader), Some(control)) = (follower.leader(), control) {
+                if !same_inventory(leader, &control.capabilities()) {
                     self.not_ready.push(NotReady::Inventory);
                 }
-                let backup = control.latency();
-                if main.latency != backup {
+                let own = control.latency();
+                if leader.latency != own {
                     self.not_ready.push(NotReady::Latency {
-                        main: main.latency,
-                        backup,
+                        control: leader.latency,
+                        own,
                     });
                 }
             }
             if !health.inputs_valid() {
                 self.not_ready.push(NotReady::Inputs);
             }
+            follower.report(PeerStatus {
+                synced: follower.synced(),
+                not_ready: self.not_ready.clone(),
+            });
+            if let Some(revision) = follower.released() {
+                // The claimant's status showed `revision`, so this holds;
+                // the backup side takes control in any case (AB-29).
+                debug_assert!(follower.has(revision) || self.side == Side::Backup);
+                take = true;
+            } else if let Some(selected_at) = self.selected_at {
+                let timeout = now.saturating_duration_since(selected_at) >= CLAIM_TIMEOUT;
+                if self.side == Side::Backup && (!follower.link_up() || timeout) {
+                    take = true;
+                } else if self.side == Side::Backup || self.not_ready.is_empty() {
+                    follower.claim(now);
+                }
+            }
+        }
+        if take {
+            self.enter(State::InControl);
+            self.not_ready.clear();
         }
         let send = match &self.state {
             State::Standalone => true,
-            State::Main { retired: true, .. } => false,
-            State::Main { retired: false, .. } | State::InControl => {
-                health.running && health.admitted
-            }
-            State::Standby(_) => self.not_ready.is_empty(),
+            State::InControl => health.running && health.admitted,
+            State::Following(_) => self.not_ready.is_empty(),
         };
         self.send.store(send, Ordering::Release);
+        let report = self.report();
+        let changed = report != self.published;
+        self.published = report;
+        changed
+    }
+
+    fn take_switches(&mut self, now: Instant) {
+        while let Some(switch) = self.switches.next_switch() {
+            self.switch(switch, now);
+        }
     }
 
     /// Applies one `ProtectSwitch` of this engine's group.
@@ -227,44 +295,136 @@ impl Redundancy {
         if Some(switch.group) != self.group {
             return;
         }
-        match (&mut self.state, switch.side) {
-            (State::Main { retired, saved }, Side::Backup) if !*retired => {
-                *retired = true;
-                *saved = std::fs::write(&self.retired, []).is_ok();
+        self.selected = switch.side;
+        match self.state {
+            State::Following(_) if switch.side == self.side => {
+                self.selected_at.get_or_insert(now);
             }
-            (State::Standby(_), Side::Backup) => self.state = State::InControl,
-            // The operator returned the receivers to the main.
-            (State::InControl, Side::Main) => {
-                self.state = State::Standby(Box::new(Follower::new((self.link)(), now)));
+            State::Following(_) => self.selected_at = None,
+            // The receivers stay on the backup: the main side gives up
+            // control at once and answers the backup side's claim.
+            State::InControl if switch.side != self.side && self.side == Side::Main => {
+                let following = self.following(now);
+                self.enter(following);
             }
-            _ => {}
+            // A return to the main side waits for its claim.
+            State::InControl | State::Standalone => {}
         }
     }
 
-    /// Once a second: keeps a retired main's marker on disk, and adds the
-    /// main again when an operator removed the marker
-    /// (`lambda-engine rejoin`).
+    /// A new follow state, with a new link to the other engine.
+    fn following(&mut self, now: Instant) -> State {
+        State::Following(Box::new(Follower::new((self.link)(), now)))
+    }
+
+    /// Moves to `state` and records the side in control.
+    fn enter(&mut self, state: State) {
+        let control = match state {
+            State::Following(_) => self.side.other(),
+            State::InControl | State::Standalone => self.side,
+        };
+        self.state = state;
+        self.selected_at = None;
+        self.peer = None;
+        self.saved = write_record(&self.record, control);
+    }
+
+    /// Once a second: writes the record again if the last write failed.
     pub(crate) fn check(&mut self) {
-        if let State::Main { retired, saved } = &mut self.state {
-            let marked = self.retired.exists();
-            match (*retired, *saved) {
-                (true, false) => *saved = std::fs::write(&self.retired, []).is_ok(),
-                (true, true) if !marked => (*retired, *saved) = (false, false),
-                (false, _) if marked => (*retired, *saved) = (true, true),
-                _ => {}
+        if !self.saved {
+            let control = match self.state {
+                State::Following(_) => self.side.other(),
+                State::InControl | State::Standalone => self.side,
+            };
+            self.saved = write_record(&self.record, control);
+        }
+    }
+
+    /// The answer to a request that the role handles: `HandOver` from an
+    /// operator, or a request of the other engine. `None` for any other
+    /// request.
+    pub(crate) fn answer(
+        &mut self,
+        from: ClientId,
+        request: &Request,
+        control: &EngineControl,
+        now: Instant,
+    ) -> Option<Response> {
+        let peer_request = match request {
+            Request::HandOver => None,
+            Request::Peer(request) => Some(request),
+            _ => return None,
+        };
+        let Some(group) = self.group else {
+            return Some(Response::Failed(Failure::NotProtected));
+        };
+        // A claim may come before this engine read the same switch.
+        self.take_switches(now);
+        let in_control = matches!(self.state, State::InControl);
+        let response = match peer_request {
+            Some(PeerRequest::Status(status)) => {
+                self.peer = in_control.then(|| (from, status.clone()));
+                Response::Done
             }
+            Some(PeerRequest::Claim) if self.selected == self.side => {
+                Response::Failed(Failure::NotSwitched)
+            }
+            Some(PeerRequest::Claim) if !in_control => Response::Released(control.revision()),
+            Some(PeerRequest::Claim) => {
+                if let Some(reasons) = self.peer_not_ready(Some(from), control) {
+                    Response::PeerNotReady(reasons)
+                } else {
+                    let following = self.following(now);
+                    self.enter(following);
+                    Response::Released(control.revision())
+                }
+            }
+            None if !in_control => Response::Failed(Failure::NotInControl),
+            None => match self.peer_not_ready(None, control) {
+                Some(reasons) => Response::PeerNotReady(reasons),
+                None => match self.select.select(group, self.side.other()) {
+                    Ok(()) => Response::Done,
+                    Err(_) => Response::Failed(Failure::NoMaster),
+                },
+            },
+        };
+        Some(response)
+    }
+
+    /// Why the engine that follows is not ready to take control, from its
+    /// last status: `None` if it is ready. For a claim from `claimant`, its
+    /// show must also be at the current revision, so no edit is lost.
+    fn peer_not_ready(
+        &self,
+        claimant: Option<ClientId>,
+        control: &EngineControl,
+    ) -> Option<Vec<NotReady>> {
+        let Some((id, status)) = &self.peer else {
+            return Some(Vec::new());
+        };
+        if claimant.is_some_and(|claimant| claimant != *id) {
+            return Some(Vec::new());
+        }
+        if !status.not_ready.is_empty() {
+            return Some(status.not_ready.clone());
+        }
+        let synced = status.synced.is_some_and(|(run, revision)| {
+            run == control.run() && (claimant.is_none() || revision == control.revision())
+        });
+        (!synced).then(|| vec![NotReady::Syncing])
+    }
+
+    /// A client left. Its status goes.
+    pub(crate) fn detached(&mut self, id: ClientId) {
+        if self.peer.as_ref().is_some_and(|(peer, _)| *peer == id) {
+            self.peer = None;
         }
     }
 
     /// True if `request` must get `Failure::NotInControl`: it changes the
-    /// running show, and this engine is a backup on standby or a retired
-    /// main.
+    /// running show, and this engine follows.
     pub(crate) fn refuses(&self, request: &Request) -> bool {
-        let in_control = !matches!(
-            self.state,
-            State::Standby(_) | State::Main { retired: true, .. }
-        );
-        !in_control
+        matches!(self.state, State::Following(_))
             && matches!(
                 request,
                 Request::Transaction(_)
@@ -276,27 +436,59 @@ impl Redundancy {
 
     /// The host report field. None for a standalone engine.
     pub(crate) fn report(&self) -> Option<RedundancyReport> {
-        let state = match self.state {
+        let (state, peer) = match self.state {
             State::Standalone => return None,
-            State::Main { retired: false, .. } => RedundancyState::Main,
-            State::Main { retired: true, .. } => RedundancyState::Retired,
-            State::Standby(_) => RedundancyState::Standby,
-            State::InControl => RedundancyState::InControl,
+            State::InControl => (
+                RedundancyState::InControl,
+                self.peer
+                    .as_ref()
+                    .map(|(_, status)| status.not_ready.clone()),
+            ),
+            State::Following(_) => (RedundancyState::Following, None),
         };
         Some(RedundancyReport {
             group: self.group?,
             state,
             not_ready: self.not_ready.clone(),
+            side: self.side,
+            peer,
         })
     }
 }
 
-/// The link of an engine that has no main.
+/// The side in control from the record in `paths`, and whether the record
+/// on disk is current. A `retired` marker of a main from before version 6
+/// means the backup side; the record replaces it.
+fn read_record(paths: &Paths, side: Side) -> (Side, bool) {
+    let legacy = paths.root().join("retired");
+    match std::fs::read(paths.control_side()) {
+        Ok(text) if text == b"backup\n" => (Side::Backup, true),
+        Err(_) if side == Side::Main && legacy.exists() => {
+            let saved = write_record(&paths.control_side(), Side::Backup);
+            if saved {
+                let _ = std::fs::remove_file(legacy);
+            }
+            (Side::Backup, saved)
+        }
+        _ => (Side::Main, true),
+    }
+}
+
+/// Writes the side in control. True if it is on disk.
+fn write_record(path: &std::path::Path, control: Side) -> bool {
+    let text: &[u8] = match control {
+        Side::Main => b"main\n",
+        Side::Backup => b"backup\n",
+    };
+    crate::paths::write_atomic(path, text).is_ok()
+}
+
+/// The link of an engine that has no peer address.
 struct NoLink;
 
-impl MainLink for NoLink {
+impl PeerLink for NoLink {
     fn state(&mut self) -> LinkState {
-        LinkState::Down("this engine is not a backup".into())
+        LinkState::Down("no address of the other engine; give lambda-engine serve --peer".into())
     }
     fn send(&mut self, _message: lambda_protocol::ClientMessage) -> bool {
         false
@@ -309,17 +501,19 @@ impl MainLink for NoLink {
 /// True if both engines run the same processing: the same FX kinds run
 /// (not as placeholders). Plugin FX adds its plug-in inventory here: the
 /// plug-ins, their versions and their declared latencies that each engine
-/// can load. The plug-in state is in the show, which the backup follows.
-fn same_inventory(main: &Capabilities, backup: &Capabilities) -> bool {
-    main.fx == backup.fx
+/// can load. The plug-in state is in the show, which the follower follows.
+fn same_inventory(leader: &Capabilities, own: &Capabilities) -> bool {
+    leader.fx == own.fx
 }
 
-/// A backup did not pair with its main.
+/// An engine did not pair with the other engine of its group.
 #[derive(Debug, thiserror::Error)]
 pub enum PairError {
-    /// The settings do not make this engine a backup.
-    #[error("this engine is not a backup; set --role backup with --group and --main first")]
-    NotBackup,
+    /// The settings give no other engine.
+    #[error(
+        "this engine has no other engine; set --role main or backup with --group and --peer first"
+    )]
+    NoPeer,
     /// The credential directory belongs to another user, so the engine
     /// could not read what this command saves.
     #[error("run this command as the engine's user, the owner of {0}")]
@@ -328,24 +522,28 @@ pub enum PairError {
     #[error("{0}: {1}")]
     Io(PathBuf, std::io::Error),
     /// Pairing failed.
-    #[error("pairing with the main engine failed: {0}")]
+    #[error("pairing with the other engine failed: {0}")]
     Remote(#[from] RemoteError),
 }
 
-/// Pairs a backup with its main once, with the code that the main's
-/// operator reads (`lambda-engine pair` on the main). Saves the token and
-/// the certificate pin in `paths.main_client()`; the backup's link uses
-/// them from its next attempt.
+/// Pairs this engine with the other engine of its group once, with the
+/// code that the other engine's operator reads (`lambda-engine pair` on
+/// it). Saves the token and the certificate pin in `paths.peer_client()`;
+/// the link uses them from its next attempt. Pair each engine with the
+/// other, so either one can follow.
 ///
 /// # Errors
 ///
-/// The engine is not a backup, the caller is not the owner of the
+/// The settings give no other engine, the caller is not the owner of the
 /// credential directory, or pairing failed.
-pub fn pair_main(paths: &Paths, settings: &Settings, code: PairingCode) -> Result<(), PairError> {
-    let Role::Backup { main, .. } = &settings.role else {
-        return Err(PairError::NotBackup);
+pub fn pair_peer(paths: &Paths, settings: &Settings, code: PairingCode) -> Result<(), PairError> {
+    let Role::Protected {
+        peer: Some(peer), ..
+    } = &settings.role
+    else {
+        return Err(PairError::NoPeer);
     };
-    let store = paths.main_client();
+    let store = paths.peer_client();
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -357,7 +555,7 @@ pub fn pair_main(paths: &Paths, settings: &Settings, code: PairingCode) -> Resul
         }
     }
     RemoteLink::connect(
-        main,
+        peer,
         Some(code),
         settings.name.as_str(),
         &FileStore::new(store),
