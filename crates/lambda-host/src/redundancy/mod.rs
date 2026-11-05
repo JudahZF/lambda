@@ -29,6 +29,7 @@
 //! state. The engine records the side in control in its data directory.
 
 mod follow;
+mod group;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +48,7 @@ use lambda_protocol::{
 };
 
 pub use follow::{CLAIM_RETRY, LinkState, PeerLink, RETRY, RemotePeer, SYNC_TIMEOUT};
+pub use group::{GroupError, own_endpoints, set_group};
 
 use crate::paths::{Paths, Settings};
 use crate::tunnel::protect::{ProtectSelect, ProtectSwitch, Side, SwitchEvents};
