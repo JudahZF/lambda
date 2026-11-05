@@ -7,6 +7,9 @@
 //! - Workers claim the tasks of a layer with one atomic counter. A spin
 //!   barrier ends each layer, so a task sees every result of the earlier
 //!   layers.
+//! - After each layer, [`Program::layer_done`] runs once on the thread that
+//!   completes the layer: the last worker at its barrier, or the lead after
+//!   the last layer. Plug-in racks use it to wake their workers.
 //! - The program reaches the helpers through a slot that only the lead
 //!   writes, between blocks. [`Pool::install`] gives the old program back,
 //!   so that the caller can free it off the real-time path.
@@ -44,6 +47,16 @@ pub trait Program: Send + Sync + 'static {
     /// Runs one task. Any worker can run any task of the current layer, in
     /// any order. Every task of the earlier layers has finished.
     fn run(&self, task: Task);
+
+    /// Runs once per block after every task of `layer` has finished, on the
+    /// thread that completes the layer: the last worker to arrive at the
+    /// layer's barrier, or the lead after the last layer (before
+    /// [`Pool::run_block`] returns). The next layer may already run on other
+    /// workers. It must not block, allocate or lock. The default does
+    /// nothing.
+    fn layer_done(&self, layer: usize) {
+        let _ = layer;
+    }
 }
 
 /// Code that the host runs on each helper thread.
