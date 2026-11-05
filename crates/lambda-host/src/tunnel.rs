@@ -96,10 +96,11 @@ pub struct TunnelIo {
     device: Arc<Mutex<Device>>,
     link: AppLink,
     endpoints: Endpoints,
-    switches: Box<dyn protect::SwitchEvents>,
-    /// Made at the first `select`: a client needs the system credentials,
-    /// which the device has only after adoption.
-    select: Option<protect::ClientSelect>,
+    switches: protect::TunnelSwitches,
+    /// The control client for the master hooks, made at the first need: a
+    /// client needs the system credentials, which the device has only after
+    /// adoption.
+    client: Option<Arc<tunnel_device::Client>>,
 }
 
 impl std::fmt::Debug for TunnelIo {
@@ -140,27 +141,40 @@ impl TunnelIo {
         }
         let (app, link) = EngineApp::new(protect::withhold(role), send);
         let mut device = Device::start(device_config, dir, Box::new(app))?;
-        let switches: Box<dyn protect::SwitchEvents> = match device.take_protect_switches() {
-            Some(switches) => Box::new(protect::TunnelSwitches(switches)),
-            None => Box::new(protect::NoSwitches),
-        };
+        // A new device gives its switches once; an empty channel stands in.
+        let switches = device
+            .take_protect_switches()
+            .unwrap_or_else(|| std::sync::mpsc::channel().1);
         Ok(Self {
             device: Arc::new(Mutex::new(device)),
             link,
             endpoints,
-            switches,
-            select: None,
+            switches: protect::TunnelSwitches::new(switches, None),
+            client: None,
         })
     }
 
-    /// The next `ProtectSwitch` that the device accepted, or `None`.
+    /// The next `ProtectSwitch` that the device accepted or that the
+    /// repair found, or `None`.
     pub fn next_switch(&mut self) -> Option<protect::ProtectSwitch> {
+        use protect::SwitchEvents;
         self.switches.next_switch()
     }
 
+    /// Once a second: asks the master for the side of each protected group
+    /// ([`protect::TunnelSwitches`]). Does not wait.
+    pub fn check_switches(&mut self) {
+        use protect::SwitchEvents;
+        if self.switches.needs_client()
+            && let Some(client) = self.client()
+        {
+            self.switches.set_client(client);
+        }
+        self.switches.check();
+    }
+
     /// Asks the Tunnel master to switch `group` to `side` (ROUTE-92). It
-    /// does not wait for the reply. The first call starts a control client
-    /// that acts as this device.
+    /// does not wait for the reply.
     ///
     /// # Errors
     ///
@@ -171,16 +185,17 @@ impl TunnelIo {
         side: protect::Side,
     ) -> Result<(), protect::SelectError> {
         use protect::ProtectSelect;
-        let select = match &mut self.select {
-            Some(select) => select,
-            slot @ None => {
-                let client = lock(&self.device)
-                    .client()
-                    .map_err(|_| protect::SelectError)?;
-                slot.insert(protect::ClientSelect(client))
-            }
-        };
-        select.select(group, side)
+        let client = self.client().ok_or(protect::SelectError)?;
+        protect::ClientSelect(client).select(group, side)
+    }
+
+    /// The control client that acts as this device, started at the first
+    /// call after adoption.
+    fn client(&mut self) -> Option<Arc<tunnel_device::Client>> {
+        if self.client.is_none() {
+            self.client = lock(&self.device).client().ok().map(Arc::new);
+        }
+        self.client.clone()
     }
 
     /// The configuration for the next engine: the system rate, the cycle

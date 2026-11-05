@@ -343,8 +343,11 @@ impl Redundancy {
         self.saved = write_record(&self.record, control);
     }
 
-    /// Once a second: writes the record again if the last write failed.
+    /// Once a second: lets the switch source ask the master (a repair of a
+    /// missed switch), and writes the record again if the last write
+    /// failed.
     pub fn check(&mut self) {
+        self.switches.check();
         if !self.saved {
             let control = match self.state {
                 State::Following(_) => self.side.other(),

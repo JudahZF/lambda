@@ -8,7 +8,8 @@
 //!   [`Withhold`] calls `Block::withhold`.
 //! - [`SwitchEvents`]: the device accepted a `ProtectSwitch` for a group and
 //!   a side (Tunnel AB-32). [`TunnelSwitches`] reads them from
-//!   `Device::take_protect_switches`.
+//!   `Device::take_protect_switches`, and asks the master once a second
+//!   for the side of each group, for a switch that the device missed.
 //! - [`ProtectSelect`]: the engine asks the master to switch a group to a
 //!   side (Tunnel ROUTE-92), for an operator's hand-over. [`ClientSelect`]
 //!   sends it through a Tunnel control client.
@@ -17,15 +18,16 @@
 //! main or backup engine declares protected send and is not master-capable
 //! (`DeviceConfig::protected_sender`, Tunnel PROF-59).
 
+use std::collections::VecDeque;
 use std::num::NonZeroU16;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tunnel_device::Client;
 use tunnel_host::audio::Block;
-use tunnel_types::GroupId;
+use tunnel_types::{GroupId, ProtectRecord, QueryKind};
 
-use super::TunnelIo;
+use super::{Query, TunnelIo};
 use crate::redundancy::Role;
 
 /// The side of a protected group (Tunnel `protect-role`). The protocol
@@ -58,6 +60,11 @@ pub trait CycleWithhold: Send {
 pub trait SwitchEvents: Send {
     /// The next accepted `ProtectSwitch`, or `None`.
     fn next_switch(&mut self) -> Option<ProtectSwitch>;
+
+    /// Control thread, once a second. An implementation may ask the master
+    /// for the side of each group here, so that a switch that the device
+    /// missed still comes (see [`TunnelSwitches`]). It must not wait.
+    fn check(&mut self) {}
 }
 
 /// Asks the Tunnel master to switch a protected group (Tunnel ROUTE-92).
@@ -117,21 +124,125 @@ impl SwitchEvents for NoSwitches {
 }
 
 /// The `ProtectSwitch` commands that a Tunnel device accepted, from
-/// `Device::take_protect_switches`. The device sends them for the groups
-/// whose main or backup endpoint it hosts; it never waits on them.
-#[derive(Debug)]
-pub struct TunnelSwitches(pub Receiver<tunnel_device::ProtectSwitch>);
+/// `Device::take_protect_switches`, and a repair for the ones that it
+/// missed.
+///
+/// The master does not repeat a switch to a sender that it could not reach
+/// (for example, while the sender's link is down), and it repairs only
+/// receivers from their Status (Tunnel ROUTE-91). So at each
+/// [`SwitchEvents::check`] this asks the master for the side that it holds
+/// for each group (`Query protection`). A side that differs from the last
+/// one seen comes as a switch. A reply is dropped if a switch came while it
+/// was on its way, because it can be older. The first reply also tells an
+/// engine that restarts which side the receivers play.
+pub struct TunnelSwitches {
+    switches: Receiver<tunnel_device::ProtectSwitch>,
+    /// A control client of the system, once the device is adopted.
+    client: Option<Arc<Client>>,
+    query: Option<Query<Vec<ProtectRecord>>>,
+    /// A switch came while the query was on its way.
+    stale: bool,
+    /// The last side seen for each group.
+    sides: Vec<ProtectSwitch>,
+    repairs: VecDeque<ProtectSwitch>,
+}
+
+impl std::fmt::Debug for TunnelSwitches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunnelSwitches")
+            .field("sides", &self.sides)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TunnelSwitches {
+    /// The switches of `switches`. With no `client`, there is no repair
+    /// until [`TunnelSwitches::set_client`].
+    pub fn new(
+        switches: Receiver<tunnel_device::ProtectSwitch>,
+        client: Option<Arc<Client>>,
+    ) -> Self {
+        Self {
+            switches,
+            client,
+            query: None,
+            stale: false,
+            sides: Vec::new(),
+            repairs: VecDeque::new(),
+        }
+    }
+
+    /// True while there is no client for the repair.
+    pub fn needs_client(&self) -> bool {
+        self.client.is_none()
+    }
+
+    /// The client for the repair.
+    pub fn set_client(&mut self, client: Arc<Client>) {
+        self.client = Some(client);
+    }
+
+    /// Records `switch` as the last side seen. True if the side changed.
+    fn seen(&mut self, switch: ProtectSwitch) -> bool {
+        match self.sides.iter_mut().find(|seen| seen.group == switch.group) {
+            Some(seen) if seen.side == switch.side => false,
+            Some(seen) => {
+                seen.side = switch.side;
+                true
+            }
+            None => {
+                self.sides.push(switch);
+                true
+            }
+        }
+    }
+}
+
+const fn from_tunnel(side: tunnel_types::Side) -> Side {
+    match side {
+        tunnel_types::Side::Main => Side::Main,
+        tunnel_types::Side::Backup => Side::Backup,
+    }
+}
 
 impl SwitchEvents for TunnelSwitches {
     fn next_switch(&mut self) -> Option<ProtectSwitch> {
-        let switch = self.0.try_recv().ok()?;
-        Some(ProtectSwitch {
-            group: switch.group.0,
-            side: match switch.side {
-                tunnel_types::Side::Main => Side::Main,
-                tunnel_types::Side::Backup => Side::Backup,
-            },
-        })
+        if let Ok(switch) = self.switches.try_recv() {
+            let switch = ProtectSwitch {
+                group: switch.group.0,
+                side: from_tunnel(switch.side),
+            };
+            self.seen(switch);
+            self.stale = self.query.is_some();
+            return Some(switch);
+        }
+        if let Some(reply) = self.query.as_mut().and_then(Query::try_take) {
+            self.query = None;
+            // A refused or lost query waits for the next check.
+            if let (Ok(records), false) = (reply, self.stale) {
+                for record in records {
+                    let switch = ProtectSwitch {
+                        group: record.group.id.0,
+                        side: from_tunnel(record.side),
+                    };
+                    if self.seen(switch) {
+                        self.repairs.push_back(switch);
+                    }
+                }
+            }
+        }
+        self.repairs.pop_front()
+    }
+
+    fn check(&mut self) {
+        if let (None, Some(client)) = (&self.query, &self.client) {
+            self.query = Some(super::control::query(
+                client,
+                QueryKind::Protection,
+                |bytes| tunnel_types::cbor::decode(bytes),
+            ));
+            self.stale = false;
+        }
     }
 }
 
@@ -151,7 +262,7 @@ impl ProtectSelect for NoSelect {
 /// `ProtectSwitch`. A master that refuses it (for example, a group that is
 /// not set) gives no switch, so the role does not change.
 #[derive(Debug)]
-pub struct ClientSelect(pub Client);
+pub struct ClientSelect(pub Arc<Client>);
 
 impl ProtectSelect for ClientSelect {
     fn select(&mut self, group: NonZeroU16, side: Side) -> Result<(), SelectError> {
@@ -176,6 +287,15 @@ impl SwitchEvents for DeviceSwitches {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .next_switch()
+    }
+
+    fn check(&mut self) {
+        let slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(io) = slot.as_ref() {
+            io.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .check_switches();
+        }
     }
 }
 
