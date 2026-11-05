@@ -15,10 +15,10 @@ use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lambda_client::RemoteLink;
 use lambda_host::audio::ClockInfo;
 use lambda_host::clients::ClientHandle;
 use lambda_host::host::ClockStatus;
-use lambda_host::remote::RemoteLink;
 use lambda_host::{Calibration, DataDir, Host, HostConfig};
 use lambda_model::SampleRate;
 use lambda_protocol::{

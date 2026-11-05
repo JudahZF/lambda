@@ -16,10 +16,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use lambda_client::{FileStore, RemoteError, RemoteLink};
 use lambda_engine::store::ShowStore;
 use lambda_host::audio::ClockInfo;
 use lambda_host::host::{ClockStatus, InputStatus};
-use lambda_host::remote::{RemoteError, RemoteLink};
 use lambda_host::server::{Server, ServerConfig};
 use lambda_host::{Calibration, DataDir, Host, Paths};
 use lambda_model::{
@@ -210,7 +210,7 @@ impl Rig {
         .unwrap();
 
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, server.local_addr().port()));
-        let store = data.0.join("remote");
+        let store = FileStore::new(data.0.join("remote"));
         let first = RemoteLink::connect(address, None, "End to end", &store);
         assert!(matches!(first, Err(RemoteError::PairingRequired)));
         let prompt = server

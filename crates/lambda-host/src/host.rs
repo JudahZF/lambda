@@ -2278,8 +2278,8 @@ mod tests {
     }
 
     fn remote_host_and_midi() {
-        use crate::remote::{RemoteError, RemoteLink};
         use crate::server::{Server, ServerConfig};
+        use lambda_client::{FileStore, RemoteError, RemoteLink};
         use std::net::{Ipv4Addr, SocketAddr};
 
         let root =
@@ -2305,12 +2305,22 @@ mod tests {
         let wait = Duration::from_secs(5);
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, server.local_addr().port()));
         assert!(matches!(
-            RemoteLink::connect(address, None, "Learner", root.join("client")),
+            RemoteLink::connect(
+                address,
+                None,
+                "Learner",
+                &FileStore::new(root.join("client"))
+            ),
             Err(RemoteError::PairingRequired)
         ));
         let code = server.recv_pairing_timeout(wait).unwrap().code;
-        let link =
-            RemoteLink::connect(address, Some(code), "Learner", root.join("client")).unwrap();
+        let link = RemoteLink::connect(
+            address,
+            Some(code),
+            "Learner",
+            &FileStore::new(root.join("client")),
+        )
+        .unwrap();
         link.send(client_hello()).unwrap();
         assert!(matches!(
             link.recv_timeout(wait).unwrap(),

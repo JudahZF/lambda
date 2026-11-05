@@ -98,6 +98,39 @@
               ]);
           });
         }
+        // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          # The Android check of lambda-client:
+          # `nix develop .#android -c cargo check -p lambda-client --target aarch64-linux-android`.
+          # The NDK is unfree; this shell accepts the Android SDK licence for it.
+          android =
+            let
+              ndk =
+                (import nixpkgs {
+                  system = "x86_64-linux";
+                  config = {
+                    allowUnfree = true;
+                    android_sdk.accept_license = true;
+                  };
+                }).androidenv.androidPkgs.ndk-bundle;
+              bin = "${ndk}/libexec/android-sdk/ndk-bundle/toolchains/llvm/prebuilt/linux-x86_64/bin";
+              # API level 26 (Android 8.0) for this check. The tablet app sets its own minimum.
+              clang = "${bin}/aarch64-linux-android26-clang";
+            in
+            pkgs.mkShell {
+              packages = [
+                (pkgs.rust-bin.stable."1.95.0".default.override {
+                  extensions = [
+                    "clippy"
+                    "rustfmt"
+                  ];
+                  targets = [ "aarch64-linux-android" ];
+                })
+              ];
+              CC_aarch64_linux_android = clang;
+              AR_aarch64_linux_android = "${bin}/llvm-ar";
+              CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = clang;
+            };
+        }
       );
     };
 }

@@ -2541,14 +2541,33 @@ name = "lambda"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "lambda-client",
  "lambda-host",
  "lambda-model",
  "lambda-protocol",
  "lambda-ui",
- "sha2",
  "tempfile",
  "tunnel-device",
  "tunnel-types",
+]
+
+[[package]]
+name = "lambda-client"
+version = "0.1.0"
+dependencies = [
+ "digest",
+ "futures-util",
+ "lambda-model",
+ "lambda-protocol",
+ "mdns-sd",
+ "rustls",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "uuid",
 ]
 
 [[package]]
@@ -2596,6 +2615,7 @@ dependencies = [
  "directories",
  "futures-util",
  "getrandom 0.4.3",
+ "lambda-client",
  "lambda-dsp",
  "lambda-engine",
  "lambda-model",
@@ -2610,7 +2630,6 @@ dependencies = [
  "rtrb",
  "rustix 1.1.4",
  "rustls",
- "sha2",
  "socket2",
  "thiserror 2.0.18",
  "tokio",

@@ -1,6 +1,7 @@
 //! Hosts the Lambda engine: audio backends, Tunnel, AES67, MIDI, OSC, the WebSocket
-//! server, pairing and storage paths. The async runtime lives here only
-//! (docs/architecture.md section 1). Host status and opt-in MIDI learn
+//! server, pairing and storage paths. Remote clients use `lambda-client`, which
+//! also holds the wire format that the server shares (docs/architecture.md
+//! section 1). Host status and opt-in MIDI learn
 //! messages use the same protocol for local and remote clients.
 //!
 //! | Module | Contents |
@@ -11,8 +12,7 @@
 //! | [`paths`] | Data, show and calibration directories |
 //! | [`tunnel`] | The Tunnel device, endpoints and route requests |
 //! | `aes67` | AES67 I/O: PTP, SAP and the block thread (Linux) |
-//! | [`server`] | The WebSocket server, TLS and pairing |
-//! | [`remote`] | The client side of a remote engine connection |
+//! | [`server`] | The WebSocket server, TLS, pairing and the DNS-SD advertisement |
 //! | [`midi`] | MIDI input and the MIDI map |
 //! | [`osc`] | The OSC server |
 
@@ -32,7 +32,6 @@ pub mod host;
 pub mod midi;
 pub mod osc;
 pub mod paths;
-pub mod remote;
 pub mod server;
 pub mod tunnel;
 

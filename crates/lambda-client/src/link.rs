@@ -1,41 +1,35 @@
 //! A remote engine link with persistent bearer credentials and a TLS pin.
 //! The caller sends a Lambda hello, as it does on an in-process client link.
 
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use lambda_model::cbor;
-use lambda_protocol::{ClientMessage, ClientToken, EngineId, EngineMessage};
+use lambda_protocol::{ClientMessage, ClientToken, EngineMessage};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc as async_mpsc, oneshot};
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
-pub use crate::server::PairingCode;
-use crate::server::{MAX_FRAME_BYTES, wire};
+use crate::pairing::PairingCode;
+use crate::store::{CredentialStore, Credentials};
+use crate::wire::{self, MAX_FRAME_BYTES};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const QUEUE_SIZE: usize = 128;
-
-/// A discovered engine. Discovery records are hints, not trusted identities.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveredEngine {
-    /// Human-readable engine name.
-    pub name: String,
-    /// Stable engine identity announced in DNS-SD.
-    pub engine_id: EngineId,
-    /// Addresses on which to try TLS control.
-    pub addresses: Vec<SocketAddr>,
-}
+/// The link sends a WebSocket ping this often.
+pub const PING_INTERVAL: Duration = Duration::from_secs(2);
+/// The link closes when nothing arrives for this long, so a silent network
+/// loss (such as Wi-Fi) ends the link without a TCP timeout.
+pub const SILENCE_LIMIT: Duration = Duration::from_secs(6);
 
 /// A remote connection, pairing, or credential-store failure.
 #[derive(Debug, thiserror::Error)]
@@ -91,15 +85,39 @@ pub enum RemoteError {
     /// An encoded message exceeds the frame cap.
     #[error("the remote message exceeds the frame limit")]
     FrameTooLarge,
-    /// DNS-SD could not start or browse.
-    #[error("mDNS failed: {0}")]
-    Discovery(#[from] mdns_sd::Error),
 }
 
-#[derive(Clone, Copy)]
-struct Credentials {
-    token: ClientToken,
-    fingerprint: [u8; 32],
+impl RemoteError {
+    /// True if a link that was open can try again without the operator: the
+    /// network or the engine went away. Pairing, pin, address and storage
+    /// errors need the operator.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::Io(error) => error.kind() != std::io::ErrorKind::PermissionDenied,
+            Self::Timeout | Self::Disconnected | Self::Busy | Self::WebSocket => true,
+            Self::InvalidAddress
+            | Self::InvalidClientName
+            | Self::PairingRequired
+            | Self::WrongPairingCode
+            | Self::PairingLocked
+            | Self::PairingExpired
+            | Self::PairingStoreFailed
+            | Self::CertificateChanged
+            | Self::Tls
+            | Self::Protocol
+            | Self::InvalidStore
+            | Self::FrameTooLarge => false,
+        }
+    }
+}
+
+/// Reads a store error: an invalid record is `InvalidStore`.
+fn store_error(error: std::io::Error) -> RemoteError {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        RemoteError::InvalidStore
+    } else {
+        RemoteError::Io(error)
+    }
 }
 
 struct Address {
@@ -122,7 +140,7 @@ impl Address {
             .ok_or(RemoteError::InvalidAddress)?
             .trim_matches(['[', ']'])
             .to_owned();
-        let port = uri.port_u16().unwrap_or(crate::server::DEFAULT_PORT);
+        let port = uri.port_u16().unwrap_or(wire::DEFAULT_PORT);
         let authority = if host.contains(':') {
             format!("[{host}]:{port}")
         } else {
@@ -150,6 +168,8 @@ impl RemoteLink {
     /// Connects to `host[:port]` (default 5190), or `[IPv6]:port`.
     /// First call with no code requests a code and returns `PairingRequired`.
     /// Repeat with that code. A saved token and pin bypass pairing thereafter.
+    /// `store` holds the token and pin; this call saves them after pairing,
+    /// before it returns the link.
     ///
     /// # Errors
     /// Reports address, storage, TLS, pin, transport, timeout, or pairing errors.
@@ -157,23 +177,19 @@ impl RemoteLink {
         clippy::needless_pass_by_value,
         reason = "Accept both address strings and SocketAddr values."
     )]
-    pub fn connect(
+    pub fn connect<S: CredentialStore + ?Sized>(
         address: impl ToString,
         pairing: Option<PairingCode>,
         client_name: impl Into<String>,
-        client_store_dir: impl AsRef<Path>,
+        store: &S,
     ) -> Result<Self, RemoteError> {
         let address = Address::parse(&address.to_string())?;
         let name = client_name.into();
         if !wire::valid_name(&name) {
             return Err(RemoteError::InvalidClientName);
         }
-        wire::secure_directory(client_store_dir.as_ref())?;
-        let path = client_store_dir.as_ref().join(format!(
-            "{}.client",
-            wire::hex(&wire::fingerprint(address.authority.as_bytes()))
-        ));
-        let saved = load_credentials(&path)?;
+        let authority = address.authority.clone();
+        let saved = store.load(&authority).map_err(store_error)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -187,12 +203,13 @@ impl RemoteLink {
                 runtime.block_on(async move {
                     let result = tokio::time::timeout(
                         CONNECT_TIMEOUT,
-                        establish(address, saved, pairing, name, path),
+                        establish(address, saved, pairing, name),
                     )
                     .await;
                     match result {
                         Ok(Ok((socket, credentials))) => {
-                            if ready_tx.send(Ok(credentials.fingerprint)).is_ok() {
+                            // The caller saves new credentials before it can send.
+                            if ready_tx.send(Ok(credentials)).is_ok() {
                                 run(socket, credentials.token, outgoing, incoming, shutdown).await;
                             }
                         }
@@ -205,22 +222,28 @@ impl RemoteLink {
                     }
                 });
             })?;
-        match ready_rx.recv_timeout(CONNECT_TIMEOUT + Duration::from_secs(2)) {
-            Ok(Ok(fingerprint)) => Ok(Self {
+        let result = match ready_rx.recv_timeout(CONNECT_TIMEOUT + Duration::from_secs(2)) {
+            Ok(Ok(credentials)) if saved == Some(credentials) => Ok(credentials),
+            Ok(Ok(credentials)) => store
+                .save(&authority, &credentials)
+                .map(|()| credentials)
+                .map_err(store_error),
+            Ok(Err(error)) => Err(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(RemoteError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RemoteError::Disconnected),
+        };
+        match result {
+            Ok(credentials) => Ok(Self {
                 send,
                 received,
-                fingerprint,
+                fingerprint: credentials.pin,
                 stop: Some(stop),
                 worker: Some(worker),
             }),
-            result => {
+            Err(error) => {
                 let _ = stop.send(());
                 let _ = worker.join();
-                match result {
-                    Ok(Err(error)) => Err(error),
-                    Err(mpsc::RecvTimeoutError::Timeout) => Err(RemoteError::Timeout),
-                    _ => Err(RemoteError::Disconnected),
-                }
+                Err(error)
             }
         }
     }
@@ -267,14 +290,6 @@ impl RemoteLink {
     pub fn certificate_fingerprint(&self) -> [u8; 32] {
         self.fingerprint
     }
-
-    /// Discovers `_lambda._tcp.local.` engines within a time window.
-    ///
-    /// # Errors
-    /// The DNS-SD responder could not start or browse.
-    pub fn discover(timeout: Duration) -> Result<Vec<DiscoveredEngine>, RemoteError> {
-        crate::discovery::discover(timeout).map_err(RemoteError::Discovery)
-    }
 }
 
 impl Drop for RemoteLink {
@@ -288,34 +303,6 @@ impl Drop for RemoteLink {
     }
 }
 
-fn load_credentials(path: &Path) -> Result<Option<Credentials>, RemoteError> {
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.len() != 65 => Err(RemoteError::InvalidStore),
-        Ok(_) => {
-            let bytes = std::fs::read(path)?;
-            if bytes.first() != Some(&1) {
-                return Err(RemoteError::InvalidStore);
-            }
-            let token = bytes
-                .get(1..33)
-                .ok_or(RemoteError::InvalidStore)?
-                .try_into()
-                .map_err(|_| RemoteError::InvalidStore)?;
-            let fingerprint = bytes
-                .get(33..65)
-                .ok_or(RemoteError::InvalidStore)?
-                .try_into()
-                .map_err(|_| RemoteError::InvalidStore)?;
-            Ok(Some(Credentials {
-                token: ClientToken(token),
-                fingerprint,
-            }))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
 type Socket = WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
 
 async fn establish(
@@ -323,12 +310,11 @@ async fn establish(
     saved: Option<Credentials>,
     pairing: Option<PairingCode>,
     client_name: String,
-    store_path: PathBuf,
 ) -> Result<(Socket, Credentials), RemoteError> {
     let mismatch = Arc::new(AtomicBool::new(false));
     let provider = rustls::crypto::ring::default_provider();
     let verifier = PinVerifier {
-        pin: saved.map(|credentials| credentials.fingerprint),
+        pin: saved.map(|credentials| credentials.pin),
         mismatch: Arc::clone(&mismatch),
         algorithms: provider.signature_verification_algorithms,
     };
@@ -413,11 +399,13 @@ async fn establish(
     if !wire::constant_time_eq(&pin.0, &fingerprint) {
         return Err(RemoteError::CertificateChanged);
     }
-    let mut bytes = vec![1];
-    bytes.extend_from_slice(&token.0);
-    bytes.extend_from_slice(&fingerprint);
-    wire::atomic_write(&store_path, &bytes)?;
-    Ok((websocket, Credentials { token, fingerprint }))
+    Ok((
+        websocket,
+        Credentials {
+            token,
+            pin: fingerprint,
+        },
+    ))
 }
 
 async fn run(
@@ -427,6 +415,9 @@ async fn run(
     incoming: mpsc::SyncSender<EngineMessage>,
     mut stop: oneshot::Receiver<()>,
 ) {
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut heard = Instant::now();
     loop {
         tokio::select! {
             _ = &mut stop => break,
@@ -437,7 +428,14 @@ async fn run(
                 }
                 if wire::write_binary(&mut socket, cbor::encode(&message)).await.is_err() { break }
             }
+            _ = ping.tick() => {
+                // The server answers every ping, so silence means the network is gone.
+                if heard.elapsed() > SILENCE_LIMIT { break }
+                let sent = tokio::time::timeout(PING_INTERVAL, socket.send(Message::Ping(Vec::new().into()))).await;
+                if !matches!(sent, Ok(Ok(()))) { break }
+            }
             message = socket.next() => {
+                heard = Instant::now();
                 match message {
                     Some(Ok(Message::Binary(bytes))) => {
                         match cbor::decode::<EngineMessage>(&bytes) {

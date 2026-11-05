@@ -1,7 +1,10 @@
 # Remote control: pairing and certificate pins
 
 Lambda remote control uses TLS and binary WebSocket messages. It does not carry
-audio. The applications listen on all IPv4 interfaces. `ServerConfig::bind` selects
+audio. The server is `lambda_host::server`. The client is the `lambda-client`
+crate, which has no audio and no engine; the desktop app uses it for every
+remote engine, and the tablet apps will use it. Its `wire` module holds the
+pairing tags, the frame limits and the frame I/O that both ends share. The applications listen on all IPv4 interfaces. `ServerConfig::bind` selects
 the listener address, and `ServerConfig::advertise` enables DNS-SD. Tests use
 loopback with advertisement disabled, except the ignored discovery test.
 `ServerConfig::pairing` permits new pairing only when the operator can read a code. The default TCP port is
@@ -16,8 +19,8 @@ reassembled message at **1 MiB**.
    later starts. Keep this directory when you upgrade or move the engine.
 2. On the remote client, select the engine address and connect without a code
    (in the desktop: the Connect screen, or `lambda --remote HOST[:PORT]`). On
-   first use, `RemoteLink::connect(address, None, name, client_directory)`
-   returns `RemoteError::PairingRequired`. The engine receives a pairing
+   first use, `RemoteLink::connect(address, None, name, &store)` returns
+   `RemoteError::PairingRequired`. The engine receives a pairing
    prompt.
 3. Show the prompt through `Server::try_pairing` or
    `Server::recv_pairing_timeout`. A desktop host can show it in its local UI;
@@ -79,12 +82,19 @@ The server stores:
 - `clients/<sha256-token-hex>.token`: the 32-byte SHA-256 digest of an issued
   random 32-byte bearer token. The server never stores the raw token.
 
-A remote client stores:
+A remote client stores one `Credentials` record per address through the
+`CredentialStore` trait: `load` before TLS, and `save` once after pairing,
+before `RemoteLink::connect` returns. The store never deletes a record by
+itself. The address is canonical `host:port` or `[IPv6]:port`. A different
+address has a separate record, even if it reaches the same engine. The record
+(`Credentials::to_bytes`) is version byte `1`, the 32-byte token, and the
+32-byte pinned certificate digest. A store returns `ErrorKind::InvalidData`
+for a record that is not valid; the link reports `RemoteError::InvalidStore`.
 
-- `<sha256-address-hex>.client` in the supplied client directory: version byte
-  `1`, the 32-byte token, and the 32-byte pinned certificate digest. The address
-  is canonical `host:port` or `[IPv6]:port`. A different address has a separate
-  credential file, even if it reaches the same engine.
+- `FileStore` (the desktop) keeps `<sha256-address-hex>.client` in its
+  directory.
+- A mobile app implements `CredentialStore` on the platform keystore (the
+  Android keystore is planned) and keeps the same record.
 
 Writes use a fresh file, file sync, atomic rename, and parent directory sync.
 On macOS and Linux, private directories use mode `0700` and newly written files
@@ -184,7 +194,8 @@ have a total document cap of 16 MiB, separate from the 64 KiB chunk cap.
 ### Rust remote client API
 
 ```rust,ignore
-let link = RemoteLink::connect(address, pairing_code, "Monitor desk", client_dir)?;
+let store = FileStore::new(client_dir);
+let link = RemoteLink::connect(address, pairing_code, "Monitor desk", &store)?;
 link.send(ClientMessage::Hello(ClientHello {
     version: PROTOCOL_VERSION,
     token: None, // RemoteLink inserts its private stored token.
@@ -199,6 +210,33 @@ has bounded outbound and inbound queues of 128 messages. A full outbound queue
 returns `RemoteError::Busy`. A stalled inbound consumer closes the connection
 instead of growing memory without bound. Dropping the link closes and joins its
 worker. It does not reconnect automatically or silently replace a pin.
+
+The link sends a WebSocket ping every 2 s (`PING_INTERVAL`) and closes when it
+receives nothing for 6 s (`SILENCE_LIMIT`). The server answers every ping, so a
+silent link means that the network is gone, for example after a Wi-Fi loss.
+
+### Reconnect after link loss
+
+`Connection::start(open)` runs a `RemoteLink` on a background thread for a UI
+thread: `send`, `try_recv`, `state` and `failure` never block. `open` makes one
+link and is called again for each reconnect, so it must use stored credentials;
+a pairing code is single-use.
+
+- A link that was open and then fails with a transient error
+  (`RemoteError::is_transient`: the network or the engine went away) opens
+  again without operator action. The first wait is 0.5 s (`RECONNECT_FIRST`);
+  it doubles to at most 5 s (`RECONNECT_MAX`). There is no limit on the number
+  of attempts. The state is `Connecting` meanwhile.
+- Pairing, pin, address and storage errors, and every error before the first
+  open, close the connection (`Closed`) with the error in `failure`.
+- Messages queued before a loss are dropped, so the hello is the first message
+  on each new link.
+
+The server keeps no state for a closed session. After each reconnect, the
+client sends a new hello and subscribes again: with `Since` and its revision if
+the engine hello has the same run ID, else with a snapshot. The operator UI
+(`lambda-ui` `Session`) does this when the link state changes to `Connected`.
+A reconnect does not touch audio: the engine runs on without the client.
 
 ### Engine restarts
 
@@ -261,8 +299,9 @@ UUID) and `name` (the engine name). The UUID is the instance label and part of t
 host label, so two engines with the same display name do not collide. The server
 withdraws the advertisement when it stops.
 
-`RemoteLink::discover(timeout)` browses within the supplied time window and
-returns IPv4 addresses, names and engine IDs. The desktop browses on a background
-worker; its Connect screen polls cached results without blocking. Explicit
+`lambda_client::discover(timeout)` browses within the supplied time window and
+returns IPv4 addresses, names and engine IDs. `Browser` browses on a background
+thread (2 s, then a pause of 8 s) and keeps the last result; the desktop
+Connect screen reads it without blocking. Explicit
 addresses remain supported when multicast discovery is unavailable. Discovery
 records are untrusted hints: they never replace certificate pins or pairing.
