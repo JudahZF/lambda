@@ -4,7 +4,9 @@ Lambda remote control uses TLS and binary WebSocket messages. It does not carry
 audio. The applications listen on all IPv4 interfaces. `ServerConfig::bind` selects
 the listener address, and `ServerConfig::advertise` enables DNS-SD. Tests use
 loopback with advertisement disabled, except the ignored discovery test.
-`ServerConfig::pairing` permits new pairing only when the operator can read a code. The default TCP port is
+`ServerConfig::pairing` lets remote requests make a code, only when the operator can read it.
+`Server::listen_local` adds the local socket, which opens pairing on a service (see
+"Pairing on a service"). The default TCP port is
 **5190**; the host settings keep the port (`--port` on both apps). Each binary
 message contains exactly one CBOR item. The server caps both a frame and a
 reassembled message at **1 MiB**.
@@ -22,8 +24,9 @@ reassembled message at **1 MiB**.
 3. Show the prompt through `Server::try_pairing` or
    `Server::recv_pairing_timeout`. A desktop host can show it in its local UI;
    `lambda-engine serve` prints each new code once, only when stdout is a
-   terminal. Non-terminal serve disables new pairing; it still accepts saved
-   tokens. Restart in an interactive terminal to pair a new client. This is an operator
+   terminal. Without a terminal, a request makes no code and gets
+   `pair-failed` with locked; saved tokens still work. Open pairing with
+   `lambda-engine pair` (see "Pairing on a service"). This is an operator
    action, not a routine log event. Client names are untrusted plain text.
 4. Read the six-digit code at the engine. Enter it on the client, then connect
    again with `Some(PairingCode)`. The code expires after five minutes. A live
@@ -36,7 +39,7 @@ The attempt budget survives code expiry. A locked server stays locked
 **after expiry**. Successful pairing or a local reset clears the counter. A locked server sends no new
 prompt and makes no new code. Only the local operator can clear the lock:
 call `Server::reset_pairing` (the desktop Reset pairing button), or restart
-the engine. The next request then creates a new code. Reset is not exposed to
+the engine. The local socket does not clear the lock. The next request then creates a new code. Reset is not exposed to
 remote peers. The reset also cancels a live code; paired clients stay paired.
 
 In this version the desktop shows Reset pairing only in the pairing prompt.
@@ -47,6 +50,44 @@ The server emits at most 16 queued pairing prompts. The host should drain them
 promptly. A repeated request for a live code may emit the same code with a
 shorter remaining lifetime. An expired prompt is not evidence that its code
 still works; the server checks the deadline again at submission.
+
+### Pairing on a service
+
+A service, such as the Lambda appliance under systemd, has no terminal and no
+window for a prompt. Its operator opens pairing from a shell on the same
+machine, on the console or over SSH:
+
+```sh
+sudo lambda-engine pair            # on the appliance (NixOS module)
+lambda-engine pair --data-dir D    # as the engine's user, with its data directory
+```
+
+1. `pair` connects to `<data>/local.sock`. The socket has mode `0600` and the
+   engine accepts a peer only if the peer's user (`SO_PEERCRED`) is the
+   engine's user or root. Other users get "only the engine's user or root
+   can pair".
+2. The engine returns the live code, or makes a new one for five minutes, and
+   `pair` prints it with its time left. A second `pair` within that time
+   prints the same code.
+3. On the remote client, connect to the engine and enter the code (step 2 and
+   4 of "Operators"). A request on `/pair` now gets `pair-ready`, because a
+   live code exists. After a successful pairing, or when the code expires,
+   remote requests are refused again until the next `pair`.
+
+The attempt budget is the same as for any code. Five wrong codes lock pairing,
+and `pair` then fails with "pairing is locked"; restart the service to clear
+the lock. A failed `pair` does not change the code or the counter.
+
+The local socket protocol is one ASCII request line and one reply line, each
+ending with `\n`. It is internal to `lambda-host` (`server::local`), and is
+not part of the control protocol:
+
+| Request | Reply |
+| --- | --- |
+| `pair` | `code DDDDDD SECONDS`, or `locked` |
+| other | `unknown` |
+
+A peer of another user gets `refused`; a failure in the engine gets `failed`.
 
 ### Trust on first use
 

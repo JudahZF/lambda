@@ -49,6 +49,10 @@ nix develop -c cargo fmt --all --check
 Tests that need `jackd`, the ALSA sequencer or multicast are `#[ignore]`.
 Run them with `-- --include-ignored`. The README lists them.
 
+`nix flake check` builds the Linux tarball and runs the appliance VM test
+(section 9). The Nix build fetches the git dependencies at their
+`Cargo.lock` revisions with your git and SSH agent.
+
 The workspace forbids `unsafe` code. A crate that needs FFI (only
 `quanta-audio-io`) allows it in one module, and each `unsafe` block states
 why it is sound. Clippy runs with `all` and `pedantic` at warning level, and
@@ -265,7 +269,9 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
   the control thread does not block.
 - The loop answers each request, then sends the ordered `out` list. It calls
   `EngineControl::tick` every 5 ms (`host::TICK`) and checks the session
-  every second (`CHECK_INTERVAL`). Each check also follows the show's OSC
+  every second (`CHECK_INTERVAL`). Each pass adds one to
+  `Host::heartbeat`; the headless app's service watchdog (section 9) uses
+  it. Each check also follows the show's OSC
   settings and, every 2 s (`RECONNECT_INTERVAL`), reconnects MIDI.
 - A request from a client without an accepted hello gets
   `Refused(Unauthorized)`. The transport authenticates a client before it
@@ -489,6 +495,7 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 | `calibration/<rate>-<block>-<workers>.cbor` | Measured cost tables. A table from another machine is ignored. | host |
 | `tls/identity.der` | The server certificate and private key | server |
 | `clients/<sha256-token-hex>.token` | Hashed client tokens | server |
+| `local.sock` | The local socket, mode `0600`, while `lambda-engine serve` runs (section 8.7) | server |
 | `remote-clients/<sha256-address-hex>/` | The desktop's remote engines: saved address, token and certificate pin | desktop |
 | `tunnel/` | Tunnel device state and the `endpoints` ID file | Tunnel |
 
@@ -499,7 +506,11 @@ interface and the AES67 master priority1 (default 250; none: follow only).
 Version 1 to 3 settings migrate without a change of engine ID.
 
 Two engines on one machine need separate data directories and separate
-ports.
+ports. A second engine on a data directory in use does not start: the local
+socket is taken.
+
+The data directory can be on its own partition. The NixOS module (section
+9) starts the service only after that partition is mounted.
 
 ### 8.7 Server and pairing
 
@@ -510,6 +521,18 @@ engine operator reads; after that it uses a stored bearer token and pins
 the certificate. The server advertises `_lambda._tcp.local.` over DNS-SD.
 Each authenticated session is one hub client. The server does not touch
 audio. [remote-control.md](remote-control.md) is the full contract.
+
+`ServerConfig::pairing` lets remote requests make a code. A service has no
+operator who reads a prompt, so `Server::listen_local` also listens on the
+local socket, `<data>/local.sock` (`server::local`), on the same Tokio
+runtime. It accepts a peer only if the peer's user (`SO_PEERCRED`, from
+`tokio::net::UnixStream::peer_cred`) is the engine's user or root. A `pair`
+request returns the live code, or makes one, also when
+`ServerConfig::pairing` is false; remote requests can then use that code
+until it expires or a client pairs. The lock after five wrong codes still
+applies, and the socket cannot clear it. At start, the server removes a
+stale socket that no engine listens on; it refuses one that an engine
+listens on. It removes the socket when it stops.
 
 ## 9. Applications
 
@@ -533,16 +556,49 @@ interfaces are set, it attaches the Network screen once
 
 **Headless (`apps/lambda-engine`, binary `lambda-engine`).**
 
-- `serve` runs the `Host` and the `Server` until Ctrl-C or SIGTERM. It
-  prints each new pairing code once, only when stdout is a terminal. New
-  pairing is disabled otherwise; saved tokens still work. It
+- `serve` runs the `Host` and the `Server` until Ctrl-C or SIGTERM, and
+  listens on the local socket (section 8.7). It prints each new pairing
+  code once, only when stdout is a terminal. Without a terminal, remote
+  requests make no code; `pair` opens one. Saved tokens still work. It
   prints each DSP fault once and keeps running; it exits on `DspHalted`, on
   a start failure, or when the server stops.
+- Under systemd (`NOTIFY_SOCKET` set), `serve` sends `READY=1` with a
+  status text when the server and the local socket listen, and `STOPPING=1`
+  at shutdown. If systemd asks for a watchdog (`WATCHDOG_USEC`), its main
+  loop checks `Host::heartbeat` four times per timeout and sends
+  `WATCHDOG=1` only if the count moved. A stuck control loop therefore
+  stops the keep-alives, and systemd restarts the engine. A session start
+  that measures a cost table holds the loop for seconds, so the timeout
+  needs a margin (20 s in the NixOS module). Without `NOTIFY_SOCKET` it
+  sends nothing.
+- `pair` connects to the local socket of the `serve` that uses the same
+  data directory, and prints the code and its time left.
 - `calibrate` starts the host with `Calibration::Always` and stores a new
   table for the show's clock format.
 - `devices` lists audio devices; `midi` lists MIDI input names.
 - `render` runs a show file through the offline engine (`lambda_engine::offline`)
   from an input WAV to a 32-bit float WAV, with 64-frame blocks.
+
+**Appliance (`nix/`).** The flake gives `packages.<linux>.lambda-engine`,
+`packages.<linux>.lambda-engine-tarball` and `nixosModules.default`
+(`services.lambda-engine`). The module imports and enables Superposition's
+module (rtprio 95, `preempt=full threadirqs`, `ntsync`, the pinned Wine and
+Xvfb); it does not copy it. It adds the `lambda` system user (groups
+`audio` and `jackaudio`), the data directory (mode 0700), a system JACK
+server with the quantum as a system setting (32 frames by default), and the
+`lambda-engine` unit: `Type=notify`, `WatchdogSec`, `Restart=on-failure`
+with no start limit, `LimitRTPRIO` from Superposition's limit,
+`LimitMEMLOCK=infinity` and `CAP_NET_BIND_SERVICE` for PTP. The unit sets
+`LD_LIBRARY_PATH` to the library of the JACK server, because the engine
+opens `libjack.so.0` at run time. The installed binary defaults to the
+service data directory, so `sudo lambda-engine pair` works. The module
+drives the hardware watchdog (`sp5100_tco`, `RuntimeWatchdogSec`), enables
+SSH, opens the control port and DNS-SD, and has options for the kernel part
+of the BIOS and kernel profile (`isolcpus`, `nohz_full`, `amd_pstate`,
+`processor.max_cstate`), which are off until plan phase P0 fixes them. The
+tarball holds the binary with the system loader and no Nix library paths,
+a unit file and a README; it needs the glibc version that the README names.
+`checks.x86_64-linux.appliance` is a NixOS VM test of the service.
 
 ## 10. Recorded plan choices and deferred work
 
