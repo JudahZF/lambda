@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use lambda_host::audio::ClockError;
+use lambda_host::plugin_settings::{PluginSettings, TableText};
 use lambda_host::server::{Server, ServerConfig};
 use lambda_host::{Calibration, DataDir, Host, HostConfig, Paths, Settings};
 use lambda_host::{ClockStatus, CostSource, HostError, InputStatus};
@@ -109,9 +110,73 @@ fn run(command: cli::Command) -> Result<()> {
     Ok(())
 }
 
+/// Saves the explicit plug-in options in the plug-in settings, and returns
+/// the settings in use.
+fn save_plugin_settings(options: &cli::Serve) -> Result<PluginSettings> {
+    let paths = Paths::open(&options.data)?;
+    let mut settings = PluginSettings::load(&paths)?;
+    if options.plugin_cores.is_some()
+        || options.plugin_workers.is_some()
+        || !options.qualify.is_empty()
+    {
+        if let Some(cores) = &options.plugin_cores {
+            settings.cores.clone_from(cores);
+        }
+        if let Some(workers) = options.plugin_workers {
+            settings.max_workers = workers;
+        }
+        if !options.qualify.is_empty() {
+            settings.table = Some(options.qualify.clone());
+        }
+        settings.save(&paths)?;
+    }
+    Ok(settings)
+}
+
+/// The plug-in helper directory: the plug-in side runs on Linux only.
+#[cfg(target_os = "linux")]
+const PLUGINS: bool = true;
+#[cfg(not(target_os = "linux"))]
+const PLUGINS: bool = false;
+
+/// Prints the plug-in supervisor's messages after the first `shown`.
+fn print_notes(host: &Host, shown: &mut usize) {
+    #[cfg(target_os = "linux")]
+    if let Some(plugins) = host.plugins() {
+        for note in plugins.notes(*shown) {
+            println!("Plug-ins: {note}.");
+            *shown += 1;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (host, shown);
+}
+
+/// Prints the qualification table and the plug-in cores (Linux).
+fn print_plugins(plugins: &PluginSettings) {
+    if !PLUGINS {
+        return;
+    }
+    print!(
+        "{}",
+        TableText {
+            table: &plugins.table(),
+            default: plugins.table.is_none(),
+        }
+    );
+    if plugins.cores.is_empty() {
+        println!("No plug-in cores: racks are refused. Set them with --plugin-cores.");
+    } else {
+        println!(
+            "Plug-in cores {:?}, at most {} worker processes.",
+            plugins.cores, plugins.max_workers
+        );
+    }
+}
+
 /// Saves the explicit settings options, so the hello and the listener agree
-/// next run.
-fn save_settings(options: &cli::Serve) -> Result<()> {
+/// next run. Returns the plug-in settings in use.
+fn save_settings(options: &cli::Serve) -> Result<PluginSettings> {
     if options.workers.is_some()
         || options.budget.is_some()
         || options.port.is_some()
@@ -149,17 +214,21 @@ fn save_settings(options: &cli::Serve) -> Result<()> {
             .or(settings.budget_percent);
         settings.save(&paths)?;
     }
-    Ok(())
+    save_plugin_settings(options)
 }
 
 fn serve(options: cli::Serve) -> Result<()> {
-    save_settings(&options)?;
+    let plugins = save_settings(&options)?;
     let stopped = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stopped);
     ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
     let host = Host::start(HostConfig {
         data: options.data,
         calibration: Calibration::IfMissing,
+        #[cfg(target_os = "linux")]
+        plugins: Some(lambda_host::plugins::helper_dir()),
+        #[cfg(not(target_os = "linux"))]
+        plugins: None,
     })?;
     let mut server = Server::start(
         host.hub(),
@@ -182,6 +251,8 @@ fn serve(options: cli::Serve) -> Result<()> {
     if !std::io::stdout().is_terminal() {
         println!("To pair a new client, run lambda-engine pair as this user or root.");
     }
+    print_plugins(&plugins);
+    let mut notes = 0;
     let status = host.status();
     if let ClockStatus::Waiting { error, .. } = status.clock {
         eprintln!("Audio is waiting: {error}. Control remains available.");
@@ -240,6 +311,7 @@ fn serve(options: cli::Serve) -> Result<()> {
             role = state;
         }
         report_fault(status.fault, &mut backoff)?;
+        print_notes(&host, &mut notes);
         if !server.is_running() {
             return Err("the remote-control server stopped".into());
         }
@@ -321,6 +393,7 @@ fn calibrate(data: DataDir) -> Result<()> {
     let host = Host::start(HostConfig {
         data,
         calibration: Calibration::Always,
+        plugins: None,
     })?;
     let status = host.status();
     let clock = match status.clock {
