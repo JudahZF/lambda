@@ -61,6 +61,7 @@ fn engine(frames: u16) -> EngineControl {
             backends: Vec::new(),
             store: None,
             history: DEFAULT_HISTORY,
+            racks: None,
         },
         show,
         (),

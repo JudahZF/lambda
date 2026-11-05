@@ -30,10 +30,9 @@ use lambda_protocol::{
     FoundStream, FxReduction, FxSupport, HostFault, HostReport, InputReport, Limit, MeterFrame,
     NotReady, PROTOCOL_VERSION, PluginParam, PluginRequest, ProtocolVersion, PtpState, RackFault,
     RackReport, RackState, Reason, RedundancyReport, RedundancyState, RefClock, Refusal,
-    RefusalReason, Rejected, Request, RequestId, Response,
-    Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StreamCounters,
-    StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed, Telemetry,
-    Transaction, TunnelCounters,
+    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
+    ShowEntry, ShowRequest, StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState,
+    StripMeters, Subscribe, Subscribed, Telemetry, Transaction, TunnelCounters,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;

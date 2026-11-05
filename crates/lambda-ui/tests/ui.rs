@@ -624,6 +624,7 @@ fn redundancy_notices_say_who_is_in_control() {
         midi: InputReport::Off,
         osc: InputReport::Off,
         aes67: None,
+        racks: Vec::new(),
         redundancy: Some(RedundancyReport {
             group: std::num::NonZeroU16::MIN,
             state,
