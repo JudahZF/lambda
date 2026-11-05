@@ -14,8 +14,8 @@ use lambda_model::{
 };
 use lambda_protocol::{
     Aes67Telemetry, ClockReport, DspTime, EngineMessage, HostFault, HostReport, InputReport, Limit,
-    MeterFrame, NotReady, PtpState, Reason, RedundancyReport, RedundancyState, Request,
-    StreamCounters, StripMeters, Telemetry, TunnelCounters,
+    MeterFrame, NotReady, ProtectSide, PtpState, Reason, RedundancyReport, RedundancyState,
+    Request, StreamCounters, StripMeters, Telemetry, TunnelCounters,
 };
 use lambda_ui::edits::{MIDI_FLOOR_DB, NewBus, NewChannels, create_fx};
 use lambda_ui::fake::cost;
@@ -612,12 +612,13 @@ fn a_start_fault_says_once_what_did_not_start() {
     );
 }
 
-/// An engine that is not in control says so and why, so that an operator
-/// on a backup knows that edits go to the main; a main in control has no
-/// notice.
-#[test]
-fn redundancy_notices_say_who_is_in_control() {
-    let report = |state, not_ready| HostReport {
+fn redundancy(
+    state: RedundancyState,
+    side: ProtectSide,
+    not_ready: Vec<NotReady>,
+    peer: Option<Vec<NotReady>>,
+) -> HostReport {
+    HostReport {
         clock: ClockReport::Running,
         fault: None,
         unadmitted: Vec::new(),
@@ -629,27 +630,91 @@ fn redundancy_notices_say_who_is_in_control() {
             group: std::num::NonZeroU16::MIN,
             state,
             not_ready,
+            side,
+            peer,
         }),
-    };
+    }
+}
+
+/// An engine that follows says so and why, so that an operator knows that
+/// edits go to the engine in control. A main in control with a ready
+/// backup has no notice; one with a backup that is not ready says why.
+#[test]
+fn redundancy_notices_say_who_is_in_control() {
     let notices = |report| lambda_ui::screens::notice::report_notices(&report, 0.0, None, false);
-    assert!(notices(report(RedundancyState::Main, Vec::new())).is_empty());
-    let standby = notices(report(
-        RedundancyState::Standby,
+    let ready = Some(Vec::new());
+    assert!(
+        notices(redundancy(
+            RedundancyState::InControl,
+            ProtectSide::Main,
+            Vec::new(),
+            ready
+        ))
+        .is_empty()
+    );
+    let following = notices(redundancy(
+        RedundancyState::Following,
+        ProtectSide::Backup,
         vec![
             NotReady::Syncing,
             NotReady::Latency {
-                main: 160,
-                backup: 172,
+                control: 160,
+                own: 172,
             },
         ],
+        None,
     ));
     assert_eq!(
-        standby[0].message,
-        "Backup on standby, not ready: it waits for the main's show; its latency is 172 \
-         samples, the main's 160. It accepts no edits; edit the main engine."
+        following[0].message,
+        "Following the engine in control, not ready: it waits for the show of the engine in \
+         control; its latency is 172 samples, the other engine's 160. It accepts no edits; \
+         edit the engine in control."
     );
-    let retired = notices(report(RedundancyState::Retired, Vec::new()));
-    assert_eq!(retired[0].level, NoticeLevel::Fault);
+    let unprotected = notices(redundancy(
+        RedundancyState::InControl,
+        ProtectSide::Main,
+        Vec::new(),
+        Some(vec![NotReady::Inputs]),
+    ));
+    assert_eq!(
+        unprotected[0].message,
+        "The backup engine is not ready: its inputs are not valid."
+    );
+    assert_eq!(unprotected[0].action, None);
+}
+
+/// Decision of 5 November 2026: on a backup in control, the operator
+/// returns control to the main from the notice, only once the main is
+/// ready. The action goes to the engine as `HandOver`.
+#[test]
+fn a_backup_in_control_offers_the_return_once_the_main_is_ready() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    fake.send_host(redundancy(
+        RedundancyState::InControl,
+        ProtectSide::Backup,
+        Vec::new(),
+        Some(vec![NotReady::Syncing]),
+    ));
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "The main is not ready"));
+    assert!(!contains(&painted, "Return to main"));
+
+    fake.send_host(redundancy(
+        RedundancyState::InControl,
+        ProtectSide::Backup,
+        Vec::new(),
+        Some(Vec::new()),
+    ));
+    ui.frames(2);
+    ui.click_text("Return to main");
+    ui.frames(2);
+    assert_eq!(fake.hand_overs(), 1);
+    assert_eq!(
+        ui.action, None,
+        "the engine handles it, not the host program"
+    );
 }
 
 /// A direct output is patched from a tap and a channel, moves to another
