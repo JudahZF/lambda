@@ -134,6 +134,39 @@ in
       };
     };
 
+    # Plug-in racks (product plan section 04): Superposition's workers on their own cores.
+    # Install plug-ins over SSH or at the console: native VST3 bundles in
+    # <dataDir>/.vst3, Windows ones with their installers in the Wine prefix
+    # <dataDir>/plugins/wine. Restart the service after an install. No remote installer in v1.
+    plugins = {
+      cores = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "10-11";
+        description = ''
+          The CPU cores for plug-in worker processes (`--plugin-cores`); the DSP threads keep
+          off them. Null keeps the cores in the plug-in settings; with none, racks are refused.
+        '';
+      };
+      workers = mkOption {
+        type = types.nullOr types.ints.positive;
+        default = null;
+        description = "The most plug-in worker processes for one show (`--plugin-workers`). Null keeps the setting (16 by default).";
+      };
+      qualify = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [
+          "native:32:100"
+          "windows:128:133"
+        ];
+        description = ''
+          Qualification rows `PLATFORM:BLOCK:FLOOR_US` (`--qualify`). They replace the default
+          table, which holds the P1 smoke values. Empty keeps the table in the settings.
+        '';
+      };
+    };
+
     openFirewall = mkOption {
       type = types.bool;
       default = true;
@@ -331,6 +364,11 @@ in
       path = [ pkgs.xorg-server ];
       environment = {
         SUPERPOSITION_WINE = config.environment.sessionVariables.SUPERPOSITION_WINE;
+        SUPERPOSITION_XVFB = "${pkgs.xorg-server}/bin/Xvfb";
+        # The worker, scanner and Wine bridge that the package ships.
+        LAMBDA_PLUGIN_HELPERS = "${cfg.package}/libexec/lambda";
+        # Native plug-ins: the service user's ~/.vst3 (in the data directory) and the system profile.
+        VST3_PATH = "${cfg.dataDir}/.vst3:/run/current-system/sw/lib/vst3";
       }
       // lib.optionalAttrs cfg.jack.enable {
         JACK_PROMISCUOUS_SERVER = "jackaudio";
@@ -354,6 +392,18 @@ in
             cfg.name
           ]
           ++ roleArgs
+          ++ lib.optionals (cfg.plugins.cores != null) [
+            "--plugin-cores"
+            cfg.plugins.cores
+          ]
+          ++ lib.optionals (cfg.plugins.workers != null) [
+            "--plugin-workers"
+            (toString cfg.plugins.workers)
+          ]
+          ++ lib.concatMap (row: [
+            "--qualify"
+            row
+          ]) cfg.plugins.qualify
           ++ cfg.extraArgs
         );
         User = "lambda";
