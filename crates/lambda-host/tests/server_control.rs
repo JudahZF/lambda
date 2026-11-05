@@ -356,7 +356,7 @@ fn the_local_socket_opens_pairing_on_a_server_without_pairing() {
         fixture.address(),
         Some(opened.code),
         "Test client",
-        fixture.client_dir(),
+        &FileStore::new(fixture.client_dir()),
     )
     .unwrap();
     assert_hello(&link, fixture.config.engine_id);
@@ -389,7 +389,7 @@ fn the_local_socket_keeps_the_pairing_lock() {
                 fixture.address(),
                 Some(wrong),
                 "Test client",
-                fixture.client_dir()
+                &FileStore::new(fixture.client_dir())
             )
             .is_err()
         );

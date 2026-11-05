@@ -184,7 +184,7 @@ impl PairingState {
         let challenge = match self.challenge {
             Some(challenge) if challenge.expires > now => challenge,
             _ => Challenge {
-                code: PairingCode::generate()?,
+                code: generate_code()?,
                 expires: now + PAIRING_LIFETIME,
             },
         };
