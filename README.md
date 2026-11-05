@@ -258,7 +258,15 @@ Verified by tests on Linux (x86_64):
   screen patches them ("Direct outputs").
 - An FX kind that the engine does not run stays in the show as a
   placeholder: it keeps its settings and passes audio through unchanged.
-  The UI shows it as "Not running". The PC engine runs every FX kind.
+  The UI shows it as "Not running". The PC engine runs every catalogue
+  FX kind; plug-ins are placeholders until the host has a plug-in
+  supervisor.
+- Plug-in racks in the engine, with an in-process fake worker: a rack
+  plays at its declared latency (one block plus its reserve), a crash, a
+  hang and a latency change beyond the reserve fall back and recover as
+  Superposition does, other outputs stay bit-identical, and admission
+  refuses rack shows with the reason. The real-time side does not
+  allocate.
 - MIDI from an ALSA virtual port, including reconnect, and OSC over UDP.
 - All 128 Tunnel inputs and outputs in a simulated system at 96 kHz, at
   the declared latency, with receive counters in telemetry.

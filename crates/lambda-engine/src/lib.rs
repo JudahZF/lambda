@@ -73,6 +73,11 @@
 //! show with editable settings, but pass audio through bit-exactly, with no
 //! latency, kernel cost or gain reduction.
 //!
+//! Plug-ins run in racks ([`rack`]) only with [`EngineConfig::racks`]: the
+//! host's lanes and admission rules. A rack is pipelined by one block; the
+//! pool wakes its workers after its layer
+//! ([`Program::layer_done`](exec::Program::layer_done)).
+//!
 //! # Modules and owners
 //!
 //! | Module | Owner role |
@@ -83,6 +88,7 @@
 //! | [`control`], [`start`] and [`EngineConfig`] | control |
 //! | [`store`], [`offline`] | store-offline |
 //! | [`exec`] | finished |
+//! | [`rack`] | rack |
 
 pub mod control;
 pub mod cost;
