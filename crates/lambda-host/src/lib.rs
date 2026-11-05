@@ -15,6 +15,7 @@
 //! | [`server`] | The WebSocket server, TLS, pairing and the DNS-SD advertisement |
 //! | [`midi`] | MIDI input and the MIDI map |
 //! | [`osc`] | The OSC server |
+//! | [`redundancy`] | The main and backup roles on protected Tunnel flows |
 
 mod discovery;
 
@@ -32,6 +33,7 @@ pub mod host;
 pub mod midi;
 pub mod osc;
 pub mod paths;
+pub mod redundancy;
 pub mod server;
 pub mod tunnel;
 

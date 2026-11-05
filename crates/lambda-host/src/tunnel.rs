@@ -23,11 +23,16 @@
 //!
 //! [`TunnelControl`] sends route requests and queries to the Tunnel master
 //! as this device, for the UI.
+//!
+//! [`protect`] has the hooks for protected flows: the app marks the cycles
+//! that the engine did not render, and the control thread reads the
+//! `ProtectSwitch` commands that the device accepted.
 
 mod app;
 pub(crate) mod clock;
 mod control;
 mod endpoints;
+pub mod protect;
 
 use std::io;
 use std::path::Path;
@@ -90,6 +95,7 @@ pub struct TunnelIo {
     device: Arc<Mutex<Device>>,
     link: AppLink,
     endpoints: Endpoints,
+    switches: Box<dyn protect::SwitchEvents>,
 }
 
 impl std::fmt::Debug for TunnelIo {
@@ -104,25 +110,39 @@ impl TunnelIo {
     /// Starts the Tunnel clock: loads or makes the endpoint IDs in `dir`,
     /// then starts the device with its state in `dir` (the data directory's
     /// `tunnel/`). No engine is attached yet: the device plays silence.
+    /// `role` selects the protected-flow hooks ([`protect::hooks`]); the
+    /// role sets `send` while the engine may send its protected flows.
     ///
     /// # Errors
     ///
     /// The endpoint file cannot be used, or the device did not start (for
     /// example, a port cannot be bound).
-    pub fn start(config: &TunnelConfig, dir: &Path) -> Result<Self, TunnelError> {
+    pub fn start(
+        config: &TunnelConfig,
+        dir: &Path,
+        role: &crate::redundancy::Role,
+        send: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self, TunnelError> {
         std::fs::create_dir_all(dir)?;
         let endpoints = Endpoints::load_or_create(&dir.join(ENDPOINTS_FILE))?;
         let mut device_config = DeviceConfig::host(&config.name, config.interfaces);
         device_config.info.model = "Lambda".into();
         device_config.info.firmware = env!("CARGO_PKG_VERSION").into();
         device_config.endpoints = endpoints.decls();
-        let (app, link) = EngineApp::new();
+        let hooks = protect::hooks(role);
+        let (app, link) = EngineApp::new(hooks.withhold, send);
         let device = Device::start(device_config, dir, Box::new(app))?;
         Ok(Self {
             device: Arc::new(Mutex::new(device)),
             link,
             endpoints,
+            switches: hooks.switches,
         })
+    }
+
+    /// The next `ProtectSwitch` that the device accepted, or `None`.
+    pub fn next_switch(&mut self) -> Option<protect::ProtectSwitch> {
+        self.switches.next_switch()
     }
 
     /// The configuration for the next engine: the system rate, the cycle

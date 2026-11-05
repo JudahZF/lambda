@@ -7,6 +7,8 @@
 //! | `tls/` | The engine certificate and key |
 //! | `clients/` | Paired client tokens, hashed |
 //! | `remote-clients/` | Desktop remote addresses, bearer tokens and TLS pins |
+//! | `main-client/` | A backup engine's token and TLS pin for its main engine |
+//! | `retired` | Present while a main engine is replaced by its backup |
 //! | `tunnel/` | Tunnel device state and endpoint IDs |
 //! | `settings` | Host settings, CBOR |
 
@@ -17,6 +19,8 @@ use std::path::{Path, PathBuf};
 use lambda_model::cbor::{self, CborError};
 use lambda_protocol::EngineId;
 use uuid::Uuid;
+
+use crate::redundancy::Role;
 
 /// The environment variable that overrides the default data directory.
 pub const DATA_DIR_VAR: &str = "LAMBDA_DATA_DIR";
@@ -84,6 +88,7 @@ pub struct Paths {
     tls: PathBuf,
     clients: PathBuf,
     remote_clients: PathBuf,
+    main_client: PathBuf,
     tunnel: PathBuf,
     settings: PathBuf,
 }
@@ -103,6 +108,7 @@ impl Paths {
             tls: root.join("tls"),
             clients: root.join("clients"),
             remote_clients: root.join("remote-clients"),
+            main_client: root.join("main-client"),
             tunnel: root.join("tunnel"),
             settings: root.join("settings"),
             root,
@@ -113,6 +119,7 @@ impl Paths {
             &paths.tls,
             &paths.clients,
             &paths.remote_clients,
+            &paths.main_client,
             &paths.tunnel,
         ] {
             fs::create_dir_all(dir).map_err(|source| PathsError::Io {
@@ -154,6 +161,18 @@ impl Paths {
         &self.remote_clients
     }
 
+    /// A backup engine's credential store for its main engine: the token
+    /// and the certificate pin.
+    pub fn main_client(&self) -> &Path {
+        &self.main_client
+    }
+
+    /// The marker file of a main engine that its backup replaced. The
+    /// host writes it at the takeover; `lambda-engine rejoin` removes it.
+    pub fn retired(&self) -> PathBuf {
+        self.root.join("retired")
+    }
+
     /// The TLS directory: certificate and key.
     pub fn tls(&self) -> &Path {
         &self.tls
@@ -176,7 +195,7 @@ impl Paths {
 }
 
 /// The version of the settings document.
-const SETTINGS_VERSION: u16 = 4;
+const SETTINGS_VERSION: u16 = 5;
 
 /// Version 1 settings, before explicit Tunnel interfaces.
 type LegacySettingsDocument = (u16, EngineId, String, u16, Vec<String>);
@@ -202,6 +221,24 @@ type Version3SettingsDocument = (
 );
 
 /// Version 4 adds the AES67 interface and the AES67 master priority1.
+type Version4SettingsDocument = (
+    u16,
+    EngineId,
+    String,
+    u16,
+    Vec<String>,
+    Option<(InterfaceDocument, Option<InterfaceDocument>)>,
+    Option<std::num::NonZeroU16>,
+    Option<u8>,
+    Option<InterfaceDocument>,
+    Option<u8>,
+);
+
+/// The redundancy role: none for standalone, else `[0, group]` for a main
+/// and `[1, group, main address]` for a backup.
+type RoleDocument = (u8, u16, Option<String>);
+
+/// Version 5 adds the redundancy role.
 type SettingsDocument = (
     u16,
     EngineId,
@@ -213,6 +250,7 @@ type SettingsDocument = (
     Option<u8>,
     Option<InterfaceDocument>,
     Option<u8>,
+    Option<RoleDocument>,
 );
 
 /// The host settings. The settings file keeps them between runs.
@@ -238,6 +276,8 @@ pub struct Settings {
     /// or None: it only follows. The default is
     /// [`DEFAULT_AES67_PRIORITY1`].
     pub aes67_master: Option<u8>,
+    /// The redundancy role. The default is standalone.
+    pub role: Role,
 }
 
 /// The default AES67 master priority1: below the default of real
@@ -260,26 +300,7 @@ impl Settings {
         let path = paths.settings();
         match fs::read(path) {
             Ok(bytes) => {
-                let document = cbor::decode::<SettingsDocument>(&bytes)
-                    .or_else(|_| {
-                        let (version, engine, name, port, midi_inputs, interfaces, workers, budget): Version3SettingsDocument = cbor::decode(&bytes)?;
-                        if version != 3 { return Err(CborError::UnknownValue); }
-                        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, None, DEFAULT_AES67_MASTER))
-                    })
-                    .or_else(|_| {
-                        let (version, engine, name, port, midi_inputs, interfaces): Version2SettingsDocument = cbor::decode(&bytes)?;
-                        if version != 2 { return Err(CborError::UnknownValue); }
-                        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, None, None, None, DEFAULT_AES67_MASTER))
-                    })
-                    .or_else(|_| {
-                        let (version, engine, name, port, midi_inputs): LegacySettingsDocument =
-                            cbor::decode(&bytes)?;
-                        if version != 1 {
-                            return Err(CborError::UnknownValue);
-                        }
-                        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, None, None, None, None, DEFAULT_AES67_MASTER))
-                    })
-                    .map_err(PathsError::Settings)?;
+                let document = migrate(&bytes).map_err(PathsError::Settings)?;
                 let (
                     version,
                     engine,
@@ -291,6 +312,7 @@ impl Settings {
                     budget,
                     aes67_interface,
                     aes67_master,
+                    role,
                 ) = document;
                 let budget_percent = budget
                     .map(|value| {
@@ -317,6 +339,7 @@ impl Settings {
                     })
                     .transpose()?;
                 let aes67_interface = aes67_interface.map(interface).transpose()?;
+                let role = role.map_or(Ok(Role::Standalone), decode_role)?;
                 if version != SETTINGS_VERSION {
                     return Err(PathsError::Settings(CborError::UnknownValue));
                 }
@@ -330,6 +353,7 @@ impl Settings {
                     budget_percent,
                     aes67_interface,
                     aes67_master,
+                    role,
                 })
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -343,6 +367,7 @@ impl Settings {
                     budget_percent: None,
                     aes67_interface: None,
                     aes67_master: DEFAULT_AES67_MASTER,
+                    role: Role::Standalone,
                 };
                 settings.save(paths)?;
                 Ok(settings)
@@ -375,8 +400,53 @@ impl Settings {
                 .map(lambda_engine::cost::BudgetPercent::get),
             self.aes67_interface.map(encode),
             self.aes67_master,
+            match &self.role {
+                Role::Standalone => None,
+                Role::Main { group } => Some((0, group.get(), None)),
+                Role::Backup { group, main } => Some((1, group.get(), Some(main.clone()))),
+            },
         );
         write_atomic(paths.settings(), &cbor::encode(&document))
+    }
+}
+
+/// Decodes a settings document of any version as the current version.
+/// Versions 1 to 4 get the defaults of the fields that they lack.
+fn migrate(bytes: &[u8]) -> Result<SettingsDocument, CborError> {
+    cbor::decode::<SettingsDocument>(bytes)
+    .or_else(|_| {
+        let (version, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master): Version4SettingsDocument = cbor::decode(bytes)?;
+        if version != 4 { return Err(CborError::UnknownValue); }
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, None))
+    })
+    .or_else(|_| {
+        let (version, engine, name, port, midi_inputs, interfaces, workers, budget): Version3SettingsDocument = cbor::decode(bytes)?;
+        if version != 3 { return Err(CborError::UnknownValue); }
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, None, DEFAULT_AES67_MASTER, None))
+    })
+    .or_else(|_| {
+        let (version, engine, name, port, midi_inputs, interfaces): Version2SettingsDocument = cbor::decode(bytes)?;
+        if version != 2 { return Err(CborError::UnknownValue); }
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, None, None, None, DEFAULT_AES67_MASTER, None))
+    })
+    .or_else(|_| {
+        let (version, engine, name, port, midi_inputs): LegacySettingsDocument =
+            cbor::decode(bytes)?;
+        if version != 1 {
+            return Err(CborError::UnknownValue);
+        }
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, None, None, None, None, DEFAULT_AES67_MASTER, None))
+    })
+}
+
+/// The role of a role document.
+fn decode_role((kind, group, main): RoleDocument) -> Result<Role, PathsError> {
+    let malformed = || PathsError::Settings(CborError::Malformed);
+    let group = std::num::NonZeroU16::new(group).ok_or_else(malformed)?;
+    match (kind, main) {
+        (0, None) => Ok(Role::Main { group }),
+        (1, Some(main)) => Ok(Role::Backup { group, main }),
+        _ => Err(malformed()),
     }
 }
 
@@ -408,6 +478,8 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PathsError> 
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use super::*;
 
     /// The engine ID identifies an engine to paired clients and in mDNS, so
@@ -486,9 +558,35 @@ mod tests {
             prefix: 24,
         });
         settings.aes67_master = None;
-        settings.save(&paths).unwrap();
+        let version4: Version4SettingsDocument = (
+            4,
+            settings.engine,
+            settings.name.clone(),
+            settings.port,
+            settings.midi_inputs.clone(),
+            version2.5,
+            settings.workers,
+            Some(60),
+            Some((u32::from(Ipv4Addr::new(192, 168, 10, 2)), 24)),
+            None,
+        );
+        write_atomic(paths.settings(), &cbor::encode(&version4)).unwrap();
         assert_eq!(Settings::load(&paths).unwrap(), settings);
+        assert_eq!(settings.role, Role::Standalone);
+        let group = std::num::NonZeroU16::new(7).unwrap();
+        for role in [
+            Role::Main { group },
+            Role::Backup {
+                group,
+                main: "10.0.0.10:5190".into(),
+            },
+        ] {
+            settings.role = role;
+            settings.save(&paths).unwrap();
+            assert_eq!(Settings::load(&paths).unwrap(), settings);
+        }
         assert!(paths.remote_clients().is_dir());
+        assert!(paths.main_client().is_dir());
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -73,6 +73,7 @@ use crate::clients::{ClientHandle, Hub, Inbound, Inbox};
 use crate::midi::{LEARN_CAPACITY, MidiError, MidiEvent, MidiInputs, RECONNECT_INTERVAL};
 use crate::osc::{OscError, OscServer};
 use crate::paths::{self, DataDir, Paths, PathsError, Settings};
+use crate::redundancy::{Health, Redundancy};
 use crate::tunnel::clock::TunnelClock;
 use crate::tunnel::{TunnelConfig, TunnelControl, TunnelIo};
 
@@ -326,6 +327,14 @@ impl Host {
         let store = ShowStore::open(paths.shows())?;
         let show = store.load_running()?.unwrap_or_else(new_show);
         let tunnel = Arc::new(Mutex::new(None));
+        let send = Arc::new(AtomicBool::new(false));
+        let redundancy = Redundancy::new(
+            &settings,
+            &paths,
+            Box::new(crate::tunnel::protect::DeviceSwitches(Arc::clone(&tunnel))),
+            Arc::clone(&send),
+            Instant::now(),
+        );
         let mut context = Context {
             paths: paths.clone(),
             settings: settings.clone(),
@@ -334,6 +343,7 @@ impl Host {
             pool: settings.workers.unwrap_or_else(pool_size),
             last_live: None,
             tunnel: Arc::clone(&tunnel),
+            send,
             aes67: None,
         };
         let clock = context.open_clock(&show);
@@ -342,7 +352,8 @@ impl Host {
         let (learn_tx, learn) = mpsc::sync_channel(LEARN_CAPACITY);
         let mut inputs = Inputs::start(hub.clone(), &settings.midi_inputs, learn_tx);
         inputs.follow(session.control.show().osc);
-        let status = inputs.report(&session.status);
+        let mut status = inputs.report(&session.status);
+        status.redundancy = redundancy.report();
         let report = status.report();
         let status = Arc::new(Mutex::new(status));
         let stop = Arc::new(AtomicBool::new(false));
@@ -368,6 +379,7 @@ impl Host {
             faults: Faults::default(),
             learn,
             learned: HashMap::new(),
+            redundancy,
         };
         let control = thread::Builder::new()
             .name("lambda-control".into())
@@ -473,6 +485,8 @@ struct Context {
     pool: NonZeroU16,
     last_live: Option<PlanConfig>,
     tunnel: Arc<Mutex<Option<Arc<Mutex<TunnelIo>>>>>,
+    /// True while the role lets the engine send its protected Tunnel flows.
+    send: Arc<AtomicBool>,
     /// Started by the first AES67 session; stopped when a session uses
     /// another clock.
     aes67: Aes67Slot,
@@ -539,6 +553,8 @@ impl Context {
                             interfaces,
                         },
                         self.paths.tunnel(),
+                        &self.settings.role,
+                        Arc::clone(&self.send),
                     )?;
                     *slot = Some(Arc::new(Mutex::new(io)));
                 }
@@ -926,8 +942,9 @@ struct Clients {
 }
 
 impl Clients {
-    /// Handles one client event.
-    fn handle(&mut self, control: &mut EngineControl, event: Inbound) {
+    /// Handles one client event. A request that changes the show gets
+    /// `Failure::NotInControl` while the role is not in control.
+    fn handle(&mut self, control: &mut EngineControl, redundancy: &Redundancy, event: Inbound) {
         match event {
             Inbound::Message(id, ClientMessage::Hello(hello)) => {
                 // The transport authenticates a client before it forwards
@@ -952,6 +969,13 @@ impl Clients {
                         reason: RefusalReason::Unauthorized,
                     };
                     self.inbox.send(id, EngineMessage::Refused(refusal));
+                    return;
+                }
+                if redundancy.refuses(&body) {
+                    let refused =
+                        lambda_protocol::Response::Failed(lambda_protocol::Failure::NotInControl);
+                    self.inbox
+                        .send(id, EngineMessage::Response(request, Box::new(refused)));
                     return;
                 }
                 if let Request::Subscribe(subscribe) = &body {
@@ -1174,6 +1198,7 @@ struct ControlLoop {
     learn: mpsc::Receiver<MidiEvent>,
     /// Recently sent patterns, shared by the current listeners.
     learned: HashMap<MidiPattern, Instant>,
+    redundancy: Redundancy,
 }
 
 impl ControlLoop {
@@ -1189,8 +1214,21 @@ impl ControlLoop {
                     let mut events = std::mem::take(&mut self.clients.pending);
                     events.extend(self.clients.inbox.wait(wait));
                     for event in events {
-                        self.clients.handle(&mut session.control, event);
+                        self.clients
+                            .handle(&mut session.control, &self.redundancy, event);
                     }
+                    let health = Health {
+                        running: true,
+                        clock: session.clock.is_some(),
+                        admitted: session.control.unadmitted().is_none(),
+                    };
+                    self.redundancy.poll(
+                        Some(&mut session.control),
+                        health,
+                        Instant::now(),
+                        &mut self.clients.out,
+                    );
+                    self.clients.inbox.deliver(self.clients.out.drain(..));
                     let now = Instant::now();
                     if now >= next_tick {
                         session.control.tick(now, &mut self.clients.out);
@@ -1198,7 +1236,16 @@ impl ControlLoop {
                         next_tick = now + TICK;
                     }
                 }
-                State::Down { .. } => self.clients.wait_down(),
+                State::Down { .. } => {
+                    self.clients.wait_down();
+                    let down = Health {
+                        running: false,
+                        clock: false,
+                        admitted: false,
+                    };
+                    self.redundancy
+                        .poll(None, down, Instant::now(), &mut self.clients.out);
+                }
             }
             self.send_midi(Instant::now());
             if self.manual.swap(false, Ordering::AcqRel) {
@@ -1239,6 +1286,7 @@ impl ControlLoop {
     /// Checks the session, restarts it if needed or due, and publishes the
     /// status.
     fn check(&mut self, state: State, now: Instant) -> State {
+        self.redundancy.check();
         let state = match state {
             State::Running(mut session) => match session.check(&mut self.context) {
                 Verdict::Keep => State::Running(session),
@@ -1287,6 +1335,7 @@ impl ControlLoop {
             State::Down { .. } => &*status,
         };
         *status = self.inputs.report(current);
+        status.redundancy = self.redundancy.report();
         let report = status.report();
         let retry = match (state, &report.fault) {
             (State::Down { retry, .. }, Some(HostFault::Dsp { .. })) => *retry,
@@ -1322,7 +1371,8 @@ impl ControlLoop {
         match Session::start(&mut self.context, show.clone(), clock, self.restarts) {
             Ok(session) => {
                 self.inputs.follow(session.control.show().osc);
-                let status = self.inputs.report(&session.status);
+                let mut status = self.inputs.report(&session.status);
+                status.redundancy = self.redundancy.report();
                 self.clients.report = status.report();
                 self.clients.retry = None;
                 *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
@@ -1504,6 +1554,7 @@ mod tests {
             pool: NonZeroU16::MIN,
             last_live: None,
             tunnel: Arc::new(Mutex::new(None)),
+            send: Arc::new(AtomicBool::new(false)),
             aes67: None,
         }
     }
@@ -1672,7 +1723,10 @@ mod tests {
         source.config.capabilities.packet_times = vec![PacketTime::N24];
         source.app = Box::new(TestPattern::new(0, None));
         let source = sim.add_device(source).unwrap();
-        let (app, link) = EngineApp::new();
+        let (app, link) = EngineApp::new(
+            Box::new(crate::tunnel::protect::NoWithhold),
+            Arc::new(AtomicBool::new(true)),
+        );
         let mut lambda = SimDeviceSpec::host("Lambda", [10, 0, 0, 2]);
         lambda.config.endpoints = endpoints.decls();
         lambda.config.capabilities.packet_times = vec![PacketTime::N24];
@@ -1806,6 +1860,14 @@ mod tests {
             faults: Faults::default(),
             learn,
             learned: HashMap::new(),
+            redundancy: Redundancy::with_link(
+                &crate::redundancy::Role::Standalone,
+                root.join("retired"),
+                Box::new(crate::tunnel::protect::NoSwitches),
+                Arc::new(AtomicBool::new(false)),
+                Box::new(|| unreachable!("a standalone engine has no main")),
+                Instant::now(),
+            ),
         };
         (control, session, hub, learn_tx)
     }
@@ -1831,7 +1893,9 @@ mod tests {
 
     fn handle_pending(control: &mut ControlLoop, session: &mut Session) {
         for event in control.clients.inbox.drain() {
-            control.clients.handle(&mut session.control, event);
+            control
+                .clients
+                .handle(&mut session.control, &control.redundancy, event);
         }
     }
 
@@ -2033,7 +2097,9 @@ mod tests {
             panic!("manual restart must recover the engine");
         };
         for event in std::mem::take(&mut control.clients.pending) {
-            control.clients.handle(&mut session.control, event);
+            control
+                .clients
+                .handle(&mut session.control, &control.redundancy, event);
         }
         assert!(matches!(
             waiting.try_recv().unwrap(),

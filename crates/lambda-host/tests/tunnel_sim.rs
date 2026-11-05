@@ -302,7 +302,10 @@ fn routed_pattern_passes_the_engine_intact_at_the_declared_latency() {
 
     let (mut engine, plan) = passthrough_engine();
     let engine_latency = u64::from(engine.control.latency());
-    let (app, mut link) = EngineApp::new();
+    let (app, mut link) = EngineApp::new(
+        Box::new(tunnel::protect::NoWithhold),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    );
     assert!(link.attach(engine.io).is_ok());
 
     let mut sim = SimSystem::new(7);

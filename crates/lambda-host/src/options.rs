@@ -113,3 +113,84 @@ impl Aes67Options {
         Ok(())
     }
 }
+
+/// The redundancy role from the command line: `--role`, `--group` and
+/// `--main`. `lambda-engine serve` saves it in the settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoleOptions {
+    /// `--role standalone|main|backup`.
+    pub role: Option<String>,
+    /// `--group N`: the Tunnel protected group, 1 to 65535.
+    pub group: Option<std::num::NonZeroU16>,
+    /// `--main HOST[:PORT]`: the control address of the main engine.
+    pub main: Option<String>,
+}
+
+impl RoleOptions {
+    /// The role flags. Each takes a value.
+    pub const FLAGS: [&str; 3] = ["--role", "--group", "--main"];
+
+    /// Takes one of [`Self::FLAGS`] and its value.
+    ///
+    /// # Errors
+    /// The flag is given twice, is not a role flag, or its value is
+    /// invalid.
+    pub fn parse(&mut self, flag: &str, value: &str) -> Result<(), String> {
+        let twice = || format!("{flag} was given more than once");
+        match flag {
+            "--role" => {
+                if !matches!(value, "standalone" | "main" | "backup") {
+                    return Err("--role must be standalone, main or backup".into());
+                }
+                self.role
+                    .replace(value.to_owned())
+                    .map_or(Ok(()), |_| Err(twice()))
+            }
+            "--group" => {
+                let group = value
+                    .parse()
+                    .map_err(|_| "--group must be between 1 and 65535")?;
+                self.group.replace(group).map_or(Ok(()), |_| Err(twice()))
+            }
+            "--main" => {
+                if value.is_empty() || value.len() > 255 || value.chars().any(char::is_whitespace) {
+                    return Err("--main must be HOST[:PORT]".into());
+                }
+                self.main
+                    .replace(value.to_owned())
+                    .map_or(Ok(()), |_| Err(twice()))
+            }
+            _ => Err(format!("{flag} is not a role option")),
+        }
+    }
+
+    /// The role that the flags give, or `None` if no flag was given.
+    ///
+    /// # Errors
+    /// `--group` or `--main` without `--role`, a main or backup without
+    /// `--group`, a backup without `--main`, or a value that the role does
+    /// not take.
+    pub fn role(&self) -> Result<Option<crate::redundancy::Role>, String> {
+        use crate::redundancy::Role;
+        let Some(role) = self.role.as_deref() else {
+            return if *self == Self::default() {
+                Ok(None)
+            } else {
+                Err("--group and --main need --role".into())
+            };
+        };
+        let group = || self.group.ok_or(format!("--role {role} needs --group"));
+        let role = match (role, &self.main) {
+            ("standalone", None) if self.group.is_none() => Role::Standalone,
+            ("standalone", _) => return Err("--role standalone takes no --group or --main".into()),
+            ("main", None) => Role::Main { group: group()? },
+            ("main", Some(_)) => return Err("--main is for --role backup".into()),
+            ("backup", Some(main)) => Role::Backup {
+                group: group()?,
+                main: main.clone(),
+            },
+            _ => return Err("--role backup needs --main HOST[:PORT]".into()),
+        };
+        Ok(Some(role))
+    }
+}
