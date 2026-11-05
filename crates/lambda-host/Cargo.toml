@@ -14,11 +14,11 @@ lambda-engine.workspace = true
 lambda-model.workspace = true
 lambda-protocol.workspace = true
 quanta-audio-io.workspace = true
-tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "902e08eebc01c4f0cd8e4da14f4c000f2b8ba53b" }
-tunnel-host = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "902e08eebc01c4f0cd8e4da14f4c000f2b8ba53b" }
-tunnel-device = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "902e08eebc01c4f0cd8e4da14f4c000f2b8ba53b" }
-tunnel-ptp = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "902e08eebc01c4f0cd8e4da14f4c000f2b8ba53b" }
-tunnel-os = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "902e08eebc01c4f0cd8e4da14f4c000f2b8ba53b" }
+tunnel-types.workspace = true
+tunnel-host.workspace = true
+tunnel-device.workspace = true
+tunnel-ptp.workspace = true
+tunnel-os.workspace = true
 quanta-aes67.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
 thiserror.workspace = true
