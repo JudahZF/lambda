@@ -13,6 +13,7 @@ Usage:
   lambda-engine serve [--data-dir D] [--port P] [--name N]
       [--workers N] [--budget PERCENT]
       [--midi-input NAME ...] [--tunnel-interface IPv4[/PREFIX] ...]
+      [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off] [--aes67-priority1 N]
   lambda-engine calibrate [--data-dir D]
   lambda-engine devices
   lambda-engine midi
@@ -20,10 +21,14 @@ Usage:
 
 serve runs until Ctrl-C or SIGTERM. New pairing is enabled only in an interactive
 terminal. Saved tokens still work without a terminal. The budget defaults to 70%.
---port, --name, --midi-input, --tunnel-interface, --workers and --budget are saved in the data directory settings.
+--port, --name, --midi-input, --tunnel-interface, the --aes67 options, --workers and --budget
+are saved in the data directory settings.
 Repeat --midi-input for each input. midi lists the available input names.
 Give one or two --tunnel-interface addresses for paths A and B (default prefix 24).
 Tunnel is off until interfaces are configured and the device is adopted.
+AES67 (Linux) needs --aes67-interface. By default the engine may be the PTP
+grandmaster at priority1 250 (any real grandmaster wins); --aes67-master off
+only follows. PTP binds UDP 319 and 320: give the binary CAP_NET_BIND_SERVICE.
 calibrate replaces the cost table for the configured device and format.
 render writes 32-bit float WAV at the show's rate. It keeps the input duration,
 including the engine's leading latency; it does not drain effect tails.
@@ -48,6 +53,7 @@ pub(crate) struct Serve {
     pub name: Option<String>,
     pub midi_inputs: Vec<String>,
     pub tunnel_interfaces: Vec<tunnel_types::Interface>,
+    pub aes67: lambda_host::options::Aes67Options,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -173,7 +179,11 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
                     .ok_or("--tunnel-interface must be IPv4[/PREFIX]")?;
                 options
                     .tunnel_interfaces
-                    .push(lambda_host::options::tunnel_interface(text)?);
+                    .push(lambda_host::options::interface("--tunnel-interface", text)?);
+            }
+            Some(flag @ ("--aes67-interface" | "--aes67-master" | "--aes67-priority1")) => {
+                let value = value.to_str().ok_or(format!("{flag} must be text"))?;
+                options.aes67.parse(flag, value)?;
             }
             Some("--name") => {
                 let name = value.into_string().map_err(|_| "--name must be text")?;
@@ -319,6 +329,19 @@ mod tests {
         assert_eq!(options.tunnel_interfaces[1].prefix, 24);
         for address in ["not-an-address", "10.0.0.2/33"] {
             assert!(arguments(&["serve", "--tunnel-interface", address]).is_err());
+            assert!(arguments(&["serve", "--aes67-interface", address]).is_err());
         }
+        let Command::Serve(options) = arguments(&[
+            "serve",
+            "--aes67-interface",
+            "10.2.0.2",
+            "--aes67-master",
+            "off",
+        ])
+        .unwrap() else {
+            panic!("expected serve")
+        };
+        assert_eq!(options.aes67.master, Some(false));
+        assert!(arguments(&["serve", "--aes67-master", "off", "--aes67-master", "on"]).is_err());
     }
 }

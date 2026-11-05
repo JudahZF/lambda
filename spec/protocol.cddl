@@ -66,7 +66,7 @@ refusal = {
 ; ---------------------------------------------------------------- capabilities
 
 engine-kind  = &( pc: 0, qubit: 1 )
-backend-kind = &( core-audio: 0, jack: 1, tunnel: 2 )
+backend-kind = &( core-audio: 0, jack: 1, tunnel: 2, aes67: 3 )
 
 backend = {
   0 => backend-kind,
@@ -85,6 +85,15 @@ dsp-load = {
   1 => u32,                                   ; budget, ns per block
 }
 
+; A sent stream has at most min(max channels, floor(max payload / (3 × frames
+; per packet))) channels of L24: 48 kHz: 10 at 1 ms, 64 at 125 µs; 96 kHz: 5
+; at 1 ms, 40 at 125 µs.
+aes67-support = {
+  0 => [+ packet-time],                       ; packet times of sent streams
+  1 => u16,                                   ; max payload, bytes per packet (1440)
+  2 => u8,                                    ; max channels per sent stream (64)
+}
+
 budget-basis = &( estimate: 0, measured: 1 )
 
 budget = {
@@ -96,7 +105,8 @@ capabilities = {
   0 => engine-kind,
   1 => [* rate],
   2 => u16,                                   ; block size, frames
-  3 => u32,                                   ; declared engine latency, samples
+  3 => u32,                                   ; declared engine latency, samples;
+                                              ; AES67 clock: includes the receive delay D
   4 => [* backend],
   5 => [* fx-support],                        ; kinds that run; others are placeholders
   6 => [* insert-count],
@@ -104,6 +114,7 @@ capabilities = {
   8 => u16,                                   ; DSP worker count
   9 => budget,
   10 => [* direct-tap],                       ; empty: no channel direct outputs
+  ? 11 => aes67-support,                      ; absent: the engine does not run AES67
 }
 
 ; ---------------------------------------------------------------- requests
@@ -171,7 +182,8 @@ accepted = {
 }
 
 limit = &( dsp-budget: 0, io-channels: 1, inserts: 2, bus-inputs: 3,
-           rate: 4 )
+           rate: 4, aes67: 5 )                ; aes67: AES67 clock on an engine
+                                              ; without AES67; needed 1, available 0
 
 reason = {
   0 => limit,
@@ -231,6 +243,20 @@ telemetry = {
   2 => u64,                                   ; deadline misses
   3 => u64,                                   ; I/O underruns
   ? 4 => tunnel-counters,
+  ? 5 => aes67-telemetry,
+}
+
+stream-counters = {                           ; one receive, since it started
+  0 => stream-id,
+  1 => u64,                                   ; packets received in time
+  2 => u64,                                   ; lost packets
+  3 => u64,                                   ; late packets
+}
+
+aes67-telemetry = {
+  ? 0 => int,                                 ; PTP offset from the grandmaster, ns;
+                                              ; absent while unlocked or master
+  1 => [* stream-counters],                   ; running receives
 }
 
 ; Sent after each engine hello and capabilities, and to every client with an
@@ -242,6 +268,7 @@ host-report = {
   2 => [* reason],                            ; why the show does not run; empty: it runs
   3 => input-report,                          ; MIDI
   4 => input-report,                          ; OSC
+  ? 5 => aes67-report,                        ; absent while the show clock is not AES67
 }
 
 clock-report = [0]                            ; Running
@@ -255,6 +282,43 @@ host-fault = [0, u32]                         ; Dsp: restart in ms from sending
 input-report = [0]                            ; Off
              / [1]                            ; Running
              / [2, tstr]                      ; Failed: why
+
+ptp-state       = &( unlocked: 0, following: 1, master: 2, holdover: 3 )
+clock-identity  = bstr .size 8                ; IEEE 1588 clock identity
+stream-encoding = &( l16: 0, l24: 1, other: 2 )
+
+ref-clock = [0, clock-identity, ptp-domain]   ; Ptp: grandmaster, domain
+          / [1]                               ; Traceable: PTP, no grandmaster named
+          / [2]                               ; Other
+
+found-stream = {                              ; FoundStream: announced by SAP
+  0 => tstr,                                  ; SDP session name (s=)
+  1 => ip4,                                   ; source address
+  2 => ip4,                                   ; destination group
+  3 => u16,                                   ; UDP port
+  4 => u16,                                   ; channels
+  5 => u32,                                   ; rate, Hz; Lambda receives only the show rate
+  6 => stream-encoding,
+  7 => u16,                                   ; packet time: frames per packet at the stream rate
+  8 => ref-clock,
+}
+
+stream-state = [0]                            ; Waiting: not announced yet, or not started
+             / [1]                            ; Running
+             / [2, tstr]                      ; Failed: why, for example a found receive
+                                              ; that passes the last AES67 input
+
+stream-report = {
+  0 => stream-id,
+  1 => stream-state,
+}
+
+aes67-report = {
+  0 => ptp-state,
+  ? 1 => clock-identity,                      ; grandmaster; absent while unlocked
+  2 => [* found-stream],                      ; without the host's own sends
+  3 => [* stream-report],                     ; each receive and send of the show
+}
 
 ; ================================================================ show model
 
@@ -275,10 +339,11 @@ bus-id      = uuid
 fx-id       = uuid
 scene-id    = uuid
 template-id = uuid
+stream-id   = uuid                            ; an AES67 receive or send
 
 strip-ref  = [0, channel-id] / [1, bus-id]
 object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
-           / [4, template-id]
+           / [4, template-id] / [5, stream-id]
 
 ; ---------------------------------------------------------------- values
 
@@ -295,6 +360,10 @@ source-side   = &( a: 0, b: 1 )
 tap           = &( pre-fader: 0, post-fader: 1 )
 solo          = &( off: 0, pfl: 1, afl: 2 )
 bus-preset    = &( main: 0, aux: 1, group: 2, fx-return: 3, matrix: 4 )
+ptp-domain    = uint .le 127
+packet-time   = &( ms1: 0, us125: 1 )
+receive-delay = 1..100000                     ; µs
+ip4           = bstr .size 4                  ; IPv4 address, network order
 
 ; ---------------------------------------------------------------- show
 
@@ -314,10 +383,12 @@ show = {
   12 => recall-scope,                         ; recall safes
   13 => midi-map,
   14 => osc,
+  ? 15 => aes67,                              ; absent: no AES67 streams, default delay
 }
 
 clock-source = [0, tstr]                      ; Local: device name
              / [1]                            ; Tunnel
+             / [2, ptp-domain]                ; Aes67: PTP domain, default 0
 
 send = {
   0 => bus-id,
@@ -405,6 +476,32 @@ patch = {
 template-fx = {
   0 => fx-kind,
   1 => param-values,
+}
+
+; AES67 streams run only with the AES67 clock. The engine has 128 AES67
+; inputs and 128 AES67 outputs; the patch uses them as its I/O channels.
+aes67 = {
+  0 => [* aes67-receive],
+  1 => [* aes67-send],
+  2 => receive-delay,                         ; D, default 2000
+}
+
+; The channel count comes from the SDP at run time. Validation checks only
+; that the first input is below 128 and that no other receive starts there.
+aes67-receive = {
+  0 => stream-id,
+  1 => tstr,                                  ; SDP session name (s=), as SAP announces it
+  2 => io-channel,                            ; first AES67 input
+}
+
+aes67-send = {                                ; L24 at the show rate
+  0 => stream-id,
+  1 => tstr,                                  ; SDP session name, unique among the sends
+  2 => 1..64,                                 ; channels; see aes67-support for the limit
+  3 => io-channel,                            ; first AES67 output; no overlap with other sends
+  4 => packet-time,
+  ? 5 => ip4,                                 ; multicast group, unique among the sends;
+                                              ; absent: the host picks one in 239.69.0.0/16
 }
 
 template = {
@@ -516,6 +613,10 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [26, recall-scope]                     ; SetSafes
      / [27, midi-map]                         ; SetMidiMap
      / [28, osc]                              ; SetOsc
+     / [29, aes67-receive]                    ; PutReceive: add, or replace by ID
+     / [30, aes67-send]                       ; PutSend: add, or replace by ID
+     / [31, stream-id]                        ; RemoveStream
+     / [32, receive-delay]                    ; SetReceiveDelay
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -550,3 +651,8 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [24, u32, u32]                          ; Position: index, len
             / [25, strip-ref, bus-id]                 ; NoSuchSend
             / [26, scene-id, param-ref]               ; DuplicateSetting
+            / [27, stream-id]                         ; StreamRange
+            / [28, stream-id, stream-id]              ; StreamOverlap: stream, other
+            / [29, stream-id, u8, u8]                 ; StreamChannels: stream, channels, max
+            / [30, stream-id]                         ; SessionName: empty or repeated
+            / [31, stream-id]                         ; DuplicateGroup

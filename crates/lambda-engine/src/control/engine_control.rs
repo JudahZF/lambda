@@ -5,14 +5,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lambda_model::{
-    Change, DirectTap, Edit, ModelError, ObjectRef, OutputSource, ParamRef, ParamSet, ParamValue,
-    Ramp, RecallPlan, Scene, Show, StripRef,
+    Change, ClockSource, DirectTap, Edit, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, ModelError,
+    ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, Ramp, RecallPlan, Scene,
+    Show, StripRef,
 };
 use lambda_protocol::{
-    Accepted, Backend, Budget, Capabilities, ClientHello, Delta, DspTime, EngineHello, EngineId,
-    EngineKind, EngineMessage, Failure, FxSupport, Limit, MeterFrame, PROTOCOL_VERSION, Reason,
-    Refusal, RefusalReason, Rejected, Request, Response, Revision, RunId, SceneRequest,
-    ShowRequest, StateMode, Subscribe, Subscribed, Telemetry,
+    Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, ClientHello, Delta,
+    DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxSupport, Limit,
+    MeterFrame, PROTOCOL_VERSION, Reason, Refusal, RefusalReason, Rejected, Request, Response,
+    Revision, RunId, SceneRequest, ShowRequest, StateMode, Subscribe, Subscribed, Telemetry,
 };
 
 use super::history::History;
@@ -43,6 +44,7 @@ pub struct EngineControl {
     history: History,
     plan_config: PlanConfig,
     fx: FxKinds,
+    aes67: bool,
     policy: Policy,
     costs: CostModel,
     backends: Vec<Backend>,
@@ -73,6 +75,7 @@ pub struct EngineControl {
     report_pool_blocks: u64,
     report_busy: Vec<Duration>,
     tunnel_counters: Option<lambda_protocol::TunnelCounters>,
+    aes67_telemetry: Option<Aes67Telemetry>,
 }
 
 impl EngineControl {
@@ -104,6 +107,7 @@ impl EngineControl {
             history: History::new(config.history),
             plan_config: config.plan,
             fx: config.fx,
+            aes67: config.aes67,
             policy: config.policy,
             costs: config.costs,
             backends: config.backends,
@@ -130,6 +134,7 @@ impl EngineControl {
             report_pool_blocks: 0,
             report_busy: Vec::new(),
             tunnel_counters: None,
+            aes67_telemetry: None,
         }
     }
 
@@ -189,6 +194,11 @@ impl EngineControl {
                 load: self.admission.load(),
             },
             direct_taps: DirectTap::ALL.to_vec(),
+            aes67: self.aes67.then(|| Aes67Support {
+                packet_times: PacketTime::ALL.to_vec(),
+                max_payload: MAX_PAYLOAD_BYTES,
+                max_channels: MAX_STREAM_CHANNELS,
+            }),
         }
     }
 
@@ -221,9 +231,19 @@ impl EngineControl {
         self.run
     }
 
-    /// One block plus the longest compensated path of the latest committed graph.
+    /// One block plus the longest compensated path of the latest committed
+    /// graph. With the AES67 clock, also the receive delay D: the host reads
+    /// each received sample D after its media time.
     pub fn latency(&self) -> u32 {
-        u32::from(self.plan_config.block.get()) + self.plans.back().map_or(0, |plan| plan.latency())
+        let receive = match self.show.clock {
+            ClockSource::Aes67 { .. } if self.aes67 => {
+                self.show.aes67.delay.frames(self.plan_config.rate)
+            }
+            _ => 0,
+        };
+        u32::from(self.plan_config.block.get())
+            + self.plans.back().map_or(0, |plan| plan.latency())
+            + receive
     }
 
     /// Autosave failures, including storage-thread start failures.
@@ -376,9 +396,14 @@ impl EngineControl {
         if let Err(error) = candidate.apply(&edits) {
             return self.invalid(error);
         }
-        let previous_capabilities = (self.unadmitted.is_some() || edits.iter().any(needs_plan))
-            .then(|| self.capabilities());
-        if previous_capabilities.is_some() {
+        let replan = self.unadmitted.is_some() || edits.iter().any(needs_plan);
+        // A new receive delay changes the declared latency, not the plan.
+        let previous_capabilities = (replan
+            || edits
+                .iter()
+                .any(|edit| matches!(edit, Edit::SetReceiveDelay(_))))
+        .then(|| self.capabilities());
+        if replan {
             let mut objects = added_objects(&self.show, &candidate);
             if objects.is_empty() {
                 objects = touched_objects(&edits, &self.show);
@@ -423,14 +448,21 @@ impl EngineControl {
             };
             let layout = Layout::new(candidate, plan, self.fx);
             let costs = CostModel::free(plan.rate, plan.block);
-            return cost::admit(candidate, layout.costs(), &costs, &plan, &self.policy)
-                .map(drop)
-                .map_err(|reasons| {
-                    Response::Rejected(Rejected {
-                        revision: self.revision,
-                        reasons,
-                    })
-                });
+            return cost::admit(
+                candidate,
+                layout.costs(),
+                &costs,
+                &plan,
+                &self.policy,
+                self.aes67,
+            )
+            .map(drop)
+            .map_err(|reasons| {
+                Response::Rejected(Rejected {
+                    revision: self.revision,
+                    reasons,
+                })
+            });
         }
         // Layout holds install targets too, so it must use current ramp values.
         let mut dsp_show = candidate.clone();
@@ -448,6 +480,7 @@ impl EngineControl {
             &self.costs,
             &self.plan_config,
             &self.policy,
+            self.aes67,
         ) {
             Ok(admission) => admission,
             Err(mut reasons) => {
@@ -834,6 +867,11 @@ impl EngineControl {
         self.tunnel_counters = Some(counters);
     }
 
+    /// Sets the clock's AES67 offset and receive counters. Control thread.
+    pub fn set_aes67_telemetry(&mut self, telemetry: Aes67Telemetry) {
+        self.aes67_telemetry = Some(telemetry);
+    }
+
     fn publish_telemetry(&mut self, out: &mut Vec<Outgoing>) {
         let counters = self.link.counters();
         let pool = self.link.telemetry().read();
@@ -866,6 +904,7 @@ impl EngineControl {
             deadline_misses: counters.deadline_misses,
             underruns: counters.underruns,
             tunnel: self.tunnel_counters,
+            aes67: self.aes67_telemetry.clone(),
         };
         self.report_blocks = counters.blocks;
         self.report_time = counters.block_time;
@@ -939,6 +978,10 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::SetMidiMap(_)
             | Edit::SetOsc(_)
             | Edit::SetClock(_)
+            | Edit::PutReceive(_)
+            | Edit::PutSend(_)
+            | Edit::RemoveStream(_)
+            | Edit::SetReceiveDelay(_)
     )
 }
 

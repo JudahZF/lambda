@@ -13,27 +13,33 @@ mod deterministic;
 mod example;
 
 use lambda_model::cbor::{self, CborError};
+use std::net::Ipv4Addr;
+
 use lambda_model::{
-    BusProfile, Change, ChannelParam, Colour, DirectTap, Edit, FxKind, InsertCount, InsertSlot,
-    IoChannel, MidiChannel, MidiMessage, MidiPattern, ModelError, ObjectRef, ParamId, ParamRef,
-    ParamSet, ParamValue, Ramp, RecallScope, SampleRate, ShowId, SourceSide, StripRef, U7,
+    BusProfile, Change, ChannelParam, ClockSource, Colour, DirectTap, Edit, FxKind, InsertCount,
+    InsertSlot, IoChannel, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel, MidiMessage,
+    MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet, ParamValue,
+    PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId, SourceSide, StripRef, U7,
 };
 use lambda_protocol::{
-    Accepted, Backend, BackendKind, Budget, BudgetBasis, Capabilities, Chunk, ClientHello,
-    ClientMessage, ClientToken, ClockReport, Delta, DspLoad, DspTime, EngineHello, EngineId,
-    EngineKind, EngineMessage, Failure, FxReduction, FxSupport, HostFault, HostReport, InputReport,
-    Limit, MeterFrame, PROTOCOL_VERSION, ProtocolVersion, Reason, Refusal, RefusalReason, Rejected,
-    Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
-    StripMeters, Subscribe, Subscribed, Telemetry, Transaction, TunnelCounters,
+    Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
+    Capabilities, Chunk, ClientHello, ClientMessage, ClientToken, ClockIdentity, ClockReport,
+    Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure,
+    FoundStream, FxReduction, FxSupport, HostFault, HostReport, InputReport, Limit, MeterFrame,
+    PROTOCOL_VERSION, ProtocolVersion, PtpState, Reason, RefClock, Refusal, RefusalReason,
+    Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest,
+    StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe,
+    Subscribed, Telemetry, Transaction, TunnelCounters,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
 
 use deterministic::assert_deterministic;
-use example::{COMP, KICK, MAIN, VERSE, VOCAL, VOX, example_show};
+use example::{COMP, KICK, MAIN, MIX, MULTITRACK, STAGE, VERSE, VOCAL, VOX, example_show};
 
 const SCHEMA: &str = include_str!("../../../spec/protocol.cddl");
 const RUN: RunId = RunId(Uuid::from_u128(0xf));
+const GRANDMASTER: ClockIdentity = ClockIdentity([0x39, 0xa7, 0x94, 0xff, 0xfe, 0x07, 0xcb, 0xd0]);
 
 fn client_messages() -> Vec<ClientMessage> {
     let request = |n, request| ClientMessage::Request(RequestId(n), request);
@@ -169,12 +175,20 @@ fn engine_messages() -> Vec<EngineMessage> {
             rates: SampleRate::ALL.to_vec(),
             block_frames: 64,
             latency: 64,
-            backends: vec![Backend {
-                kind: BackendKind::Jack,
-                name: "default".into(),
-                inputs: 64,
-                outputs: 64,
-            }],
+            backends: vec![
+                Backend {
+                    kind: BackendKind::Jack,
+                    name: "default".into(),
+                    inputs: 64,
+                    outputs: 64,
+                },
+                Backend {
+                    kind: BackendKind::Aes67,
+                    name: "AES67".into(),
+                    inputs: 128,
+                    outputs: 128,
+                },
+            ],
             fx: FxKind::ALL
                 .into_iter()
                 .map(|kind| FxSupport { kind, schema: 1 })
@@ -187,6 +201,28 @@ fn engine_messages() -> Vec<EngineMessage> {
                 load,
             },
             direct_taps: DirectTap::ALL.to_vec(),
+            aes67: Some(Aes67Support {
+                packet_times: PacketTime::ALL.to_vec(),
+                max_payload: MAX_PAYLOAD_BYTES,
+                max_channels: MAX_STREAM_CHANNELS,
+            }),
+        })),
+        EngineMessage::Capabilities(Box::new(Capabilities {
+            kind: EngineKind::Qubit,
+            rates: vec![SampleRate::Hz96000],
+            block_frames: 24,
+            latency: 48,
+            backends: vec![],
+            fx: vec![],
+            insert_counts: vec![InsertCount::Four],
+            bus_profiles: vec![BusProfile::In32],
+            workers: 1,
+            budget: Budget {
+                basis: BudgetBasis::Estimate,
+                load,
+            },
+            direct_taps: vec![],
+            aes67: None,
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -288,6 +324,15 @@ fn engine_messages() -> Vec<EngineMessage> {
             deadline_misses: 0,
             underruns: 2,
             tunnel: Some(TunnelCounters { late: 1, lost: 0 }),
+            aes67: Some(Aes67Telemetry {
+                offset_ns: Some(-1_250),
+                receives: vec![StreamCounters {
+                    stream: STAGE,
+                    received: 120_000,
+                    lost: 2,
+                    late: 1,
+                }],
+            }),
         }),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Waiting("the device is not present".into()),
@@ -300,6 +345,51 @@ fn engine_messages() -> Vec<EngineMessage> {
             }],
             midi: InputReport::Failed("no input named \"X-Touch\"".into()),
             osc: InputReport::Off,
+            aes67: Some(Aes67Report {
+                ptp: PtpState::Following,
+                grandmaster: Some(GRANDMASTER),
+                found: vec![
+                    FoundStream {
+                        session: "Stage box".into(),
+                        source: Ipv4Addr::new(192, 168, 1, 20),
+                        group: Ipv4Addr::new(239, 69, 0, 1),
+                        port: 5004,
+                        channels: 16,
+                        rate_hz: 48_000,
+                        encoding: StreamEncoding::L24,
+                        packet_frames: 48,
+                        refclk: RefClock::Ptp {
+                            grandmaster: GRANDMASTER,
+                            domain: PtpDomain::new(0).unwrap(),
+                        },
+                    },
+                    FoundStream {
+                        session: "Recorder".into(),
+                        source: Ipv4Addr::new(192, 168, 1, 21),
+                        group: Ipv4Addr::new(239, 69, 0, 2),
+                        port: 5004,
+                        channels: 2,
+                        rate_hz: 44_100,
+                        encoding: StreamEncoding::Other,
+                        packet_frames: 44,
+                        refclk: RefClock::Traceable,
+                    },
+                ],
+                streams: vec![
+                    StreamReport {
+                        stream: STAGE,
+                        state: StreamState::Failed("stream runs at 48000 Hz".into()),
+                    },
+                    StreamReport {
+                        stream: MIX,
+                        state: StreamState::Running,
+                    },
+                    StreamReport {
+                        stream: MULTITRACK,
+                        state: StreamState::Waiting,
+                    },
+                ],
+            }),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -307,6 +397,25 @@ fn engine_messages() -> Vec<EngineMessage> {
             unadmitted: vec![],
             midi: InputReport::Running,
             osc: InputReport::Running,
+            aes67: Some(Aes67Report {
+                ptp: PtpState::Unlocked,
+                grandmaster: None,
+                found: vec![],
+                streams: vec![],
+            }),
+        })),
+        EngineMessage::Host(Box::new(HostReport {
+            clock: ClockReport::Running,
+            fault: None,
+            unadmitted: vec![Reason {
+                limit: Limit::Aes67,
+                needed: 1,
+                available: 0,
+                objects: vec![],
+            }],
+            midi: InputReport::Off,
+            osc: InputReport::Off,
+            aes67: None,
         })),
         EngineMessage::Midi(MidiPattern {
             channel: MidiChannel::new(9).unwrap(),
@@ -384,6 +493,14 @@ fn all_edits() -> Vec<Edit> {
         Edit::SetSafes(show.safes),
         Edit::SetMidiMap(show.midi),
         Edit::SetOsc(show.osc),
+        Edit::SetClock(ClockSource::Aes67 {
+            domain: PtpDomain::new(127).unwrap(),
+        }),
+        Edit::PutReceive(show.aes67.receives[0].clone()),
+        Edit::PutSend(show.aes67.sends[0].clone()),
+        Edit::PutSend(show.aes67.sends[1].clone()),
+        Edit::RemoveStream(MIX),
+        Edit::SetReceiveDelay(ReceiveDelay::DEFAULT),
     ]
 }
 
@@ -455,6 +572,19 @@ fn all_model_errors() -> Vec<ModelError> {
             scene: VERSE,
             target,
         },
+        ModelError::NotFound(ObjectRef::Stream(STAGE)),
+        ModelError::StreamRange(STAGE),
+        ModelError::StreamOverlap {
+            stream: MULTITRACK,
+            other: MIX,
+        },
+        ModelError::StreamChannels {
+            stream: MIX,
+            channels: 6,
+            max: 5,
+        },
+        ModelError::SessionName(MIX),
+        ModelError::DuplicateGroup(MULTITRACK),
     ]
 }
 

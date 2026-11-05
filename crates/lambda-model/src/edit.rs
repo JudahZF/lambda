@@ -7,10 +7,11 @@
 use lambda_dsp::SampleRate;
 use minicbor::{Decode, Encode};
 
+use crate::aes67::{Aes67Receive, Aes67Send, ReceiveDelay};
 use crate::control::{MidiAction, MidiMap, OscSettings};
 use crate::error::ModelError;
 use crate::fx::FxInstance;
-use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, StripRef, TemplateId};
+use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, StreamId, StripRef, TemplateId};
 use crate::param::{ParamRef, ParamSet};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
 use crate::scene::{RecallScope, Scene, StripSet};
@@ -212,6 +213,18 @@ pub enum Edit {
     /// Sets the OSC settings.
     #[n(28)]
     SetOsc(#[n(0)] OscSettings),
+    /// Adds an AES67 receive, or replaces the one with the same ID.
+    #[n(29)]
+    PutReceive(#[n(0)] Aes67Receive),
+    /// Adds an AES67 send, or replaces the one with the same ID.
+    #[n(30)]
+    PutSend(#[n(0)] Aes67Send),
+    /// Removes an AES67 receive or send.
+    #[n(31)]
+    RemoveStream(#[n(0)] StreamId),
+    /// Sets the AES67 receive delay.
+    #[n(32)]
+    SetReceiveDelay(#[n(0)] ReceiveDelay),
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -463,6 +476,31 @@ impl Show {
                 self.osc = *osc;
                 Ok(())
             }
+            Edit::PutReceive(receive) => {
+                put(&mut self.aes67.receives, receive.clone(), |r| {
+                    r.id == receive.id
+                });
+                Ok(())
+            }
+            Edit::PutSend(send) => {
+                put(&mut self.aes67.sends, send.clone(), |s| s.id == send.id);
+                Ok(())
+            }
+            Edit::RemoveStream(id) => {
+                let aes67 = &mut self.aes67;
+                if let Some(index) = aes67.receives.iter().position(|r| r.id == *id) {
+                    aes67.receives.remove(index);
+                } else if let Some(index) = aes67.sends.iter().position(|s| s.id == *id) {
+                    aes67.sends.remove(index);
+                } else {
+                    return Err(ModelError::NotFound(ObjectRef::Stream(*id)));
+                }
+                Ok(())
+            }
+            Edit::SetReceiveDelay(delay) => {
+                self.aes67.delay = *delay;
+                Ok(())
+            }
         }
     }
 
@@ -618,9 +656,9 @@ impl Show {
     }
 }
 
-/// True if the output ranges `[a, a + a_len)` and `[b, b + b_len)` share a
+/// True if the I/O ranges `[a, a + a_len)` and `[b, b + b_len)` share a
 /// channel.
-fn overlaps(a: IoChannel, a_len: u16, b: IoChannel, b_len: u16) -> bool {
+pub(crate) fn overlaps(a: IoChannel, a_len: u16, b: IoChannel, b_len: u16) -> bool {
     let (a, b) = (u32::from(a.0), u32::from(b.0));
     a < b + u32::from(b_len) && b < a + u32::from(a_len)
 }

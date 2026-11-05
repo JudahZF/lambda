@@ -1,23 +1,34 @@
 //! The patch: backend inputs to channel sources A and B, and buses, the
-//! cue bus and channel direct outputs to backend outputs.
+//! cue bus and channel direct outputs to backend outputs. Also the show's
+//! AES67 streams: receives into the AES67 inputs, with the streams that
+//! SAP announces, and sends from the AES67 outputs.
 //!
 //! The I/O channels are those of the show's clock source: a local device,
-//! or the engine's Tunnel endpoints. A stereo object takes a pair. Every
-//! change is a transaction; the A/B switch is a parameter set.
+//! the engine's Tunnel endpoints, or its AES67 inputs and outputs. A
+//! stereo object takes a pair. Every change is a transaction; the A/B
+//! switch is a parameter set.
 //!
 //! A show can have 128 channels, so direct outputs list only the channels
 //! and taps that feed outputs; Add direct output picks a tap and a channel.
+//!
+//! The AES67 streams run only with the AES67 clock. A show with another
+//! clock keeps them, so the screen shows them while the show has any.
 
 use egui::{Ui, Vec2};
 use lambda_model::{
     Bus, Channel, ChannelId, ChannelParam, ClockSource, DirectTap, Edit, IoChannel, OutputPatch,
-    OutputSource, ParamRef, ParamValue, Show, SourceSide, Width, channel_count,
+    OutputSource, PacketTime, ParamRef, ParamValue, ReceiveDelay, Show, SourceSide, StreamId,
+    Width, channel_count,
 };
-use lambda_protocol::{Backend, BackendKind, Capabilities};
+use lambda_protocol::{
+    Aes67Report, Backend, BackendKind, Capabilities, ClockIdentity, FoundStream, PtpState,
+    RefClock, StreamEncoding, StreamState,
+};
 
-use crate::app::{Cx, Overlay};
+use crate::app::{Armed, Cx, Overlay};
+use crate::edits::SendForm;
 use crate::screens::strip::width_name;
-use crate::theme::widgets::{action, cell, note, picker, section, text, toggle};
+use crate::theme::widgets::{action, cell, note, number, picker, section, text, toggle, two_step};
 use crate::theme::{LINE, Role, Token, space};
 
 /// The width of the name column.
@@ -26,12 +37,20 @@ const NAME: f32 = 160.0;
 const WIDTH: f32 = 56.0;
 /// The width of a patch cell.
 const PATCH: f32 = 88.0;
+/// The width of a stream state cell.
+const STATE: f32 = 64.0;
+/// The width of the format cell of a found stream.
+const FORMAT: f32 = 168.0;
 
 /// The backend of the show's clock source, from the capabilities.
 pub fn active_backend<'a>(show: &Show, caps: Option<&'a Capabilities>) -> Option<&'a Backend> {
     caps?.backends.iter().find(|backend| match &show.clock {
         ClockSource::Tunnel => backend.kind == BackendKind::Tunnel,
-        ClockSource::Local(name) => backend.kind != BackendKind::Tunnel && backend.name == *name,
+        ClockSource::Aes67 { .. } => backend.kind == BackendKind::Aes67,
+        ClockSource::Local(name) => {
+            !matches!(backend.kind, BackendKind::Tunnel | BackendKind::Aes67)
+                && backend.name == *name
+        }
     })
 }
 
@@ -41,15 +60,44 @@ pub const fn backend_kind(kind: BackendKind) -> &'static str {
         BackendKind::CoreAudio => "Core Audio",
         BackendKind::Jack => "JACK",
         BackendKind::Tunnel => "Tunnel",
+        BackendKind::Aes67 => "AES67",
     }
 }
 
-/// An I/O channel range as operators count it: `In 3` or `In 3–4`.
-pub fn io_label(prefix: &str, first: IoChannel, width: Width) -> String {
+/// The name of a PTP state, and its colour.
+pub const fn ptp_state(state: PtpState) -> (&'static str, Token) {
+    match state {
+        PtpState::Unlocked => ("Unlocked", Token::Warn),
+        PtpState::Following => ("Following", Token::Text),
+        PtpState::Master => ("Master", Token::Text),
+        PtpState::Holdover => ("Holdover", Token::Warn),
+    }
+}
+
+/// A PTP clock identity as `ptp4l` writes it: `39a794.fffe.07cbd0`.
+pub fn clock_identity(identity: ClockIdentity) -> String {
+    let id = identity.0;
+    format!(
+        "{:02x}{:02x}{:02x}.{:02x}{:02x}.{:02x}{:02x}{:02x}",
+        id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]
+    )
+}
+
+/// The name of a packet time.
+pub const fn packet_time_name(time: PacketTime) -> &'static str {
+    match time {
+        PacketTime::Ms1 => "1 ms",
+        PacketTime::Us125 => "125 µs",
+    }
+}
+
+/// A range of `count` I/O channels as operators count them: `In 3` or
+/// `In 3–4`.
+pub fn io_label(prefix: &str, first: IoChannel, count: u16) -> String {
     let first = u32::from(first.0) + 1;
-    match width {
-        Width::Mono => format!("{prefix} {first}"),
-        Width::Stereo => format!("{prefix} {first}–{}", first + 1),
+    match count {
+        0 | 1 => format!("{prefix} {first}"),
+        count => format!("{prefix} {first}–{}", first + u32::from(count) - 1),
     }
 }
 
@@ -128,6 +176,15 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         text(ui, "No show yet.", Role::Body, Token::Dim);
         return;
     };
+    let aes67 = &show.aes67;
+    let streams = matches!(show.clock, ClockSource::Aes67 { .. })
+        || !aes67.receives.is_empty()
+        || !aes67.sends.is_empty();
+    let lines = if cx.mirror.aes67().is_some() {
+        3.0
+    } else {
+        2.0
+    };
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
@@ -137,11 +194,17 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                 ui.vertical(|ui| {
                     ui.set_width(NAME + WIDTH + 80.0 + PATCH * 2.0 + space::S8 * 4.0);
                     backend_line(ui, cx, show);
+                    if streams {
+                        receives(ui, cx, show);
+                    }
                     inputs(ui, cx, show);
                 });
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width().max(NAME) - space::S16);
-                    ui.add_space(space::S16 + LINE * 2.0);
+                    ui.add_space(space::S16 + LINE * lines);
+                    if streams {
+                        sends(ui, cx, show);
+                    }
                     outputs(ui, cx, show);
                     direct_outputs(ui, cx, show);
                 });
@@ -157,6 +220,7 @@ fn backend_line(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
         Some(backend) => {
             let source = match backend.kind {
                 BackendKind::Tunnel => "Tunnel endpoints".to_owned(),
+                BackendKind::Aes67 => "AES67 streams".to_owned(),
                 kind => format!("{} {}", backend_kind(kind), backend.name),
             };
             text(
@@ -174,6 +238,16 @@ fn backend_line(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
             "The engine has no I/O for the show's clock source. Choose a clock source on Setup.",
             Token::Warn,
         ),
+    }
+    if let Some(report) = cx.mirror.aes67() {
+        let (state, token) = ptp_state(report.ptp);
+        let line = match report.grandmaster {
+            Some(grandmaster) => {
+                format!("PTP: {state}, grandmaster {}", clock_identity(grandmaster))
+            }
+            None => format!("PTP: {state}"),
+        };
+        text(ui, line, Role::Body, token);
     }
     text(
         ui,
@@ -238,10 +312,14 @@ fn input_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &Channel) {
                 .iter()
                 .find(|input| input.channel == channel.id && input.side == side);
             let (label, token) = match patched {
-                Some(input) if channel.source == side => {
-                    (io_label("In", input.input, channel.width), Token::Text)
-                }
-                Some(input) => (io_label("In", input.input, channel.width), Token::Dim),
+                Some(input) if channel.source == side => (
+                    io_label("In", input.input, channel_count(channel.width)),
+                    Token::Text,
+                ),
+                Some(input) => (
+                    io_label("In", input.input, channel_count(channel.width)),
+                    Token::Dim,
+                ),
                 None => ("None".to_owned(), Token::Faint),
             };
             let response = picker(ui, &label, token, PATCH);
@@ -421,7 +499,7 @@ fn output_row(
             .iter()
             .filter(|output| output.source == source);
         for output in feeds {
-            let label = io_label("Out", output.output, width);
+            let label = io_label("Out", output.output, channel_count(width));
             let response = picker(ui, &label, Token::Text, PATCH)
                 .on_hover_text("Move this output to another, or remove it");
             if response.clicked() && cx.online {
@@ -437,4 +515,297 @@ fn output_row(
         }
     });
     ui.add_space(space::S4);
+}
+
+/// The state cell of a show stream: Off while the host does not report
+/// AES67, Waiting until it reports the stream. Returns the reason of a
+/// failed stream.
+fn state_cell<'a>(ui: &mut Ui, report: Option<&'a Aes67Report>, id: StreamId) -> Option<&'a str> {
+    let (label, token, reason) = match report.map(|report| {
+        report
+            .streams
+            .iter()
+            .find(|stream| stream.stream == id)
+            .map(|stream| &stream.state)
+    }) {
+        None => ("Off", Token::Faint, None),
+        Some(None | Some(StreamState::Waiting)) => ("Waiting", Token::Dim, None),
+        Some(Some(StreamState::Running)) => ("Running", Token::Text, None),
+        Some(Some(StreamState::Failed(reason))) => ("Failed", Token::Warn, Some(reason.as_str())),
+    };
+    cell(ui, label, STATE, Role::Body, token);
+    reason
+}
+
+/// The note under a failed stream: the host's reason.
+fn failed_note(ui: &mut Ui, reason: Option<&str>) {
+    if let Some(reason) = reason {
+        note(
+            ui,
+            &format!("The engine does not run it: {reason}."),
+            Token::Warn,
+        );
+    }
+}
+
+/// The receives of the show: each with its state, then its packet
+/// counters or why it failed. Then the receive delay and the streams that
+/// SAP announces.
+fn receives(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "AES67 receives");
+    let mirror = cx.mirror;
+    let report = mirror.aes67();
+    if !matches!(show.clock, ClockSource::Aes67 { .. }) {
+        note(
+            ui,
+            "The AES67 streams run only with the AES67 clock. Choose it on Setup.",
+            Token::Warn,
+        );
+    }
+    if show.aes67.receives.is_empty() {
+        text(
+            ui,
+            "No receives. Subscribe to a found stream.",
+            Role::Body,
+            Token::Dim,
+        );
+    }
+    let counters = mirror
+        .telemetry()
+        .and_then(|telemetry| telemetry.aes67.as_ref())
+        .map_or(&[][..], |aes67| &aes67.receives);
+    for receive in &show.aes67.receives {
+        let channels = report
+            .and_then(|report| {
+                report
+                    .found
+                    .iter()
+                    .find(|found| found.session == receive.session)
+            })
+            .map_or(1, |found| found.channels);
+        let mut reason = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(space::S8, space::S4);
+            cell(ui, &receive.session, NAME, Role::Title, Token::Text);
+            let inputs = picker(
+                ui,
+                &io_label("In", receive.input, channels),
+                Token::Text,
+                PATCH,
+            )
+            .on_hover_text("Move this stream to other inputs");
+            if inputs.clicked() && cx.online {
+                let overlay = Overlay::ReceiveInput {
+                    id: receive.id,
+                    session: receive.session.clone(),
+                };
+                cx.view.overlay = Some((overlay, inputs.rect.left_bottom()));
+            }
+            reason = state_cell(ui, report, receive.id);
+            let remove = Armed::RemoveStream(receive.id);
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                remove,
+                "Remove",
+                "Confirm remove",
+                cx.online,
+            ) {
+                cx.transact(vec![Edit::RemoveStream(receive.id)]);
+            }
+        });
+        if let Some(count) = counters.iter().find(|count| count.stream == receive.id) {
+            let token = if count.lost > 0 || count.late > 0 {
+                Token::Warn
+            } else {
+                Token::Dim
+            };
+            let counts = format!(
+                "{} received, {} lost, {} late",
+                count.received, count.lost, count.late
+            );
+            text(ui, counts, Role::Body, token);
+        }
+        failed_note(ui, reason);
+        ui.add_space(space::S4);
+    }
+    receive_delay(ui, cx, show);
+    found_streams(ui, cx, show, report);
+}
+
+/// The receive delay of every receive, in microseconds, with Apply.
+fn receive_delay(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    ui.add_space(space::S4);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        cell(ui, "Receive delay", NAME, Role::Body, Token::Dim);
+        let current = show.aes67.delay.us();
+        let mut us = cx.view.receive_delay.unwrap_or(current);
+        number(ui, &mut us, 1..=ReceiveDelay::MAX_US, 72.0);
+        text(ui, "µs", Role::Body, Token::Dim);
+        cx.view.receive_delay = (us != current).then_some(us);
+        if let Some(delay) = cx.view.receive_delay.and_then(ReceiveDelay::from_us)
+            && action(ui, "Apply", cx.online, false).clicked()
+        {
+            cx.transact(vec![Edit::SetReceiveDelay(delay)]);
+            cx.view.receive_delay = None;
+        }
+    });
+    ui.add_space(space::S4);
+    note(
+        ui,
+        "Every receive plays its audio this long after the sender's media time. \
+         A longer delay stops more late packets.",
+        Token::Dim,
+    );
+}
+
+/// The format of a found stream: `8 ch, L24, 48 kHz, 1 ms`.
+fn stream_format(found: &FoundStream) -> String {
+    let encoding = match found.encoding {
+        StreamEncoding::L16 => "L16",
+        StreamEncoding::L24 => "L24",
+        StreamEncoding::Other => "other",
+    };
+    let us = u64::from(found.packet_frames) * 1_000_000 / u64::from(found.rate_hz.max(1));
+    let packet = if us % 1_000 == 0 {
+        format!("{} ms", us / 1_000)
+    } else {
+        format!("{us} µs")
+    };
+    format!(
+        "{} ch, {encoding}, {} kHz, {packet}",
+        found.channels,
+        f64::from(found.rate_hz) / 1_000.0
+    )
+}
+
+/// Why the engine does not receive `found` in `show`, if it does not.
+fn unfit(found: &FoundStream, show: &Show) -> Option<&'static str> {
+    if found.rate_hz != show.rate.hz() {
+        Some("Not the show rate")
+    } else if found.encoding == StreamEncoding::Other {
+        Some("Not L16 or L24")
+    } else {
+        match (&found.refclk, &show.clock) {
+            (RefClock::Other, _) => Some("Not on PTP"),
+            (
+                RefClock::Ptp { domain, .. },
+                ClockSource::Aes67 {
+                    domain: show_domain,
+                },
+            ) if domain != show_domain => Some("Not on the show's PTP domain"),
+            _ => None,
+        }
+    }
+}
+
+/// The streams that SAP announces. Subscribe opens the input picker of a
+/// new receive. A stream that the engine does not receive says why.
+fn found_streams(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, report: Option<&Aes67Report>) {
+    section(ui, "Found streams");
+    let Some(report) = report else {
+        text(
+            ui,
+            "The engine looks for streams while the clock is AES67.",
+            Role::Body,
+            Token::Dim,
+        );
+        return;
+    };
+    if report.found.is_empty() {
+        text(ui, "No streams found yet.", Role::Body, Token::Dim);
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("found-streams")
+        .max_height(LINE * 12.0)
+        .show(ui, |ui| {
+            for found in &report.found {
+                table_row(ui, |ui| {
+                    cell(ui, &found.session, NAME, Role::Title, Token::Text);
+                    cell(ui, &stream_format(found), FORMAT, Role::Body, Token::Dim);
+                    let subscribed = show
+                        .aes67
+                        .receives
+                        .iter()
+                        .any(|receive| receive.session == found.session);
+                    if subscribed {
+                        text(ui, "Subscribed", Role::Body, Token::Dim);
+                    } else if let Some(reason) = unfit(found, show) {
+                        text(ui, reason, Role::Body, Token::Warn);
+                    } else {
+                        let subscribe = action(ui, "Subscribe", cx.online, false).on_hover_text(
+                            format!("From {} on {}:{}", found.source, found.group, found.port),
+                        );
+                        if subscribe.clicked() {
+                            let overlay = Overlay::ReceiveInput {
+                                id: StreamId::generate(),
+                                session: found.session.clone(),
+                            };
+                            cx.view.overlay = Some((overlay, subscribe.rect.left_bottom()));
+                        }
+                    }
+                });
+            }
+        });
+}
+
+/// The sends of the show with their state, Edit and Remove, then Add send.
+fn sends(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "AES67 sends");
+    let report = cx.mirror.aes67();
+    if show.aes67.sends.is_empty() {
+        note(
+            ui,
+            "A send streams AES67 outputs to the network. SAP announces it.",
+            Token::Dim,
+        );
+    }
+    for send in &show.aes67.sends {
+        let mut reason = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(space::S8, space::S4);
+            cell(ui, &send.session, NAME, Role::Title, Token::Text);
+            let outputs = io_label("Out", send.output, u16::from(send.channels.get()));
+            cell(ui, &outputs, PATCH, Role::Body, Token::Text);
+            cell(
+                ui,
+                packet_time_name(send.packet_time),
+                WIDTH,
+                Role::Body,
+                Token::Dim,
+            );
+            let group = send.group.map_or_else(
+                || "Group by engine".to_owned(),
+                |group| group.get().to_string(),
+            );
+            cell(ui, &group, 112.0, Role::Body, Token::Dim);
+            reason = state_cell(ui, report, send.id);
+            let edit = action(ui, "Edit", cx.online, false);
+            if edit.clicked() {
+                let overlay = Overlay::SendForm(SendForm::of(send));
+                cx.view.overlay = Some((overlay, edit.rect.left_bottom()));
+            }
+            let remove = Armed::RemoveStream(send.id);
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                remove,
+                "Remove",
+                "Confirm remove",
+                cx.online,
+            ) {
+                cx.transact(vec![Edit::RemoveStream(send.id)]);
+            }
+        });
+        failed_note(ui, reason);
+        ui.add_space(space::S4);
+    }
+    ui.add_space(space::S4);
+    let add = action(ui, "Add send", cx.online, false);
+    if add.clicked() {
+        let overlay = Overlay::SendForm(SendForm::new(show));
+        cx.view.overlay = Some((overlay, add.rect.left_bottom()));
+    }
 }

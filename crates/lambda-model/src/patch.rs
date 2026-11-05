@@ -2,8 +2,9 @@
 //! bus and channel direct outputs to output channels.
 //!
 //! The I/O channels are those of the active backend: the channels of the
-//! local device, or of the engine's Tunnel input and output endpoints. A
-//! stereo object uses two I/O channels: the patched one and the next.
+//! local device, of the engine's Tunnel input and output endpoints, or of
+//! its AES67 inputs and outputs. A stereo object uses two I/O channels: the
+//! patched one and the next.
 
 use minicbor::{Decode, Encode};
 

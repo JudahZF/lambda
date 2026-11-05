@@ -14,7 +14,7 @@ lambda-model.workspace = true
 lambda-protocol.workspace = true
 hound = "3.5.1"
 ctrlc = { version = "3.5", features = ["termination"] }
-tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "170499eddadac58b36eee0c00e3477c40156fa24" }
+tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "902e08eebc01c4f0cd8e4da14f4c000f2b8ba53b" }
 quanta-audio-io.workspace = true
 tempfile = "3.27"
 

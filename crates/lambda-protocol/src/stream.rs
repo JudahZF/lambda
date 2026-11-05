@@ -4,6 +4,7 @@ use lambda_model::{Change, FxId, StripRef};
 use minicbor::{Decode, Encode};
 
 use crate::Revision;
+use crate::aes67::Aes67Telemetry;
 
 /// A committed change and the new revision, from any client, MIDI, OSC or
 /// a scene recall. Every client applies it to its copy of the show. CDDL
@@ -108,4 +109,7 @@ pub struct Telemetry {
     /// Key 4: Tunnel counters, when Tunnel is the backend.
     #[n(4)]
     pub tunnel: Option<TunnelCounters>,
+    /// Key 5: AES67 values, when AES67 is the backend.
+    #[n(5)]
+    pub aes67: Option<Aes67Telemetry>,
 }

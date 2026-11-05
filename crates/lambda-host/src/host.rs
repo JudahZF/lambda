@@ -9,8 +9,8 @@
 //!   [`CHECK_INTERVAL`].
 //! - The lead thread runs [`Lead::run`] at the helpers' real-time priority
 //!   and joins the device workgroup, if there is one.
-//! - The clock's I/O thread (the device callback, or the Tunnel network
-//!   thread) runs the engine's I/O side.
+//! - The clock's I/O thread (the device callback, the Tunnel network
+//!   thread or the AES67 block thread) runs the engine's I/O side.
 //! - The MIDI and OSC input workers ([`MidiInputs`], [`OscServer`]) are
 //!   clients of the hub. The control thread owns them: it starts MIDI on
 //!   the inputs in the settings and reconnects them every
@@ -62,8 +62,9 @@ use lambda_engine::store::{ShowStore, StoreError};
 use lambda_engine::{DEFAULT_HISTORY, EngineConfig, EngineControl, StartError};
 use lambda_model::{ClockSource, MidiPattern, OscSettings, SampleRate, Show, ShowId};
 use lambda_protocol::{
-    BudgetBasis, ClientMessage, ClockReport, EngineMessage, HostFault, HostReport, InputReport,
-    PROTOCOL_VERSION, Refusal, RefusalReason, Request, RunId,
+    Aes67Report, BudgetBasis, ClientMessage, ClockReport, EngineMessage, HostFault, HostReport,
+    InputReport, PROTOCOL_VERSION, PtpState, Refusal, RefusalReason, Request, RunId, StreamReport,
+    StreamState,
 };
 use quanta_audio_io::{MAX_CHANNELS, Workgroup};
 
@@ -74,6 +75,12 @@ use crate::osc::{OscError, OscServer};
 use crate::paths::{self, DataDir, Paths, PathsError, Settings};
 use crate::tunnel::clock::TunnelClock;
 use crate::tunnel::{TunnelConfig, TunnelControl, TunnelIo};
+
+/// The host's AES67 I/O, while the show clock is AES67 (Linux only).
+#[cfg(target_os = "linux")]
+type Aes67Slot = Option<Arc<Mutex<crate::aes67::Aes67Io>>>;
+#[cfg(not(target_os = "linux"))]
+type Aes67Slot = Option<std::convert::Infallible>;
 
 /// How often the control loop calls [`EngineControl::tick`].
 pub const TICK: Duration = Duration::from_millis(5);
@@ -207,6 +214,8 @@ pub struct HostStatus {
     pub midi: InputStatus<MidiError>,
     /// The OSC input.
     pub osc: InputStatus<OscError>,
+    /// The AES67 state, while the show clock is AES67.
+    pub aes67: Option<Aes67Report>,
 }
 
 impl HostStatus {
@@ -229,6 +238,7 @@ impl HostStatus {
             unadmitted: self.unadmitted.clone().unwrap_or_default(),
             midi: self.midi.report(),
             osc: self.osc.report(),
+            aes67: self.aes67.clone(),
         }
     }
 }
@@ -320,6 +330,7 @@ impl Host {
             pool: settings.workers.unwrap_or_else(pool_size),
             last_live: None,
             tunnel: Arc::clone(&tunnel),
+            aes67: None,
         };
         let clock = context.open_clock(&show);
         let session = Session::start(&mut context, show, clock, 0)?;
@@ -446,6 +457,9 @@ struct Context {
     pool: NonZeroU16,
     last_live: Option<PlanConfig>,
     tunnel: Arc<Mutex<Option<Arc<Mutex<TunnelIo>>>>>,
+    /// Started by the first AES67 session; stopped when a session uses
+    /// another clock.
+    aes67: Aes67Slot,
 }
 
 impl Context {
@@ -458,6 +472,14 @@ impl Context {
                 inputs: crate::tunnel::CHANNELS,
                 outputs: crate::tunnel::CHANNELS,
                 name: "Tunnel".into(),
+            });
+        }
+        if cfg!(target_os = "linux") && self.settings.aes67_interface.is_some() {
+            backends.push(lambda_protocol::Backend {
+                kind: lambda_protocol::BackendKind::Aes67,
+                inputs: lambda_model::AES67_CHANNELS,
+                outputs: lambda_model::AES67_CHANNELS,
+                name: "AES67".into(),
             });
         }
         backends
@@ -482,6 +504,10 @@ impl Context {
     }
 
     fn open_source(&mut self, show: &Show) -> Result<Box<dyn Clock>, ClockError> {
+        if !matches!(show.clock, ClockSource::Aes67 { .. }) {
+            // Stops PTP and SAP, and deletes the announcements.
+            self.aes67 = None;
+        }
         match &show.clock {
             ClockSource::Local(name) => Ok(Box::new(DeviceClock::open(name, show.rate)?)),
             ClockSource::Tunnel => {
@@ -503,6 +529,79 @@ impl Context {
                 let io = slot.as_ref().ok_or(ClockError::TunnelWaiting)?;
                 Ok(Box::new(TunnelClock::open(Arc::clone(io))?))
             }
+            ClockSource::Aes67 { domain } => self.open_aes67(show.rate, *domain),
+        }
+    }
+
+    /// Opens the AES67 clock at the show's rate. One AES67 I/O spans the
+    /// AES67 sessions; it follows the show's domain.
+    #[cfg(target_os = "linux")]
+    fn open_aes67(
+        &mut self,
+        rate: SampleRate,
+        domain: lambda_model::PtpDomain,
+    ) -> Result<Box<dyn Clock>, ClockError> {
+        use crate::aes67::{Aes67Config, Aes67Io, clock::Aes67Clock};
+        let interface = self
+            .settings
+            .aes67_interface
+            .ok_or(ClockError::Aes67Unavailable)?;
+        let io = if let Some(io) = &self.aes67 {
+            Arc::clone(io)
+        } else {
+            let config = Aes67Config {
+                engine: self.settings.engine,
+                interface,
+                master: self.settings.aes67_master,
+            };
+            let io = Arc::new(Mutex::new(Aes67Io::start(config, domain)?));
+            self.aes67 = Some(Arc::clone(&io));
+            io
+        };
+        io.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_domain(domain);
+        Ok(Box::new(Aes67Clock::open(io, rate, domain)))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn open_aes67(
+        &mut self,
+        _rate: SampleRate,
+        _domain: lambda_model::PtpDomain,
+    ) -> Result<Box<dyn Clock>, ClockError> {
+        Err(ClockError::Aes67Unsupported)
+    }
+
+    /// The AES67 report of `show`: from the AES67 I/O, which first makes
+    /// its streams match the show and gives the telemetry to `control`;
+    /// else every stream waits.
+    fn follow_aes67(&self, control: &mut EngineControl, rate: SampleRate) -> Aes67Report {
+        #[cfg(target_os = "linux")]
+        if let Some(io) = &self.aes67 {
+            let (report, telemetry) = io
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .update(control.show(), rate);
+            control.set_aes67_telemetry(telemetry);
+            return report;
+        }
+        let _ = rate;
+        let aes67 = &control.show().aes67;
+        Aes67Report {
+            ptp: PtpState::Unlocked,
+            grandmaster: None,
+            found: Vec::new(),
+            streams: aes67
+                .receives
+                .iter()
+                .map(|receive| receive.id)
+                .chain(aes67.sends.iter().map(|send| send.id))
+                .map(|stream| StreamReport {
+                    stream,
+                    state: StreamState::Waiting,
+                })
+                .collect(),
         }
     }
 
@@ -592,17 +691,7 @@ impl Session {
                 (plan, Some(clock), status)
             }
             Err(error) => {
-                let plan = PlanConfig {
-                    rate: show.rate,
-                    ..context.last_live.unwrap_or(PlanConfig {
-                        rate: show.rate,
-                        block: CLOCKLESS_BLOCK,
-                        io: IoChannels {
-                            inputs: MAX_CHANNELS,
-                            outputs: MAX_CHANNELS,
-                        },
-                    })
-                };
+                let plan = clockless_plan(&show, context.last_live);
                 let status = ClockStatus::Waiting {
                     source: source.clone(),
                     error: Arc::new(error),
@@ -619,6 +708,7 @@ impl Session {
             engine: context.settings.engine,
             plan,
             fx: lambda_engine::FxKinds::default(),
+            aes67: cfg!(target_os = "linux"),
             policy: Policy {
                 pool: context.pool,
                 workers: WorkerChoice::Fewest,
@@ -666,14 +756,26 @@ impl Session {
             unadmitted: engine.control.unadmitted().map(<[_]>::to_vec),
             midi: InputStatus::Off,
             osc: InputStatus::Off,
+            aes67: None,
         };
-        Ok(Self {
+        let mut session = Self {
             control: engine.control,
             lead: Some(lead),
             clock,
             source,
             status,
-        })
+        };
+        session.follow_aes67(context);
+        Ok(session)
+    }
+
+    /// With the AES67 clock: makes the AES67 streams match the show and
+    /// reads the AES67 state.
+    fn follow_aes67(&mut self, context: &Context) {
+        if let ClockSource::Aes67 { .. } = self.source {
+            let rate = self.status.plan.rate;
+            self.status.aes67 = Some(context.follow_aes67(&mut self.control, rate));
+        }
     }
 
     /// Reads the counters and decides whether the session must restart.
@@ -695,6 +797,7 @@ impl Session {
                 }
             }
         }
+        self.follow_aes67(context);
         self.status.latency = self.control.latency();
         self.status.unadmitted = self.control.unadmitted().map(<[_]>::to_vec);
         if self.lead.as_ref().is_none_or(JoinHandle::is_finished) {
@@ -1224,6 +1327,31 @@ impl ControlLoop {
     }
 }
 
+/// The engine format without a clock: the show's rate with the AES67
+/// format for an AES67 show, else with the last live block size and I/O
+/// channels, or [`CLOCKLESS_BLOCK`] and [`MAX_CHANNELS`] each way.
+fn clockless_plan(show: &Show, last_live: Option<PlanConfig>) -> PlanConfig {
+    if let ClockSource::Aes67 { .. } = show.clock {
+        let (block, io) = audio::aes67_format(show.rate);
+        return PlanConfig {
+            rate: show.rate,
+            block,
+            io,
+        };
+    }
+    PlanConfig {
+        rate: show.rate,
+        ..last_live.unwrap_or(PlanConfig {
+            rate: show.rate,
+            block: CLOCKLESS_BLOCK,
+            io: IoChannels {
+                inputs: MAX_CHANNELS,
+                outputs: MAX_CHANNELS,
+            },
+        })
+    }
+}
+
 /// True if `show` takes the rate of its clock: it has no channel and no bus,
 /// so nothing in it depends on the rate.
 fn takes_clock_rate(show: &Show) -> bool {
@@ -1356,6 +1484,7 @@ mod tests {
             pool: NonZeroU16::MIN,
             last_live: None,
             tunnel: Arc::new(Mutex::new(None)),
+            aes67: None,
         }
     }
 
@@ -1906,6 +2035,7 @@ mod tests {
             unadmitted: Vec::new(),
             midi: InputReport::Off,
             osc: InputReport::Off,
+            aes67: None,
         };
         let mut clients = Clients {
             inbox,
@@ -1988,6 +2118,7 @@ mod tests {
             unadmitted: Vec::new(),
             midi: InputReport::Off,
             osc: InputReport::Off,
+            aes67: None,
         };
         let mut clients = Clients {
             inbox,

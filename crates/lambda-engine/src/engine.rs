@@ -72,6 +72,10 @@ pub struct EngineConfig {
     pub plan: PlanConfig,
     /// Enabled kernels. The default runs every catalogue kind.
     pub fx: FxKinds,
+    /// True if the engine runs AES67 shows. False models an engine without
+    /// AES67, such as the Qubit role: an AES67 show does not run there, and
+    /// admission says why ([`lambda_protocol::Limit::Aes67`]).
+    pub aes67: bool,
     /// The pool size, worker choice and DSP budget.
     pub policy: Policy,
     /// Real-time priority for the pool helpers, or `None` (offline).
@@ -161,6 +165,7 @@ fn start_inner<H: WorkerHooks>(
         &config.costs,
         &config.plan,
         &config.policy,
+        config.aes67,
     );
     let (plan, admission, unadmitted) = match admitted {
         Ok(admission) => {

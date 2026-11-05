@@ -8,8 +8,8 @@
 use std::num::NonZeroU16;
 
 use lambda_model::{
-    Channel, ChannelId, ClockSource, GroupSet, InsertCount, ParamGroup, RecallScope, SceneId,
-    ScopeRule, ShowId, SourceSide, StripSet,
+    Channel, ChannelId, ClockSource, GroupSet, InsertCount, PacketTime, ParamGroup, PtpDomain,
+    RecallScope, SceneId, ScopeRule, ShowId, SourceSide, StripSet,
 };
 use lambda_protocol::{Chunk, ProtocolVersion, Transaction};
 
@@ -46,6 +46,7 @@ fn config(history: usize, store: Option<ShowStore>) -> EngineConfig {
         engine: EngineId(ShowId::generate().0),
         plan,
         fx: crate::FxKinds::default(),
+        aes67: true,
         policy: Policy {
             pool: NonZeroU16::new(1).unwrap(),
             workers: WorkerChoice::Fewest,
@@ -136,6 +137,76 @@ fn rejection_and_invalid_sets_leave_the_show_revision_and_ramps_unchanged() {
     assert_eq!(engine.control.show(), &before);
     assert_eq!(engine.control.revision(), Revision(1));
     assert!(engine.control.ramps.value(&target, now).is_some());
+}
+
+/// The PC engine declares AES67 and admits an AES67 show. An engine without
+/// AES67, such as the Qubit role, keeps the show, runs silence and says why.
+#[test]
+fn an_engine_without_aes67_says_why_an_aes67_show_does_not_run() {
+    let mut show = empty_show();
+    show.clock = ClockSource::Aes67 {
+        domain: PtpDomain::default(),
+    };
+    let pc = engine(show.clone(), 8);
+    assert!(pc.control.unadmitted().is_none());
+    let support = pc.control.capabilities().aes67.unwrap();
+    assert_eq!(support.packet_times, PacketTime::ALL);
+
+    let config = EngineConfig {
+        aes67: false,
+        ..config(8, None)
+    };
+    let qubit = start(config, show.clone(), ()).unwrap();
+    assert!(qubit.control.capabilities().aes67.is_none());
+    let reason = Reason {
+        limit: Limit::Aes67,
+        needed: 1,
+        available: 0,
+        objects: vec![],
+    };
+    assert_eq!(qubit.control.unadmitted(), Some(&[reason][..]));
+    assert_eq!(qubit.control.show(), &show);
+}
+
+/// With the AES67 clock the declared latency is one block plus the receive
+/// delay D, rounded up to whole samples. A new D needs no plan, but
+/// subscribers get the new capabilities.
+#[test]
+fn aes67_latency_includes_the_receive_delay() {
+    let mut show = empty_show();
+    show.clock = ClockSource::Aes67 {
+        domain: PtpDomain::default(),
+    };
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    assert_eq!(engine.control.latency(), 128 + 96, "2 ms at 48 kHz");
+    let client = Origin::Client(ClientId(1));
+    let subscribe = Request::Subscribe(Subscribe {
+        state: StateMode::Off,
+        meters: vec![],
+        telemetry: false,
+        midi: false,
+    });
+    engine.control.handle(client, subscribe, now, &mut vec![]);
+    let mut out = vec![];
+    let delay = lambda_model::ReceiveDelay::from_us(1_001).unwrap();
+    let response = engine.control.handle(
+        client,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::SetReceiveDelay(delay)],
+        }),
+        now,
+        &mut out,
+    );
+    assert!(matches!(
+        response,
+        Response::Accepted(Accepted { latency: 177, .. })
+    ));
+    assert!(out.iter().any(|outgoing| matches!(
+        &outgoing.message,
+        EngineMessage::Capabilities(capabilities) if capabilities.latency == 177
+    )));
 }
 
 /// The runtime has one rate: a rate change commits without a plan, the

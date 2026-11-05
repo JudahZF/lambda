@@ -21,7 +21,7 @@ Other documents:
 | Crate | Internal and product dependencies | Purpose |
 | --- | --- | --- |
 | `lambda-dsp` | nothing in the workspace | Kernels for the base strip operations and every FX kind. The FX catalogue: kinds and parameter descriptors. No threads, no I/O, no allocation after `prepare`. |
-| `lambda-model` | `lambda-dsp` (catalogue only) | The versioned show model: stable IDs, channels, buses, inserts, FX instances, patch, cue bus, scenes, recall safes, MIDI and OSC maps, templates. Validation, edits and migrations. No I/O. |
+| `lambda-model` | `lambda-dsp` (catalogue only) | The versioned show model: stable IDs, channels, buses, inserts, FX instances, patch, cue bus, scenes, recall safes, MIDI and OSC maps, templates, AES67 streams. Validation, edits and migrations. No I/O. |
 | `lambda-protocol` | `lambda-model` | Control messages, their CBOR encoding, capabilities, admission results, revisions. No transport. The CDDL schema is `spec/protocol.cddl`. |
 | `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), scenes, show store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime. |
 | `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `quanta-audio-io`, Tunnel | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, DNS-SD, data directory. The async runtime lives here only. |
@@ -116,6 +116,13 @@ call. They match Tunnel `docs/architecture.md` section 10.
   parameter and bypass slots, so edits and recompiles keep them.
   Admission does not reject it. `Capabilities::fx` lists the kinds that
   run; a client derives "placeholder" from that list.
+- An engine runs AES67 shows only if `EngineConfig::aes67` is true; then
+  `Capabilities::aes67` gives its packet times and channel limit. The PC
+  engine sets it on Linux. An engine without AES67, such as the Qubit role,
+  keeps an AES67 show, runs silence, and reports `Limit::Aes67` (needed 1,
+  available 0). The AES67 stream edits need no new plan: the host runs the
+  streams. With the AES67 clock, the declared latency includes the receive
+  delay D, and a new D publishes new capabilities.
 - The compiler turns the model into a plan of **task layers**. Layer 0 holds
   channel batches (`BATCH_CHANNELS`, 8 channels per task). Then there is one
   layer per bus depth: buses fed only by channels, then buses fed by those
@@ -163,6 +170,11 @@ call. They match Tunnel `docs/architecture.md` section 10.
   separate from IDs.
 - The show document and every protocol message are CBOR (`minicbor`, integer
   map keys, deterministic encoding). `spec/protocol.cddl` is the schema.
+- The show format version is 1. A show section that holds only defaults is
+  left out of the document (the AES67 section, key 15), so a document
+  written before the section existed loads unchanged. A change that an
+  older document cannot express gets a new format version and a migration
+  in `migrate.rs`.
 - The engine owns the running show and autosaves it atomically (temp file,
   fsync, rename, fsync of the directory) on its storage thread, 1 s
   (`AUTOSAVE_DELAY`) after the first commit that is not yet saved. Stopping
@@ -208,7 +220,8 @@ loop and its inputs. Both applications use it (section 9).
 | `lambda-control` | normal | The control loop (section 8.2). Owns `EngineControl`, the client inbox, the clock, the MIDI and OSC inputs. |
 | `lambda-lead` | real-time, at the helpers' level | `Lead::run`: the DSP lead worker. Joins the device workgroup, if there is one. |
 | `lambda-dsp-N` | real-time | The pool helpers. Joins the device workgroup through `WorkerHooks`. |
-| clock I/O thread | set by the backend | The JACK process thread, the AUHAL callback or the Tunnel network thread. Runs the engine's `IoSide`. |
+| clock I/O thread | set by the backend | The JACK process thread, the AUHAL callback, the Tunnel network thread or the AES67 block thread (`lambda-aes67`, section 8.5). Runs the engine's `IoSide`. |
+| `lambda-ptp`, `lambda-aes67-sap` | `SCHED_FIFO` 81 if allowed; normal | With the AES67 clock: the Tunnel PTP driver, and SAP (section 8.5). |
 | `lambda-storage` | normal | Autosave writes. |
 | `lambda-calibrate` | at the helpers' level | Measures a cost table, then ends. |
 | `lambda-midi`, `lambda-osc` | normal | The input workers. Each is a hub client. |
@@ -225,12 +238,13 @@ Both applications accept `--workers N` and `--budget PERCENT`.
 DSP priority comes from the clock (`ClockInfo::worker_realtime`):
 
 - Linux: one `SCHED_FIFO` level below the I/O thread, at most 98 for JACK
-  and at most 69 for Tunnel, below its precise socket readers (level 70 in
-  the pinned Tunnel backend). If the I/O
+  and AES67 and at most 69 for Tunnel, below its precise socket readers
+  (level 70 in the Tunnel backend). If the I/O
   thread is not real-time, or its level is unknown, the DSP threads run at
   normal priority. JACK reports its level. For Tunnel, the network thread
   publishes its thread ID once with a nonblocking `gettid`, and the control
-  thread reads its level from procfs.
+  thread reads its level from procfs. The AES67 block thread asks for
+  level 80 once, when it starts, and publishes the level that it got.
 - macOS: level 70 (`DEFAULT_WORKER_LEVEL`) and the device's audio
   workgroup, which the DSP threads share for their whole life. Tunnel has no
   workgroup yet. Creating an AudioWorkInterval for Tunnel is deferred to the
@@ -268,7 +282,7 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
 
 One engine run is a **session**. The show's `ClockSource` selects the clock:
 a local device by its stable name (a CoreAudio UID, or a JACK server name),
-or Tunnel. The host opens the clock, reads its format (rate, block size, I/O
+Tunnel, or AES67 in a PTP domain (section 8.5). The host opens the clock, reads its format (rate, block size, I/O
 channels), loads or measures the cost model, starts the engine, starts the
 lead thread and then gives the engine's `IoSide` to the clock.
 
@@ -279,10 +293,12 @@ lead thread and then gives the engine's `IoSide` to the clock.
 - A clock at another rate than the show is refused with
   `ClockError::RateMismatch`. The host never changes a device or Tunnel
   rate. An empty show (no channel and no bus) takes the clock's rate instead.
+- The AES67 clock has no rate of its own: it runs at the show's rate, with
+  1 ms blocks (48 or 96 frames) and 128 inputs and outputs.
 - If the clock does not open, the session runs **clockless** at the show's
   rate, with the last live block size and I/O channels (or 64 frames and 64
-  channels each way). Clients can still edit the show. Admission checks
-  structural caps only. `HostStatus::clock` is `Waiting` with the reason,
+  channels each way); an AES67 show uses the AES67 format. Clients can
+  still edit the show. Admission checks structural caps only. `HostStatus::clock` is `Waiting` with the reason,
   and the host tries the clock again at every check. The parked lead still
   installs plans and applies parameters: control hand-offs wake it without
   an audio callback, and returned plans are freed on the control thread.
@@ -330,8 +346,12 @@ also sets `HostStatus::fault`; the host tries again at the next check.
 through the protocol: `EngineMessage::Host(HostReport)`. The report holds
 the clock (`Running` or `Waiting` with the reason), the fault (none,
 `Dsp { retry_ms }`, `DspHalted` or `Start` with the reason), the reasons why
-the show does not run (empty: it runs), and the MIDI and OSC input states
-(`Off`, `Running` or `Failed` with the reason). `retry_ms` is the time
+the show does not run (empty: it runs), the MIDI and OSC input states
+(`Off`, `Running` or `Failed` with the reason), and, while the show clock is
+AES67, the AES67 state: PTP state, grandmaster, the streams that SAP
+announces, and the state of each show stream. Values that change all the
+time go in telemetry, not in the report: the Tunnel counters, the PTP
+offset and the AES67 receive counters. `retry_ms` is the time
 left until the retry deadline when the host sends the report. A report
 resent for another change, or sent to a new client, uses the same deadline;
 elapsed time alone does not trigger reports. The host sends the report to
@@ -342,7 +362,7 @@ down. `HostStatus` stays the in-process view; it also has the priorities
 and the restart count, which the report does not carry. `lambda-engine
 serve` prints each DSP fault once (section 9).
 
-### 8.5 Tunnel, MIDI and OSC
+### 8.5 Tunnel, AES67, MIDI and OSC
 
 **Tunnel.** Tunnel is off until the host settings contain an explicit IPv4
 interface for path A, and optionally path B
@@ -359,6 +379,72 @@ outputs", of 128 channels each; their IDs are kept in `tunnel/endpoints`.
   engine's `IoSide` (`TunnelBusy`), the host retries at a later check.
 - `Host::tunnel_control` gives the desktop Network screen a route control
   that acts as this device.
+
+**AES67 (Linux).** AES67 is off until the host settings contain the AES67
+interface (`--aes67-interface IPv4[/PREFIX]`). The first session with the
+AES67 clock starts the AES67 I/O (`aes67::Aes67Io`); a session with another
+clock stops it. The [AES67 plan](../plans/2026-11-05-lambda-aes67-plan.html)
+gives the design. On other platforms the AES67 clock fails with
+`ClockError::Aes67Unsupported`, and the engine does not declare AES67.
+
+- **PTP.** The Tunnel PTP driver with the open profile (IEEE 1588 default
+  profile, plain Announce) runs on its own thread (`lambda-ptp`), with
+  software timestamps, on the show's domain. By default the host is
+  master-capable with priority1 250 and clockClass 248, so any real
+  grandmaster wins; `--aes67-master off` makes it follow only. The clock
+  identity comes from the engine ID. The driver's clock mapping (host
+  monotonic time to PTP time) is the media timeline. Media time is PTP time
+  × rate, and a send's RTP time is media time mod 2^32
+  (`mediaclk:direct=0`).
+- **Block thread.** `lambda-aes67` is the clock of the engine. It runs the
+  1 ms block of media time n when it has passed, at n + B: it reads every
+  receive socket (`recvmmsg`) into the stream's receiver, reads the frames
+  for n to n + B − 1 from the receivers, D behind (the source frames
+  n − D to n − D + B − 1), runs the engine's `IoSide`, gives the outputs to
+  each send's packetiser with media time n and sends the packets. The
+  `IoSide` plays the outputs of the block before, so a sample with media
+  time t leaves with RTP media time t + D + B, plus the show's DSP latency.
+  The engine declares this latency (`EngineControl::latency` adds D with
+  the AES67 clock). A received frame has a margin of D − P after the end
+  of its packet (packet time P). A send's packets leave when their last
+  frame has passed. After setup the thread does not allocate, lock or
+  block, apart from socket calls and its sleep.
+- **Lock.** Without a valid mapping (no lock) the thread runs the engine
+  on silence every 1 ms of the monotonic clock and sends nothing. At lock,
+  after a step of the timeline, or after a stall of 20 blocks, it starts at
+  the next block: it clears the receivers and the partial packets, and
+  ramps the outputs up over 10 ms. A shorter stall runs the late blocks at
+  once. Holdover keeps the mapping valid, so audio runs on.
+- **Streams.** At each check (1 s) the control thread compares the show's
+  streams with the network (`streams::plan`). It builds each new stream
+  (socket, receiver or packetiser) and hands it to the block thread through
+  a ring; the thread gives a replaced or removed stream back through a
+  second ring, and the control thread drops it. So a change to one stream
+  does not stop the others. A receive socket is bound to the stream's group
+  and port, joined on the AES67 interface only, with `IP_MULTICAST_ALL` off.
+- **Receives** are subscribed by SDP session name. The host runs a found
+  stream only if it is L16 or L24 at the show rate (no rate conversion),
+  with a PTP reference on the show's domain, and with all its channels within
+  the 128 inputs and before the first input of any other receive. Else the
+  report gives the reason (`StreamState::Failed`). A reference to another
+  grandmaster on the same domain is accepted: after a grandmaster change,
+  senders announce the new one late, and a stream that is really on
+  another timeline shows as late or early packets in the counters.
+- **Sends** are L24 at the show rate, payload type 98, port 5004, TTL 32,
+  DSCP 34, with a random SSRC. A send without a group gets one in
+  239.69.0.0/16 from a hash of the engine and stream IDs, not used by a
+  found stream or another send. The SAP thread (`lambda-aes67-sap`)
+  announces each running send every 30 s, with the current grandmaster in
+  `ts-refclk`; a new grandmaster gives a new announcement. It deletes each
+  announcement when the send stops or the host stops. Without lock nothing
+  is announced.
+- **SAP listen.** The SAP thread keeps the sessions that other hosts
+  announce (one per origin and session name), drops them on a delete or
+  after 10 announce intervals, and ignores its own announcements.
+- **Report.** While the show clock is AES67, the host report carries the
+  PTP state, the grandmaster, the found streams and the state of each show
+  stream; telemetry carries the PTP offset (while following) and the
+  counters of each running receive.
 
 **MIDI.** The settings name the MIDI inputs by exact port name. The host
 starts one MIDI worker for them, and every 2 s `MidiInputs::reconnect` opens
@@ -397,7 +483,7 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 
 | Path | Contents | Writer |
 | --- | --- | --- |
-| `settings` | Host settings, CBOR, version 3 | `Settings` |
+| `settings` | Host settings, CBOR, version 4 | `Settings` |
 | `shows/running.show` | The running show | autosave |
 | `shows/shows/<show-id>.show` | The show library | `ShowStore` |
 | `calibration/<rate>-<block>-<workers>.cbor` | Measured cost tables. A table from another machine is ignored. | host |
@@ -408,8 +494,9 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 
 The settings hold the stable engine ID (made at first start), the engine
 name, the control port (default 5190), the MIDI input names and the Tunnel
-interfaces, the optional worker pool size and admission budget. Version 1
-and 2 settings migrate without a change of engine ID.
+interfaces, the optional worker pool size and admission budget, the AES67
+interface and the AES67 master priority1 (default 250; none: follow only).
+Version 1 to 3 settings migrate without a change of engine ID.
 
 Two engines on one machine need separate data directories and separate
 ports.

@@ -2,8 +2,10 @@
 //! library, the clock source, the MIDI map and the OSC settings.
 //!
 //! The show name, the clock source, the MIDI map and OSC are part of the
-//! show, so each change is a transaction. A new clock source restarts the
-//! engine, so it needs a confirmation. The show library uses show
+//! show, so each change is a transaction. A new clock source, or a new PTP
+//! domain of the AES67 clock, restarts the engine, so it needs a
+//! confirmation. With the AES67 clock, the clock source shows the PTP
+//! state, the grandmaster and the offset from it. The show library uses show
 //! requests: list, save and load. MIDI learn binds the next MIDI message
 //! that the engine's inputs receive; the host report says if they run.
 
@@ -12,7 +14,7 @@ use std::num::NonZeroU16;
 use egui::{Rect, Sense, Ui, Vec2};
 use lambda_model::{
     BusParam, ChannelParam, ClockSource, Edit, MidiAction, MidiMessage, MidiPattern, OscSettings,
-    ParamRef, Show, ShowId, Strip, StripRef,
+    ParamRef, PtpDomain, Show, ShowId, Strip, StripRef,
 };
 use lambda_protocol::{
     BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, InputReport, RequestId, Response,
@@ -22,7 +24,7 @@ use lambda_protocol::{
 use crate::app::{Armed, Command, Cx};
 use crate::edits::{MessageKind, MidiControl, NewBinding, bind};
 use crate::screens::notice::object_name;
-use crate::screens::patch::backend_kind;
+use crate::screens::patch::{backend_kind, clock_identity, ptp_state};
 use crate::theme::widgets::{
     action, cell, list_row, note, number, section, text, text_field, toggle, two_step,
 };
@@ -425,17 +427,18 @@ fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     }
 }
 
-/// The clock source: a local device by name, or Tunnel.
+/// The clock source: a local device by name, Tunnel, or AES67 with its
+/// PTP domain. AES67 is a choice only when the engine runs it. With the
+/// AES67 clock, the PTP state follows.
 fn clock(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Clock source");
     ui.spacing_mut().item_spacing.y = 0.0;
-    let mut choices: Vec<(ClockSource, String, String)> = cx
-        .mirror
-        .capabilities()
+    let caps = cx.mirror.capabilities();
+    let mut choices: Vec<(ClockSource, String, String)> = caps
         .map(|caps| {
             caps.backends
                 .iter()
-                .filter(|backend| backend.kind != BackendKind::Tunnel)
+                .filter(|backend| !matches!(backend.kind, BackendKind::Tunnel | BackendKind::Aes67))
                 .map(|backend| {
                     let detail = format!(
                         "{}, {} in, {} out",
@@ -462,19 +465,67 @@ fn clock(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         "Tunnel".to_owned(),
         "network clock".to_owned(),
     ));
-    let mut picked = None;
+    // The domain of the AES67 choice: the picked one, else the show's.
+    let domain = match (&cx.view.setup.clock, &show.clock) {
+        (Some(ClockSource::Aes67 { domain }), _) | (_, ClockSource::Aes67 { domain }) => *domain,
+        _ => PtpDomain::default(),
+    };
+    let runs_aes67 = caps.is_some_and(|caps| caps.aes67.is_some());
+    let aes67_clock = matches!(show.clock, ClockSource::Aes67 { .. });
+    if runs_aes67 || aes67_clock {
+        let detail = if runs_aes67 {
+            format!("PTP domain {}", domain.get())
+        } else {
+            "not run by this engine".to_owned()
+        };
+        choices.push((ClockSource::Aes67 { domain }, "AES67".to_owned(), detail));
+    }
     for (source, label, detail) in choices {
-        let current = show.clock == source;
+        // A new domain is a new AES67 clock, but the row stays current.
+        let current =
+            show.clock == source || (matches!(source, ClockSource::Aes67 { .. }) && aes67_clock);
         if list_row(ui, &label, &detail, current, cx.online).clicked() {
-            cx.view.setup.clock = (!current).then(|| source.clone());
-        }
-        if cx.view.setup.clock.as_ref() == Some(&source) {
-            picked = Some((source, label));
+            cx.view.setup.clock = (!current).then_some(source);
         }
     }
     ui.add_space(space::S8);
     ui.spacing_mut().item_spacing.y = space::S4;
-    if let Some((source, label)) = picked {
+    let picked_aes67 = matches!(cx.view.setup.clock, Some(ClockSource::Aes67 { .. }));
+    if runs_aes67 && (aes67_clock || picked_aes67) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
+            cell(ui, "PTP domain", LABEL, Role::Body, Token::Dim);
+            let mut value = domain.get();
+            number(ui, &mut value, 0..=PtpDomain::MAX, 48.0);
+            if value != domain.get()
+                && let Some(domain) = PtpDomain::new(value)
+            {
+                let source = ClockSource::Aes67 { domain };
+                cx.view.setup.clock = (source != show.clock).then_some(source);
+            }
+        });
+        ui.add_space(space::S4);
+    }
+    confirm_clock(ui, cx);
+    if aes67_clock {
+        ptp(ui, cx);
+    }
+    note(
+        ui,
+        "One clock domain per show: the other backend is not available in this show.",
+        Token::Dim,
+    );
+}
+
+/// The confirmation of the clock source that the operator picked: Switch
+/// or Cancel.
+fn confirm_clock(ui: &mut Ui, cx: &mut Cx<'_>) {
+    if let Some(source) = cx.view.setup.clock.clone() {
+        let label = match &source {
+            ClockSource::Local(name) => name.clone(),
+            ClockSource::Tunnel => "Tunnel".to_owned(),
+            ClockSource::Aes67 { domain } => format!("AES67, PTP domain {}", domain.get()),
+        };
         note(
             ui,
             &format!("Switch the clock to {label}? Audio stops while the engine restarts."),
@@ -492,11 +543,30 @@ fn clock(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         });
         ui.add_space(space::S4);
     }
-    note(
-        ui,
-        "One clock domain per show: the other backend is not available in this show.",
-        Token::Dim,
-    );
+}
+
+/// The PTP state of the AES67 clock: the state, the grandmaster and the
+/// offset from it.
+fn ptp(ui: &mut Ui, cx: &Cx<'_>) {
+    let Some(report) = cx.mirror.aes67() else {
+        status(ui, "PTP", "No report yet", Token::Dim);
+        return;
+    };
+    let (state, token) = ptp_state(report.ptp);
+    status(ui, "PTP", state, token);
+    let grandmaster = report
+        .grandmaster
+        .map_or_else(|| "None".to_owned(), clock_identity);
+    status(ui, "Grandmaster", &grandmaster, Token::Text);
+    let offset = cx
+        .mirror
+        .telemetry()
+        .and_then(|telemetry| telemetry.aes67.as_ref())
+        .and_then(|aes67| aes67.offset_ns);
+    if let Some(ns) = offset {
+        status(ui, "Offset", &format!("{ns} ns"), Token::Text);
+    }
+    ui.add_space(space::S4);
 }
 
 /// The OSC settings: listen on or off, and the UDP port.

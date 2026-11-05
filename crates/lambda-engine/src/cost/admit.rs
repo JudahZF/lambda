@@ -2,7 +2,7 @@
 
 use lambda_dsp::Width;
 use lambda_model::{
-    BUS_INSERTS, BusProfile, InsertCount, ObjectRef, OutputSource, Show, channel_count,
+    BUS_INSERTS, BusProfile, ClockSource, InsertCount, ObjectRef, OutputSource, Show, channel_count,
 };
 use lambda_protocol::{DspLoad, Limit, Reason};
 
@@ -32,9 +32,10 @@ impl Admission {
 
 /// Checks hard caps and picks workers for the layered schedule. Control thread.
 ///
-/// Every failing limit is reported, in this order: rate, I/O channels,
-/// inserts, bus inputs, DSP budget. A stereo patch uses two
-/// consecutive I/O channels. Sends count even while off.
+/// Every failing limit is reported, in this order: rate, AES67, I/O
+/// channels, inserts, bus inputs, DSP budget. A stereo patch uses two
+/// consecutive I/O channels. Sends count even while off. An AES67 show
+/// needs `aes67`: true if the engine runs AES67.
 ///
 /// Each layer with `w` workers costs the list-scheduling bound
 /// `ceil((total + (w - 1) * largest) / w)`, that is
@@ -53,8 +54,9 @@ pub fn admit(
     model: &CostModel,
     plan: &PlanConfig,
     policy: &Policy,
+    aes67: bool,
 ) -> Result<Admission, Vec<Reason>> {
-    let mut reasons = check_caps(show, *plan, INSERT_COUNTS, BUS_PROFILES);
+    let mut reasons = check_caps(show, *plan, INSERT_COUNTS, BUS_PROFILES, aes67);
     let budget_ns = u64::try_from(plan.period().as_nanos() * u128::from(policy.budget.get()) / 100)
         .unwrap_or(u64::MAX);
     let layers: Vec<_> = costs
@@ -125,6 +127,7 @@ fn check_caps(
     plan: PlanConfig,
     insert_counts: &[InsertCount],
     bus_profiles: &[BusProfile],
+    aes67: bool,
 ) -> Vec<Reason> {
     let mut reasons = Vec::new();
     if show.rate != plan.rate {
@@ -132,6 +135,14 @@ fn check_caps(
             limit: Limit::Rate,
             needed: u64::from(show.rate.hz()),
             available: u64::from(plan.rate.hz()),
+            objects: Vec::new(),
+        });
+    }
+    if matches!(show.clock, ClockSource::Aes67 { .. }) && !aes67 {
+        reasons.push(Reason {
+            limit: Limit::Aes67,
+            needed: 1,
+            available: 0,
             objects: Vec::new(),
         });
     }
@@ -328,7 +339,8 @@ mod tests {
                 &costs,
                 &CostModel::estimate(plan.rate, plan.block),
                 &plan,
-                &policy
+                &policy,
+                true
             )
             .is_ok()
         );
@@ -338,7 +350,7 @@ mod tests {
             HashMap::from([(Op::Strip(Width::Mono), 100_000)]),
             vec![0, 10_000, 10_000, 10_000],
         );
-        let reasons = admit(&show, &tasks(32), &model, &plan, &policy).unwrap_err();
+        let reasons = admit(&show, &tasks(32), &model, &plan, &policy, true).unwrap_err();
         assert_eq!(
             reasons,
             vec![Reason {
@@ -363,7 +375,7 @@ mod tests {
         assert_eq!(bound(&layers, &model, 1), 800_000);
         assert_eq!(bound(&layers, &model, 2), 460_000);
         assert_eq!(bound(&layers, &model, 4), 285_000);
-        let admitted = admit(&show, &tasks(8), &model, &plan, &policy).unwrap();
+        let admitted = admit(&show, &tasks(8), &model, &plan, &policy, true).unwrap();
         assert_eq!(admitted.workers, 2);
         assert_eq!(
             admitted.load(),
@@ -374,7 +386,7 @@ mod tests {
         );
         policy.workers = WorkerChoice::All;
         assert_eq!(
-            admit(&show, &tasks(8), &model, &plan, &policy)
+            admit(&show, &tasks(8), &model, &plan, &policy, true)
                 .unwrap()
                 .workers,
             4
@@ -388,13 +400,13 @@ mod tests {
         );
         policy.workers = WorkerChoice::Fewest;
         assert_eq!(
-            admit(&show, &tasks(8), &model, &plan, &policy)
+            admit(&show, &tasks(8), &model, &plan, &policy, true)
                 .unwrap()
                 .workers,
             3
         );
         policy.workers = WorkerChoice::All;
-        assert!(admit(&show, &tasks(8), &model, &plan, &policy).is_err());
+        assert!(admit(&show, &tasks(8), &model, &plan, &policy, true).is_err());
     }
 
     #[test]
@@ -442,7 +454,7 @@ mod tests {
         });
         let bus_id = bus.id;
         show.buses.push(bus);
-        let reasons = check_caps(&show, plan, INSERT_COUNTS, BUS_PROFILES);
+        let reasons = check_caps(&show, plan, INSERT_COUNTS, BUS_PROFILES, true);
         assert_eq!(
             reasons
                 .iter()
@@ -465,7 +477,7 @@ mod tests {
         assert_eq!(reasons[4].available, 32);
         assert_eq!(reasons[4].objects, [ObjectRef::Bus(bus_id)]);
         let free = CostModel::free(plan.rate, plan.block);
-        let live = admit(&show, &[], &free, &plan, &policy).unwrap_err();
+        let live = admit(&show, &[], &free, &plan, &policy, true).unwrap_err();
         assert_eq!(live, reasons);
     }
 
@@ -502,9 +514,9 @@ mod tests {
         show.patch.inputs[0].channel = show.channels[0].id;
         show.buses.push(bus);
         let free = CostModel::free(plan.rate, plan.block);
-        assert!(admit(&show, &[], &free, &plan, &policy).is_ok());
+        assert!(admit(&show, &[], &free, &plan, &policy, true).is_ok());
         show.patch.outputs[0].output = IoChannel(1);
-        let reasons = admit(&show, &[], &free, &plan, &policy).unwrap_err();
+        let reasons = admit(&show, &[], &free, &plan, &policy, true).unwrap_err();
         assert_eq!(
             reasons[0],
             Reason {
@@ -523,7 +535,7 @@ mod tests {
             CostModel::free(SampleRate::Hz96000, plan.block),
             CostModel::free(plan.rate, BlockFrames::new(96).unwrap()),
         ] {
-            let reasons = admit(&show, &[], &model, &plan, &policy).unwrap_err();
+            let reasons = admit(&show, &[], &model, &plan, &policy, true).unwrap_err();
             assert_eq!(reasons[0].limit, Limit::DspBudget);
             assert_eq!(reasons[0].needed, u64::MAX);
         }

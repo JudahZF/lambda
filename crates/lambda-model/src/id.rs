@@ -84,6 +84,10 @@ object_id!(
     /// The ID of a channel template. CDDL `template-id`.
     TemplateId
 );
+object_id!(
+    /// The ID of an AES67 receive or send. CDDL `stream-id`.
+    StreamId
+);
 
 /// A channel or a bus. CDDL `strip-ref`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
@@ -117,6 +121,9 @@ pub enum ObjectRef {
     /// A channel template.
     #[n(4)]
     Template(#[n(0)] TemplateId),
+    /// An AES67 receive or send.
+    #[n(5)]
+    Stream(#[n(0)] StreamId),
 }
 
 impl ObjectRef {
@@ -127,7 +134,8 @@ impl ObjectRef {
             | Self::Bus(BusId(id))
             | Self::Fx(FxId(id))
             | Self::Scene(SceneId(id))
-            | Self::Template(TemplateId(id)) => id,
+            | Self::Template(TemplateId(id))
+            | Self::Stream(StreamId(id)) => id,
         }
     }
 }
