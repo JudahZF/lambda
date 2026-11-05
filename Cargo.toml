@@ -33,13 +33,14 @@ lambda-ui = { path = "crates/lambda-ui" }
 
 quanta-audio-io = { git = "ssh://git@origin.cursor.com/judahzf/quanta-audio-io.git", rev = "10b300ab60968af1e8fba79e35ba54b8ab88d796" }
 quanta-aes67 = { git = "ssh://git@origin.cursor.com/judahzf/quanta-aes67.git", rev = "a5e1fda7fcb371de9f7066474d0391bba76d3c77" }
-# Tunnel. The rev is the protected-flows branch; until it is pushed, build
+# Tunnel. The rev is protected-flows (f80719b) and the cycle-size fix on
+# top of it (branch protected-flows-cycle-at-t). Until they are pushed, build
 # with the local override in the README.
-tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "f80719b41f88ef48d8be5cb2259cb8bcd6eeb5a7" }
-tunnel-host = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "f80719b41f88ef48d8be5cb2259cb8bcd6eeb5a7" }
-tunnel-device = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "f80719b41f88ef48d8be5cb2259cb8bcd6eeb5a7" }
-tunnel-ptp = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "f80719b41f88ef48d8be5cb2259cb8bcd6eeb5a7" }
-tunnel-os = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "f80719b41f88ef48d8be5cb2259cb8bcd6eeb5a7" }
+tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-host = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-device = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-ptp = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-os = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
 
 # Shared external crates. A crate that needs another dependency declares it
 # in its own Cargo.toml.
