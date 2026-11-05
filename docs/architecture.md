@@ -8,8 +8,8 @@ changes a rule here, change the rule in the same commit.
 
 Other documents:
 
-- [remote-control.md](remote-control.md): the TLS WebSocket server, pairing,
-  certificate pins and DNS-SD.
+- [remote-control.md](remote-control.md): the TLS WebSocket server and
+  client, pairing, certificate pins, reconnects and DNS-SD.
 - [osc.md](osc.md): OSC addresses and their execution.
 - [`spec/protocol.cddl`](../spec/protocol.cddl): the control messages and the
   show document.
@@ -24,9 +24,10 @@ Other documents:
 | `lambda-model` | `lambda-dsp` (catalogue only) | The versioned show model: stable IDs, channels, buses, inserts, FX instances, patch, cue bus, scenes, recall safes, MIDI and OSC maps, templates, AES67 streams. Validation, edits and migrations. No I/O. |
 | `lambda-protocol` | `lambda-model` | Control messages, their CBOR encoding, capabilities, admission results, revisions. No transport. The CDDL schema is `spec/protocol.cddl`. |
 | `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), scenes, show store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime. |
-| `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `quanta-audio-io`, Tunnel | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, DNS-SD, data directory. The async runtime lives here only. |
+| `lambda-client` | `lambda-model`, `lambda-protocol` | The remote engine link, with no audio: the TLS WebSocket + CBOR transport (`RemoteLink`), reconnect after link loss (`Connection`), pairing, DNS-SD browsing (`discover`, `Browser`), and token and pin storage behind `CredentialStore` (`FileStore` on the desktop). Its `wire` module is the wire format that the server shares. It must not depend on `lambda-host` or `lambda-engine`, and must build for `aarch64-linux-android` (section 2). |
+| `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `lambda-client` (`wire` only), `quanta-audio-io`, Tunnel | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, the DNS-SD advertisement, data directory. The async runtimes live here and in `lambda-client` only. |
 | `lambda-ui` | `lambda-model`, `lambda-protocol`, `lambda-dsp` | The egui operator UI. Talks to an engine through an `EngineLink` only. |
-| `apps/lambda` | `lambda-ui`, `lambda-host`, `lambda-model`, `lambda-protocol`, `tunnel-types`, `tunnel-device` | Desktop app (`lambda`): UI, host and server in one process (section 9). |
+| `apps/lambda` | `lambda-ui`, `lambda-client`, `lambda-host`, `lambda-model`, `lambda-protocol`, `tunnel-types`, `tunnel-device` | Desktop app (`lambda`): UI, host and server in one process, and remote engines through `lambda-client` (section 9). |
 | `apps/lambda-engine` | `lambda-host`, `lambda-engine`, `lambda-model`, `lambda-protocol`, `quanta-audio-io`, `tunnel-types` | Headless engine (package `lambda-engine-bin`, binary `lambda-engine`) (section 9). |
 | `tools/lambda-vectors` | `lambda-dsp` | Renders and checks the DSP reference vectors in `spec/vectors/`. |
 
@@ -515,9 +516,17 @@ audio. [remote-control.md](remote-control.md) is the full contract.
 
 **Desktop (`apps/lambda`).** One process runs the `Host`, the `Server` and
 the UI. With no `--remote`, the UI uses an in-process link to the local
-host. The Connect screen opens remote links (`RemoteLink`) on a background
-thread, lists saved and discovered engines, and keeps "Use this machine"
-for the local engine. The desktop shows pairing prompts from its own server
+host. Every remote engine goes through `lambda-client`: the Connect screen
+opens a `Connection` (a `RemoteLink` on a background thread, with a
+`FileStore` in the engine's `remote-clients/` directory), lists saved
+engines and the engines that its `Browser` discovers, and keeps "Use this
+machine" for the local engine. `RemoteUiLink` adapts the `Connection` to
+`EngineLink`. A link that was open and drops because of the network or the
+engine opens again without operator action, with a backoff of 0.5 s that
+doubles to at most 5 s; the UI then says hello and subscribes again: with
+`Since` if the engine run is the same, else with a snapshot
+(remote-control.md). Pairing, pin, address and storage errors end
+the link and show on the Connect screen. The desktop shows pairing prompts from its own server
 in a modal, with the code and a Reset pairing action. The UI shows the host
 report of the engine that it is linked to as notices ("Engine", "Audio",
 "Show", "MIDI input", "OSC input"), only while the link is connected. On

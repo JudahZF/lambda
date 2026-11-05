@@ -52,6 +52,7 @@ through the control protocol. The repository was spelled `lamda` until
 | `crates/lambda-protocol` | Control messages and their CBOR encoding |
 | `crates/lambda-engine` | The CPU engine: compiler, admission, DSP worker pool, control, show store, offline runner |
 | `crates/lambda-host` | The host: clocks, audio, Tunnel, MIDI, OSC, WebSocket server, pairing, data directory |
+| `crates/lambda-client` | The remote engine link, with no audio: TLS WebSocket transport, reconnect, pairing, DNS-SD, credential storage |
 | `crates/lambda-ui` | The egui operator UI |
 | `apps/lambda` | The desktop app: UI and engine in one process |
 | `apps/lambda-engine` | The headless engine (`lambda-engine`) |
