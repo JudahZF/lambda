@@ -65,6 +65,11 @@ Dependencies outside this repository:
   `tunnel-types`, `tunnel-ptp`, `tunnel-os`), each pinned to a git revision
   on an SSH remote. Cargo fetches them with the system `git` and your SSH
   agent (`.cargo/config.toml`).
+- Superposition (Linux): `sp-rack-lane`, `sp-shared-memory`,
+  `sp-shared-memory-os`, `sp-supervisor`, `sp-protocol` and `sp-wine`, for
+  plug-in racks, pinned to `416270f` (the `rack-lane` branch). The package
+  ships its `sp-plugin-worker`, `sp-plugin-scanner` and Wine bridge
+  (`nix/plugin-helpers.nix`).
 
 ## Build and test
 
@@ -78,11 +83,26 @@ nix develop -c cargo clippy --workspace --all-targets
 nix develop -c cargo fmt --all --check
 ```
 
+Until Superposition `rack-lane` is pushed, its revision `416270f` is not on
+the remote. Build against a local checkout in `../superposition` (on
+`rack-lane`) with a git URL rewrite that is not committed, and give the Nix
+commands the same checkout:
+
+```sh
+export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_COUNT=1 \
+  GIT_CONFIG_KEY_0=url.file://$(realpath ../superposition).insteadOf \
+  GIT_CONFIG_VALUE_0=ssh://git@origin.cursor.com/judahzf/superposition.git
+nix develop -c cargo test --workspace
+nix develop .#plugins --override-input superposition path:$(realpath ../superposition) \
+  -c cargo test -p lambda-host --test plugins_jack -- --include-ignored
+```
+
 Some tests are `#[ignore]` because they need more than the build:
 
 | Test | Needs |
 | --- | --- |
 | `lambda-host` `host_jack`, `e2e_remote_jack` | `jackd` from the dev shell. Each test starts a private server with the dummy driver. |
+| `lambda-host` `plugins_jack` (JACK tests) | The `plugins` dev shell: `jackd`, the plug-in helpers, the test plug-ins (built from source), the pinned Wine and Xvfb. The Wine prefix is kept in `LAMBDA_TEST_WINE_PREFIX` (default `$TMPDIR/lambda-test-wine`); the first run makes it, which takes a minute. |
 | `lambda-host` `midi_osc_control` (ALSA test) | Access to `/dev/snd/seq`. Without it, the test prints a skip message. |
 | `lambda-host` `server_control` (DNS-SD test) | A network interface with multicast. |
 | `lambda-host` `aes67_gstreamer` | Unprivileged user namespaces (`unshare`) and the `aes67` dev shell: GStreamer with its Python bindings, and `ptp4l`. |
@@ -204,7 +224,12 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   and `--tunnel-interface IPv4[/PREFIX]` (once for Tunnel path A, again for
   path B), the AES67 options (see above), `--workers N`,
   `--budget PERCENT` (1 to 100, default 70) and the redundancy role
-  (`--role main --group N`, or `--role backup --group N --main HOST[:PORT]`).
+  (`--role main --group N`, or `--role backup --group N --main HOST[:PORT]`),
+  and on Linux the plug-in options: `--plugin-cores LIST` (for example
+  `10-11`; racks are refused until it is set), `--plugin-workers N` (16 by
+  default) and `--qualify PLATFORM:BLOCK:FLOOR_US` (repeat; replaces the
+  default qualification table, which holds P1 smoke values). `serve`
+  prints the qualification table and the plug-in notes.
   The host saves these options in
   the data directory settings. The desktop accepts the same MIDI, Tunnel,
   AES67, worker and budget options (but not `--name`).
@@ -223,6 +248,15 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   `midi` lists MIDI input names for `--midi-input`.
 - `render` runs a show file through the offline engine and writes a 32-bit
   float WAV at the show's rate.
+
+**Plug-ins** (Linux) are installed on the machine, from the console or over
+SSH; there is no remote installer in v1. Put native VST3 bundles in
+`~/.vst3` of the engine's user (on the appliance, `/var/lib/lambda/.vst3`),
+or in a folder of `VST3_PATH`. Run Windows installers in the engine's Wine
+prefix, `<data directory>/plugins/wine`:
+`WINEPREFIX=/var/lib/lambda/plugins/wine $SUPERPOSITION_WINE setup.exe` as
+the engine's user. Then restart the engine, which scans at start. Licence
+managers such as iLok may not run under Wine.
 
 On first start, the engine makes an empty show on the default output
 device. Use the desktop UI, or a remote UI, to build the show. To use the
@@ -251,7 +285,9 @@ system JACK server at 48 kHz with a 32-frame quantum, and the settings of
 Superposition's module (rtprio 95, `preempt=full threadirqs`, `ntsync`, the
 pinned Wine, Xvfb). systemd restarts the engine when it fails or its control
 loop hangs, and drives the `sp5100_tco` hardware watchdog. SSH is on.
-`services.lambda-engine.kernel` has the kernel options of the BIOS and kernel
+The service ships Superposition's plug-in helpers;
+`services.lambda-engine.plugins` sets the plug-in cores, the worker cap and
+the qualification rows. `services.lambda-engine.kernel` has the kernel options of the BIOS and kernel
 profile (`isolcpus`, `nohz_full`, `amd_pstate`, the deepest C-state); they
 are off until the plan's phase P0 fixes them. See
 [nix/nixos-module.nix](nix/nixos-module.nix) for all options.
@@ -319,14 +355,27 @@ Verified by tests on Linux (x86_64):
 - An FX kind that the engine does not run stays in the show as a
   placeholder: it keeps its settings and passes audio through unchanged.
   The UI shows it as "Not running". The PC engine runs every catalogue
-  FX kind; plug-ins are placeholders until the host has a plug-in
-  supervisor.
+  FX kind; on Linux with the plug-in helpers, plug-ins run in racks;
+  elsewhere they are placeholders.
 - Plug-in racks in the engine, with an in-process fake worker: a rack
   plays at its declared latency (one block plus its reserve), a crash, a
   hang and a latency change beyond the reserve fall back and recover as
   Superposition does, other outputs stay bit-identical, and admission
   refuses rack shows with the reason. The real-time side does not
   allocate.
+- VST3 racks in the real host on Linux, through Superposition's workers
+  (`plugins_jack`, private dummy JACK at 48 kHz, 128 frames): a native rack
+  (ZamComp), a Windows rack under Wine (Lambda Test FX, built with
+  mingw-w64) and a mixed rack play at the declared latency, measured with an
+  impulse. With the test plug-in, a latency change inside the reserve keeps
+  the declared latency, a change above it falls back, a crash and a hang are
+  replaced on the second bank, and an output without a rack stays
+  bit-identical throughout. Over-limit shows are refused with the reason.
+- Best path with a native rack (smoke runs, not the gate): `best_path
+  --rack native:ZamComp` at 96 kHz and 32 frames on a private real-time
+  dummy JACK server, 2 minutes: 96 frames handoff to handoff (1.000 ms) for
+  all 120 impulses in both runs. One run had 2 rack misses (both replaced)
+  and 1 underrun; the other had none. The 8-hour P2 gate is still to run.
 - MIDI from an ALSA virtual port, including reconnect, and OSC over UDP.
 - All 128 Tunnel inputs and outputs in a simulated system at 96 kHz, at
   the declared latency, with receive counters in telemetry.
