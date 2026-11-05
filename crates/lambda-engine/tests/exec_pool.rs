@@ -233,7 +233,9 @@ impl Program for LayerHook {
     }
 
     fn run(&self, task: Task) {
-        spin_for(Duration::from_micros(u64::try_from(task.index % 3).unwrap_or(0)));
+        spin_for(Duration::from_micros(
+            u64::try_from(task.index % 3).unwrap_or(0),
+        ));
         self.finished[task.layer].fetch_add(1, Relaxed);
     }
 

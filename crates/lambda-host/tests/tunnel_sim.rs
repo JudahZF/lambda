@@ -209,6 +209,7 @@ fn passthrough_engine() -> (Engine, PlanConfig) {
             backends: Vec::new(),
             store: None,
             history: DEFAULT_HISTORY,
+            racks: None,
         },
         show,
         (),

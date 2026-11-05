@@ -4,15 +4,19 @@
 use std::collections::HashMap;
 use std::mem;
 use std::ops::Range;
+use std::sync::Arc;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use lambda_dsp::base::{GainStage, PeakMeter, alignment_samples, sum_into};
 use lambda_dsp::{SampleRate, Width};
-use lambda_model::{BusSend, DirectTap, FxInstance, ParamRef, ParamValue, Show, Solo, Tap};
+use lambda_model::{BusSend, DirectTap, FxId, FxInstance, ParamRef, ParamValue, Show, Solo, Tap};
+use lambda_protocol::RackReport;
 
 use crate::exec::{Program, Task};
+use crate::rack::{RackHost, RackSpec};
 
 use super::layout::{Job, OutputPlan, OutputSignal, Target, side_index};
+use super::rack::{Rack, RackStats};
 use super::state::{
     Compensation, Cue, CueDelay, InputStage, Insert, Source, StripState, Taps, linked_gain,
     pan_into, polarity,
@@ -45,6 +49,13 @@ pub struct Plan {
     strips: Box<[StripCell]>,
     /// By FX index of the layout.
     fx: Box<[AtomicRefCell<Insert>]>,
+    /// By rack index of the layout.
+    racks: Box<[AtomicRefCell<Rack>]>,
+    /// The counters of each rack, by rack index. A carried rack shares its
+    /// counters with the plan before.
+    rack_stats: Box<[Arc<RackStats>]>,
+    /// The racks of each layer, by layer.
+    layer_racks: Box<[Box<[usize]>]>,
     /// By source index of the layout.
     sources: Box<[AtomicRefCell<Source>]>,
     /// One work buffer (stereo) per bus, by strip index minus the channel
@@ -97,6 +108,8 @@ struct Carry {
     fx: Vec<(usize, usize)>,
     sources: Vec<(usize, usize)>,
     outputs: Vec<(usize, usize)>,
+    /// Rack pairs, and true if the delays carry too (same reserve).
+    racks: Vec<(usize, usize, bool)>,
     /// Strip pairs whose cue solo delay carries over.
     cue: Vec<(usize, usize)>,
     /// True if the cue idle delay carries over.
@@ -106,7 +119,8 @@ struct Carry {
 impl Carry {
     /// Pairs every strip by ID and width, every FX instance by ID, kind and
     /// width, every bus source by (sending strip, bus), every output by
-    /// (origin including direct tap, first channel), and the cue delays by strip. Delays pair
+    /// (origin including direct tap, first channel), the cue delays by
+    /// strip, and every rack by strip, width and plug-in IDs. Delays pair
     /// only when their stages match.
     fn new(old: &Plan, new: &Layout, rate: SampleRate) -> Self {
         let before = &old.layout;
@@ -118,6 +132,12 @@ impl Carry {
             .collect();
         let by_source: HashMap<_, _> = (before.sources.iter().enumerate())
             .map(|(i, source)| ((before.strips[source.from].strip, source.bus), i))
+            .collect();
+        let by_rack: HashMap<_, _> = (before.racks.iter().enumerate())
+            .map(|(i, rack)| {
+                let strip = &before.strips[rack.strip];
+                ((strip.strip, strip.width, rack.ids.as_slice()), i)
+            })
             .collect();
         let by_output: HashMap<_, _> = before
             .outputs
@@ -167,6 +187,13 @@ impl Carry {
                     same_stages(before.sources[o].delay, source.delay).then_some((o, n))
                 })
                 .collect(),
+            racks: (new.racks.iter().enumerate())
+                .filter_map(|(n, rack)| {
+                    let strip = &new.strips[rack.strip];
+                    let o = *by_rack.get(&(strip.strip, strip.width, rack.ids.as_slice()))?;
+                    Some((o, n, before.racks[o].reserve == rack.reserve))
+                })
+                .collect(),
             outputs: new
                 .outputs
                 .iter()
@@ -192,19 +219,31 @@ impl Plan {
     /// not yet installed). The compiler builds the carry-over map against
     /// it: an FX instance carries over if its ID, kind and width are
     /// unchanged (also after `MoveFx`); strip state carries over by strip
-    /// ID; send and compensation state by (sending strip, bus). With a
-    /// `previous` plan, a new strip or send fades in from off.
+    /// ID; send and compensation state by (sending strip, bus); a rack by
+    /// strip, width and plug-in IDs. With a `previous` plan, a new strip or
+    /// send fades in from off.
+    ///
+    /// `racks` opens the lane of each new rack ([`RackHost::open`]); a
+    /// carried rack keeps its lane. Without it, a new rack has no lane and
+    /// plays its fallback.
     pub fn build(
         id: PlanId,
         layout: Layout,
         show: &Show,
         workers: usize,
         previous: Option<&Plan>,
+        racks: Option<&mut dyn RackHost>,
     ) -> Self {
         let config = *layout.config();
         let rate = config.rate;
         let frames = config.block.frames();
         let fade = previous.is_some();
+        let carry = previous.map_or_else(Carry::default, |old| Carry::new(old, &layout, rate));
+        let Racks {
+            cells: rack_cells,
+            stats: rack_stats,
+            layers: layer_racks,
+        } = Racks::build(&layout, show, &carry, previous, racks);
 
         let states = (show.channels.iter())
             .map(|channel| StripState::channel(rate, channel, fade))
@@ -273,7 +312,6 @@ impl Plan {
             .iter()
             .map(|output| AtomicRefCell::new(OutputState::new(output, rate, frames)))
             .collect();
-        let carry = previous.map_or_else(Carry::default, |old| Carry::new(old, &layout, rate));
 
         Self {
             id,
@@ -284,6 +322,9 @@ impl Plan {
             output: AtomicRefCell::new(Planar::new(usize::from(config.io.outputs), frames)),
             strips,
             fx,
+            racks: rack_cells,
+            rack_stats,
+            layer_racks,
             sources,
             scratch,
             cue: AtomicRefCell::new(cue),
@@ -320,6 +361,30 @@ impl Plan {
         &self.meters
     }
 
+    /// The state and counters of each rack, in strip order. Control
+    /// thread; allocates.
+    pub fn rack_reports(&self) -> Vec<RackReport> {
+        (self.layout.racks.iter().zip(&self.rack_stats))
+            .map(|(rack, stats)| {
+                let counts = stats.read();
+                RackReport {
+                    fx: rack.ids.clone(),
+                    state: counts.state,
+                    misses: counts.misses,
+                    faults: counts.faults,
+                    fallbacks: counts.fallbacks,
+                    replacements: counts.replacements,
+                    latency: counts.latency,
+                }
+            })
+            .collect()
+    }
+
+    /// True if `fx` is a plug-in in a rack of this plan.
+    pub fn runs_plugin(&self, fx: FxId) -> bool {
+        self.layout.racks.iter().any(|rack| rack.ids.contains(&fx))
+    }
+
     /// Makes this plan ready to replace `old`: moves the state of every
     /// surviving FX instance, strip, send and compensation delay from `old`
     /// into this plan (swaps cell contents, so `old` takes the unused new
@@ -338,6 +403,10 @@ impl Plan {
             }
             for &(o, n) in &self.carry.fx {
                 swap(&self.fx[n], &old.fx[o]);
+            }
+            for &(o, n, same_delays) in &self.carry.racks {
+                let mut old = old.racks[o].borrow_mut();
+                self.racks[n].borrow_mut().take_over(&mut old, same_delays);
             }
             for &(o, n) in &self.carry.sources {
                 swap(&self.sources[n], &old.sources[o]);
@@ -543,9 +612,26 @@ impl Plan {
     /// post-fader tap, pan, meters. The post-fader meter reads before pan on a
     /// mono strip and after balance on a stereo strip.
     fn finish(&self, index: usize, taps: &mut Taps, state: &mut StripState) {
-        let inserts = &self.fx[self.layout.strips[index].inserts.clone()];
-        for (position, insert) in inserts.iter().enumerate() {
-            let mut insert = insert.borrow_mut();
+        let plan = &self.layout.strips[index];
+        let mut racks = plan.racks.clone().peekable();
+        let mut rack_end = plan.inserts.start;
+        for (position, fx) in plan.inserts.clone().enumerate() {
+            if fx < rack_end {
+                // A later plug-in of a rack that already ran.
+                self.meters.reduction(index, position, 0.0);
+                continue;
+            }
+            if let Some(&rack) = racks.peek()
+                && self.layout.racks[rack].fx.start == fx
+            {
+                racks.next();
+                let range = self.layout.racks[rack].fx.clone();
+                rack_end = range.end;
+                self.run_rack(rack, range, &mut taps.pre);
+                self.meters.reduction(index, position, 0.0);
+                continue;
+            }
+            let mut insert = self.fx[fx].borrow_mut();
             insert.process(&mut taps.pre);
             let reduction = if insert.bypass {
                 0.0
@@ -565,6 +651,22 @@ impl Plan {
         linked_gain(&mut taps.post, || state.fader.next_gain());
         pan_into(&mut state.pan, &taps.post, &mut taps.panned);
         self.peak(index, MeterTap::PostFader, taps.output());
+    }
+
+    /// One rack on `signal`: the bypass of its plug-ins, then
+    /// [`Rack::process`]. The bypass of every plug-in selects the delayed
+    /// dry signal, as a bypassed insert does.
+    fn run_rack(&self, rack: usize, fx: Range<usize>, signal: &mut Planar) {
+        let mut bypass = 0_u8;
+        let mut all = true;
+        for (bit, insert) in (0..u8::BITS).zip(&self.fx[fx]) {
+            if insert.borrow().bypass {
+                bypass |= 1 << bit;
+            } else {
+                all = false;
+            }
+        }
+        self.racks[rack].borrow_mut().process(signal, bypass, all);
     }
 
     /// The cue bus: the sum of the soloed strips at their PFL or AFL tap,
@@ -686,6 +788,82 @@ impl Program for Plan {
             Some(Job::Cue) => self.run_cue(),
             Some(Job::Outputs(entries)) => self.run_outputs(entries.clone()),
             None => {}
+        }
+    }
+
+    /// Wakes the workers of the racks in `layer`, once per block.
+    fn layer_done(&self, layer: usize) {
+        for &rack in self.layer_racks.get(layer).into_iter().flatten() {
+            self.racks[rack].borrow().wake();
+        }
+    }
+}
+
+/// The racks of a new plan, before it moves into the plan.
+struct Racks {
+    cells: Box<[AtomicRefCell<Rack>]>,
+    stats: Box<[Arc<RackStats>]>,
+    layers: Box<[Box<[usize]>]>,
+}
+
+impl Racks {
+    /// Makes every rack of `layout`. A carried rack shares the counters of
+    /// `previous` and gets its lane at install; `host` opens a lane for each
+    /// new rack.
+    fn build(
+        layout: &Layout,
+        show: &Show,
+        carry: &Carry,
+        previous: Option<&Plan>,
+        mut host: Option<&mut dyn RackHost>,
+    ) -> Self {
+        let config = layout.config();
+        let carried = |n: usize| carry.racks.iter().find(|&&(_, new, _)| new == n);
+        let stats: Box<[Arc<RackStats>]> = (0..layout.racks.len())
+            .map(|n| match (previous, carried(n)) {
+                (Some(old), Some(&(o, _, _))) => Arc::clone(&old.rack_stats[o]),
+                _ => Arc::default(),
+            })
+            .collect();
+        let cells = (layout.racks.iter().enumerate())
+            .map(|(n, plan)| {
+                let width = layout.strips[plan.strip].width;
+                let lane = match &mut host {
+                    Some(host) if carried(n).is_none() => Some(
+                        host.open(&RackSpec {
+                            strip: layout.strips[plan.strip].strip,
+                            width,
+                            rate: config.rate,
+                            block: config.block,
+                            plugins: (plan.ids.iter())
+                                .filter_map(|fx| show.fx(*fx).ok().cloned())
+                                .collect(),
+                        }),
+                    ),
+                    _ => None,
+                };
+                AtomicRefCell::new(Rack::new(
+                    config.rate,
+                    config.block.frames(),
+                    width.channels(),
+                    plan.reserve,
+                    lane,
+                    Arc::clone(&stats[n]),
+                ))
+            })
+            .collect();
+        let layers = (0..layout.layers.len())
+            .map(|layer| {
+                (layout.racks.iter().enumerate())
+                    .filter(|(_, rack)| rack.layer == layer)
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .collect();
+        Self {
+            cells,
+            stats,
+            layers,
         }
     }
 }

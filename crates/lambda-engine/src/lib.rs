@@ -90,6 +90,7 @@ mod engine;
 pub mod exec;
 pub mod offline;
 pub mod plan;
+pub mod rack;
 pub mod runtime;
 pub mod store;
 

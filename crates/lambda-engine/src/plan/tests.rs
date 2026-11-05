@@ -41,6 +41,7 @@ fn compile(
         show,
         workers,
         previous,
+        None,
     )
 }
 
@@ -738,7 +739,7 @@ fn channel_direct_taps_have_their_signal_and_the_declared_latency() {
         );
         assert!(layout.strips[0].pre_insert);
         assert!(!layout.strips[1].pre_insert);
-        let mut rig = Rig::new(Plan::build(PlanId(1), layout, &show, 2, None), 2);
+        let mut rig = Rig::new(Plan::build(PlanId(1), layout, &show, 2, None, None), 2);
         let mut impulse = Planar::new(3, usize::from(FRAMES));
         impulse.channel_mut(0)[0] = 0.5;
         let output = rig.block(&impulse);
@@ -840,4 +841,67 @@ fn direct_output_compensation_carries_by_channel_tap_and_destination() {
         output.channel(2)[31].abs() > 0.1,
         "unchanged taps keep their history"
     );
+}
+
+/// Spec: a rack is each contiguous run of plug-ins that run on one strip.
+/// Empty positions do not split a run; another FX kind does. Each rack adds
+/// one block plus its reserve to the strip latency, sits in its strip's
+/// layer, and has one worker segment per run of one platform. Without the
+/// Plugin kind, plug-ins are placeholders and make no rack.
+#[test]
+fn racks_are_contiguous_plugin_runs_with_one_block_plus_reserve() {
+    use lambda_model::{PluginPlatform, PluginRef};
+
+    let plugin = |show: &mut Show, platform, reserve| {
+        let reference = PluginRef {
+            class_id: "C1".into(),
+            name: "P".into(),
+            platform,
+            ..PluginRef::default()
+        };
+        let mut fx = FxInstance::plugin(FxId::generate(), Width::Mono, reference);
+        fx.plugin.as_mut().unwrap().reserve = reserve;
+        let id = fx.id;
+        show.fx.push(fx);
+        Some(id)
+    };
+    let mut show = new_show();
+    add_channel(&mut show, Width::Mono, 0);
+    let bus = add_bus(&mut show, Width::Mono, Some(0));
+    let eq = FxInstance::new(FxId::generate(), FxKind::Eq4, Width::Mono);
+    let eq_id = eq.id;
+    show.fx.push(eq);
+    show.channels[0].inserts = vec![
+        plugin(&mut show, PluginPlatform::Native, 3),
+        None,
+        plugin(&mut show, PluginPlatform::Windows, 4),
+        Some(eq_id),
+    ];
+    show.channels[0]
+        .sends
+        .push(BusSend::new(bus, Tap::PreFader));
+    let bus_plugin = plugin(&mut show, PluginPlatform::Native, 0);
+    show.buses[0].inserts[0] = bus_plugin;
+    show.validate().expect("valid");
+
+    let layout = Layout::new(&show, plan_config(1, 1), crate::FxKinds::ALL);
+    let shape: Vec<_> = (layout.racks.iter())
+        .map(|rack| {
+            (
+                rack.strip,
+                rack.ids.len(),
+                rack.reserve,
+                rack.segments(),
+                rack.layer,
+            )
+        })
+        .collect();
+    assert_eq!(shape, [(0, 2, 7, 2, 0), (1, 1, 0, 1, 1)]);
+    assert_eq!(layout.strips[0].latency, u32::from(FRAMES) + 7);
+    assert_eq!(layout.latency(), 2 * u32::from(FRAMES) + 7);
+
+    let placeholders = crate::FxKinds::ALL.with(FxKind::Plugin, false);
+    let layout = Layout::new(&show, plan_config(1, 1), placeholders);
+    assert!(layout.racks.is_empty());
+    assert_eq!(layout.latency(), 0);
 }

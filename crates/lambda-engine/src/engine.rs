@@ -10,6 +10,7 @@ use crate::control::EngineControl;
 use crate::cost::{self, CostModel, Policy};
 use crate::exec::{self, PoolConfig, RealTime, WorkerHooks};
 use crate::plan::{Layout, Plan, PlanConfig, PlanId};
+use crate::rack::RackConfig;
 use crate::runtime::{self, IoSide, Lead};
 use crate::store::ShowStore;
 
@@ -71,6 +72,7 @@ pub struct EngineConfig {
     /// life of the engine: the host restarts the engine when they change.
     pub plan: PlanConfig,
     /// Enabled kernels. The default runs every catalogue kind.
+    /// [`FxKind::Plugin`] runs only with [`EngineConfig::racks`].
     pub fx: FxKinds,
     /// True if the engine runs AES67 shows. False models an engine without
     /// AES67, such as the Qubit role: an AES67 show does not run there, and
@@ -91,6 +93,10 @@ pub struct EngineConfig {
     pub store: Option<ShowStore>,
     /// The length of the delta history, in deltas.
     pub history: usize,
+    /// How the engine runs plug-in racks: the host side and the admission
+    /// rules. `None`: plug-ins are placeholders (pass-through, settings
+    /// kept), as on the Qubit role.
+    pub racks: Option<RackConfig>,
 }
 
 /// A started engine. The host moves each part to its thread.
@@ -152,24 +158,29 @@ pub fn start_strict<H: WorkerHooks>(
 }
 
 fn start_inner<H: WorkerHooks>(
-    config: EngineConfig,
+    mut config: EngineConfig,
     show: Show,
     hooks: H,
     strict: bool,
 ) -> Result<Engine, StartError> {
     show.validate()?;
+    config.fx = config.fx.with(
+        FxKind::Plugin,
+        config.fx.contains(FxKind::Plugin) && config.racks.is_some(),
+    );
     let layout = Layout::new(&show, config.plan, config.fx);
-    let admitted = cost::admit(
+    let admitted = cost::admit_layout(
         &show,
-        layout.costs(),
+        &layout,
         &config.costs,
-        &config.plan,
-        &config.policy,
+        config.policy,
         config.aes67,
+        config.racks.as_ref().map(|racks| &racks.rules),
     );
     let (plan, admission, unadmitted) = match admitted {
         Ok(admission) => {
-            let plan = Plan::build(PlanId(1), layout, &show, admission.workers, None);
+            let host = config.racks.as_mut().map(|racks| &mut *racks.host);
+            let plan = Plan::build(PlanId(1), layout, &show, admission.workers, None, host);
             (plan, admission, None)
         }
         Err(reasons) if strict => return Err(StartError::Rejected(reasons)),
@@ -200,7 +211,7 @@ fn start_inner<H: WorkerHooks>(
                 )
                 .unwrap_or(u64::MAX),
             };
-            let plan = Plan::build(PlanId(1), layout, &silent, admission.workers, None);
+            let plan = Plan::build(PlanId(1), layout, &silent, admission.workers, None, None);
             (plan, admission, Some(reasons))
         }
     };

@@ -57,6 +57,7 @@ fn config(history: usize, store: Option<ShowStore>) -> EngineConfig {
         backends: vec![],
         store,
         history,
+        racks: None,
     }
 }
 

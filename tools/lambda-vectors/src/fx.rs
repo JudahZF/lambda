@@ -225,7 +225,7 @@ fn checks(kind: FxKind, changes: &[(u16, f32)]) -> Vec<Check> {
             absolute: 2e-6,
             relative: 0.0,
         }],
-        FxKind::EqBand | FxKind::HpLp | FxKind::Eq4 | FxKind::Eq8 => Vec::new(),
+        FxKind::EqBand | FxKind::HpLp | FxKind::Eq4 | FxKind::Eq8 | FxKind::Plugin => Vec::new(),
         FxKind::Compressor | FxKind::Gate | FxKind::Expander => vec![
             Check::SampleError {
                 absolute: 1e-5,
@@ -275,7 +275,6 @@ fn checks(kind: FxKind, changes: &[(u16, f32)]) -> Vec<Check> {
             },
             Check::ZeroReferenceError { absolute: 1e-7 },
         ],
-        FxKind::Plugin => Vec::new(),
     }
 }
 

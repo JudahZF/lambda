@@ -1,0 +1,618 @@
+//! Plug-in racks in the engine, with the in-process fake worker
+//! (`lambda_engine::rack`, architecture section 5):
+//!
+//! - A rack declares one block plus its reserve, and the compiler
+//!   compensates it. A plug-in latency change inside the reserve is silent.
+//! - A crash, a hang and a latency change beyond the reserve follow
+//!   Superposition's live rules: fallback at once, a new worker, wet audio
+//!   after three valid blocks.
+//! - Outputs that do not depend on a faulted rack stay bit-identical.
+//! - Admission refuses rack shows with the right reason.
+//! - Without racks, a plug-in is a pass-through placeholder.
+
+#![allow(clippy::float_cmp, reason = "the fake makes exact values")]
+
+use std::num::NonZeroU16;
+use std::sync::Arc;
+use std::time::Duration;
+
+use lambda_dsp::{FxKind, SampleRate, Width};
+use lambda_engine::offline::{Offline, OfflineConfig};
+use lambda_engine::plan::{BlockFrames, IoChannels};
+use lambda_engine::rack::fake::{FAKE_GAIN, FakeRack, FakeRacks, fake_catalog};
+use lambda_engine::rack::{Qualification, RackConfig, RackRules};
+use lambda_engine::{FxKinds, StartError};
+use lambda_model::{
+    Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertCount,
+    IoChannel, ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PluginParamId,
+    PluginPlatform, Show, ShowId, SourceSide,
+};
+use lambda_protocol::{
+    Failure, Limit, PluginRequest, RackFault, RackReport, RackState, Reason, Request, Response,
+    Transaction,
+};
+
+const BLOCK: u16 = 32;
+const FRAMES: usize = BLOCK as usize;
+
+/// A plug-in of the fake catalogue with a reserve and a gain value.
+#[derive(Clone, Copy)]
+struct Plug {
+    platform: PluginPlatform,
+    reserve: u32,
+    gain: Option<f32>,
+}
+
+const NATIVE: Plug = Plug {
+    platform: PluginPlatform::Native,
+    reserve: 0,
+    gain: None,
+};
+
+/// Channel A (input 0) with `plugins` in its first inserts, to output 0
+/// (direct, pre-fader: after the inserts). Channel B (input 1) without
+/// plug-ins, to output 1. Returns the show and the plug-in IDs.
+fn show(plugins: &[Plug]) -> (Show, Vec<FxId>) {
+    let mut show = Show::new(
+        ShowId::generate(),
+        "Racks",
+        SampleRate::Hz48000,
+        ClockSource::Tunnel,
+    );
+    let mut a = Channel::new(ChannelId::generate(), "A", Width::Mono, InsertCount::Eight);
+    let b = Channel::new(ChannelId::generate(), "B", Width::Mono, InsertCount::Four);
+    let mut ids = Vec::new();
+    for (slot, plug) in a.inserts.iter_mut().zip(plugins) {
+        let reference = fake_catalog()
+            .into_iter()
+            .find(|plugin| plugin.platform == plug.platform)
+            .expect("the fake has both platforms");
+        let mut fx = FxInstance::plugin(FxId::generate(), Width::Mono, reference);
+        let data = fx.plugin.as_mut().expect("a plug-in");
+        data.reserve = plug.reserve;
+        if let Some(gain) = plug.gain {
+            data.values.0.insert(FAKE_GAIN, gain);
+        }
+        *slot = Some(fx.id);
+        ids.push(fx.id);
+        show.fx.push(fx);
+    }
+    for (input, channel) in [&a, &b].into_iter().enumerate() {
+        show.patch.inputs.push(InputPatch {
+            channel: channel.id,
+            side: SourceSide::A,
+            input: IoChannel(u16::try_from(input).unwrap()),
+        });
+        show.patch.outputs.push(OutputPatch {
+            source: OutputSource::Direct {
+                channel: channel.id,
+                tap: DirectTap::PreFader,
+            },
+            output: IoChannel(u16::try_from(input).unwrap()),
+        });
+    }
+    show.channels = vec![a, b];
+    show.validate().expect("a valid show");
+    (show, ids)
+}
+
+fn config(workers: u16, block: u16) -> OfflineConfig {
+    OfflineConfig {
+        block: BlockFrames::new(block).unwrap(),
+        io: IoChannels {
+            inputs: 2,
+            outputs: 2,
+        },
+        workers: NonZeroU16::new(workers).unwrap(),
+        fx: FxKinds::default(),
+    }
+}
+
+/// Both platforms qualified at `block`, with no window floor.
+fn rules(block: u16) -> RackRules {
+    let block = BlockFrames::new(block).unwrap();
+    RackRules {
+        qualified: [PluginPlatform::Native, PluginPlatform::Windows]
+            .map(|platform| Qualification {
+                platform,
+                block,
+                floor: Duration::ZERO,
+            })
+            .to_vec(),
+        max_workers: 16,
+        cores: vec![2],
+    }
+}
+
+fn start(show: Show, workers: u16, rules: RackRules) -> (Offline, FakeRacks) {
+    let fake = FakeRacks::new();
+    let racks = RackConfig {
+        host: Box::new(fake.clone()),
+        rules,
+    };
+    let offline =
+        Offline::with_racks(show, config(workers, BLOCK), Some(racks)).expect("the engine starts");
+    (offline, fake)
+}
+
+/// Renders one block per entry of `inputs` (a value per input channel, or
+/// a function of the frame), and returns each output block, two channels.
+struct Rig {
+    offline: Offline,
+    frame: usize,
+}
+
+impl Rig {
+    /// Renders `blocks` blocks. `input(channel, frame)` gives each sample.
+    fn render(&mut self, blocks: usize, input: impl Fn(usize, usize) -> f32) -> Vec<[Vec<f32>; 2]> {
+        (0..blocks)
+            .map(|_| {
+                let frame = self.frame;
+                let ins: [Vec<f32>; 2] =
+                    [0, 1].map(|ch| (0..FRAMES).map(|i| input(ch, frame + i)).collect());
+                let mut outs = [vec![0.0; FRAMES], vec![0.0; FRAMES]];
+                {
+                    let [left, right] = &mut outs;
+                    self.offline.render_block(
+                        &[&ins[0], &ins[1]],
+                        &mut [left.as_mut_slice(), right.as_mut_slice()],
+                    );
+                }
+                self.frame += FRAMES;
+                outs
+            })
+            .collect()
+    }
+
+    fn report(&self) -> RackReport {
+        self.offline.control().racks().remove(0)
+    }
+}
+
+/// DC: 1.0 on input 0 (the rack), 0.25 on input 1.
+fn dc(channel: usize, _: usize) -> f32 {
+    if channel == 0 { 1.0 } else { 0.25 }
+}
+
+fn all(block: &[f32], value: f32) -> bool {
+    block.iter().all(|sample| *sample == value)
+}
+
+/// The fake rack of the first plug-in.
+fn fake_rack(fake: &FakeRacks, ids: &[FxId]) -> Arc<FakeRack> {
+    fake.rack(ids[0]).expect("the engine opened the rack")
+}
+
+/// Spec: a rack is pipelined by one block; its declared latency is one
+/// block plus the sum of its plug-ins' reserves, and the compiler aligns
+/// every output to it. The wet output is delayed by reserve − reported
+/// latency, so a change inside the reserve is silent. Output does not
+/// depend on the worker count.
+#[test]
+fn a_rack_declares_one_block_plus_its_reserve_and_hides_changes_inside_it() {
+    let plugins = [
+        Plug {
+            reserve: 3,
+            ..NATIVE
+        },
+        Plug {
+            platform: PluginPlatform::Windows,
+            reserve: 5,
+            gain: None,
+        },
+    ];
+    let declared = 2 * FRAMES + 8;
+    let impulses = [20 * FRAMES + 7, 40 * FRAMES + 3];
+    let mut renders = Vec::new();
+    for workers in [1, 3] {
+        let (show, ids) = show(&plugins);
+        let (offline, fake) = start(show, workers, rules(BLOCK));
+        assert_eq!(
+            offline.control().latency(),
+            u32::try_from(declared).unwrap()
+        );
+        assert_eq!(fake.opened(), 1, "one rack for the contiguous plug-ins");
+        let rack = fake_rack(&fake, &ids);
+        assert_eq!(rack.ids(), ids);
+        rack.set_latency(5);
+        let mut rig = Rig { offline, frame: 0 };
+        let impulse = |_: usize, frame: usize| f32::from(u8::from(impulses.contains(&frame)));
+        let mut output = rig.render(30, impulse);
+        rack.set_latency(8);
+        output.extend(rig.render(30, impulse));
+        let report = rig.report();
+        assert_eq!((report.state, report.latency), (RackState::Running, 8));
+        for side in 0..2 {
+            let samples: Vec<f32> = output
+                .iter()
+                .flat_map(|block| block[side].clone())
+                .collect();
+            let peaks: Vec<usize> = (samples.iter().enumerate())
+                .filter(|(_, sample)| **sample != 0.0)
+                .map(|(frame, _)| frame)
+                .collect();
+            assert_eq!(
+                peaks,
+                impulses.map(|frame| frame + declared),
+                "output {side}"
+            );
+            assert!(peaks.iter().all(|&frame| samples[frame] == 1.0));
+        }
+        renders.push(output);
+    }
+    assert_eq!(renders[0], renders[1], "one or three workers");
+}
+
+/// Renders the reference: the same show and inputs with no fault.
+fn reference(plugins: &[Plug], blocks: usize) -> Vec<[Vec<f32>; 2]> {
+    let (show, _) = show(plugins);
+    let (offline, _) = start(show, 2, rules(BLOCK));
+    Rig { offline, frame: 0 }.render(blocks, dc)
+}
+
+/// Runs a fault: plays wet, applies `fault`, checks the fallback from
+/// render `first` after it, waits, replaces the worker and checks the
+/// recovery. Checks that output 1 (no rack) is bit-identical to a run
+/// without a fault.
+fn fault_and_recover(fault: impl Fn(&FakeRack), expected: RackFault, first: usize) -> RackReport {
+    let plugins = [Plug {
+        gain: Some(0.25),
+        ..NATIVE
+    }];
+    let (show, ids) = show(&plugins);
+    let (offline, fake) = start(show, 2, rules(BLOCK));
+    let rack = fake_rack(&fake, &ids);
+    let mut rig = Rig { offline, frame: 0 };
+    let mut output = rig.render(10, dc);
+    assert!(all(&output[9][0], 0.5), "wet: gain 0.5");
+    assert_eq!(rig.report().state, RackState::Running);
+
+    fault(&rack);
+    let faulted = rig.render(6, dc);
+    // Each render plays the block before it.
+    assert!(faulted[..first].iter().all(|block| all(&block[0], 0.5)));
+    assert!(
+        faulted[first..].iter().all(|block| all(&block[0], 1.0)),
+        "the delayed dry fallback at once, until a new worker"
+    );
+    let report = rig.report();
+    assert_eq!(report.state, RackState::Fallback(expected));
+    assert_eq!(report.fallbacks, 1);
+    output.extend(faulted);
+
+    rack.replace();
+    let recovery = rig.render(6, dc);
+    // Block r takes the worker and publishes; r+1, r+2 and r+3 read valid
+    // blocks; wet fades in during r+3. Each plays one render later.
+    assert!(recovery[..4].iter().all(|block| all(&block[0], 1.0)));
+    let fade_in = &recovery[4][0];
+    assert_eq!(fade_in[0], 0.5 / 16.0 + 15.0 / 16.0);
+    assert_eq!(fade_in[FRAMES - 1], 0.5);
+    assert!(all(&recovery[5][0], 0.5));
+    let report = rig.report();
+    assert_eq!((report.state, report.replacements), (RackState::Running, 1));
+    output.extend(recovery);
+
+    let clean = reference(&plugins, output.len());
+    for (block, (faulted, clean)) in output.iter().zip(&clean).enumerate() {
+        let bits = |samples: &[f32]| samples.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&faulted[1]),
+            bits(&clean[1]),
+            "output 1, block {block}"
+        );
+    }
+    report
+}
+
+/// Spec: a worker crash closes the rack at once; it plays its fallback
+/// until a new worker runs, then wet audio returns after three valid
+/// blocks. Other outputs do not change.
+#[test]
+fn a_crash_falls_back_until_a_new_worker_then_recovers_after_three_blocks() {
+    // The next block's read faults.
+    let report = fault_and_recover(FakeRack::crash, RackFault::Worker, 1);
+    assert_eq!((report.faults, report.misses), (1, 0));
+}
+
+/// Spec: a hung worker is a missed read, which closes the rack at once:
+/// there is no tolerance, because the abandoned slot cannot be reused.
+#[test]
+fn a_hang_is_a_miss_that_closes_the_rack_at_once() {
+    // The next block reads the request from before the hang; the block
+    // after it misses.
+    let report = fault_and_recover(FakeRack::hang, RackFault::Miss, 2);
+    assert_eq!((report.faults, report.misses), (0, 1));
+}
+
+/// Spec: a reported latency above the reserve sends the rack to its
+/// fallback and tells the operator (the report). A larger reserve
+/// recompiles the rack with the same worker; wet audio returns after three
+/// valid blocks at the new declared latency.
+#[test]
+fn a_latency_change_beyond_the_reserve_falls_back_until_the_reserve_covers_it() {
+    let plugins = [Plug {
+        reserve: 8,
+        gain: Some(0.25),
+        ..NATIVE
+    }];
+    let (show, ids) = show(&plugins);
+    let (offline, fake) = start(show, 2, rules(BLOCK));
+    let rack = fake_rack(&fake, &ids);
+    rack.set_latency(4);
+    let mut rig = Rig { offline, frame: 0 };
+    let output = rig.render(10, dc);
+    assert!(all(&output[9][0], 0.5));
+
+    rack.set_latency(20);
+    let output = rig.render(5, dc);
+    // The worker reports 20 at the read after the next wake.
+    assert!(output[3..].iter().all(|block| all(&block[0], 1.0)));
+    let report = rig.report();
+    assert_eq!(
+        (report.state, report.latency, report.fallbacks),
+        (RackState::Fallback(RackFault::Latency), 20, 1)
+    );
+
+    let revision = rig.offline.control().revision();
+    let response = rig.offline.request(Request::Transaction(Transaction {
+        base: revision,
+        edits: vec![Edit::SetLatencyReserve {
+            fx: ids[0],
+            frames: 24,
+        }],
+    }));
+    let Response::Accepted(accepted) = response else {
+        panic!("{response:?}");
+    };
+    assert_eq!(accepted.latency, 2 * u32::from(BLOCK) + 24);
+    let output = rig.render(20, dc);
+    assert!(all(&output[19][0], 0.5), "wet again");
+    assert_eq!(fake.opened(), 1, "the rack kept its worker");
+    let report = rig.report();
+    assert_eq!(
+        (report.state, report.replacements, report.fallbacks),
+        (RackState::Running, 0, 1)
+    );
+}
+
+fn refusal(plugins: &[Plug], rules: RackRules, block: u16) -> Vec<Reason> {
+    let (show, _) = show(plugins);
+    let racks = RackConfig {
+        host: Box::new(FakeRacks::new()),
+        rules,
+    };
+    match Offline::with_racks(show, config(1, block), Some(racks)) {
+        Err(StartError::Rejected(reasons)) => reasons,
+        Err(error) => panic!("{error}"),
+        Ok(_) => panic!("the show must be refused"),
+    }
+}
+
+fn limits(reasons: &[Reason]) -> Vec<Limit> {
+    reasons.iter().map(|reason| reason.limit).collect()
+}
+
+/// Spec: admission refuses a rack show with the reason: an unqualified
+/// platform, a window below (segments − 1) × hop margin + floor, more
+/// worker processes than the cap, no plug-in cores, a block over 256
+/// frames, and more than 64 racks.
+#[test]
+fn refused_rack_shows_give_the_reason_and_the_plugins() {
+    let windows = Plug {
+        platform: PluginPlatform::Windows,
+        ..NATIVE
+    };
+    let mut native_only = rules(BLOCK);
+    native_only
+        .qualified
+        .retain(|q| q.platform == PluginPlatform::Native);
+    let reasons = refusal(&[NATIVE, windows], native_only, BLOCK);
+    assert_eq!(limits(&reasons), [Limit::PluginPlatform]);
+    assert_eq!((reasons[0].needed, reasons[0].available), (32, 0));
+    assert_eq!(reasons[0].objects.len(), 2);
+
+    // A mixed rack has two segments: one hop margin (100 µs) plus the floor.
+    let period = Duration::from_nanos(666_666);
+    let mut slow = rules(BLOCK);
+    slow.qualified[1].floor = period.checked_sub(Duration::from_micros(99)).unwrap();
+    let reasons = refusal(&[NATIVE, windows], slow, BLOCK);
+    assert_eq!(limits(&reasons), [Limit::RackWindow]);
+    assert_eq!(reasons[0].needed, 100_000 + 666_666 - 99_000);
+    assert_eq!(reasons[0].available, 666_666);
+
+    let mut one_worker = rules(BLOCK);
+    one_worker.max_workers = 1;
+    let reasons = refusal(&[NATIVE, windows], one_worker, BLOCK);
+    assert_eq!(limits(&reasons), [Limit::PluginWorkers]);
+    assert_eq!((reasons[0].needed, reasons[0].available), (2, 1));
+
+    let mut no_cores = rules(BLOCK);
+    no_cores.cores.clear();
+    assert_eq!(
+        limits(&refusal(&[NATIVE], no_cores, BLOCK)),
+        [Limit::PluginCores]
+    );
+
+    let reasons = refusal(&[NATIVE], rules(512), 512);
+    assert_eq!(limits(&reasons), [Limit::RackBlock]);
+    assert_eq!((reasons[0].needed, reasons[0].available), (512, 256));
+
+    // 65 channels with one plug-in each: 65 racks.
+    let (mut many_racks, _) = show(&[]);
+    for _ in 0..65 {
+        let mut channel = Channel::new(ChannelId::generate(), "P", Width::Mono, InsertCount::Four);
+        let fx = FxInstance::plugin(FxId::generate(), Width::Mono, fake_catalog()[0].clone());
+        channel.inserts[0] = Some(fx.id);
+        many_racks.fx.push(fx);
+        many_racks.channels.push(channel);
+    }
+    let mut many = rules(BLOCK);
+    many.max_workers = 65;
+    let racks = RackConfig {
+        host: Box::new(FakeRacks::new()),
+        rules: many,
+    };
+    let Err(StartError::Rejected(reasons)) =
+        Offline::with_racks(many_racks.clone(), config(1, BLOCK), Some(racks))
+    else {
+        panic!("65 racks must be refused");
+    };
+    assert_eq!(limits(&reasons), [Limit::Racks]);
+    assert_eq!((reasons[0].needed, reasons[0].available), (65, 64));
+    assert_eq!(reasons[0].objects, [ObjectRef::Fx(many_racks.fx[64].id)]);
+}
+
+/// Spec: a transaction that adds a refused rack is rejected and changes
+/// nothing; the running rack keeps playing.
+#[test]
+fn a_transaction_with_an_unqualified_rack_is_rejected() {
+    let mut native_only = rules(BLOCK);
+    native_only
+        .qualified
+        .retain(|q| q.platform == PluginPlatform::Native);
+    let (show, _) = show(&[NATIVE]);
+    let channel = show.channels[1].id;
+    let (offline, fake) = start(show, 1, native_only);
+    let mut rig = Rig { offline, frame: 0 };
+    let before = rig.offline.control().show().clone();
+    let reference = fake_catalog()
+        .into_iter()
+        .find(|plugin| plugin.platform == PluginPlatform::Windows)
+        .unwrap();
+    let fx = FxInstance::plugin(FxId::generate(), Width::Mono, reference);
+    let response = rig.offline.request(Request::Transaction(Transaction {
+        base: rig.offline.control().revision(),
+        edits: vec![Edit::CreateFx {
+            fx: fx.clone(),
+            slot: lambda_model::InsertSlot {
+                strip: lambda_model::StripRef::Channel(channel),
+                index: 0,
+            },
+        }],
+    }));
+    let Response::Rejected(rejected) = response else {
+        panic!("{response:?}");
+    };
+    assert_eq!(limits(&rejected.reasons), [Limit::PluginPlatform]);
+    assert_eq!(rejected.reasons[0].objects, [ObjectRef::Fx(fx.id)]);
+    assert_eq!(rig.offline.control().show(), &before);
+    assert_eq!(fake.opened(), 1, "no lane for a refused rack");
+    let output = rig.render(10, dc);
+    assert!(all(&output[9][0], 1.0), "the running rack plays on");
+}
+
+/// Spec: an engine that does not run plug-ins keeps them as placeholders:
+/// settings kept, audio passed through bit-exactly, no latency. The Qubit
+/// role relies on this.
+#[test]
+fn without_racks_a_plugin_is_a_pass_through_placeholder() {
+    let plugins = [Plug {
+        reserve: 64,
+        gain: Some(0.1),
+        ..NATIVE
+    }];
+    let (with_plugin, ids) = show(&plugins);
+    let (without, _) = show(&[]);
+    let mut placeholder = Offline::new(with_plugin.clone(), config(2, BLOCK)).unwrap();
+    let mut plain = Offline::new(without, config(2, BLOCK)).unwrap();
+    assert_eq!(placeholder.control().latency(), u32::from(BLOCK));
+    assert!(placeholder.control().racks().is_empty());
+    let capabilities = placeholder.control().capabilities();
+    assert!(capabilities.fx.iter().all(|fx| fx.kind != FxKind::Plugin));
+    assert_eq!(
+        placeholder.request(Request::Plugin(PluginRequest::Catalog)),
+        Response::Plugins(vec![])
+    );
+    assert_eq!(
+        placeholder.request(Request::Plugin(PluginRequest::Params(ids[0]))),
+        Response::Failed(Failure::Unsupported)
+    );
+    let set = placeholder.request(Request::Set(vec![ParamSet {
+        target: ParamRef::Plugin(ids[0], PluginParamId(9)),
+        value: ParamValue::Number(0.75),
+        ramp: None,
+    }]));
+    assert!(matches!(set, Response::Committed(_)), "{set:?}");
+    let data = placeholder
+        .control()
+        .show()
+        .fx(ids[0])
+        .unwrap()
+        .plugin
+        .clone()
+        .unwrap();
+    assert_eq!(data.values.0[&PluginParamId(9)], 0.75);
+    assert_eq!(data.reserve, 64);
+
+    let input = lambda_engine::plan::Planar::new(2, FRAMES * 8);
+    let mut input = input;
+    for (i, sample) in input.iter_mut().flatten().enumerate() {
+        *sample = f32::from(u8::try_from(i % 23).unwrap()) / 64.0 - 0.17;
+    }
+    let bits = |planar: &lambda_engine::plan::Planar| {
+        planar
+            .iter()
+            .flatten()
+            .map(|s| s.to_bits())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        bits(&placeholder.render(&input)),
+        bits(&plain.render(&input))
+    );
+}
+
+/// Spec: the catalogue and parameter list come from the host; a plug-in
+/// value reaches the worker; a state request saves the worker's state into
+/// the show; a state edit goes to the worker.
+#[test]
+fn plugin_requests_reach_the_host_and_values_reach_the_worker() {
+    let (show, ids) = show(&[NATIVE]);
+    let (offline, fake) = start(show, 2, rules(BLOCK));
+    let mut rig = Rig { offline, frame: 0 };
+    assert_eq!(
+        rig.offline.request(Request::Plugin(PluginRequest::Catalog)),
+        Response::Plugins(fake_catalog())
+    );
+    let Response::PluginParams(params) = rig
+        .offline
+        .request(Request::Plugin(PluginRequest::Params(ids[0])))
+    else {
+        panic!("a parameter list");
+    };
+    assert_eq!(params[0].id, FAKE_GAIN);
+
+    assert!(all(&rig.render(10, dc)[9][0], 1.0), "unity gain");
+    let set = rig.offline.request(Request::Set(vec![ParamSet {
+        target: ParamRef::Plugin(ids[0], FAKE_GAIN),
+        value: ParamValue::Number(0.25),
+        ramp: None,
+    }]));
+    assert!(matches!(set, Response::Committed(_)));
+    assert_eq!(fake.values(), [(ids[0], FAKE_GAIN, 0.25)]);
+    assert!(all(&rig.render(4, dc)[3][0], 0.5));
+
+    fake_rack(&fake, &ids).edit_state(ids[0], b"edited");
+    let revision = rig.offline.control().revision();
+    assert_eq!(
+        rig.offline
+            .request(Request::Plugin(PluginRequest::State(ids[0]))),
+        Response::PluginState(b"edited".to_vec())
+    );
+    assert_eq!(rig.offline.control().revision(), revision.next());
+    let saved = rig.offline.control().show().fx(ids[0]).unwrap();
+    assert_eq!(saved.plugin.as_ref().unwrap().state, b"edited");
+    assert!(fake.states().is_empty(), "a saved state is not sent back");
+
+    let response = rig.offline.request(Request::Transaction(Transaction {
+        base: rig.offline.control().revision(),
+        edits: vec![Edit::SetPluginState {
+            fx: ids[0],
+            state: b"preset".to_vec(),
+        }],
+    }));
+    assert!(matches!(response, Response::Accepted(_)), "{response:?}");
+    assert_eq!(fake.states(), [(ids[0], b"preset".to_vec())]);
+    assert_eq!(fake.opened(), 1);
+}

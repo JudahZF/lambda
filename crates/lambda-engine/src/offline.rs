@@ -10,6 +10,10 @@
 //! ([`WorkerChoice::All`]); one worker means
 //! no helper threads. Tests, golden renders and a later `render` command
 //! use it.
+//!
+//! [`Offline::with_racks`] runs plug-in racks with a [`RackConfig`]; the
+//! in-process [`FakeRacks`](crate::rack::fake::FakeRacks) host makes those
+//! runs deterministic.
 
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
@@ -20,6 +24,7 @@ use lambda_protocol::{EngineId, Request, Response};
 use crate::control::{Origin, Outgoing};
 use crate::cost::{BudgetPercent, CostModel, Policy, WorkerChoice};
 use crate::plan::{BlockFrames, IoChannels, PlanConfig, Planar};
+use crate::rack::RackConfig;
 use crate::{DEFAULT_HISTORY, Engine, EngineConfig, EngineControl, FxKinds, StartError};
 
 /// How to run a show offline.
@@ -47,13 +52,28 @@ pub struct Offline {
 }
 
 impl Offline {
-    /// Starts an offline engine for `show` at the show's rate.
+    /// Starts an offline engine for `show` at the show's rate, with no
+    /// plug-in racks: plug-ins are placeholders.
     ///
     /// # Errors
     ///
     /// As [`crate::start_strict`]. DSP cost is free, but model and I/O limits
     /// still apply. Pool creation can also fail.
     pub fn new(show: Show, config: OfflineConfig) -> Result<Self, StartError> {
+        Self::with_racks(show, config, None)
+    }
+
+    /// Starts an offline engine for `show` that runs plug-in racks with
+    /// `racks` (if [`OfflineConfig::fx`] has [`lambda_dsp::FxKind::Plugin`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Offline::new`], and the rack limits of `racks`.
+    pub fn with_racks(
+        show: Show,
+        config: OfflineConfig,
+        racks: Option<RackConfig>,
+    ) -> Result<Self, StartError> {
         let plan = PlanConfig {
             rate: show.rate,
             block: config.block,
@@ -75,6 +95,7 @@ impl Offline {
                 backends: Vec::new(),
                 store: None,
                 history: DEFAULT_HISTORY,
+                racks,
             },
             show,
             (),

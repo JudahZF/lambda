@@ -7,7 +7,8 @@ use lambda_model::{
 use lambda_protocol::{DspLoad, Limit, Reason};
 
 use super::{BUS_PROFILES, CostModel, INSERT_COUNTS, Policy, TaskCost, WorkerChoice};
-use crate::plan::PlanConfig;
+use crate::plan::{Layout, PlanConfig, RackPlan};
+use crate::rack::{MAX_RACK_FRAMES, MAX_RACK_PLUGINS, MAX_RACKS, RackRules, hop_margin};
 
 /// An admitted plan: its worker count and schedule bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,17 +60,7 @@ pub fn admit(
     let mut reasons = check_caps(show, *plan, INSERT_COUNTS, BUS_PROFILES, aes67);
     let budget_ns = u64::try_from(plan.period().as_nanos() * u128::from(policy.budget.get()) / 100)
         .unwrap_or(u64::MAX);
-    let layers: Vec<_> = costs
-        .iter()
-        .map(|layer| {
-            layer
-                .iter()
-                .map(|task| model.task_ns(task))
-                .fold((0_u64, 0_u64), |(total, largest), task| {
-                    (total.saturating_add(task), largest.max(task))
-                })
-        })
-        .collect();
+    let layers = layer_costs(costs, model);
     let compatible = model.rate() == plan.rate && model.block() == plan.block;
     let pool = usize::from(policy.pool.get());
     let mut smallest = u64::MAX;
@@ -110,16 +101,184 @@ pub fn admit(
 
 /// The schedule bound of `(total, largest task)` layers at `workers`.
 fn bound(layers: &[(u64, u64)], model: &CostModel, workers: usize) -> u64 {
+    layer_bounds(layers, model, workers).fold(0, u64::saturating_add)
+}
+
+/// The schedule bound of each `(total, largest task)` layer at `workers`,
+/// with its barrier.
+fn layer_bounds<'a>(
+    layers: &'a [(u64, u64)],
+    model: &'a CostModel,
+    workers: usize,
+) -> impl Iterator<Item = u64> + 'a {
     let workers_u128 = u128::try_from(workers).unwrap_or(u128::MAX).max(1);
-    layers
+    layers.iter().map(move |&(total, largest)| {
+        let work = u128::from(total) + (workers_u128 - 1) * u128::from(largest);
+        u64::try_from(work.div_ceil(workers_u128))
+            .unwrap_or(u64::MAX)
+            .saturating_add(model.barrier_ns(workers))
+    })
+}
+
+/// The `(total, largest task)` of each layer of `costs`.
+fn layer_costs(costs: &[Vec<TaskCost>], model: &CostModel) -> Vec<(u64, u64)> {
+    costs
         .iter()
-        .map(|&(total, largest)| {
-            let work = u128::from(total) + (workers_u128 - 1) * u128::from(largest);
-            u64::try_from(work.div_ceil(workers_u128))
-                .unwrap_or(u64::MAX)
-                .saturating_add(model.barrier_ns(workers))
+        .map(|layer| {
+            layer
+                .iter()
+                .map(|task| model.task_ns(task))
+                .fold((0_u64, 0_u64), |(total, largest), task| {
+                    (total.saturating_add(task), largest.max(task))
+                })
         })
-        .fold(0, u64::saturating_add)
+        .collect()
+}
+
+/// [`admit`] for `layout`, then its plug-in racks against `rules` (see
+/// [`crate::rack`]). Without `rules` the engine runs no racks, and the
+/// layout has none. Control thread.
+///
+/// Rack reasons follow the others, in this order: block size, rack count,
+/// plug-ins per rack, platform qualification, worker window, worker
+/// processes, plug-in cores. A rack's window is one block period less the
+/// schedule bound up to the end of its layer, at the admitted worker
+/// count; it is checked only when the DSP budget fits.
+///
+/// # Errors
+///
+/// All failing limits.
+pub(crate) fn admit_layout(
+    show: &Show,
+    layout: &Layout,
+    model: &CostModel,
+    policy: Policy,
+    aes67: bool,
+    rules: Option<&RackRules>,
+) -> Result<Admission, Vec<Reason>> {
+    let plan = layout.config();
+    let admitted = admit(show, layout.costs(), model, plan, &policy, aes67);
+    let Some(rules) = rules.filter(|_| !layout.racks.is_empty()) else {
+        return admitted;
+    };
+    let workers = admitted.as_ref().ok().map(|admission| admission.workers);
+    let rack_reasons = check_racks(layout, model, workers, rules);
+    match admitted {
+        Ok(admission) if rack_reasons.is_empty() => Ok(admission),
+        Ok(_) => Err(rack_reasons),
+        Err(mut reasons) => {
+            reasons.extend(rack_reasons);
+            Err(reasons)
+        }
+    }
+}
+
+fn check_racks(
+    layout: &Layout,
+    model: &CostModel,
+    workers: Option<usize>,
+    rules: &RackRules,
+) -> Vec<Reason> {
+    let plan = layout.config();
+    let objects = |ids: &[lambda_model::FxId]| ids.iter().map(|id| ObjectRef::Fx(*id)).collect();
+    let all: Vec<ObjectRef> = layout
+        .racks
+        .iter()
+        .flat_map(|rack| objects(&rack.ids))
+        .collect();
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let mut reasons = Vec::new();
+    if plan.block.get() > MAX_RACK_FRAMES {
+        reasons.push(Reason {
+            limit: Limit::RackBlock,
+            needed: u64::from(plan.block.get()),
+            available: u64::from(MAX_RACK_FRAMES),
+            objects: all.clone(),
+        });
+    }
+    if layout.racks.len() > MAX_RACKS {
+        reasons.push(Reason {
+            limit: Limit::Racks,
+            needed: count(layout.racks.len()),
+            available: count(MAX_RACKS),
+            objects: layout.racks[MAX_RACKS..]
+                .iter()
+                .flat_map(|rack| objects(&rack.ids))
+                .collect(),
+        });
+    }
+    for rack in layout
+        .racks
+        .iter()
+        .filter(|rack| rack.ids.len() > MAX_RACK_PLUGINS)
+    {
+        reasons.push(Reason {
+            limit: Limit::RackPlugins,
+            needed: count(rack.ids.len()),
+            available: count(MAX_RACK_PLUGINS),
+            objects: objects(&rack.ids),
+        });
+    }
+    let period = plan.period();
+    let hop = hop_margin(period);
+    let ends: Vec<u64> = workers.map_or_else(Vec::new, |workers| {
+        let layers = layer_costs(layout.costs(), model);
+        layer_bounds(&layers, model, workers)
+            .scan(0_u64, |end, bound| {
+                *end = end.saturating_add(bound);
+                Some(*end)
+            })
+            .collect()
+    });
+    for rack in &layout.racks {
+        let floors: Option<Vec<_>> = (rack.platforms.iter())
+            .map(|platform| rules.floor(*platform, plan.block))
+            .collect();
+        let Some(floors) = floors else {
+            reasons.push(Reason {
+                limit: Limit::PluginPlatform,
+                needed: u64::from(plan.block.get()),
+                available: 0,
+                objects: objects(&rack.ids),
+            });
+            continue;
+        };
+        let Some(&end) = ends.get(rack.layer) else {
+            continue;
+        };
+        let floor = floors.into_iter().max().unwrap_or_default();
+        let hops = u32::try_from(rack.segments() - 1).unwrap_or(u32::MAX);
+        let needed = u64::try_from((hop * hops + floor).as_nanos()).unwrap_or(u64::MAX);
+        let window = u64::try_from(period.as_nanos())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(end);
+        if window < needed {
+            reasons.push(Reason {
+                limit: Limit::RackWindow,
+                needed,
+                available: window,
+                objects: objects(&rack.ids),
+            });
+        }
+    }
+    let segments: usize = layout.racks.iter().map(RackPlan::segments).sum();
+    if segments > usize::from(rules.max_workers) {
+        reasons.push(Reason {
+            limit: Limit::PluginWorkers,
+            needed: count(segments),
+            available: u64::from(rules.max_workers),
+            objects: all.clone(),
+        });
+    }
+    if rules.cores.is_empty() {
+        reasons.push(Reason {
+            limit: Limit::PluginCores,
+            needed: 1,
+            available: 0,
+            objects: all,
+        });
+    }
+    reasons
 }
 
 fn check_caps(

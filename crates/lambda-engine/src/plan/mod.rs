@@ -96,6 +96,7 @@ mod buffer;
 mod build;
 mod layout;
 mod meters;
+mod rack;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -108,6 +109,7 @@ use lambda_model::ParamValue;
 pub use buffer::Planar;
 pub use build::Plan;
 pub use layout::Layout;
+pub(crate) use layout::RackPlan;
 pub use meters::{MeterTap, Meters};
 
 /// The number of channels in one layer-0 task.

@@ -502,6 +502,7 @@ fn start_live(fixture: Fixture, probe: &Arc<Probe>) -> (Driver, [JoinHandle<()>;
         backends: Vec::new(),
         store: None,
         history: 64,
+        racks: None,
     };
     let engine = start(config, fixture.show.clone(), NoAlloc).expect("the engine starts");
     let io = {

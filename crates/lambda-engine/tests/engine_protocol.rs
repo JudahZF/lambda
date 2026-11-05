@@ -112,6 +112,7 @@ impl Link {
             backends: Vec::new(),
             store: None,
             history: HISTORY,
+            racks: None,
         };
         Self {
             engine: start(config, show, ()).expect("the engine starts"),
