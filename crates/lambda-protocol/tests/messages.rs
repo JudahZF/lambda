@@ -19,7 +19,8 @@ use lambda_model::{
     BusProfile, Change, ChannelParam, ClockSource, Colour, DirectTap, Edit, FxKind, InsertCount,
     InsertSlot, IoChannel, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel, MidiMessage,
     MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet, ParamValue,
-    PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId, SourceSide, StripRef, U7,
+    PluginParamId, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId, SourceSide,
+    StripRef, U7,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
@@ -35,7 +36,9 @@ use minicbor::{Decode, Encode};
 use uuid::Uuid;
 
 use deterministic::assert_deterministic;
-use example::{COMP, KICK, MAIN, MIX, MULTITRACK, STAGE, VERSE, VOCAL, VOX, example_show};
+use example::{
+    COMP, KICK, MAIN, MIX, MULTITRACK, PLUGIN, STAGE, VERSE, VOCAL, VOX, example_show,
+};
 
 const SCHEMA: &str = include_str!("../../../spec/protocol.cddl");
 const RUN: RunId = RunId(Uuid::from_u128(0xf));
@@ -501,6 +504,14 @@ fn all_edits() -> Vec<Edit> {
         Edit::PutSend(show.aes67.sends[1].clone()),
         Edit::RemoveStream(MIX),
         Edit::SetReceiveDelay(ReceiveDelay::DEFAULT),
+        Edit::SetPluginState {
+            fx: PLUGIN,
+            state: vec![0xca, 0xfe],
+        },
+        Edit::SetLatencyReserve {
+            fx: PLUGIN,
+            frames: 64,
+        },
     ]
 }
 
@@ -585,6 +596,24 @@ fn all_model_errors() -> Vec<ModelError> {
         },
         ModelError::SessionName(MIX),
         ModelError::DuplicateGroup(MULTITRACK),
+        ModelError::PluginData(COMP),
+        ModelError::PluginReference(PLUGIN),
+        ModelError::PluginStateSize {
+            fx: PLUGIN,
+            bytes: 300_000,
+        },
+        ModelError::LatencyReserve {
+            fx: PLUGIN,
+            frames: 70_000,
+        },
+        ModelError::TemplatePlugin {
+            template: VOCAL,
+            position: 1,
+        },
+        ModelError::OutOfRange {
+            target: ParamRef::Plugin(PLUGIN, PluginParamId(u32::MAX)),
+            value: 1.5,
+        },
     ]
 }
 

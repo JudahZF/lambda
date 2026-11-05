@@ -282,8 +282,8 @@ fn fx_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome
     popover_title(ui, "Add FX", &format!("{strip}, insert {}", slot.index + 1));
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut outcome = Outcome::Open;
-    // Only kinds that the engine runs: others would be placeholders.
-    for kind in FxKind::ALL
+    // Only kernel kinds that the engine runs: others would be placeholders.
+    for kind in FxKind::KERNELS
         .into_iter()
         .filter(|kind| cx.mirror.runs_fx(*kind))
     {

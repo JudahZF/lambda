@@ -12,7 +12,8 @@
 //! - [`Show::capture`] and [`Show::plan_recall`] store and recall scenes.
 //!
 //! FX kinds and their parameter descriptors come from the `lambda-dsp`
-//! catalogue. All encoding is deterministic CBOR; `spec/protocol.cddl` is
+//! catalogue. A [`FxKind::Plugin`] instance carries its own plug-in data
+//! ([`PluginFx`]) and parameter values by VST3 parameter ID. All encoding is deterministic CBOR; `spec/protocol.cddl` is
 //! the schema. No I/O.
 
 mod aes67;
@@ -41,7 +42,10 @@ pub use control::{
 };
 pub use edit::{Change, Edit, InsertSlot};
 pub use error::ModelError;
-pub use fx::{FxInstance, ParamValues};
+pub use fx::{
+    FxInstance, MAX_CLASS_ID_BYTES, MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES, ParamValues,
+    PluginFx, PluginParamId, PluginPlatform, PluginRef, PluginValues,
+};
 pub use id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StreamId, StripRef, TemplateId};
 pub use migrate::{LoadError, load_show};
 pub use param::{

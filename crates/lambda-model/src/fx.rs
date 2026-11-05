@@ -1,4 +1,5 @@
-//! FX instances and their parameter values.
+//! FX instances and their parameter values, and the data of a hosted
+//! plug-in ([`PluginFx`]).
 
 use std::collections::BTreeMap;
 
@@ -61,6 +62,129 @@ impl<'b, C> Decode<'b, C> for ParamValues {
     }
 }
 
+/// The most bytes of a plug-in state blob: 256 KiB.
+pub const MAX_PLUGIN_STATE_BYTES: usize = 256 * 1024;
+
+/// The most bytes of a plug-in class ID (as Superposition's worker ABI).
+pub const MAX_CLASS_ID_BYTES: usize = 64;
+
+/// The largest latency reserve of a plug-in, in frames.
+pub const MAX_LATENCY_RESERVE: u32 = 65_536;
+
+/// Which worker build hosts a plug-in. CDDL `plugin-platform`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[cbor(index_only)]
+pub enum PluginPlatform {
+    /// A plug-in built for the engine's own OS.
+    #[default]
+    #[n(0)]
+    Native,
+    /// A Windows plug-in, hosted under Wine on Linux.
+    #[n(1)]
+    Windows,
+}
+
+/// The plug-in that a [`PluginFx`] loads. CDDL `plugin-ref`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(map)]
+pub struct PluginRef {
+    /// Key 0: the VST3 class ID, as the scanner gives it (32 hex digits).
+    /// Not empty, at most [`MAX_CLASS_ID_BYTES`] bytes.
+    #[n(0)]
+    pub class_id: String,
+    /// Key 1: the plug-in name. Not empty.
+    #[n(1)]
+    pub name: String,
+    /// Key 2: the vendor.
+    #[n(2)]
+    pub vendor: String,
+    /// Key 3: the version string.
+    #[n(3)]
+    pub version: String,
+    /// Key 4: the worker build.
+    #[n(4)]
+    pub platform: PluginPlatform,
+}
+
+impl PluginRef {
+    /// True if the class ID and the name follow the model rules.
+    pub fn is_valid(&self) -> bool {
+        !self.class_id.is_empty()
+            && self.class_id.len() <= MAX_CLASS_ID_BYTES
+            && !self.name.is_empty()
+    }
+}
+
+/// The ID of a plug-in parameter: the VST3 `ParamID`. Stable for one
+/// plug-in class. CDDL `plugin-param-id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
+#[cbor(transparent)]
+pub struct PluginParamId(#[n(0)] pub u32);
+
+/// The data of a [`FxKind::Plugin`] instance. CDDL `plugin-fx`.
+///
+/// The plug-in owns its parameter list; clients get it from the engine.
+/// `values` holds the normalized values (0 to 1) that the show sets. A
+/// parameter that `values` does not hold keeps the value in `state`.
+#[derive(Clone, Debug, Default, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct PluginFx {
+    /// Key 0: the plug-in.
+    #[n(0)]
+    pub plugin: PluginRef,
+    /// Key 1: the plug-in's own state blob (VST3 component and controller
+    /// state, as the worker saves it). At most [`MAX_PLUGIN_STATE_BYTES`].
+    #[cbor(n(1), with = "minicbor::bytes")]
+    pub state: Vec<u8>,
+    /// Key 2: normalized parameter values by VST3 parameter ID.
+    #[n(2)]
+    pub values: PluginValues,
+    /// Key 3: the latency reserve in frames, at most
+    /// [`MAX_LATENCY_RESERVE`]. A rack's latency is one block plus the sum
+    /// of its plug-ins' reserves, so a plug-in latency change inside the
+    /// reserve is silent.
+    #[n(3)]
+    pub reserve: u32,
+}
+
+/// Normalized plug-in parameter values by parameter ID. CDDL
+/// `plugin-values`: keys in ascending order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginValues(pub BTreeMap<PluginParamId, f32>);
+
+impl<C> Encode<C> for PluginValues {
+    fn encode<W: Write>(
+        &self,
+        e: &mut Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), encode::Error<W::Error>> {
+        e.map(self.0.len() as u64)?;
+        for (id, value) in &self.0 {
+            e.u32(id.0)?;
+            float::encode(value, e, ctx)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for PluginValues {
+    fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
+        let position = d.position();
+        let len = d
+            .map()?
+            .ok_or_else(|| decode::Error::message("indefinite map").at(position))?;
+        let mut values = BTreeMap::new();
+        for _ in 0..len {
+            let key_position = d.position();
+            let id = PluginParamId(d.u32()?);
+            if values.insert(id, float::decode(d, ctx)?).is_some() {
+                return Err(decode::Error::message("duplicate parameter ID").at(key_position));
+            }
+        }
+        Ok(Self(values))
+    }
+}
+
 /// One FX instance. It sits in exactly one insert position, and its width
 /// equals the width of the strip that holds it. CDDL `fx`.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -81,10 +205,16 @@ pub struct FxInstance {
     /// Key 4: true if bypassed.
     #[n(4)]
     pub bypass: bool,
+    /// Key 5: the plug-in data. Present exactly when `kind` is
+    /// [`FxKind::Plugin`].
+    #[n(5)]
+    pub plugin: Option<Box<PluginFx>>,
 }
 
 impl FxInstance {
     /// A new instance with every parameter at its default, not bypassed.
+    /// A [`FxKind::Plugin`] instance gets empty plug-in data; use
+    /// [`FxInstance::plugin`] to name the plug-in.
     pub fn new(id: FxId, kind: FxKind, width: Width) -> Self {
         Self {
             id,
@@ -92,6 +222,19 @@ impl FxInstance {
             width,
             params: ParamValues::defaults(kind),
             bypass: false,
+            plugin: (kind == FxKind::Plugin).then(Box::default),
+        }
+    }
+
+    /// A new plug-in instance of `plugin`, with no state, no set values and
+    /// no latency reserve.
+    pub fn plugin(id: FxId, width: Width, plugin: PluginRef) -> Self {
+        Self {
+            plugin: Some(Box::new(PluginFx {
+                plugin,
+                ..PluginFx::default()
+            })),
+            ..Self::new(id, FxKind::Plugin, width)
         }
     }
 }

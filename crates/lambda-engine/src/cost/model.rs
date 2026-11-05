@@ -60,7 +60,7 @@ impl CostModel {
             };
             ops.insert(Op::Strip(width), FIXED_NS + frames * 70);
             ops.insert(Op::Source(width), FIXED_NS + frames * 50);
-            for kind in FxKind::ALL {
+            for kind in FxKind::KERNELS {
                 let ns = by_width(match kind {
                     FxKind::EqBand => [90, 95],
                     FxKind::HpLp => [55, 80],
@@ -73,6 +73,8 @@ impl CostModel {
                     FxKind::ToneSaturation => [165, 260],
                     FxKind::Reverb => [250, 280],
                     FxKind::Delay => [65, 75],
+                    // Plug-ins run in worker processes; v1 does not cost them.
+                    FxKind::Plugin => [0, 0],
                 });
                 ops.insert(Op::Fx(kind, width), FIXED_NS + frames * ns);
             }
@@ -376,7 +378,7 @@ mod tests {
         for width in Width::ALL {
             ops.insert(Op::Strip(width), 123);
             ops.insert(Op::Source(width), 456);
-            for kind in FxKind::ALL {
+            for kind in FxKind::KERNELS {
                 ops.insert(Op::Fx(kind, width), u64::from(u16::from(kind)) * 789);
             }
         }

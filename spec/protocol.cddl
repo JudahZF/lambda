@@ -349,7 +349,8 @@ object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
 
 rate          = 48000 / 96000                 ; Hz
 width         = 1 / 2                         ; mono, stereo
-fx-kind       = 1..11                         ; new kind needs a new major protocol version
+fx-kind       = 1..12                         ; 12: Plugin, a hosted VST3 plug-in;
+                                              ; new kind needs a new major protocol version
 param-id      = u16                           ; catalogue parameter ID
 insert-count  = 4 / 8
 bus-profile   = 32 / 64 / 128 / 256           ; mono input connections
@@ -439,8 +440,33 @@ fx = {
   0 => fx-id,
   1 => fx-kind,
   2 => width,
-  3 => param-values,
+  3 => param-values,                          ; empty for a plug-in
   4 => bool,                                  ; bypass
+  ? 5 => plugin-fx,                           ; present exactly when fx-kind is 12
+}
+
+plugin-platform = &( native: 0, windows: 1 )  ; windows: hosted under Wine
+
+plugin-ref = {
+  0 => tstr .size (1..64),                    ; VST3 class ID, as the scanner gives it
+  1 => tstr,                                  ; name, not empty
+  2 => tstr,                                  ; vendor
+  3 => tstr,                                  ; version
+  4 => plugin-platform,
+}
+
+plugin-param-id = u32                         ; VST3 ParamID
+
+; Normalized values, 0..1, by plugin-param-id in ascending order. Any ID is
+; valid: the plug-in owns its parameter list. Written as uint for the
+; reason given at param-values.
+plugin-values = { * uint => f32 }
+
+plugin-fx = {
+  0 => plugin-ref,
+  1 => bstr .size (0..262144),                ; state blob, at most MAX_PLUGIN_STATE_BYTES
+  2 => plugin-values,
+  3 => 0..65536,                              ; latency reserve, frames
 }
 
 cue-source = [0]                              ; Silent
@@ -524,6 +550,7 @@ param-ref = [0, channel-id, channel-param]
           / [4, fx-id]                           ; FxBypass
           / [5, strip-ref]                       ; Solo
           / [6]                                  ; CueLevel
+          / [7, fx-id, plugin-param-id]          ; Plugin: normalized value, 0..1
 
 param-value = [0, f32]                        ; Number
             / [1, bool]                       ; Switch
@@ -617,6 +644,8 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [30, aes67-send]                       ; PutSend: add, or replace by ID
      / [31, stream-id]                        ; RemoveStream
      / [32, receive-delay]                    ; SetReceiveDelay
+     / [33, fx-id, bstr .size (0..262144)]    ; SetPluginState
+     / [34, fx-id, u32]                       ; SetLatencyReserve: frames, 0..65536
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -656,3 +685,8 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [29, stream-id, u8, u8]                 ; StreamChannels: stream, channels, max
             / [30, stream-id]                         ; SessionName: empty or repeated
             / [31, stream-id]                         ; DuplicateGroup
+            / [32, fx-id]                             ; PluginData: kind and plug-in data disagree
+            / [33, fx-id]                             ; PluginReference
+            / [34, fx-id, u32]                        ; PluginStateSize: bytes
+            / [35, fx-id, u32]                        ; LatencyReserve: frames
+            / [36, template-id, u8]                   ; TemplatePlugin: position

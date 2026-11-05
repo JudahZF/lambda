@@ -153,6 +153,9 @@ fn param_name(show: Option<&Show>, target: ParamRef) -> String {
         ParamRef::FxBypass(id) => format!("bypass of {}", name(ObjectRef::Fx(id))),
         ParamRef::Solo(strip) => format!("{} solo", name(strip.into())),
         ParamRef::CueLevel => "the cue level".to_owned(),
+        ParamRef::Plugin(id, param) => {
+            format!("parameter {} of {}", param.0, name(ObjectRef::Fx(id)))
+        }
     }
 }
 
@@ -309,6 +312,27 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
         ModelError::DuplicateGroup(id) => {
             format!("{} has the multicast group of another send", stream(*id))
         }
+        ModelError::PluginData(id) => {
+            format!("{} has plug-in data that does not match its kind", fx(*id))
+        }
+        ModelError::PluginReference(id) => {
+            format!("{} names no valid plug-in", fx(*id))
+        }
+        ModelError::PluginStateSize { fx: id, bytes } => {
+            format!("The state of {} has {bytes} bytes, too many", fx(*id))
+        }
+        ModelError::LatencyReserve { fx: id, frames } => format!(
+            "The latency reserve of {} is {frames} frames, too large",
+            fx(*id)
+        ),
+        ModelError::TemplatePlugin {
+            template: id,
+            position,
+        } => format!(
+            "{} insert {} holds a plug-in. Templates hold built-in effects only",
+            template(*id),
+            u16::from(*position) + 1
+        ),
     };
     capitalized(text)
 }

@@ -528,6 +528,8 @@ fn slot_table(
             ParamRef::FxBypass(id) => Target::Bypass(*fx.get(&id)?),
             ParamRef::Solo(solo) => Target::Solo(strip(solo)?),
             ParamRef::CueLevel => Target::CueLevel,
+            // The host sends plug-in values to the worker; no plan slot.
+            ParamRef::Plugin(..) => return None,
         })
     };
     let mut slots = HashMap::new();

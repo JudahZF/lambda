@@ -63,12 +63,15 @@ fn measure_table(
             samples,
         );
         ops.insert(Op::Source(width), send.max(sum));
-        for kind in FxKind::ALL {
+        for kind in FxKind::KERNELS {
             let Some(kernel) = KernelConfig::new(rate, width, block.frames()) else {
                 unreachable!("BlockFrames guarantees a valid KernelConfig");
             };
+            let Some(fx) = Fx::new(kind, &kernel) else {
+                unreachable!("every kind in FxKind::KERNELS has a kernel");
+            };
             let mut workload = FxWorkload {
-                fx: Fx::new(kind, &kernel),
+                fx,
                 width,
                 signal: signal(block),
                 audio: Audio::new(block),
@@ -486,7 +489,7 @@ mod tests {
         for width in Width::ALL {
             assert!(model.op_ns(Op::Strip(width)) > 0);
             assert!(model.op_ns(Op::Source(width)) > 0);
-            for kind in FxKind::ALL {
+            for kind in FxKind::KERNELS {
                 assert!(model.op_ns(Op::Fx(kind, width)) > 0);
             }
         }
@@ -498,7 +501,7 @@ mod tests {
         let stored: StoredOps = minicbor::decode(&bytes).unwrap();
         assert_eq!(
             stored.ops.len(),
-            Width::ALL.len() * (FxKind::ALL.len() + 2) + 1
+            Width::ALL.len() * (FxKind::KERNELS.len() + 2) + 1
         );
         assert_eq!(CostModel::decode(&bytes).unwrap(), model);
     }

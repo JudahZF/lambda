@@ -15,7 +15,8 @@ use lambda_model::{
     Aes67, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId,
     ChannelParam, ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertCount,
     InsertSlot, IoChannel, LoadError, MidiAction, ModelError, ObjectRef, OutputPatch, OutputSource,
-    PacketTime, ParamGroup, ParamId, ParamKind, ParamRef, ParamSet, ParamValue, Ramp, RecallScope,
+    MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES, PacketTime, ParamGroup, ParamId, ParamKind,
+    ParamRef, ParamSet, ParamValue, PluginParamId, PluginRef, Ramp, RecallScope,
     ReceiveDelay, SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo,
     SourceSide, StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
 };
@@ -406,6 +407,65 @@ fn validation_names_each_fault() {
             ModelError::NotFound(ObjectRef::Scene(SceneId(Uuid::from_u128(0x96)))),
         ),
     ];
+    cases.extend::<[(&str, Mutation, ModelError); 7]>([
+        (
+            "plug-in data on a catalogue kind",
+            Box::new(|s| s.fx[0].plugin = s.fx[4].plugin.clone()),
+            ModelError::PluginData(HPF),
+        ),
+        (
+            "plug-in without plug-in data",
+            Box::new(|s| s.fx[4].plugin = None),
+            ModelError::PluginData(PLUGIN),
+        ),
+        (
+            "plug-in without a class ID",
+            Box::new(|s| s.fx[4].plugin.as_mut().unwrap().plugin.class_id.clear()),
+            ModelError::PluginReference(PLUGIN),
+        ),
+        (
+            "plug-in state too large",
+            Box::new(|s| {
+                s.fx[4].plugin.as_mut().unwrap().state = vec![0; MAX_PLUGIN_STATE_BYTES + 1];
+            }),
+            ModelError::PluginStateSize {
+                fx: PLUGIN,
+                bytes: u32::try_from(MAX_PLUGIN_STATE_BYTES + 1).unwrap(),
+            },
+        ),
+        (
+            "latency reserve too large",
+            Box::new(|s| s.fx[4].plugin.as_mut().unwrap().reserve = MAX_LATENCY_RESERVE + 1),
+            ModelError::LatencyReserve {
+                fx: PLUGIN,
+                frames: MAX_LATENCY_RESERVE + 1,
+            },
+        ),
+        (
+            "plug-in value above 1",
+            Box::new(|s| {
+                let values = &mut s.fx[4].plugin.as_mut().unwrap().values.0;
+                values.insert(PluginParamId(7), 1.5);
+            }),
+            ModelError::OutOfRange {
+                target: ParamRef::Plugin(PLUGIN, PluginParamId(7)),
+                value: 1.5,
+            },
+        ),
+        (
+            "template holds a plug-in",
+            Box::new(|s| {
+                s.templates[0].inserts[1] = Some(TemplateFx {
+                    kind: FxKind::Plugin,
+                    params: lambda_model::ParamValues::default(),
+                });
+            }),
+            ModelError::TemplatePlugin {
+                template: VOCAL,
+                position: 1,
+            },
+        ),
+    ]);
     // A toggle or choice takes whole numbers only, if the catalogue has one.
     let whole = FxKind::ALL.into_iter().find_map(|kind| {
         let desc = kind
@@ -708,6 +768,65 @@ fn applying_changes_is_deterministic() {
 
 /// Removing an object removes every reference to it, so the show stays
 /// valid.
+/// Plug-in values are normalized and may use any VST3 ID; the plug-in
+/// edits apply only to plug-ins; removal purges plug-in values from scenes.
+#[test]
+fn plugin_values_and_edits_follow_the_model_rules() {
+    let mut show = example_show();
+    let new_id = ParamRef::Plugin(PLUGIN, PluginParamId(0xDEAD_BEEF));
+    show.apply_sets(&[ParamSet {
+        target: new_id,
+        value: ParamValue::Number(0.25),
+        ramp: None,
+    }])
+    .unwrap();
+    assert_eq!(show.param(&new_id).unwrap().0, ParamValue::Number(0.25));
+    assert!(show.strip_params(StripRef::Channel(KEYS)).contains(&new_id));
+    let refused = show.check_set(&ParamSet {
+        target: ParamRef::Plugin(HPF, PluginParamId(1)),
+        value: ParamValue::Number(0.5),
+        ramp: None,
+    });
+    assert_eq!(
+        refused,
+        Err(ModelError::NoSuchParam(ParamRef::Plugin(HPF, PluginParamId(1))))
+    );
+
+    show.apply(&[
+        Edit::SetPluginState {
+            fx: PLUGIN,
+            state: vec![9; 3],
+        },
+        Edit::SetLatencyReserve {
+            fx: PLUGIN,
+            frames: 128,
+        },
+    ])
+    .unwrap();
+    let plugin = show.fx(PLUGIN).unwrap().plugin.as_deref().unwrap();
+    assert_eq!((plugin.state.as_slice(), plugin.reserve), (&[9, 9, 9][..], 128));
+    assert_eq!(
+        show.apply(&[Edit::SetLatencyReserve { fx: HPF, frames: 1 }]),
+        Err(ModelError::PluginData(HPF))
+    );
+
+    let scene = &show.scenes[0];
+    assert!(scene
+        .values
+        .iter()
+        .any(|setting| setting.target == ParamRef::Plugin(PLUGIN, PluginParamId(7))));
+    show.apply(&[Edit::RemoveFx(PLUGIN)]).unwrap();
+    assert!(scene_targets(&show).all(|target| !matches!(target, ParamRef::Plugin(..))));
+    let instance = FxInstance::plugin(FxId::generate(), Width::Mono, PluginRef::default());
+    assert!(!instance.plugin.as_ref().unwrap().plugin.is_valid());
+}
+
+fn scene_targets(show: &Show) -> impl Iterator<Item = ParamRef> + '_ {
+    show.scenes
+        .iter()
+        .flat_map(|scene| scene.values.iter().map(|setting| setting.target))
+}
+
 #[test]
 fn removal_purges_references() {
     let mut show = example_show();
