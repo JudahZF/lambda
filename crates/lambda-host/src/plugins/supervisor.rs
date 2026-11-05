@@ -852,7 +852,11 @@ impl Supervisor {
             None => Ok(()),
         });
         match configured {
-            Ok(()) => Ok(session),
+            Ok(()) => {
+                // Activation may start more worker threads.
+                pin(session.process_id(), &self.config.cores);
+                Ok(session)
+            }
             Err(error) => {
                 let _ = self.processes.stop(session.process_id());
                 Err(error)
@@ -937,17 +941,28 @@ impl Supervisor {
     }
 }
 
-/// Pins a worker process to the plug-in cores. A failure leaves it on any
+/// Pins every thread of a worker process to the plug-in cores. Affinity is
+/// per thread, and the worker starts its audio thread before the control
+/// handshake ends, so pinning the process ID alone leaves that thread on
+/// every core, where the DSP helpers preempt it. Threads that a pinned
+/// thread starts later inherit the set. A failure leaves a thread on any
 /// core; admission already refused racks without cores.
 fn pin(process: u64, cores: &[usize]) {
-    let Some(pid) = i32::try_from(process)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    else {
+    let Some(set) = super::cpu_set(cores) else {
         return;
     };
-    if let Some(set) = super::cpu_set(cores) {
-        let _ = rustix::thread::sched_setaffinity(Some(pid), &set);
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{process}/task")) else {
+        return;
+    };
+    for task in tasks.flatten() {
+        if let Some(tid) = task
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::thread::sched_setaffinity(Some(tid), &set);
+        }
     }
 }
 
