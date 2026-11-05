@@ -475,11 +475,11 @@ impl EngineControl {
                 rate: candidate.rate,
                 ..self.plan_config
             };
-            let layout = Layout::new(candidate, plan, self.fx);
+            let mut layout = Layout::new(candidate, plan, self.fx);
             let costs = CostModel::free(plan.rate, plan.block);
             return cost::admit_layout(
                 candidate,
-                &layout,
+                &mut layout,
                 &costs,
                 self.policy,
                 self.aes67,
@@ -502,10 +502,10 @@ impl EngineControl {
                 ramp: None,
             }]);
         }
-        let layout = Layout::new(&dsp_show, self.plan_config, self.fx);
+        let mut layout = Layout::new(&dsp_show, self.plan_config, self.fx);
         let admission = match cost::admit_layout(
             candidate,
-            &layout,
+            &mut layout,
             &self.costs,
             self.policy,
             self.aes67,

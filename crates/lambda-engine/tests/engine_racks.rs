@@ -20,7 +20,7 @@ use lambda_dsp::{FxKind, SampleRate, Width};
 use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels};
 use lambda_engine::rack::fake::{FAKE_GAIN, FakeRack, FakeRacks, fake_catalog};
-use lambda_engine::rack::{Qualification, RackConfig, RackRules};
+use lambda_engine::rack::{MixedQualification, Qualification, RackConfig, RackRules};
 use lambda_engine::{FxKinds, StartError};
 use lambda_model::{
     Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertCount,
@@ -108,7 +108,8 @@ fn config(workers: u16, block: u16) -> OfflineConfig {
     }
 }
 
-/// Both platforms qualified at `block`, with no window floor.
+/// Both platforms and mixed racks qualified at `block`, with no window
+/// floor.
 fn rules(block: u16) -> RackRules {
     let block = BlockFrames::new(block).unwrap();
     RackRules {
@@ -119,6 +120,10 @@ fn rules(block: u16) -> RackRules {
                 floor: Duration::ZERO,
             })
             .to_vec(),
+        mixed: vec![MixedQualification {
+            block,
+            floor: Duration::ZERO,
+        }],
         max_workers: 16,
         cores: vec![2],
     }
@@ -412,10 +417,17 @@ fn refused_rack_shows_give_the_reason_and_the_plugins() {
     assert_eq!((reasons[0].needed, reasons[0].available), (32, 0));
     assert_eq!(reasons[0].objects.len(), 2);
 
-    // A mixed rack has two segments: one hop margin (100 µs) plus the floor.
+    // Mixed racks qualify on their own: both platforms alone are not enough.
+    let mut no_mixed = rules(BLOCK);
+    no_mixed.mixed.clear();
+    let reasons = refusal(&[NATIVE, windows], no_mixed, BLOCK);
+    assert_eq!(limits(&reasons), [Limit::PluginPlatform]);
+
+    // A mixed rack has two segments: one hop margin (100 µs) plus the
+    // mixed floor.
     let period = Duration::from_nanos(666_666);
     let mut slow = rules(BLOCK);
-    slow.qualified[1].floor = period.checked_sub(Duration::from_micros(99)).unwrap();
+    slow.mixed[0].floor = period.checked_sub(Duration::from_micros(99)).unwrap();
     let reasons = refusal(&[NATIVE, windows], slow, BLOCK);
     assert_eq!(limits(&reasons), [Limit::RackWindow]);
     assert_eq!(reasons[0].needed, 100_000 + 666_666 - 99_000);

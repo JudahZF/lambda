@@ -168,10 +168,10 @@ fn start_inner<H: WorkerHooks>(
         FxKind::Plugin,
         config.fx.contains(FxKind::Plugin) && config.racks.is_some(),
     );
-    let layout = Layout::new(&show, config.plan, config.fx);
+    let mut layout = Layout::new(&show, config.plan, config.fx);
     let admitted = cost::admit_layout(
         &show,
-        &layout,
+        &mut layout,
         &config.costs,
         config.policy,
         config.aes67,

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
+use std::time::Duration;
 
 use lambda_dsp::SampleRate;
 use lambda_protocol::{RackFault, RackState};
@@ -106,6 +107,8 @@ pub(super) struct Rack {
     /// The last reported latency, in frames.
     latency: u32,
     reserve: u32,
+    /// The least worker window of this plan ([`crate::rack::RackSpec::window`]).
+    window: Duration,
     /// The rack output that the lane reads, then the delayed wet signal.
     wet: Planar,
     /// The dry input, delayed to the declared latency.
@@ -139,6 +142,7 @@ impl Rack {
         frames: usize,
         channels: usize,
         reserve: u32,
+        window: Duration,
         lane: Option<Box<dyn RackLane>>,
         stats: Arc<RackStats>,
     ) -> Self {
@@ -158,6 +162,7 @@ impl Rack {
             published: false,
             latency: 0,
             reserve,
+            window,
             wet: Planar::new(channels, frames),
             dry: Planar::new(channels, frames),
             wet_delay: delays(reserve),
@@ -168,11 +173,16 @@ impl Rack {
     }
 
     /// Takes over the worker of `old`, the same rack in the plan before:
-    /// its lane, gate and counts. With `same_delays` (same reserve and
-    /// block) it also takes the delay lines and the fade, so audio
-    /// continues. No allocation.
+    /// its lane, gate and counts, and gives the lane this plan's window.
+    /// With `same_delays` (same reserve and block) it also takes the delay
+    /// lines and the fade, so audio continues. No allocation.
     pub(super) fn take_over(&mut self, old: &mut Self, same_delays: bool) {
         std::mem::swap(&mut self.lane, &mut old.lane);
+        if self.window != old.window
+            && let Some(lane) = &mut self.lane
+        {
+            lane.set_window(self.window);
+        }
         self.gate = old.gate;
         self.valid = old.valid;
         self.latency = old.latency;

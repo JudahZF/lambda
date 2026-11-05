@@ -835,6 +835,7 @@ impl Racks {
                             width,
                             rate: config.rate,
                             block: config.block,
+                            window: plan.window,
                             plugins: (plan.ids.iter())
                                 .filter_map(|fx| show.fx(*fx).ok().cloned())
                                 .collect(),
@@ -847,6 +848,7 @@ impl Racks {
                     config.block.frames(),
                     width.channels(),
                     plan.reserve,
+                    plan.window,
                     lane,
                     Arc::clone(&stats[n]),
                 ))

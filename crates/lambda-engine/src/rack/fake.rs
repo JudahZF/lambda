@@ -378,4 +378,7 @@ impl RackLane for FakeLane {
             .product();
         work.process(control.latency.load(Relaxed), gain);
     }
+
+    /// The fake worker runs inside the wake, so it has no deadline.
+    fn set_window(&mut self, _window: std::time::Duration) {}
 }
