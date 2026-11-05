@@ -42,15 +42,38 @@
         nixpkgs.lib.genAttrs (nixpkgs.lib.remove "aarch64-darwin" systems) (
           system: f (pkgsFor system)
         );
+      # Superposition pins the Wine build: the Wine bridge and licences in the prefix depend on it.
+      pinnedWine = system: superposition.inputs.nixpkgs.legacyPackages.${system}.wineWow64Packages.staging;
     in
     {
-      packages = forLinux (pkgs: rec {
-        lambda-engine = pkgs.callPackage ./nix/package.nix {
-          rustToolchain = pkgs.rust-bin.stable."1.95.0".default;
-        };
-        lambda-engine-tarball = pkgs.callPackage ./nix/tarball.nix { inherit lambda-engine; };
-        default = lambda-engine;
-      });
+      packages = forLinux (
+        pkgs:
+        let
+          x86 = pkgs.stdenv.hostPlatform.isx86_64;
+          # Superposition's worker, scanner and Wine bridge (product plan section 04).
+          plugin-helpers = pkgs.callPackage ./nix/plugin-helpers.nix {
+            rustToolchain = pkgs.rust-bin.stable."1.95.0".default.override {
+              targets = [ "x86_64-pc-windows-gnu" ];
+            };
+            wine = pinnedWine pkgs.stdenv.hostPlatform.system;
+            superposition = superposition.outPath;
+          };
+          lambda-engine = pkgs.callPackage ./nix/package.nix {
+            rustToolchain = pkgs.rust-bin.stable."1.95.0".default;
+            pluginHelpers = if x86 then plugin-helpers else null;
+          };
+        in
+        {
+          inherit lambda-engine;
+          lambda-engine-tarball = pkgs.callPackage ./nix/tarball.nix { inherit lambda-engine; };
+          default = lambda-engine;
+        }
+        // pkgs.lib.optionalAttrs x86 (
+          { inherit plugin-helpers; }
+          # The rack-test plug-ins, built from source.
+          // pkgs.lib.filterAttrs (_: pkgs.lib.isDerivation) (pkgs.callPackage ./nix/test-plugins.nix { })
+        )
+      );
 
       # The Lambda appliance: services.lambda-engine. See nix/nixos-module.nix.
       nixosModules.default = import ./nix/nixos-module.nix {
@@ -136,6 +159,47 @@
                 gst-plugins-good
               ]);
           });
+        }
+        // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          # The plug-in tests (lambda-host tests/plugins_jack.rs) and the best_path rack run:
+          # the pinned Wine, Xvfb, Superposition's helpers and the test plug-ins. Until
+          # Superposition `rack-lane` is pushed, add
+          # `--override-input superposition path:../superposition` (README "Build").
+          plugins =
+            let
+              packages = self.packages.x86_64-linux;
+              wine = pinnedWine "x86_64-linux";
+              native = pkgs.linkFarm "lambda-test-vst3" [
+                {
+                  name = "ZamComp.vst3";
+                  path = "${pkgs.zam-plugins}/lib/vst3/ZamComp.vst3";
+                }
+                {
+                  name = "LambdaTestFx.vst3";
+                  path = "${packages.lambda-test-fx}/lib/vst3/LambdaTestFx.vst3";
+                }
+              ];
+              windows = pkgs.linkFarm "lambda-test-windows-vst3" [
+                {
+                  name = "LambdaTestFx.vst3";
+                  path = "${packages.lambda-test-fx-windows}/lib/vst3/LambdaTestFx.vst3";
+                }
+                {
+                  name = "ZamComp.vst3";
+                  path = "${packages.zam-comp-windows}/lib/vst3/ZamComp.vst3";
+                }
+              ];
+            in
+            default.overrideAttrs (old: {
+              nativeBuildInputs = old.nativeBuildInputs ++ [
+                wine
+                pkgs.xorg-server
+              ];
+              SUPERPOSITION_WINE = "${wine}/bin/wine";
+              LAMBDA_PLUGIN_HELPERS = "${packages.plugin-helpers}/libexec/lambda";
+              LAMBDA_TEST_VST3 = "${native}";
+              LAMBDA_TEST_WINDOWS_VST3 = "${windows}";
+            });
         }
         // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
           # The Android check of lambda-client:

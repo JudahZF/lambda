@@ -73,6 +73,7 @@ use crate::clients::{ClientHandle, Hub, Inbound, Inbox};
 use crate::midi::{LEARN_CAPACITY, MidiError, MidiEvent, MidiInputs, RECONNECT_INTERVAL};
 use crate::osc::{OscError, OscServer};
 use crate::paths::{self, DataDir, Paths, PathsError, Settings};
+use crate::racks::PluginSide;
 use crate::redundancy::{Health, Redundancy};
 use crate::tunnel::clock::TunnelClock;
 use crate::tunnel::{TunnelConfig, TunnelControl, TunnelIo};
@@ -132,6 +133,10 @@ pub struct HostConfig {
     pub data: DataDir,
     /// When to measure the cost model.
     pub calibration: Calibration,
+    /// The plug-in helper directory (`plugins::helper_dir`, Linux). With it
+    /// the host starts the plug-in supervisor and runs racks; without it a
+    /// plug-in is a placeholder. Ignored on other systems.
+    pub plugins: Option<std::path::PathBuf>,
 }
 
 /// Where the cost model of the running engine comes from.
@@ -219,6 +224,8 @@ pub struct HostStatus {
     pub aes67: Option<Aes67Report>,
     /// The redundancy role and its state. None on a standalone engine.
     pub redundancy: Option<lambda_protocol::RedundancyReport>,
+    /// The plug-in racks and their counters, read at each check.
+    pub racks: Vec<lambda_protocol::RackReport>,
 }
 
 impl HostStatus {
@@ -242,10 +249,7 @@ impl HostStatus {
             midi: self.midi.report(),
             osc: self.osc.report(),
             aes67: self.aes67.clone(),
-            // TODO(plug-in supervisor): with racks, read
-            // `EngineControl::racks()` at each check (next to `unadmitted`)
-            // and report it here. Without the supervisor no rack runs.
-            racks: Vec::new(),
+            racks: self.racks.clone(),
             redundancy: self.redundancy.clone(),
         }
     }
@@ -307,6 +311,8 @@ pub struct Host {
     paths: Paths,
     settings: Settings,
     tunnel: Arc<Mutex<Option<Arc<Mutex<TunnelIo>>>>>,
+    #[cfg(target_os = "linux")]
+    plugins: Option<crate::plugins::Plugins>,
 }
 
 impl Host {
@@ -325,9 +331,14 @@ impl Host {
     /// read, calibration or the engine did not start, or a thread did not
     /// start.
     pub fn start(config: HostConfig) -> Result<Self, HostError> {
-        let HostConfig { data, calibration } = config;
+        let HostConfig {
+            data,
+            calibration,
+            plugins,
+        } = config;
         let paths = Paths::open(&data)?;
         let settings = Settings::load(&paths)?;
+        let plugins = PluginSide::start(plugins, &paths)?;
         let store = ShowStore::open(paths.shows())?;
         let show = store.load_running()?.unwrap_or_else(new_show);
         let tunnel = Arc::new(Mutex::new(None));
@@ -347,12 +358,17 @@ impl Host {
             settings: settings.clone(),
             store,
             calibration,
-            pool: settings.workers.unwrap_or_else(pool_size),
+            pool: settings
+                .workers
+                .unwrap_or_else(|| pool_size(plugins.cores().len())),
             last_live: None,
             tunnel: Arc::clone(&tunnel),
             send,
             aes67: None,
+            plugins,
         };
+        #[cfg(target_os = "linux")]
+        let plugins = context.plugins.handle();
         let clock = context.open_clock(&show);
         let session = Session::start(&mut context, show, clock, 0)?;
         let (hub, inbox) = Inbox::new();
@@ -401,7 +417,15 @@ impl Host {
             paths,
             settings,
             tunnel,
+            #[cfg(target_os = "linux")]
+            plugins,
         })
+    }
+
+    /// The plug-in supervisor, if [`HostConfig::plugins`] started one.
+    #[cfg(target_os = "linux")]
+    pub fn plugins(&self) -> Option<&crate::plugins::Plugins> {
+        self.plugins.as_ref()
     }
 
     /// Attaches an in-process client, for the desktop UI.
@@ -497,6 +521,8 @@ struct Context {
     /// Started by the first AES67 session; stopped when a session uses
     /// another clock.
     aes67: Aes67Slot,
+    /// The plug-in supervisor, if the host runs racks.
+    plugins: PluginSide,
 }
 
 impl Context {
@@ -761,19 +787,16 @@ impl Session {
             backends: context.backends(),
             store: Some(context.store.clone()),
             history: DEFAULT_HISTORY,
-            // TODO(plug-in supervisor): pass `Some(RackConfig)` here: the supervisor
-            // as the `RackHost` (scanner, quarantine, one worker per rack segment,
-            // replacement on the lane\'s second bank) and the `RackRules` from the
-            // P1 qualification table, the worker cap and the plug-in core set. Until
-            // then, plug-ins are placeholders (pass-through, settings kept).
-            racks: None,
+            racks: context.plugins.racks(),
         };
         let hooks = Hooks {
             workgroup: workgroup.clone(),
+            avoid: context.plugins.cores(),
         };
         let mut engine = lambda_engine::start(config, show, hooks)?;
         let helpers = engine.lead.priorities().to_vec();
-        let (lead, lead_priority) = spawn_lead(engine.lead, realtime, workgroup)?;
+        let (lead, lead_priority) =
+            spawn_lead(engine.lead, realtime, workgroup, context.plugins.cores())?;
         if let Some(running) = &mut clock
             && let Err(error) = running.start(engine.io)
         {
@@ -803,6 +826,7 @@ impl Session {
             osc: InputStatus::Off,
             aes67: None,
             redundancy: None,
+            racks: engine.control.racks(),
         };
         let mut session = Self {
             control: engine.control,
@@ -846,6 +870,7 @@ impl Session {
         self.follow_aes67(context);
         self.status.latency = self.control.latency();
         self.status.unadmitted = self.control.unadmitted().map(<[_]>::to_vec);
+        self.status.racks = self.control.racks();
         if self.lead.as_ref().is_none_or(JoinHandle::is_finished) {
             return Verdict::Fault;
         }
@@ -1470,11 +1495,13 @@ fn spawn_lead(
     lead: Lead,
     realtime: Option<RealTime>,
     workgroup: Option<Arc<Workgroup>>,
+    avoid: Arc<[usize]>,
 ) -> Result<(JoinHandle<()>, Priority), HostError> {
     let (priority_tx, priority_rx) = mpsc::sync_channel(1);
     let thread = thread::Builder::new()
         .name("lambda-lead".into())
         .spawn(move || {
+            audio::avoid_cores(&avoid);
             let promotion = exec::promote(realtime);
             let _membership = workgroup
                 .as_ref()
@@ -1546,7 +1573,8 @@ fn new_show() -> Show {
 
 /// The default pool size: one worker per core, less one for the I/O thread
 /// and the OS.
-fn pool_size() -> NonZeroU16 {
+/// The default pool size: the cores less one, less the `plugin` cores.
+fn pool_size(plugin: usize) -> NonZeroU16 {
     let cores = quanta_audio_io::performance_cores()
         .map(usize::from)
         .or_else(|| {
@@ -1555,7 +1583,7 @@ fn pool_size() -> NonZeroU16 {
                 .map(std::num::NonZeroUsize::get)
         })
         .unwrap_or(1);
-    u16::try_from(cores.saturating_sub(1))
+    u16::try_from(cores.saturating_sub(1).saturating_sub(plugin))
         .ok()
         .and_then(NonZeroU16::new)
         .unwrap_or(NonZeroU16::MIN)
@@ -1584,6 +1612,8 @@ mod tests {
             tunnel: Arc::new(Mutex::new(None)),
             send: Arc::new(AtomicBool::new(false)),
             aes67: None,
+            plugins: PluginSide::start(None, &Paths::open(&DataDir::At(root.to_owned())).unwrap())
+                .unwrap(),
         }
     }
 
@@ -1628,6 +1658,7 @@ mod tests {
                 let config = HostConfig {
                     data: DataDir::At(root.clone()),
                     calibration: Calibration::Never,
+                    plugins: None,
                 };
                 let request = |host: &Host, request: Request| {
                     let client = host.attach();

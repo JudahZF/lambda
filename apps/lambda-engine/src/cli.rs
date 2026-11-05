@@ -15,6 +15,7 @@ Usage:
       [--midi-input NAME ...] [--tunnel-interface IPv4[/PREFIX] ...]
       [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off] [--aes67-priority1 N]
       [--role standalone|main|backup] [--group N] [--peer HOST[:PORT]]
+      [--plugin-cores LIST] [--plugin-workers N] [--qualify PLATFORM:BLOCK:FLOOR_US ...]
   lambda-engine pair [--data-dir D]
   lambda-engine pair-peer --code DDDDDD [--data-dir D]
   lambda-engine hand-over [--data-dir D]
@@ -42,6 +43,13 @@ the backup by itself. Pair each engine with the other once: lambda-engine pair o
 then lambda-engine pair-peer --code on the other, as that engine's user. hand-over,
 on the engine in control, asks the Tunnel master to switch the group to the other
 engine; it is refused while the other engine is not ready.
+Plug-ins (Linux): --plugin-cores (for example 6-11) are the cores for plug-in workers;
+the DSP threads keep off them, and racks are refused until they are set. --plugin-workers
+caps the worker processes of a show (16 by default). Each --qualify row qualifies native,
+windows or mixed racks at a block size with a window floor in microseconds; the rows
+replace the default table (P1 smoke values). serve prints the table in use. Install
+plug-ins from the console or over SSH, into ~/.vst3 of the engine's user or the Wine
+prefix in the data directory, then restart serve. These options are saved too.
 calibrate replaces the cost table for the configured device and format.
 render writes 32-bit float WAV at the show's rate. It keeps the input duration,
 including the engine's leading latency; it does not drain effect tails.
@@ -71,6 +79,9 @@ pub(crate) struct Serve {
     pub tunnel_interfaces: Vec<tunnel_types::Interface>,
     pub aes67: lambda_host::options::Aes67Options,
     pub role: lambda_host::options::RoleOptions,
+    pub plugin_cores: Option<Vec<usize>>,
+    pub plugin_workers: Option<u16>,
+    pub qualify: Vec<lambda_host::plugin_settings::QualifiedBlock>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -232,6 +243,25 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
                 let value = value.to_str().ok_or(format!("{flag} must be text"))?;
                 options.role.parse(flag, value)?;
             }
+            Some("--plugin-cores") => {
+                let text = value.to_str().ok_or("--plugin-cores must be text")?;
+                let cores = lambda_host::plugin_settings::parse_cores(text)?;
+                unique(&mut options.plugin_cores, cores, "--plugin-cores")?;
+            }
+            Some("--plugin-workers") => {
+                let count = value
+                    .to_str()
+                    .and_then(|text| text.parse::<u16>().ok())
+                    .filter(|count| *count > 0)
+                    .ok_or("--plugin-workers must be between 1 and 65535")?;
+                unique(&mut options.plugin_workers, count, "--plugin-workers")?;
+            }
+            Some("--qualify") => {
+                let text = value.to_str().ok_or("--qualify must be text")?;
+                options
+                    .qualify
+                    .push(lambda_host::plugin_settings::parse_row(text)?);
+            }
             Some("--name") => {
                 let name = value.into_string().map_err(|_| "--name must be text")?;
                 if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
@@ -284,6 +314,35 @@ mod tests {
             vec!["serve", "--budget", "101"],
             vec!["serve", "--workers", "1", "--workers", "2"],
             vec!["serve", "--budget", "60", "--budget", "70"],
+        ] {
+            assert!(arguments(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn plugin_options_parse_and_reject_invalid_values() {
+        let Command::Serve(options) = arguments(&[
+            "serve",
+            "--plugin-cores",
+            "6-7",
+            "--plugin-workers",
+            "4",
+            "--qualify",
+            "native:32:100",
+            "--qualify",
+            "mixed:128:367",
+        ])
+        .unwrap() else {
+            panic!("expected serve");
+        };
+        assert_eq!(options.plugin_cores, Some(vec![6, 7]));
+        assert_eq!(options.plugin_workers, Some(4));
+        assert_eq!(options.qualify.len(), 2);
+        for args in [
+            vec!["serve", "--plugin-cores", "x"],
+            vec!["serve", "--plugin-workers", "0"],
+            vec!["serve", "--qualify", "native:32"],
+            vec!["serve", "--plugin-cores", "1", "--plugin-cores", "2"],
         ] {
             assert!(arguments(&args).is_err(), "{args:?}");
         }

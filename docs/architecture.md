@@ -25,15 +25,20 @@ Other documents:
 | `lambda-protocol` | `lambda-model` | Control messages, their CBOR encoding, capabilities, admission results, revisions. No transport. The CDDL schema is `spec/protocol.cddl`. |
 | `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), plug-in racks (`rack`, the engine side only), scenes, show store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime, no worker processes. |
 | `lambda-client` | `lambda-model`, `lambda-protocol` | The remote engine link, with no audio: the TLS WebSocket + CBOR transport (`RemoteLink`), reconnect after link loss (`Connection`), pairing, DNS-SD browsing (`discover`, `Browser`), and token and pin storage behind `CredentialStore` (`FileStore` on the desktop). Its `wire` module is the wire format that the server shares. It must not depend on `lambda-host` or `lambda-engine`, and must build for `aarch64-linux-android` (section 2). |
-| `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `lambda-client` (`wire`, and a backup's link to its main), `quanta-audio-io`, Tunnel | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, the DNS-SD advertisement, data directory, the redundancy role. The async runtimes live here and in `lambda-client` only. |
+| `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `lambda-client` (`wire`, and a backup's link to its main), `quanta-audio-io`, Tunnel, Superposition (Linux: `sp-rack-lane`, `sp-shared-memory`, `sp-shared-memory-os`, `sp-supervisor`, `sp-protocol`, `sp-wine`) | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, the DNS-SD advertisement, data directory, the redundancy role, the plug-in supervisor (section 8.9). The async runtimes live here and in `lambda-client` only. |
 | `lambda-ui` | `lambda-model`, `lambda-protocol`, `lambda-dsp` | The egui operator UI. Talks to an engine through an `EngineLink` only. |
 | `apps/lambda` | `lambda-ui`, `lambda-client`, `lambda-host`, `lambda-model`, `lambda-protocol`, `tunnel-types`, `tunnel-device` | Desktop app (`lambda`): UI, host and server in one process, and remote engines through `lambda-client` (section 9). |
 | `apps/lambda-engine` | `lambda-host`, `lambda-engine`, `lambda-model`, `lambda-protocol`, `quanta-audio-io`, `tunnel-types` | Headless engine (package `lambda-engine-bin`, binary `lambda-engine`) (section 9). |
 | `tools/lambda-vectors` | `lambda-dsp` | Renders and checks the DSP reference vectors in `spec/vectors/`. |
 
-External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux) and
-Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`). Both are pinned git
-revisions on SSH remotes.
+External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
+Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`) and, on Linux,
+Superposition's plug-in crates (section 8.9). All are pinned git revisions
+on SSH remotes. Superposition is pinned at `416270f` (its `rack-lane`
+branch), which is not on the remote yet: until it is, build with the local
+override in the README ("Build and test"). The Nix package and the
+`plugins` dev shell need `--override-input superposition
+path:../superposition` for the same reason.
 
 ## 2. Build
 
@@ -210,8 +215,16 @@ code.
 - The host supplies each rack's lane (bank pair and wake) through
   `RackHost::open`, and receives plug-in values (`set_value`, also each
   ramp step), states (`set_state`) and state saves (`save_state`) on the
-  control thread. A rack carries over a recompile (same strip, width and
-  plug-in IDs) with its lane and counters. A dropped lane ends the rack.
+  control thread. Values are not per-block events. A rack carries over a
+  recompile (same strip, width and plug-in IDs) with its lane and counters;
+  the lane gets the new plan's window (`RackLane::set_window`, at plan
+  install). A dropped lane ends the rack.
+- **Window.** `RackSpec::window` is the rack's least worker window, from
+  admission: one block period less the schedule bound up to the end of the
+  rack's layer, at the admitted worker count (`RackPlan::window`). A
+  request that the rack publishes is read no earlier than this time after
+  its publication, while the schedule holds. The host's lane sends it as
+  the read deadline (section 8.9).
 - **Latency.** A rack declares one block plus its reserve (the sum of its
   plug-ins' reserves). The compiler compensates it like other FX latency.
   The rack delays the wet output by the reserve minus the latency that the
@@ -238,8 +251,10 @@ code.
   budget, admission refuses (with the plug-ins as objects): a block over
   256 frames (`RackBlock`), more than 64 racks (`Racks`), more than 8
   plug-ins in a rack (`RackPlugins`), a platform that is not qualified at
-  the block size (`PluginPlatform`), a window below
-  (segments − 1) × hop margin + the measured floor (`RackWindow`), more
+  the block size (`PluginPlatform`; a mixed rack also needs a mixed-rack
+  entry, `RackRules::mixed`, whose floor replaces the platform floors), a
+  window below (segments − 1) × hop margin + the measured floor
+  (`RackWindow`), more
   worker processes than the cap (`PluginWorkers`; one per segment, a run of
   one platform), and racks with no plug-in core set (`PluginCores`). The
   window is one block period less the schedule bound up to the end of the
@@ -293,6 +308,12 @@ Tests never touch the user's audio server, MIDI devices or network:
   test alone advertises on network interfaces; run it only on a test network.
 - `lambda-vectors` tests compare the committed reference files with fresh
   renders. A kernel change must regenerate them.
+- The plug-in tests (`lambda-host` `plugins_jack`) run real workers on a
+  private JACK server, with the test plug-ins that the `plugins` dev shell
+  builds from source: ZamComp (zam-plugins), and Lambda Test FX
+  (`tools/test-plugins`), a pass-through that crashes, hangs or changes its
+  latency on command, each native and for Windows (mingw-w64). The child
+  test process scans only those folders.
 
 ## 8. Host
 
@@ -310,12 +331,15 @@ loop and its inputs. Both applications use it (section 9).
 | `lambda-ptp`, `lambda-aes67-sap` | `SCHED_FIFO` 81 if allowed; normal | With the AES67 clock: the Tunnel PTP driver, and SAP (section 8.5). |
 | `lambda-storage` | normal | Autosave writes. |
 | `lambda-calibrate` | at the helpers' level | Measures a cost table, then ends. |
+| `lambda-plugins` | normal | The plug-in supervisor (Linux, section 8.9): scans, starts and replaces worker processes, sends values and states. |
 | `lambda-midi`, `lambda-osc` | normal | The input workers. Each is a hub client. |
 | `lambda-websocket` | normal | The server's single-thread Tokio runtime (section 8.7). |
 
 The pool size defaults to the performance-core count less one on macOS
 (`hw.perflevel0.physicalcpu`, or `hw.physicalcpu` on Intel), and the available
-CPU count less one on Linux, at least one, counting the lead. If the macOS
+CPU count less one on Linux, at least one, counting the lead. The plug-in
+cores (section 8.9) are subtracted, and the lead and the helpers keep off
+them (`sched_setaffinity`, Linux). If the macOS
 query fails, it falls back to the available CPU count. The persisted
 `workers` setting overrides this default. Admission picks the fewest workers
 that fit, within the persisted `budget_percent` setting (70% by default).
@@ -441,8 +465,9 @@ the clock (`Running` or `Waiting` with the reason), the fault (none,
 the show does not run (empty: it runs), the MIDI and OSC input states
 (`Off`, `Running` or `Failed` with the reason), and, while the show clock is
 AES67, the AES67 state: PTP state, grandmaster, the streams that SAP
-announces, and the state of each show stream; and, on a main or a backup,
-the redundancy state (section 8.8). Values that change all the
+announces, and the state of each show stream; the plug-in racks with their
+state and counters (`HostReport::racks`, read at each check, section 8.9);
+and, on a main or a backup, the redundancy state (section 8.8). Values that change all the
 time go in telemetry, not in the report: the Tunnel counters, the PTP
 offset and the AES67 receive counters. `retry_ms` is the time
 left until the retry deadline when the host sends the report. A report
@@ -589,6 +614,9 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 | `peer-client/` | The token and certificate pin for the other engine of a protected group (section 8.8) | `lambda-engine pair-peer` |
 | `control-side` | The side of the protected group in control, `main` or `backup` (section 8.8) | host |
 | `tunnel/` | Tunnel device state and the `endpoints` ID file | Tunnel |
+| `plugins/settings` | Plug-in settings, CBOR, version 1: cores, worker cap, qualification table (section 8.9) | `PluginSettings`, `lambda-engine serve` |
+| `plugins/catalog.json`, `plugins/quarantine.json` | Superposition's scan catalogue and quarantine | plug-in supervisor |
+| `plugins/wine/` | The Wine prefix: Windows plug-ins and their licences (unless `SUPERPOSITION_WINE_PREFIX` names another) | Wine, installers |
 
 The settings hold the stable engine ID (made at first start), the engine
 name, the control port (default 5190), the MIDI input names and the Tunnel
@@ -798,6 +826,129 @@ user.
   unless the release takes more than `CLAIM_TIMEOUT`.
 - Parameter changes at a media time (D11): the two engines' outputs do not
   match, and the cut is hard.
+
+### 8.9 Plug-in supervisor
+
+The product plan's section 04 and phase P2. `lambda_host::plugins` (Linux)
+implements the engine's `RackHost` with Superposition's code. It does not
+copy it: the lane is `sp-rack-lane`, the banks and the clock are
+`sp-shared-memory-os`, the processes, the scanner, the quarantine and the
+worker control pipes are `sp-supervisor`, and Wine is `sp-wine`.
+`HostConfig::plugins` names the helper directory; without it, plug-ins
+are placeholders. `lambda-engine serve` and the desktop app on Linux use
+`plugins::helper_dir`: `LAMBDA_PLUGIN_HELPERS`, else `../libexec/lambda`
+beside the binary (the Nix package), else the binary's directory. The
+directory holds `sp-plugin-worker`, `sp-plugin-scanner`,
+`windows/sp-plugin-worker.exe`, `windows/sp-plugin-scanner.exe` and
+`wine-bridge/` (`nix/plugin-helpers.nix` builds them from the Superposition
+source, against the pinned Wine).
+
+**Threads.** `RackHost` runs on the control thread. `open` makes the first
+segment's bank pair and the lane (both mappings), touches every page of
+both banks that the real-time path uses, and hands the rack to the
+supervisor thread (`lambda-plugins`); it does not wait for a worker. Every
+other call is a command on a channel. Only `save_state` waits for an
+answer (5 s at most). The supervisor thread scans first, then serves
+commands and checks its racks every 2 ms. Bank creation and bank reset run
+only on the control and the supervisor threads, never on a DSP thread.
+
+**Scanning.** At start the supervisor scans the native VST3 folders
+(`VST3_PATH`, `~/.vst3`, `/usr/lib/vst3`, `/usr/local/lib/vst3`) and the Wine
+prefix's VST3 folder (and `SUPERPOSITION_WINDOWS_VST3_PATH`), one isolated
+scanner process per bundle, with the persistent quarantine (3 failures).
+Windows scans get a private Xvfb display (`SUPERPOSITION_XVFB` or `Xvfb` on
+`PATH`). The catalogue holds the classes with a main audio input and output
+of one or two channels. A bundle that does not load is a note
+(`Plugins::notes`, which `serve` prints). Plug-ins are installed on the
+appliance from the console or over SSH, then the service is restarted.
+There is no remote installer in v1.
+
+**Workers.** A rack's plug-ins split into segments, runs of one platform.
+Each segment has one worker process (native, or the Windows worker under
+the pinned Wine) and a bank pair. Workers start last to first; each is
+pointed at the next segment's bank (`Rechain`), so the host publishes to the
+first segment only. A worker is pinned to the plug-in cores. Its plug-ins
+are loaded with `RebuildRack`, then each state and value is restored. A
+rack whose plug-ins are not in the catalogue (yet) waits and is tried again
+every 2 s; the engine plays its fallback.
+
+**Lane mapping** (`plugins::lane`, the engine's `RackLane` over
+`sp_rack_lane::RackLane`; the lane's fader is not used, the engine keeps
+its own gate, dry delay and fades):
+
+| Engine call | Lane |
+| --- | --- |
+| `fresh_worker` | `begin_block` (advances the bank handoff), then true once for each worker that the supervisor installed, when the gate is open |
+| `publish(input, bypass)` | `publish(block, deadline, fill)`: the strip into the request slot, a bypass event (`BLOCK_EVENT_SLOT_BYPASS`) for each plug-in whose bypass changed (all of them for a new worker), the read deadline |
+| `read(output)` | `consume`: a completion is `Ready` with `worker_latency_samples`; a deadline miss is `Late`; a malformed completion, or a miss after the supervisor saw the worker exit, is `Fault` |
+| `wake` | the lane's futex wake |
+| `set_window` | the window for the deadline |
+
+The engine's trait needs `Sync` because `wake` runs on the thread that ends
+the strip's layer, and Superposition's lane is only `Send`. The lane sits in
+a `Mutex`: the `&mut self` calls use `Mutex::get_mut`, which does not lock,
+and `wake` uses `try_lock`, which never waits and always succeeds, because
+the engine never calls two methods of one lane at the same time. The
+allocation checker covers these calls (`plugins::lane` tests).
+
+**Deadline.** The read deadline is the publication tick plus the rack's
+window (`RackSpec::window`). The read in the same layer of block N + 1
+comes at the start of block N + 1 at the earliest, and the publication of
+block N comes at most at the admitted end of the rack's layer; so the
+window is a lower bound of the time to the read while the schedule holds
+(a late block start shortens it by its lateness). Segments of a mixed rack
+derive their own deadlines from it (`Hop`).
+
+**Replacement.** A miss or a fault closes the lane's gate, and the lane asks
+for a quiet bank. When it is quiet, the supervisor stops the first
+segment's worker, resets the other bank, starts a new worker there with the
+plug-ins' last states and values, links it to the next segment, counts it
+for `fresh_worker`, and hands the bank to the lane. When the lane has
+switched, the supervisor resets the old bank. A later segment whose link
+failed (`chain_link_failures`) is replaced the same way, and the segment
+before it is pointed at the new bank. A rack gets at most 5 replacements in
+60 s; after that it stays in its fallback until it is opened again. A
+failure of a one-plug-in segment counts against that plug-in in the
+quarantine (a crash if the process exited, else a hang).
+
+**Latency changes.** VST3 reads a plug-in's latency at activation. When a
+plug-in asks for a restart with `kLatencyChanged`, the supervisor
+re-activates that slot (`DeactivateSlot`, `ActivateSlot`), and the worker
+reports the new latency. The engine compares it with the reserve (section
+5.1): inside the reserve the rack keeps playing at the declared latency;
+the re-activation can click. Above it the rack plays its fallback.
+
+**Values and states.** `set_value` writes the value with `WriteParameter`.
+`set_state` decodes the show's state blob and restores it
+(`DeactivateSlot`, the state transfer, `ActivateSlot`). `save_state`
+captures both VST3 streams. The blob is CBOR `[1, component, controller]`.
+The supervisor keeps each plug-in's last state and values for a new worker.
+
+**Qualification table.** `plugins/settings` holds the plug-in cores, the
+worker cap (16 by default) and the table that `RackRules` comes from: rows
+of platform (native, Windows or mixed) × block size with a window floor.
+`lambda-engine serve` prints it. Refusals are admission reasons, so the
+host report gives them (`unadmitted`). The default table holds the P1
+smoke values (Ryzen 5 9600X, 96 kHz, 2-minute runs under load). They are
+smoke values: the 8-hour soaks replace them.
+
+| Platform | Qualified blocks (floor) | Not qualified |
+| --- | --- | --- |
+| native | 32 (100 µs), 64 (200 µs), 128 (267 µs) | 12; 24 (clean only at a whole block) |
+| Windows | 64 (200 µs), 128 (133 µs) | 12, 24; 32 (clean only at a whole block) |
+| mixed | 128 (367 µs: the clean 533 µs less one hop margin of 167 µs) | every other size |
+
+**Real-time risk.** In P1, a worker replacement after a miss stalled the
+driver thread for up to 32 ms. Superposition's soak already ran its
+supervision on another thread, so supervision on the driver thread was not
+the cause there. In Lambda no bank is made or reset on a DSP thread, and
+the lane's mappings are touched before a DSP thread uses them, so a DSP
+thread does not page-fault on a bank. A DSP thread can still wait on the
+process's memory-map lock if it faults on other memory while the
+supervisor maps memory or starts a process; that is not measured. The
+rack test replaces a worker twice while an output without a rack stays
+bit-identical (no lost engine block at 128 frames); the 8-hour P2 gate
+(`best_path --rack`) counts replacements and underruns at 32 frames.
 
 ## 9. Applications
 

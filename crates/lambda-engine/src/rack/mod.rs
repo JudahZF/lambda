@@ -123,7 +123,8 @@ pub enum Publish {
 /// section 04):
 ///
 /// - [`RackLane::publish`] is the lane's non-blocking publish: copy `input`
-///   into the request slot of the live bank, set the host read deadline,
+///   into the request slot of the live bank, set the host read deadline
+///   (the publication tick plus [`RackSpec::window`]),
 ///   publish the ticket, and put the bypass of each plug-in in the request
 ///   (`BLOCK_EVENT_SLOT_BYPASS` when it changes). Return [`Publish::Fault`]
 ///   when the gate refuses (for example a slot that is still pending).
@@ -157,6 +158,11 @@ pub trait RackLane: Send + Sync + 'static {
 
     /// Wakes the rack's workers for the request that was just published.
     fn wake(&self);
+
+    /// Sets the rack's least worker window ([`RackSpec::window`]) after a
+    /// recompile that keeps the rack. The engine calls it at plan install,
+    /// before the next `publish`.
+    fn set_window(&mut self, window: Duration);
 }
 
 /// One rack that the engine needs, as [`RackHost::open`] gets it.
@@ -170,6 +176,11 @@ pub struct RackSpec {
     pub rate: SampleRate,
     /// The block size.
     pub block: BlockFrames,
+    /// The least worker window that admission computed: one block period
+    /// less the schedule bound up to the end of the rack's layer. A request
+    /// that the rack publishes is read no earlier than this time after it,
+    /// while the schedule holds. The lane sends it as the read deadline.
+    pub window: Duration,
     /// The plug-in instances in signal order, with their plug-in data,
     /// state, values and bypass. Each has [`FxInstance::plugin`].
     pub plugins: Vec<FxInstance>,
@@ -222,12 +233,27 @@ pub struct Qualification {
     pub floor: Duration,
 }
 
+/// A block size at which mixed racks (more than one platform) qualified,
+/// with the measured window floor. For a mixed rack it replaces the floors
+/// of the platforms: admission needs `(segments − 1) × hop margin + floor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MixedQualification {
+    /// The block size.
+    pub block: BlockFrames,
+    /// The least window that passed, less one hop margin.
+    pub floor: Duration,
+}
+
 /// What the host qualified for racks: admission checks a show against it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RackRules {
     /// The qualified platforms and block sizes. A platform at a block size
     /// that is not here is refused.
     pub qualified: Vec<Qualification>,
+    /// The block sizes at which mixed racks qualified. A mixed rack at
+    /// another block size is refused, also when each of its platforms
+    /// qualified there.
+    pub mixed: Vec<MixedQualification>,
     /// The most worker processes (segments) for the whole show.
     pub max_workers: u16,
     /// The CPU cores for plug-in workers, apart from the DSP pool. The host
@@ -242,6 +268,15 @@ impl RackRules {
         self.qualified
             .iter()
             .find(|q| q.platform == platform && q.block == block)
+            .map(|q| q.floor)
+    }
+
+    /// The window floor of a mixed rack at `block`, or `None` if mixed
+    /// racks are not qualified there.
+    pub fn mixed_floor(&self, block: BlockFrames) -> Option<Duration> {
+        self.mixed
+            .iter()
+            .find(|q| q.block == block)
             .map(|q| q.floor)
     }
 }

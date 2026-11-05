@@ -1,5 +1,7 @@
 //! Admission: hard caps and the DSP budget.
 
+use std::time::Duration;
+
 use lambda_dsp::Width;
 use lambda_model::{
     BUS_INSERTS, BusProfile, ClockSource, InsertCount, ObjectRef, OutputSource, Show, channel_count,
@@ -7,7 +9,7 @@ use lambda_model::{
 use lambda_protocol::{DspLoad, Limit, Reason};
 
 use super::{BUS_PROFILES, CostModel, INSERT_COUNTS, Policy, TaskCost, WorkerChoice};
-use crate::plan::{Layout, PlanConfig, RackPlan};
+use crate::plan::{BlockFrames, Layout, PlanConfig, RackPlan};
 use crate::rack::{MAX_RACK_FRAMES, MAX_RACK_PLUGINS, MAX_RACKS, RackRules, hop_margin};
 
 /// An admitted plan: its worker count and schedule bound.
@@ -143,14 +145,20 @@ fn layer_costs(costs: &[Vec<TaskCost>], model: &CostModel) -> Vec<(u64, u64)> {
 /// plug-ins per rack, platform qualification, worker window, worker
 /// processes, plug-in cores. A rack's window is one block period less the
 /// schedule bound up to the end of its layer, at the admitted worker
-/// count; it is checked only when the DSP budget fits.
+/// count; it is checked only when the DSP budget fits. Admission stores
+/// it in the rack's plan ([`RackPlan::window`]): the lane's read deadline
+/// uses the same value.
+///
+/// A mixed rack (more than one platform) needs each of its platforms and
+/// [`RackRules::mixed`] at the block size; the mixed floor replaces the
+/// per-platform floors.
 ///
 /// # Errors
 ///
 /// All failing limits.
 pub(crate) fn admit_layout(
     show: &Show,
-    layout: &Layout,
+    layout: &mut Layout,
     model: &CostModel,
     policy: Policy,
     aes67: bool,
@@ -174,12 +182,12 @@ pub(crate) fn admit_layout(
 }
 
 fn check_racks(
-    layout: &Layout,
+    layout: &mut Layout,
     model: &CostModel,
     workers: Option<usize>,
     rules: &RackRules,
 ) -> Vec<Reason> {
-    let plan = layout.config();
+    let plan = *layout.config();
     let objects = |ids: &[lambda_model::FxId]| ids.iter().map(|id| ObjectRef::Fx(*id)).collect();
     let all: Vec<ObjectRef> = layout
         .racks
@@ -230,11 +238,8 @@ fn check_racks(
             })
             .collect()
     });
-    for rack in &layout.racks {
-        let floors: Option<Vec<_>> = (rack.platforms.iter())
-            .map(|platform| rules.floor(*platform, plan.block))
-            .collect();
-        let Some(floors) = floors else {
+    for rack in &mut layout.racks {
+        let Some(floor) = rack_floor(rack, rules, plan.block) else {
             reasons.push(Reason {
                 limit: Limit::PluginPlatform,
                 needed: u64::from(plan.block.get()),
@@ -246,12 +251,12 @@ fn check_racks(
         let Some(&end) = ends.get(rack.layer) else {
             continue;
         };
-        let floor = floors.into_iter().max().unwrap_or_default();
         let hops = u32::try_from(rack.segments() - 1).unwrap_or(u32::MAX);
         let needed = u64::try_from((hop * hops + floor).as_nanos()).unwrap_or(u64::MAX);
         let window = u64::try_from(period.as_nanos())
             .unwrap_or(u64::MAX)
             .saturating_sub(end);
+        rack.window = Duration::from_nanos(window);
         if window < needed {
             reasons.push(Reason {
                 limit: Limit::RackWindow,
@@ -279,6 +284,20 @@ fn check_racks(
         });
     }
     reasons
+}
+
+/// The window floor of `rack` at `block`: the largest floor of its
+/// platforms, or the mixed floor for a mixed rack. `None` if a platform, or
+/// mixed racks, are not qualified there.
+fn rack_floor(rack: &RackPlan, rules: &RackRules, block: BlockFrames) -> Option<Duration> {
+    let floors: Option<Vec<_>> = (rack.platforms.iter())
+        .map(|platform| rules.floor(*platform, block))
+        .collect();
+    let floors = floors?;
+    if rack.segments() > 1 {
+        return rules.mixed_floor(block);
+    }
+    Some(floors.into_iter().max().unwrap_or_default())
 }
 
 fn check_caps(

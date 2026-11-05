@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::Duration;
 
 use lambda_dsp::{FxKind, ParamId, Width};
 use lambda_model::{
@@ -97,6 +98,10 @@ pub(crate) struct RackPlan {
     pub(crate) reserve: u32,
     /// The layer of the strip's task.
     pub(crate) layer: usize,
+    /// The least worker window: one block period less the schedule bound
+    /// up to the end of `layer`. Admission sets it; until then it is one
+    /// block period.
+    pub(crate) window: Duration,
 }
 
 impl RackPlan {
@@ -381,6 +386,7 @@ fn strip_plans(
                     platforms: vec![plugin.plugin.platform],
                     reserve: plugin.reserve,
                     layer: 0,
+                    window: config.period(),
                 }),
             }
         }

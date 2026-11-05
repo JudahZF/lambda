@@ -1,0 +1,280 @@
+//! Plug-in hosting (Linux): VST3 plug-ins in Superposition's worker
+//! processes, native and Windows under Wine (product plan section 04;
+//! architecture section 5.1).
+//!
+//! [`PluginHost`] owns the supervisor thread ([`supervisor`]) and gives
+//! each engine session a [`Plugins`] handle, the engine's
+//! [`RackHost`]. Each rack gets a [`lane::Lane`] over Superposition's lane
+//! crate.
+//!
+//! - **Scanning**: at start, the supervisor scans the native VST3 folders
+//!   (`VST3_PATH`, `~/.vst3`, `/usr/lib/vst3`, `/usr/local/lib/vst3`) and the
+//!   Wine prefix's VST3 folder, each bundle in an isolated scanner process,
+//!   with the persistent quarantine. Windows scans get a private Xvfb
+//!   display. Install plug-ins on the appliance from the console or over
+//!   SSH, then restart the service.
+//! - **Workers**: one process per segment, pinned to the plug-in cores.
+//! - **Replacement**: on the lane's second bank, after a miss or a fault.
+//! - **Values and states**: `set_value`, `set_state` and `save_state` reach
+//!   the worker through its control pipes, on the supervisor thread.
+
+mod catalog;
+mod lane;
+mod state;
+mod supervisor;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use lambda_engine::plan::Planar;
+use lambda_engine::rack::{Publish, RackHost, RackLane, RackSpec, Read};
+use lambda_model::{FxId, PluginParamId, PluginRef};
+use lambda_protocol::PluginParam;
+use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
+
+pub use crate::plugin_settings::PluginSettings;
+pub use supervisor::{RESTART_LIMIT, RESTART_WINDOW, SupervisorConfig, helper_dir};
+
+use lane::{Lane, LaneShared};
+use supervisor::{Command, OpenRack, Shared, Supervisor, lock};
+
+/// How long `save_state` waits for the worker.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The plug-in side of a host: the supervisor thread. Dropping it stops
+/// every worker.
+pub struct PluginHost {
+    handle: Plugins,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PluginHost {
+    /// Starts the supervisor thread. It scans first; racks that open
+    /// meanwhile start when their plug-ins are found.
+    ///
+    /// # Errors
+    ///
+    /// The thread did not start.
+    pub fn start(config: SupervisorConfig) -> std::io::Result<Self> {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let generations = Arc::new(AtomicU64::new(1));
+        let (commands, receiver) = mpsc::channel();
+        let supervisor = Supervisor::new(config, Arc::clone(&shared), Arc::clone(&generations));
+        let thread = thread::Builder::new()
+            .name("lambda-plugins".into())
+            .spawn(move || supervisor.run(&receiver))?;
+        Ok(Self {
+            handle: Plugins {
+                commands,
+                shared,
+                generations,
+                next_rack: Arc::new(AtomicU64::new(1)),
+            },
+            thread: Some(thread),
+        })
+    }
+
+    /// The engine's rack host. Clones share this supervisor.
+    pub fn handle(&self) -> Plugins {
+        self.handle.clone()
+    }
+}
+
+impl Drop for PluginHost {
+    fn drop(&mut self) {
+        let _ = self.handle.commands.send(Command::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The engine's [`RackHost`]: a handle to the supervisor thread.
+#[derive(Clone)]
+pub struct Plugins {
+    commands: Sender<Command>,
+    shared: Arc<Mutex<Shared>>,
+    generations: Arc<AtomicU64>,
+    next_rack: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for Plugins {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Plugins").finish_non_exhaustive()
+    }
+}
+
+impl Plugins {
+    /// The supervisor's messages since `from` (an index into all of them).
+    pub fn notes(&self, from: usize) -> Vec<String> {
+        lock(&self.shared)
+            .notes
+            .iter()
+            .skip(from)
+            .cloned()
+            .collect()
+    }
+
+    /// True once the first scan ended.
+    pub fn scanned(&self) -> bool {
+        lock(&self.shared).scanned
+    }
+
+    /// Makes the first segment's bank pair and the lane that maps it.
+    fn open_lane(&self, spec: &RackSpec) -> std::io::Result<Lane> {
+        let id = self.next_rack.fetch_add(1, Ordering::Relaxed);
+        let generation = self.generations.fetch_add(2, Ordering::Relaxed);
+        let banks = [
+            SharedMemoryRegion::create(generation)?,
+            SharedMemoryRegion::create(generation + 1)?,
+        ];
+        let recovery = Arc::new(RackRecoverySignal::new());
+        let clock = MonotonicClock::new()?;
+        let lane = sp_rack_lane::RackLane::from_live_regions(
+            clock,
+            [
+                SharedMemoryRegion::open(banks[0].name())?,
+                SharedMemoryRegion::open(banks[1].name())?,
+            ],
+            0,
+            Arc::clone(&recovery),
+        )?;
+        let shared = Arc::new(LaneShared::default());
+        let lane = Lane::new(
+            lane,
+            Arc::clone(&shared),
+            clock,
+            spec.width.channels(),
+            spec.block.frames(),
+            spec.plugins.len(),
+            spec.window,
+            (id, self.commands.clone()),
+        );
+        let open = OpenRack {
+            id,
+            spec: spec.clone(),
+            banks,
+            recovery,
+            shared,
+        };
+        self.commands
+            .send(Command::Open(Box::new(open)))
+            .map_err(|_| std::io::Error::other("the plug-in supervisor stopped"))?;
+        Ok(lane)
+    }
+}
+
+impl RackHost for Plugins {
+    fn catalog(&mut self) -> Vec<PluginRef> {
+        let shared = lock(&self.shared);
+        shared
+            .entries
+            .iter()
+            .map(|entry| entry.plugin.clone())
+            .collect()
+    }
+
+    fn params(&mut self, plugin: &PluginRef) -> Option<Vec<PluginParam>> {
+        let shared = lock(&self.shared);
+        catalog::find(&shared.entries, plugin).map(|entry| entry.params.clone())
+    }
+
+    fn open(&mut self, rack: &RackSpec) -> Box<dyn RackLane> {
+        match self.open_lane(rack) {
+            Ok(lane) => Box::new(lane),
+            Err(error) => {
+                lock(&self.shared)
+                    .notes
+                    .push(format!("rack on {:?} did not open: {error}", rack.strip));
+                Box::new(NoLane)
+            }
+        }
+    }
+
+    fn set_value(&mut self, fx: FxId, param: PluginParamId, value: f32) {
+        let _ = self.commands.send(Command::Value(fx, param, value));
+    }
+
+    fn set_state(&mut self, fx: FxId, state: &[u8]) {
+        let _ = self.commands.send(Command::State(fx, state.to_vec()));
+    }
+
+    fn save_state(&mut self, fx: FxId) -> Option<Vec<u8>> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.commands.send(Command::Save(fx, reply)).ok()?;
+        answer.recv_timeout(SAVE_TIMEOUT).ok().flatten()
+    }
+}
+
+/// The lane of a rack whose banks could not be made: it never gets a
+/// worker, so the rack plays its fallback.
+struct NoLane;
+
+impl RackLane for NoLane {
+    fn read(&mut self, _output: &mut Planar) -> Read {
+        Read::Fault
+    }
+
+    fn publish(&mut self, _input: &Planar, _bypass: u8) -> Publish {
+        Publish::Fault
+    }
+
+    fn fresh_worker(&mut self) -> bool {
+        false
+    }
+
+    fn wake(&self) {}
+
+    fn set_window(&mut self, _window: Duration) {}
+}
+
+/// The CPU set of `cores`, or `None` if it has none that this system can
+/// name.
+fn cpu_set(cores: &[usize]) -> Option<rustix::thread::CpuSet> {
+    let mut set = rustix::thread::CpuSet::new();
+    let mut any = false;
+    for &core in cores
+        .iter()
+        .filter(|&&core| core < rustix::thread::CpuSet::MAX_CPU)
+    {
+        set.set(core);
+        any = true;
+    }
+    any.then_some(set)
+}
+
+/// Keeps the calling thread off the plug-in cores: a DSP thread runs on
+/// every core that it may use except those. Does nothing if that leaves no
+/// core.
+pub fn avoid_cores(cores: &[usize]) {
+    if cores.is_empty() {
+        return;
+    }
+    let Ok(current) = rustix::thread::sched_getaffinity(None) else {
+        return;
+    };
+    let allowed: Vec<usize> = (0..rustix::thread::CpuSet::MAX_CPU)
+        .filter(|core| current.is_set(*core) && !cores.contains(core))
+        .collect();
+    if let Some(set) = cpu_set(&allowed) {
+        let _ = rustix::thread::sched_setaffinity(None, &set);
+    }
+}
+
+/// The plug-in configuration of a host: where the helpers are, and the
+/// plug-in directory of the data directory.
+pub fn config(
+    helpers: PathBuf,
+    paths: &crate::Paths,
+    settings: &PluginSettings,
+) -> SupervisorConfig {
+    SupervisorConfig {
+        helpers,
+        dir: paths.plugins().to_owned(),
+        cores: settings.cores.clone(),
+    }
+}

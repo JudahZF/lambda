@@ -91,6 +91,7 @@ pub struct Paths {
     remote_clients: PathBuf,
     peer_client: PathBuf,
     tunnel: PathBuf,
+    plugins: PathBuf,
     settings: PathBuf,
 }
 
@@ -111,6 +112,7 @@ impl Paths {
             remote_clients: root.join("remote-clients"),
             peer_client: root.join("peer-client"),
             tunnel: root.join("tunnel"),
+            plugins: root.join("plugins"),
             settings: root.join("settings"),
             root,
         };
@@ -131,6 +133,7 @@ impl Paths {
             &paths.remote_clients,
             &paths.peer_client,
             &paths.tunnel,
+            &paths.plugins,
         ] {
             fs::create_dir_all(dir).map_err(|source| PathsError::Io {
                 path: dir.clone(),
@@ -196,6 +199,12 @@ impl Paths {
     /// The Tunnel state directory.
     pub fn tunnel(&self) -> &Path {
         &self.tunnel
+    }
+
+    /// The plug-in directory: the plug-in settings, the scan catalogue, the
+    /// quarantine and the Wine prefix (Linux).
+    pub fn plugins(&self) -> &Path {
+        &self.plugins
     }
 
     /// The settings file.
