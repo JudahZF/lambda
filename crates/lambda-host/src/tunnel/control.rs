@@ -92,12 +92,16 @@ impl TunnelControl {
 
     /// Every device of the system, in device order.
     pub fn devices(&self) -> Query<Vec<DeviceRecord>> {
-        query(&self.client, QueryKind::Devices, |bytes| cbor::decode(bytes))
+        query(&self.client, QueryKind::Devices, |bytes| {
+            cbor::decode(bytes)
+        })
     }
 
     /// Every declared endpoint of the system, in endpoint ID order.
     pub fn all_endpoints(&self) -> Query<Vec<EndpointRecord>> {
-        query(&self.client, QueryKind::Endpoints, |bytes| cbor::decode(bytes))
+        query(&self.client, QueryKind::Endpoints, |bytes| {
+            cbor::decode(bytes)
+        })
     }
 
     /// Every route of the system, in sink channel order.
@@ -108,7 +112,9 @@ impl TunnelControl {
     /// Every protected group, with the side that the master holds for it
     /// (Tunnel ROUTE-91), in group order.
     pub fn protection(&self) -> Query<Vec<ProtectRecord>> {
-        query(&self.client, QueryKind::Protection, |bytes| cbor::decode(bytes))
+        query(&self.client, QueryKind::Protection, |bytes| {
+            cbor::decode(bytes)
+        })
     }
 
     /// Replaces every protected group of the system (Tunnel ROUTE-86).
@@ -163,7 +169,6 @@ impl TunnelControl {
             },
         }])
     }
-
 }
 
 /// Sends a query through `client` and decodes its reply with `decode`. The

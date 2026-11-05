@@ -184,7 +184,11 @@ impl TunnelSwitches {
 
     /// Records `switch` as the last side seen. True if the side changed.
     fn seen(&mut self, switch: ProtectSwitch) -> bool {
-        match self.sides.iter_mut().find(|seen| seen.group == switch.group) {
+        match self
+            .sides
+            .iter_mut()
+            .find(|seen| seen.group == switch.group)
+        {
             Some(seen) if seen.side == switch.side => false,
             Some(seen) => {
                 seen.side = switch.side;
