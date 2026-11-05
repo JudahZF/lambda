@@ -8,8 +8,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use lambda_client::{
+    Connection, ConnectionState, FileStore, RECONNECT_MAX, RemoteError, RemoteLink,
+};
 use lambda_host::clients::{Hub, Inbound, Inbox};
-use lambda_host::remote::{RemoteError, RemoteLink};
 use lambda_host::server::{
     MAX_FRAME_BYTES, MAX_PAIRING_ATTEMPTS, PairingCode, Server, ServerConfig,
 };
@@ -129,7 +131,12 @@ impl Fixture {
 
     fn request_code(&self) -> PairingCode {
         assert!(matches!(
-            RemoteLink::connect(self.address(), None, "Test client", self.client_dir()),
+            RemoteLink::connect(
+                self.address(),
+                None,
+                "Test client",
+                &FileStore::new(self.client_dir())
+            ),
             Err(RemoteError::PairingRequired)
         ));
         self.server.recv_pairing_timeout(WAIT).unwrap().code
@@ -137,9 +144,13 @@ impl Fixture {
 
     fn pair(&self) -> RemoteLink {
         let code = self.request_code();
-        let link =
-            RemoteLink::connect(self.address(), Some(code), "Test client", self.client_dir())
-                .unwrap();
+        let link = RemoteLink::connect(
+            self.address(),
+            Some(code),
+            "Test client",
+            &FileStore::new(self.client_dir()),
+        )
+        .unwrap();
         assert_hello(&link, self.config.engine_id);
         link
     }
@@ -228,8 +239,13 @@ fn saved_token_reconnects_without_code() {
     let fixture = Fixture::new();
     drop(fixture.pair());
     while fixture.server.try_pairing().is_some() {}
-    let link =
-        RemoteLink::connect(fixture.address(), None, "Test client", fixture.client_dir()).unwrap();
+    let link = RemoteLink::connect(
+        fixture.address(),
+        None,
+        "Test client",
+        &FileStore::new(fixture.client_dir()),
+    )
+    .unwrap();
     assert_hello(&link, fixture.config.engine_id);
     assert!(
         fixture
@@ -244,7 +260,12 @@ fn saved_token_reconnects_without_code() {
 fn disabled_pairing_refuses_new_clients_without_a_prompt() {
     let fixture = Fixture::configured(false, false);
     assert!(matches!(
-        RemoteLink::connect(fixture.address(), None, "Test client", fixture.client_dir()),
+        RemoteLink::connect(
+            fixture.address(),
+            None,
+            "Test client",
+            &FileStore::new(fixture.client_dir())
+        ),
         Err(RemoteError::PairingLocked)
     ));
     assert!(fixture.server.try_pairing().is_none());
@@ -254,7 +275,7 @@ fn disabled_pairing_refuses_new_clients_without_a_prompt() {
             fixture.address(),
             Some("123456".parse().unwrap()),
             "Test client",
-            fixture.client_dir()
+            &FileStore::new(fixture.client_dir())
         ),
         Err(RemoteError::PairingLocked)
     ));
@@ -278,7 +299,7 @@ fn wrong_codes_lock_pairing_even_for_the_right_code() {
             fixture.address(),
             Some(wrong),
             "Test client",
-            fixture.client_dir(),
+            &FileStore::new(fixture.client_dir()),
         );
         if attempt < MAX_PAIRING_ATTEMPTS {
             assert!(matches!(result, Err(RemoteError::WrongPairingCode)));
@@ -291,7 +312,7 @@ fn wrong_codes_lock_pairing_even_for_the_right_code() {
             fixture.address(),
             Some(code),
             "Test client",
-            fixture.client_dir()
+            &FileStore::new(fixture.client_dir())
         ),
         Err(RemoteError::PairingLocked)
     ));
@@ -302,7 +323,7 @@ fn wrong_codes_lock_pairing_even_for_the_right_code() {
         fixture.address(),
         Some(fresh),
         "Test client",
-        fixture.client_dir(),
+        &FileStore::new(fixture.client_dir()),
     )
     .unwrap();
     assert_hello(&link, fixture.config.engine_id);
@@ -322,7 +343,7 @@ fn different_stored_fingerprint_refuses_server() {
             fixture.address(),
             Some("123456".parse().unwrap()),
             "Test client",
-            fixture.client_dir()
+            &FileStore::new(fixture.client_dir())
         ),
         Err(RemoteError::CertificateChanged)
     ));
@@ -563,7 +584,7 @@ fn paired_control_connects_when_pairing_wait_slots_are_full() {
             fixture.address(),
             None,
             "Paired client",
-            fixture.client_dir(),
+            &FileStore::new(fixture.client_dir()),
         )
         .unwrap();
         assert_hello(&link, fixture.config.engine_id);
@@ -681,12 +702,69 @@ fn a_nonreading_meter_client_is_detached_within_the_write_deadline() {
     });
 }
 
+/// Waits until `connection` reaches `state`.
+fn wait_for(connection: &Connection, state: ConnectionState, limit: Duration) {
+    let deadline = std::time::Instant::now() + limit;
+    while connection.state() != state {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "connection is {:?}, wanted {state:?}: {:?}",
+            connection.state(),
+            connection.failure()
+        );
+        thread::park_timeout(Duration::from_millis(5));
+    }
+}
+
+/// Says hello on `connection` and waits for the engine's hello.
+fn connection_hello(connection: &Connection, engine: EngineId) {
+    connection.send(hello()).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        if let Some(EngineMessage::Hello(hello)) = connection.try_recv() {
+            assert_eq!(hello.engine, engine);
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "no engine hello");
+        thread::park_timeout(Duration::from_millis(2));
+    }
+}
+
+/// A remote client must recover from an engine restart with no operator
+/// action: the connection opens again with its stored token and no new
+/// pairing code, and a new hello works.
+#[test]
+fn a_connection_opens_again_after_the_server_drops_the_link() {
+    let mut fixture = Fixture::new();
+    drop(fixture.pair());
+    let address = fixture.address();
+    let store = FileStore::new(fixture.client_dir());
+    let connection =
+        Connection::start(move || RemoteLink::connect(address, None, "Test client", &store));
+    wait_for(&connection, ConnectionState::Connected, WAIT);
+    connection_hello(&connection, fixture.config.engine_id);
+
+    fixture.server.stop().unwrap();
+    wait_for(&connection, ConnectionState::Connecting, WAIT);
+    let config = ServerConfig {
+        port: address.port(),
+        ..fixture.config.clone()
+    };
+    fixture.server = Server::start(fixture.hub.clone(), config).unwrap();
+    wait_for(
+        &connection,
+        ConnectionState::Connected,
+        WAIT + RECONNECT_MAX,
+    );
+    connection_hello(&connection, fixture.config.engine_id);
+}
+
 /// Discovery announces names and identity, but does not authenticate a client.
 #[test]
 #[ignore = "requires a multicast-capable network interface for DNS-SD"]
 fn discovery_resolves_the_advertised_engine_identity() {
     let fixture = Fixture::configured(true, true);
-    let engines = RemoteLink::discover(Duration::from_secs(3)).unwrap();
+    let engines = lambda_client::discover(Duration::from_secs(3)).unwrap();
     let engine = engines
         .iter()
         .find(|engine| engine.engine_id == fixture.config.engine_id)

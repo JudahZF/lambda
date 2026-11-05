@@ -1,6 +1,6 @@
 [package]
 name = "lambda"
-description = "Lambda desktop app: UI and engine in one process."
+description = "Lambda desktop app: UI and engine in one process, and remote engines through lambda-client."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,10 +10,10 @@ publish.workspace = true
 [dependencies]
 eframe.workspace = true
 lambda-ui.workspace = true
+lambda-client.workspace = true
 lambda-host.workspace = true
 lambda-model.workspace = true
 lambda-protocol.workspace = true
-sha2 = "0.11"
 tempfile = "3.27"
 tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "902e08eebc01c4f0cd8e4da14f4c000f2b8ba53b" }
 tunnel-device = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "902e08eebc01c4f0cd8e4da14f4c000f2b8ba53b" }

@@ -3,16 +3,13 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
+use lambda_client::{Browser, Connection, FileStore, RemoteError, RemoteLink, wire};
 use lambda_host::clients::Hub;
-use lambda_host::remote::{RemoteError, RemoteLink};
 use lambda_model::cbor;
 use lambda_ui::{Connector, EngineLink, FoundEngine, PairingCode, SavedEngine};
-use sha2::{Digest, Sha256};
 
 use crate::link::{LocalLink, RemoteUiLink};
 
@@ -27,7 +24,8 @@ struct Store {
 pub struct DesktopConnector {
     hub: Hub,
     store: Arc<Store>,
-    discovery: Discovery,
+    /// DNS-SD browsing. Unit tests run without it.
+    discovery: Option<Browser>,
 }
 
 impl DesktopConnector {
@@ -57,7 +55,11 @@ impl DesktopConnector {
         saved.dedup_by(|a, b| a.address == b.address);
         Ok(Self {
             hub,
-            discovery: Discovery::start(!cfg!(test))?,
+            discovery: if cfg!(test) {
+                None
+            } else {
+                Some(Browser::start()?)
+            },
             store: Arc::new(Store {
                 root: directory,
                 io: Mutex::new(()),
@@ -67,76 +69,20 @@ impl DesktopConnector {
     }
 }
 
-struct Discovery {
-    found: Arc<Mutex<Vec<FoundEngine>>>,
-    stop: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
-}
-
-impl Discovery {
-    fn start(enabled: bool) -> io::Result<Self> {
-        let found = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        if !enabled {
-            return Ok(Self {
-                found,
-                stop,
-                worker: None,
-            });
-        }
-        let results = Arc::clone(&found);
-        let stopped = Arc::clone(&stop);
-        let worker = thread::Builder::new()
-            .name("lambda-discovery".into())
-            .spawn(move || {
-                while !stopped.load(Ordering::Acquire) {
-                    if let Ok(engines) = RemoteLink::discover(Duration::from_secs(2)) {
-                        let engines = engines
-                            .into_iter()
-                            .filter_map(|engine| {
-                                engine.addresses.first().map(|address| FoundEngine {
-                                    name: engine.name.clone(),
-                                    address: address.to_string(),
-                                })
-                            })
-                            .collect();
-                        if let Ok(mut found) = results.lock() {
-                            *found = engines;
-                        }
-                    }
-                    for _ in 0..80 {
-                        if stopped.load(Ordering::Acquire) {
-                            return;
-                        }
-                        thread::park_timeout(Duration::from_millis(100));
-                    }
-                }
-            })?;
-        Ok(Self {
-            found,
-            stop,
-            worker: Some(worker),
-        })
-    }
-}
-
-impl Drop for Discovery {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
-            let _ = worker.join();
-        }
-    }
-}
-
 impl Connector for DesktopConnector {
     fn found(&mut self) -> Vec<FoundEngine> {
         self.discovery
-            .found
-            .try_lock()
-            .map(|found| found.clone())
+            .as_ref()
+            .map(Browser::found)
             .unwrap_or_default()
+            .into_iter()
+            .filter_map(|engine| {
+                engine.addresses.first().map(|address| FoundEngine {
+                    name: engine.name,
+                    address: address.to_string(),
+                })
+            })
+            .collect()
     }
 
     fn saved(&self) -> Vec<SavedEngine> {
@@ -152,7 +98,7 @@ impl Connector for DesktopConnector {
         let store = Arc::clone(&self.store);
         // The code is used once; reconnects use the stored token.
         let mut code = code;
-        Box::new(RemoteUiLink::start(move || {
+        Box::new(RemoteUiLink(Connection::start(move || {
             // Serialize credential changes with Forget, never on the UI thread.
             let _guard = store.io.lock().map_err(|_| RemoteError::InvalidStore)?;
             let directory = address_directory(&store.root, &address);
@@ -161,7 +107,12 @@ impl Connector for DesktopConnector {
                 .map(|code| code.to_string().parse())
                 .transpose()
                 .map_err(|_| RemoteError::WrongPairingCode)?;
-            let link = RemoteLink::connect(&address, code, "Lambda desktop", &directory)?;
+            let link = RemoteLink::connect(
+                &address,
+                code,
+                "Lambda desktop",
+                &FileStore::new(&directory),
+            )?;
             write_address(&directory, &address).map_err(|_| RemoteError::InvalidStore)?;
             if let Ok(mut saved) = store.saved.lock()
                 && !saved.iter().any(|saved| saved.address == address)
@@ -173,7 +124,7 @@ impl Connector for DesktopConnector {
                 saved.sort_unstable_by(|a, b| a.address.cmp(&b.address));
             }
             Ok(link)
-        }))
+        })))
     }
 
     fn local(&mut self) -> Box<dyn EngineLink> {
@@ -208,15 +159,9 @@ impl Connector for DesktopConnector {
     }
 }
 
+/// One directory per saved engine: the SHA-256 hex of the address as entered.
 fn address_directory(root: &Path, address: &str) -> PathBuf {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let hash = Sha256::digest(address.as_bytes());
-    let mut name = String::with_capacity(64);
-    for byte in hash {
-        name.push(char::from(HEX[usize::from(byte >> 4)]));
-        name.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    root.join(name)
+    root.join(wire::hex(&wire::fingerprint(address.as_bytes())))
 }
 
 fn write_address(directory: &Path, address: &str) -> io::Result<()> {

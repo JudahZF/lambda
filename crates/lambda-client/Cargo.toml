@@ -1,0 +1,29 @@
+[package]
+name = "lambda-client"
+description = "Remote Lambda engine link: TLS WebSocket + CBOR transport, pairing, DNS-SD and credential storage. No audio."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+lambda-model.workspace = true
+lambda-protocol.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+tokio = { version = "1.53.2", features = ["rt", "net", "sync", "time", "macros"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+sha2 = "0.11.0"
+# `mac` gives `CtOutput`, the constant-time digest comparison in `wire`.
+digest = { version = "0.11.3", features = ["mac"] }
+mdns-sd = { version = "0.21", default-features = false }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

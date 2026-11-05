@@ -8,6 +8,7 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+lambda-client.workspace = true
 lambda-dsp.workspace = true
 lambda-engine.workspace = true
 lambda-model.workspace = true
@@ -29,7 +30,6 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = "0.14.10"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
-sha2 = "0.11.0"
 getrandom = "0.4.3"
 midir = "0.11.0"
 rosc = "0.11.4"

@@ -3,10 +3,8 @@
 
 pub(crate) mod wire;
 
-use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -29,10 +27,9 @@ use tokio_tungstenite::tungstenite::{
 
 use crate::clients::Hub;
 
-/// Default TLS control port.
-pub const DEFAULT_PORT: u16 = 5190;
-/// Maximum payload of a WebSocket frame or assembled message (1 MiB).
-pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub use lambda_client::wire::{DEFAULT_PORT, MAX_FRAME_BYTES};
+pub use lambda_client::{InvalidPairingCode, PairingCode};
+
 /// A pairing code remains valid for five minutes.
 pub const PAIRING_LIFETIME: Duration = Duration::from_mins(5);
 /// Five failed codes lock pairing until a local operator reset.
@@ -44,60 +41,20 @@ const MAX_SESSIONS: usize = 64;
 const MAX_TOKENS: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Six ASCII decimal digits. Debug output hides the value.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct PairingCode([u8; 6]);
-
-impl PairingCode {
-    fn generate() -> Result<Self, ServerError> {
-        let mut digits = [0; 6];
-        for digit in &mut digits {
-            loop {
-                let mut random = [0];
-                getrandom::fill(&mut random)?;
-                if random[0] < 250 {
-                    *digit = b'0' + random[0] % 10;
-                    break;
-                }
+/// A random code for one pairing window.
+fn generate_code() -> Result<PairingCode, ServerError> {
+    let mut digits = [0; 6];
+    for digit in &mut digits {
+        loop {
+            let mut random = [0];
+            getrandom::fill(&mut random)?;
+            if random[0] < 250 {
+                *digit = b'0' + random[0] % 10;
+                break;
             }
         }
-        Ok(Self(digits))
     }
-}
-
-impl fmt::Debug for PairingCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("PairingCode(..)")
-    }
-}
-
-impl fmt::Display for PairingCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for digit in self.0 {
-            write!(f, "{}", char::from(digit))?;
-        }
-        Ok(())
-    }
-}
-
-/// A pairing code must contain exactly six decimal digits.
-#[derive(Debug, Clone, Copy, thiserror::Error)]
-#[error("a pairing code must contain six decimal digits")]
-pub struct InvalidPairingCode;
-
-impl FromStr for PairingCode {
-    type Err = InvalidPairingCode;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let digits: [u8; 6] = value
-            .as_bytes()
-            .try_into()
-            .map_err(|_| InvalidPairingCode)?;
-        if !digits.iter().all(u8::is_ascii_digit) {
-            return Err(InvalidPairingCode);
-        }
-        Ok(Self(digits))
-    }
+    PairingCode::try_from(digits).map_err(|_| ServerError::WorkerFailed)
 }
 
 /// A pairing request for the desktop UI or the headless terminal.
@@ -199,7 +156,7 @@ impl PairingState {
             .is_none_or(|challenge| challenge.expires <= now)
         {
             self.challenge = Some(Challenge {
-                code: PairingCode::generate()?,
+                code: generate_code()?,
                 expires: now + PAIRING_LIFETIME,
             });
         }
@@ -222,8 +179,8 @@ impl PairingState {
         }
         let correct = input.parse::<PairingCode>().is_ok_and(|code| {
             wire::constant_time_eq(
-                &wire::fingerprint(&code.0),
-                &wire::fingerprint(&challenge.code.0),
+                &wire::fingerprint(&code.digits()),
+                &wire::fingerprint(&challenge.code.digits()),
             )
         });
         if !correct {
