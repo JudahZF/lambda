@@ -278,3 +278,113 @@ fn prefault(bank: &SharedBank) {
     black_box(sum);
     black_box(bank.header.worker_latency_samples.load(Ordering::Relaxed));
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    use assert_no_alloc::assert_no_alloc;
+    use sp_protocol::SlotState;
+    use sp_shared_memory_os::{RackRecoverySignal, RackRecoveryState, SharedMemoryRegion};
+
+    use super::*;
+
+    const FRAMES: usize = 64;
+
+    /// A worker thread on bank `name`: copies each request's input to its
+    /// output, until `stop`.
+    fn echo(name: String, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut region = SharedMemoryRegion::open(&name).unwrap();
+            let clock = MonotonicClock::new().unwrap();
+            while !stop.load(Ordering::Acquire) {
+                for slot in &mut region.bank_mut().slots {
+                    if slot.metadata.state() != Ok(SlotState::Requested) {
+                        continue;
+                    }
+                    let Ok(ticket) = slot.claim_for_processing_at(1, clock.now_ticks()) else {
+                        continue;
+                    };
+                    slot.output_audio = slot.input_audio;
+                    slot.publish_completion_at(1, ticket, clock.now_ticks())
+                        .unwrap();
+                }
+                thread::yield_now();
+            }
+        })
+    }
+
+    /// Real-time rule (architecture section 4): `fresh_worker`, `publish`,
+    /// `wake` and `read` do not allocate, a worker's output comes back in the
+    /// next read, and a read with no completion is a miss that asks the
+    /// supervisor for a quiet bank.
+    #[test]
+    fn the_lane_reads_publishes_and_misses_without_allocating() {
+        let banks = [
+            SharedMemoryRegion::create(1).unwrap(),
+            SharedMemoryRegion::create(2).unwrap(),
+        ];
+        let recovery = Arc::new(RackRecoverySignal::new());
+        let clock = MonotonicClock::new().unwrap();
+        let inner = sp_rack_lane::RackLane::from_live_regions(
+            clock,
+            [
+                SharedMemoryRegion::open(banks[0].name()).unwrap(),
+                SharedMemoryRegion::open(banks[1].name()).unwrap(),
+            ],
+            0,
+            Arc::clone(&recovery),
+        )
+        .unwrap();
+        let shared = Arc::new(LaneShared::default());
+        let (commands, closed) = std::sync::mpsc::channel();
+        let mut lane = Lane::new(
+            inner,
+            Arc::clone(&shared),
+            clock,
+            1,
+            FRAMES,
+            1,
+            Duration::from_millis(50),
+            (7, commands),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = echo(banks[0].name().to_owned(), Arc::clone(&stop));
+        let mut input = Planar::new(1, FRAMES);
+        let mut output = Planar::new(1, FRAMES);
+
+        assert!(!assert_no_alloc(|| lane.fresh_worker()), "no worker yet");
+        shared.installed.store(1, Ordering::Release);
+        assert!(assert_no_alloc(|| lane.fresh_worker()));
+        for block in 0..4_u8 {
+            input.fill(f32::from(block) / 8.0);
+            assert_no_alloc(|| {
+                assert_eq!(lane.publish(&input, 0), Publish::Sent);
+                lane.wake();
+            });
+            thread::sleep(Duration::from_millis(5));
+            input.fill(0.0);
+            let read = assert_no_alloc(|| lane.read(&mut output));
+            assert_eq!(read, Read::Ready { latency: 0 });
+            assert!(
+                output
+                    .channel(0)
+                    .iter()
+                    .all(|&s| s == f32::from(block) / 8.0)
+            );
+        }
+
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        assert_no_alloc(|| {
+            assert_eq!(lane.publish(&input, 0), Publish::Sent);
+            assert_eq!(lane.read(&mut output), Read::Late);
+            assert!(!lane.fresh_worker());
+        });
+        assert_eq!(recovery.state(), RackRecoveryState::Quiescent);
+
+        drop(lane);
+        assert!(matches!(closed.try_recv(), Ok(Command::Close(7))));
+    }
+}
