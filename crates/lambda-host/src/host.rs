@@ -216,6 +216,8 @@ pub struct HostStatus {
     pub osc: InputStatus<OscError>,
     /// The AES67 state, while the show clock is AES67.
     pub aes67: Option<Aes67Report>,
+    /// The redundancy role and its state. None on a standalone engine.
+    pub redundancy: Option<lambda_protocol::RedundancyReport>,
 }
 
 impl HostStatus {
@@ -239,6 +241,7 @@ impl HostStatus {
             midi: self.midi.report(),
             osc: self.osc.report(),
             aes67: self.aes67.clone(),
+            redundancy: self.redundancy.clone(),
         }
     }
 }
@@ -770,6 +773,7 @@ impl Session {
             midi: InputStatus::Off,
             osc: InputStatus::Off,
             aes67: None,
+            redundancy: None,
         };
         let mut session = Self {
             control: engine.control,
@@ -2053,6 +2057,7 @@ mod tests {
             midi: InputReport::Off,
             osc: InputReport::Off,
             aes67: None,
+            redundancy: None,
         };
         let mut clients = Clients {
             inbox,
@@ -2136,6 +2141,7 @@ mod tests {
             midi: InputReport::Off,
             osc: InputReport::Off,
             aes67: None,
+            redundancy: None,
         };
         let mut clients = Clients {
             inbox,

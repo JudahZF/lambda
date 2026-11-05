@@ -154,6 +154,11 @@ pub enum Failure {
     /// A request contains a value this engine does not support.
     #[n(4)]
     Unsupported,
+    /// The engine is not in control: a backup on standby, or a main that
+    /// the backup replaced. It refuses requests that change the running
+    /// show. The host report's redundancy state tells which.
+    #[n(5)]
+    NotInControl,
 }
 
 /// The engine's response to a request. CDDL `response`.

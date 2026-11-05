@@ -107,6 +107,7 @@ impl FakeLink {
                 midi: InputReport::Running,
                 osc: InputReport::Off,
                 aes67: None,
+                redundancy: None,
             },
             fx: FxKind::ALL.to_vec(),
             local: false,

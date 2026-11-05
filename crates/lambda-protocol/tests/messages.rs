@@ -14,6 +14,7 @@ mod example;
 
 use lambda_model::cbor::{self, CborError};
 use std::net::Ipv4Addr;
+use std::num::NonZeroU16;
 
 use lambda_model::{
     BusProfile, Change, ChannelParam, ClockSource, Colour, DirectTap, Edit, FxKind, InsertCount,
@@ -26,10 +27,11 @@ use lambda_protocol::{
     Capabilities, Chunk, ClientHello, ClientMessage, ClientToken, ClockIdentity, ClockReport,
     Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure,
     FoundStream, FxReduction, FxSupport, HostFault, HostReport, InputReport, Limit, MeterFrame,
-    PROTOCOL_VERSION, ProtocolVersion, PtpState, Reason, RefClock, Refusal, RefusalReason,
-    Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest,
-    StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe,
-    Subscribed, Telemetry, Transaction, TunnelCounters,
+    NotReady, PROTOCOL_VERSION, ProtocolVersion, PtpState, Reason, RedundancyReport,
+    RedundancyState, RefClock, Refusal, RefusalReason, Rejected, Request, RequestId, Response,
+    Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StreamCounters,
+    StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed, Telemetry,
+    Transaction, TunnelCounters,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
@@ -287,6 +289,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             }),
         ),
         response(11, Response::Failed(Failure::ShowNotFound)),
+        response(12, Response::Failed(Failure::NotInControl)),
         EngineMessage::Delta(Delta {
             revision: Revision(45),
             change: Change::Edits(edits),
@@ -390,6 +393,21 @@ fn engine_messages() -> Vec<EngineMessage> {
                     },
                 ],
             }),
+            redundancy: Some(RedundancyReport {
+                group: NonZeroU16::new(7).unwrap(),
+                state: RedundancyState::Standby,
+                not_ready: vec![
+                    NotReady::Link("the main engine disconnected".into()),
+                    NotReady::Syncing,
+                    NotReady::Diverged("the DSP budget".into()),
+                    NotReady::Inventory,
+                    NotReady::Latency {
+                        main: 160,
+                        backup: 172,
+                    },
+                    NotReady::Inputs,
+                ],
+            }),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -402,6 +420,11 @@ fn engine_messages() -> Vec<EngineMessage> {
                 grandmaster: None,
                 found: vec![],
                 streams: vec![],
+            }),
+            redundancy: Some(RedundancyReport {
+                group: NonZeroU16::MAX,
+                state: RedundancyState::InControl,
+                not_ready: vec![],
             }),
         })),
         EngineMessage::Host(Box::new(HostReport {
@@ -416,6 +439,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             midi: InputReport::Off,
             osc: InputReport::Off,
             aes67: None,
+            redundancy: None,
         })),
         EngineMessage::Midi(MidiPattern {
             channel: MidiChannel::new(9).unwrap(),

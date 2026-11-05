@@ -6,8 +6,8 @@ use lambda_model::{
     ObjectRef, ParamRef, SceneId, SendParam, Show, SourceSide, StreamId, StripRef, TemplateId,
 };
 use lambda_protocol::{
-    ClockReport, Failure, HostFault, HostReport, InputReport, Limit, PtpState, Reason,
-    RefusalReason,
+    ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, PtpState, Reason,
+    RedundancyReport, RedundancyState, RefusalReason,
 };
 use uuid::Uuid;
 
@@ -382,6 +382,9 @@ impl NoticeText {
                     Failure::ChunkOrder => "The transfer is out of order.",
                     Failure::BadDocument => "The document is not a show this engine reads.",
                     Failure::Unsupported => "The request has a value this engine does not support.",
+                    Failure::NotInControl => {
+                        "This engine is not in control. Edit the engine whose audio plays."
+                    }
                 }
                 .to_owned(),
             ),
@@ -545,7 +548,62 @@ pub fn report_notices(
             });
         }
     }
+    if let Some(notice) = report.redundancy.as_ref().and_then(redundancy_notice) {
+        notices.push(notice);
+    }
     notices
+}
+
+/// The notice of an engine that is not in control, or of a backup after a
+/// takeover. A main in control has none.
+fn redundancy_notice(report: &RedundancyReport) -> Option<HostNotice> {
+    let (level, message) = match report.state {
+        RedundancyState::Main => return None,
+        RedundancyState::Retired => (
+            NoticeLevel::Fault,
+            "The backup engine took over. This engine sends no protected audio and \
+             accepts no edits until an operator adds it again."
+                .to_owned(),
+        ),
+        RedundancyState::Standby if report.not_ready.is_empty() => (
+            NoticeLevel::Warn,
+            "Backup on standby, ready. It accepts no edits; edit the main engine.".to_owned(),
+        ),
+        RedundancyState::Standby => {
+            let reasons: Vec<String> = report.not_ready.iter().map(not_ready_text).collect();
+            (
+                NoticeLevel::Warn,
+                format!(
+                    "Backup on standby, not ready: {}. It accepts no edits; edit the main engine.",
+                    reasons.join("; ")
+                ),
+            )
+        }
+        RedundancyState::InControl => (
+            NoticeLevel::Warn,
+            "The backup engine is in control after a takeover.".to_owned(),
+        ),
+    };
+    Some(HostNotice {
+        level,
+        title: "Redundancy",
+        message,
+        action: None,
+    })
+}
+
+/// Why a backup is not ready, in a few words.
+fn not_ready_text(reason: &NotReady) -> String {
+    match reason {
+        NotReady::Link(reason) => format!("no link to the main engine ({reason})"),
+        NotReady::Syncing => "it waits for the main's show".to_owned(),
+        NotReady::Diverged(reason) => format!("a change of the main did not apply ({reason})"),
+        NotReady::Inventory => "the engines run different FX or plug-ins".to_owned(),
+        NotReady::Latency { main, backup } => {
+            format!("its latency is {backup} samples, the main's {main}")
+        }
+        NotReady::Inputs => "its inputs are not valid".to_owned(),
+    }
 }
 
 /// Names as a list: `Vox`, `Vox and Bass`, `Vox, Bass and Keys`. After
