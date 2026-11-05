@@ -46,29 +46,23 @@ fn run(command: cli::Command) -> Result<()> {
                 opened.valid_for.as_secs()
             );
         }
-        cli::Command::PairMain(data, code) => {
+        cli::Command::PairPeer(data, code) => {
             let paths = Paths::open(&data)?;
             let settings = Settings::load(&paths)?;
             let code = code
                 .parse()
                 .map_err(|_| "the code must be the six digits that lambda-engine pair printed")?;
-            lambda_host::redundancy::pair_main(&paths, &settings, code)?;
+            lambda_host::redundancy::pair_peer(&paths, &settings, code)?;
             println!(
-                "Paired with the main engine. The backup uses the saved token from its next attempt."
+                "Paired with the other engine. This engine uses the saved token from its next attempt."
             );
         }
-        cli::Command::Rejoin(data) => {
-            let retired = Paths::open(&data)?.retired();
-            match std::fs::remove_file(&retired) {
-                Ok(()) => println!(
-                    "This main engine sends its protected flows again within a second. \
-                     Return the receivers with the Tunnel master (ProtectSelect main)."
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    println!("This engine is not a retired main.");
-                }
-                Err(error) => return Err(format!("{}: {error}", retired.display()).into()),
-            }
+        cli::Command::HandOver(data) => {
+            lambda_host::server::local::hand_over(&data.resolve()?)?;
+            println!(
+                "Asked the Tunnel master to switch the group to the other engine. \
+                 It takes control when it has every edit."
+            );
         }
         cli::Command::Calibrate(data) => calibrate(data)?,
         cli::Command::Devices => {
@@ -254,12 +248,10 @@ fn serve(options: cli::Serve) -> Result<()> {
 fn role_text(state: lambda_protocol::RedundancyState) -> &'static str {
     use lambda_protocol::RedundancyState;
     match state {
-        RedundancyState::Main => "main engine, in control",
-        RedundancyState::Retired => {
-            "the backup took over; this main sends no protected flows until lambda-engine rejoin"
+        RedundancyState::InControl => "in control; edits are accepted",
+        RedundancyState::Following => {
+            "following the other engine; edits are refused, protected flows only while ready"
         }
-        RedundancyState::Standby => "backup on standby, following the main; edits are refused",
-        RedundancyState::InControl => "backup in control after the Tunnel master's takeover",
     }
 }
 

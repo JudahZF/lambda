@@ -14,10 +14,10 @@ Usage:
       [--workers N] [--budget PERCENT]
       [--midi-input NAME ...] [--tunnel-interface IPv4[/PREFIX] ...]
       [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off] [--aes67-priority1 N]
-      [--role standalone|main|backup] [--group N] [--main HOST[:PORT]]
+      [--role standalone|main|backup] [--group N] [--peer HOST[:PORT]]
   lambda-engine pair [--data-dir D]
-  lambda-engine pair-main --code DDDDDD [--data-dir D]
-  lambda-engine rejoin [--data-dir D]
+  lambda-engine pair-peer --code DDDDDD [--data-dir D]
+  lambda-engine hand-over [--data-dir D]
   lambda-engine calibrate [--data-dir D]
   lambda-engine devices
   lambda-engine midi
@@ -35,12 +35,13 @@ Tunnel is off until interfaces are configured and the device is adopted.
 AES67 (Linux) needs --aes67-interface. By default the engine may be the PTP
 grandmaster at priority1 250 (any real grandmaster wins); --aes67-master off
 only follows. PTP binds UDP 319 and 320: give the binary CAP_NET_BIND_SERVICE.
-Redundancy (Tunnel only): give the main --role main --group N and the backup
---role backup --group N --main HOST[:PORT], with the same group. The backup follows the
-main and accepts edits only after the Tunnel master confirms a takeover. Pair the
-backup once: run lambda-engine pair on the main, then lambda-engine pair-main --code
-on the backup, as the backup engine's user. After a takeover the old main stays out
-until lambda-engine rejoin on its machine adds it again.
+Redundancy (Tunnel only): give one engine --role main and the other --role backup,
+each with the same --group N and --peer HOST[:PORT] of the other engine. The engine
+in control accepts edits; the other follows it. After a takeover the old main follows
+the backup by itself. Pair each engine with the other once: lambda-engine pair on one,
+then lambda-engine pair-peer --code on the other, as that engine's user. hand-over,
+on the engine in control, asks the Tunnel master to switch the group to the other
+engine; it is refused while the other engine is not ready.
 calibrate replaces the cost table for the configured device and format.
 render writes 32-bit float WAV at the show's rate. It keeps the input duration,
 including the engine's leading latency; it does not drain effect tails.
@@ -51,8 +52,8 @@ pub(crate) enum Command {
     Help,
     Serve(Serve),
     Pair(DataDir),
-    PairMain(DataDir, String),
-    Rejoin(DataDir),
+    PairPeer(DataDir, String),
+    HandOver(DataDir),
     Calibrate(DataDir),
     Devices,
     Midi,
@@ -97,8 +98,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         Some("serve") => parse_serve(args).map(Command::Serve),
         Some("calibrate") => parse_data_dir(args, "calibrate").map(Command::Calibrate),
         Some("pair") => parse_data_dir(args, "pair").map(Command::Pair),
-        Some("rejoin") => parse_data_dir(args, "rejoin").map(Command::Rejoin),
-        Some("pair-main") => {
+        Some("hand-over") => parse_data_dir(args, "hand-over").map(Command::HandOver),
+        Some("pair-peer") => {
             let (mut data, mut code) = (None, None);
             while let Some(flag) = args.pop_front() {
                 let value = value(&mut args, &flag)?;
@@ -110,15 +111,15 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
                     }
                     _ => {
                         return Err(format!(
-                            "unknown pair-main option {}",
+                            "unknown pair-peer option {}",
                             flag.to_string_lossy()
                         ));
                     }
                 }
             }
-            Ok(Command::PairMain(
+            Ok(Command::PairPeer(
                 data.map_or(DataDir::Default, DataDir::At),
-                code.ok_or("pair-main needs --code, from lambda-engine pair on the main")?,
+                code.ok_or("pair-peer needs --code, from lambda-engine pair on the other engine")?,
             ))
         }
         Some("devices") if args.is_empty() => Ok(Command::Devices),
@@ -227,7 +228,7 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
                 let value = value.to_str().ok_or(format!("{flag} must be text"))?;
                 options.aes67.parse(flag, value)?;
             }
-            Some(flag @ ("--role" | "--group" | "--main")) => {
+            Some(flag @ ("--role" | "--group" | "--peer")) => {
                 let value = value.to_str().ok_or(format!("{flag} must be text"))?;
                 options.role.parse(flag, value)?;
             }
@@ -398,45 +399,54 @@ mod tests {
     }
 
     #[test]
-    fn role_options_need_their_group_and_main() {
-        let Command::Serve(options) = arguments(&[
-            "serve",
-            "--role",
-            "backup",
-            "--group",
-            "7",
-            "--main",
-            "10.0.0.10:5190",
-        ])
-        .unwrap() else {
-            panic!("expected serve")
-        };
-        assert_eq!(
-            options.role.role().unwrap(),
-            Some(lambda_host::redundancy::Role::Backup {
-                group: NonZeroU16::new(7).unwrap(),
-                main: "10.0.0.10:5190".into(),
-            })
-        );
+    fn role_options_need_their_group_and_peer() {
+        for (side, flag) in [
+            (lambda_host::tunnel::protect::Side::Main, "main"),
+            (lambda_host::tunnel::protect::Side::Backup, "backup"),
+        ] {
+            let Command::Serve(options) = arguments(&[
+                "serve",
+                "--role",
+                flag,
+                "--group",
+                "7",
+                "--peer",
+                "10.0.0.10:5190",
+            ])
+            .unwrap() else {
+                panic!("expected serve")
+            };
+            assert_eq!(
+                options.role.role().unwrap(),
+                Some(lambda_host::redundancy::Role::Protected {
+                    group: NonZeroU16::new(7).unwrap(),
+                    side,
+                    peer: Some("10.0.0.10:5190".into()),
+                })
+            );
+        }
         for args in [
-            vec!["serve", "--role", "main"],
+            vec!["serve", "--role", "main", "--peer", "p"],
+            vec!["serve", "--role", "main", "--group", "7"],
             vec!["serve", "--role", "backup", "--group", "7"],
-            vec!["serve", "--role", "main", "--group", "7", "--main", "m"],
             vec!["serve", "--role", "standalone", "--group", "7"],
+            vec!["serve", "--role", "standalone", "--peer", "p"],
             vec!["serve", "--group", "7"],
-            vec!["serve", "--role", "main", "--group", "0"],
+            vec!["serve", "--role", "main", "--group", "0", "--peer", "p"],
             vec!["serve", "--role", "spare"],
-            vec!["pair-main"],
+            vec!["serve", "--main", "m"],
+            vec!["pair-peer"],
+            vec!["rejoin"],
         ] {
             assert!(arguments(&args).is_err(), "{args:?}");
         }
         assert_eq!(
-            arguments(&["pair-main", "--code", "123456"]).unwrap(),
-            Command::PairMain(DataDir::Default, "123456".into())
+            arguments(&["pair-peer", "--code", "123456"]).unwrap(),
+            Command::PairPeer(DataDir::Default, "123456".into())
         );
         assert_eq!(
-            arguments(&["rejoin"]).unwrap(),
-            Command::Rejoin(DataDir::Default)
+            arguments(&["hand-over"]).unwrap(),
+            Command::HandOver(DataDir::Default)
         );
     }
 }
