@@ -37,28 +37,36 @@ macro_rules! kernels {
         }
 
         impl FxKind {
-            /// The parameter descriptors of this kind.
+            /// The parameter descriptors of this kind. Empty for
+            /// [`FxKind::Plugin`]: a plug-in's parameters belong to the
+            /// instance.
             pub fn params(self) -> &'static [ParamDesc] {
                 match self {
-                    $(Self::$kind => <$ty as Kernel>::PARAMS),+
+                    $(Self::$kind => <$ty as Kernel>::PARAMS,)+
+                    Self::Plugin => &[],
                 }
             }
 
-            /// The latency of this kind at `rate`, in frames.
+            /// The kernel latency of this kind at `rate`, in frames. Zero
+            /// for [`FxKind::Plugin`]: the engine sets a rack's latency.
             pub fn latency(self, rate: SampleRate) -> u32 {
                 match self {
-                    $(Self::$kind => <$ty as Kernel>::latency(rate)),+
+                    $(Self::$kind => <$ty as Kernel>::latency(rate),)+
+                    Self::Plugin => 0,
                 }
             }
         }
 
         impl Fx {
-            /// Makes an instance of `kind` with default parameters. Allocates.
-            pub fn new(kind: FxKind, config: &KernelConfig) -> Self {
+            /// Makes an instance of `kind` with default parameters, or
+            /// `None` for a kind without a kernel ([`FxKind::has_kernel`]).
+            /// Allocates.
+            pub fn new(kind: FxKind, config: &KernelConfig) -> Option<Self> {
                 let state = match kind {
-                    $(FxKind::$kind => State::$kind(<$ty as Kernel>::new(config))),+
+                    $(FxKind::$kind => State::$kind(<$ty as Kernel>::new(config)),)+
+                    FxKind::Plugin => return None,
                 };
-                Self { config: *config, state }
+                Some(Self { config: *config, state })
             }
 
             /// The kind of this instance.
@@ -136,14 +144,16 @@ mod tests {
     /// The dispatch table maps every kind to the kernel of that kind.
     #[test]
     fn every_kind_creates_its_own_kernel() {
-        for kind in FxKind::ALL {
+        for kind in FxKind::KERNELS {
             for rate in SampleRate::ALL {
                 let config =
                     KernelConfig::new(rate, Width::Stereo, MAX_BLOCK_FRAMES).expect("valid config");
-                let fx = Fx::new(kind, &config);
+                let fx = Fx::new(kind, &config).expect("a kernel kind");
                 assert_eq!(fx.kind(), kind);
                 assert_eq!(fx.latency(), kind.latency(rate));
             }
         }
+        let config = KernelConfig::new(SampleRate::Hz48000, Width::Mono, 64).expect("valid");
+        assert!(Fx::new(FxKind::Plugin, &config).is_none());
     }
 }

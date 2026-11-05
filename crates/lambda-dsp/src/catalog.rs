@@ -3,6 +3,10 @@
 //! [`FxKind::params`] and [`FxKind::latency`] come from the kernel modules
 //! (see `fx/mod.rs`). This module owns the wire codes, names and the Qubit
 //! baseline.
+//!
+//! [`FxKind::Plugin`] has no kernel here: an engine hosts it (a VST3 rack).
+//! Its parameters belong to each instance, not to this catalogue, so its
+//! parameter list is empty and its kernel latency is zero.
 
 use std::fmt;
 
@@ -33,11 +37,31 @@ pub enum FxKind {
     Reverb = 10,
     /// Delay.
     Delay = 11,
+    /// A hosted VST3 plug-in. It has no kernel in this crate, no catalogue
+    /// parameters and no fixed latency: the engine runs it in a rack.
+    Plugin = 12,
 }
 
 impl FxKind {
     /// Every kind, in wire-code order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
+        Self::EqBand,
+        Self::HpLp,
+        Self::Eq4,
+        Self::Eq8,
+        Self::Compressor,
+        Self::Gate,
+        Self::Expander,
+        Self::DeEsser,
+        Self::ToneSaturation,
+        Self::Reverb,
+        Self::Delay,
+        Self::Plugin,
+    ];
+
+    /// Every kind with a kernel in this crate, in wire-code order: all
+    /// kinds but [`FxKind::Plugin`].
+    pub const KERNELS: [Self; 11] = [
         Self::EqBand,
         Self::HpLp,
         Self::Eq4,
@@ -65,13 +89,19 @@ impl FxKind {
             Self::ToneSaturation => "Tone + saturation",
             Self::Reverb => "Reverb",
             Self::Delay => "Delay",
+            Self::Plugin => "Plug-in",
         }
     }
 
+    /// True if this crate has a kernel for the kind.
+    pub const fn has_kernel(self) -> bool {
+        !matches!(self, Self::Plugin)
+    }
+
     /// True if the kind is in the Qubit FX baseline. Qubit does not run
-    /// reverb or delay.
+    /// reverb, delay or plug-ins.
     pub const fn in_qubit_baseline(self) -> bool {
-        !matches!(self, Self::Reverb | Self::Delay)
+        !matches!(self, Self::Reverb | Self::Delay | Self::Plugin)
     }
 }
 
@@ -115,6 +145,11 @@ mod tests {
 
     #[test]
     fn wire_codes_are_unique_and_round_trip() {
+        assert!(FxKind::KERNELS.iter().all(|kind| kind.has_kernel()));
+        assert_eq!(
+            FxKind::ALL.into_iter().filter(|kind| !kind.has_kernel()).collect::<Vec<_>>(),
+            [FxKind::Plugin]
+        );
         let codes: HashSet<u16> = FxKind::ALL.into_iter().map(u16::from).collect();
         assert_eq!(codes.len(), FxKind::ALL.len());
         for kind in FxKind::ALL {
@@ -124,18 +159,18 @@ mod tests {
     }
 
     #[test]
-    fn qubit_baseline_excludes_reverb_and_delay_only() {
+    fn qubit_baseline_excludes_reverb_delay_and_plugins_only() {
         let outside: Vec<FxKind> = FxKind::ALL
             .into_iter()
             .filter(|kind| !kind.in_qubit_baseline())
             .collect();
-        assert_eq!(outside, [FxKind::Reverb, FxKind::Delay]);
+        assert_eq!(outside, [FxKind::Reverb, FxKind::Delay, FxKind::Plugin]);
     }
 
     /// Every descriptor list (each FX kind and the base strip) is well formed.
     #[test]
     fn param_descriptors_are_valid() {
-        let lists = FxKind::ALL
+        let lists = FxKind::KERNELS
             .into_iter()
             .map(|kind| (kind.name(), kind.params()))
             .chain([("base", Base::PARAMS)]);
