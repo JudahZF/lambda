@@ -10,14 +10,18 @@ use lambda_model::{
     Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, MAX_STREAM_CHANNELS, OutputPatch,
     OutputSource, PacketTime, Show, SourceSide, StreamId, StripRef, Width, channel_count,
 };
+use lambda_protocol::PluginRequest;
 
 use crate::app::{Cx, Overlay, PairingAction, PairingRequest};
-use crate::edits::{NewBus, NewChannels, SendForm, add_bus, add_channels, create_fx, remove_strip};
+use crate::edits::{
+    NewBus, NewChannels, SendForm, add_bus, add_channels, create_fx, create_plugin, remove_strip,
+};
 use crate::screens::notice::{NoticeText, object_name};
 use crate::screens::patch::{
     active_backend, covers, io_label, offered_taps, packet_time_name, source_name, source_width,
     starts, tap_name,
 };
+use crate::screens::plugin::plugin_detail;
 use crate::screens::strip::width_name;
 use crate::theme::widgets::{
     action, list_row, modal, note, number, popover, popover_title, text, text_field, toggle,
@@ -69,6 +73,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             (Overlay::AddChannels(form), Some(show)) => channels_form(ui, cx, show, form),
             (Overlay::AddBus(form), Some(show)) => bus_form(ui, cx, show, form),
             (Overlay::FxPicker(slot), Some(show)) => fx_picker(ui, cx, show, *slot),
+            (Overlay::PluginBrowser(slot), Some(show)) => plugin_browser(ui, cx, show, *slot),
             (Overlay::AddSend(strip), Some(show)) => send_picker(ui, show, *strip),
             (Overlay::RemoveStrip(strip), Some(show)) => remove(ui, show, *strip),
             (Overlay::InputPicker(channel, side), Some(show)) => {
@@ -277,7 +282,7 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
     buttons(ui, "Add", cx.online, || Some(vec![add_bus(show, *form)]))
 }
 
-fn fx_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome {
+fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome {
     let strip = object_name(Some(show), &[], slot.strip.into());
     popover_title(ui, "Add FX", &format!("{strip}, insert {}", slot.index + 1));
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -295,6 +300,51 @@ fn fx_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome
         if list_row(ui, kind.name(), detail, false, cx.online).clicked() {
             outcome = create_fx(show, slot, kind)
                 .map_or(Outcome::Close, |edit| Outcome::Commit(vec![edit]));
+        }
+    }
+    if cx.mirror.runs_fx(FxKind::Plugin)
+        && list_row(ui, "Plug-in…", "VST3", false, cx.online).clicked()
+    {
+        // The browser asks for a fresh catalogue each time it opens.
+        cx.view.plugins.catalog = None;
+        outcome = Outcome::Next(Overlay::PluginBrowser(slot));
+    }
+    ui.add_space(space::S8);
+    if action(ui, "Cancel  Esc", true, false).clicked() {
+        outcome = Outcome::Close;
+    }
+    outcome
+}
+
+/// The engine's plug-in catalogue. A click creates a plug-in instance in
+/// `slot`, at the strip's width.
+fn plugin_browser(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome {
+    let strip = object_name(Some(show), &[], slot.strip.into());
+    popover_title(
+        ui,
+        "Add plug-in",
+        &format!("{strip}, insert {}", slot.index + 1),
+    );
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut outcome = Outcome::Open;
+    match cx.view.plugins.catalog.clone() {
+        None => {
+            cx.view
+                .plugins
+                .ask(PluginRequest::Catalog, &mut cx.commands);
+            text(ui, "Loading plug-ins…", Role::Body, Token::Dim);
+        }
+        Some(catalog) if catalog.is_empty() => {
+            note(ui, "This engine has no plug-ins.", Token::Dim);
+        }
+        Some(catalog) => {
+            for plugin in catalog {
+                let detail = plugin_detail(&plugin);
+                if list_row(ui, &plugin.name, &detail, false, cx.online).clicked() {
+                    outcome = create_plugin(show, slot, plugin)
+                        .map_or(Outcome::Close, |edit| Outcome::Commit(vec![edit]));
+                }
+            }
         }
     }
     ui.add_space(space::S8);

@@ -1200,3 +1200,91 @@ fn the_patch_screen_adds_edits_and_removes_sends() {
     ui.click_text("Confirm remove");
     assert!(fake.show().aes67.sends.is_empty());
 }
+
+/// The FX picker offers plug-ins when the engine runs them. The browser
+/// lists the engine's catalogue, and a click creates the plug-in at the
+/// strip's width.
+#[test]
+fn the_plugin_browser_lists_the_catalogue_and_creates_a_plugin() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    let slot = InsertSlot {
+        strip: StripRef::Channel(KEYS),
+        index: 2,
+    };
+    ui.app.view_mut().overlay = Some((Overlay::FxPicker(slot), Pos2::new(400.0, 200.0)));
+    assert!(contains(&ui.frames(2), "Plug-in…"));
+    ui.click_text("Plug-in…");
+    // The catalogue comes back from the engine.
+    let browser = ui.frames(3);
+    assert!(contains(&browser, "Glue Compressor"));
+    assert!(contains(&browser, "Old Windows Audio 1.0.4 · Windows"));
+    ui.click_text("Hall Reverb");
+    ui.frames(2);
+    let show = fake.show();
+    let id = show.channels[2].inserts[2].expect("a new plug-in in insert 3");
+    let fx = show.fx(id).unwrap();
+    assert_eq!(fx.width, lambda_model::Width::Stereo);
+    let data = fx.plugin.as_deref().unwrap();
+    assert_eq!(data.plugin, lambda_ui::fake::fake_plugins()[1].0);
+
+    // An engine that does not run plug-ins does not offer them.
+    let placeholders = FakeLink::new(demo_show());
+    placeholders.set_fx(&FxKind::KERNELS);
+    let mut ui = Harness::new(&placeholders);
+    ui.frames(4);
+    ui.app.view_mut().overlay = Some((Overlay::FxPicker(slot), Pos2::new(400.0, 200.0)));
+    assert!(!contains(&ui.frames(2), "Plug-in…"));
+}
+
+/// A plug-in insert shows the generic parameter page: the plug-in, its
+/// reserve and one slider per parameter that the engine lists, at the
+/// show's normalized value or the default. A slider sets the value.
+#[test]
+fn the_plugin_page_shows_the_parameters_and_sets_values() {
+    let mut show = demo_show();
+    let (plugin, _) = lambda_ui::fake::fake_plugins().remove(0);
+    let mut fx = lambda_model::FxInstance::plugin(
+        lambda_model::FxId::generate(),
+        lambda_model::Width::Mono,
+        plugin,
+    );
+    let data = fx.plugin.as_mut().unwrap();
+    data.values.0.insert(lambda_model::PluginParamId(2), 0.25);
+    data.reserve = 32;
+    let id = fx.id;
+    show.channels[1].inserts[1] = Some(id);
+    show.fx.push(fx);
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.app.view_mut().select(StripRef::Channel(VOX));
+    ui.app.view_mut().insert = Some(1);
+    ui.open(Screen::Strip);
+    let page = ui.frames(3);
+    for text in [
+        "Glue Compressor",
+        "Latency reserve: 32 frames",
+        "Threshold",
+        "Mix",
+        "Mode",
+        "0.25",
+        "0.50",
+    ] {
+        assert!(contains(&page, text), "{text}");
+    }
+    let label = find(&page, "Mix");
+    let track = Pos2::new(label.left() + 120.0, label.center().y + 14.0);
+    ui.modifiers = egui::Modifiers::COMMAND;
+    ui.click(track);
+    ui.frames(2);
+    let mix = |show: &Show| {
+        show.fx(id).unwrap().plugin.as_ref().unwrap().values.0[&lambda_model::PluginParamId(2)]
+    };
+    assert_eq!(
+        mix(&fake.show()).to_bits(),
+        1.0_f32.to_bits(),
+        "Command-click sets the default"
+    );
+}

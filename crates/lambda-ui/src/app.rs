@@ -12,7 +12,7 @@ use lambda_model::{
     BusId, ChannelId, DirectTap, Edit, FxId, InsertSlot, IoChannel, MidiPattern, OutputSource,
     ParamRef, ParamSet, ParamValue, SceneId, ShowId, SourceSide, StreamId, StripRef,
 };
-use lambda_protocol::{ClientToken, EngineKind, Request, ShowRequest};
+use lambda_protocol::{ClientToken, EngineKind, PluginRequest, Request, RequestId, ShowRequest};
 
 use crate::connect::Connector;
 use crate::edits::{NewBus, NewChannels, SendForm};
@@ -22,6 +22,7 @@ use crate::network::NetworkLink;
 use crate::screens;
 use crate::screens::connect::ConnectView;
 use crate::screens::network::NetworkView;
+use crate::screens::plugin::PluginView;
 use crate::screens::scenes::ScenesView;
 use crate::screens::setup::SetupView;
 use crate::session::Session;
@@ -85,6 +86,9 @@ pub enum Overlay {
     AddBus(NewBus),
     /// The FX picker for an empty insert position.
     FxPicker(InsertSlot),
+    /// The plug-in browser for an empty insert position: the engine's
+    /// plug-in catalogue.
+    PluginBrowser(InsertSlot),
     /// The bus picker for a new send from a strip.
     AddSend(StripRef),
     /// Confirms the removal of a strip.
@@ -161,6 +165,8 @@ pub struct View {
     /// The AES67 receive delay draft in microseconds, while it differs
     /// from the show.
     pub receive_delay: Option<u32>,
+    /// The plug-in catalogue and parameter lists.
+    pub plugins: PluginView,
 }
 
 impl Default for View {
@@ -178,6 +184,7 @@ impl Default for View {
             connect: ConnectView::default(),
             direct_tap: None,
             receive_delay: None,
+            plugins: PluginView::default(),
         }
     }
 }
@@ -203,6 +210,8 @@ pub enum Command {
     /// A show request. Its answer goes to the show library of the Setup
     /// screen.
     Show(ShowRequest),
+    /// A plug-in request. Its answer goes to [`View::plugins`].
+    Plugin(PluginRequest),
 }
 
 /// What a screen draws with.
@@ -417,7 +426,7 @@ impl LambdaApp {
     pub fn frame_with_host(&mut self, ui: &mut Ui, host: &HostState) -> Option<HostAction> {
         let now = ui.input(|input| input.time);
         self.session.pump(now);
-        self.take_show_answer();
+        self.take_answers();
         if !self.has_screen(self.view.screen) {
             self.view.screen = Screen::Mixer;
         }
@@ -535,15 +544,21 @@ impl LambdaApp {
         }
     }
 
-    /// Gives the show library the answer to its request, once it came or
-    /// was lost with the link.
-    fn take_show_answer(&mut self) {
-        let Some(id) = self.view.setup.library.waiting() else {
-            return;
-        };
-        let answer = self.session.take_answer(id);
-        if answer.is_some() || !self.session.mirror().pending().contains_key(&id) {
-            self.view.setup.library.answered(answer.as_ref());
+    /// Gives the show library and the plug-in view the answers to their
+    /// requests, once they came or were lost with the link.
+    fn take_answers(&mut self) {
+        if let Some(id) = self.view.setup.library.waiting() {
+            let answer = self.session.take_answer(id);
+            if answer.is_some() || !self.session.mirror().pending().contains_key(&id) {
+                self.view.setup.library.answered(answer.as_ref());
+            }
+        }
+        let waiting: Vec<RequestId> = self.view.plugins.waiting().collect();
+        for id in waiting {
+            let answer = self.session.take_answer(id);
+            if answer.is_some() || !self.session.mirror().pending().contains_key(&id) {
+                self.view.plugins.answered(id, answer.as_ref());
+            }
         }
     }
 
@@ -560,6 +575,10 @@ impl LambdaApp {
                         .request(Request::Show(request))
                         .inspect(|id| self.view.setup.library.sent(*id, &asked))
                 }
+                Command::Plugin(request) => self
+                    .session
+                    .request(Request::Plugin(request))
+                    .inspect(|id| self.view.plugins.sent(*id, request)),
             };
         }
     }

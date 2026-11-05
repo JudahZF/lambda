@@ -9,7 +9,7 @@ use lambda_model::{
     AES67_CHANNELS, Aes67Send, Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId,
     Edit, FxId, FxInstance, FxKind, InsertCount, InsertSlot, IoChannel, MidiAction, MidiBinding,
     MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup, PacketTime,
-    ParamRef, SceneId, Show, StreamId, StripRef, TemplateId, U7, Width, range,
+    ParamRef, PluginRef, SceneId, Show, StreamId, StripRef, TemplateId, U7, Width, range,
 };
 
 use crate::screens::strip::{Base, base_param};
@@ -140,6 +140,20 @@ pub fn create_fx(show: &Show, slot: InsertSlot, kind: FxKind) -> Result<Edit, Mo
     let width = show.strip(slot.strip)?.width();
     Ok(Edit::CreateFx {
         fx: FxInstance::new(FxId::generate(), kind, width),
+        slot,
+    })
+}
+
+/// The edit that creates an instance of `plugin` in the empty position
+/// `slot`, at the strip's width, with no state and no reserve.
+///
+/// # Errors
+///
+/// [`ModelError::NotFound`] if the strip does not exist.
+pub fn create_plugin(show: &Show, slot: InsertSlot, plugin: PluginRef) -> Result<Edit, ModelError> {
+    let width = show.strip(slot.strip)?.width();
+    Ok(Edit::CreateFx {
+        fx: FxInstance::plugin(FxId::generate(), width, plugin),
         slot,
     })
 }
