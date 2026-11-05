@@ -535,7 +535,16 @@ fn a_gap_or_a_reconnect_takes_a_new_snapshot() {
         main.close();
     }
     pair.settle();
-    assert!(!pair.backup().sends());
+    assert!(
+        pair.backup().sends(),
+        "a ready follower keeps the show of the last link: the main may be dead"
+    );
+    pair.backup().health.clock = false;
+    pair.poll();
+    assert!(!pair.backup().sends(), "any other reason withholds");
+    pair.backup().health.clock = true;
+    pair.poll();
+    assert!(!pair.backup().sends(), "until it is ready on a link again");
     pair.main().rename("While cut");
     pair.main().up = true;
     pair.settle();

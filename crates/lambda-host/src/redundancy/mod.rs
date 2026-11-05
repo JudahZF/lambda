@@ -129,6 +129,9 @@ pub struct Redundancy {
     /// The record on disk is current.
     saved: bool,
     not_ready: Vec<NotReady>,
+    /// Following: the engine was ready at its last pass with the link up,
+    /// so its show is that of the engine in control when the link went.
+    held: bool,
     /// The last status of the engine that follows this one.
     peer: Option<(ClientId, PeerStatus)>,
     /// The report at the last poll.
@@ -206,6 +209,7 @@ impl Redundancy {
             record,
             saved,
             not_ready: Vec::new(),
+            held: false,
             peer: None,
             published: None,
         };
@@ -289,7 +293,22 @@ impl Redundancy {
             State::Following(_) if self.side == Side::Backup && self.selected == Side::Backup => {
                 renders
             }
-            State::Following(_) => self.not_ready.is_empty(),
+            // A ready follower that loses its link keeps the show of the
+            // last link, and the engine in control may be dead. It sends on:
+            // receivers that are disarmed (a cycle change) or that missed
+            // the main's last slots can only cut to a backup that sends.
+            State::Following(_) => {
+                if self.not_ready.is_empty() {
+                    self.held = true;
+                } else if !self
+                    .not_ready
+                    .iter()
+                    .all(|reason| matches!(reason, NotReady::Link(_)))
+                {
+                    self.held = false;
+                }
+                self.not_ready.is_empty() || (self.held && renders)
+            }
         };
         self.send.store(send, Ordering::Release);
         let report = self.report();
@@ -339,6 +358,7 @@ impl Redundancy {
         };
         self.state = state;
         self.selected_at = None;
+        self.held = false;
         self.peer = None;
         self.saved = write_record(&self.record, control);
     }
