@@ -274,6 +274,19 @@ impl EngineControl {
         }
     }
 
+    /// Applies a change that another engine committed: a backup engine
+    /// follows its main this way (architecture section 8.8). Edits and a
+    /// show need admission here; a show replaces the running show as a
+    /// show load does. The change commits as a new revision of this engine
+    /// and goes to its own subscribers.
+    pub fn follow(&mut self, change: Change, now: Instant, out: &mut Vec<Outgoing>) -> Response {
+        match change {
+            Change::Edits(edits) => self.edits(edits, now, out, true),
+            Change::Sets(sets) => self.sets(sets, now, out),
+            Change::Show(show) => self.install_show(*show, now, out),
+        }
+    }
+
     /// Removes a client's subscriptions and upload.
     pub fn disconnect(&mut self, client: ClientId) {
         self.clients.remove(&client);
@@ -664,30 +677,10 @@ impl EngineControl {
                 |error| Response::Failed(error.failure()),
                 Response::ShowChunk,
             ),
-            ShowRequest::Load(id) => {
-                let candidate = match store.load(id) {
-                    Ok(show) => show,
-                    Err(error) => return Response::Failed(error.failure()),
-                };
-                if let Err(error) = candidate.validate() {
-                    return self.invalid(error);
-                }
-                let previous_capabilities = self.capabilities();
-                let added = added_objects(&self.show, &candidate);
-                // Show loads cancel all ramps. Do not carry their values to the loaded show.
-                let ramps = std::mem::take(&mut self.ramps);
-                if let Err(response) = self.compile(&candidate, &added, now) {
-                    self.ramps = ramps;
-                    return response;
-                }
-                self.recall_ends.clear();
-                self.show = candidate;
-                self.commit(Change::Show(Box::new(self.show.clone())), now, out);
-                if previous_capabilities != self.capabilities() {
-                    self.publish_capabilities(out);
-                }
-                Response::Committed(self.revision)
-            }
+            ShowRequest::Load(id) => match store.load(id) {
+                Ok(show) => self.install_show(show, now, out),
+                Err(error) => Response::Failed(error.failure()),
+            },
             ShowRequest::Upload(chunk) => {
                 let upload = match from {
                     Origin::Client(client) => &mut self.clients.entry(client).or_default().upload,
@@ -717,6 +710,29 @@ impl EngineControl {
                 }
             }
         }
+    }
+
+    /// Makes `candidate` the running show, as a show load does: it needs
+    /// admission and cancels every ramp.
+    fn install_show(&mut self, candidate: Show, now: Instant, out: &mut Vec<Outgoing>) -> Response {
+        if let Err(error) = candidate.validate() {
+            return self.invalid(error);
+        }
+        let previous_capabilities = self.capabilities();
+        let added = added_objects(&self.show, &candidate);
+        // Show loads cancel all ramps. Do not carry their values to the loaded show.
+        let ramps = std::mem::take(&mut self.ramps);
+        if let Err(response) = self.compile(&candidate, &added, now) {
+            self.ramps = ramps;
+            return response;
+        }
+        self.recall_ends.clear();
+        self.show = candidate;
+        self.commit(Change::Show(Box::new(self.show.clone())), now, out);
+        if previous_capabilities != self.capabilities() {
+            self.publish_capabilities(out);
+        }
+        Response::Committed(self.revision)
     }
 
     fn scene_request(
