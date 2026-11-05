@@ -50,6 +50,15 @@ nix develop -c cargo fmt --all --check
 Tests that need `jackd`, the ALSA sequencer or multicast are `#[ignore]`.
 Run them with `-- --include-ignored`. The README lists them.
 
+`lambda-client` must build for Android. On x86_64 Linux, the `android` dev
+shell adds the `aarch64-linux-android` Rust target and the NDK clang (API
+level 26) as C compiler and linker. The NDK is unfree, and the shell accepts
+the Android SDK licence for it:
+
+```sh
+nix develop .#android -c cargo check -p lambda-client --target aarch64-linux-android
+```
+
 The workspace forbids `unsafe` code. A crate that needs FFI (only
 `quanta-audio-io`) allows it in one module, and each `unsafe` block states
 why it is sound. Clippy runs with `all` and `pedantic` at warning level, and
