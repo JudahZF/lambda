@@ -4,7 +4,7 @@
 use minicbor::{Decode, Encode};
 
 use crate::edit::InsertSlot;
-use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, StripRef, TemplateId};
+use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, StreamId, StripRef, TemplateId};
 use crate::param::ParamRef;
 use crate::patch::IoChannel;
 use crate::strip::SourceSide;
@@ -231,4 +231,45 @@ pub enum ModelError {
         #[n(1)]
         target: ParamRef,
     },
+    /// An AES67 stream passes the last AES67 channel. For a receive, the
+    /// first input is past the last one.
+    #[error("{0:?} passes the last AES67 channel")]
+    #[n(27)]
+    StreamRange(#[n(0)] StreamId),
+    /// Two receives start at the same AES67 input, or two sends share an
+    /// AES67 output. Names the second stream.
+    #[error("{stream:?} overlaps {other:?}")]
+    #[n(28)]
+    StreamOverlap {
+        /// The second stream.
+        #[n(0)]
+        stream: StreamId,
+        /// The first stream.
+        #[n(1)]
+        other: StreamId,
+    },
+    /// A send has more channels than one packet holds at the show rate and
+    /// its packet time.
+    #[error("{stream:?} has {channels} channels, at most {max} fit in a packet")]
+    #[n(29)]
+    StreamChannels {
+        /// The send.
+        #[n(0)]
+        stream: StreamId,
+        /// Its channel count.
+        #[n(1)]
+        channels: u8,
+        /// The most channels.
+        #[n(2)]
+        max: u8,
+    },
+    /// An AES67 stream has an empty session name, or a send has the
+    /// session name of an earlier send.
+    #[error("{0:?} has an empty or repeated session name")]
+    #[n(30)]
+    SessionName(#[n(0)] StreamId),
+    /// A send has the multicast group of an earlier send.
+    #[error("{0:?} has the multicast group of another send")]
+    #[n(31)]
+    DuplicateGroup(#[n(0)] StreamId),
 }

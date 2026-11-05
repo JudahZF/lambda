@@ -84,6 +84,7 @@ fn serve(options: cli::Serve) -> Result<()> {
         || options.name.is_some()
         || !options.midi_inputs.is_empty()
         || !options.tunnel_interfaces.is_empty()
+        || !options.aes67.is_empty()
     {
         let paths = Paths::open(&options.data)?;
         let mut settings = Settings::load(&paths)?;
@@ -102,6 +103,7 @@ fn serve(options: cli::Serve) -> Result<()> {
                 b: options.tunnel_interfaces.get(1).copied(),
             });
         }
+        options.aes67.apply(&mut settings)?;
         settings.workers = options.workers.or(settings.workers);
         settings.budget_percent = options
             .budget

@@ -1,23 +1,27 @@
-//! Popovers: the add-channels, add-bus and add-direct-output forms, the
-//! FX, send, input, output and cue source pickers, the remove confirmation, the notice
-//! reasons and the pairing request. A transparent scrim under an overlay closes it on an
-//! outside click.
+//! Popovers: the add-channels, add-bus, add-direct-output and AES67 send
+//! forms, the FX, send, input, output, cue source and AES67 receive input
+//! pickers, the remove confirmation, the notice reasons and the pairing
+//! request. A transparent scrim under an overlay closes it on an outside
+//! click.
 
 use egui::{Align2, Id, Pos2, Sense, Ui};
 use lambda_model::{
-    BusPreset, BusProfile, BusSend, ChannelId, CueSource, DirectTap, Edit, FxKind, InputPatch,
-    InsertCount, InsertSlot, IoChannel, OutputPatch, OutputSource, Show, SourceSide, StripRef,
-    Width,
+    AES67_CHANNELS, Aes67Receive, BusPreset, BusProfile, BusSend, ChannelId, CueSource, DirectTap,
+    Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, MAX_STREAM_CHANNELS, OutputPatch,
+    OutputSource, PacketTime, Show, SourceSide, StreamId, StripRef, Width, channel_count,
 };
 
 use crate::app::{Cx, Overlay, PairingAction, PairingRequest};
-use crate::edits::{NewBus, NewChannels, add_bus, add_channels, create_fx, remove_strip};
+use crate::edits::{NewBus, NewChannels, SendForm, add_bus, add_channels, create_fx, remove_strip};
 use crate::screens::notice::{NoticeText, object_name};
 use crate::screens::patch::{
-    active_backend, covers, io_label, offered_taps, source_name, source_width, starts, tap_name,
+    active_backend, covers, io_label, offered_taps, packet_time_name, source_name, source_width,
+    starts, tap_name,
 };
 use crate::screens::strip::width_name;
-use crate::theme::widgets::{action, list_row, modal, note, popover, popover_title, text, toggle};
+use crate::theme::widgets::{
+    action, list_row, modal, note, number, popover, popover_title, text, text_field, toggle,
+};
 use crate::theme::{LINE, Role, Token, space};
 
 /// The width of a form popover.
@@ -75,6 +79,10 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             }
             (Overlay::AddDirect(tap), Some(show)) => direct_form(ui, cx, show, tap),
             (Overlay::CueSource, Some(show)) => cue_source_picker(ui, cx, show),
+            (Overlay::ReceiveInput { id, session }, Some(show)) => {
+                receive_input_picker(ui, cx, show, *id, session)
+            }
+            (Overlay::SendForm(form), Some(show)) => send_form(ui, cx, show, form),
         },
     )
     .inner;
@@ -118,12 +126,18 @@ fn choice_row(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut Ui)) {
     ui.add_space(space::S8);
 }
 
-/// Add and Cancel. Returns the outcome when one is clicked.
-fn buttons(ui: &mut Ui, enabled: bool, commit: impl FnOnce() -> Option<Vec<Edit>>) -> Outcome {
+/// `label`, such as Add, and Cancel. Returns the outcome when one is
+/// clicked.
+fn buttons(
+    ui: &mut Ui,
+    label: &str,
+    enabled: bool,
+    commit: impl FnOnce() -> Option<Vec<Edit>>,
+) -> Outcome {
     ui.add_space(space::S4);
     let mut outcome = Outcome::Open;
     ui.horizontal(|ui| {
-        if action(ui, "Add", enabled, false).clicked() {
+        if action(ui, label, enabled, false).clicked() {
             outcome = commit().map_or(Outcome::Close, Outcome::Commit);
         }
         if action(ui, "Cancel  Esc", true, false).clicked() {
@@ -228,7 +242,7 @@ fn channels_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewChannels) 
     if let Err(error) = &built {
         note(ui, &error.to_string(), Token::Fault);
     }
-    buttons(ui, cx.online && built.is_ok(), || built.ok())
+    buttons(ui, "Add", cx.online && built.is_ok(), || built.ok())
 }
 
 fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome {
@@ -260,7 +274,7 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
             }
         }
     });
-    buttons(ui, cx.online, || Some(vec![add_bus(show, *form)]))
+    buttons(ui, "Add", cx.online, || Some(vec![add_bus(show, *form)]))
 }
 
 fn fx_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome {
@@ -483,7 +497,7 @@ fn input_picker(
                         overlaps.then(|| format!("{} {side}", user.name))
                     })
                     .collect();
-                let label = io_label("In", first, target.width);
+                let label = io_label("In", first, channel_count(target.width));
                 let picked = current == Some(first);
                 if list_row(ui, &label, &users.join(", "), picked, cx.online).clicked() {
                     outcome = Outcome::Commit(vec![Edit::PatchInput(InputPatch {
@@ -509,7 +523,10 @@ fn output_picker(
     let width = source_width(show, source);
     let name = source_name(show, source);
     let title = match current {
-        Some(output) => format!("{name} on {}", io_label("Out", output, width)),
+        Some(output) => format!(
+            "{name} on {}",
+            io_label("Out", output, channel_count(width))
+        ),
         None => format!("{name} to output"),
     };
     popover_title(
@@ -568,7 +585,7 @@ fn output_picker(
                 } else {
                     format!("replaces {}", users.join(", "))
                 };
-                let label = io_label("Out", first, width);
+                let label = io_label("Out", first, channel_count(width));
                 if list_row(ui, &label, &detail, feeds_here, cx.online && !feeds_here).clicked() {
                     let patch = Edit::PatchOutput(OutputPatch {
                         source,
@@ -657,4 +674,145 @@ fn cue_source_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show) -> Outcome {
         }
     }
     cancel(ui, outcome)
+}
+
+/// The first AES67 input of a receive. The stream's channels take the
+/// next inputs, so a row that overlaps another receive is off: the engine
+/// would not run both. A stream that SAP does not announce counts as one
+/// channel.
+fn receive_input_picker(
+    ui: &mut Ui,
+    cx: &Cx<'_>,
+    show: &Show,
+    id: StreamId,
+    session: &str,
+) -> Outcome {
+    let found = cx.mirror.aes67().map_or(&[][..], |report| &report.found);
+    let channels_of = |session: &str| {
+        found
+            .iter()
+            .find(|stream| stream.session == session)
+            .map_or(1, |stream| stream.channels)
+    };
+    let channels = channels_of(session);
+    let detail = match channels {
+        1 => "1 channel".to_owned(),
+        count => format!("{count} channels"),
+    };
+    popover_title(ui, &format!("{session} to inputs"), &detail);
+    let current = show
+        .aes67
+        .receives
+        .iter()
+        .find(|receive| receive.id == id)
+        .map(|receive| receive.input);
+    let others: Vec<(u32, u32, &str)> = show
+        .aes67
+        .receives
+        .iter()
+        .filter(|receive| receive.id != id)
+        .map(|receive| {
+            let first = u32::from(receive.input.0);
+            let end = first + u32::from(channels_of(&receive.session));
+            (first, end, receive.session.as_str())
+        })
+        .collect();
+    let mut outcome = Outcome::Open;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical()
+        .max_height(LIST_HEIGHT)
+        .show(ui, |ui| {
+            for first in 0..=AES67_CHANNELS.saturating_sub(channels) {
+                let end = u32::from(first) + u32::from(channels);
+                let users: Vec<&str> = others
+                    .iter()
+                    .filter(|(other, other_end, _)| u32::from(first) < *other_end && *other < end)
+                    .map(|(.., session)| *session)
+                    .collect();
+                let detail = if users.is_empty() {
+                    String::new()
+                } else {
+                    format!("overlaps {}", users.join(", "))
+                };
+                let input = IoChannel(first);
+                let picked = current == Some(input);
+                let label = io_label("In", input, channels);
+                let enabled = cx.online && users.is_empty() && !picked;
+                if list_row(ui, &label, &detail, picked, enabled).clicked() {
+                    outcome = Outcome::Commit(vec![Edit::PutReceive(Aes67Receive {
+                        id,
+                        session: session.to_owned(),
+                        input,
+                    })]);
+                }
+            }
+        });
+    cancel(ui, outcome)
+}
+
+/// The form for a new AES67 send or a change to one: L24 at the show
+/// rate. The channel count stays within one packet at the packet time.
+fn send_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut SendForm) -> Outcome {
+    let editing = show.aes67.sends.iter().any(|send| send.id == form.id);
+    popover_title(
+        ui,
+        if editing { "Edit send" } else { "Add send" },
+        &format!("L24, {} kHz", show.rate.hz() / 1_000),
+    );
+    let field = ui.available_width() - space::S12;
+    text(ui, "Session name", Role::Label, Token::Dim);
+    text_field(ui, &mut form.session, "The name that SAP announces", field);
+    ui.add_space(space::S8);
+    let support = cx
+        .mirror
+        .capabilities()
+        .and_then(|caps| caps.aes67.as_ref());
+    let times = support.map_or_else(
+        || PacketTime::ALL.to_vec(),
+        |support| support.packet_times.clone(),
+    );
+    choice_row(ui, "Packet time", |ui| {
+        for time in times {
+            let on = form.packet_time == time;
+            if toggle(ui, packet_time_name(time), true, on, Token::Text, None).clicked() {
+                form.packet_time = time;
+            }
+        }
+    });
+    let max = form
+        .packet_time
+        .max_channels(show.rate)
+        .min(support.map_or(MAX_STREAM_CHANNELS, |support| support.max_channels))
+        .max(1);
+    form.channels = form.channels.clamp(1, max);
+    choice_row(ui, "Channels", |ui| {
+        if action(ui, "−", form.channels > 1, false).clicked() {
+            form.channels -= 1;
+        }
+        text(ui, form.channels.to_string(), Role::Body, Token::Text);
+        if action(ui, "+", form.channels < max, false).clicked() {
+            form.channels += 1;
+        }
+        text(ui, format!("at most {max}"), Role::Body, Token::Dim);
+    });
+    let last = AES67_CHANNELS - u16::from(form.channels);
+    form.output = form.output.min(last);
+    choice_row(ui, "First output", |ui| {
+        let mut first = form.output + 1;
+        number(ui, &mut first, 1..=last + 1, 56.0);
+        form.output = first - 1;
+        let outputs = io_label("Out", IoChannel(form.output), u16::from(form.channels));
+        text(ui, outputs, Role::Body, Token::Dim);
+    });
+    text(ui, "Multicast group", Role::Label, Token::Dim);
+    text_field(ui, &mut form.group, "Blank: the engine picks one", field);
+    ui.add_space(space::S8);
+    let send = form.send();
+    if let Err(error) = &send {
+        note(ui, error, Token::Fault);
+    }
+    let label = if editing { "Apply" } else { "Add" };
+    buttons(ui, label, cx.online && send.is_ok(), || {
+        send.ok().map(|send| vec![Edit::PutSend(send)])
+    })
 }

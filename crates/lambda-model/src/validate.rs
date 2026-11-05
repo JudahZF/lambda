@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use lambda_dsp::Width;
 
+use crate::aes67::AES67_CHANNELS;
 use crate::control::MidiAction;
+use crate::edit::overlaps;
 use crate::error::ModelError;
 use crate::id::{BusId, FxId, ObjectRef, StripRef};
 use crate::param::{ChannelParam, ParamRef, ParamValue, ValueSpec};
@@ -26,8 +28,16 @@ impl Show {
     /// Checks every rule of the model: IDs are unique, references exist,
     /// values are in range (FX values against the catalogue), insert counts
     /// and widths match, each FX instance sits in exactly one insert
-    /// position, the bus graph has no cycle, and no bus needs more input
-    /// connections than its profile has.
+    /// position, the bus graph has no cycle, no bus needs more input
+    /// connections than its profile has, and the AES67 streams fit the
+    /// AES67 channels without overlap.
+    ///
+    /// A receive's channel count comes from its SDP at run time, so for a
+    /// receive only the first input is checked: it is an AES67 input, and no
+    /// other receive starts there. When the host finds the stream, it checks
+    /// the whole range. It does not subscribe a receive that passes the last
+    /// AES67 input or covers the first input of another receive, and its
+    /// host report says why.
     ///
     /// # Errors
     ///
@@ -38,6 +48,7 @@ impl Show {
         self.check_fx()?;
         self.check_bus_graph()?;
         self.check_patch()?;
+        self.check_aes67()?;
         if let CueSource::Bus(id) = self.cue.idle {
             self.bus(id)?;
         }
@@ -61,7 +72,9 @@ impl Show {
             .chain(self.buses.iter().map(|bus| ObjectRef::Bus(bus.id)))
             .chain(self.fx.iter().map(|fx| ObjectRef::Fx(fx.id)))
             .chain(self.scenes.iter().map(|scene| ObjectRef::Scene(scene.id)))
-            .chain(self.templates.iter().map(|t| ObjectRef::Template(t.id)));
+            .chain(self.templates.iter().map(|t| ObjectRef::Template(t.id)))
+            .chain(self.aes67.receives.iter().map(|r| ObjectRef::Stream(r.id)))
+            .chain(self.aes67.sends.iter().map(|s| ObjectRef::Stream(s.id)));
         let mut seen = HashSet::new();
         for object in objects {
             if !seen.insert(object.uuid()) {
@@ -206,6 +219,56 @@ impl Show {
                 if !used.insert(channel) {
                     return Err(ModelError::OutputConflict(crate::patch::IoChannel(channel)));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_aes67(&self) -> Result<(), ModelError> {
+        let receives = &self.aes67.receives;
+        for (index, receive) in receives.iter().enumerate() {
+            if receive.session.is_empty() {
+                return Err(ModelError::SessionName(receive.id));
+            }
+            if receive.input.0 >= AES67_CHANNELS {
+                return Err(ModelError::StreamRange(receive.id));
+            }
+            if let Some(other) = receives[..index].iter().find(|r| r.input == receive.input) {
+                return Err(ModelError::StreamOverlap {
+                    stream: receive.id,
+                    other: other.id,
+                });
+            }
+        }
+        let sends = &self.aes67.sends;
+        for (index, send) in sends.iter().enumerate() {
+            let earlier = &sends[..index];
+            if send.session.is_empty() || earlier.iter().any(|s| s.session == send.session) {
+                return Err(ModelError::SessionName(send.id));
+            }
+            let max = send.packet_time.max_channels(self.rate);
+            if send.channels.get() > max {
+                return Err(ModelError::StreamChannels {
+                    stream: send.id,
+                    channels: send.channels.get(),
+                    max,
+                });
+            }
+            let channels = u16::from(send.channels.get());
+            if u32::from(send.output.0) + u32::from(channels) > u32::from(AES67_CHANNELS) {
+                return Err(ModelError::StreamRange(send.id));
+            }
+            if let Some(other) = earlier
+                .iter()
+                .find(|s| overlaps(send.output, channels, s.output, u16::from(s.channels.get())))
+            {
+                return Err(ModelError::StreamOverlap {
+                    stream: send.id,
+                    other: other.id,
+                });
+            }
+            if send.group.is_some() && earlier.iter().any(|s| s.group == send.group) {
+                return Err(ModelError::DuplicateGroup(send.id));
             }
         }
         Ok(())

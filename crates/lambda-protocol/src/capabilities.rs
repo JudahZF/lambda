@@ -1,6 +1,6 @@
 //! Engine capabilities: what an engine runs and what it admits.
 
-use lambda_model::{BusProfile, DirectTap, FxKind, InsertCount, SampleRate};
+use lambda_model::{BusProfile, DirectTap, FxKind, InsertCount, PacketTime, SampleRate};
 use minicbor::{Decode, Encode};
 
 /// The kind of engine. CDDL `engine-kind`.
@@ -28,6 +28,9 @@ pub enum BackendKind {
     /// The engine's Tunnel input and output endpoints.
     #[n(2)]
     Tunnel,
+    /// The engine's AES67 inputs and outputs.
+    #[n(3)]
+    Aes67,
 }
 
 /// One I/O backend that the engine can use. CDDL `backend`.
@@ -59,6 +62,25 @@ pub struct FxSupport {
     /// when parameters are added, removed or change range.
     #[n(1)]
     pub schema: u16,
+}
+
+/// How an engine runs AES67 streams. CDDL `aes67-support`.
+///
+/// A sent stream has at most
+/// `min(max_channels, floor(max_payload / (3 × frames per packet)))`
+/// channels of L24 ([`PacketTime::max_channels`]).
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct Aes67Support {
+    /// Key 0: the packet times of sent streams.
+    #[n(0)]
+    pub packet_times: Vec<PacketTime>,
+    /// Key 1: the largest RTP payload of a sent packet, in bytes.
+    #[n(1)]
+    pub max_payload: u16,
+    /// Key 2: the most channels in one sent stream.
+    #[n(2)]
+    pub max_channels: u8,
 }
 
 /// DSP time per block: the admitted schedule bound and the budget. CDDL
@@ -115,6 +137,7 @@ pub struct Capabilities {
     #[n(2)]
     pub block_frames: u16,
     /// Key 3: the declared engine latency, input to output, in samples.
+    /// With the AES67 clock it includes the receive delay D.
     /// Path alignment and Tunnel flow budgets use it.
     #[n(3)]
     pub latency: u32,
@@ -143,6 +166,10 @@ pub struct Capabilities {
     /// engine has no direct outputs.
     #[n(10)]
     pub direct_taps: Vec<DirectTap>,
+    /// Key 11: how the engine runs AES67 streams. Absent: it does not run
+    /// AES67, and an AES67 show does not run ([`crate::Limit::Aes67`]).
+    #[n(11)]
+    pub aes67: Option<Aes67Support>,
 }
 
 /// Codec for a list of rates, each as `lambda_model::cbor::rate`.

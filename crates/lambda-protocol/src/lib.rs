@@ -10,6 +10,7 @@
 //! [`lambda_model::cbor::decode`]. `spec/protocol.cddl` is the schema. No
 //! transport.
 
+mod aes67;
 mod capabilities;
 mod hello;
 mod host;
@@ -18,8 +19,13 @@ mod request;
 mod response;
 mod stream;
 
+pub use aes67::{
+    Aes67Report, Aes67Telemetry, ClockIdentity, FoundStream, PtpState, RefClock, StreamCounters,
+    StreamEncoding, StreamReport, StreamState,
+};
 pub use capabilities::{
-    Backend, BackendKind, Budget, BudgetBasis, Capabilities, DspLoad, EngineKind, FxSupport,
+    Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities, DspLoad, EngineKind,
+    FxSupport,
 };
 pub use hello::{
     ClientHello, ClientToken, EngineHello, EngineId, PROTOCOL_VERSION, ProtocolVersion, Refusal,

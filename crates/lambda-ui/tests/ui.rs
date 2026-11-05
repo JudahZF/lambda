@@ -3,15 +3,18 @@
 
 mod support;
 
+use std::num::NonZeroU8;
+
 use egui::{Event, Pos2, RawInput, Rect, Shape, Vec2};
 use lambda_model::{
-    Change, ChannelParam, ClockSource, CueSource, DirectTap, Edit, FxKind, InputPatch, InsertSlot,
-    IoChannel, MidiAction, MidiChannel, MidiMessage, MidiPattern, ObjectRef, OutputPatch,
-    OutputSource, ParamGroup, ParamRef, ParamSet, ParamValue, SendParam, SourceSide, StripRef, U7,
+    Aes67Receive, Aes67Send, Change, ChannelParam, ClockSource, CueSource, DirectTap, Edit, FxKind,
+    InputPatch, InsertSlot, IoChannel, MidiAction, MidiChannel, MidiMessage, MidiPattern,
+    ObjectRef, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamRef, ParamSet, ParamValue,
+    PtpDomain, SendParam, Show, SourceSide, StreamId, StripRef, U7,
 };
 use lambda_protocol::{
-    ClockReport, DspTime, EngineMessage, HostFault, HostReport, InputReport, Limit, MeterFrame,
-    Reason, Request, StripMeters, Telemetry, TunnelCounters,
+    Aes67Telemetry, ClockReport, DspTime, EngineMessage, HostFault, HostReport, InputReport, Limit,
+    MeterFrame, PtpState, Reason, Request, StreamCounters, StripMeters, Telemetry, TunnelCounters,
 };
 use lambda_ui::edits::{MIDI_FLOOR_DB, NewBus, NewChannels, create_fx};
 use lambda_ui::fake::cost;
@@ -21,6 +24,7 @@ use lambda_ui::{
 };
 use std::time::Duration;
 use support::{FakeConnector, FakeNetwork, KEYS, KICK, MAIN, VOX, demo_show};
+use uuid::Uuid;
 
 /// A headless UI: a context, the app, a clock, the modifiers held, the
 /// host state and the last action that the app asked of the host.
@@ -266,6 +270,7 @@ fn every_screen_and_overlay_draws() {
         deadline_misses: 2,
         underruns: 0,
         tunnel: Some(TunnelCounters { late: 0, lost: 3 }),
+        aes67: None,
     }));
     let screens: [(Screen, &[&str]); 5] = [
         (
@@ -556,6 +561,7 @@ fn the_host_report_shows_as_notices() {
         }],
         midi: InputReport::Failed("no input named \"X-Touch\"".to_owned()),
         osc: InputReport::Off,
+        aes67: None,
     });
     let painted = ui.frames(2);
     assert!(ui.app.shows_local_report());
@@ -592,6 +598,7 @@ fn a_start_fault_says_once_what_did_not_start() {
         unadmitted: Vec::new(),
         midi: InputReport::Off,
         osc: InputReport::Off,
+        aes67: None,
     };
     let notices = lambda_ui::screens::notice::report_notices(&report, 0.0, None, true);
     assert_eq!(
@@ -983,4 +990,211 @@ fn a_lost_link_offers_connect() {
     fake.set_state(LinkState::Disconnected);
     ui.click_in_row("Link lost", "Connect");
     assert_eq!(ui.app.view_mut().screen, Screen::Connect);
+}
+
+/// Telemetry with AES67 values: the PTP offset and receive counters.
+fn aes67_telemetry(offset_ns: Option<i64>, receives: Vec<StreamCounters>) -> EngineMessage {
+    EngineMessage::Telemetry(Telemetry {
+        block: DspTime {
+            mean_ns: 100_000,
+            max_ns: 200_000,
+        },
+        workers: Vec::new(),
+        deadline_misses: 0,
+        underruns: 0,
+        tunnel: None,
+        aes67: Some(Aes67Telemetry {
+            offset_ns,
+            receives,
+        }),
+    })
+}
+
+/// The demo show on the AES67 clock, PTP domain 0.
+fn aes67_show() -> Show {
+    let mut show = demo_show();
+    show.clock = ClockSource::Aes67 {
+        domain: PtpDomain::default(),
+    };
+    show
+}
+
+/// AES67 is a clock choice only on an engine that runs it, and the switch
+/// needs a confirmation. With the AES67 clock, Setup shows the PTP state,
+/// the grandmaster and the offset; a lost lock or grandmaster is also a
+/// notice, so the operator sees it on every screen.
+#[test]
+fn setup_offers_the_aes67_clock_and_shows_ptp() {
+    let fake = FakeLink::new(demo_show());
+    fake.set_aes67(false);
+    let mut ui = Harness::new(&fake);
+    let painted = ui.open(Screen::Setup);
+    assert!(
+        !contains(&painted, "AES67"),
+        "the engine does not run AES67"
+    );
+
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.open(Screen::Setup);
+    let painted = ui.click_in_row("PTP domain 0", "AES67");
+    assert_eq!(fake.show().clock, ClockSource::Tunnel, "one click switches");
+    assert!(contains(
+        &painted,
+        "Switch the clock to AES67, PTP domain 0?"
+    ));
+    ui.click_text("Switch");
+    assert_eq!(
+        fake.show().clock,
+        ClockSource::Aes67 {
+            domain: PtpDomain::default()
+        }
+    );
+    fake.push(aes67_telemetry(Some(-1_250), Vec::new()));
+    let painted = ui.frames(2);
+    for text in ["Following", "39a794.fffe.07cbd0", "-1250 ns"] {
+        assert!(contains(&painted, text), "Setup lacks {text:?}");
+    }
+    assert!(!contains(&painted, "No PTP lock"), "a lock is no notice");
+
+    fake.set_ptp(PtpState::Holdover);
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "Holdover"));
+    assert!(contains(&painted, "The grandmaster is gone"));
+    fake.set_ptp(PtpState::Unlocked);
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "Unlocked") && contains(&painted, "None"));
+    assert!(contains(&painted, "No PTP lock yet"));
+}
+
+/// The Patch screen lists the streams that SAP finds. The operator
+/// subscribes one to a first input as one transaction; a stream at
+/// another rate or encoding says why it cannot be subscribed. Each
+/// receive shows its state, the host's reason when it failed, and its
+/// packet counters. An input range that overlaps another receive is not
+/// offered. Removal needs a second click.
+#[test]
+fn the_patch_screen_subscribes_found_streams() {
+    let fake = FakeLink::new(aes67_show());
+    let mut ui = Harness::new(&fake);
+    let painted = ui.open(Screen::Patch);
+    for text in [
+        "AES67 streams: 128 inputs, 128 outputs",
+        "PTP: Following, grandmaster 39a794.fffe.07cbd0",
+        "No receives. Subscribe to a found stream.",
+        "8 ch, L24, 48 kHz, 1 ms",
+        "Not the show rate",
+        "Not L16 or L24",
+    ] {
+        assert!(contains(&painted, text), "Patch lacks {text:?}");
+    }
+
+    ui.click_in_row("Stage box", "Subscribe");
+    let picker = ui.frames(1);
+    assert!(contains(&picker, "Stage box to inputs") && contains(&picker, "8 channels"));
+    ui.click_text("In 9–16");
+    let receives = fake.show().aes67.receives;
+    assert_eq!(
+        receives,
+        vec![Aes67Receive {
+            id: receives[0].id,
+            session: "Stage box".to_owned(),
+            input: IoChannel(8),
+        }]
+    );
+    let stage = receives[0].id;
+
+    let receive = |n, session: &str, input| {
+        Edit::PutReceive(Aes67Receive {
+            id: StreamId(Uuid::from_u128(n)),
+            session: session.to_owned(),
+            input: IoChannel(input),
+        })
+    };
+    fake.commit(Change::Edits(vec![
+        receive(0x51, "Recorder", 0),
+        receive(0x52, "Gone", 19),
+    ]));
+    fake.push(aes67_telemetry(
+        Some(40),
+        vec![StreamCounters {
+            stream: stage,
+            received: 120_000,
+            lost: 2,
+            late: 1,
+        }],
+    ));
+    let painted = ui.frames(2);
+    for text in [
+        "In 9–16",
+        "Running",
+        "120000 received, 2 lost, 1 late",
+        "Subscribed",
+        "Failed",
+        "The engine does not run it: the stream runs at 96000 Hz.",
+        "Waiting",
+    ] {
+        assert!(contains(&painted, text), "Patch lacks {text:?}");
+    }
+
+    // Stage box at In 1–8 would cover Recorder's inputs.
+    let picker = ui.click_in_row("Stage box", "In 9–16");
+    assert!(contains(&picker, "overlaps Recorder"));
+    ui.click(in_row(&picker, "overlaps Recorder", "In 1–8"));
+    ui.frames(2);
+    assert_eq!(fake.show().aes67.receives[0].input, IoChannel(8));
+    ui.app.view_mut().overlay = None;
+
+    ui.click_in_row("Stage box", "Remove");
+    assert_eq!(fake.show().aes67.receives.len(), 3, "one click removes");
+    ui.click_text("Confirm remove");
+    let sessions: Vec<String> = fake
+        .show()
+        .aes67
+        .receives
+        .into_iter()
+        .map(|receive| receive.session)
+        .collect();
+    assert_eq!(sessions, ["Recorder", "Gone"]);
+}
+
+/// The send form adds a send within the channel limit of its packet time,
+/// edits it in place by its ID, and the send shows with its outputs and
+/// state. Removal needs a second click.
+#[test]
+fn the_patch_screen_adds_edits_and_removes_sends() {
+    let fake = FakeLink::new(aes67_show());
+    let mut ui = Harness::new(&fake);
+    ui.open(Screen::Patch);
+    let form = ui.click_text("Add send");
+    assert!(contains(&form, "L24, 48 kHz") && contains(&form, "at most 10"));
+    let form = ui.click_text("125 µs");
+    assert!(contains(&form, "at most 64"));
+    ui.click_text("+");
+    ui.click_text("Add");
+    let sends = fake.show().aes67.sends;
+    let mut send = Aes67Send {
+        id: sends[0].id,
+        session: "Lambda 1".to_owned(),
+        channels: NonZeroU8::new(3).expect("3 channels"),
+        output: IoChannel(0),
+        packet_time: PacketTime::Us125,
+        group: None,
+    };
+    assert_eq!(sends, vec![send.clone()]);
+    let painted = ui.frames(2);
+    for text in ["Out 1–3", "125 µs", "Group by engine", "Running"] {
+        assert!(contains(&painted, text), "Patch lacks {text:?}");
+    }
+
+    ui.click_in_row("Lambda 1", "Edit");
+    ui.click_text("1 ms");
+    ui.click_text("Apply");
+    send.packet_time = PacketTime::Ms1;
+    assert_eq!(fake.show().aes67.sends, vec![send]);
+
+    ui.click_in_row("Lambda 1", "Remove");
+    assert_eq!(fake.show().aes67.sends.len(), 1, "one click removes");
+    ui.click_text("Confirm remove");
+    assert!(fake.show().aes67.sends.is_empty());
 }

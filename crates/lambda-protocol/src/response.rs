@@ -57,6 +57,10 @@ pub enum Limit {
     /// The system rate.
     #[n(4)]
     Rate,
+    /// AES67: the show uses the AES67 clock and the engine does not run
+    /// AES67. Needed 1, available 0.
+    #[n(5)]
+    Aes67,
 }
 
 /// One reason for a rejection. CDDL `reason`.

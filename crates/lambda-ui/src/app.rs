@@ -10,12 +10,12 @@ use std::time::Duration;
 use egui::{Align2, Pos2, Sense, Ui, Vec2};
 use lambda_model::{
     BusId, ChannelId, DirectTap, Edit, FxId, InsertSlot, IoChannel, MidiPattern, OutputSource,
-    ParamRef, ParamSet, ParamValue, SceneId, ShowId, SourceSide, StripRef,
+    ParamRef, ParamSet, ParamValue, SceneId, ShowId, SourceSide, StreamId, StripRef,
 };
 use lambda_protocol::{ClientToken, EngineKind, Request, ShowRequest};
 
 use crate::connect::Connector;
-use crate::edits::{NewBus, NewChannels};
+use crate::edits::{NewBus, NewChannels, SendForm};
 use crate::link::{EngineLink, LinkState};
 use crate::mirror::Mirror;
 use crate::network::NetworkLink;
@@ -36,11 +36,11 @@ pub enum Screen {
     /// One strip in full: base parameters, sends, inserts and FX.
     Strip,
     /// Backend inputs to channel sources; buses, cue and channel direct
-    /// outputs to outputs.
+    /// outputs to outputs; AES67 streams.
     Patch,
     /// Scenes, recall scopes and recall safes.
     Scenes,
-    /// Engine status, clock source, MIDI map and OSC.
+    /// Engine status, clock source and PTP, MIDI map and OSC.
     Setup,
     /// Tunnel routes into and out of the engine. Only with a
     /// [`NetworkLink`].
@@ -100,6 +100,16 @@ pub enum Overlay {
     AddDirect(DirectTap),
     /// The source of the cue bus when no strip is soloed.
     CueSource,
+    /// The first AES67 input of a receive of the stream that SAP announces
+    /// as `session`: a new receive, or a move of the receive with `id`.
+    ReceiveInput {
+        /// The receive.
+        id: StreamId,
+        /// The session name of the stream.
+        session: String,
+    },
+    /// The form for a new AES67 send, or for a change to a send.
+    SendForm(SendForm),
     /// Every reason of the notice on the fault line.
     Reasons,
 }
@@ -118,6 +128,8 @@ pub enum Armed {
     RemoveSend(StripRef, BusId),
     /// Load a stored show in place of the running show.
     LoadShow(ShowId),
+    /// Remove an AES67 receive or send.
+    RemoveStream(StreamId),
 }
 
 /// UI state that is not engine state.
@@ -146,6 +158,9 @@ pub struct View {
     /// The tap that the operator last picked in Add direct output. The
     /// form opens with it, so many direct outputs patch with one tap.
     pub direct_tap: Option<DirectTap>,
+    /// The AES67 receive delay draft in microseconds, while it differs
+    /// from the show.
+    pub receive_delay: Option<u32>,
 }
 
 impl Default for View {
@@ -162,6 +177,7 @@ impl Default for View {
             network: NetworkView::default(),
             connect: ConnectView::default(),
             direct_tap: None,
+            receive_delay: None,
         }
     }
 }
@@ -351,6 +367,7 @@ impl LambdaApp {
         self.view.rename = None;
         self.view.armed = None;
         self.view.scenes = ScenesView::default();
+        self.view.receive_delay = None;
         self.view.setup.forget_engine();
     }
 

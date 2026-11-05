@@ -7,12 +7,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use lambda_dsp::SampleRate;
 use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
-use lambda_engine::runtime::{IoBlock, IoSide};
+use lambda_engine::runtime::IoSide;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use tunnel_device::Adoption;
 use tunnel_host::audio::{AudioApp, Block, MAX_FRAMES, from_f32, to_f32};
 
 use super::{CHANNELS, INPUTS, OUTPUTS};
+use crate::audio::PlanarBlock;
 
 /// I/O sides that may wait for the network thread.
 const ATTACH_RING: usize = 2;
@@ -145,7 +146,7 @@ impl AudioApp for EngineApp {
                 None => samples.fill(0.0),
             }
         }
-        io.process(&mut Planar {
+        io.process(&mut PlanarBlock {
             input: &self.input,
             output: &mut self.output,
             frames,
@@ -226,32 +227,6 @@ impl AppLink {
     }
 }
 
-/// One engine block in the app's planar buffers.
-struct Planar<'a> {
-    input: &'a [[f32; MAX_FRAMES]],
-    output: &'a mut [[f32; MAX_FRAMES]],
-    frames: usize,
-}
-
-impl IoBlock for Planar<'_> {
-    fn input(&self, channel: usize) -> Option<&[f32]> {
-        self.input
-            .get(channel)
-            .map(|samples| &samples[..self.frames])
-    }
-
-    fn output(&mut self, channel: usize) -> Option<&mut [f32]> {
-        let frames = self.frames;
-        self.output
-            .get_mut(channel)
-            .map(|samples| &mut samples[..frames])
-    }
-
-    fn output_channels(&self) -> usize {
-        self.output.len()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU16;
@@ -282,6 +257,7 @@ mod tests {
                 engine: EngineId(show.id.0),
                 plan: config,
                 fx: lambda_engine::FxKinds::default(),
+                aes67: true,
                 policy: Policy {
                     pool: NonZeroU16::MIN,
                     workers: WorkerChoice::All,

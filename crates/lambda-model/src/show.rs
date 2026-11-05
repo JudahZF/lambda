@@ -5,6 +5,7 @@ use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
 
+use crate::aes67::{Aes67, PtpDomain};
 use crate::control::{MidiMap, OscSettings};
 use crate::error::ModelError;
 use crate::fx::FxInstance;
@@ -55,6 +56,15 @@ pub enum ClockSource {
     /// The Tunnel network clock.
     #[n(1)]
     Tunnel,
+    /// The AES67 network clock: the PTP grandmaster of this domain, or the
+    /// engine's host as grandmaster when the network has no better clock.
+    /// The show's AES67 streams run only with this clock.
+    #[n(2)]
+    Aes67 {
+        /// The PTP domain.
+        #[n(0)]
+        domain: PtpDomain,
+    },
 }
 
 /// What the cue bus carries when no strip is soloed. CDDL `cue-source`.
@@ -145,6 +155,10 @@ pub struct Show {
     /// Key 14: the OSC settings.
     #[n(14)]
     pub osc: OscSettings,
+    /// Key 15: the AES67 streams. Absent in the document while it holds
+    /// only defaults, so older shows load unchanged.
+    #[cbor(n(15), skip_if = "Aes67::is_default")]
+    pub aes67: Aes67,
 }
 
 impl Show {
@@ -166,6 +180,7 @@ impl Show {
             safes: RecallScope::default(),
             midi: MidiMap::default(),
             osc: OscSettings::default(),
+            aes67: Aes67::default(),
         }
     }
 

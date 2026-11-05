@@ -2,10 +2,11 @@
 
 use minicbor::{Decode, Encode};
 
+use crate::aes67::Aes67Report;
 use crate::response::Reason;
 
 /// What the host of an engine runs: its clock, why the engine is down, why
-/// the show does not run, and its MIDI and OSC inputs. The host sends it
+/// the show does not run, its MIDI and OSC inputs, and its AES67 state. The host sends it
 /// after each engine hello and whenever it changes, also while the engine
 /// is down. CDDL `host-report`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -27,6 +28,9 @@ pub struct HostReport {
     /// Key 4: the OSC input.
     #[n(4)]
     pub osc: InputReport,
+    /// Key 5: the AES67 state. Absent while the show clock is not AES67.
+    #[n(5)]
+    pub aes67: Option<Aes67Report>,
 }
 
 /// The state of the engine's clock. CDDL `clock-report`.

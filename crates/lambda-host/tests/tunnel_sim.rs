@@ -198,6 +198,7 @@ fn passthrough_engine() -> (Engine, PlanConfig) {
             engine: EngineId(show.id.0),
             plan,
             fx: lambda_engine::FxKinds::default(),
+            aes67: true,
             policy: Policy {
                 pool: NonZeroU16::MIN,
                 workers: WorkerChoice::All,

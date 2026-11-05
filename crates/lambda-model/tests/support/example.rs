@@ -1,13 +1,17 @@
 //! The example show: it uses every part of the model. `lambda-protocol`
 //! tests include this file too.
 
+use std::net::Ipv4Addr;
+use std::num::NonZeroU8;
+
 use lambda_model::{
-    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam, ChannelTemplate,
-    ClockSource, CueSource, DirectTap, FxId, FxInstance, FxKind, GroupSet, InputPatch, InsertCount,
-    IoChannel, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern,
-    OutputPatch, OutputSource, ParamGroup, ParamRef, ParamValues, Ramp, RecallScope, SampleRate,
-    Scene, SceneId, ScopeRule, Show, ShowId, Solo, SourceSide, StripRef, StripSet, Tap, TemplateFx,
-    TemplateId, U7, Width,
+    Aes67, Aes67Receive, Aes67Send, Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId,
+    ChannelParam, ChannelTemplate, ClockSource, CueSource, DirectTap, FxId, FxInstance, FxKind,
+    GroupSet, InputPatch, InsertCount, IoChannel, MidiAction, MidiBinding, MidiChannel, MidiMap,
+    MidiMessage, MidiPattern, MulticastGroup, OutputPatch, OutputSource, PacketTime, ParamGroup,
+    ParamRef, ParamValues, Ramp, RecallScope, ReceiveDelay, SampleRate, Scene, SceneId, ScopeRule,
+    Show, ShowId, Solo, SourceSide, StreamId, StripRef, StripSet, Tap, TemplateFx, TemplateId, U7,
+    Width,
 };
 use uuid::Uuid;
 
@@ -23,6 +27,9 @@ pub const EQ: FxId = FxId(Uuid::from_u128(0x33));
 pub const REVERB: FxId = FxId(Uuid::from_u128(0x34));
 pub const VERSE: SceneId = SceneId(Uuid::from_u128(0x41));
 pub const VOCAL: TemplateId = TemplateId(Uuid::from_u128(0x51));
+pub const STAGE: StreamId = StreamId(Uuid::from_u128(0x71));
+pub const MIX: StreamId = StreamId(Uuid::from_u128(0x72));
+pub const MULTITRACK: StreamId = StreamId(Uuid::from_u128(0x73));
 
 /// A valid show that uses every part of the model.
 #[allow(clippy::too_many_lines, reason = "one fixture for the whole model")]
@@ -165,5 +172,33 @@ pub fn example_show() -> Show {
         },
     ]);
     show.osc.enabled = true;
+
+    // 96 kHz: at most 5 channels at 1 ms and 40 at 125 µs.
+    show.aes67 = Aes67 {
+        receives: vec![Aes67Receive {
+            id: STAGE,
+            session: "Stage box".into(),
+            input: IoChannel(8),
+        }],
+        sends: vec![
+            Aes67Send {
+                id: MIX,
+                session: "Lambda mix".into(),
+                channels: NonZeroU8::new(5).unwrap(),
+                output: IoChannel(0),
+                packet_time: PacketTime::Ms1,
+                group: MulticastGroup::new(Ipv4Addr::new(239, 69, 1, 2)),
+            },
+            Aes67Send {
+                id: MULTITRACK,
+                session: "Lambda multitrack".into(),
+                channels: NonZeroU8::new(40).unwrap(),
+                output: IoChannel(5),
+                packet_time: PacketTime::Us125,
+                group: None,
+            },
+        ],
+        delay: ReceiveDelay::from_us(3_000).unwrap(),
+    };
     show
 }

@@ -1,4 +1,4 @@
-//! Hosts the Lambda engine: audio backends, Tunnel, MIDI, OSC, the WebSocket
+//! Hosts the Lambda engine: audio backends, Tunnel, AES67, MIDI, OSC, the WebSocket
 //! server, pairing and storage paths. The async runtime lives here only
 //! (docs/architecture.md section 1). Host status and opt-in MIDI learn
 //! messages use the same protocol for local and remote clients.
@@ -10,12 +10,21 @@
 //! | [`audio`] | Local device I/O through quanta-audio-io |
 //! | [`paths`] | Data, show and calibration directories |
 //! | [`tunnel`] | The Tunnel device, endpoints and route requests |
+//! | `aes67` | AES67 I/O: PTP, SAP and the block thread (Linux) |
 //! | [`server`] | The WebSocket server, TLS and pairing |
 //! | [`remote`] | The client side of a remote engine connection |
 //! | [`midi`] | MIDI input and the MIDI map |
 //! | [`osc`] | The OSC server |
 
 mod discovery;
+
+/// Unit tests of real-time code check that it does not allocate.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
+#[cfg(target_os = "linux")]
+pub mod aes67;
 
 pub mod audio;
 pub mod clients;

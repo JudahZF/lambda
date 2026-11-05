@@ -8,15 +8,18 @@ pub(crate) const HELP: &str = "Lambda
 
 Usage: lambda [--remote host[:port]] [--data-dir D] [--port P]
     [--midi-input NAME ...] [--tunnel-interface IPv4[/PREFIX] ...]
-    [--workers N] [--budget PERCENT]
+    [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off]
+    [--aes67-priority1 N] [--workers N] [--budget PERCENT]
 
 With no --remote, the UI controls its in-process engine.
 --remote opens a pinned TLS connection in the background. If pairing is needed,
 use the Connect screen to enter the code shown by the remote engine.
 The local engine remains available through Use this machine.
---port, --midi-input, --tunnel-interface, --workers and --budget are saved in
-the data directory settings. MIDI input names are exact. Use lambda-engine midi
-to list them. Give at most two Tunnel interfaces, for paths A and B.
+--port, --midi-input, --tunnel-interface, the --aes67 options, --workers and
+--budget are saved in the data directory settings. MIDI input names are exact.
+Use lambda-engine midi to list them. Give at most two Tunnel interfaces, for
+paths A and B. AES67 (Linux) needs --aes67-interface. By default the engine may
+be the PTP grandmaster at priority1 250; --aes67-master off only follows.
 The worker default is performance cores minus one on macOS; budget defaults to 70%. Use separate ports and data
 directories when the desktop and headless engines run on the same machine.
 LAMBDA_DATA_DIR overrides the default data directory.";
@@ -29,6 +32,7 @@ pub(crate) struct Options {
     pub port: Option<u16>,
     pub midi_inputs: Vec<String>,
     pub tunnel_interfaces: Vec<tunnel_types::Interface>,
+    pub aes67: lambda_host::options::Aes67Options,
     pub workers: Option<std::num::NonZeroU16>,
     pub budget: Option<u8>,
 }
@@ -52,6 +56,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options,
             "--budget",
         ]
         .iter()
+        .chain(&lambda_host::options::Aes67Options::FLAGS)
         .any(|allowed| flag == *allowed)
         {
             return Err(format!("unknown option {}", flag.to_string_lossy()));
@@ -60,7 +65,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options,
             .next()
             .filter(|value| !value.is_empty() && !value.to_string_lossy().starts_with("--"))
             .ok_or_else(|| format!("{} needs a value", flag.to_string_lossy()))?;
-        if flag == "--port" {
+        if let Some(aes67) = lambda_host::options::Aes67Options::FLAGS
+            .iter()
+            .find(|aes67| flag == **aes67)
+        {
+            let value = value.to_str().ok_or(format!("{aes67} must be text"))?;
+            options.aes67.parse(aes67, value)?;
+        } else if flag == "--port" {
             if options.port.is_some() {
                 return Err("--port was given more than once".into());
             }
@@ -104,7 +115,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options,
             }
             options
                 .tunnel_interfaces
-                .push(lambda_host::options::tunnel_interface(
+                .push(lambda_host::options::interface(
+                    "--tunnel-interface",
                     value.to_str().ok_or("--tunnel-interface must be text")?,
                 )?);
         } else if flag == "--remote" {
@@ -156,6 +168,15 @@ mod tests {
         assert_eq!(options.tunnel_interfaces[1].prefix, 24);
         assert_eq!(options.workers.unwrap().get(), 3);
         assert_eq!(options.budget, Some(60));
+        let options = arguments(&[
+            "--aes67-interface",
+            "192.168.10.2/16",
+            "--aes67-priority1",
+            "100",
+        ])
+        .unwrap();
+        assert_eq!(options.aes67.interface.unwrap().prefix, 16);
+        assert_eq!(options.aes67.priority1, Some(100));
         for args in [
             vec!["--workers", "0"],
             vec!["--budget", "0"],
@@ -164,6 +185,14 @@ mod tests {
             vec!["--budget", "60", "--budget", "70"],
             vec!["--tunnel-interface", "not-an-address"],
             vec!["--tunnel-interface", "10.0.0.2/33"],
+            vec!["--aes67-master", "maybe"],
+            vec!["--aes67-priority1", "255"],
+            vec![
+                "--aes67-interface",
+                "10.0.0.2",
+                "--aes67-interface",
+                "10.0.0.3",
+            ],
         ] {
             assert!(arguments(&args).is_err(), "{args:?}");
         }

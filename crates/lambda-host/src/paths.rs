@@ -162,7 +162,7 @@ impl Paths {
 }
 
 /// The version of the settings document.
-const SETTINGS_VERSION: u16 = 3;
+const SETTINGS_VERSION: u16 = 4;
 
 /// Version 1 settings, before explicit Tunnel interfaces.
 type LegacySettingsDocument = (u16, EngineId, String, u16, Vec<String>);
@@ -176,6 +176,18 @@ type Version2SettingsDocument = (
     Option<(InterfaceDocument, Option<InterfaceDocument>)>,
 );
 
+type Version3SettingsDocument = (
+    u16,
+    EngineId,
+    String,
+    u16,
+    Vec<String>,
+    Option<(InterfaceDocument, Option<InterfaceDocument>)>,
+    Option<std::num::NonZeroU16>,
+    Option<u8>,
+);
+
+/// Version 4 adds the AES67 interface and the AES67 master priority1.
 type SettingsDocument = (
     u16,
     EngineId,
@@ -184,6 +196,8 @@ type SettingsDocument = (
     Vec<String>,
     Option<(InterfaceDocument, Option<InterfaceDocument>)>,
     Option<std::num::NonZeroU16>,
+    Option<u8>,
+    Option<InterfaceDocument>,
     Option<u8>,
 );
 
@@ -204,7 +218,19 @@ pub struct Settings {
     pub workers: Option<std::num::NonZeroU16>,
     /// Admission budget. None selects 70 percent.
     pub budget_percent: Option<lambda_engine::cost::BudgetPercent>,
+    /// The IPv4 interface of AES67. None: an AES67 show waits for one.
+    pub aes67_interface: Option<tunnel_types::Interface>,
+    /// The PTP priority1 with which the host may be the AES67 grandmaster,
+    /// or None: it only follows. The default is
+    /// [`DEFAULT_AES67_PRIORITY1`].
+    pub aes67_master: Option<u8>,
 }
+
+/// The default AES67 master priority1: below the default of real
+/// grandmasters (128), so that any of them wins.
+pub const DEFAULT_AES67_PRIORITY1: u8 = 250;
+
+const DEFAULT_AES67_MASTER: Option<u8> = Some(DEFAULT_AES67_PRIORITY1);
 
 impl Settings {
     /// The default WebSocket server port.
@@ -222,9 +248,14 @@ impl Settings {
             Ok(bytes) => {
                 let document = cbor::decode::<SettingsDocument>(&bytes)
                     .or_else(|_| {
+                        let (version, engine, name, port, midi_inputs, interfaces, workers, budget): Version3SettingsDocument = cbor::decode(&bytes)?;
+                        if version != 3 { return Err(CborError::UnknownValue); }
+                        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, None, DEFAULT_AES67_MASTER))
+                    })
+                    .or_else(|_| {
                         let (version, engine, name, port, midi_inputs, interfaces): Version2SettingsDocument = cbor::decode(&bytes)?;
                         if version != 2 { return Err(CborError::UnknownValue); }
-                        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, None, None))
+                        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, None, None, None, DEFAULT_AES67_MASTER))
                     })
                     .or_else(|_| {
                         let (version, engine, name, port, midi_inputs): LegacySettingsDocument =
@@ -232,11 +263,21 @@ impl Settings {
                         if version != 1 {
                             return Err(CborError::UnknownValue);
                         }
-                        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, None, None, None))
+                        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, None, None, None, None, DEFAULT_AES67_MASTER))
                     })
                     .map_err(PathsError::Settings)?;
-                let (version, engine, name, port, midi_inputs, interfaces, workers, budget) =
-                    document;
+                let (
+                    version,
+                    engine,
+                    name,
+                    port,
+                    midi_inputs,
+                    interfaces,
+                    workers,
+                    budget,
+                    aes67_interface,
+                    aes67_master,
+                ) = document;
                 let budget_percent = budget
                     .map(|value| {
                         lambda_engine::cost::BudgetPercent::new(value)
@@ -261,6 +302,7 @@ impl Settings {
                         })
                     })
                     .transpose()?;
+                let aes67_interface = aes67_interface.map(interface).transpose()?;
                 if version != SETTINGS_VERSION {
                     return Err(PathsError::Settings(CborError::UnknownValue));
                 }
@@ -272,6 +314,8 @@ impl Settings {
                     tunnel_interfaces,
                     workers,
                     budget_percent,
+                    aes67_interface,
+                    aes67_master,
                 })
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -283,6 +327,8 @@ impl Settings {
                     tunnel_interfaces: None,
                     workers: None,
                     budget_percent: None,
+                    aes67_interface: None,
+                    aes67_master: DEFAULT_AES67_MASTER,
                 };
                 settings.save(paths)?;
                 Ok(settings)
@@ -300,21 +346,21 @@ impl Settings {
     ///
     /// The file cannot be written.
     pub fn save(&self, paths: &Paths) -> Result<(), PathsError> {
+        let encode =
+            |interface: tunnel_types::Interface| (u32::from(interface.address), interface.prefix);
         let document: SettingsDocument = (
             SETTINGS_VERSION,
             self.engine,
             self.name.clone(),
             self.port,
             self.midi_inputs.clone(),
-            self.tunnel_interfaces.map(|interfaces| {
-                let encode = |interface: tunnel_types::Interface| {
-                    (u32::from(interface.address), interface.prefix)
-                };
-                (encode(interfaces.a), interfaces.b.map(encode))
-            }),
+            self.tunnel_interfaces
+                .map(|interfaces| (encode(interfaces.a), interfaces.b.map(encode))),
             self.workers,
             self.budget_percent
                 .map(lambda_engine::cost::BudgetPercent::get),
+            self.aes67_interface.map(encode),
+            self.aes67_master,
         );
         write_atomic(paths.settings(), &cbor::encode(&document))
     }
@@ -367,7 +413,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn old_settings_migrate_and_tunnel_interfaces_round_trip() {
+    fn old_settings_migrate_and_network_settings_round_trip() {
         let root = std::env::temp_dir().join(format!("lambda-settings-{}", Uuid::now_v7()));
         let paths = Paths::open(&DataDir::At(root.clone())).unwrap();
         let old: LegacySettingsDocument = (
@@ -408,6 +454,24 @@ mod tests {
         assert_eq!(Settings::load(&paths).unwrap(), settings);
         settings.workers = std::num::NonZeroU16::new(3);
         settings.budget_percent = lambda_engine::cost::BudgetPercent::new(60);
+        let version3: Version3SettingsDocument = (
+            3,
+            version2.1,
+            version2.2,
+            version2.3,
+            version2.4,
+            version2.5,
+            settings.workers,
+            Some(60),
+        );
+        write_atomic(paths.settings(), &cbor::encode(&version3)).unwrap();
+        assert_eq!(Settings::load(&paths).unwrap(), settings);
+        assert_eq!(settings.aes67_master, Some(DEFAULT_AES67_PRIORITY1));
+        settings.aes67_interface = Some(tunnel_types::Interface {
+            address: "192.168.10.2".parse().unwrap(),
+            prefix: 24,
+        });
+        settings.aes67_master = None;
         settings.save(&paths).unwrap();
         assert_eq!(Settings::load(&paths).unwrap(), settings);
         assert!(paths.remote_clients().is_dir());

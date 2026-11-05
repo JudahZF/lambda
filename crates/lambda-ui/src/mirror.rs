@@ -18,9 +18,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lambda_model::{Edit, FxId, FxKind, InsertSlot, ModelError, ObjectRef, Show, StripRef};
 use lambda_protocol::{
-    Capabilities, Delta, DspLoad, EngineHello, EngineMessage, Failure, HostReport, MeterFrame,
-    Reason, RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, StateMode,
-    Telemetry,
+    Aes67Report, Capabilities, Delta, DspLoad, EngineHello, EngineMessage, Failure, HostReport,
+    MeterFrame, Reason, RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId,
+    StateMode, Telemetry,
 };
 
 use crate::meters::{Peak, StripLevels};
@@ -75,7 +75,7 @@ impl Rejection {
                 ObjectRef::Fx(fx) => show
                     .fx_owner(fx)
                     .or_else(|| self.new_fx_slot(fx).map(|slot| slot.strip)),
-                ObjectRef::Scene(_) | ObjectRef::Template(_) => None,
+                ObjectRef::Scene(_) | ObjectRef::Template(_) | ObjectRef::Stream(_) => None,
             })
             .collect()
     }
@@ -181,6 +181,13 @@ impl Mirror {
     /// The latest host report and the UI time when it came.
     pub fn host(&self) -> Option<(&HostReport, f64)> {
         self.host.as_ref().map(|(report, at)| (report, *at))
+    }
+
+    /// The AES67 state of the latest host report: PTP, the streams that
+    /// SAP announces, and the state of the show's streams. Present while
+    /// the show clock is AES67.
+    pub fn aes67(&self) -> Option<&Aes67Report> {
+        self.host.as_ref()?.0.aes67.as_ref()
     }
 
     /// The local copy of the running show, after the first snapshot. It

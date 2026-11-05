@@ -8,14 +8,16 @@ mod deterministic;
 #[path = "support/example.rs"]
 mod example;
 
+use std::num::NonZeroU8;
+
 use lambda_model::cbor::{self, CborError};
 use lambda_model::{
-    Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId, ChannelParam,
-    ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertCount, InsertSlot,
-    IoChannel, LoadError, MidiAction, ModelError, ObjectRef, OutputPatch, OutputSource, ParamGroup,
-    ParamId, ParamKind, ParamRef, ParamSet, ParamValue, Ramp, RecallScope, SampleRate, SceneId,
-    ScopeRule, SendParam, Setting, Show, ShowId, Solo, SourceSide, StripRef, StripSet, Tap,
-    TemplateFx, Width, load_show,
+    Aes67, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId,
+    ChannelParam, ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertCount,
+    InsertSlot, IoChannel, LoadError, MidiAction, ModelError, ObjectRef, OutputPatch, OutputSource,
+    PacketTime, ParamGroup, ParamId, ParamKind, ParamRef, ParamSet, ParamValue, Ramp, RecallScope,
+    ReceiveDelay, SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo,
+    SourceSide, StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
 };
 use uuid::Uuid;
 
@@ -36,8 +38,8 @@ fn example_show_is_valid_and_round_trips_byte_exact() {
 #[test]
 fn load_rejects_unknown_format_and_rate() {
     let mut bytes = cbor::encode(&example_show());
-    // The document starts with map(15), key 0, then the format version 1.
-    assert_eq!(bytes[..3], [0xaf, 0x00, 0x01]);
+    // The document starts with map(16), key 0, then the format version 1.
+    assert_eq!(bytes[..3], [0xb0, 0x00, 0x01]);
     bytes[2] = 0x02;
     assert_eq!(load_show(&bytes), Err(LoadError::Format(2)));
 
@@ -52,6 +54,70 @@ fn load_rejects_unknown_format_and_rate() {
     assert_eq!(
         load_show(&show),
         Err(LoadError::Cbor(CborError::UnknownValue))
+    );
+}
+
+/// A show without AES67 streams has no key 15, so a document written before
+/// AES67 existed loads unchanged, with the default receive delay.
+#[test]
+fn shows_without_aes67_streams_omit_the_section() {
+    let mut show = example_show();
+    show.aes67 = Aes67::default();
+    let bytes = cbor::encode(&show);
+    // map(15): keys 0 to 14 only.
+    assert_eq!(bytes[0], 0xaf);
+    assert_eq!(load_show(&bytes), Ok(show));
+}
+
+/// A sent packet holds at most 1440 bytes of L24 and 64 channels.
+#[test]
+fn send_channel_limit_follows_rate_and_packet_time() {
+    let cases = [
+        (PacketTime::Ms1, SampleRate::Hz48000, 10),
+        (PacketTime::Ms1, SampleRate::Hz96000, 5),
+        (PacketTime::Us125, SampleRate::Hz48000, 64),
+        (PacketTime::Us125, SampleRate::Hz96000, 40),
+    ];
+    for (time, rate, max) in cases {
+        assert_eq!(time.max_channels(rate), max, "{time:?} at {rate:?}");
+    }
+}
+
+/// AES67 streams change through edits. A rate change checks every send
+/// against the limit at the new rate. A send can end at the last AES67
+/// output.
+#[test]
+fn aes67_edits_and_rate_changes_keep_streams_valid() {
+    let mut show = example_show();
+    let mut mix = show.aes67.sends[0].clone();
+    mix.channels = NonZeroU8::new(10).unwrap();
+    let mut multitrack = show.aes67.sends[1].clone();
+    multitrack.output = IoChannel(88);
+    let puts = [Edit::PutSend(multitrack), Edit::PutSend(mix)];
+    let too_many = ModelError::StreamChannels {
+        stream: MIX,
+        channels: 10,
+        max: 5,
+    };
+    assert_eq!(show.apply(&puts), Err(too_many.clone()));
+    let mut at_48k = vec![Edit::SetRate(SampleRate::Hz48000)];
+    at_48k.extend(puts);
+    show.apply(&at_48k).unwrap();
+    assert_eq!(show.aes67.sends[0].channels.get(), 10);
+    assert_eq!(show.aes67.sends[1].output, IoChannel(88));
+    assert_eq!(
+        show.apply(&[Edit::SetRate(SampleRate::Hz96000)]),
+        Err(too_many)
+    );
+
+    let delay = ReceiveDelay::from_us(500).unwrap();
+    show.apply(&[Edit::RemoveStream(STAGE), Edit::SetReceiveDelay(delay)])
+        .unwrap();
+    assert!(show.aes67.receives.is_empty());
+    assert_eq!(show.aes67.delay, delay);
+    assert_eq!(
+        show.apply(&[Edit::RemoveStream(STAGE)]),
+        Err(ModelError::NotFound(ObjectRef::Stream(STAGE)))
     );
 }
 
@@ -183,6 +249,65 @@ fn validation_names_each_fault() {
             "stereo pair past the last channel",
             Box::new(|s| s.patch.inputs[3].input = IoChannel(u16::MAX)),
             ModelError::IoChannelRange(IoChannel(u16::MAX)),
+        ),
+        (
+            "stream ID used by a channel",
+            Box::new(|s| s.aes67.receives[0].id = StreamId(KICK.0)),
+            ModelError::DuplicateId(ObjectRef::Stream(StreamId(KICK.0))),
+        ),
+        (
+            "receive past the last AES67 input",
+            Box::new(|s| s.aes67.receives[0].input = IoChannel(128)),
+            ModelError::StreamRange(STAGE),
+        ),
+        (
+            "two receives at one input",
+            Box::new(|s| {
+                let mut copy = s.aes67.receives[0].clone();
+                copy.id = StreamId(Uuid::from_u128(0x74));
+                s.aes67.receives.push(copy);
+            }),
+            ModelError::StreamOverlap {
+                stream: StreamId(Uuid::from_u128(0x74)),
+                other: STAGE,
+            },
+        ),
+        (
+            "receive with no session name",
+            Box::new(|s| s.aes67.receives[0].session.clear()),
+            ModelError::SessionName(STAGE),
+        ),
+        (
+            "send past the last AES67 output",
+            Box::new(|s| s.aes67.sends[1].output = IoChannel(89)),
+            ModelError::StreamRange(MULTITRACK),
+        ),
+        (
+            "two sends share an output",
+            Box::new(|s| s.aes67.sends[1].output = IoChannel(4)),
+            ModelError::StreamOverlap {
+                stream: MULTITRACK,
+                other: MIX,
+            },
+        ),
+        (
+            "send above the channel limit",
+            Box::new(|s| s.aes67.sends[0].channels = NonZeroU8::new(6).unwrap()),
+            ModelError::StreamChannels {
+                stream: MIX,
+                channels: 6,
+                max: 5,
+            },
+        ),
+        (
+            "two sends with one session name",
+            Box::new(|s| s.aes67.sends[1].session = "Lambda mix".into()),
+            ModelError::SessionName(MULTITRACK),
+        ),
+        (
+            "two sends on one group",
+            Box::new(|s| s.aes67.sends[1].group = s.aes67.sends[0].group),
+            ModelError::DuplicateGroup(MULTITRACK),
         ),
         (
             "cue source is a missing bus",

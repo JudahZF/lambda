@@ -11,23 +11,32 @@
 //! messages (to a subscriber that asks for MIDI), and connection failures,
 //! limit the FX kinds that it runs, and mark the link as local.
 //!
+//! It runs AES67 as a PC engine declares it. With the AES67 clock, its
+//! host report carries an AES67 part that it makes itself, as a host does:
+//! the PTP state, three streams that SAP finds, and the state of each show
+//! stream. It sends the report again when that part changes. Tests can set
+//! the PTP state, or remove AES67 from the capabilities.
+//!
 //! Clones share one fake engine, so a test keeps a clone to drive it while
 //! the session owns the other.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::net::Ipv4Addr;
 use std::rc::Rc;
 
 use lambda_model::{
-    BusProfile, Change, DirectTap, Edit, FxKind, InsertCount, MidiPattern, ModelError, ObjectRef,
-    Scene, Show,
+    AES67_CHANNELS, BusProfile, Change, ClockSource, DirectTap, Edit, FxKind, InsertCount,
+    MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiPattern, ModelError, ObjectRef, PacketTime,
+    PtpDomain, Scene, Show,
 };
 use lambda_protocol::{
-    Accepted, Backend, BackendKind, Budget, BudgetBasis, Capabilities, ClientHello, ClientMessage,
-    ClockReport, Delta, DspLoad, EngineHello, EngineId, EngineKind, EngineMessage, Failure,
-    FxSupport, HostReport, InputReport, Limit, MeterFrame, PROTOCOL_VERSION, Reason, Refusal,
-    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
-    ShowEntry, ShowRequest, StateMode, Subscribe, Subscribed, Transaction,
+    Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
+    ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EngineHello, EngineId,
+    EngineKind, EngineMessage, Failure, FoundStream, FxSupport, HostReport, InputReport, Limit,
+    MeterFrame, PROTOCOL_VERSION, PtpState, Reason, RefClock, Refusal, RefusalReason, Rejected,
+    Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
+    StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
 };
 use uuid::Uuid;
 
@@ -41,8 +50,12 @@ const BLOCK_FRAMES: u16 = 64;
 pub const OBJECT_COST_NS: u64 = 50_000;
 /// The name of the fake's local device.
 pub const LOCAL_DEVICE: &str = "fake-device";
-/// The I/O channels of each fake backend, in and out.
+/// The I/O channels of each fake backend, in and out. The AES67 backend
+/// has [`AES67_CHANNELS`].
 pub const IO_CHANNELS: u16 = 16;
+/// The PTP grandmaster of the fake's network.
+pub const GRANDMASTER: ClockIdentity =
+    ClockIdentity([0x39, 0xa7, 0x94, 0xff, 0xfe, 0x07, 0xcb, 0xd0]);
 
 /// A fake engine behind an [`EngineLink`].
 #[derive(Clone)]
@@ -65,6 +78,9 @@ struct FakeEngine {
     host: HostReport,
     fx: Vec<FxKind>,
     local: bool,
+    aes67: bool,
+    ptp: PtpState,
+    found: Vec<FoundStream>,
 }
 
 impl FakeLink {
@@ -90,9 +106,13 @@ impl FakeLink {
                 unadmitted: Vec::new(),
                 midi: InputReport::Running,
                 osc: InputReport::Off,
+                aes67: None,
             },
             fx: FxKind::ALL.to_vec(),
             local: false,
+            aes67: true,
+            ptp: PtpState::Following,
+            found: found_streams(),
         })))
     }
 
@@ -129,6 +149,7 @@ impl FakeLink {
         assert_eq!(applied, Ok(()), "a fake commit must apply");
         engine.commit(change);
         engine.flush();
+        engine.report_aes67();
     }
 
     /// Sends a meter frame to the subscriber.
@@ -158,9 +179,10 @@ impl FakeLink {
     }
 
     /// Sends a new host report while the link is open, and after each
-    /// later hello.
-    pub fn send_host(&self, report: HostReport) {
+    /// later hello. The AES67 part is the fake's own.
+    pub fn send_host(&self, mut report: HostReport) {
         let mut engine = self.0.borrow_mut();
+        report.aes67 = engine.aes67_report();
         if engine.state == LinkState::Connected {
             engine
                 .outbox
@@ -172,6 +194,21 @@ impl FakeLink {
     /// Runs only the FX kinds in `kinds`, from the next hello.
     pub fn set_fx(&self, kinds: &[FxKind]) {
         self.0.borrow_mut().fx = kinds.to_vec();
+    }
+
+    /// Declares AES67 in the capabilities, or not, from the next hello.
+    pub fn set_aes67(&self, aes67: bool) {
+        self.0.borrow_mut().aes67 = aes67;
+    }
+
+    /// Sets the PTP state of the AES67 clock. The grandmaster goes while
+    /// unlocked.
+    pub fn set_ptp(&self, state: PtpState) {
+        let mut engine = self.0.borrow_mut();
+        engine.ptp = state;
+        if engine.state == LinkState::Connected {
+            engine.report_aes67();
+        }
     }
 
     /// Marks the link as local: this process hosts the engine.
@@ -212,8 +249,31 @@ impl FakeLink {
     /// The capabilities of the fake: a PC engine that runs the FX kinds
     /// `fx`, every insert count, bus profile and direct output tap, at the
     /// show's rate, with a JACK device and Tunnel of [`IO_CHANNELS`] in and
-    /// out each.
-    pub fn capabilities(show: &Show, fx: &[FxKind]) -> Capabilities {
+    /// out each. With `aes67`, it runs AES67 as a PC engine does, and has
+    /// the AES67 backend.
+    pub fn capabilities(show: &Show, fx: &[FxKind], aes67: bool) -> Capabilities {
+        let mut backends = vec![
+            Backend {
+                kind: BackendKind::Jack,
+                name: LOCAL_DEVICE.to_owned(),
+                inputs: IO_CHANNELS,
+                outputs: IO_CHANNELS,
+            },
+            Backend {
+                kind: BackendKind::Tunnel,
+                name: "Tunnel".to_owned(),
+                inputs: IO_CHANNELS,
+                outputs: IO_CHANNELS,
+            },
+        ];
+        if aes67 {
+            backends.push(Backend {
+                kind: BackendKind::Aes67,
+                name: "AES67".to_owned(),
+                inputs: AES67_CHANNELS,
+                outputs: AES67_CHANNELS,
+            });
+        }
         let load = DspLoad {
             used_ns: 0,
             budget_ns: 933_333,
@@ -223,20 +283,7 @@ impl FakeLink {
             rates: vec![show.rate],
             block_frames: BLOCK_FRAMES,
             latency: u32::from(BLOCK_FRAMES),
-            backends: vec![
-                Backend {
-                    kind: BackendKind::Jack,
-                    name: LOCAL_DEVICE.to_owned(),
-                    inputs: IO_CHANNELS,
-                    outputs: IO_CHANNELS,
-                },
-                Backend {
-                    kind: BackendKind::Tunnel,
-                    name: "Tunnel".to_owned(),
-                    inputs: IO_CHANNELS,
-                    outputs: IO_CHANNELS,
-                },
-            ],
+            backends,
             fx: fx
                 .iter()
                 .map(|&kind| FxSupport { kind, schema: 1 })
@@ -249,8 +296,40 @@ impl FakeLink {
                 load,
             },
             direct_taps: DirectTap::ALL.to_vec(),
+            aes67: aes67.then(|| Aes67Support {
+                packet_times: PacketTime::ALL.to_vec(),
+                max_payload: MAX_PAYLOAD_BYTES,
+                max_channels: MAX_STREAM_CHANNELS,
+            }),
         }
     }
+}
+
+/// The streams that the fake's SAP finds: a stage box that the demo show
+/// at 48 kHz receives, a recorder at 96 kHz, and a stream in an encoding
+/// that Lambda does not receive.
+fn found_streams() -> Vec<FoundStream> {
+    let ptp = RefClock::Ptp {
+        grandmaster: GRANDMASTER,
+        domain: PtpDomain::default(),
+    };
+    let stream =
+        |session: &str, host: u8, channels, rate_hz, encoding, packet_frames| FoundStream {
+            session: session.to_owned(),
+            source: Ipv4Addr::new(192, 168, 1, host),
+            group: Ipv4Addr::new(239, 69, 0, host),
+            port: 5004,
+            channels,
+            rate_hz,
+            encoding,
+            packet_frames,
+            refclk: ptp,
+        };
+    vec![
+        stream("Stage box", 20, 8, 48_000, StreamEncoding::L24, 48),
+        stream("Recorder", 21, 2, 96_000, StreamEncoding::L24, 96),
+        stream("Video", 22, 2, 48_000, StreamEncoding::Other, 48),
+    ]
 }
 
 impl EngineLink for FakeLink {
@@ -297,9 +376,10 @@ impl FakeEngine {
             engine: self.engine,
             run: self.run,
         }));
-        let capabilities = FakeLink::capabilities(&self.show, &self.fx);
+        let capabilities = FakeLink::capabilities(&self.show, &self.fx, self.aes67);
         self.outbox
             .push_back(EngineMessage::Capabilities(Box::new(capabilities)));
+        self.host.aes67 = self.aes67_report();
         self.outbox
             .push_back(EngineMessage::Host(Box::new(self.host.clone())));
     }
@@ -327,6 +407,53 @@ impl FakeEngine {
             .push_back(EngineMessage::Response(id, Box::new(response)));
         self.flush();
         self.outbox.extend(then);
+        self.report_aes67();
+    }
+
+    /// The AES67 part of the host report: present with the AES67 clock. A
+    /// receive runs when SAP finds its stream at the show rate.
+    fn aes67_report(&self) -> Option<Aes67Report> {
+        if !matches!(self.show.clock, ClockSource::Aes67 { .. }) {
+            return None;
+        }
+        let rate = self.show.rate.hz();
+        let receives = self.show.aes67.receives.iter().map(|receive| {
+            let found = self
+                .found
+                .iter()
+                .find(|found| found.session == receive.session);
+            let state = match found {
+                None => StreamState::Waiting,
+                Some(found) if found.rate_hz != rate => {
+                    StreamState::Failed(format!("the stream runs at {} Hz", found.rate_hz))
+                }
+                Some(_) => StreamState::Running,
+            };
+            StreamReport {
+                stream: receive.id,
+                state,
+            }
+        });
+        let sends = self.show.aes67.sends.iter().map(|send| StreamReport {
+            stream: send.id,
+            state: StreamState::Running,
+        });
+        Some(Aes67Report {
+            ptp: self.ptp,
+            grandmaster: (self.ptp != PtpState::Unlocked).then_some(GRANDMASTER),
+            found: self.found.clone(),
+            streams: receives.chain(sends).collect(),
+        })
+    }
+
+    /// Sends the host report again when its AES67 part changed.
+    fn report_aes67(&mut self) {
+        let aes67 = self.aes67_report();
+        if aes67 != self.host.aes67 {
+            self.host.aes67 = aes67;
+            self.outbox
+                .push_back(EngineMessage::Host(Box::new(self.host.clone())));
+        }
     }
 
     /// Moves the staged deltas to the outbox.

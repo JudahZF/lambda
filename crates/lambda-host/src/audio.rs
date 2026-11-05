@@ -1,5 +1,5 @@
 //! Local device I/O through quanta-audio-io, and the [`Clock`] contract that
-//! every clock source (a local device or Tunnel) implements.
+//! every clock source (a local device, Tunnel or AES67) implements.
 //!
 //! A clock calls [`IoSide::process`] once per block from its I/O thread. The
 //! host opens the clock first, reads its format ([`ClockInfo`]), starts an
@@ -26,6 +26,31 @@ pub const REQUESTED_FRAMES: u16 = 64;
 /// The `SCHED_FIFO` level of the DSP workers when the device gives no I/O
 /// priority to stay below (macOS, where the workgroup does the job).
 pub const DEFAULT_WORKER_LEVEL: u8 = 70;
+
+const MS_48K: BlockFrames = match BlockFrames::new(48) {
+    Some(block) => block,
+    None => panic!("48 frames is a valid block"),
+};
+
+const MS_96K: BlockFrames = match BlockFrames::new(96) {
+    Some(block) => block,
+    None => panic!("96 frames is a valid block"),
+};
+
+/// The engine format of an AES67 show: 1 ms blocks at the show rate and
+/// 128 AES67 inputs and outputs
+/// ([`lambda_model::AES67_CHANNELS`]).
+pub(crate) fn aes67_format(rate: SampleRate) -> (BlockFrames, IoChannels) {
+    let block = match rate {
+        SampleRate::Hz48000 => MS_48K,
+        SampleRate::Hz96000 => MS_96K,
+    };
+    let io = IoChannels {
+        inputs: lambda_model::AES67_CHANNELS,
+        outputs: lambda_model::AES67_CHANNELS,
+    };
+    (block, io)
+}
 
 /// The fixed format of a running clock and the facts that the host reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +182,19 @@ pub enum ClockError {
     /// The network thread has not taken earlier engine attachments.
     #[error("Tunnel is busy; the host will retry the engine attachment")]
     TunnelBusy,
+    /// AES67 needs an explicit network interface in the settings.
+    #[error("AES67 needs --aes67-interface IPv4[/PREFIX] in the host settings")]
+    Aes67Unavailable,
+    /// This platform has no AES67 I/O yet: it runs on Linux only.
+    #[error("AES67 runs only on Linux in this Lambda version")]
+    Aes67Unsupported,
+    /// The AES67 I/O did not start.
+    #[cfg(target_os = "linux")]
+    #[error(transparent)]
+    Aes67(#[from] crate::aes67::Aes67Error),
+    /// The AES67 block thread has not taken earlier engine attachments.
+    #[error("AES67 is busy; the host will retry the engine attachment")]
+    Aes67Busy,
 }
 
 /// A clock source: it drives the engine's [`IoSide`] once per block.
@@ -359,6 +397,33 @@ impl IoBlock for DeviceBlock<'_> {
 
     fn output_channels(&self) -> usize {
         self.0.output_channels()
+    }
+}
+
+/// One engine block in planar buffers of up to `N` frames per channel: the
+/// I/O buffers of the network clocks (Tunnel and AES67).
+pub(crate) struct PlanarBlock<'a, const N: usize> {
+    pub(crate) input: &'a [[f32; N]],
+    pub(crate) output: &'a mut [[f32; N]],
+    pub(crate) frames: usize,
+}
+
+impl<const N: usize> IoBlock for PlanarBlock<'_, N> {
+    fn input(&self, channel: usize) -> Option<&[f32]> {
+        self.input
+            .get(channel)
+            .map(|samples| &samples[..self.frames])
+    }
+
+    fn output(&mut self, channel: usize) -> Option<&mut [f32]> {
+        let frames = self.frames;
+        self.output
+            .get_mut(channel)
+            .map(|samples| &mut samples[..frames])
+    }
+
+    fn output_channels(&self) -> usize {
+        self.output.len()
     }
 }
 

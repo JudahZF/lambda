@@ -491,6 +491,7 @@ fn start_live(fixture: Fixture, probe: &Arc<Probe>) -> (Driver, [JoinHandle<()>;
         engine: EngineId(fixture.show.id.0),
         plan,
         fx: lambda_engine::FxKinds::default(),
+        aes67: true,
         policy: Policy {
             pool: NonZeroU16::new(2).expect("two workers"),
             workers: WorkerChoice::All,

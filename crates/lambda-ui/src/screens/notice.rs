@@ -3,10 +3,11 @@
 use egui::{Align2, Pos2, Sense, Ui};
 use lambda_model::{
     BusId, BusParam, ChannelParam, Edit, FxId, FxKind, InsertSlot, IoChannel, ModelError,
-    ObjectRef, ParamRef, SceneId, SendParam, Show, SourceSide, StripRef, TemplateId,
+    ObjectRef, ParamRef, SceneId, SendParam, Show, SourceSide, StreamId, StripRef, TemplateId,
 };
 use lambda_protocol::{
-    ClockReport, Failure, HostFault, HostReport, InputReport, Limit, Reason, RefusalReason,
+    ClockReport, Failure, HostFault, HostReport, InputReport, Limit, PtpState, Reason,
+    RefusalReason,
 };
 use uuid::Uuid;
 
@@ -67,6 +68,16 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
             .map_or_else(
                 || format!("template {}", short_id(id.0)),
                 |t| t.name.clone(),
+            ),
+        ObjectRef::Stream(id) => show
+            .and_then(|show| {
+                let receives = show.aes67.receives.iter().map(|r| (r.id, &r.session));
+                let sends = show.aes67.sends.iter().map(|s| (s.id, &s.session));
+                receives.chain(sends).find(|(stream, _)| *stream == id)
+            })
+            .map_or_else(
+                || format!("AES67 stream {}", short_id(id.0)),
+                |(_, session)| format!("AES67 stream {session}"),
             ),
     }
 }
@@ -155,6 +166,7 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
     let fx = |id: FxId| name(ObjectRef::Fx(id));
     let scene = |id: SceneId| name(ObjectRef::Scene(id));
     let template = |id: TemplateId| name(ObjectRef::Template(id));
+    let stream = |id: StreamId| name(ObjectRef::Stream(id));
     let param = |target: ParamRef| param_name(show, target);
     let slot = |slot: InsertSlot| {
         format!(
@@ -276,6 +288,27 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
         ModelError::DuplicateSetting { scene: id, target } => {
             format!("{} stores {} more than once", scene(*id), param(*target))
         }
+        ModelError::StreamRange(id) => {
+            format!("{} passes the last AES67 channel", stream(*id))
+        }
+        ModelError::StreamOverlap { stream: id, other } => {
+            format!("{} overlaps {}", stream(*id), stream(*other))
+        }
+        ModelError::StreamChannels {
+            stream: id,
+            channels,
+            max,
+        } => format!(
+            "{} has {channels} channels. At this rate and packet time, a packet holds {max}",
+            stream(*id)
+        ),
+        ModelError::SessionName(id) => format!(
+            "{} has an empty session name, or another send has the same name",
+            stream(*id)
+        ),
+        ModelError::DuplicateGroup(id) => {
+            format!("{} has the multicast group of another send", stream(*id))
+        }
     };
     capitalized(text)
 }
@@ -311,6 +344,7 @@ pub fn reason_text(reason: &Reason) -> String {
             format!("Bus inputs: needs {needed} connections, the profile has {available}")
         }
         Limit::Rate => format!("Rate: this engine does not run {needed} Hz"),
+        Limit::Aes67 => "AES67: this engine does not run AES67".to_owned(),
     }
 }
 
@@ -427,8 +461,8 @@ pub fn reasons_line(reasons: &[Reason], show: Option<&Show>) -> String {
 }
 
 /// The notices of an engine's host report, `age` seconds after it came:
-/// an engine fault or else a clock wait, a show that does not run, and
-/// failed MIDI and OSC inputs. Names come from `show`. With `local`, this
+/// an engine fault or else a clock wait or a PTP clock without a
+/// grandmaster, a show that does not run, and failed MIDI and OSC inputs. Names come from `show`. With `local`, this
 /// process hosts the engine, so a fault offers
 /// [`NoticeAction::RestartEngine`]; a remote engine restarts on its own
 /// machine.
@@ -473,6 +507,22 @@ pub fn report_notices(
             message: format!("Waiting for the clock: {reason}. Controls work; audio is silent."),
             action: None,
         });
+    } else if let Some(aes67) = &report.aes67 {
+        let message = match aes67.ptp {
+            PtpState::Unlocked => Some("No PTP lock yet. Controls work; audio is silent."),
+            PtpState::Holdover => {
+                Some("The grandmaster is gone. The clock keeps its last rate until it returns.")
+            }
+            PtpState::Following | PtpState::Master => None,
+        };
+        if let Some(message) = message {
+            notices.push(HostNotice {
+                level: NoticeLevel::Warn,
+                title: "PTP",
+                message: message.to_owned(),
+                action: None,
+            });
+        }
     }
     if !report.unadmitted.is_empty() {
         notices.push(HostNotice {
@@ -629,8 +679,9 @@ pub fn link_line(ui: &mut Ui, failure: Option<ConnectError>, connect: bool) -> b
 #[cfg(test)]
 mod tests {
     use lambda_model::{
-        BusId, Channel, ChannelId, ClockSource, FxId, FxInstance, FxKind, InsertCount, ModelError,
-        ObjectRef, ParamRef, SampleRate, Show, ShowId, Width,
+        Aes67Receive, BusId, Channel, ChannelId, ClockSource, FxId, FxInstance, FxKind,
+        InsertCount, IoChannel, ModelError, ObjectRef, ParamRef, SampleRate, Show, ShowId,
+        StreamId, Width,
     };
     use lambda_protocol::{Limit, Reason, Rejected, Revision};
     use uuid::Uuid;
@@ -639,8 +690,9 @@ mod tests {
     use crate::mirror::{Notice, Rejection};
 
     /// A model error names objects as the operator knows them: a strip by
-    /// its name, an FX by its kind and position, and an object that the
-    /// show does not hold by its kind and a short ID, never a Debug ID.
+    /// its name, an FX by its kind and position, an AES67 stream by its
+    /// session name, and an object that the show does not hold by its kind
+    /// and a short ID, never a Debug ID.
     #[test]
     fn model_errors_name_objects_not_ids() {
         let mut show = Show::new(
@@ -672,6 +724,21 @@ mod tests {
         assert_eq!(
             model_error_text(&missing, Some(&show)),
             "Bus 12345678 does not exist"
+        );
+        let stage = StreamId(Uuid::from_u128(4));
+        show.aes67.receives.push(Aes67Receive {
+            id: stage,
+            session: "Stage box".into(),
+            input: IoChannel(0),
+        });
+        let channels = ModelError::StreamChannels {
+            stream: stage,
+            channels: 12,
+            max: 10,
+        };
+        assert_eq!(
+            model_error_text(&channels, Some(&show)),
+            "AES67 stream Stage box has 12 channels. At this rate and packet time, a packet holds 10"
         );
     }
 

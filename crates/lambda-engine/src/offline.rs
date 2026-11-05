@@ -64,6 +64,7 @@ impl Offline {
                 engine: EngineId(show.id.0),
                 plan,
                 fx: config.fx,
+                aes67: true,
                 policy: Policy {
                     pool: config.workers,
                     workers: WorkerChoice::All,

@@ -13,7 +13,7 @@ use crate::param::ParamRef;
 macro_rules! bounded_u8 {
     ($(#[$doc:meta])* $name:ident, $max:literal) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub struct $name(u8);
 
         impl $name {
@@ -52,6 +52,8 @@ macro_rules! bounded_u8 {
         }
     };
 }
+
+pub(crate) use bounded_u8;
 
 bounded_u8!(
     /// A MIDI channel, 0 to 15 (shown to operators as 1 to 16). CDDL

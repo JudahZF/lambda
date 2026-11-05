@@ -226,6 +226,10 @@ host (architecture section 8.4):
   the reason; the host tries again.
 - `unadmitted`: why the show does not run on this engine. Empty: it runs.
 - `midi` and `osc`: `Off`, `Running`, or `Failed` with the reason.
+- `aes67`: present only while the show clock is AES67. The PTP state and
+  grandmaster, the streams that SAP announces (a client patches a receive
+  by session name), and the state of each show stream. The host does not
+  fill it yet (AES67 plan, phase A4).
 
 The host sends the report after each hello and capabilities, and again to every
 client with an accepted hello whenever it changes, also while the engine is

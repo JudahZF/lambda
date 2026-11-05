@@ -1,5 +1,5 @@
 //! Versioned Lambda show model: channels, buses, inserts, FX instances,
-//! patch, cue bus, scenes.
+//! patch, cue bus, scenes, AES67 streams.
 //!
 //! - [`Show`] is the show document. [`load_show`] reads one of any
 //!   supported format version; [`cbor::encode`] writes one.
@@ -15,6 +15,7 @@
 //! catalogue. All encoding is deterministic CBOR; `spec/protocol.cddl` is
 //! the schema. No I/O.
 
+mod aes67;
 pub mod cbor;
 mod control;
 mod edit;
@@ -30,6 +31,10 @@ mod strip;
 mod template;
 mod validate;
 
+pub use aes67::{
+    AES67_CHANNELS, Aes67, Aes67Receive, Aes67Send, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS,
+    MulticastGroup, PacketTime, PtpDomain, ReceiveDelay,
+};
 pub use control::{
     DEFAULT_OSC_PORT, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern,
     OscSettings, U7,
@@ -37,7 +42,7 @@ pub use control::{
 pub use edit::{Change, Edit, InsertSlot};
 pub use error::ModelError;
 pub use fx::{FxInstance, ParamValues};
-pub use id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StripRef, TemplateId};
+pub use id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StreamId, StripRef, TemplateId};
 pub use migrate::{LoadError, load_show};
 pub use param::{
     BusParam, ChannelParam, MAX_RAMP_MS, ParamGroup, ParamRef, ParamSet, ParamValue, Ramp,

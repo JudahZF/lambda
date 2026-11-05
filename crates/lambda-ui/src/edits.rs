@@ -1,11 +1,15 @@
 //! Builds the transactions of the screens: new channels (with a
-//! template), new buses, new FX instances and MIDI bindings. Pure: the
-//! engine admits and commits them.
+//! template), new buses, new FX instances, MIDI bindings and AES67 sends.
+//! Pure: the engine admits and commits them.
+
+use std::net::Ipv4Addr;
+use std::num::NonZeroU8;
 
 use lambda_model::{
-    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, Edit, FxId, FxInstance, FxKind,
-    InsertCount, InsertSlot, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage,
-    MidiPattern, ModelError, ParamRef, SceneId, Show, StripRef, TemplateId, U7, Width, range,
+    AES67_CHANNELS, Aes67Send, Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId,
+    Edit, FxId, FxInstance, FxKind, InsertCount, InsertSlot, IoChannel, MidiAction, MidiBinding,
+    MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup, PacketTime,
+    ParamRef, SceneId, Show, StreamId, StripRef, TemplateId, U7, Width, range,
 };
 
 use crate::screens::strip::{Base, base_param};
@@ -264,6 +268,97 @@ pub fn bind(show: &Show, pattern: MidiPattern, control: MidiControl) -> Edit {
         action: control.action(),
     });
     Edit::SetMidiMap(MidiMap(map))
+}
+
+/// What the AES67 send form asks for: a new send, or a change to the send
+/// with the same ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendForm {
+    /// The ID of the send.
+    pub id: StreamId,
+    /// The SDP session name, as typed.
+    pub session: String,
+    /// The channel count, 1 or more.
+    pub channels: u8,
+    /// The first AES67 output, from 0.
+    pub output: u16,
+    /// The packet time.
+    pub packet_time: PacketTime,
+    /// The multicast group, as typed. Blank: the engine picks one.
+    pub group: String,
+}
+
+impl SendForm {
+    /// A form for a new stereo send at 1 ms, named `Lambda n` with the
+    /// lowest free `n`, from the first output after the other sends.
+    pub fn new(show: &Show) -> Self {
+        let sends = &show.aes67.sends;
+        let session = (1..=sends.len() + 1)
+            .map(|n| format!("Lambda {n}"))
+            .find(|name| sends.iter().all(|send| send.session != *name))
+            .unwrap_or_default();
+        let channels = 2;
+        let after = sends
+            .iter()
+            .map(|send| send.output.0 + u16::from(send.channels.get()))
+            .max()
+            .unwrap_or(0);
+        Self {
+            id: StreamId::generate(),
+            session,
+            channels,
+            output: after.min(AES67_CHANNELS - u16::from(channels)),
+            packet_time: PacketTime::Ms1,
+            group: String::new(),
+        }
+    }
+
+    /// The form for a change to `send`.
+    pub fn of(send: &Aes67Send) -> Self {
+        Self {
+            id: send.id,
+            session: send.session.clone(),
+            channels: send.channels.get(),
+            output: send.output.0,
+            packet_time: send.packet_time,
+            group: send
+                .group
+                .map(|group| group.get().to_string())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The send of the form, or what is wrong with it. The engine checks
+    /// the rest: the channel limit, overlaps and repeated names or groups.
+    ///
+    /// # Errors
+    ///
+    /// The words for the operator when the name is blank, or the group is
+    /// not a multicast address.
+    pub fn send(&self) -> Result<Aes67Send, &'static str> {
+        let session = self.session.trim();
+        if session.is_empty() {
+            return Err("Enter a session name.");
+        }
+        let channels = NonZeroU8::new(self.channels).ok_or("A send has 1 channel or more.")?;
+        let group = match self.group.trim() {
+            "" => None,
+            typed => {
+                let address: Ipv4Addr = typed
+                    .parse()
+                    .map_err(|_| "The group is not an IPv4 address.")?;
+                Some(MulticastGroup::new(address).ok_or("The group is not a multicast address.")?)
+            }
+        };
+        Ok(Aes67Send {
+            id: self.id,
+            session: session.to_owned(),
+            channels,
+            output: IoChannel(self.output),
+            packet_time: self.packet_time,
+            group,
+        })
+    }
 }
 
 #[cfg(test)]

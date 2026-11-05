@@ -43,8 +43,6 @@
             libxrandr
             libxi
           ];
-        in
-        {
           default = pkgs.mkShell {
             packages =
               [
@@ -74,6 +72,31 @@
               pkgs.lib.makeLibraryPath (guiLibs ++ [ pkgs.jack2 ])
             );
           };
+        in
+        {
+          inherit default;
+          # The AES67 end-to-end tests (lambda-host tests/aes67_gstreamer.rs):
+          # GStreamer as the software AES67 peer, with its Python bindings
+          # (GI_TYPELIB_PATH), and linuxptp as another grandmaster.
+          aes67 = default.overrideAttrs (old: {
+            nativeBuildInputs = old.nativeBuildInputs ++ [
+              pkgs.gobject-introspection
+              (pkgs.python3.withPackages (ps: [
+                ps.pygobject3
+                ps.gst-python
+              ]))
+              pkgs.linuxptp
+              pkgs.iproute2
+              pkgs.util-linux
+            ];
+            buildInputs =
+              (old.buildInputs or [ ])
+              ++ (with pkgs.gst_all_1; [
+                gstreamer
+                gst-plugins-base
+                gst-plugins-good
+              ]);
+          });
         }
       );
     };

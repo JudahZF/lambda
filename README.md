@@ -20,6 +20,11 @@ through the control protocol. The repository was spelled `lamda` until
  : the PC engine and the
   Lambda-wide decisions of 3 October 2026 (channel base, buses, scenes, cue
   bus, control transport, Tunnel endpoints), with phases and checks.
+- [AES67 plan](plans/2026-11-05-lambda-aes67-plan.html): AES67 as a third
+  audio path and clock source of the PC engine, with PTP follow and master
+  modes and SAP discovery. Status: the show model and the protocol (phase
+  A3) and the host's AES67 I/O on Linux (phase A4) are done; the UI (A5)
+  and the checks with real devices (A6) are not.
 - [Quanta product split](../plans/2026-10-02-quanta-product-split.html)
  : Lambda owns all mixing
   and effects, including later effects racks and bus placement across
@@ -54,10 +59,11 @@ through the control protocol. The repository was spelled `lamda` until
 
 Dependencies outside this repository:
 
-- `quanta-audio-io` and Tunnel (`tunnel-host`, `tunnel-device`,
-  `tunnel-types`), each pinned to a git revision on an SSH remote. Cargo
-  fetches them with the system `git` and your SSH agent
-  (`.cargo/config.toml`).
+- `quanta-audio-io`, `quanta-aes67` (the sans-IO AES67 core: RTP, SDP,
+  SAP, receiver, packetiser) and Tunnel (`tunnel-host`, `tunnel-device`,
+  `tunnel-types`, `tunnel-ptp`, `tunnel-os`), each pinned to a git revision
+  on an SSH remote. Cargo fetches them with the system `git` and your SSH
+  agent (`.cargo/config.toml`).
 
 ## Build and test
 
@@ -78,12 +84,18 @@ Some tests are `#[ignore]` because they need more than the build:
 | `lambda-host` `host_jack`, `e2e_remote_jack` | `jackd` from the dev shell. Each test starts a private server with the dummy driver. |
 | `lambda-host` `midi_osc_control` (ALSA test) | Access to `/dev/snd/seq`. Without it, the test prints a skip message. |
 | `lambda-host` `server_control` (DNS-SD test) | A network interface with multicast. |
+| `lambda-host` `aes67_gstreamer` | Unprivileged user namespaces (`unshare`) and the `aes67` dev shell: GStreamer with its Python bindings, and `ptp4l`. |
+| `lambda-host` `aes67_gstreamer` `every_sample_arrives_within_the_declared_latency` | As above, and real-time priority (`RLIMIT_RTPRIO`). It fails on this rig: see Status. |
 
 Run them with:
 
 ```sh
 nix develop -c cargo test -p lambda-host -- --include-ignored
+nix develop .#aes67 -c cargo test -p lambda-host --test aes67_gstreamer -- --ignored passthrough
 ```
+
+The AES67 tests run in a private user, network and mount namespace with a
+veth pair; they never touch your network.
 
 The JACK tests never connect to your own JACK or PipeWire server. jack2 has
 only 8 server registry slots. The tests stop their servers with SIGTERM; if
@@ -127,6 +139,50 @@ pw-metadata -n settings 0 clock.force-quantum 128
 pw-metadata -n settings 0 clock.force-quantum 0
 ```
 
+### AES67 (Linux)
+
+A show whose clock is AES67 runs on the AES67 network: its PTP domain is
+the clock, and the engine has 128 AES67 inputs and 128 AES67 outputs at the
+show rate (48 or 96 kHz), in 1 ms blocks. Set the AES67 interface once; the
+host saves it in the settings:
+
+```sh
+nix develop -c cargo run -p lambda-engine-bin -- serve --aes67-interface 192.168.10.2/24
+```
+
+- `--aes67-interface IPv4[/PREFIX]`: the interface of the AES67 network.
+  Without it, an AES67 show waits for its clock.
+- `--aes67-master on|off`: with `on` (the default) the engine is the PTP
+  grandmaster when the network has no better clock. It announces priority1
+  250 and clockClass 248, so any real grandmaster wins. With `off` it only
+  follows.
+- `--aes67-priority1 N` (0 to 254): the priority1 of the master mode.
+
+PTP binds UDP ports 319 and 320. Give the binary `CAP_NET_BIND_SERVICE`
+(`setcap cap_net_bind_service=ep`), or run it where these ports are free to
+bind. PTP uses software timestamps.
+
+Streams are part of the show (`Aes67Receive`, `Aes67Send`; the UI for them
+is plan phase A5):
+
+- A receive names an SDP session that SAP announces, and its first AES67
+  input. The host subscribes it when SAP finds it. It must be L16 or L24 at
+  the show rate, with 1 ms or 125 µs packets; a stream at another rate, or
+  with a PTP reference on another domain, is not run and the host report
+  says why. So is a stream whose channels pass input 128 or cover the
+  first input of another receive.
+- A send sends L24 at the show rate from its first AES67 output, with
+  payload type 98 to port 5004 of its group (the show's group, or one that
+  the host picks in 239.69.0.0/16). The host announces it by SAP every 30 s
+  with the current grandmaster, and deletes the announcement when the send
+  stops.
+- The receive delay D (default 2 ms) is the same for all receives. The
+  declared latency of an AES67 show is one block (1 ms) plus D, plus the
+  show's DSP latency: 3 ms by default.
+
+Dante devices take part only in AES67 mode (set in Dante Controller), at
+48 kHz with 1 ms packets.
+
 ### Headless engine
 
 The headless engine:
@@ -142,9 +198,10 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
 - `serve` runs until Ctrl-C or SIGTERM. Options: `--data-dir D`, `--port P`
   (default 5190), `--name N`, `--midi-input NAME` (repeat for each input)
   and `--tunnel-interface IPv4[/PREFIX]` (once for Tunnel path A, again for
-  path B), `--workers N` and `--budget PERCENT` (1 to 100, default 70). The
-  host saves these options in the data directory settings. The desktop
-  accepts the same MIDI, Tunnel, worker and budget options (but not `--name`).
+  path B), the AES67 options (see above), `--workers N` and
+  `--budget PERCENT` (1 to 100, default 70). The host saves these options in
+  the data directory settings. The desktop accepts the same MIDI, Tunnel,
+  AES67, worker and budget options (but not `--name`).
 - `calibrate` measures and stores a new cost table for the show's clock.
   The engine also measures one by itself at the first start with a new
   rate, block size or pool size.
@@ -205,6 +262,29 @@ Verified by tests on Linux (x86_64):
 - MIDI from an ALSA virtual port, including reconnect, and OSC over UDP.
 - All 128 Tunnel inputs and outputs in a simulated system at 96 kHz, at
   the declared latency, with receive counters in telemetry.
+- AES67 in the show and the protocol: the AES67 clock source, receive and
+  send streams with their validation, the AES67 capabilities, host report
+  and telemetry round-trip through CBOR and match the schema. An engine
+  without AES67 says why an AES67 show does not run.
+- AES67 audio on Linux (`aes67_gstreamer`, in network namespaces on one
+  host, 48 kHz, 2 channels, 1 ms packets): GStreamer sends L24 noise with a
+  non-zero `mediaclk` offset, announced by SAP; Lambda subscribes it by its
+  session name, passes it through a show at unity gain and sends it back.
+  Every sample that Lambda sends is the GStreamer sample exactly the
+  declared latency (144 frames: 1 ms block + 2 ms D) before it, and
+  GStreamer depayloads Lambda's packets unchanged. Lambda's SAP
+  announcement names the current grandmaster; Lambda deletes it at
+  shutdown. This passes with Lambda as the PTP grandmaster and with
+  `ptp4l -S` (priority1 100) as the grandmaster that Lambda follows. The
+  host report gives the PTP state, grandmaster, found streams and stream
+  states; telemetry gives the PTP offset and the receive counters. Lambda
+  as master serves TAI; `ptp4l -S` served a timescale 37 s away, so the
+  change from Lambda to ptp4l stepped the timeline and the streams started
+  again.
+- Stream rules (unit tests): range and overlap checks of found receives,
+  rate and domain checks, and stable groups that avoid groups in use. The
+  block thread follows the media clock (fake clock), and its block path
+  does not allocate or free.
 - The UI draws every screen and overlay without a window.
 
 Checked by hand on Linux on 11 October 2026, with a private PipeWire 1.6.9
@@ -235,6 +315,18 @@ Not done:
   load per machine.
 - Tunnel on a real network (128 inputs and outputs from another host), and
   Tunnel on macOS.
+- AES67 timing on this rig: without real-time priority (`RLIMIT_RTPRIO`
+  0), the DSP lead runs at normal priority and misses some blocks. In 5 s,
+  0.05 to 0.25 % of the samples are zeros (engine underruns; the AES67
+  receive counters show no late or lost packets), and after a long stall
+  the engine plays a few blocks late until it catches up. The strict variant
+  of the test, which allows none of this, needs a machine with real-time
+  priority and has not run.
+- AES67 with real devices (plan phase A6): a third-party AES67 device and
+  a Dante device in AES67 mode, on a real switch, with an 8-hour run. Not
+  on macOS. Hardware timestamps for PTP.
+- The AES67 UI (plan phase A5): the Patch screen for streams and the AES67
+  settings.
 - A Reset pairing control outside the pairing prompt.
 - Distribution: a signed macOS app and a Linux tarball with a systemd unit.
 

@@ -18,9 +18,10 @@ repository holds the PC engine, its host, the operator UI and the apps.
   role boundary. Hardware capacity and sizing belong in Qubit
   (`../qubit/plans/`), not here.
 - `../plans/2026-10-02-quanta-product-split.html`: Lambda owns all mixing
-  and effects. Network audio is Tunnel (`../tunnel`); do not design audio
-  transport here. UI-to-engine control is Lambda's own WebSocket + CBOR
-  protocol.
+  and effects. Network audio is Tunnel (`../tunnel`); the PC engine also
+  speaks AES67 through the shared `quanta-aes67` crate (amended 5 November
+  2026). Do not design audio transport here. UI-to-engine control is
+  Lambda's own WebSocket + CBOR protocol.
 
 ## Specs and their owners
 
