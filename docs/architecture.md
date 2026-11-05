@@ -23,7 +23,7 @@ Other documents:
 | `lambda-dsp` | nothing in the workspace | Kernels for the base strip operations and every FX kind. The FX catalogue: kinds and parameter descriptors. No threads, no I/O, no allocation after `prepare`. |
 | `lambda-model` | `lambda-dsp` (catalogue only) | The versioned show model: stable IDs, channels, buses, inserts, FX instances, patch, cue bus, scenes, recall safes, MIDI and OSC maps, templates, AES67 streams. Validation, edits and migrations. No I/O. |
 | `lambda-protocol` | `lambda-model` | Control messages, their CBOR encoding, capabilities, admission results, revisions. No transport. The CDDL schema is `spec/protocol.cddl`. |
-| `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), scenes, show store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime. |
+| `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), plug-in racks (`rack`, the engine side only), scenes, show store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime, no worker processes. |
 | `lambda-client` | `lambda-model`, `lambda-protocol` | The remote engine link, with no audio: the TLS WebSocket + CBOR transport (`RemoteLink`), reconnect after link loss (`Connection`), pairing, DNS-SD browsing (`discover`, `Browser`), and token and pin storage behind `CredentialStore` (`FileStore` on the desktop). Its `wire` module is the wire format that the server shares. It must not depend on `lambda-host` or `lambda-engine`, and must build for `aarch64-linux-android` (section 2). |
 | `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `lambda-client` (`wire` only), `quanta-audio-io`, Tunnel | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, the DNS-SD advertisement, data directory. The async runtimes live here and in `lambda-client` only. |
 | `lambda-ui` | `lambda-model`, `lambda-protocol`, `lambda-dsp` | The egui operator UI. Talks to an engine through an `EngineLink` only. |
@@ -90,6 +90,8 @@ call. They match Tunnel `docs/architecture.md` section 10.
 1. No allocation and no free. Every buffer exists before the first block.
 2. No lock that another thread can hold, no file or log I/O, no blocking
    system call. The only waits are for the next block and at a layer barrier.
+   A plug-in rack never waits for its workers: it reads and publishes
+   memory, and wakes them with a non-blocking call (section 5.1).
 3. Hand-offs between threads are wait-free single-producer single-consumer
    rings (`rtrb`) or atomics.
 4. Objects that leave the real-time side (old plans, old buffers) go back to
@@ -124,7 +126,9 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - An FX instance whose kind the engine does not run is a **placeholder**.
   `EngineConfig::fx` (and `OfflineConfig::fx`) selects the kinds that run;
   the default (`FxKinds::ALL`) runs the whole catalogue, and the host uses
-  the default. The compiler (`Layout::new(show, config, fx)`) gives a
+  the default. `FxKind::Plugin` runs only with `EngineConfig::racks` (the
+  host's plug-in side, section 5.1); without it a plug-in is a
+  placeholder, as on the Qubit role. The compiler (`Layout::new(show, config, fx)`) gives a
   placeholder no kernel, no latency and no cost. Audio passes through it
   bit-exactly and its gain reduction is zero. It keeps its settings and its
   parameter and bypass slots, so edits and recompiles keep them.
@@ -149,6 +153,11 @@ call. They match Tunnel `docs/architecture.md` section 10.
   (`SPINS_BEFORE_YIELD`), so a pool with more workers than free cores does
   not stall for a whole time slice. Between blocks, workers sleep until the
   lead wakes them.
+- After each layer, the thread that completes it runs
+  `Program::layer_done` once: the last worker at the layer's barrier (after
+  it opens the barrier), or the lead after the last layer, before it builds
+  the output block. The hook must not block. Plug-in racks use it to wake
+  their workers (section 5.1).
 - The pool (`lambda_engine::exec`) does not know what a task does: it runs
   any `Program` (layer sizes, worker count, `run(task)`). `Pool::install`
   swaps the program between blocks and gives the old one back to be freed
@@ -177,6 +186,69 @@ call. They match Tunnel `docs/architecture.md` section 10.
   caps only. When the clock opens, admission checks the measured budget; a
   stored show that does not fit plays silence and the host reports its
   reasons.
+
+### 5.1 Plug-in racks
+
+The plan is the [Lambda PC product plan](../plans/2026-11-05-lambda-pc-product-plan.html),
+sections 04 and 05. VST3 plug-ins run in Superposition's worker processes,
+outside the engine. `lambda_engine::rack` is the engine side; it has no OS
+code.
+
+- A `FxKind::Plugin` instance holds a plug-in reference (class ID, name,
+  vendor, version, native or Windows), a state blob, normalized parameter
+  values by VST3 parameter ID, and a latency reserve in frames. Its
+  parameters are not in the static catalogue: the host gives them
+  (`PluginRequest::Params`).
+- A **rack** is each contiguous run of plug-in inserts on one strip. Empty
+  insert positions do not split a run; another FX kind does. The strip
+  task runs the rack at its insert position: it reads the rack output of
+  the last block (`RackLane::read`), then publishes this block's input
+  (`RackLane::publish`) with the bypass of each plug-in. It touches only
+  memory. After the strip's layer, the thread that completes the layer
+  wakes the rack's workers once (`RackLane::wake`). The worker window runs
+  from that wake to the read in the same layer of the next block.
+- The host supplies each rack's lane (bank pair and wake) through
+  `RackHost::open`, and receives plug-in values (`set_value`, also each
+  ramp step), states (`set_state`) and state saves (`save_state`) on the
+  control thread. A rack carries over a recompile (same strip, width and
+  plug-in IDs) with its lane and counters. A dropped lane ends the rack.
+- **Latency.** A rack declares one block plus its reserve (the sum of its
+  plug-ins' reserves). The compiler compensates it like other FX latency.
+  The rack delays the wet output by the reserve minus the latency that the
+  plug-ins report, so a change inside the reserve is silent. A report
+  above the reserve sends the rack to its fallback (`RackFault::Latency`)
+  and tells the operator through the host report; a larger reserve
+  (`Edit::SetLatencyReserve`, a recompile) brings it back. Live latency
+  changes without a gap are later work.
+- **Failure** (Superposition's live rules). A missed read (`Read::Late`)
+  closes the rack at once: the abandoned slot cannot be reused. A worker
+  fault (`Read::Fault`, `Publish::Fault`) closes it too. A closed rack
+  plays its fallback: the dry signal delayed to the declared latency, or
+  silence when that is above `DRY_DELAY_CAPACITY` (65 536 frames). It stays
+  closed until the host installs a new worker and bank
+  (`RackLane::fresh_worker`). Wet audio returns after three valid blocks
+  (`WET_RECOVERY_BLOCKS`), with a 16-frame fade in; the cut to the fallback
+  is at once. A new rack starts the same way. A fault stays in its rack.
+  When every plug-in of a rack is bypassed, the rack plays the delayed dry
+  signal and keeps running.
+- **Report.** The engine counts misses, worker faults, fallbacks and
+  replacements per rack, with the reported latency and the state
+  (`EngineControl::racks`, `HostReport::racks`).
+- **Admission.** `RackRules` holds what the host qualified. After the DSP
+  budget, admission refuses (with the plug-ins as objects): a block over
+  256 frames (`RackBlock`), more than 64 racks (`Racks`), more than 8
+  plug-ins in a rack (`RackPlugins`), a platform that is not qualified at
+  the block size (`PluginPlatform`), a window below
+  (segments − 1) × hop margin + the measured floor (`RackWindow`), more
+  worker processes than the cap (`PluginWorkers`; one per segment, a run of
+  one platform), and racks with no plug-in core set (`PluginCores`). The
+  window is one block period less the schedule bound up to the end of the
+  rack's layer, at the admitted worker count. The hop margin is an eighth
+  of a block, at least 100 µs. Plug-in CPU is not costed in v1; a rack's
+  insert costs two sources (its delays).
+- **Tests.** `rack::fake::FakeRacks` is an in-process host whose workers
+  run inside the wake, so offline renders with racks are deterministic for
+  any worker count. It can crash, hang and change its latency.
 
 ## 6. Identity and persistence
 
@@ -630,7 +702,13 @@ a unit file and a README; it needs the glibc version that the README names.
 - An FX kind that the engine does not run is a placeholder (section 5):
   the show keeps it with all its settings and admission does not reject
   it. A new nested wire-enum value, including a new FX kind, requires a
-  protocol major version.
+  protocol major version. `FxKind::Plugin` (12) was added before the first
+  release.
+- Plug-ins (section 5.1): templates hold catalogue kinds only, not
+  plug-ins. A plug-in state blob is at most 256 KiB; a show snapshot is one
+  WebSocket message of at most 1 MiB, so a show with large states needs a
+  chunked snapshot later. The host does not run racks yet: it passes
+  `racks: None` until the plug-in supervisor exists (P2 host work).
 - Protocol 1.0 is not released yet, so until the first release it changes
   in place (direct outputs, the host report and MIDI learn messages were
   added this way). After the first release, the version rules in

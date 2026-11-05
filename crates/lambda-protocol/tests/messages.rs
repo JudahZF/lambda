@@ -19,23 +19,25 @@ use lambda_model::{
     BusProfile, Change, ChannelParam, ClockSource, Colour, DirectTap, Edit, FxKind, InsertCount,
     InsertSlot, IoChannel, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel, MidiMessage,
     MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet, ParamValue,
-    PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId, SourceSide, StripRef, U7,
+    PluginParamId, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId, SourceSide,
+    StripRef, U7,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
     Capabilities, Chunk, ClientHello, ClientMessage, ClientToken, ClockIdentity, ClockReport,
     Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure,
     FoundStream, FxReduction, FxSupport, HostFault, HostReport, InputReport, Limit, MeterFrame,
-    PROTOCOL_VERSION, ProtocolVersion, PtpState, Reason, RefClock, Refusal, RefusalReason,
-    Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest,
-    StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe,
-    Subscribed, Telemetry, Transaction, TunnelCounters,
+    PROTOCOL_VERSION, PluginParam, PluginRequest, ProtocolVersion, PtpState, RackFault, RackReport,
+    RackState, Reason, RefClock, Refusal, RefusalReason, Rejected, Request, RequestId, Response,
+    Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StreamCounters,
+    StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed, Telemetry,
+    Transaction, TunnelCounters,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
 
 use deterministic::assert_deterministic;
-use example::{COMP, KICK, MAIN, MIX, MULTITRACK, STAGE, VERSE, VOCAL, VOX, example_show};
+use example::{COMP, KICK, MAIN, MIX, MULTITRACK, PLUGIN, STAGE, VERSE, VOCAL, VOX, example_show};
 
 const SCHEMA: &str = include_str!("../../../spec/protocol.cddl");
 const RUN: RunId = RunId(Uuid::from_u128(0xf));
@@ -144,6 +146,17 @@ fn client_messages() -> Vec<ClientMessage> {
         request(
             15,
             Request::Scene(SceneRequest::Safes(RecallScope::everything())),
+        ),
+        request(16, Request::Plugin(PluginRequest::Catalog)),
+        request(17, Request::Plugin(PluginRequest::Params(PLUGIN))),
+        request(18, Request::Plugin(PluginRequest::State(PLUGIN))),
+        request(
+            19,
+            Request::Set(vec![ParamSet {
+                target: ParamRef::Plugin(PLUGIN, PluginParamId(7)),
+                value: ParamValue::Number(0.25),
+                ramp: Ramp::from_ms(100),
+            }]),
         ),
     ]
 }
@@ -287,6 +300,33 @@ fn engine_messages() -> Vec<EngineMessage> {
             }),
         ),
         response(11, Response::Failed(Failure::ShowNotFound)),
+        response(
+            12,
+            Response::Plugins(vec![example_show().fx[4].plugin.clone().unwrap().plugin]),
+        ),
+        response(
+            13,
+            Response::PluginParams(vec![
+                PluginParam {
+                    id: PluginParamId(7),
+                    name: "Drive".into(),
+                    unit: "dB".into(),
+                    default: 0.5,
+                    steps: 0,
+                    read_only: false,
+                },
+                PluginParam {
+                    id: PluginParamId(u32::MAX),
+                    name: "Bypass".into(),
+                    unit: String::new(),
+                    default: 0.0,
+                    steps: 1,
+                    read_only: true,
+                },
+            ]),
+        ),
+        response(14, Response::PluginState(vec![1, 2, 3])),
+        response(15, Response::Plugins(vec![])),
         EngineMessage::Delta(Delta {
             revision: Revision(45),
             change: Change::Edits(edits),
@@ -345,6 +385,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             }],
             midi: InputReport::Failed("no input named \"X-Touch\"".into()),
             osc: InputReport::Off,
+            racks: vec![],
             aes67: Some(Aes67Report {
                 ptp: PtpState::Following,
                 grandmaster: Some(GRANDMASTER),
@@ -403,19 +444,78 @@ fn engine_messages() -> Vec<EngineMessage> {
                 found: vec![],
                 streams: vec![],
             }),
+            racks: vec![
+                RackReport {
+                    fx: vec![PLUGIN],
+                    state: RackState::Running,
+                    misses: 0,
+                    faults: 0,
+                    fallbacks: 0,
+                    replacements: 0,
+                    latency: 12,
+                },
+                RackReport {
+                    fx: vec![PLUGIN, COMP],
+                    state: RackState::Fallback(RackFault::Miss),
+                    misses: 1,
+                    faults: 2,
+                    fallbacks: 3,
+                    replacements: 2,
+                    latency: 0,
+                },
+                RackReport {
+                    fx: vec![PLUGIN],
+                    state: RackState::Fallback(RackFault::Latency),
+                    misses: 0,
+                    faults: 0,
+                    fallbacks: 1,
+                    replacements: 0,
+                    latency: 4_096,
+                },
+                RackReport {
+                    fx: vec![PLUGIN],
+                    state: RackState::Recovering,
+                    misses: 0,
+                    faults: 1,
+                    fallbacks: 1,
+                    replacements: 1,
+                    latency: 0,
+                },
+                RackReport {
+                    fx: vec![PLUGIN],
+                    state: RackState::Starting,
+                    misses: 0,
+                    faults: 0,
+                    fallbacks: 0,
+                    replacements: 0,
+                    latency: 0,
+                },
+            ],
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
             fault: None,
-            unadmitted: vec![Reason {
-                limit: Limit::Aes67,
-                needed: 1,
-                available: 0,
-                objects: vec![],
-            }],
+            unadmitted: [
+                (Limit::Aes67, 1, 0),
+                (Limit::Racks, 65, 64),
+                (Limit::RackPlugins, 9, 8),
+                (Limit::RackBlock, 512, 256),
+                (Limit::PluginPlatform, 12, 0),
+                (Limit::RackWindow, 137_500, 37_500),
+                (Limit::PluginWorkers, 17, 16),
+                (Limit::PluginCores, 1, 0),
+            ]
+            .map(|(limit, needed, available)| Reason {
+                limit,
+                needed,
+                available,
+                objects: vec![ObjectRef::Fx(PLUGIN)],
+            })
+            .to_vec(),
             midi: InputReport::Off,
             osc: InputReport::Off,
             aes67: None,
+            racks: vec![],
         })),
         EngineMessage::Midi(MidiPattern {
             channel: MidiChannel::new(9).unwrap(),
@@ -501,6 +601,14 @@ fn all_edits() -> Vec<Edit> {
         Edit::PutSend(show.aes67.sends[1].clone()),
         Edit::RemoveStream(MIX),
         Edit::SetReceiveDelay(ReceiveDelay::DEFAULT),
+        Edit::SetPluginState {
+            fx: PLUGIN,
+            state: vec![0xca, 0xfe],
+        },
+        Edit::SetLatencyReserve {
+            fx: PLUGIN,
+            frames: 64,
+        },
     ]
 }
 
@@ -585,6 +693,24 @@ fn all_model_errors() -> Vec<ModelError> {
         },
         ModelError::SessionName(MIX),
         ModelError::DuplicateGroup(MULTITRACK),
+        ModelError::PluginData(COMP),
+        ModelError::PluginReference(PLUGIN),
+        ModelError::PluginStateSize {
+            fx: PLUGIN,
+            bytes: 300_000,
+        },
+        ModelError::LatencyReserve {
+            fx: PLUGIN,
+            frames: 70_000,
+        },
+        ModelError::TemplatePlugin {
+            template: VOCAL,
+            position: 1,
+        },
+        ModelError::OutOfRange {
+            target: ParamRef::Plugin(PLUGIN, PluginParamId(u32::MAX)),
+            value: 1.5,
+        },
     ]
 }
 

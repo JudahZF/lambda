@@ -25,6 +25,7 @@ use std::num::NonZeroU16;
 use lambda_dsp::{FxKind, Width};
 use lambda_model::{BusProfile, InsertCount};
 
+pub(crate) use admit::admit_layout;
 pub use admit::{Admission, admit};
 pub use calibrate::calibrate;
 pub use model::{CalibrationError, CostModel};

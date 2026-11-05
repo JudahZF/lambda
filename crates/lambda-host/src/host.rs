@@ -239,6 +239,10 @@ impl HostStatus {
             midi: self.midi.report(),
             osc: self.osc.report(),
             aes67: self.aes67.clone(),
+            // TODO(plug-in supervisor): with racks, read
+            // `EngineControl::racks()` at each check (next to `unadmitted`)
+            // and report it here. Without the supervisor no rack runs.
+            racks: Vec::new(),
         }
     }
 }
@@ -735,6 +739,12 @@ impl Session {
             backends: context.backends(),
             store: Some(context.store.clone()),
             history: DEFAULT_HISTORY,
+            // TODO(plug-in supervisor): pass `Some(RackConfig)` here: the supervisor
+            // as the `RackHost` (scanner, quarantine, one worker per rack segment,
+            // replacement on the lane\'s second bank) and the `RackRules` from the
+            // P1 qualification table, the worker cap and the plug-in core set. Until
+            // then, plug-ins are placeholders (pass-through, settings kept).
+            racks: None,
         };
         let hooks = Hooks {
             workgroup: workgroup.clone(),
@@ -2053,6 +2063,7 @@ mod tests {
             midi: InputReport::Off,
             osc: InputReport::Off,
             aes67: None,
+            racks: Vec::new(),
         };
         let mut clients = Clients {
             inbox,
@@ -2136,6 +2147,7 @@ mod tests {
             midi: InputReport::Off,
             osc: InputReport::Off,
             aes67: None,
+            racks: Vec::new(),
         };
         let mut clients = Clients {
             inbox,

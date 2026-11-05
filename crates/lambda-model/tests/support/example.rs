@@ -9,9 +9,9 @@ use lambda_model::{
     ChannelParam, ChannelTemplate, ClockSource, CueSource, DirectTap, FxId, FxInstance, FxKind,
     GroupSet, InputPatch, InsertCount, IoChannel, MidiAction, MidiBinding, MidiChannel, MidiMap,
     MidiMessage, MidiPattern, MulticastGroup, OutputPatch, OutputSource, PacketTime, ParamGroup,
-    ParamRef, ParamValues, Ramp, RecallScope, ReceiveDelay, SampleRate, Scene, SceneId, ScopeRule,
-    Show, ShowId, Solo, SourceSide, StreamId, StripRef, StripSet, Tap, TemplateFx, TemplateId, U7,
-    Width,
+    ParamRef, ParamValues, PluginParamId, PluginPlatform, PluginRef, Ramp, RecallScope,
+    ReceiveDelay, SampleRate, Scene, SceneId, ScopeRule, Show, ShowId, Solo, SourceSide, StreamId,
+    StripRef, StripSet, Tap, TemplateFx, TemplateId, U7, Width,
 };
 use uuid::Uuid;
 
@@ -25,11 +25,32 @@ pub const HPF: FxId = FxId(Uuid::from_u128(0x31));
 pub const COMP: FxId = FxId(Uuid::from_u128(0x32));
 pub const EQ: FxId = FxId(Uuid::from_u128(0x33));
 pub const REVERB: FxId = FxId(Uuid::from_u128(0x34));
+pub const PLUGIN: FxId = FxId(Uuid::from_u128(0x37));
 pub const VERSE: SceneId = SceneId(Uuid::from_u128(0x41));
 pub const VOCAL: TemplateId = TemplateId(Uuid::from_u128(0x51));
 pub const STAGE: StreamId = StreamId(Uuid::from_u128(0x71));
 pub const MIX: StreamId = StreamId(Uuid::from_u128(0x72));
 pub const MULTITRACK: StreamId = StreamId(Uuid::from_u128(0x73));
+
+/// A Windows plug-in with a state, one set value and a latency reserve.
+pub fn example_plugin() -> FxInstance {
+    let mut fx = FxInstance::plugin(
+        PLUGIN,
+        Width::Stereo,
+        PluginRef {
+            class_id: "565354416D7031746F6E650000000000".into(),
+            name: "Tone".into(),
+            vendor: "Example Audio".into(),
+            version: "1.2.0".into(),
+            platform: PluginPlatform::Windows,
+        },
+    );
+    let data = fx.plugin.as_mut().expect("a plug-in instance");
+    data.state = vec![1, 2, 3, 4];
+    data.values.0.insert(PluginParamId(7), 0.75);
+    data.reserve = 32;
+    fx
+}
 
 /// A valid show that uses every part of the model.
 #[allow(clippy::too_many_lines, reason = "one fixture for the whole model")]
@@ -64,6 +85,7 @@ pub fn example_show() -> Show {
     keys.fader_db = f32::NEG_INFINITY;
     keys.solo = Solo::Pfl;
     keys.sends = vec![BusSend::new(MAIN, Tap::PostFader)];
+    keys.inserts[1] = Some(PLUGIN);
     show.channels = vec![kick, vox, keys];
 
     let main = Bus::new(MAIN, BusPreset::Main, Width::Stereo, BusProfile::In64);
@@ -81,6 +103,7 @@ pub fn example_show() -> Show {
         comp,
         FxInstance::new(EQ, FxKind::Eq4, Width::Mono),
         FxInstance::new(REVERB, FxKind::Reverb, Width::Stereo),
+        example_plugin(),
     ];
 
     show.cue.idle = CueSource::Bus(MAIN);

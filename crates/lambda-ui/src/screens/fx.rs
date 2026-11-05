@@ -3,6 +3,9 @@
 //! parameter, a toggle for an on/off one, and one action per label for a
 //! choice. Bypass and the gain reduction head the panel.
 //!
+//! A plug-in shows its generic parameter page ([`plugin::page`]) in place
+//! of the catalogue parameters.
+//!
 //! A placeholder (an FX kind that the engine does not run) shows its
 //! settings read-only: the operator cannot hear a change, so the panel
 //! keeps the values as the show holds them. Remove still works.
@@ -12,6 +15,7 @@ use lambda_model::{FxInstance, FxKind, ParamDesc, ParamKind, ParamRef, ParamValu
 
 use crate::app::{Armed, Cx};
 use crate::scale::Scale;
+use crate::screens::plugin;
 use crate::theme::widgets::{action, paint_text, reduction_meter, slider, toggle, two_step};
 use crate::theme::{LINE, Role, Token, space};
 
@@ -51,6 +55,10 @@ pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool) -> bo
     ui.add_space(space::S8);
     if running && reduces_gain(fx.kind) {
         reduction_row(ui, cx, fx);
+    }
+    if let Some(data) = &fx.plugin {
+        plugin::page(ui, cx, fx, data, editable);
+        return remove;
     }
     let columns = ((ui.available_width() + space::S24) / (PARAM_COLUMN + space::S24))
         .floor()

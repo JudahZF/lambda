@@ -32,6 +32,7 @@ pub(crate) fn render(kind: FxKind) -> Result<(String, Bundle), Error> {
         FxKind::ToneSaturation => ("tone_saturation", "saturation.md"),
         FxKind::Reverb => ("reverb", "reverb.md"),
         FxKind::Delay => ("delay", "delay.md"),
+        FxKind::Plugin => return Err(Error::NoKernel),
     };
     let mut cases = Vec::new();
     for rate in SampleRate::ALL {
@@ -196,6 +197,7 @@ fn points(kind: FxKind) -> Vec<Point> {
             ("hall", vec![(1, 1.0), (2, 0.0)]),
             ("plate", vec![(1, 2.0), (2, 0.0)]),
         ],
+        FxKind::Plugin => Vec::new(),
         FxKind::Delay => vec![
             (
                 "integer_1ms",
@@ -223,7 +225,7 @@ fn checks(kind: FxKind, changes: &[(u16, f32)]) -> Vec<Check> {
             absolute: 2e-6,
             relative: 0.0,
         }],
-        FxKind::EqBand | FxKind::HpLp | FxKind::Eq4 | FxKind::Eq8 => Vec::new(),
+        FxKind::EqBand | FxKind::HpLp | FxKind::Eq4 | FxKind::Eq8 | FxKind::Plugin => Vec::new(),
         FxKind::Compressor | FxKind::Gate | FxKind::Expander => vec![
             Check::SampleError {
                 absolute: 1e-5,
@@ -326,7 +328,7 @@ fn render_input(
     let config = KernelConfig::new(rate, width, MAX_BLOCK_FRAMES).ok_or(Error::InvalidConfig)?;
     let params = parameters(kind.params(), &point.changes);
     validate_parameters(kind.params(), &params, &events)?;
-    let mut kernel = Fx::new(kind, &config);
+    let mut kernel = Fx::new(kind, &config).ok_or(Error::NoKernel)?;
     for param in &params {
         kernel.set_param(lambda_dsp::ParamId(param.id), param.value);
     }
@@ -406,6 +408,7 @@ fn special_cases(
         FxKind::ToneSaturation => saturation_cases(kind, rate, width, cases),
         FxKind::Reverb => reverb_cases(kind, rate, width, cases),
         FxKind::Delay => delay_cases(kind, rate, width, cases),
+        FxKind::Plugin => Err(Error::NoKernel),
     }
 }
 
@@ -810,7 +813,7 @@ struct AutomationPoint {
 
 fn automation_points(kind: FxKind) -> Option<AutomationPoint> {
     let (initial, first_targets, retargets, stimulus) = match kind {
-        FxKind::EqBand | FxKind::HpLp | FxKind::Eq4 | FxKind::Eq8 => return None,
+        FxKind::EqBand | FxKind::HpLp | FxKind::Eq4 | FxKind::Eq8 | FxKind::Plugin => return None,
         FxKind::Compressor => (
             vec![],
             vec![(1, -20.0), (2, 4.0), (5, 0.0)],

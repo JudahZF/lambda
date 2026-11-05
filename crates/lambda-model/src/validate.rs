@@ -2,12 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lambda_dsp::Width;
+use lambda_dsp::{FxKind, Width};
 
 use crate::aes67::AES67_CHANNELS;
 use crate::control::MidiAction;
 use crate::edit::overlaps;
 use crate::error::ModelError;
+use crate::fx::{MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES};
 use crate::id::{BusId, FxId, ObjectRef, StripRef};
 use crate::param::{ChannelParam, ParamRef, ParamValue, ValueSpec};
 use crate::scene::{RecallScope, StripSet};
@@ -26,7 +27,8 @@ enum Visit {
 
 impl Show {
     /// Checks every rule of the model: IDs are unique, references exist,
-    /// values are in range (FX values against the catalogue), insert counts
+    /// values are in range (FX values against the catalogue, plug-in values
+    /// 0 to 1), plug-in data matches the kind and is in its limits, insert counts
     /// and widths match, each FX instance sits in exactly one insert
     /// position, the bus graph has no cycle, no bus needs more input
     /// connections than its profile has, and the AES67 streams fit the
@@ -160,6 +162,26 @@ impl Show {
             {
                 return Err(ModelError::NoSuchParam(ParamRef::Fx(fx.id, *param)));
             }
+            if (fx.kind == FxKind::Plugin) != fx.plugin.is_some() {
+                return Err(ModelError::PluginData(fx.id));
+            }
+            if let Some(plugin) = &fx.plugin {
+                if !plugin.plugin.is_valid() {
+                    return Err(ModelError::PluginReference(fx.id));
+                }
+                if plugin.state.len() > MAX_PLUGIN_STATE_BYTES {
+                    return Err(ModelError::PluginStateSize {
+                        fx: fx.id,
+                        bytes: u32::try_from(plugin.state.len()).unwrap_or(u32::MAX),
+                    });
+                }
+                if plugin.reserve > MAX_LATENCY_RESERVE {
+                    return Err(ModelError::LatencyReserve {
+                        fx: fx.id,
+                        frames: plugin.reserve,
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -284,6 +306,12 @@ impl Show {
             }
             for (position, content) in (0u8..).zip(&template.inserts) {
                 let Some(content) = content else { continue };
+                if content.kind == FxKind::Plugin {
+                    return Err(ModelError::TemplatePlugin {
+                        template: template.id,
+                        position,
+                    });
+                }
                 for (param, value) in &content.params.0 {
                     let valid = content
                         .kind

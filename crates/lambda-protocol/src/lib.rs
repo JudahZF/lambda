@@ -15,6 +15,7 @@ mod capabilities;
 mod hello;
 mod host;
 mod message;
+mod plugin;
 mod request;
 mod response;
 mod stream;
@@ -33,6 +34,7 @@ pub use hello::{
 };
 pub use host::{ClockReport, HostFault, HostReport, InputReport};
 pub use message::{ClientMessage, EngineMessage};
+pub use plugin::{PluginParam, PluginRequest, RackFault, RackReport, RackState};
 pub use request::{
     Chunk, MAX_CHUNK, MAX_SHOW_BYTES, Request, RequestId, SceneRequest, ShowRequest, StateMode,
     Subscribe, Transaction,

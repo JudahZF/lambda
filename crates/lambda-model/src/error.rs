@@ -272,4 +272,48 @@ pub enum ModelError {
     #[error("{0:?} has the multicast group of another send")]
     #[n(31)]
     DuplicateGroup(#[n(0)] StreamId),
+    /// An FX instance has plug-in data but is not a plug-in, or is a
+    /// plug-in without plug-in data. Also for a plug-in edit on another
+    /// kind.
+    #[error("{0:?} has plug-in data that does not match its kind")]
+    #[n(32)]
+    PluginData(#[n(0)] FxId),
+    /// A plug-in reference has an empty or too long class ID, or an empty
+    /// name.
+    #[error("{0:?} has an invalid plug-in reference")]
+    #[n(33)]
+    PluginReference(#[n(0)] FxId),
+    /// A plug-in state blob is larger than `MAX_PLUGIN_STATE_BYTES`.
+    #[error("{fx:?} has a plug-in state of {bytes} bytes, too large")]
+    #[n(34)]
+    PluginStateSize {
+        /// The FX instance.
+        #[n(0)]
+        fx: FxId,
+        /// The size of its state.
+        #[n(1)]
+        bytes: u32,
+    },
+    /// A latency reserve is larger than `MAX_LATENCY_RESERVE`.
+    #[error("{fx:?} has a latency reserve of {frames} frames, too large")]
+    #[n(35)]
+    LatencyReserve {
+        /// The FX instance.
+        #[n(0)]
+        fx: FxId,
+        /// Its reserve.
+        #[n(1)]
+        frames: u32,
+    },
+    /// A template holds a plug-in. Templates hold catalogue kinds only.
+    #[error("{template:?} position {position} holds a plug-in")]
+    #[n(36)]
+    TemplatePlugin {
+        /// The template.
+        #[n(0)]
+        template: TemplateId,
+        /// The insert position.
+        #[n(1)]
+        position: u8,
+    },
 }

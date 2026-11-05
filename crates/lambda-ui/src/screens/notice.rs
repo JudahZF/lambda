@@ -153,6 +153,9 @@ fn param_name(show: Option<&Show>, target: ParamRef) -> String {
         ParamRef::FxBypass(id) => format!("bypass of {}", name(ObjectRef::Fx(id))),
         ParamRef::Solo(strip) => format!("{} solo", name(strip.into())),
         ParamRef::CueLevel => "the cue level".to_owned(),
+        ParamRef::Plugin(id, param) => {
+            format!("parameter {} of {}", param.0, name(ObjectRef::Fx(id)))
+        }
     }
 }
 
@@ -309,6 +312,27 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
         ModelError::DuplicateGroup(id) => {
             format!("{} has the multicast group of another send", stream(*id))
         }
+        ModelError::PluginData(id) => {
+            format!("{} has plug-in data that does not match its kind", fx(*id))
+        }
+        ModelError::PluginReference(id) => {
+            format!("{} names no valid plug-in", fx(*id))
+        }
+        ModelError::PluginStateSize { fx: id, bytes } => {
+            format!("The state of {} has {bytes} bytes, too many", fx(*id))
+        }
+        ModelError::LatencyReserve { fx: id, frames } => format!(
+            "The latency reserve of {} is {frames} frames, too large",
+            fx(*id)
+        ),
+        ModelError::TemplatePlugin {
+            template: id,
+            position,
+        } => format!(
+            "{} insert {} holds a plug-in. Templates hold built-in effects only",
+            template(*id),
+            u16::from(*position) + 1
+        ),
     };
     capitalized(text)
 }
@@ -345,6 +369,25 @@ pub fn reason_text(reason: &Reason) -> String {
         }
         Limit::Rate => format!("Rate: this engine does not run {needed} Hz"),
         Limit::Aes67 => "AES67: this engine does not run AES67".to_owned(),
+        Limit::Racks => format!("Plug-in racks: needs {needed}, the engine runs {available}"),
+        Limit::RackPlugins => {
+            format!("Plug-ins in one rack: needs {needed}, a rack holds {available}")
+        }
+        Limit::RackBlock => {
+            format!("Plug-in racks: the block is {needed} frames, racks run at most {available}")
+        }
+        Limit::PluginPlatform => {
+            format!("Plug-in platform: not qualified at {needed}-frame blocks")
+        }
+        Limit::RackWindow => format!(
+            "Plug-in rack time: needs {:.3} ms per block, the rack has {:.3} ms",
+            ms(needed),
+            ms(available)
+        ),
+        Limit::PluginWorkers => {
+            format!("Plug-in workers: needs {needed}, the engine allows {available}")
+        }
+        Limit::PluginCores => "Plug-in cores: no core is set for plug-in workers".to_owned(),
     }
 }
 

@@ -113,6 +113,7 @@ impl Fixture {
             &self.show,
             workers,
             previous,
+            None,
         ))
     }
 

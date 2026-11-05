@@ -11,6 +11,7 @@ pub mod network;
 pub mod notice;
 pub mod overlay;
 pub mod patch;
+pub mod plugin;
 pub mod scenes;
 pub mod setup;
 pub mod strip;

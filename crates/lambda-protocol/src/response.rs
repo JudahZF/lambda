@@ -1,10 +1,11 @@
 //! Engine responses to requests.
 
-use lambda_model::{ModelError, ObjectRef, Show, ShowId};
+use lambda_model::{ModelError, ObjectRef, PluginRef, Show, ShowId};
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::{Decode, Encode};
 
 use crate::capabilities::DspLoad;
+use crate::plugin::PluginParam;
 use crate::request::Chunk;
 
 /// The revision of the running show within one [`crate::RunId`]. It
@@ -61,6 +62,30 @@ pub enum Limit {
     /// AES67. Needed 1, available 0.
     #[n(5)]
     Aes67,
+    /// Racks: the rack count, at most the worker ABI's 64.
+    #[n(6)]
+    Racks,
+    /// The plug-ins in one rack, at most the worker ABI's 8.
+    #[n(7)]
+    RackPlugins,
+    /// The block size for racks, in frames: at most the worker ABI's 256.
+    #[n(8)]
+    RackBlock,
+    /// A rack's plug-in platform is not qualified at this block size.
+    /// Needed: the block size; available: 0.
+    #[n(9)]
+    PluginPlatform,
+    /// A rack's worker window, in nanoseconds: needed is
+    /// (segments − 1) × hop margin + the measured floor.
+    #[n(10)]
+    RackWindow,
+    /// Plug-in worker processes (one per rack segment) against the cap.
+    #[n(11)]
+    PluginWorkers,
+    /// The plug-in core set: the show has racks, and no core is set for
+    /// plug-in workers. Needed 1, available 0.
+    #[n(12)]
+    PluginCores,
 }
 
 /// One reason for a rejection. CDDL `reason`.
@@ -201,4 +226,14 @@ pub enum Response {
     /// The request failed.
     #[n(9)]
     Failed(#[n(0)] Failure),
+    /// The plug-ins that the engine can load.
+    #[n(10)]
+    Plugins(#[n(0)] Vec<PluginRef>),
+    /// The parameters of a plug-in.
+    #[n(11)]
+    PluginParams(#[n(0)] Vec<PluginParam>),
+    /// The state blob of a plug-in instance, at most
+    /// [`lambda_model::MAX_PLUGIN_STATE_BYTES`].
+    #[n(12)]
+    PluginState(#[cbor(n(0), with = "minicbor::bytes")] Vec<u8>),
 }

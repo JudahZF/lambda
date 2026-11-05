@@ -29,11 +29,11 @@ fn check_parameters(params: &[ParamDesc], mut run: impl FnMut(ParamId, f32, usiz
 
 #[test]
 fn every_fx_control_process_and_reset_is_allocation_free() {
-    for kind in FxKind::ALL {
+    for kind in FxKind::KERNELS {
         for rate in SampleRate::ALL {
             for width in Width::ALL {
                 let config = KernelConfig::new(rate, width, MAX_BLOCK_FRAMES).unwrap();
-                let mut fx = Fx::new(kind, &config);
+                let mut fx = Fx::new(kind, &config).unwrap();
                 let mut left = [0.0; MAX_BLOCK_FRAMES];
                 let mut right = [0.0; MAX_BLOCK_FRAMES];
                 check_parameters(kind.params(), |id, value, frames| {

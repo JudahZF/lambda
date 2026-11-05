@@ -22,6 +22,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 | [saturation.md](saturation.md) | Tone + 2× oversampled saturation | `ToneSaturation` (9) |
 | [reverb.md](reverb.md) | Reverb (PC only) | `Reverb` (10) |
 | [delay.md](delay.md) | Delay (PC only) | `Delay` (11) |
+| none | A hosted VST3 plug-in (PC only); no kernel here | `Plugin` (12) |
 
 ## Document format
 
@@ -31,7 +32,7 @@ Each document has these sections, in this order. A document that covers several 
 2. **Parameters.** One table with the columns: ID, key, name, unit, min, max, default, taper, kind (continuous, toggle, or choice with its labels), smoothing. It MUST match the `PARAMS` list of the kernel type in `lambda-dsp`. Say how each parameter is smoothed (ramp time and domain) or that it is not.
 3. **Signal flow.** The order of operations from input to output, as a list or a diagram. Name the detector path and the gain path of dynamics kernels.
 4. **Equations.** The filter designs, static curves, ballistics and gain laws, with enough detail to implement them again: coefficient formulas, the domain of each value (linear or dB), and where state is flushed.
-5. **Latency.** The latency in frames at 48 kHz and 96 kHz. It MUST be fixed for the kind and rate and MUST NOT depend on parameter values.
+5. **Latency.** The latency in frames at 48 kHz and 96 kHz. It MUST be fixed for the kind and rate and MUST NOT depend on parameter values. `Plugin` has no kernel and no spec: an engine hosts it in a rack (`docs/architecture.md` section 5.1) and declares the rack's latency itself, one block plus the sum of the plug-ins' latency reserves. That latency is fixed while a show runs; a plug-in that reports more than its reserve falls back to dry audio.
 6. **Stereo behaviour.** For a stereo instance: independent channels or linked, and how they are linked (for example, the detector uses the larger of the two channel levels).
 7. **Reset and warm-up.** The state after `reset` and after creation, and how many frames the kernel needs before its output meets the tolerances.
 8. **Vector tolerances.** The checks that compare an implementation with the vectors: stimuli, parameter points, measured values (magnitude response at named frequencies, static curve points, time constants, residual error) and the tolerance of each.

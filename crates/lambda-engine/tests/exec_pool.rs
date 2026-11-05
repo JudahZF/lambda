@@ -1,5 +1,5 @@
-//! DSP worker pool: determinism, layer order, worker count changes, panics
-//! and shutdown (architecture section 5).
+//! DSP worker pool: determinism, layer order, the layer-done hook, worker
+//! count changes, panics and shutdown (architecture section 5).
 
 use std::collections::HashSet;
 use std::num::NonZeroU16;
@@ -211,6 +211,64 @@ fn every_task_sees_all_results_of_the_layer_before() {
         reading.busy.iter().all(|&busy| busy > Duration::ZERO),
         "every worker ran tasks: {reading:?}"
     );
+}
+
+/// Counts finished tasks per layer and checks each layer-done call.
+struct LayerHook {
+    layers: Vec<usize>,
+    /// Tasks finished in each layer, this block.
+    finished: Vec<AtomicUsize>,
+    /// Layer-done calls per layer, all blocks.
+    calls: Vec<AtomicUsize>,
+    errors: AtomicUsize,
+}
+
+impl Program for LayerHook {
+    fn layers(&self) -> &[usize] {
+        &self.layers
+    }
+
+    fn workers(&self) -> usize {
+        8
+    }
+
+    fn run(&self, task: Task) {
+        spin_for(Duration::from_micros(
+            u64::try_from(task.index % 3).unwrap_or(0),
+        ));
+        self.finished[task.layer].fetch_add(1, Relaxed);
+    }
+
+    fn layer_done(&self, layer: usize) {
+        // Every task of this layer has finished; none of a later layer can
+        // have been claimed by this thread yet.
+        if self.finished[layer].swap(0, Relaxed) != self.layers[layer] {
+            self.errors.fetch_add(1, Relaxed);
+        }
+        self.calls[layer].fetch_add(1, Relaxed);
+    }
+}
+
+/// Spec: after each layer, the thread that completes it runs the hook once
+/// (the last at the barrier, or the lead after the last layer), when every
+/// task of the layer has finished. Racks wake their workers there.
+#[test]
+fn the_layer_hook_runs_once_per_layer_after_its_tasks() {
+    let layers = vec![9, 1, 16, 4];
+    let program = Arc::new(LayerHook {
+        finished: layers.iter().map(|_| AtomicUsize::new(0)).collect(),
+        calls: layers.iter().map(|_| AtomicUsize::new(0)).collect(),
+        layers,
+        errors: AtomicUsize::new(0),
+    });
+    let mut pool = Pool::start(config(8), (), Arc::clone(&program)).expect("pool starts");
+    for block in 1..=500 {
+        pool.run_block();
+        // The last layer's hook ran on the lead before `run_block` returned.
+        assert_eq!(program.calls[3].load(Relaxed), block);
+    }
+    assert_eq!(program.errors.load(Relaxed), 0);
+    assert!(program.calls.iter().all(|calls| calls.load(Relaxed) == 500));
 }
 
 /// Records which thread ran each task, and how often.

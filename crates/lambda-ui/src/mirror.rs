@@ -40,6 +40,8 @@ pub enum Pending {
     /// A scene request. Its result comes as a delta; a failure becomes the
     /// notice.
     Scene,
+    /// A plug-in request. Its response waits for [`Mirror::take_answer`].
+    Plugin,
 }
 
 impl Pending {
@@ -51,6 +53,7 @@ impl Pending {
             Request::Set(_) => Self::Set,
             Request::Show(_) => Self::Show,
             Request::Scene(_) => Self::Scene,
+            Request::Plugin(_) => Self::Plugin,
         }
     }
 }
@@ -350,9 +353,12 @@ impl Mirror {
             Response::Done
             | Response::Committed(_)
             | Response::ShowList(_)
-            | Response::ShowChunk(_) => {}
+            | Response::ShowChunk(_)
+            | Response::Plugins(_)
+            | Response::PluginParams(_)
+            | Response::PluginState(_) => {}
         }
-        if matches!(pending, Some(Pending::Show)) {
+        if matches!(pending, Some(Pending::Show | Pending::Plugin)) {
             self.answers.insert(id, response);
         }
     }

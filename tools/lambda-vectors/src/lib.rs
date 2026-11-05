@@ -27,6 +27,9 @@ pub enum Error {
     /// The built-in block size was not accepted by the DSP configuration.
     #[error("invalid DSP block size")]
     InvalidConfig,
+    /// The FX kind has no kernel in `lambda-dsp` (a hosted plug-in).
+    #[error("FX kind has no kernel")]
+    NoKernel,
     /// A built-in parameter point is outside its descriptor range.
     #[error("invalid parameter point for ID {0}")]
     InvalidParameter(u16),
@@ -56,7 +59,7 @@ pub enum Error {
 /// Returns an error if a built-in case or its encoding is invalid.
 pub fn render() -> Result<Vec<RenderedFile>, Error> {
     let mut bundles = vec![base::render()?];
-    for kind in lambda_dsp::FxKind::ALL {
+    for kind in lambda_dsp::FxKind::KERNELS {
         bundles.push(fx::render(kind)?);
     }
     let mut files = Vec::with_capacity(bundles.len() + 1);
@@ -360,7 +363,7 @@ mod tests {
         let first = render().expect("first render");
         let second = render().expect("second render");
         assert_eq!(first, second);
-        assert_eq!(first.len(), lambda_dsp::FxKind::ALL.len() + 2);
+        assert_eq!(first.len(), lambda_dsp::FxKind::KERNELS.len() + 2);
         let size: usize = first.iter().map(|file| file.bytes.len()).sum();
         assert!(size <= 4_000_000, "reference set is {size} bytes");
     }

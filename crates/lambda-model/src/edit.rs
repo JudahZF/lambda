@@ -10,7 +10,7 @@ use minicbor::{Decode, Encode};
 use crate::aes67::{Aes67Receive, Aes67Send, ReceiveDelay};
 use crate::control::{MidiAction, MidiMap, OscSettings};
 use crate::error::ModelError;
-use crate::fx::FxInstance;
+use crate::fx::{FxInstance, PluginFx};
 use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, StreamId, StripRef, TemplateId};
 use crate::param::{ParamRef, ParamSet};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
@@ -225,6 +225,28 @@ pub enum Edit {
     /// Sets the AES67 receive delay.
     #[n(32)]
     SetReceiveDelay(#[n(0)] ReceiveDelay),
+    /// Replaces the state blob of a plug-in instance, for example to load
+    /// a preset. The engine sends it to the plug-in.
+    #[n(33)]
+    SetPluginState {
+        /// The plug-in instance.
+        #[n(0)]
+        fx: FxId,
+        /// The new state.
+        #[cbor(n(1), with = "minicbor::bytes")]
+        state: Vec<u8>,
+    },
+    /// Sets the latency reserve of a plug-in instance. This changes the
+    /// declared latency of its rack.
+    #[n(34)]
+    SetLatencyReserve {
+        /// The plug-in instance.
+        #[n(0)]
+        fx: FxId,
+        /// The reserve in frames.
+        #[n(1)]
+        frames: u32,
+    },
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -268,7 +290,10 @@ impl Gone {
                 from == StripRef::Bus(gone) || to == gone
             }
             (Self::Strip(gone), ParamRef::Solo(strip)) => gone == strip,
-            (Self::Fx(gone), ParamRef::Fx(id, _) | ParamRef::FxBypass(id)) => gone == id,
+            (
+                Self::Fx(gone),
+                ParamRef::Fx(id, _) | ParamRef::FxBypass(id) | ParamRef::Plugin(id, _),
+            ) => gone == id,
             (Self::Send(gone_from, gone_to), ParamRef::Send { from, to, .. }) => {
                 gone_from == from && gone_to == to
             }
@@ -501,7 +526,24 @@ impl Show {
                 self.aes67.delay = *delay;
                 Ok(())
             }
+            Edit::SetPluginState { fx, state } => {
+                state.clone_into(&mut self.plugin_mut(*fx)?.state);
+                Ok(())
+            }
+            Edit::SetLatencyReserve { fx, frames } => {
+                self.plugin_mut(*fx)?.reserve = *frames;
+                Ok(())
+            }
         }
+    }
+
+    /// The plug-in data of `fx`.
+    fn plugin_mut(&mut self, fx: FxId) -> Result<&mut PluginFx, ModelError> {
+        let index = self.fx_index(fx)?;
+        self.fx[index]
+            .plugin
+            .as_deref_mut()
+            .ok_or(ModelError::PluginData(fx))
     }
 
     fn remove_channel(&mut self, id: ChannelId) -> Result<(), ModelError> {

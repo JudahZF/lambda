@@ -127,6 +127,7 @@ request = [0, subscribe]
         / [2, [* param-set]]                  ; Request::Set; all or none
         / [3, show-request]
         / [4, scene-request]
+        / [5, plugin-request]
 
 state-mode = [0]                              ; Off
            / [1]                              ; Snapshot
@@ -156,6 +157,10 @@ show-request = [0]                            ; List
              / [3, chunk]                     ; Upload
              / [4, show-id, u64]              ; Download: show, offset
 
+plugin-request = [0]                          ; Catalog: answer Plugins
+               / [1, fx-id]                   ; Params of a plug-in instance: answer PluginParams
+               / [2, fx-id]                   ; State: saves it in the show, answer PluginState
+
 scene-request = [0, scene-id, u16, tstr, ramp, recall-scope]   ; Store
               / [1, scene-id]                                  ; Update
               / [2, scene-id]                                  ; Recall
@@ -174,6 +179,9 @@ response = [0]                                ; Done
          / [7, [* show-entry]]                ; ShowList
          / [8, chunk]                         ; ShowChunk
          / [9, failure]                       ; Failed
+         / [10, [* plugin-ref]]               ; Plugins: the catalogue
+         / [11, [* plugin-param]]             ; PluginParams
+         / [12, bstr .size (0..262144)]       ; PluginState
 
 accepted = {
   0 => revision,
@@ -181,9 +189,16 @@ accepted = {
   2 => u32,                                   ; engine latency, samples
 }
 
+; aes67: AES67 clock on an engine without AES67; needed 1, available 0.
+; racks: rack count, at most 64. rack-plugins: plug-ins in one rack, at most 8.
+; rack-block: block frames, at most 256 with racks. plugin-platform: needed
+; the block size, available 0. rack-window: ns, needed (segments - 1) x hop
+; margin + floor. plugin-workers: worker processes (segments) against the cap.
+; plugin-cores: racks with no plug-in core set; needed 1, available 0.
 limit = &( dsp-budget: 0, io-channels: 1, inserts: 2, bus-inputs: 3,
-           rate: 4, aes67: 5 )                ; aes67: AES67 clock on an engine
-                                              ; without AES67; needed 1, available 0
+           rate: 4, aes67: 5, racks: 6, rack-plugins: 7, rack-block: 8,
+           plugin-platform: 9, rack-window: 10, plugin-workers: 11,
+           plugin-cores: 12 )
 
 reason = {
   0 => limit,
@@ -205,6 +220,15 @@ subscribed = {
 show-entry = {
   0 => show-id,
   1 => tstr,
+}
+
+plugin-param = {
+  0 => plugin-param-id,
+  1 => tstr,                                  ; name
+  2 => tstr,                                  ; unit label, may be empty
+  3 => f32,                                   ; default, normalized 0..1
+  4 => u32,                                   ; steps; 0: continuous
+  5 => bool,                                  ; read only
 }
 
 failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4 )
@@ -269,6 +293,27 @@ host-report = {
   3 => input-report,                          ; MIDI
   4 => input-report,                          ; OSC
   ? 5 => aes67-report,                        ; absent while the show clock is not AES67
+  6 => [* rack-report],                       ; racks of the running plan, in strip order
+}
+
+rack-fault = &( miss: 0, worker: 1, latency: 2 )  ; latency: above the rack's reserve
+
+rack-state = [0]                              ; Starting: waits for its first worker
+           / [1]                              ; Running: plays the plug-ins
+           / [2]                              ; Recovering: new worker, < 3 valid blocks
+           / [3, rack-fault]                  ; Fallback
+
+; A rack is a contiguous run of plug-in inserts on one strip. Counters run
+; from the rack's start. A rack in fallback plays dry audio delayed to its
+; declared latency, or silence when that is above the dry-delay capacity.
+rack-report = {
+  0 => [+ fx-id],                             ; plug-ins in signal order
+  1 => rack-state,
+  2 => u64,                                   ; misses
+  3 => u64,                                   ; worker faults
+  4 => u64,                                   ; fallbacks after it played the plug-ins
+  5 => u64,                                   ; replacements: new workers after a fault
+  6 => u32,                                   ; latency the plug-ins report, frames
 }
 
 clock-report = [0]                            ; Running
@@ -349,7 +394,8 @@ object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
 
 rate          = 48000 / 96000                 ; Hz
 width         = 1 / 2                         ; mono, stereo
-fx-kind       = 1..11                         ; new kind needs a new major protocol version
+fx-kind       = 1..12                         ; 12: Plugin, a hosted VST3 plug-in;
+                                              ; new kind needs a new major protocol version
 param-id      = u16                           ; catalogue parameter ID
 insert-count  = 4 / 8
 bus-profile   = 32 / 64 / 128 / 256           ; mono input connections
@@ -439,8 +485,33 @@ fx = {
   0 => fx-id,
   1 => fx-kind,
   2 => width,
-  3 => param-values,
+  3 => param-values,                          ; empty for a plug-in
   4 => bool,                                  ; bypass
+  ? 5 => plugin-fx,                           ; present exactly when fx-kind is 12
+}
+
+plugin-platform = &( native: 0, windows: 1 )  ; windows: hosted under Wine
+
+plugin-ref = {
+  0 => tstr .size (1..64),                    ; VST3 class ID, as the scanner gives it
+  1 => tstr,                                  ; name, not empty
+  2 => tstr,                                  ; vendor
+  3 => tstr,                                  ; version
+  4 => plugin-platform,
+}
+
+plugin-param-id = u32                         ; VST3 ParamID
+
+; Normalized values, 0..1, by plugin-param-id in ascending order. Any ID is
+; valid: the plug-in owns its parameter list. Written as uint for the
+; reason given at param-values.
+plugin-values = { * uint => f32 }
+
+plugin-fx = {
+  0 => plugin-ref,
+  1 => bstr .size (0..262144),                ; state blob, at most MAX_PLUGIN_STATE_BYTES
+  2 => plugin-values,
+  3 => 0..65536,                              ; latency reserve, frames
 }
 
 cue-source = [0]                              ; Silent
@@ -524,6 +595,7 @@ param-ref = [0, channel-id, channel-param]
           / [4, fx-id]                           ; FxBypass
           / [5, strip-ref]                       ; Solo
           / [6]                                  ; CueLevel
+          / [7, fx-id, plugin-param-id]          ; Plugin: normalized value, 0..1
 
 param-value = [0, f32]                        ; Number
             / [1, bool]                       ; Switch
@@ -617,6 +689,8 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [30, aes67-send]                       ; PutSend: add, or replace by ID
      / [31, stream-id]                        ; RemoveStream
      / [32, receive-delay]                    ; SetReceiveDelay
+     / [33, fx-id, bstr .size (0..262144)]    ; SetPluginState
+     / [34, fx-id, u32]                       ; SetLatencyReserve: frames, 0..65536
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -656,3 +730,8 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [29, stream-id, u8, u8]                 ; StreamChannels: stream, channels, max
             / [30, stream-id]                         ; SessionName: empty or repeated
             / [31, stream-id]                         ; DuplicateGroup
+            / [32, fx-id]                             ; PluginData: kind and plug-in data disagree
+            / [33, fx-id]                             ; PluginReference
+            / [34, fx-id, u32]                        ; PluginStateSize: bytes
+            / [35, fx-id, u32]                        ; LatencyReserve: frames
+            / [36, template-id, u8]                   ; TemplatePlugin: position

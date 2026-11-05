@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use lambda_dsp::{FxKind, ParamId, SampleRate, Width};
+use lambda_dsp::{FxKind, ParamId, Width};
 use lambda_model::{
     BusId, BusParam, ChannelParam, CueSource, DirectTap, FxId, OutputSource, ParamRef, ParamValue,
-    SendParam, Show, SourceSide, StripRef,
+    PluginPlatform, SendParam, Show, SourceSide, StripRef,
 };
 
 use crate::cost::{Op, OpCount, TaskCost};
@@ -31,6 +31,8 @@ pub struct Layout {
     pub(super) strips: Vec<StripPlan>,
     /// Every placed FX instance, by strip, then in insert order.
     pub(super) fx: Vec<FxPlan>,
+    /// Every plug-in rack, by strip, then in insert order.
+    pub(crate) racks: Vec<RackPlan>,
     /// Every bus source, by bus, then in source order.
     pub(super) sources: Vec<SourcePlan>,
     /// The output patch.
@@ -54,6 +56,8 @@ pub(super) struct StripPlan {
     pub(super) width: Width,
     /// The FX instances of the strip in [`Layout::fx`], in insert order.
     pub(super) inserts: Range<usize>,
+    /// The racks of the strip in [`Layout::racks`], in insert order.
+    pub(super) racks: Range<usize>,
     /// The sources of a bus in [`Layout::sources`]. Empty for a channel.
     pub(super) sources: Range<usize>,
     /// The first input channel of source A and source B of a channel. `None`
@@ -75,6 +79,36 @@ pub(super) struct FxPlan {
     pub(super) kind: FxKind,
     pub(super) active: bool,
     pub(super) width: Width,
+}
+
+/// One plug-in rack: a contiguous run of plug-in inserts that run, on one
+/// strip.
+#[derive(Debug)]
+pub(crate) struct RackPlan {
+    /// The strip index.
+    pub(crate) strip: usize,
+    /// The plug-ins in [`Layout::fx`], in insert order.
+    pub(crate) fx: Range<usize>,
+    /// The plug-in instance IDs, in insert order.
+    pub(crate) ids: Vec<FxId>,
+    /// The platform of each plug-in, in insert order.
+    pub(crate) platforms: Vec<PluginPlatform>,
+    /// The sum of the plug-ins' latency reserves, in frames.
+    pub(crate) reserve: u32,
+    /// The layer of the strip's task.
+    pub(crate) layer: usize,
+}
+
+impl RackPlan {
+    /// The worker processes of the rack: one per run of plug-ins of one
+    /// platform.
+    pub(crate) fn segments(&self) -> usize {
+        1 + self
+            .platforms
+            .windows(2)
+            .filter(|pair| pair[0] != pair[1])
+            .count()
+    }
 }
 
 /// One source of a bus: a strip that has a send to the bus.
@@ -170,13 +204,13 @@ impl Layout {
     /// silence; outputs outside it are not written.
     ///
     /// Latency compensation covers the fixed FX latency of each path
-    /// (`FxKind::latency`, also when an insert is bypassed), so every output
-    /// plays at [`Layout::latency`]. It does not cover the alignment delay:
-    /// that is the operator's offset.
+    /// (`FxKind::latency`, also when an insert is bypassed), and one block
+    /// plus the reserve of each plug-in rack, so every output plays at
+    /// [`Layout::latency`]. It does not cover the alignment delay: that is
+    /// the operator's offset.
     /// Kinds outside `supported` are pass-through placeholders with no
     /// latency or DSP cost.
     pub fn new(show: &Show, config: PlanConfig, supported: crate::FxKinds) -> Self {
-        let rate = config.rate;
         let channels = show.channels.len();
         let views: Vec<_> = show.strips().collect();
         let index: HashMap<StripRef, usize> = views
@@ -185,7 +219,7 @@ impl Layout {
             .map(|(i, view)| (view.strip_ref(), i))
             .collect();
 
-        let (mut strips, fx) = strip_plans(show, rate, supported);
+        let (mut strips, fx, mut racks) = strip_plans(show, config, supported);
 
         // The sources of each bus, in strip order.
         let mut feeds = vec![Vec::new(); views.len()];
@@ -228,6 +262,18 @@ impl Layout {
         let latency = compensate_outputs(&mut outputs, &mut strips, cue);
 
         let layers = layers(channels, &depth, cue, &outputs);
+        for (layer, jobs) in layers.iter().enumerate() {
+            for job in jobs {
+                let strips = match job {
+                    Job::Channels(range) => range.clone(),
+                    Job::Bus(bus) => *bus..*bus + 1,
+                    Job::Cue | Job::Outputs(_) => continue,
+                };
+                for rack in racks.iter_mut().filter(|rack| strips.contains(&rack.strip)) {
+                    rack.layer = layer;
+                }
+            }
+        }
         let fx_index = fx.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
         let (slots, targets, values) = slot_table(show, &index, &fx_index, &source_index);
 
@@ -236,7 +282,7 @@ impl Layout {
             .map(|layer| {
                 layer
                     .iter()
-                    .map(|job| job_cost(job, &strips, &fx, &sources, &outputs, cue_idle))
+                    .map(|job| job_cost(job, &strips, &fx, &racks, &sources, &outputs, cue_idle))
                     .collect()
             })
             .collect();
@@ -249,6 +295,7 @@ impl Layout {
             channels,
             strips,
             fx,
+            racks,
             sources,
             outputs,
             cue_idle,
@@ -283,37 +330,69 @@ impl Layout {
     }
 }
 
-/// The strips and their insert ranges, including disabled placeholders.
+/// The strips, their insert ranges (including disabled placeholders) and
+/// their racks. A rack is each contiguous run of plug-ins that run; empty
+/// insert positions do not split a run. It has one block of latency plus
+/// its reserve.
 fn strip_plans(
     show: &Show,
-    rate: SampleRate,
+    config: PlanConfig,
     supported: crate::FxKinds,
-) -> (Vec<StripPlan>, Vec<FxPlan>) {
+) -> (Vec<StripPlan>, Vec<FxPlan>, Vec<RackPlan>) {
     let mut fx = Vec::new();
+    let mut racks: Vec<RackPlan> = Vec::new();
     let mut strips: Vec<StripPlan> = Vec::with_capacity(show.channels.len() + show.buses.len());
     for view in show.strips() {
         let start = fx.len();
-        fx.extend(
-            view.inserts()
-                .iter()
-                .flatten()
-                .filter_map(|id| show.fx(*id).ok())
-                .map(|instance| FxPlan {
-                    id: instance.id,
-                    kind: instance.kind,
-                    active: supported.contains(instance.kind),
-                    width: instance.width,
-                }),
-        );
-        let latency = fx[start..]
+        let first_rack = racks.len();
+        let mut latency = 0_u32;
+        for instance in view
+            .inserts()
             .iter()
-            .filter(|f| f.active)
-            .map(|f| f.kind.latency(rate))
-            .sum();
+            .flatten()
+            .filter_map(|id| show.fx(*id).ok())
+        {
+            let index = fx.len();
+            let active = supported.contains(instance.kind);
+            fx.push(FxPlan {
+                id: instance.id,
+                kind: instance.kind,
+                active,
+                width: instance.width,
+            });
+            let Some(plugin) = instance.plugin.as_deref().filter(|_| active) else {
+                if active {
+                    latency += instance.kind.latency(config.rate);
+                }
+                continue;
+            };
+            let strip_racks = racks.len() - first_rack;
+            match racks.last_mut() {
+                Some(rack) if strip_racks > 0 && rack.fx.end == index => {
+                    rack.fx.end = index + 1;
+                    rack.ids.push(instance.id);
+                    rack.platforms.push(plugin.plugin.platform);
+                    rack.reserve = rack.reserve.saturating_add(plugin.reserve);
+                }
+                _ => racks.push(RackPlan {
+                    strip: strips.len(),
+                    fx: index..index + 1,
+                    ids: vec![instance.id],
+                    platforms: vec![plugin.plugin.platform],
+                    reserve: plugin.reserve,
+                    layer: 0,
+                }),
+            }
+        }
+        latency += racks[first_rack..]
+            .iter()
+            .map(|rack| u32::from(config.block.get()).saturating_add(rack.reserve))
+            .sum::<u32>();
         strips.push(StripPlan {
             strip: view.strip_ref(),
             width: view.width(),
             inserts: start..fx.len(),
+            racks: first_rack..racks.len(),
             sources: 0..0,
             inputs: [None; 2],
             latency,
@@ -322,7 +401,7 @@ fn strip_plans(
         });
     }
 
-    (strips, fx)
+    (strips, fx, racks)
 }
 
 /// The index of a source side in [`StripPlan::inputs`].
@@ -528,6 +607,8 @@ fn slot_table(
             ParamRef::FxBypass(id) => Target::Bypass(*fx.get(&id)?),
             ParamRef::Solo(solo) => Target::Solo(strip(solo)?),
             ParamRef::CueLevel => Target::CueLevel,
+            // The host sends plug-in values to the worker; no plan slot.
+            ParamRef::Plugin(..) => return None,
         })
     };
     let mut slots = HashMap::new();
@@ -551,11 +632,13 @@ fn slot_table(
     (slots, targets, values)
 }
 
-/// The cost items of one task.
+/// The cost items of one task. A rack's insert costs two sources (its dry
+/// and wet delays); plug-in CPU is not costed (it runs in workers).
 fn job_cost(
     job: &Job,
     strips: &[StripPlan],
     fx: &[FxPlan],
+    racks: &[RackPlan],
     sources: &[SourcePlan],
     outputs: &[OutputPlan],
     cue_idle: Option<usize>,
@@ -564,10 +647,15 @@ fn job_cost(
     let strip_ops = |ops: &mut Vec<OpCount>, strip: &StripPlan| {
         add(ops, Op::Strip(strip.width), 1);
         for insert in &fx[strip.inserts.clone()] {
-            if insert.active {
+            if insert.active && insert.kind.has_kernel() {
                 add(ops, Op::Fx(insert.kind, insert.width), 1);
             }
         }
+        add(
+            ops,
+            Op::Source(strip.width),
+            2 * racks[strip.racks.clone()].len(),
+        );
         if strip.pre_insert {
             add(ops, Op::IoChannel, strip.width.channels());
         }

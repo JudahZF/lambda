@@ -1,0 +1,270 @@
+//! Plug-in racks: the engine side of hosted VST3 plug-ins (owner: rack).
+//!
+//! A **rack** is a contiguous run of [`FxKind::Plugin`](lambda_dsp::FxKind)
+//! inserts on one strip. Worker processes outside the engine run its
+//! plug-ins. The engine reaches them only through a [`RackLane`] for each
+//! rack, which the host makes ([`RackHost::open`]). This module has no OS
+//! code.
+//!
+//! # One block
+//!
+//! The strip task reaches the rack in insert order. It reads the rack
+//! output of the last block ([`RackLane::read`]), then publishes this
+//! block's input ([`RackLane::publish`]). It touches only memory. After the
+//! layer of the strip ends, the thread that completes the layer wakes the
+//! rack's workers once ([`RackLane::wake`], from
+//! [`Program::layer_done`](crate::exec::Program::layer_done)). So the worker
+//! has from that wake to the read in the same layer of the next block.
+//!
+//! # Latency
+//!
+//! A rack declares one block plus its reserve: the sum of the latency
+//! reserves of its plug-ins. The compiler compensates it like other FX
+//! latency. The rack delays the wet output by the reserve minus the latency
+//! that the plug-ins report, so a change inside the reserve is silent. A
+//! report above the reserve sends the rack to its fallback
+//! ([`RackFault::Latency`](lambda_protocol::RackFault)) until the reserve
+//! covers it again.
+//!
+//! # Failure
+//!
+//! These are Superposition's live rules (`RackGate`):
+//!
+//! - A missed read ([`Read::Late`]) closes the rack at once: the abandoned
+//!   slot cannot be reused. A worker fault ([`Read::Fault`],
+//!   [`Publish::Fault`]) closes it too.
+//! - A closed rack plays its **fallback**: the dry signal delayed to the
+//!   declared latency, or silence if that delay is above
+//!   [`DRY_DELAY_CAPACITY`]. It stays closed until the host installs a new
+//!   worker and bank ([`RackLane::fresh_worker`]).
+//! - After a new worker, wet audio returns after [`WET_RECOVERY_BLOCKS`]
+//!   valid blocks, with a short fade in.
+//! - A fault stays in its rack: other outputs do not change.
+//!
+//! The engine counts misses, faults, fallbacks and replacements per rack;
+//! [`EngineControl::racks`](crate::EngineControl::racks) gives them to the
+//! host report.
+//!
+//! # Admission
+//!
+//! [`RackRules`] holds what the host qualified. A show is refused (with a
+//! reason) when a rack's platform is not qualified at the block size, when
+//! a rack's worker window is below `(segments − 1) × hop margin + floor`,
+//! when it breaks the worker ABI limits ([`MAX_RACKS`],
+//! [`MAX_RACK_PLUGINS`], [`MAX_RACK_FRAMES`]), when it needs more worker
+//! processes than the cap, or when no plug-in core is set. Plug-in CPU is
+//! not costed in v1.
+
+pub mod fake;
+
+use std::fmt;
+use std::time::Duration;
+
+use lambda_dsp::{SampleRate, Width};
+use lambda_model::{FxId, FxInstance, PluginParamId, PluginPlatform, PluginRef, StripRef};
+use lambda_protocol::PluginParam;
+
+use crate::plan::{BlockFrames, Planar};
+
+/// The most racks in one show (Superposition worker ABI).
+pub const MAX_RACKS: usize = 64;
+
+/// The most plug-ins in one rack (Superposition worker ABI).
+pub const MAX_RACK_PLUGINS: usize = 8;
+
+/// The largest block for racks, in frames (Superposition worker ABI).
+pub const MAX_RACK_FRAMES: u16 = 256;
+
+/// Valid blocks after a new worker before the rack plays wet again.
+pub const WET_RECOVERY_BLOCKS: u8 = 3;
+
+/// The longest fallback dry delay, in frames. A rack whose declared latency
+/// is longer plays silence as its fallback.
+pub const DRY_DELAY_CAPACITY: u32 = 65_536;
+
+/// The least hop margin between two segments of a mixed rack.
+pub const MIN_HOP_MARGIN: Duration = Duration::from_micros(100);
+
+/// What a [`RackLane::read`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Read {
+    /// The output of the last published block is in the buffer. `latency`
+    /// is the latency that the plug-ins report now, in frames.
+    Ready {
+        /// The reported latency, in frames.
+        latency: u32,
+    },
+    /// The output is not ready: a miss. The slot is abandoned.
+    Late,
+    /// The lane saw a protocol fault, or its worker exited.
+    Fault,
+}
+
+/// What a [`RackLane::publish`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Publish {
+    /// The request is in the bank.
+    Sent,
+    /// The request could not be published: the lane is faulted.
+    Fault,
+}
+
+/// One rack's lane: its bank pair and the wake of its workers. The host
+/// makes it ([`RackHost::open`]); the engine calls it on DSP workers.
+///
+/// Every method is real-time: no allocation, no lock, no blocking call
+/// (architecture section 4). The engine never calls two methods of one lane
+/// at the same time: `read`, `publish` and `fresh_worker` run in the strip
+/// task, and `wake` runs after the strip's layer ends.
+///
+/// # For the host
+///
+/// Implement it with the Superposition per-lane crate (product plan
+/// section 04):
+///
+/// - [`RackLane::publish`] is the lane's non-blocking publish: copy `input`
+///   into the request slot of the live bank, set the host read deadline,
+///   publish the ticket, and put the bypass of each plug-in in the request
+///   (`BLOCK_EVENT_SLOT_BYPASS` when it changes). Return [`Publish::Fault`]
+///   when the gate refuses (for example a slot that is still pending).
+/// - [`RackLane::read`] is the lane's non-blocking consume for the ticket of
+///   the last publish: ready gives [`Read::Ready`] with the rack's
+///   `worker_latency_samples`, late gives [`Read::Late`], and a protocol
+///   fault or worker exit gives [`Read::Fault`]. Do not wait. The engine
+///   keeps its own gate state, fallback, dry delay and fades, so the lane's
+///   own fades must be off.
+/// - [`RackLane::wake`] is the lane's kernel wake of the first segment's
+///   worker (a futex or eventfd write). It must not block.
+/// - [`RackLane::fresh_worker`] returns true once when the supervisor has
+///   installed a new worker and bank (the first worker at start, or a
+///   replacement after a fault), and the lane has switched to that bank.
+///   After a `Late` or `Fault`, the engine stops using the lane until this
+///   returns true.
+///
+/// Dropping the lane (on the control thread) ends the rack: the host stops
+/// its workers.
+pub trait RackLane: Send + Sync + 'static {
+    /// Reads the output of the request that the last [`RackLane::publish`]
+    /// sent, into `output` (the strip width, one block).
+    fn read(&mut self, output: &mut Planar) -> Read;
+
+    /// Publishes this block's `input` (the strip width, one block). Bit `i`
+    /// of `bypass` is set if plug-in `i` of the rack is bypassed.
+    fn publish(&mut self, input: &Planar, bypass: u8) -> Publish;
+
+    /// True once after the host has installed a new worker and bank.
+    fn fresh_worker(&mut self) -> bool;
+
+    /// Wakes the rack's workers for the request that was just published.
+    fn wake(&self);
+}
+
+/// One rack that the engine needs, as [`RackHost::open`] gets it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RackSpec {
+    /// The strip that holds the rack.
+    pub strip: StripRef,
+    /// The strip width: the rack's channel count.
+    pub width: Width,
+    /// The system rate.
+    pub rate: SampleRate,
+    /// The block size.
+    pub block: BlockFrames,
+    /// The plug-in instances in signal order, with their plug-in data,
+    /// state, values and bypass. Each has [`FxInstance::plugin`].
+    pub plugins: Vec<FxInstance>,
+}
+
+/// The host's side of plug-in racks, on the control thread. It may block
+/// and allocate.
+///
+/// # For the host
+///
+/// The plug-in supervisor implements it: it scans plug-ins (with
+/// quarantine), starts one worker process per segment (a run of plug-ins of
+/// one platform in a rack) on the plug-in cores, and replaces a worker
+/// after a fault on the second bank of the lane.
+pub trait RackHost: Send + 'static {
+    /// The plug-ins that the host can load.
+    fn catalog(&mut self) -> Vec<PluginRef>;
+
+    /// The parameter list of `plugin`, or `None` if the host does not know
+    /// it.
+    fn params(&mut self, plugin: &PluginRef) -> Option<Vec<PluginParam>>;
+
+    /// Makes the lane of a new rack and starts its workers with the state
+    /// and values of each plug-in. It returns at once: the lane reports
+    /// the worker with [`RackLane::fresh_worker`] when it runs.
+    fn open(&mut self, rack: &RackSpec) -> Box<dyn RackLane>;
+
+    /// A committed normalized value of a plug-in parameter. Send it to the
+    /// plug-in's worker if it runs.
+    fn set_value(&mut self, fx: FxId, param: PluginParamId, value: f32);
+
+    /// A committed state of a plug-in (a preset or a show load). Send it to
+    /// the plug-in's worker if it runs.
+    fn set_state(&mut self, fx: FxId, state: &[u8]);
+
+    /// The current state of a running plug-in, or `None` if no worker runs
+    /// it.
+    fn save_state(&mut self, fx: FxId) -> Option<Vec<u8>>;
+}
+
+/// One qualified plug-in platform at one block size, with its measured
+/// window floor. The host supplies the table from its qualification runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qualification {
+    /// The worker build.
+    pub platform: PluginPlatform,
+    /// The block size.
+    pub block: BlockFrames,
+    /// The least worker window that passed, for one segment.
+    pub floor: Duration,
+}
+
+/// What the host qualified for racks: admission checks a show against it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RackRules {
+    /// The qualified platforms and block sizes. A platform at a block size
+    /// that is not here is refused.
+    pub qualified: Vec<Qualification>,
+    /// The most worker processes (segments) for the whole show.
+    pub max_workers: u16,
+    /// The CPU cores for plug-in workers, apart from the DSP pool. The host
+    /// pins workers to them. Racks need at least one.
+    pub cores: Vec<usize>,
+}
+
+impl RackRules {
+    /// The window floor of `platform` at `block`, or `None` if it is not
+    /// qualified.
+    pub fn floor(&self, platform: PluginPlatform, block: BlockFrames) -> Option<Duration> {
+        self.qualified
+            .iter()
+            .find(|q| q.platform == platform && q.block == block)
+            .map(|q| q.floor)
+    }
+}
+
+/// The hop margin of one segment of a mixed rack: an eighth of a block, at
+/// least [`MIN_HOP_MARGIN`].
+pub fn hop_margin(period: Duration) -> Duration {
+    (period / 8).max(MIN_HOP_MARGIN)
+}
+
+/// How an engine runs plug-in racks. Without it, plug-ins are
+/// placeholders.
+pub struct RackConfig {
+    /// The host side.
+    pub host: Box<dyn RackHost>,
+    /// The admission rules.
+    pub rules: RackRules,
+}
+
+impl fmt::Debug for RackConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RackConfig")
+            .field("rules", &self.rules)
+            .finish_non_exhaustive()
+    }
+}

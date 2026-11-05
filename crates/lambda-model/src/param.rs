@@ -12,6 +12,7 @@ use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
 
 use crate::error::ModelError;
+use crate::fx::PluginParamId;
 use crate::id::{BusId, ChannelId, FxId, StripRef};
 use crate::show::Show;
 use crate::strip::{Solo, SourceSide, Tap};
@@ -33,6 +34,8 @@ pub mod range {
     pub const SEND_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
     /// Cue bus level, dB. `-inf` is off.
     pub const CUE_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
+    /// A normalized plug-in parameter value.
+    pub const NORMALIZED: RangeInclusive<f32> = 0.0..=1.0;
 }
 
 /// A parameter of a channel's base strip. CDDL `channel-param`.
@@ -136,6 +139,11 @@ pub enum ParamRef {
     /// The level of the cue bus.
     #[n(6)]
     CueLevel,
+    /// A parameter of a plug-in instance, by VST3 parameter ID. The value
+    /// is normalized, 0 to 1. Any ID is valid: the model does not hold the
+    /// plug-in's parameter list.
+    #[n(7)]
+    Plugin(#[n(0)] FxId, #[n(1)] PluginParamId),
 }
 
 /// A parameter group, for scene scope and recall safes. CDDL
@@ -188,7 +196,7 @@ impl ParamRef {
             | Self::Bus(_, BusParam::Mute | BusParam::Fader) => ParamGroup::FaderMute,
             Self::Channel(_, ChannelParam::Pan) | Self::Bus(_, BusParam::Pan) => ParamGroup::Pan,
             Self::Send { .. } => ParamGroup::Sends,
-            Self::Fx(..) | Self::FxBypass(_) => ParamGroup::Inserts,
+            Self::Fx(..) | Self::FxBypass(_) | Self::Plugin(..) => ParamGroup::Inserts,
             Self::Solo(_) | Self::CueLevel => return None,
         })
     }
@@ -425,6 +433,11 @@ impl Show {
                 (Number(fx.params.value(desc)), ValueSpec::fx(desc))
             }
             ParamRef::FxBypass(id) => (Switch(self.fx(id)?.bypass), ValueSpec::Switch),
+            ParamRef::Plugin(id, param) => {
+                let plugin = self.fx(id)?.plugin.as_ref().ok_or_else(no_param)?;
+                let value = plugin.values.0.get(&param).copied().unwrap_or(0.0);
+                (Number(value), ValueSpec::number(range::NORMALIZED))
+            }
             ParamRef::Solo(strip) => {
                 let solo = match strip {
                     StripRef::Channel(id) => self.channel(id)?.solo,
@@ -468,8 +481,9 @@ impl Show {
     }
 
     /// Every parameter of `strip` in a fixed order: base parameters, sends,
-    /// then the FX in insert order (bypass, then catalogue parameters),
-    /// then solo. Empty if the strip does not exist.
+    /// then the FX in insert order (bypass, then catalogue parameters, or
+    /// the plug-in values that the show holds), then solo. Empty if the
+    /// strip does not exist.
     pub fn strip_params(&self, strip: StripRef) -> Vec<ParamRef> {
         let mut params = Vec::new();
         let Ok(view) = self.strip(strip) else {
@@ -522,6 +536,9 @@ impl Show {
                         .iter()
                         .map(|desc| ParamRef::Fx(*fx, desc.id)),
                 );
+                if let Some(plugin) = &instance.plugin {
+                    params.extend(plugin.values.0.keys().map(|id| ParamRef::Plugin(*fx, *id)));
+                }
             }
         }
         params.push(ParamRef::Solo(strip));
@@ -535,7 +552,9 @@ impl Show {
             ParamRef::Channel(id, _) => Some(StripRef::Channel(id)),
             ParamRef::Bus(id, _) => Some(StripRef::Bus(id)),
             ParamRef::Send { from, .. } | ParamRef::Solo(from) => Some(from),
-            ParamRef::Fx(fx, _) | ParamRef::FxBypass(fx) => self.fx_owner(fx),
+            ParamRef::Fx(fx, _) | ParamRef::FxBypass(fx) | ParamRef::Plugin(fx, _) => {
+                self.fx_owner(fx)
+            }
             ParamRef::CueLevel => None,
         }
     }
@@ -597,6 +616,10 @@ impl Show {
             }
             ParamRef::FxBypass(id) => {
                 Slot::Switch(&mut self.fx.iter_mut().find(|fx| fx.id == id)?.bypass)
+            }
+            ParamRef::Plugin(id, param) => {
+                let fx = self.fx.iter_mut().find(|fx| fx.id == id)?;
+                Slot::Number(fx.plugin.as_mut()?.values.0.entry(param).or_insert(0.0))
             }
             ParamRef::Solo(StripRef::Channel(id)) => {
                 Slot::Solo(&mut self.channels.iter_mut().find(|ch| ch.id == id)?.solo)

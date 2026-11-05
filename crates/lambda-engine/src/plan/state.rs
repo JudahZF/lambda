@@ -134,7 +134,14 @@ impl Insert {
     pub(super) fn new(rate: SampleRate, frames: usize, instance: &FxInstance) -> Self {
         let config = KernelConfig::new(rate, instance.width, frames)
             .expect("BlockFrames is in 1..=MAX_BLOCK_FRAMES");
-        let mut fx = Fx::new(instance.kind, &config);
+        let Some(mut fx) = Fx::new(instance.kind, &config) else {
+            // A plug-in has no kernel: its rack runs it, and the insert
+            // keeps only its bypass.
+            return Self {
+                bypass: instance.bypass,
+                ..Self::placeholder()
+            };
+        };
         for desc in instance.kind.params() {
             fx.set_param(desc.id, instance.params.value(desc));
         }

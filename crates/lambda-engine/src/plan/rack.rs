@@ -1,0 +1,357 @@
+//! The real-time state of one plug-in rack (see [`crate::rack`]).
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
+
+use lambda_dsp::SampleRate;
+use lambda_protocol::{RackFault, RackState};
+
+use crate::rack::{DRY_DELAY_CAPACITY, Publish, RackLane, Read, WET_RECOVERY_BLOCKS};
+
+use super::Planar;
+use super::state::Compensation;
+
+/// The fade from the fallback to wet audio, in frames.
+const FADE_FRAMES: u16 = 16;
+
+/// The counters and state of one rack. The rack writes them on a DSP
+/// worker; the control thread reads them for the host report. The plan
+/// keeps them outside the rack cell, so a rack that carries over keeps its
+/// counters.
+#[derive(Debug, Default)]
+pub(crate) struct RackStats {
+    misses: AtomicU64,
+    faults: AtomicU64,
+    fallbacks: AtomicU64,
+    replacements: AtomicU64,
+    latency: AtomicU32,
+    state: AtomicU8,
+}
+
+/// A copy of [`RackStats`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RackCounts {
+    pub(crate) state: RackState,
+    pub(crate) misses: u64,
+    pub(crate) faults: u64,
+    pub(crate) fallbacks: u64,
+    pub(crate) replacements: u64,
+    pub(crate) latency: u32,
+}
+
+impl RackStats {
+    pub(crate) fn read(&self) -> RackCounts {
+        RackCounts {
+            state: decode_state(self.state.load(Relaxed)),
+            misses: self.misses.load(Relaxed),
+            faults: self.faults.load(Relaxed),
+            fallbacks: self.fallbacks.load(Relaxed),
+            replacements: self.replacements.load(Relaxed),
+            latency: self.latency.load(Relaxed),
+        }
+    }
+}
+
+fn count(counter: &AtomicU64) {
+    counter.fetch_add(1, Relaxed);
+}
+
+fn encode_state(state: RackState) -> u8 {
+    match state {
+        RackState::Starting => 0,
+        RackState::Running => 1,
+        RackState::Recovering => 2,
+        RackState::Fallback(RackFault::Miss) => 3,
+        RackState::Fallback(RackFault::Worker) => 4,
+        RackState::Fallback(RackFault::Latency) => 5,
+    }
+}
+
+fn decode_state(code: u8) -> RackState {
+    match code {
+        1 => RackState::Running,
+        2 => RackState::Recovering,
+        3 => RackState::Fallback(RackFault::Miss),
+        4 => RackState::Fallback(RackFault::Worker),
+        5 => RackState::Fallback(RackFault::Latency),
+        _ => RackState::Starting,
+    }
+}
+
+/// The gate of one rack: Superposition's `RackGate`, with one live
+/// request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    /// No worker: at start (`None`) or after a fault. The lane is not used
+    /// until it reports a fresh worker.
+    Waiting(Option<RackFault>),
+    /// A worker runs. `pending` is true while a published request waits
+    /// for its read.
+    Open { pending: bool },
+}
+
+/// The run-time state of one rack.
+pub(super) struct Rack {
+    /// The host's lane. `None` in a new plan until a carried rack swaps it
+    /// in at install.
+    lane: Option<Box<dyn RackLane>>,
+    gate: Gate,
+    /// Valid reads since the worker started, saturating.
+    valid: u8,
+    /// True if the reported latency is above the reserve.
+    over_reserve: bool,
+    /// True if this block published a request.
+    published: bool,
+    /// The last reported latency, in frames.
+    latency: u32,
+    reserve: u32,
+    /// The rack output that the lane reads, then the delayed wet signal.
+    wet: Planar,
+    /// The dry input, delayed to the declared latency.
+    dry: Planar,
+    /// Delays the wet signal by `reserve − latency`, one per side.
+    wet_delay: Box<[Compensation]>,
+    /// Delays the dry signal by one block plus `reserve`, one per side;
+    /// `None` if that is above [`DRY_DELAY_CAPACITY`]: the fallback is
+    /// silence.
+    dry_delay: Option<Box<[Compensation]>>,
+    /// The wet share of the output, 0 to 1: the fade-in position.
+    mix: f32,
+    stats: Arc<RackStats>,
+}
+
+impl std::fmt::Debug for Rack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rack")
+            .field("gate", &self.gate)
+            .field("valid", &self.valid)
+            .field("reserve", &self.reserve)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Rack {
+    /// A rack of `channels` sides that waits for its first worker.
+    /// Allocates its buffers and delays.
+    pub(super) fn new(
+        rate: SampleRate,
+        frames: usize,
+        channels: usize,
+        reserve: u32,
+        lane: Option<Box<dyn RackLane>>,
+        stats: Arc<RackStats>,
+    ) -> Self {
+        let declared = u32::try_from(frames)
+            .unwrap_or(u32::MAX)
+            .saturating_add(reserve);
+        let delays = |frames: u32| -> Box<[Compensation]> {
+            (0..channels)
+                .map(|_| Compensation::new(rate, frames))
+                .collect()
+        };
+        Self {
+            lane,
+            gate: Gate::Waiting(None),
+            valid: 0,
+            over_reserve: false,
+            published: false,
+            latency: 0,
+            reserve,
+            wet: Planar::new(channels, frames),
+            dry: Planar::new(channels, frames),
+            wet_delay: delays(reserve),
+            dry_delay: (declared <= DRY_DELAY_CAPACITY).then(|| delays(declared)),
+            mix: 0.0,
+            stats,
+        }
+    }
+
+    /// Takes over the worker of `old`, the same rack in the plan before:
+    /// its lane, gate and counts. With `same_delays` (same reserve and
+    /// block) it also takes the delay lines and the fade, so audio
+    /// continues. No allocation.
+    pub(super) fn take_over(&mut self, old: &mut Self, same_delays: bool) {
+        std::mem::swap(&mut self.lane, &mut old.lane);
+        self.gate = old.gate;
+        self.valid = old.valid;
+        self.latency = old.latency;
+        self.over_reserve = old.latency > self.reserve;
+        if same_delays {
+            std::mem::swap(&mut self.wet_delay, &mut old.wet_delay);
+            std::mem::swap(&mut self.dry_delay, &mut old.dry_delay);
+            self.mix = old.mix;
+        } else if !self.over_reserve {
+            for delay in &mut self.wet_delay {
+                delay.set(self.reserve - self.latency);
+                delay.reset();
+            }
+        }
+    }
+
+    /// Wakes the workers if this block published. Runs after the strip's
+    /// layer.
+    pub(super) fn wake(&self) {
+        if self.published
+            && let Some(lane) = &self.lane
+        {
+            lane.wake();
+        }
+    }
+
+    /// Runs one block in place on `signal`: reads the last block's output,
+    /// publishes this block's input, and writes wet audio or the fallback.
+    /// `bypass` has bit `i` set if plug-in `i` is bypassed; `all_bypassed`
+    /// selects the delayed dry signal while the rack keeps running.
+    pub(super) fn process(&mut self, signal: &mut Planar, bypass: u8, all_bypassed: bool) {
+        self.delay_dry(signal);
+        self.published = false;
+        self.read();
+        self.publish(signal, bypass);
+        let wet = self.plays_wet() && !all_bypassed;
+        self.write_output(signal, wet);
+        self.stats.state.store(encode_state(self.state()), Relaxed);
+    }
+
+    /// Takes a fresh worker, or reads the request of the last block.
+    fn read(&mut self) {
+        let Some(lane) = &mut self.lane else { return };
+        match self.gate {
+            Gate::Waiting(fault) => {
+                if lane.fresh_worker() {
+                    if fault.is_some() {
+                        count(&self.stats.replacements);
+                    }
+                    self.valid = 0;
+                    self.gate = Gate::Open { pending: false };
+                }
+            }
+            Gate::Open { pending: true } => match lane.read(&mut self.wet) {
+                Read::Ready { latency } => {
+                    self.gate = Gate::Open { pending: false };
+                    self.accept(latency);
+                }
+                Read::Late => {
+                    count(&self.stats.misses);
+                    self.close(RackFault::Miss);
+                }
+                Read::Fault => {
+                    count(&self.stats.faults);
+                    self.close(RackFault::Worker);
+                }
+            },
+            Gate::Open { pending: false } => {}
+        }
+    }
+
+    /// Publishes this block's input while a worker runs.
+    fn publish(&mut self, signal: &Planar, bypass: u8) {
+        let (Some(lane), Gate::Open { .. }) = (&mut self.lane, self.gate) else {
+            return;
+        };
+        match lane.publish(signal, bypass) {
+            Publish::Sent => {
+                self.published = true;
+                self.gate = Gate::Open { pending: true };
+            }
+            Publish::Fault => {
+                count(&self.stats.faults);
+                self.close(RackFault::Worker);
+            }
+        }
+    }
+
+    /// Takes a valid read: checks the reported latency against the reserve
+    /// and delays the wet signal to the declared latency.
+    fn accept(&mut self, latency: u32) {
+        self.stats.latency.store(latency, Relaxed);
+        if latency > self.reserve {
+            if !self.over_reserve && self.plays_wet() {
+                count(&self.stats.fallbacks);
+            }
+            self.over_reserve = true;
+            self.valid = 0;
+        } else {
+            if latency != self.latency || self.over_reserve {
+                for delay in &mut self.wet_delay {
+                    delay.set(self.reserve - latency);
+                }
+            }
+            self.over_reserve = false;
+            self.valid = self.valid.saturating_add(1);
+        }
+        self.latency = latency;
+        for (side, delay) in self.wet.iter_mut().zip(&mut self.wet_delay) {
+            delay.process(side);
+        }
+    }
+
+    /// Closes the gate for `fault` and counts a fallback if the rack played
+    /// wet.
+    fn close(&mut self, fault: RackFault) {
+        if self.plays_wet() {
+            count(&self.stats.fallbacks);
+        }
+        self.valid = 0;
+        self.gate = Gate::Waiting(Some(fault));
+    }
+
+    /// True if the rack may play wet audio this block.
+    fn plays_wet(&self) -> bool {
+        matches!(self.gate, Gate::Open { .. })
+            && self.valid >= WET_RECOVERY_BLOCKS
+            && !self.over_reserve
+    }
+
+    fn state(&self) -> RackState {
+        match self.gate {
+            Gate::Waiting(None) => RackState::Starting,
+            Gate::Waiting(Some(fault)) => RackState::Fallback(fault),
+            Gate::Open { .. } if self.over_reserve => RackState::Fallback(RackFault::Latency),
+            Gate::Open { .. } if self.valid >= WET_RECOVERY_BLOCKS => RackState::Running,
+            Gate::Open { .. } => RackState::Recovering,
+        }
+    }
+
+    /// Copies `signal` into the dry buffer and delays it to the declared
+    /// latency, or silences it without dry delay capacity.
+    fn delay_dry(&mut self, signal: &Planar) {
+        match &mut self.dry_delay {
+            Some(delays) => {
+                for ((dry, input), delay) in self.dry.iter_mut().zip(signal.iter()).zip(delays) {
+                    dry.copy_from_slice(input);
+                    delay.process(dry);
+                }
+            }
+            None => self.dry.fill(0.0),
+        }
+    }
+
+    /// Writes the output: the fallback, or wet audio that fades in from the
+    /// fallback. The cut to the fallback is at once: the wet audio is gone.
+    fn write_output(&mut self, signal: &mut Planar, wet: bool) {
+        if !wet {
+            self.mix = 0.0;
+            for (output, dry) in signal.iter_mut().zip(self.dry.iter()) {
+                output.copy_from_slice(dry);
+            }
+            return;
+        }
+        let step = 1.0 / f32::from(FADE_FRAMES);
+        let start = self.mix;
+        let mut end = start;
+        for ((output, wet), dry) in signal.iter_mut().zip(self.wet.iter()).zip(self.dry.iter()) {
+            let mut mix = start;
+            for ((sample, wet), dry) in output.iter_mut().zip(wet).zip(dry) {
+                mix = (mix + step).min(1.0);
+                *sample = if mix >= 1.0 {
+                    *wet
+                } else {
+                    wet * mix + dry * (1.0 - mix)
+                };
+            }
+            end = mix;
+        }
+        self.mix = end;
+    }
+}

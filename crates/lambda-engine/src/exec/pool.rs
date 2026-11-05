@@ -162,7 +162,8 @@ impl<P: Program> Pool<P> {
 
     /// Runs one block of the installed program. It wakes the helpers that
     /// the program needs, runs tasks on the calling thread, and returns when
-    /// every task of the last layer has finished. No allocation, no lock.
+    /// every task of the last layer has finished and the lead has run
+    /// [`Program::layer_done`] for the last layer. No allocation, no lock.
     ///
     /// # Panics
     ///
@@ -190,6 +191,9 @@ impl<P: Program> Pool<P> {
         let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
             let busy = shared.run_layers(&program, active)?;
             shared.spin_until(|| shared.finished.load(Acquire) == active - 1)?;
+            if let Some(last) = program.layers().len().checked_sub(1) {
+                program.layer_done(last);
+            }
             Ok::<_, Aborted>(busy)
         }));
         match outcome {
@@ -296,21 +300,23 @@ impl<P: Program> Shared<P> {
                 busy += task_start.elapsed();
             }
             if layer + 1 < layers.len() {
-                self.barrier(active)?;
+                self.barrier(active, || program.layer_done(layer))?;
             }
         }
         Ok(busy)
     }
 
     /// Waits until all `active` workers arrive. The last one to arrive
-    /// resets the task claim for the next layer: every worker has made its
-    /// last claim of this layer before it arrives.
-    fn barrier(&self, active: usize) -> Result<(), Aborted> {
+    /// resets the task claim for the next layer (every worker has made its
+    /// last claim of this layer before it arrives), opens the barrier, then
+    /// runs `done`.
+    fn barrier(&self, active: usize, done: impl FnOnce()) -> Result<(), Aborted> {
         let generation = self.generation.load(Acquire);
         if self.arrived.fetch_add(1, AcqRel) + 1 == active {
             self.arrived.store(0, Relaxed);
             self.claim.store(0, Relaxed);
             self.generation.fetch_add(1, Release);
+            done();
             Ok(())
         } else {
             self.spin_until(|| self.generation.load(Acquire) != generation)

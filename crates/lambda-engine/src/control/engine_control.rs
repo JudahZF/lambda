@@ -12,8 +12,9 @@ use lambda_model::{
 use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, ClientHello, Delta,
     DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxSupport, Limit,
-    MeterFrame, PROTOCOL_VERSION, Reason, Refusal, RefusalReason, Rejected, Request, Response,
-    Revision, RunId, SceneRequest, ShowRequest, StateMode, Subscribe, Subscribed, Telemetry,
+    MeterFrame, PROTOCOL_VERSION, PluginRequest, RackReport, Reason, Refusal, RefusalReason,
+    Rejected, Request, Response, Revision, RunId, SceneRequest, ShowRequest, StateMode, Subscribe,
+    Subscribed, Telemetry,
 };
 
 use super::history::History;
@@ -22,6 +23,7 @@ use super::{ClientId, METER_INTERVAL, Origin, Outgoing, Restart, TELEMETRY_INTER
 use crate::cost::{self, Admission, BUS_PROFILES, CostModel, INSERT_COUNTS, Policy};
 use crate::engine::{EngineConfig, FxKinds};
 use crate::plan::{Layout, ParamRecord, Plan, PlanConfig, PlanId};
+use crate::rack::RackConfig;
 use crate::runtime::RuntimeLink;
 use crate::store::{Autosave, ShowStore, StoreError, Upload};
 
@@ -76,6 +78,7 @@ pub struct EngineControl {
     report_busy: Vec<Duration>,
     tunnel_counters: Option<lambda_protocol::TunnelCounters>,
     aes67_telemetry: Option<Aes67Telemetry>,
+    racks: Option<RackConfig>,
 }
 
 impl EngineControl {
@@ -135,6 +138,7 @@ impl EngineControl {
             report_busy: Vec::new(),
             tunnel_counters: None,
             aes67_telemetry: None,
+            racks: config.racks,
         }
     }
 
@@ -246,6 +250,14 @@ impl EngineControl {
             + receive
     }
 
+    /// The plug-in racks of the latest committed graph, in strip order: their
+    /// state and counters, for the host report. Empty without racks.
+    pub fn racks(&self) -> Vec<RackReport> {
+        self.plans
+            .back()
+            .map_or_else(Vec::new, |plan| plan.rack_reports())
+    }
+
     /// Autosave failures, including storage-thread start failures.
     pub fn autosave_failures(&self) -> u64 {
         self.storage_failures
@@ -271,6 +283,7 @@ impl EngineControl {
             Request::Set(sets) => self.sets(sets, now, out),
             Request::Show(request) => self.show_request(from, request, now, out),
             Request::Scene(request) => self.scene_request(request, now, out),
+            Request::Plugin(request) => self.plugin_request(request, now, out),
         }
     }
 
@@ -412,7 +425,10 @@ impl EngineControl {
                 return response;
             }
         }
-        self.show = candidate;
+        let before = std::mem::replace(&mut self.show, candidate);
+        if transaction {
+            self.sync_plugins(&before);
+        }
         self.commit(Change::Edits(edits), now, out);
         if let Some(previous) = previous_capabilities
             && previous != self.capabilities()
@@ -448,13 +464,13 @@ impl EngineControl {
             };
             let layout = Layout::new(candidate, plan, self.fx);
             let costs = CostModel::free(plan.rate, plan.block);
-            return cost::admit(
+            return cost::admit_layout(
                 candidate,
-                layout.costs(),
+                &layout,
                 &costs,
-                &plan,
-                &self.policy,
+                self.policy,
                 self.aes67,
+                self.racks.as_ref().map(|racks| &racks.rules),
             )
             .map(drop)
             .map_err(|reasons| {
@@ -474,13 +490,13 @@ impl EngineControl {
             }]);
         }
         let layout = Layout::new(&dsp_show, self.plan_config, self.fx);
-        let admission = match cost::admit(
+        let admission = match cost::admit_layout(
             candidate,
-            layout.costs(),
+            &layout,
             &self.costs,
-            &self.plan_config,
-            &self.policy,
+            self.policy,
             self.aes67,
+            self.racks.as_ref().map(|racks| &racks.rules),
         ) {
             Ok(admission) => admission,
             Err(mut reasons) => {
@@ -501,6 +517,7 @@ impl EngineControl {
             &dsp_show,
             admission.workers,
             self.plans.back().map(AsRef::as_ref),
+            self.racks.as_mut().map(|racks| &mut *racks.host),
         ));
         self.next_plan.0 += 1;
         self.admission = admission;
@@ -601,6 +618,13 @@ impl EngineControl {
     }
 
     fn queue_param(&mut self, target: ParamRef, value: ParamValue) {
+        if let (ParamRef::Plugin(fx, param), ParamValue::Number(value), Some(racks)) =
+            (target, value, &mut self.racks)
+        {
+            // The worker owns plug-in values; the host sends them there.
+            racks.host.set_value(fx, param, value);
+            return;
+        }
         let Some(plan) = self.plans.back() else {
             return;
         };
@@ -639,6 +663,85 @@ impl EngineControl {
             unsent.iter().any(|plan| plan.id() == record.plan)
                 || self.link.send_param(*record).is_err()
         });
+    }
+
+    fn plugin_request(
+        &mut self,
+        request: PluginRequest,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        let fx = match request {
+            PluginRequest::Catalog => {
+                return Response::Plugins(
+                    self.racks
+                        .as_mut()
+                        .map_or_else(Vec::new, |racks| racks.host.catalog()),
+                );
+            }
+            PluginRequest::Params(fx) | PluginRequest::State(fx) => fx,
+        };
+        let data = match self.show.fx(fx) {
+            Ok(instance) => instance.plugin.as_deref().cloned(),
+            Err(error) => return self.invalid(error),
+        };
+        let Some(data) = data else {
+            return self.invalid(ModelError::PluginData(fx));
+        };
+        match request {
+            PluginRequest::Catalog => Response::Failed(Failure::Unsupported),
+            PluginRequest::Params(_) => self
+                .racks
+                .as_mut()
+                .and_then(|racks| racks.host.params(&data.plugin))
+                .map_or(
+                    Response::Failed(Failure::Unsupported),
+                    Response::PluginParams,
+                ),
+            PluginRequest::State(_) => {
+                let running = self.plans.back().is_some_and(|plan| plan.runs_plugin(fx));
+                let saved = self
+                    .racks
+                    .as_mut()
+                    .filter(|_| running)
+                    .and_then(|racks| racks.host.save_state(fx));
+                match saved {
+                    Some(state) if state != data.state => {
+                        let edit = Edit::SetPluginState {
+                            fx,
+                            state: state.clone(),
+                        };
+                        match self.edits(vec![edit], now, out, false) {
+                            Response::Committed(_) => Response::PluginState(state),
+                            refused => refused,
+                        }
+                    }
+                    _ => Response::PluginState(data.state),
+                }
+            }
+        }
+    }
+
+    /// Sends the plug-in states and values that a client transaction or a
+    /// show load changed to the host. A new rack gets them when it opens.
+    fn sync_plugins(&mut self, before: &Show) {
+        let Some(racks) = &mut self.racks else { return };
+        for fx in &self.show.fx {
+            let (Some(new), Some(old)) = (
+                fx.plugin.as_deref(),
+                before.fx(fx.id).ok().and_then(|old| old.plugin.as_deref()),
+            ) else {
+                continue;
+            };
+            if new.state != old.state {
+                racks.host.set_state(fx.id, &new.state);
+            }
+            for (param, value) in &new.values.0 {
+                if old.values.0.get(param).map(|old| old.to_bits()) != Some(value.to_bits()) {
+                    racks.host.set_value(fx.id, *param, *value);
+                }
+            }
+        }
     }
 
     fn show_request(
@@ -681,7 +784,8 @@ impl EngineControl {
                     return response;
                 }
                 self.recall_ends.clear();
-                self.show = candidate;
+                let before = std::mem::replace(&mut self.show, candidate);
+                self.sync_plugins(&before);
                 self.commit(Change::Show(Box::new(self.show.clone())), now, out);
                 if previous_capabilities != self.capabilities() {
                     self.publish_capabilities(out);
@@ -982,6 +1086,7 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::PutSend(_)
             | Edit::RemoveStream(_)
             | Edit::SetReceiveDelay(_)
+            | Edit::SetPluginState { .. }
     )
 }
 
