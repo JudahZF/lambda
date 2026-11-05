@@ -553,6 +553,36 @@ fn a_gap_or_a_reconnect_takes_a_new_snapshot() {
     assert!(pair.backup().sends());
 }
 
+/// Plan P5, a kill of the main during a cycle change: the backup's own
+/// session restarts with the new cycle while the link is down. The dead
+/// main's capabilities are stale, so the backup sends on; on an open link
+/// the latencies must match again.
+#[test]
+fn a_follower_without_a_link_ignores_the_stale_latency() {
+    let pair = Pair::new(12, 12);
+    pair.settle();
+    {
+        let mut main = pair.main();
+        main.up = false;
+        main.close();
+    }
+    pair.settle();
+    pair.backup().control = engine(24);
+    pair.settle();
+    assert_eq!(
+        pair.backup().not_ready(),
+        vec![NotReady::Link("the link is cut".into())]
+    );
+    assert!(pair.backup().sends());
+    pair.main().up = true;
+    pair.settle();
+    assert!(matches!(
+        pair.backup().not_ready()[..],
+        [NotReady::Latency { .. }]
+    ));
+    assert!(!pair.backup().sends());
+}
+
 /// Plan section 08, "Edits": the backup accepts edits only after the
 /// master switches the group to it. Loss of the link alone is not a
 /// takeover, and a switch of another group does nothing. With no link,

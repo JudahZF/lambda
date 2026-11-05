@@ -244,7 +244,12 @@ impl Redundancy {
                 &*control
             });
             follower.not_ready(&mut self.not_ready);
-            if let (Some(leader), Some(control)) = (follower.leader(), control) {
+            // The capabilities of the other engine are those of its last
+            // link. While the link is down they can be stale (it may be
+            // dead), so they are compared only on an open link.
+            if let (Some(leader), Some(control), true) =
+                (follower.leader(), control, follower.link_up())
+            {
                 if !same_inventory(leader, &control.capabilities()) {
                     self.not_ready.push(NotReady::Inventory);
                 }
