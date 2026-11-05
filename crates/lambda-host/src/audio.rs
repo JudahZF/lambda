@@ -218,6 +218,13 @@ pub trait Clock: Send {
 
     /// Reads the counters. Control thread, about once a second.
     fn counters(&self) -> ClockCounters;
+
+    /// True when the clock already knows that the session must restart,
+    /// so the host checks it now and not at the next check. Control
+    /// thread, at each pass: it must be cheap.
+    fn failed(&self) -> bool {
+        false
+    }
 }
 
 impl From<quanta_audio_io::Error> for ClockError {

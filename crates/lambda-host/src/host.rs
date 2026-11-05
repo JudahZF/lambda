@@ -1252,6 +1252,9 @@ impl ControlLoop {
                         &mut self.clients.out,
                     );
                     self.clients.inbox.deliver(self.clients.out.drain(..));
+                    if session.clock.as_ref().is_some_and(|clock| clock.failed()) {
+                        next_check = Instant::now();
+                    }
                     let now = Instant::now();
                     if now >= next_tick {
                         session.control.tick(now, &mut self.clients.out);
@@ -1779,6 +1782,7 @@ mod tests {
         );
         let mut session = Session::start(&mut context, show, Ok(Box::new(clock)), 0).unwrap();
         let first_run = session.status.run;
+        assert!(!session.clock.as_ref().is_some_and(|clock| clock.failed()));
         sim.run_for(Duration::from_millis(20));
         let control = TunnelControl::new(sim.device_client(lambda).unwrap(), endpoints);
         wait_for_endpoints(&mut sim, &control);
@@ -1801,6 +1805,8 @@ mod tests {
                 .block
                 .is_some_and(|block| block.get() == 24)
         }));
+        // The control loop sees it at its next pass, not at the next check.
+        assert!(session.clock.as_ref().is_some_and(|clock| clock.failed()));
         assert!(matches!(
             session.check(&mut context),
             Verdict::Restart(None)
