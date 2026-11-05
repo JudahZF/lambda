@@ -77,13 +77,13 @@ pub enum Role {
 
 /// What the host runs now, for the role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Health {
+pub struct Health {
     /// An engine session runs.
-    pub(crate) running: bool,
+    pub running: bool,
     /// Its clock runs.
-    pub(crate) clock: bool,
+    pub clock: bool,
     /// Its show is admitted.
-    pub(crate) admitted: bool,
+    pub admitted: bool,
 }
 
 impl Health {
@@ -102,10 +102,15 @@ enum State {
 }
 
 /// Makes a new link to the other engine for each follow.
-type LinkFactory = Box<dyn FnMut() -> Box<dyn PeerLink> + Send>;
+pub type LinkFactory = Box<dyn FnMut() -> Box<dyn PeerLink> + Send>;
 
 /// The role of a host. Control thread.
-pub(crate) struct Redundancy {
+///
+/// The host runs it in its control loop: [`Redundancy::poll`] at each pass,
+/// [`Redundancy::answer`] and [`Redundancy::refuses`] for each request,
+/// [`Redundancy::check`] once a second. A simulation can run it the same
+/// way in virtual time.
+pub struct Redundancy {
     group: Option<NonZeroU16>,
     /// This engine's side.
     side: Side,
@@ -131,11 +136,11 @@ pub(crate) struct Redundancy {
 }
 
 /// The role's hooks to the Tunnel master, through the device.
-pub(crate) struct Master {
+pub struct Master {
     /// The `ProtectSwitch` commands that the device accepted.
-    pub(crate) switches: Box<dyn SwitchEvents>,
+    pub switches: Box<dyn SwitchEvents>,
     /// Sends `ProtectSelect` to the master.
-    pub(crate) select: Box<dyn ProtectSelect>,
+    pub select: Box<dyn ProtectSelect>,
 }
 
 impl Redundancy {
@@ -172,7 +177,7 @@ impl Redundancy {
     /// The role with a factory of its own for the links to the other
     /// engine (tests use in-process links). The record in `paths` gives the
     /// side in control; with none, the main side is in control.
-    pub(crate) fn with_link(
+    pub fn with_link(
         role: &Role,
         paths: &Paths,
         master: Master,
@@ -219,7 +224,7 @@ impl Redundancy {
     /// runs), claims or takes control when the master selected this
     /// engine, and sets whether the engine may send its protected flows.
     /// True if the report changed.
-    pub(crate) fn poll(
+    pub fn poll(
         &mut self,
         control: Option<&mut EngineControl>,
         health: Health,
@@ -330,7 +335,7 @@ impl Redundancy {
     }
 
     /// Once a second: writes the record again if the last write failed.
-    pub(crate) fn check(&mut self) {
+    pub fn check(&mut self) {
         if !self.saved {
             let control = match self.state {
                 State::Following(_) => self.side.other(),
@@ -343,7 +348,7 @@ impl Redundancy {
     /// The answer to a request that the role handles: `HandOver` from an
     /// operator, or a request of the other engine. `None` for any other
     /// request.
-    pub(crate) fn answer(
+    pub fn answer(
         &mut self,
         from: ClientId,
         request: &Request,
@@ -415,7 +420,7 @@ impl Redundancy {
     }
 
     /// A client left. Its status goes.
-    pub(crate) fn detached(&mut self, id: ClientId) {
+    pub fn detached(&mut self, id: ClientId) {
         if self.peer.as_ref().is_some_and(|(peer, _)| *peer == id) {
             self.peer = None;
         }
@@ -423,7 +428,7 @@ impl Redundancy {
 
     /// True if `request` must get `Failure::NotInControl`: it changes the
     /// running show, and this engine follows.
-    pub(crate) fn refuses(&self, request: &Request) -> bool {
+    pub fn refuses(&self, request: &Request) -> bool {
         matches!(self.state, State::Following(_))
             && matches!(
                 request,
@@ -435,7 +440,7 @@ impl Redundancy {
     }
 
     /// The host report field. None for a standalone engine.
-    pub(crate) fn report(&self) -> Option<RedundancyReport> {
+    pub fn report(&self) -> Option<RedundancyReport> {
         let (state, peer) = match self.state {
             State::Standalone => return None,
             State::InControl => (
