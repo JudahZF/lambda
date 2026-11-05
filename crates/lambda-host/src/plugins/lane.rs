@@ -371,7 +371,7 @@ mod tests {
                 output
                     .channel(0)
                     .iter()
-                    .all(|&s| s == f32::from(block) / 8.0)
+                    .all(|&s| s.to_bits() == (f32::from(block) / 8.0).to_bits())
             );
         }
 
