@@ -337,9 +337,11 @@ loop and its inputs. Both applications use it (section 9).
 
 The pool size defaults to the performance-core count less one on macOS
 (`hw.perflevel0.physicalcpu`, or `hw.physicalcpu` on Intel), and the available
-CPU count less one on Linux, at least one, counting the lead. The plug-in
-cores (section 8.9) are subtracted, and the lead and the helpers keep off
-them (`sched_setaffinity`, Linux). If the macOS
+CPU count less one on Linux, at least one, counting the lead. On Linux the
+host first takes the plug-in cores (section 8.9) out of its own CPU mask
+(`sched_setaffinity`), so the count leaves them out, and every thread that
+it starts later keeps off them: the lead, the helpers and the JACK process
+thread, which libjack starts. If the macOS
 query fails, it falls back to the available CPU count. The persisted
 `workers` setting overrides this default. Admission picks the fewest workers
 that fit, within the persisted `budget_percent` setting (70% by default).

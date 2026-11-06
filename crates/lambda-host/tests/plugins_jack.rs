@@ -367,6 +367,9 @@ fn native_windows_and_mixed_racks_play_at_the_declared_latency() {
         |server| {
             let (_jack, device) = Jackd::start_with(server, SampleRate::Hz48000, PERIOD);
             let data = DataRoot::new();
+            // Before the host starts: it takes the plug-in cores out of
+            // this thread's mask.
+            let (before, cores) = (thread_ids(), plugin_cores());
             let host = start_host(&data, &empty_show(device));
             let info = wait_for_clock(&host);
             let (mut client, _) = TestClient::hello(host.attach());
@@ -405,9 +408,55 @@ fn native_windows_and_mixed_racks_play_at_the_declared_latency() {
                     .all(|rack| rack.misses == 0 && rack.faults == 0),
                 "{report:?}"
             );
+            let on_plugin_cores = threads_on(&cores, &before);
+            assert!(on_plugin_cores.is_empty(), "{on_plugin_cores:?}");
             host.shutdown();
         },
     );
+}
+
+/// The thread IDs of this process.
+fn thread_ids() -> Vec<std::ffi::OsString> {
+    std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .flatten()
+        .map(|task| task.file_name())
+        .collect()
+}
+
+/// The threads of this process, other than those in `before`, that may run
+/// on one of `cores`: by name, with the count of cores they may use. Every
+/// thread that the host starts (the JACK process thread, the lead, the DSP
+/// helpers) keeps off the plug-in cores, because a real-time thread there
+/// preempts the rack worker (architecture 8.9).
+fn threads_on(cores: &[usize], before: &[std::ffi::OsString]) -> Vec<String> {
+    let mut found = Vec::new();
+    for id in thread_ids().into_iter().filter(|id| !before.contains(id)) {
+        let path = std::path::Path::new("/proc/self/task").join(id);
+        let (Ok(stat), Ok(status)) = (
+            std::fs::read_to_string(path.join("stat")),
+            std::fs::read_to_string(path.join("status")),
+        ) else {
+            continue; // The thread ended.
+        };
+        let allowed = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+            .unwrap();
+        let allowed: Vec<usize> = allowed
+            .trim()
+            .split(',')
+            .flat_map(|range| {
+                let (low, high) = range.split_once('-').unwrap_or((range, range));
+                low.parse::<usize>().unwrap()..=high.parse::<usize>().unwrap()
+            })
+            .collect();
+        if cores.iter().any(|core| allowed.contains(core)) {
+            let name = &stat[stat.find('(').unwrap() + 1..stat.rfind(')').unwrap()];
+            found.push(format!("{name}: {}", allowed.len()));
+        }
+    }
+    found
 }
 
 /// The plug-in parameter of `fx` called `name`.

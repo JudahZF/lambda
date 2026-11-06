@@ -23,6 +23,12 @@ impl PluginSide {
     /// Starts the supervisor with the helpers in `helpers` and the plug-in
     /// settings of the data directory. Without `helpers`, racks do not run.
     ///
+    /// First it takes the plug-in cores out of the calling thread's CPU
+    /// mask. Every thread that the host starts later inherits that mask:
+    /// the supervisor, the lead, the DSP helpers and the JACK process
+    /// thread, which libjack starts. So only the workers, which the
+    /// supervisor pins, run there.
+    ///
     /// # Errors
     ///
     /// The plug-in settings cannot be read, or the thread did not start.
@@ -30,6 +36,7 @@ impl PluginSide {
         #[cfg(target_os = "linux")]
         if let Some(helpers) = helpers {
             let settings = crate::plugin_settings::PluginSettings::load(paths)?;
+            crate::plugins::avoid_cores(&settings.cores);
             let config = crate::plugins::config(helpers, paths, &settings);
             let supervisor =
                 crate::plugins::PluginHost::start(config).map_err(|source| PathsError::Io {

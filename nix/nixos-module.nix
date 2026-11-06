@@ -259,8 +259,12 @@ in
       isolcpus = mkOption {
         type = types.nullOr types.str;
         default = null;
-        example = "2-7";
-        description = "The `isolcpus=` value: cores kept for the DSP pool and plug-ins.";
+        example = "10-11";
+        description = ''
+          The `isolcpus=` value. Set it to the plug-in cores (`plugins.cores`): the supervisor
+          pins its workers there, and the scheduler puts no unpinned thread there. Do not
+          isolate DSP cores: the DSP threads and JACK are not pinned, so they cannot use them.
+        '';
       };
       nohzFull = mkOption {
         type = types.nullOr types.str;

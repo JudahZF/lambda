@@ -358,9 +358,7 @@ impl Host {
             settings: settings.clone(),
             store,
             calibration,
-            pool: settings
-                .workers
-                .unwrap_or_else(|| pool_size(plugins.cores().len())),
+            pool: settings.workers.unwrap_or_else(pool_size),
             last_live: None,
             tunnel: Arc::clone(&tunnel),
             send,
@@ -1574,10 +1572,10 @@ fn new_show() -> Show {
     )
 }
 
-/// The default pool size: one worker per core, less one for the I/O thread
-/// and the OS.
-/// The default pool size: the cores less one, less the `plugin` cores.
-fn pool_size(plugin: usize) -> NonZeroU16 {
+/// The default pool size: the cores that this thread may use, less one for
+/// the I/O thread and the OS. [`PluginSide::start`] has removed the plug-in
+/// cores.
+fn pool_size() -> NonZeroU16 {
     let cores = quanta_audio_io::performance_cores()
         .map(usize::from)
         .or_else(|| {
@@ -1586,7 +1584,7 @@ fn pool_size(plugin: usize) -> NonZeroU16 {
                 .map(std::num::NonZeroUsize::get)
         })
         .unwrap_or(1);
-    u16::try_from(cores.saturating_sub(1).saturating_sub(plugin))
+    u16::try_from(cores.saturating_sub(1))
         .ok()
         .and_then(NonZeroU16::new)
         .unwrap_or(NonZeroU16::MIN)
