@@ -69,6 +69,16 @@ in
       description = "The `lambda-engine` build.";
     };
 
+    web = mkOption {
+      type = types.nullOr types.package;
+      default = (packagesFor pkgs.stdenv.hostPlatform.system).lambda-web;
+      defaultText = lib.literalExpression "lambda.packages.\${system}.lambda-web";
+      description = ''
+        The web client's files (`--web`). The engine serves them on its control port: open
+        `https://HOST:PORT/` in a browser and accept the engine's certificate. Null serves none.
+      '';
+    };
+
     dataDir = mkOption {
       type = types.path;
       default = "/var/lib/lambda";
@@ -417,6 +427,10 @@ in
             "--qualify"
             row
           ]) cfg.plugins.qualify
+          ++ lib.optionals (cfg.web != null) [
+            "--web"
+            "${cfg.web}"
+          ]
           ++ cfg.extraArgs
         );
         User = "lambda";

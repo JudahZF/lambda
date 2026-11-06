@@ -89,6 +89,7 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
             port: host.settings().port,
             engine_name: host.settings().name.clone(),
             engine_id: host.settings().engine,
+            web: None,
         },
     )?;
     let mut connector =

@@ -2457,6 +2457,7 @@ mod tests {
                 port: 0,
                 engine_name: "Learn test".into(),
                 engine_id: engine,
+                web: None,
             },
         )
         .unwrap();

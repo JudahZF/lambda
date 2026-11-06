@@ -3,6 +3,7 @@
 
 #[cfg(unix)]
 pub mod local;
+mod web;
 pub(crate) mod wire;
 
 use std::net::SocketAddr;
@@ -87,6 +88,9 @@ pub struct ServerConfig {
     pub engine_name: String,
     /// Stable engine identity.
     pub engine_id: EngineId,
+    /// The directory of the web client's files, served on the same port.
+    /// `None`: requests that are not WebSocket upgrades get 404.
+    pub web: Option<PathBuf>,
 }
 
 /// A server startup, storage, or shutdown error. Secrets are never displayed.
@@ -271,7 +275,12 @@ impl Server {
             bind,
             advertise,
             pairing: enabled,
+            web,
         } = config;
+        let files = Arc::new(match web {
+            Some(dir) => web::WebFiles::load(&dir)?,
+            None => web::WebFiles::default(),
+        });
         let tls_dir = data_dir.join("tls");
         let clients_dir = data_dir.join("clients");
         wire::secure_directory(&tls_dir)?;
@@ -287,25 +296,7 @@ impl Server {
             vec![CertificateDer::from(certificate)],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
         )?;
-        let mut hashes = Vec::new();
-        for entry in std::fs::read_dir(&clients_dir)? {
-            let path = entry?.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "token")
-            {
-                if std::fs::metadata(&path)?.len() != 32 {
-                    return Err(ServerError::InvalidStore);
-                }
-                let hash = std::fs::read(path)?
-                    .try_into()
-                    .map_err(|_| ServerError::InvalidStore)?;
-                hashes.push(hash);
-                if hashes.len() > MAX_TOKENS {
-                    return Err(ServerError::InvalidStore);
-                }
-            }
-        }
+        let hashes = token_hashes(&clients_dir)?;
         let (prompt_tx, prompts) = mpsc::sync_channel(16);
         let pairing = Arc::new(Mutex::new(PairingState {
             challenge: None,
@@ -345,6 +336,7 @@ impl Server {
                         TlsAcceptor::from(Arc::new(tls)),
                         state,
                         fingerprint,
+                        files,
                         stop,
                     )
                     .await
@@ -453,6 +445,30 @@ impl Drop for Server {
     }
 }
 
+/// The token digests in `clients_dir`: one 32-byte `.token` file each.
+fn token_hashes(clients_dir: &std::path::Path) -> Result<Vec<[u8; 32]>, ServerError> {
+    let mut hashes = Vec::new();
+    for entry in std::fs::read_dir(clients_dir)? {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "token")
+        {
+            if std::fs::metadata(&path)?.len() != 32 {
+                return Err(ServerError::InvalidStore);
+            }
+            let hash = std::fs::read(path)?
+                .try_into()
+                .map_err(|_| ServerError::InvalidStore)?;
+            hashes.push(hash);
+            if hashes.len() > MAX_TOKENS {
+                return Err(ServerError::InvalidStore);
+            }
+        }
+    }
+    Ok(hashes)
+}
+
 #[allow(
     clippy::result_large_err,
     reason = "Tungstenite requires an HTTP error response from its handshake callback."
@@ -463,6 +479,7 @@ async fn serve(
     tls: TlsAcceptor,
     pairing: Arc<Mutex<PairingState>>,
     fingerprint: [u8; 32],
+    files: Arc<web::WebFiles>,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), ServerError> {
     let pending = Arc::new(Semaphore::new(MAX_PENDING));
@@ -494,10 +511,17 @@ async fn serve(
                 let pairing = Arc::clone(&pairing);
                 let control_pending = Arc::clone(&control_pending);
                 let pair_pending = Arc::clone(&pair_pending);
+                let files = Arc::clone(&files);
                 sessions.spawn(async move {
                     let _active = active;
                     let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-                        let stream = tls.accept(socket).await.map_err(|_| ServerError::Protocol)?;
+                        let mut stream = tls.accept(socket).await.map_err(|_| ServerError::Protocol)?;
+                        let head = web::read_head(&mut stream).await.map_err(|_| ServerError::Protocol)?;
+                        if !head.upgrade {
+                            let _ = web::answer(&mut stream, &head, &files).await;
+                            return Ok(None);
+                        }
+                        let stream = web::Prefixed::new(head.bytes, stream);
                         let mut pair = false;
                         let websocket = tokio_tungstenite::accept_hdr_async_with_config(
                             stream,
@@ -515,9 +539,9 @@ async fn serve(
                             },
                             Some(wire::websocket_config()),
                         ).await.map_err(|_| ServerError::WebSocket)?;
-                        Ok::<_, ServerError>((websocket, pair))
+                        Ok::<_, ServerError>(Some((websocket, pair)))
                     }).await;
-                    if let Ok(Ok((mut websocket, pair))) = handshake {
+                    if let Ok(Ok(Some((mut websocket, pair)))) = handshake {
                         let budget = if pair { pair_pending } else { control_pending };
                         let Ok(auth_permit) = budget.try_acquire_owned() else { return };
                         drop(pending);
@@ -539,7 +563,7 @@ async fn serve(
     Ok(())
 }
 
-type Socket = WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>;
+type Socket = WebSocketStream<web::Prefixed<tokio_rustls::server::TlsStream<TcpStream>>>;
 
 async fn read_handshake(socket: &mut Socket, timeout: Duration) -> Result<Vec<u8>, ServerError> {
     tokio::time::timeout(timeout, wire::read_binary(socket))

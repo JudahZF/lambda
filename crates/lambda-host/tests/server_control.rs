@@ -56,6 +56,7 @@ impl Fixture {
             port: 0,
             engine_name: "Test engine".into(),
             engine_id: EngineId(uuid::Uuid::now_v7()),
+            web: None,
         };
         let (hub, mut inbox) = Inbox::new();
         let stop = Arc::new(AtomicBool::new(false));
@@ -454,6 +455,17 @@ fn runtime() -> tokio::runtime::Runtime {
 type RawSocket = WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
 
 async fn raw_socket(fixture: &Fixture, path: &str) -> RawSocket {
+    tokio_tungstenite::client_async(
+        format!("wss://localhost:{}{path}", fixture.address().port()),
+        tls_stream(fixture).await,
+    )
+    .await
+    .unwrap()
+    .0
+}
+
+/// A TLS connection to the fixture's server that trusts its certificate.
+async fn tls_stream(fixture: &Fixture) -> tokio_rustls::client::TlsStream<TcpStream> {
     let identity = std::fs::read(fixture.config.data_dir.join("tls/identity.der")).unwrap();
     let length = u32::from_be_bytes(identity[..4].try_into().unwrap()) as usize;
     let cert = CertificateDer::from(identity[4..4 + length].to_vec());
@@ -467,17 +479,62 @@ async fn raw_socket(fixture: &Fixture, path: &str) -> RawSocket {
     .with_root_certificates(roots)
     .with_no_client_auth();
     let tcp = TcpStream::connect(fixture.address()).await.unwrap();
-    let tls = TlsConnector::from(Arc::new(config))
+    TlsConnector::from(Arc::new(config))
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
+        .unwrap()
+}
+
+/// The whole HTTP response to `GET path`.
+async fn get(fixture: &Fixture, path: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tls = tls_stream(fixture).await;
+    tls.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .await
         .unwrap();
-    tokio_tungstenite::client_async(
-        format!("wss://localhost:{}{path}", fixture.address().port()),
-        tls,
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(WAIT, tls.read_to_end(&mut response)).await;
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+/// Spec (remote-control.md, "Web client"): the control port serves the web
+/// client's files by exact name, with their type and the page policy, and
+/// still takes WebSocket upgrades. No other file is reachable.
+#[test]
+fn the_control_port_serves_the_web_client() {
+    let mut fixture = Fixture::new();
+    let web = fixture.config.data_dir.with_file_name("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("index.html"), "<p>Lambda</p>").unwrap();
+    std::fs::write(web.join("lambda_web_bg.wasm"), b"\0asm").unwrap();
+    std::fs::write(web.join("notes.txt"), "not served").unwrap();
+    fixture.server.stop().unwrap();
+    fixture.server = Server::start(
+        fixture.hub.clone(),
+        ServerConfig {
+            web: Some(web),
+            ..fixture.config.clone()
+        },
     )
-    .await
-    .unwrap()
-    .0
+    .unwrap();
+    runtime().block_on(async {
+        let index = get(&fixture, "/").await;
+        assert!(index.starts_with("HTTP/1.1 200 OK\r\n"), "{index}");
+        assert!(index.contains("Content-Type: text/html"), "{index}");
+        assert!(
+            index.contains("Content-Security-Policy: default-src 'self'"),
+            "{index}"
+        );
+        assert!(index.ends_with("\r\n\r\n<p>Lambda</p>"), "{index}");
+        let wasm = get(&fixture, "/lambda_web_bg.wasm").await;
+        assert!(wasm.contains("Content-Type: application/wasm"), "{wasm}");
+        for path in ["/notes.txt", "/../host/tls/identity.der", "/pair"] {
+            let response = get(&fixture, path).await;
+            assert!(response.starts_with("HTTP/1.1 404"), "{path}: {response}");
+        }
+        let mut control = raw_socket(&fixture, "/control").await;
+        let _ = control.close(None).await;
+    });
 }
 
 async fn binary(socket: &mut RawSocket) -> Vec<u8> {

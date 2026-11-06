@@ -200,7 +200,9 @@ Use TLS, then a normal RFC 6455 handshake to one of these paths:
 - `/pair`: a transport-level pairing exchange, then the Lambda hello.
 - `/control`: the Lambda hello with an existing token, without a pairing exchange.
 
-Other paths return HTTP 404. Text data messages are not accepted. WebSocket ping,
+A request that is not a WebSocket upgrade gets a web client file, or HTTP
+404 (see "Web client"). An upgrade on another path returns HTTP 404. Text
+data messages are not accepted. WebSocket ping,
 pong, and close control frames are supported. Both endpoints use the same
 certificate and frame limits. There is no bearer token in the WebSocket HTTP
 handshake.
@@ -446,6 +448,53 @@ in that time. Bind a pattern with `Edit::SetMidiMap`.
 ### Not in version 1
 
 - Per-client permissions. Every paired client has full control.
+
+## Web client
+
+`apps/lambda-web` is `lambda-ui` built for the browser. The engine serves it
+on the control port, so the page and its WebSocket have one origin.
+
+- `ServerConfig::web` (`lambda-engine serve --web DIR`) names a directory
+  with `index.html`, `main.js` and the `wasm-bindgen` output (`nix build
+  .#lambda-web`). The server reads the files with a known type (`html`,
+  `js`, `wasm`, `css`, `svg`, `png`, `ico`) directly in that directory once
+  at start, at most 64 MiB together. It serves only those exact names; `/`
+  is `index.html`. Any other path is 404, and a method other than GET is
+  405. Without `web`, every request that is not an upgrade is 404.
+- The server reads the request head (at most 16 KiB) after TLS. A request
+  with `Upgrade: websocket` goes on to the WebSocket handshake with the
+  same bytes; any other request gets one response and the connection
+  closes. The handshake budget and deadline (8, 10 s) also cover these
+  requests.
+- Each response has `Content-Security-Policy: default-src 'self';
+  script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline';
+  img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`,
+  `X-Content-Type-Options: nosniff` and `Cache-Control: no-cache`. The page
+  can connect only to its own engine.
+
+The client pairs and connects as described above, on `wss://` to the page's
+host and port, with the client name "Lambda web". Differences from the
+Rust client:
+
+- **Trust.** A browser cannot read the certificate of its own WebSocket, so
+  the client does not check `certificate-sha256` and keeps no pin. The
+  browser's certificate check is the trust: the operator accepts the
+  engine's self-signed certificate once for its address. Check its
+  fingerprint against `Server::certificate_fingerprint()` in the browser's
+  certificate view if the network is not trusted.
+- **Storage.** The token is in the page's `localStorage`, under
+  `lambda-token:HOST:PORT`, as hex text. Anyone with access to that browser
+  profile can use it. Forget on the Connect screen removes it; revoke it on
+  the engine as for any client.
+- **Link loss.** The browser API has no WebSocket ping, so the client sees a
+  silent network only when the browser closes the socket. After a link that
+  was open closes, it opens again with the same waits as `Connection`
+  (0.5 s, doubling to 5 s).
+- **Errors.** The browser gives no reason for a failed WebSocket; the client
+  shows "No engine answered", which also covers a certificate that the
+  browser does not accept.
+- The Connect screen shows the page's engine under "On the network" and has
+  no "Use this machine".
 
 ## Discovery
 

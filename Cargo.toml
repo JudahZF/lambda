@@ -10,6 +10,7 @@ members = [
     "crates/lambda-ui",
     "apps/lambda",
     "apps/lambda-engine",
+    "apps/lambda-web",
     "tools/lambda-vectors",
 ]
 default-members = ["apps/lambda"]

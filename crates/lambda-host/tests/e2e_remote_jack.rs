@@ -205,6 +205,7 @@ impl Rig {
                 port: 0,
                 engine_name: host.settings().name.clone(),
                 engine_id: host.settings().engine,
+                web: None,
             },
         )
         .unwrap();

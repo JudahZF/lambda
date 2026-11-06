@@ -29,6 +29,7 @@ Other documents:
 | `lambda-ui` | `lambda-model`, `lambda-protocol`, `lambda-dsp` | The egui operator UI. Talks to an engine through an `EngineLink` only. |
 | `apps/lambda` | `lambda-ui`, `lambda-client`, `lambda-host`, `lambda-model`, `lambda-protocol`, `tunnel-types`, `tunnel-device` | Desktop app (`lambda`): UI, host and server in one process, and remote engines through `lambda-client` (section 9). |
 | `apps/lambda-engine` | `lambda-host`, `lambda-engine`, `lambda-model`, `lambda-protocol`, `quanta-audio-io`, `tunnel-types` | Headless engine (package `lambda-engine-bin`, binary `lambda-engine`) (section 9). |
+| `apps/lambda-web` | `lambda-ui`, `lambda-model`, `lambda-protocol` | Web client (`wasm32-unknown-unknown`): `lambda-ui` on eframe's web runner, with a browser WebSocket `EngineLink`, pairing and a token in `localStorage`. The engine serves it on the control port (`serve --web`; `docs/remote-control.md`, "Web client"). |
 | `tools/lambda-vectors` | `lambda-dsp` | Renders and checks the DSP reference vectors in `spec/vectors/`. |
 
 External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
@@ -1102,6 +1103,8 @@ interfaces are set, it attaches the Network screen once
   that directory. `hand-over` sends `HandOver` through the local socket of
   the `serve` that uses the same data directory, and prints the reason of
   a refusal.
+- `serve --web DIR` gives the `Server` the web client's files
+  (`ServerConfig::web`); it serves them on the control port.
 - `calibrate` starts the host with `Calibration::Always` and stores a new
   table for the show's clock format.
 - `devices` lists audio devices; `midi` lists MIDI input names.
@@ -1122,7 +1125,8 @@ with no start limit, `LimitRTPRIO` from Superposition's limit,
 opens `libjack.so.0` at run time. The installed binary defaults to the
 service data directory, so `sudo lambda-engine pair` works. The module
 drives the hardware watchdog (`sp5100_tco`, `RuntimeWatchdogSec`), enables
-SSH, opens the control port and DNS-SD, passes the redundancy options
+SSH, opens the control port and DNS-SD, serves the web client
+(`services.lambda-engine.web`, `--web`), passes the redundancy options
 (`services.lambda-engine.redundancy`: role, group, main) to `serve`, and has
 options for the kernel part
 of the BIOS and kernel profile (`isolcpus`, `nohz_full`, `amd_pstate`,

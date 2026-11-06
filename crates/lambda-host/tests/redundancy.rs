@@ -48,6 +48,7 @@ fn serve(host: &Host, paths: &Paths, settings: &Settings, port: u16) -> Server {
             port,
             engine_name: settings.name.clone(),
             engine_id: settings.engine,
+            web: None,
         },
     )
     .unwrap();

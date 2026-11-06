@@ -130,7 +130,7 @@ impl ConnectError {
     }
 }
 
-/// How the desktop app finds and opens engines. No method may block.
+/// How an app finds and opens engines. No method may block.
 pub trait Connector {
     /// The engines that discovery found so far.
     fn found(&mut self) -> Vec<FoundEngine>;
@@ -148,6 +148,13 @@ pub trait Connector {
 
     /// A link to the engine in this process.
     fn local(&mut self) -> Box<dyn EngineLink>;
+
+    /// True if the app has an engine in its own process, as the desktop
+    /// has. The web client has none, so the screen hides "Use this
+    /// machine".
+    fn has_local(&self) -> bool {
+        true
+    }
 
     /// Forgets the pairing with the engine at `address`.
     fn forget(&mut self, address: &str);

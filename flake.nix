@@ -64,9 +64,15 @@
             rustToolchain = pkgs.rust-bin.stable."1.95.0".default;
             pluginHelpers = if x86 then plugin-helpers else null;
           };
+          # The web client that the engine serves (`serve --web`).
+          lambda-web = pkgs.callPackage ./nix/web.nix {
+            rustToolchain = pkgs.rust-bin.stable."1.95.0".default.override {
+              targets = [ "wasm32-unknown-unknown" ];
+            };
+          };
         in
         {
-          inherit lambda-engine;
+          inherit lambda-engine lambda-web;
           lambda-engine-tarball = pkgs.callPackage ./nix/tarball.nix { inherit lambda-engine; };
           default = lambda-engine;
         }
@@ -116,10 +122,15 @@
                     "rustfmt"
                     "rust-src"
                   ];
-                  # Type-checks the macOS backends from Linux.
-                  targets = [ "aarch64-apple-darwin" ];
+                  # Type-checks the macOS backends from Linux; builds the web client.
+                  targets = [
+                    "aarch64-apple-darwin"
+                    "wasm32-unknown-unknown"
+                  ];
                 })
                 pkgs.pkg-config
+                # The same version as wasm-bindgen in apps/lambda-web/Cargo.toml.
+                pkgs.wasm-bindgen-cli
               ]
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
                 [

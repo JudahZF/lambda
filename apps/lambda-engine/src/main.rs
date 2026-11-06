@@ -234,6 +234,24 @@ fn save_settings(options: &cli::Serve) -> Result<PluginSettings> {
     save_plugin_settings(options)
 }
 
+/// Prints how to pair, the plug-in table and the inputs that did not start.
+fn print_start(host: &Host, plugins: &PluginSettings) {
+    if !std::io::stdout().is_terminal() {
+        println!("To pair a new client, run lambda-engine pair as this user or root.");
+    }
+    print_plugins(plugins);
+    let status = host.status();
+    if let ClockStatus::Waiting { error, .. } = status.clock {
+        eprintln!("Audio is waiting: {error}. Control remains available.");
+    }
+    if let InputStatus::Failed(error) = status.midi {
+        eprintln!("MIDI input: {error}. Missing inputs are tried again every 2 s.");
+    }
+    if let InputStatus::Failed(error) = status.osc {
+        eprintln!("OSC input did not start: {error}.");
+    }
+}
+
 fn serve(options: cli::Serve) -> Result<()> {
     let plugins = save_settings(&options)?;
     let stopped = Arc::new(AtomicBool::new(false));
@@ -247,6 +265,7 @@ fn serve(options: cli::Serve) -> Result<()> {
         #[cfg(not(target_os = "linux"))]
         plugins: None,
     })?;
+    let web = options.web.is_some();
     let mut server = Server::start(
         host.hub(),
         ServerConfig {
@@ -257,6 +276,7 @@ fn serve(options: cli::Serve) -> Result<()> {
             port: host.settings().port,
             engine_name: host.settings().name.clone(),
             engine_id: host.settings().engine,
+            web: options.web,
         },
     )?;
     server.listen_local()?;
@@ -265,21 +285,11 @@ fn serve(options: cli::Serve) -> Result<()> {
         "{} listening on port {port}. Press Ctrl-C to stop.",
         host.settings().name,
     );
-    if !std::io::stdout().is_terminal() {
-        println!("To pair a new client, run lambda-engine pair as this user or root.");
+    if web {
+        println!("The web client is at https://<this host>:{port}/.");
     }
-    print_plugins(&plugins);
+    print_start(&host, &plugins);
     let mut notes = 0;
-    let status = host.status();
-    if let ClockStatus::Waiting { error, .. } = status.clock {
-        eprintln!("Audio is waiting: {error}. Control remains available.");
-    }
-    if let InputStatus::Failed(error) = status.midi {
-        eprintln!("MIDI input: {error}. Missing inputs are tried again every 2 s.");
-    }
-    if let InputStatus::Failed(error) = status.osc {
-        eprintln!("OSC input did not start: {error}.");
-    }
     // Without NOTIFY_SOCKET (not under systemd), notify sends nothing.
     if let Err(error) = sd_notify::notify(&[
         NotifyState::Ready,

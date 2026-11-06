@@ -158,6 +158,7 @@ mod tests {
                 port: 0,
                 engine_name: "Test".into(),
                 engine_id: engine,
+                web: None,
             },
         )
         .unwrap();

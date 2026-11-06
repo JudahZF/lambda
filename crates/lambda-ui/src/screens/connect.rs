@@ -3,7 +3,7 @@
 //!
 //! A new link replaces the session. It opens in the background; the screen
 //! shows its state and, if it fails, the reason in plain words. It shows
-//! only when the desktop app gives a [`Connector`].
+//! only when the app gives a [`Connector`].
 
 use egui::Ui;
 
@@ -47,6 +47,7 @@ pub fn show(
 ) -> Option<Box<dyn EngineLink>> {
     let found = connector.found();
     let saved = connector.saved();
+    let has_local = connector.has_local();
     let mut target: Option<Target> = None;
     let mut forget = None;
     egui::ScrollArea::vertical()
@@ -57,7 +58,7 @@ pub fn show(
                 ui.spacing_mut().item_spacing.x = space::S24;
                 ui.vertical(|ui| {
                     ui.set_width(COLUMN);
-                    current(ui, cx, link, failure, &mut target);
+                    current(ui, cx, link, failure, has_local, &mut target);
                 });
                 ui.vertical(|ui| {
                     ui.set_width(COLUMN);
@@ -125,6 +126,7 @@ fn current(
     cx: &Cx<'_>,
     link: LinkState,
     failure: Option<ConnectError>,
+    has_local: bool,
     target: &mut Option<Target>,
 ) {
     section(ui, "Engine");
@@ -141,7 +143,10 @@ fn current(
         note(ui, failure.text(), Token::Fault);
     }
     ui.add_space(space::S8);
-    if cx.view.connect.current.is_some() && action(ui, "Use this machine", true, false).clicked() {
+    if has_local
+        && cx.view.connect.current.is_some()
+        && action(ui, "Use this machine", true, false).clicked()
+    {
         *target = Some(Target::Local);
     }
 }

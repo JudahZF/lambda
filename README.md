@@ -56,6 +56,7 @@ through the control protocol. The repository was spelled `lamda` until
 | `crates/lambda-ui` | The egui operator UI |
 | `apps/lambda` | The desktop app: UI and engine in one process |
 | `apps/lambda-engine` | The headless engine (`lambda-engine`) |
+| `apps/lambda-web` | The web client: `lambda-ui` in a browser, served by the engine |
 | `tools/lambda-vectors` | Generates and checks `spec/vectors/` |
 
 Dependencies outside this repository:
@@ -71,9 +72,10 @@ Dependencies outside this repository:
   ships its `sp-plugin-worker`, `sp-plugin-scanner` and Wine bridge
   (`nix/plugin-helpers.nix`).
 - `Cargo.toml` pins Superposition `rack-lane` (`416270f`) and Tunnel
-`protected-flows-cycle-at-t` (`473102d`), and the flake's Superposition input
-follows `rack-lane`. Move them to `main` when those branches merge. The
-plug-in JACK tests run in the `plugins` shell:
+  `protected-flows-cycle-at-t` (`473102d`), and the flake's Superposition
+  input follows `rack-lane`. Move them to `main` when those branches merge.
+
+The plug-in JACK tests run in the `plugins` shell:
 
 ```sh
 nix develop .#plugins -c cargo test -p lambda-host --test plugins_jack -- --include-ignored
@@ -186,6 +188,25 @@ is plan phase A5):
 Dante devices take part only in AES67 mode (set in Dante Controller), at
 48 kHz with 1 ms packets.
 
+### Web client
+
+The engine serves the operator UI to a browser on its control port. The
+NixOS module does this by default (`services.lambda-engine.web`). By hand:
+
+```sh
+nix build .#lambda-web -o result-web
+nix develop -c cargo run -p lambda-engine-bin -- serve --web result-web
+```
+
+Open `https://HOST:5190/`, accept the engine's self-signed certificate, and
+pair on the Connect screen as in the desktop: connect without a code, read
+the code at the engine (`lambda-engine pair` on a service), enter it and
+connect again. The browser keeps its token in `localStorage`. To work on the
+client on loopback only (no DNS-SD, no other interface), use the
+`web_serve` example in `lambda-host`. A dev build: `env -u RUSTFLAGS cargo
+build -p lambda-web --target wasm32-unknown-unknown --release`, then
+`wasm-bindgen --target web --out-name lambda_web` (both in the dev shell).
+
 ### Headless engine
 
 The headless engine:
@@ -216,6 +237,8 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   The host saves these options in
   the data directory settings. The desktop accepts the same MIDI, Tunnel,
   AES67, worker and budget options (but not `--name`).
+- `serve --web DIR` serves the web client from `DIR` on the control port
+  (not saved). Build `DIR` with `nix build .#lambda-web`; see "Web client".
 - Under systemd, `serve` reports readiness and sends watchdog keep-alives
   while its control loop runs (`Type=notify`, `WatchdogSec`).
 - `pair` prints a pairing code of the `serve` that runs with the same data

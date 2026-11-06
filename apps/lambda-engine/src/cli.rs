@@ -16,6 +16,7 @@ Usage:
       [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off] [--aes67-priority1 N]
       [--role standalone|main|backup] [--group N] [--peer HOST[:PORT]]
       [--plugin-cores LIST] [--plugin-workers N] [--qualify PLATFORM:BLOCK:FLOOR_US ...]
+      [--web DIR]
   lambda-engine pair [--data-dir D]
   lambda-engine pair-peer --code DDDDDD [--data-dir D]
   lambda-engine hand-over [--data-dir D]
@@ -51,6 +52,8 @@ windows or mixed racks at a block size with a window floor in microseconds; the 
 replace the default table (P1 smoke values). serve prints the table in use. Install
 plug-ins from the console or over SSH, into ~/.vst3 of the engine's user or the Wine
 prefix in the data directory, then restart serve. These options are saved too.
+--web DIR serves the web client (a directory with index.html and its WebAssembly build)
+on the control port: open https://HOST:PORT/ in a browser. It is not saved.
 protect sets the group on the Tunnel master once, from either engine, as that engine's
 user: with --peer-endpoint, the other engine's Lambda outputs ID, which protect with
 no options prints on that engine. It keeps the system's other groups. Without --master
@@ -88,6 +91,7 @@ pub(crate) struct Serve {
     pub plugin_cores: Option<Vec<usize>>,
     pub plugin_workers: Option<u16>,
     pub qualify: Vec<lambda_host::plugin_settings::QualifiedBlock>,
+    pub web: Option<PathBuf>,
 }
 
 /// `protect`: without `peer`, print this engine's outputs endpoint.
@@ -303,6 +307,7 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
                     .qualify
                     .push(lambda_host::plugin_settings::parse_row(text)?);
             }
+            Some("--web") => unique(&mut options.web, PathBuf::from(value), "--web")?,
             Some("--name") => {
                 let name = value.into_string().map_err(|_| "--name must be text")?;
                 if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {

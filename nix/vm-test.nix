@@ -1,6 +1,7 @@
-# The Lambda appliance in a VM: the service starts and reports ready, `lambda-engine pair` gets a
-# code over the local socket, another user is refused, and systemd restarts the engine when its
-# keep-alives stop. JACK uses the dummy driver; the VM has no audio device.
+# The Lambda appliance in a VM: the service starts and reports ready, serves the web client,
+# `lambda-engine pair` gets a code over the local socket, another user is refused, and systemd
+# restarts the engine when its keep-alives stop. JACK uses the dummy driver; the VM has no audio
+# device.
 { module }:
 {
   name = "lambda-appliance";
@@ -9,7 +10,10 @@
     { pkgs, ... }:
     {
       imports = [ module ];
-      environment.systemPackages = [ pkgs.jack-example-tools ];
+      environment.systemPackages = [
+        pkgs.jack-example-tools
+        pkgs.curl
+      ];
       services.lambda-engine = {
         enable = true;
         jack.driver = "dummy";
@@ -57,6 +61,14 @@
         out = machine.succeed(f"{jack} jack_bufsize")
         assert re.search(r"\b32\b", out), out
         machine.wait_until_succeeds(f"{jack} jack_lsp | grep -q '^quanta_audio:'", timeout=60)
+
+    with subtest("the control port serves the web client"):
+        page = machine.succeed("curl -sk https://localhost:5190/")
+        assert '<canvas id="lambda">' in page, page
+        kind = machine.succeed(
+            "curl -sk -o /dev/null -w '%{content_type}' https://localhost:5190/lambda_web_bg.wasm"
+        )
+        assert kind == "application/wasm", kind
 
     with subtest("pair prints a code over the local socket"):
         machine.succeed("test \"$(stat -c '%U %a' /var/lib/lambda/local.sock)\" = 'lambda 600'")
