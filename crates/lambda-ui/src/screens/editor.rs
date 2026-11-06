@@ -13,9 +13,9 @@ use lambda_model::{
 
 use crate::app::{Armed, Cx, Overlay};
 use crate::scale::Scale;
-use crate::screens::fx;
 use crate::screens::notice::reason_text;
 use crate::screens::strip::{Base, base_param, placeholder_text, rail_colour, width_name};
+use crate::screens::{fx, plugin};
 use crate::theme::widgets::{
     action, list_row, note, paint_text, section, slider, text, text_field, toggle, two_step,
 };
@@ -501,9 +501,10 @@ fn send_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, sen
     ui.add_space(space::S12);
 }
 
-/// The insert positions: kind, BYP, gain reduction, REJ, and Not running
-/// for a placeholder. Click a filled one to edit it; click an empty one to
-/// pick an FX.
+/// The insert positions: kind, BYP, gain reduction, REJ, Not running for
+/// a placeholder, and the runtime badge of a plug-in that does not run on
+/// Linux, with the reason on hover. Click a filled one to edit it; click an
+/// empty one to pick an FX.
 fn inserts(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
     let Ok(view) = show.strip(strip) else { return };
     section(ui, "Inserts");
@@ -515,6 +516,9 @@ fn inserts(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
     ui.spacing_mut().item_spacing.y = 0.0;
     for (index, position) in (0u8..).zip(view.inserts()) {
         let instance = position.and_then(|fx| show.fx(fx).ok());
+        let runtime = position
+            .and_then(|fx| cx.mirror.rack(fx))
+            .map(|rack| rack.runtime);
         let label = format!(
             "{}  {}",
             index + 1,
@@ -533,6 +537,8 @@ fn inserts(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
                 "BYP".to_owned()
             } else if fx::reduces_gain(fx.kind) && reduction >= 0.5 {
                 format!("GR {reduction:.0} dB")
+            } else if let Some((badge, _)) = runtime.and_then(plugin::runtime_badge) {
+                badge.to_owned()
             } else {
                 String::new()
             }
@@ -547,6 +553,10 @@ fn inserts(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
             current,
             instance.is_some() || cx.online,
         );
+        let response = match runtime {
+            Some(runtime) => response.on_hover_text(plugin::runtime_text(runtime)),
+            None => response,
+        };
         if response.clicked() {
             if instance.is_some() {
                 cx.view.insert = Some(index);

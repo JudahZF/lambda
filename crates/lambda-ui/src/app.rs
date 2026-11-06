@@ -134,6 +134,9 @@ pub enum Armed {
     LoadShow(ShowId),
     /// Remove an AES67 receive or send.
     RemoveStream(StreamId),
+    /// Reset the Windows plug-in VM: its plug-ins and licences on C: are
+    /// lost.
+    ResetVm,
 }
 
 /// UI state that is not engine state.
