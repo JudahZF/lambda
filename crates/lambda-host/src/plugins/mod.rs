@@ -247,18 +247,24 @@ impl Plugins {
 }
 
 impl RackHost for Plugins {
+    /// The local catalogue and the VM's, without repeats: a Windows plug-in installed both
+    /// under Wine and in the VM is one plug-in (where it runs is the rack's runtime).
     fn catalog(&mut self) -> Vec<PluginRef> {
         let shared = lock(&self.shared);
-        shared
-            .entries
-            .iter()
-            .map(|entry| entry.plugin.clone())
-            .collect()
+        let mut plugins: Vec<PluginRef> = Vec::new();
+        for entry in shared.entries.iter().chain(&shared.vm.entries) {
+            if !plugins.contains(&entry.plugin) {
+                plugins.push(entry.plugin.clone());
+            }
+        }
+        plugins
     }
 
     fn params(&mut self, plugin: &PluginRef) -> Option<Vec<PluginParam>> {
         let shared = lock(&self.shared);
-        catalog::find(&shared.entries, plugin).map(|entry| entry.params.clone())
+        catalog::find(&shared.entries, plugin)
+            .or_else(|| catalog::find(&shared.vm.entries, plugin))
+            .map(|entry| entry.params.clone())
     }
 
     fn runtime(&mut self, key: &RackKey, plugins: &[PluginRef]) -> RackRuntime {

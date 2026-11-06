@@ -19,6 +19,9 @@ pub(crate) struct VmPort {
     index: u32,
     peer: PortPeer,
     run: PathBuf,
+    /// The current worker control connection. QEMU serves one client per socket, and an
+    /// old session's reader thread keeps its connection open: a new session shuts it first.
+    control: Option<UnixStream>,
 }
 
 impl VmPort {
@@ -28,6 +31,7 @@ impl VmPort {
             index,
             peer: PortPeer::connect(&run.join(format!("port{index}.sock")), 1)?,
             run: run.to_owned(),
+            control: None,
         })
     }
 
@@ -89,15 +93,19 @@ impl VmPort {
     /// The control session of the worker that the agent started on this port, as guest
     /// process `pid` with `arguments`.
     pub(crate) fn control(
-        &self,
+        &mut self,
         pid: u32,
         arguments: &[String],
         target: ControlTarget,
         timeout: Duration,
     ) -> Result<WorkerControlSession, String> {
+        if let Some(old) = self.control.take() {
+            let _ = old.shutdown(std::net::Shutdown::Both);
+        }
         let socket = self.run.join(format!("worker{}.sock", self.index));
         let stream = UnixStream::connect(&socket)
             .map_err(|error| format!("{}: {error}", socket.display()))?;
+        self.control = Some(stream.try_clone().map_err(|error| error.to_string())?);
         let requests = stream.try_clone().map_err(|error| error.to_string())?;
         WorkerControlSession::attach_remote(
             u64::from(pid),

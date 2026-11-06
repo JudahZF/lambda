@@ -235,7 +235,7 @@ impl VmHost {
         let windows = self.config.windows_mask();
         let agent = self.agent.as_mut().ok_or("the VM is not running")?;
         let pid = agent.start(port, arguments.to_vec(), audio_cpu, windows)?;
-        let vm_port = self.ports.get(&port).ok_or("the VM port has no lane")?;
+        let vm_port = self.ports.get_mut(&port).ok_or("the VM port has no lane")?;
         vm_port.control(pid, arguments, target, CONTROL_TIMEOUT)
     }
 
