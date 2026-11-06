@@ -70,37 +70,13 @@ Dependencies outside this repository:
   plug-in racks, pinned to `416270f` (the `rack-lane` branch). The package
   ships its `sp-plugin-worker`, `sp-plugin-scanner` and Wine bridge
   (`nix/plugin-helpers.nix`).
-- Until Superposition `rack-lane` and Tunnel `protected-flows` are pushed,
-  build with the local overrides in "Build" below.
-
-## Build and test
-
-Build only inside the Nix dev shell. It pins Rust 1.95 and provides JACK,
-`jackd`, `pw-jack`, ALSA, pkg-config and the GUI libraries.
+- `Cargo.toml` pins Superposition `rack-lane` (`416270f`) and Tunnel
+`protected-flows-cycle-at-t` (`473102d`), and the flake's Superposition input
+follows `rack-lane`. Move them to `main` when those branches merge. The
+plug-in JACK tests run in the `plugins` shell:
 
 ```sh
-nix develop -c cargo build --workspace
-nix develop -c cargo test --workspace
-nix develop -c cargo clippy --workspace --all-targets
-nix develop -c cargo fmt --all --check
-```
-
-Until Superposition `rack-lane` and Tunnel `protected-flows` are pushed,
-their revisions (`416270f` and `473102d`) are not on the remotes. Build
-against local checkouts in `../superposition` (on `rack-lane`) and
-`../tunnel` (on `protected-flows-cycle-at-t`) with git URL rewrites that
-are not committed, and give the Nix commands the same Superposition
-checkout:
-
-```sh
-export CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_CONFIG_COUNT=2 \
-  GIT_CONFIG_KEY_0=url.file://$(realpath ../superposition).insteadOf \
-  GIT_CONFIG_VALUE_0=ssh://git@origin.cursor.com/judahzf/superposition.git \
-  GIT_CONFIG_KEY_1=url.file://$(realpath ../tunnel).insteadOf \
-  GIT_CONFIG_VALUE_1=ssh://git@origin.cursor.com/judahzf/tunnel.git
-nix develop -c cargo test --workspace
-nix develop .#plugins --override-input superposition path:$(realpath ../superposition) \
-  -c cargo test -p lambda-host --test plugins_jack -- --include-ignored
+nix develop .#plugins -c cargo test -p lambda-host --test plugins_jack -- --include-ignored
 ```
 
 Some tests are `#[ignore]` because they need more than the build:
