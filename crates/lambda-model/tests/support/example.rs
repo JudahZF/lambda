@@ -7,11 +7,11 @@ use std::num::NonZeroU8;
 use lambda_model::{
     Aes67, Aes67Receive, Aes67Send, Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId,
     ChannelParam, ChannelTemplate, ClockSource, CueSource, DirectTap, FxId, FxInstance, FxKind,
-    GroupSet, InputPatch, InsertCount, IoChannel, MidiAction, MidiBinding, MidiChannel, MidiMap,
-    MidiMessage, MidiPattern, MulticastGroup, OutputPatch, OutputSource, PacketTime, ParamGroup,
-    ParamRef, ParamValues, PluginParamId, PluginPlatform, PluginRef, Ramp, RecallScope,
-    ReceiveDelay, SampleRate, Scene, SceneId, ScopeRule, Show, ShowId, Solo, SourceSide, StreamId,
-    StripRef, StripSet, Tap, TemplateFx, TemplateId, U7, Width,
+    GroupSet, InputPatch, InsertCount, IoChannel, Layer, LayerId, LayerSize, Layers, MidiAction,
+    MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, MulticastGroup, OutputPatch,
+    OutputSource, PacketTime, ParamGroup, ParamRef, ParamValues, PluginParamId, PluginPlatform,
+    PluginRef, Ramp, RecallScope, ReceiveDelay, SampleRate, Scene, SceneId, ScopeRule, Show,
+    ShowId, Solo, SourceSide, StreamId, StripRef, StripSet, Tap, TemplateFx, TemplateId, U7, Width,
 };
 use uuid::Uuid;
 
@@ -31,6 +31,8 @@ pub const VOCAL: TemplateId = TemplateId(Uuid::from_u128(0x51));
 pub const STAGE: StreamId = StreamId(Uuid::from_u128(0x71));
 pub const MIX: StreamId = StreamId(Uuid::from_u128(0x72));
 pub const MULTITRACK: StreamId = StreamId(Uuid::from_u128(0x73));
+pub const FRONT: LayerId = LayerId(Uuid::from_u128(0x81));
+pub const MONITORS: LayerId = LayerId(Uuid::from_u128(0x82));
 
 /// A Windows plug-in with a state, one set value and a latency reserve.
 pub fn example_plugin() -> FxInstance {
@@ -222,6 +224,24 @@ pub fn example_show() -> Show {
             },
         ],
         delay: ReceiveDelay::from_us(3_000).unwrap(),
+    };
+    show.layers = Layers {
+        size: LayerSize::Sixteen,
+        layers: vec![
+            Layer {
+                id: FRONT,
+                columns: vec![
+                    Some(StripRef::Channel(KICK)),
+                    None,
+                    Some(StripRef::Channel(VOX)),
+                    Some(StripRef::Bus(MAIN)),
+                ],
+            },
+            Layer {
+                id: MONITORS,
+                columns: vec![Some(StripRef::Bus(MON))],
+            },
+        ],
     };
     show
 }

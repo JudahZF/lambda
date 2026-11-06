@@ -1106,6 +1106,10 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::RemoveStream(_)
             | Edit::SetReceiveDelay(_)
             | Edit::SetPluginState { .. }
+            | Edit::PutLayer(_)
+            | Edit::RemoveLayer(_)
+            | Edit::MoveLayer { .. }
+            | Edit::SetLayerSize(_)
     )
 }
 

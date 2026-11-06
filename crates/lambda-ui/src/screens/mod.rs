@@ -1,12 +1,14 @@
 //! The screens and the parts they share.
 //!
 //! Each screen module has `pub fn show(ui: &mut Ui, cx: &mut Cx<'_>)`.
-//! [`overlay`] draws the open popover; [`notice`] the fault line.
+//! [`overlay`] draws the open popover; [`notice`] the banners; [`names`]
+//! the name bar under every screen.
 
 pub mod connect;
 pub mod editor;
 pub mod fx;
 pub mod mixer;
+pub mod names;
 pub mod network;
 pub mod notice;
 pub mod overlay;

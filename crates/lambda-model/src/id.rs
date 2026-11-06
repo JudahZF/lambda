@@ -88,6 +88,10 @@ object_id!(
     /// The ID of an AES67 receive or send. CDDL `stream-id`.
     StreamId
 );
+object_id!(
+    /// The ID of a layer. CDDL `layer-id`.
+    LayerId
+);
 
 /// A channel or a bus. CDDL `strip-ref`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
@@ -124,6 +128,9 @@ pub enum ObjectRef {
     /// An AES67 receive or send.
     #[n(5)]
     Stream(#[n(0)] StreamId),
+    /// A layer.
+    #[n(6)]
+    Layer(#[n(0)] LayerId),
 }
 
 impl ObjectRef {
@@ -135,7 +142,8 @@ impl ObjectRef {
             | Self::Fx(FxId(id))
             | Self::Scene(SceneId(id))
             | Self::Template(TemplateId(id))
-            | Self::Stream(StreamId(id)) => id,
+            | Self::Stream(StreamId(id))
+            | Self::Layer(LayerId(id)) => id,
         }
     }
 }

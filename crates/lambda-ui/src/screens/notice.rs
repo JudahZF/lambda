@@ -1,9 +1,10 @@
-//! The fault lines and the words for notices, reasons and objects.
+//! The banners and the words for notices, reasons and objects.
 
 use egui::{Align2, Pos2, Sense, Ui};
 use lambda_model::{
-    BusId, BusParam, ChannelParam, Edit, FxId, FxKind, InsertSlot, IoChannel, ModelError,
-    ObjectRef, ParamRef, SceneId, SendParam, Show, SourceSide, StreamId, StripRef, TemplateId,
+    BusId, BusParam, ChannelParam, Edit, FxId, FxKind, InsertSlot, IoChannel, MAX_LAYER_COLUMNS,
+    MAX_LAYERS, ModelError, ObjectRef, ParamRef, SceneId, SendParam, Show, SourceSide, StreamId,
+    StripRef, TemplateId,
 };
 use lambda_protocol::{
     ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, ProtectSide,
@@ -14,8 +15,9 @@ use uuid::Uuid;
 use crate::app::{Cx, HostNotice, NoticeAction, NoticeLevel, Overlay};
 use crate::connect::ConnectError;
 use crate::mirror::{Notice, Rejection};
+use crate::screens::mixer;
 use crate::theme::widgets::{action, dim_action, galley, paint_text};
-use crate::theme::{Role, Token, space};
+use crate::theme::{HAIRLINE, Role, Token, radius, space};
 
 /// A short form of an object ID, for an object with no name here: its
 /// last eight hex digits.
@@ -78,6 +80,12 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
             .map_or_else(
                 || format!("AES67 stream {}", short_id(id.0)),
                 |(_, session)| format!("AES67 stream {session}"),
+            ),
+        ObjectRef::Layer(id) => show
+            .and_then(|show| show.layers.layers.iter().position(|l| l.id == id))
+            .map_or_else(
+                || format!("layer {}", short_id(id.0)),
+                |index| format!("layer {}", mixer::letter(index)),
             ),
     }
 }
@@ -333,6 +341,13 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             template(*id),
             u16::from(*position) + 1
         ),
+        ModelError::LayerColumns { layer, columns } => format!(
+            "{} has {columns} columns, at most {MAX_LAYER_COLUMNS}",
+            name(ObjectRef::Layer(*layer))
+        ),
+        ModelError::TooManyLayers(count) => {
+            format!("the show has {count} layers, at most {MAX_LAYERS}")
+        }
     };
     capitalized(text)
 }
@@ -391,20 +406,20 @@ pub fn reason_text(reason: &Reason) -> String {
     }
 }
 
-/// The words of a notice: one line for the fault line, and every detail
+/// The words of a notice: one line for the banner, and every detail
 /// for the details popover.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoticeText {
     /// The title, in the fault colour.
     pub title: &'static str,
-    /// What the fault line says: the first reason, with at most two object
+    /// What the banner says: the first reason, with at most two object
     /// names.
     pub line: String,
     /// Every reason in full, one per entry. Never empty.
     pub details: Vec<String>,
 }
 
-/// The object names that the fault line lists before it counts the rest.
+/// The object names that the banner lists before it counts the rest.
 const LINE_NAMES: usize = 2;
 
 impl NoticeText {
@@ -688,10 +703,10 @@ fn name_list(names: &[String], shown: usize) -> String {
     }
 }
 
-/// Paints one fault line in `ui`'s rectangle: `title` in `title_token`,
-/// then `message`, cut with an ellipsis before the actions that
-/// `add_actions` adds from the right. A hover on a cut message shows it
-/// whole.
+/// Paints one banner in `ui`'s rectangle: a rounded card in the tint of
+/// `title_token`, `title` in that colour, then `message`, cut with an
+/// ellipsis before the actions that `add_actions` adds from the right. A
+/// hover on a cut message shows it whole.
 fn line(
     ui: &mut Ui,
     title: &str,
@@ -699,7 +714,20 @@ fn line(
     message: &str,
     add_actions: impl FnOnce(&mut Ui),
 ) {
-    let rect = ui.max_rect().shrink2(egui::vec2(space::S16, 0.0));
+    let full = ui.max_rect();
+    let banner = egui::Rect::from_min_max(
+        full.min + egui::vec2(space::S12, space::S6),
+        full.max - egui::vec2(space::S12, 0.0),
+    );
+    ui.painter()
+        .rect_filled(banner, radius::CARD, title_token.tint().color());
+    ui.painter().rect_stroke(
+        banner,
+        radius::CARD,
+        egui::Stroke::new(HAIRLINE, title_token.color().gamma_multiply(0.3)),
+        egui::StrokeKind::Inside,
+    );
+    let rect = banner.shrink2(egui::vec2(space::S12, 0.0));
     let mut actions = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect)
@@ -713,7 +741,7 @@ fn line(
         Pos2::new(rect.left(), rect.center().y),
         Align2::LEFT_CENTER,
         title,
-        Role::Title,
+        Role::Strong,
         title_token,
         f32::INFINITY,
     );
@@ -736,7 +764,7 @@ fn line(
     }
 }
 
-/// The notice fault line: the title in the fault colour, the first reason,
+/// The notice banner: the title in the fault colour, the first reason,
 /// and at the right Dismiss and, when the line does not show everything,
 /// an action that opens [`Overlay::Reasons`]. Returns true when the
 /// operator dismisses the notice.
@@ -767,7 +795,7 @@ pub fn fault_line(ui: &mut Ui, cx: &mut Cx<'_>) -> bool {
     dismissed
 }
 
-/// A fault line for a notice of the program around the app, with its
+/// A banner for a notice of the program around the app, with its
 /// action at the right. Returns the action when the operator clicks it.
 pub fn host_line(ui: &mut Ui, notice: &HostNotice) -> Option<NoticeAction> {
     let token = match notice.level {
@@ -785,7 +813,7 @@ pub fn host_line(ui: &mut Ui, notice: &HostNotice) -> Option<NoticeAction> {
     clicked
 }
 
-/// The fault line of a closed engine link: why it closed, and that the
+/// The banner of a closed engine link: why it closed, and that the
 /// controls are off. With `connect`, a Connect action at the right. Returns
 /// true when the operator clicks it.
 pub fn link_line(ui: &mut Ui, failure: Option<ConnectError>, connect: bool) -> bool {
@@ -868,7 +896,7 @@ mod tests {
         );
     }
 
-    /// The fault line keeps to one reason and two names; the details keep
+    /// The banner keeps to one reason and two names; the details keep
     /// every reason and every name.
     #[test]
     fn the_line_shows_the_first_reason_and_counts_the_rest() {

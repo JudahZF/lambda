@@ -432,10 +432,11 @@ fx-id       = uuid
 scene-id    = uuid
 template-id = uuid
 stream-id   = uuid                            ; an AES67 receive or send
+layer-id    = uuid
 
 strip-ref  = [0, channel-id] / [1, bus-id]
 object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
-           / [4, template-id] / [5, stream-id]
+           / [4, template-id] / [5, stream-id] / [6, layer-id]
 
 ; ---------------------------------------------------------------- values
 
@@ -446,6 +447,7 @@ fx-kind       = 1..12                         ; 12: Plugin, a hosted VST3 plug-i
 param-id      = u16                           ; catalogue parameter ID
 insert-count  = 4 / 8
 bus-profile   = 32 / 64 / 128 / 256           ; mono input connections
+layer-size    = 8 / 12 / 16                   ; columns that a surface shows
 colour        = 0..16777215                   ; 0xRRGGBB
 io-channel    = u16                           ; 0-based backend channel
 ramp          = 0..600000                     ; ms
@@ -477,6 +479,7 @@ show = {
   13 => midi-map,
   14 => osc,
   ? 15 => aes67,                              ; absent: no AES67 streams, default delay
+  ? 16 => layers,                             ; absent: no layers, size 12
 }
 
 clock-source = [0, tstr]                      ; Local: device name
@@ -622,6 +625,21 @@ aes67-send = {                                ; L24 at the show rate
                                               ; absent: the host picks one in 239.69.0.0/16
 }
 
+; Layers are the operator's own pages of strips for surfaces, as on a
+; console. No engine runs them; every engine keeps them with the show. A
+; removed strip leaves its columns empty. A layer has no name: a surface
+; calls it by its place, A, B, C and on.
+layers = {
+  0 => layer-size,
+  1 => [* layer],                             ; operator order; at most 64
+}
+
+layer = {
+  0 => layer-id,
+  1 => [* strip-ref / null],                  ; columns from the left; at most 16;
+                                              ; columns past the size do not show
+}
+
 template = {
   0 => template-id,
   1 => tstr,                                  ; name
@@ -738,6 +756,10 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [32, receive-delay]                    ; SetReceiveDelay
      / [33, fx-id, bstr .size (0..262144)]    ; SetPluginState
      / [34, fx-id, u32]                       ; SetLatencyReserve: frames, 0..65536
+     / [35, layer]                            ; PutLayer: add at the end, or replace by ID
+     / [36, layer-id]                         ; RemoveLayer
+     / [37, layer-id, u32]                    ; MoveLayer: layer, to
+     / [38, layer-size]                       ; SetLayerSize
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -782,3 +804,5 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [34, fx-id, u32]                        ; PluginStateSize: bytes
             / [35, fx-id, u32]                        ; LatencyReserve: frames
             / [36, template-id, u8]                   ; TemplatePlugin: position
+            / [37, layer-id, u32]                     ; LayerColumns: columns
+            / [38, u32]                               ; TooManyLayers: count

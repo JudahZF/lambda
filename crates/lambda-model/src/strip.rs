@@ -55,6 +55,8 @@ macro_rules! number_enum {
     };
 }
 
+pub(crate) use number_enum;
+
 number_enum!(
     /// The number of insert positions of a channel, fixed at creation.
     /// CDDL `insert-count`.

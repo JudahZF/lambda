@@ -1,5 +1,5 @@
-//! The app frame: the head, the fault line, the current screen and its
-//! overlays.
+//! The app frame: the top bar, the banners, the name bar, the current
+//! screen and its overlays.
 //!
 //! A screen draws from the [`Mirror`] and the [`View`], and asks for engine
 //! work by pushing [`Command`]s into its [`Cx`]. The app sends them after
@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use egui::{Align2, Pos2, Sense, Ui, Vec2};
+use egui::{Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     BusId, ChannelId, DirectTap, Edit, FxId, InsertSlot, IoChannel, MidiPattern, OutputSource,
     ParamRef, ParamSet, ParamValue, SceneId, ShowId, SourceSide, StreamId, StripRef,
@@ -26,8 +26,8 @@ use crate::screens::plugin::PluginView;
 use crate::screens::scenes::ScenesView;
 use crate::screens::setup::SetupView;
 use crate::session::Session;
-use crate::theme::widgets::{action, paint_text, readout};
-use crate::theme::{self, FAULT_LINE, HEAD, LINE, Role, Token, space};
+use crate::theme::widgets::{galley, paint_text, pill, tabs, text};
+use crate::theme::{self, BANNER, HAIRLINE, NAME_BAR, Role, TOP_BAR, Token, space};
 
 /// A screen of the app. The head shows one tab per screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,8 +114,14 @@ pub enum Overlay {
     },
     /// The form for a new AES67 send, or for a change to a send.
     SendForm(SendForm),
-    /// Every reason of the notice on the fault line.
+    /// Every reason of the notice on the banner.
     Reasons,
+    /// A strip's name, colour, place and removal.
+    StripSettings(StripRef),
+    /// The strip picker for a column of the shown layer.
+    AssignColumn(usize),
+    /// The shown layer's place and removal.
+    LayerSettings,
 }
 
 /// A change that cannot be undone, after the first click on its action and
@@ -134,6 +140,8 @@ pub enum Armed {
     LoadShow(ShowId),
     /// Remove an AES67 receive or send.
     RemoveStream(StreamId),
+    /// Remove the layer at this index and its columns.
+    RemoveLayer(usize),
 }
 
 /// UI state that is not engine state.
@@ -167,6 +175,12 @@ pub struct View {
     pub receive_delay: Option<u32>,
     /// The plug-in catalogue and parameter lists.
     pub plugins: PluginView,
+    /// The layer that the mixer and the name bar show: an index into
+    /// [`screens::mixer::layers`].
+    pub layer: usize,
+    /// Layer edit mode: a click on a column picks its strip, and the rail
+    /// offers New and the layer's settings.
+    pub layer_edit: bool,
 }
 
 impl Default for View {
@@ -185,6 +199,8 @@ impl Default for View {
             direct_tap: None,
             receive_delay: None,
             plugins: PluginView::default(),
+            layer: 0,
+            layer_edit: false,
         }
     }
 }
@@ -257,7 +273,7 @@ pub enum NoticeLevel {
     Warn,
 }
 
-/// What the operator can do about a [`HostNotice`], from its fault line.
+/// What the operator can do about a [`HostNotice`], from its banner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeAction {
     /// Start the engine that this process hosts again, for example after
@@ -279,7 +295,7 @@ impl NoticeAction {
 }
 
 /// A state of an engine's host, such as an engine fault or a failed MIDI
-/// input. It shows on its own fault line while the state lasts. The app
+/// input. It shows on its own banner while the state lasts. The app
 /// makes these from the host report of its engine; the program around the
 /// app adds its own in [`HostState`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,7 +306,7 @@ pub struct HostNotice {
     pub title: &'static str,
     /// The message, in plain words.
     pub message: String,
-    /// The action at the right of the fault line, if any.
+    /// The action at the right of the banner, if any.
     pub action: Option<NoticeAction>,
 }
 
@@ -328,7 +344,7 @@ pub enum HostAction {
 /// What the program around the app shows through it in one frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostState {
-    /// One fault line each, under the notice of the engine and the notices
+    /// One banner each, under the notice of the engine and the notices
     /// of its host report.
     pub notices: Vec<HostNotice>,
     /// A pairing request, shown as a modal popover.
@@ -344,7 +360,7 @@ pub struct LambdaApp {
 }
 
 impl LambdaApp {
-    /// An app on `link`. Installs the Bench theme on `ctx`. `token` goes in
+    /// An app on `link`. Installs the theme on `ctx`. `token` goes in
     /// the hello; the in-process link needs none.
     pub fn new(ctx: &egui::Context, link: Box<dyn EngineLink>, token: Option<ClientToken>) -> Self {
         theme::install(ctx);
@@ -459,18 +475,13 @@ impl LambdaApp {
             online: link == LinkState::Connected && self.session.mirror().is_live(),
             midi,
         };
-        egui::Panel::top("head")
-            .exact_size(HEAD)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(Token::Base.color()))
-            .show_inside(ui, |ui| head(ui, &mut cx, link, &screens));
+        bars(ui, &mut cx, link, &screens);
         let fault_panel = |id: egui::Id| {
             egui::Panel::top(id)
-                .exact_size(FAULT_LINE)
+                .exact_size(BANNER)
                 .resizable(false)
                 .show_separator_line(false)
-                .frame(egui::Frame::new().fill(Token::FaultTint.color()))
+                .frame(egui::Frame::new().fill(Token::Base.color()))
         };
         if link == LinkState::Disconnected {
             let connect = screens.contains(&Screen::Connect);
@@ -536,7 +547,7 @@ impl LambdaApp {
     /// to the program around the app.
     fn engine_action(&mut self, action: Option<HostAction>) -> Option<HostAction> {
         if action == Some(HostAction::Notice(NoticeAction::ReturnToMain)) {
-            // A closed link drops it; the head shows the link state.
+            // A closed link drops it; the top bar shows the link state.
             let _ = self.session.request(Request::HandOver);
             return None;
         }
@@ -605,77 +616,153 @@ impl eframe::App for LambdaApp {
     }
 }
 
-/// The head: the wordmark, engine readouts and the screen tabs. The
-/// readouts go in order of need, health first; the ones that do not fit
-/// before the tabs are left out whole. Setup shows them all.
-fn head(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
+/// The top bar and the name bar, around every screen.
+fn bars(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
+    let panel = |panel: egui::Panel, size| {
+        panel
+            .exact_size(size)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(Token::Base.color()))
+    };
+    panel(egui::Panel::top("head"), TOP_BAR).show_inside(ui, |ui| top_bar(ui, cx, link, screens));
+    panel(egui::Panel::bottom("names"), NAME_BAR)
+        .show_inside(ui, |ui| screens::names::show(ui, cx));
+}
+
+/// The top bar: the wordmark, the show and the screen tabs at the left;
+/// the engine readouts and the engine pill at the right. The readouts go
+/// in order of need, health first; the ones that do not fit are left out
+/// whole.
+fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
     let rect = ui.max_rect();
     ui.painter().hline(
         rect.x_range(),
-        rect.bottom() - 0.5,
+        rect.bottom() - HAIRLINE / 2.0,
         Token::Hairline.hairline(),
     );
-    let inner = rect.shrink2(Vec2::new(space::S16, 0.0));
-    paint_text(
-        ui,
-        Pos2::new(inner.left(), inner.center().y),
-        Align2::LEFT_CENTER,
-        "Lambda",
-        Role::Wordmark,
-        Token::Text,
-        f32::INFINITY,
-    );
-    let mut tabs = ui.new_child(
-        egui::UiBuilder::new()
+    let inner = rect.shrink2(Vec2::new(space::S12, 0.0));
+    let mut left = ui.new_child(
+        UiBuilder::new()
             .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    left.spacing_mut().item_spacing.x = space::S6;
+    text(&mut left, "λ", Role::Wordmark, Token::Accent);
+    text(&mut left, "Lambda", Role::Wordmark, Token::Text);
+    left.add_space(space::S12);
+    if let Some(show) = cx.mirror.show() {
+        text(&mut left, &show.name, Role::Body, Token::Text);
+        let count = |count: usize, one: &str, many: &str| {
+            format!("{count} {}", if count == 1 { one } else { many })
+        };
+        let counts = format!(
+            "· {} · {}",
+            count(show.channels.len(), "channel", "channels"),
+            count(show.buses.len(), "bus", "buses")
+        );
+        text(&mut left, counts, Role::Body, Token::Dim);
+        left.add_space(space::S12);
+    }
+    let labels: Vec<&str> = screens.iter().map(|screen| screen.label()).collect();
+    let selected = screens
+        .iter()
+        .position(|screen| *screen == cx.view.screen)
+        .unwrap_or(0);
+    if let Some(index) = tabs(&mut left, &labels, selected)
+        && let Some(screen) = screens.get(index)
+    {
+        cx.view.screen = *screen;
+        cx.view.overlay = None;
+    }
+    let right_rect = Rect::from_min_max(
+        Pos2::new(left.min_rect().right() + space::S24, inner.top()),
+        inner.max,
+    );
+    let mut right = ui.new_child(
+        UiBuilder::new()
+            .max_rect(right_rect)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    tabs.spacing_mut().item_spacing.x = space::S4;
-    for screen in screens.iter().copied().rev() {
-        let selected = cx.view.screen == screen;
-        if action(&mut tabs, screen.label(), true, selected)
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
-            cx.view.screen = screen;
-            cx.view.overlay = None;
-        }
-    }
-    let cells_rect = egui::Rect::from_min_max(
-        Pos2::new(inner.left() + 96.0, inner.center().y - LINE + 2.0),
-        Pos2::new(tabs.min_rect().left() - space::S24, inner.bottom()),
-    );
-    let mut cells = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(cells_rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Min)),
-    );
-    cells.set_clip_rect(cells_rect.intersect(ui.clip_rect()));
-    cells.spacing_mut().item_spacing.x = space::S24;
-    for (label, value, token) in readouts(cx.mirror, link) {
-        if !readout(&mut cells, label, &value, token) {
-            break;
-        }
+    right.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+    right.spacing_mut().item_spacing.x = space::S12;
+    let (dot, engine) = engine_state(cx.mirror, link);
+    pill(&mut right, dot, &engine);
+    let mut room = right.available_width();
+    let cells: Vec<_> = readouts(cx.mirror)
+        .into_iter()
+        .take_while(|(label, value, _)| {
+            let width = readout_width(&right, label, value) + space::S12;
+            let fits = width <= room;
+            room -= width;
+            fits
+        })
+        .collect();
+    for (label, value, token) in cells.iter().rev() {
+        readout(&mut right, label, value, *token);
     }
     ui.allocate_rect(rect, Sense::hover());
 }
 
-/// The engine readouts of the head, in order of need: label, value and
-/// colour.
-fn readouts(mirror: &Mirror, link: LinkState) -> Vec<(&'static str, String, Token)> {
-    let capabilities = mirror.capabilities();
-    let (engine, engine_token) = match link {
+/// The engine pill: a dot and the engine's kind and state.
+fn engine_state(mirror: &Mirror, link: LinkState) -> (Token, String) {
+    match link {
         LinkState::Connected if mirror.hello().is_some() => {
-            let kind = match capabilities.map(|caps| caps.kind) {
+            let kind = match mirror.capabilities().map(|caps| caps.kind) {
                 Some(EngineKind::Qubit) => "Qubit",
                 _ => "PC",
             };
-            (format!("{kind}, online"), Token::Text)
+            (Token::Success, format!("{kind} · Online"))
         }
-        LinkState::Connected | LinkState::Connecting => ("Connecting".to_owned(), Token::Warn),
-        LinkState::Disconnected => ("Offline".to_owned(), Token::Warn),
+        LinkState::Connected | LinkState::Connecting => (Token::Warn, "Connecting".to_owned()),
+        LinkState::Disconnected => (Token::Fault, "Offline".to_owned()),
+    }
+}
+
+/// The width of a readout: its label, a gap and its value.
+fn readout_width(ui: &Ui, label: &str, value: &str) -> f32 {
+    let width = |text: &str| {
+        galley(ui, text, Role::Mono, Token::Text, f32::INFINITY)
+            .size()
+            .x
     };
-    let mut cells = vec![("Engine", engine, engine_token)];
+    width(label) + space::S4 + width(value)
+}
+
+/// One readout: a dim mono label, then the value in mono.
+fn readout(ui: &mut Ui, label: &str, value: &str, token: Token) {
+    let size = Vec2::new(readout_width(ui, label, value), theme::LINE);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let label_rect = paint_text(
+        ui,
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        label,
+        Role::Mono,
+        Token::Dim,
+        f32::INFINITY,
+    );
+    paint_text(
+        ui,
+        egui::Pos2::new(label_rect.right() + space::S4, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        value,
+        Role::Mono,
+        token,
+        f32::INFINITY,
+    );
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label);
+        info.current_text_value = Some(value.to_owned());
+        info
+    });
+}
+
+/// The engine readouts of the top bar, in order of need: label, value and
+/// colour.
+fn readouts(mirror: &Mirror) -> Vec<(&'static str, String, Token)> {
+    let capabilities = mirror.capabilities();
+    let mut cells = Vec::new();
     if let Some(load) = mirror.load().filter(|load| load.budget_ns > 0) {
         let percent = f64::from(load.used_ns) * 100.0 / f64::from(load.budget_ns);
         let token = if percent >= 85.0 {
@@ -683,7 +770,7 @@ fn readouts(mirror: &Mirror, link: LinkState) -> Vec<(&'static str, String, Toke
         } else {
             Token::Text
         };
-        cells.push(("DSP", format!("{percent:.0}% of budget"), token));
+        cells.push(("DSP", format!("{percent:.0}%"), token));
     }
     if let Some(telemetry) = mirror.telemetry() {
         let count = |count: u64| {
@@ -691,38 +778,30 @@ fn readouts(mirror: &Mirror, link: LinkState) -> Vec<(&'static str, String, Toke
             (count.to_string(), token)
         };
         let (misses, misses_token) = count(telemetry.deadline_misses);
-        cells.push(("Misses", misses, misses_token));
+        cells.push(("misses", misses, misses_token));
         let (underruns, underruns_token) = count(telemetry.underruns);
-        cells.push(("Underruns", underruns, underruns_token));
+        cells.push(("underruns", underruns, underruns_token));
     }
     let applying = mirror
         .pending()
         .values()
         .any(|pending| matches!(pending, crate::mirror::Pending::Transaction(_)));
     if applying {
-        cells.push(("Transaction", "Waiting".to_owned(), Token::Warn));
+        cells.push(("transaction", "waiting".to_owned(), Token::Warn));
     }
-    let show = mirror.show();
-    cells.push((
-        "Show",
-        show.map_or_else(|| "None".to_owned(), |show| show.name.clone()),
-        Token::Text,
-    ));
-    let rate = show.map(|show| show.rate.hz());
-    cells.push((
-        "Rate",
-        rate.map_or_else(|| "–".to_owned(), |hz| format!("{} kHz", hz / 1000)),
-        Token::Text,
-    ));
+    let rate = mirror.show().map(|show| show.rate.hz());
+    if let Some(hz) = rate {
+        cells.push(("rate", format!("{} kHz", hz / 1000), Token::Text));
+    }
     if let Some(caps) = capabilities {
         let latency = rate.map_or_else(
-            || format!("{} samples", caps.latency),
+            || format!("{} smp", caps.latency),
             |hz| format!("{:.2} ms", f64::from(caps.latency) * 1000.0 / f64::from(hz)),
         );
         cells.extend([
-            ("Block", caps.block_frames.to_string(), Token::Text),
-            ("Latency", latency, Token::Text),
-            ("Workers", caps.workers.to_string(), Token::Text),
+            ("block", caps.block_frames.to_string(), Token::Text),
+            ("latency", latency, Token::Text),
+            ("workers", caps.workers.to_string(), Token::Text),
         ]);
     }
     cells

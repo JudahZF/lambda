@@ -4,7 +4,9 @@
 use minicbor::{Decode, Encode};
 
 use crate::edit::InsertSlot;
-use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, StreamId, StripRef, TemplateId};
+use crate::id::{
+    BusId, ChannelId, FxId, LayerId, ObjectRef, SceneId, StreamId, StripRef, TemplateId,
+};
 use crate::param::ParamRef;
 use crate::patch::IoChannel;
 use crate::strip::SourceSide;
@@ -316,4 +318,19 @@ pub enum ModelError {
         #[n(1)]
         position: u8,
     },
+    /// A layer has more columns than the largest layer size.
+    #[error("{layer:?} has {columns} columns")]
+    #[n(37)]
+    LayerColumns {
+        /// The layer.
+        #[n(0)]
+        layer: LayerId,
+        /// Its column count.
+        #[n(1)]
+        columns: u32,
+    },
+    /// The show has more layers than a show may hold.
+    #[error("the show has {0} layers")]
+    #[n(38)]
+    TooManyLayers(#[n(0)] u32),
 }

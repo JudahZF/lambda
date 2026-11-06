@@ -10,6 +10,7 @@ use crate::control::{MidiMap, OscSettings};
 use crate::error::ModelError;
 use crate::fx::FxInstance;
 use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StripRef};
+use crate::layer::Layers;
 use crate::patch::Patch;
 use crate::scene::{RecallScope, Scene};
 use crate::strip::{Bus, Channel, Strip};
@@ -159,6 +160,10 @@ pub struct Show {
     /// only defaults, so older shows load unchanged.
     #[cbor(n(15), skip_if = "Aes67::is_default")]
     pub aes67: Aes67,
+    /// Key 16: the layers of operator surfaces. Absent in the document
+    /// while it holds only defaults, so older shows load unchanged.
+    #[cbor(n(16), skip_if = "Layers::is_default")]
+    pub layers: Layers,
 }
 
 impl Show {
@@ -181,6 +186,7 @@ impl Show {
             midi: MidiMap::default(),
             osc: OscSettings::default(),
             aes67: Aes67::default(),
+            layers: Layers::default(),
         }
     }
 

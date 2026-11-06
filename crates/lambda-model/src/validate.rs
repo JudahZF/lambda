@@ -10,6 +10,7 @@ use crate::edit::overlaps;
 use crate::error::ModelError;
 use crate::fx::{MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES};
 use crate::id::{BusId, FxId, ObjectRef, StripRef};
+use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
 use crate::param::{ChannelParam, ParamRef, ParamValue, ValueSpec};
 use crate::scene::{RecallScope, StripSet};
 use crate::show::{CueSource, Show};
@@ -31,8 +32,9 @@ impl Show {
     /// 0 to 1), plug-in data matches the kind and is in its limits, insert counts
     /// and widths match, each FX instance sits in exactly one insert
     /// position, the bus graph has no cycle, no bus needs more input
-    /// connections than its profile has, and the AES67 streams fit the
-    /// AES67 channels without overlap.
+    /// connections than its profile has, the AES67 streams fit the AES67
+    /// channels without overlap, and the layers are in their limits and
+    /// name only strips that exist.
     ///
     /// A receive's channel count comes from its SDP at run time, so for a
     /// receive only the first input is checked: it is an AES67 input, and no
@@ -51,6 +53,7 @@ impl Show {
         self.check_bus_graph()?;
         self.check_patch()?;
         self.check_aes67()?;
+        self.check_layers()?;
         if let CueSource::Bus(id) = self.cue.idle {
             self.bus(id)?;
         }
@@ -76,7 +79,8 @@ impl Show {
             .chain(self.scenes.iter().map(|scene| ObjectRef::Scene(scene.id)))
             .chain(self.templates.iter().map(|t| ObjectRef::Template(t.id)))
             .chain(self.aes67.receives.iter().map(|r| ObjectRef::Stream(r.id)))
-            .chain(self.aes67.sends.iter().map(|s| ObjectRef::Stream(s.id)));
+            .chain(self.aes67.sends.iter().map(|s| ObjectRef::Stream(s.id)))
+            .chain(self.layers.layers.iter().map(|l| ObjectRef::Layer(l.id)));
         let mut seen = HashSet::new();
         for object in objects {
             if !seen.insert(object.uuid()) {
@@ -240,6 +244,32 @@ impl Show {
                     .ok_or(ModelError::IoChannelRange(output.output))?;
                 if !used.insert(channel) {
                     return Err(ModelError::OutputConflict(crate::patch::IoChannel(channel)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_layers(&self) -> Result<(), ModelError> {
+        let layers = &self.layers.layers;
+        if layers.len() > MAX_LAYERS {
+            return Err(ModelError::TooManyLayers(
+                u32::try_from(layers.len()).unwrap_or(u32::MAX),
+            ));
+        }
+        for layer in layers {
+            if layer.columns.len() > MAX_LAYER_COLUMNS {
+                return Err(ModelError::LayerColumns {
+                    layer: layer.id,
+                    columns: u32::try_from(layer.columns.len()).unwrap_or(u32::MAX),
+                });
+            }
+            for strip in layer.columns.iter().flatten() {
+                if self.strip(*strip).is_err() {
+                    return Err(ModelError::Dangling {
+                        from: ObjectRef::Layer(layer.id),
+                        to: (*strip).into(),
+                    });
                 }
             }
         }

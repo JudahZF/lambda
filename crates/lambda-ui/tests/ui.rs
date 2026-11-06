@@ -7,10 +7,11 @@ use std::num::NonZeroU8;
 
 use egui::{Event, Pos2, RawInput, Rect, Shape, Vec2};
 use lambda_model::{
-    Aes67Receive, Aes67Send, Change, ChannelParam, ClockSource, CueSource, DirectTap, Edit, FxKind,
-    InputPatch, InsertSlot, IoChannel, MidiAction, MidiChannel, MidiMessage, MidiPattern,
-    ObjectRef, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamRef, ParamSet, ParamValue,
-    PtpDomain, SendParam, Show, SourceSide, StreamId, StripRef, U7,
+    Aes67Receive, Aes67Send, Change, Channel, ChannelId, ChannelParam, ClockSource, CueSource,
+    DirectTap, Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, Layer, LayerId,
+    MidiAction, MidiChannel, MidiMessage, MidiPattern, ObjectRef, OutputPatch, OutputSource,
+    PacketTime, ParamGroup, ParamRef, ParamSet, ParamValue, PtpDomain, SendParam, Show, SourceSide,
+    StreamId, StripRef, U7, Width,
 };
 use lambda_protocol::{
     Aes67Telemetry, ClockReport, DspTime, EngineMessage, HostFault, HostReport, InputReport, Limit,
@@ -231,7 +232,7 @@ fn every_screen_and_overlay_draws() {
         "Gain reduction",
         "Bypass",
     ] {
-        assert!(contains(&editor, text), "the strip editor lacks {text:?}");
+        assert!(contains(&editor, text), "the strip page lacks {text:?}");
     }
 
     let slot = InsertSlot {
@@ -335,7 +336,7 @@ fn every_screen_and_overlay_draws() {
         }
     }
 
-    // A failed link shows why, in plain words, also on a fault line.
+    // A failed link shows why, in plain words, also on a banner.
     fake.fail(ConnectError::WrongCode);
     let painted = ui.frames(2);
     assert!(contains(&painted, "Not connected"));
@@ -733,11 +734,12 @@ fn direct_outputs_patch_change_tap_and_unpatch() {
         .filter(|line| line.text == "Add direct output")
         .map(|line| line.rect.bottom())
         .fold(f32::MIN, f32::max);
+    // The first Vox under the title: the name bar also shows Vox, lower.
     let vox = painted
         .iter()
         .filter(|line| line.text == "Vox" && line.rect.top() > title)
+        .min_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
         .map(|line| line.rect.center())
-        .next()
         .expect("the form lists Vox");
     ui.click(vox);
     // The output picker sizes itself for a frame before it shows.
@@ -786,8 +788,13 @@ fn a_placeholder_fx_shows_as_not_running() {
     fake.set_fx(&runs);
     let mut ui = Harness::new(&fake);
     let mixer = ui.frames(4);
+    // A mixer slot is too narrow for the words: they show on hover.
+    ui.frame(vec![Event::PointerMoved(
+        find(&mixer, "Compressor").center(),
+    )]);
+    let hovered = ui.frames(60);
     assert!(
-        contains(&mixer, "Not running"),
+        contains(&hovered, "This engine does not run Compressor"),
         "Kick's Compressor is a placeholder"
     );
 
@@ -836,8 +843,32 @@ fn a_click_on_mute_reaches_the_engine() {
     assert!(mirror.show().is_some_and(|show| show.channels[0].mute));
 }
 
-/// A rejected transaction shows its reasons on the fault line and marks
-/// the strip that it names.
+/// A main bus on a layer shows twice, in its column and in the main
+/// section. Each copy has its own controls: a click on the layer copy's
+/// Mute mutes the bus once.
+#[test]
+fn a_main_bus_on_a_layer_has_its_own_controls() {
+    let mut show = demo_show();
+    show.layers.layers = vec![Layer {
+        id: LayerId(Uuid::from_u128(0xA)),
+        columns: vec![Some(StripRef::Bus(MAIN))],
+    }];
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    let painted = ui.frames(4);
+    let mute = painted
+        .iter()
+        .filter(|line| line.text == "Mute")
+        .min_by(|a, b| a.rect.left().total_cmp(&b.rect.left()))
+        .map(|line| line.rect.center())
+        .expect("the layer column shows Mute");
+    ui.click(mute);
+    ui.frames(2);
+    assert!(fake.show().buses[0].mute, "the engine has Main muted");
+}
+
+/// A rejected transaction shows its reasons on the banner and marks the
+/// strip that it names.
 #[test]
 fn a_rejected_transaction_shows_its_reasons() {
     let fake = FakeLink::new(demo_show());
@@ -860,7 +891,7 @@ fn a_rejected_transaction_shows_its_reasons() {
         "DSP budget: needs 0.45 ms per block, the budget is 0.40 ms"
     ));
     assert!(contains(&painted, "Gate on Keys"));
-    assert!(contains(&painted, "REJ"));
+    assert!(contains(&painted, "Rejected"));
 }
 
 /// A point on Kick's fader travel, the leftmost one, above its lowest
@@ -907,7 +938,7 @@ fn only_a_modifier_click_resets_a_fader() {
     ui.frames(2);
     assert_eq!(fake.show().channels[0].fader_db, 0.0);
 
-    // Kick's send to Main, in the strip editor: the first Level track.
+    // Kick's send to Main, in the strip page: the first Level track.
     let level = ParamRef::Send {
         from: StripRef::Channel(KICK),
         to: MAIN,
@@ -1029,7 +1060,7 @@ fn the_show_library_saves_and_loads() {
     assert_eq!(fake.show().name, "Demo");
 }
 
-/// Host notices draw as fault lines, and a pairing request shows its code
+/// Host notices draw as banners, and a pairing request shows its code
 /// alone on a line and gives back the operator's choice, also on Esc.
 #[test]
 fn host_notices_and_pairing_draw_through_the_app() {
@@ -1091,7 +1122,7 @@ fn host_notices_and_pairing_draw_through_the_app() {
     );
 }
 
-/// A closed link shows a fault line with a shortcut to the Connect screen.
+/// A closed link shows a banner with a shortcut to the Connect screen.
 #[test]
 fn a_lost_link_offers_connect() {
     let fake = FakeLink::new(demo_show());
@@ -1394,5 +1425,124 @@ fn the_plugin_page_shows_the_parameters_and_sets_values() {
         mix(&fake.show()).to_bits(),
         1.0_f32.to_bits(),
         "Command-click sets the default"
+    );
+}
+
+/// True if some painted line is exactly `text`.
+fn shows(painted: &[Painted], text: &str) -> bool {
+    painted.iter().any(|line| line.text == text)
+}
+
+/// The layer letters on the rail, top to bottom.
+fn rail_letters(painted: &[Painted]) -> Vec<&str> {
+    painted
+        .iter()
+        .filter(|line| line.rect.left() < 90.0 && line.rect.top() < 800.0)
+        .filter(|line| line.text.chars().all(|c| c.is_ascii_uppercase()))
+        .map(|line| line.text.as_str())
+        .collect()
+}
+
+/// The mixer and the name bar show one layer of a fixed size. The rail
+/// picks the layer by its letter; a new size keeps the first strip of the
+/// shown layer in view; bus layers follow the input layers.
+#[test]
+fn layers_page_the_strips() {
+    let mut show = demo_show();
+    for number in 4..=10_u128 {
+        show.channels.push(Channel::new(
+            ChannelId(Uuid::from_u128(0x100 + number)),
+            format!("Ch {number}"),
+            Width::Mono,
+            InsertCount::Four,
+        ));
+    }
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    let painted = ui.frames(4);
+    assert!(
+        shows(&painted, "Kick") && shows(&painted, "Ch 10"),
+        "12 fit all 10"
+    );
+    assert_eq!(rail_letters(&painted), ["A", "B"]);
+
+    // The size toggles are the lowest "8", "12" and "16" in the rail.
+    let size = |painted: &[Painted], text: &str| {
+        painted
+            .iter()
+            .filter(|line| line.text == text && line.rect.left() < 90.0)
+            .max_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
+            .map(|line| line.rect.center())
+            .expect("the rail shows the sizes")
+    };
+    ui.click(size(&painted, "8"));
+    let painted = ui.frames(2);
+    assert!(shows(&painted, "Ch 8") && !shows(&painted, "Ch 9"));
+
+    let painted = ui.click_text("B");
+    assert!(shows(&painted, "Ch 9") && !shows(&painted, "Kick"));
+
+    ui.click(size(&painted, "16"));
+    let painted = ui.frames(2);
+    assert!(
+        shows(&painted, "Kick") && shows(&painted, "Ch 9"),
+        "the layer that holds Ch 9 shows"
+    );
+
+    // At 16 columns, layer A holds all the channels and B the buses.
+    let painted = ui.click_text("B");
+    assert!(shows(&painted, "Aux") && !shows(&painted, "Kick"));
+    assert!(shows(&painted, "Main"), "the main section stays");
+}
+
+/// Layers are the show's own. In edit mode a click on a name tile picks
+/// the strip of its column. The first change makes a show's automatic
+/// layers its own, in place, so the other columns keep their strips. New
+/// layer takes the strips that are on no layer.
+#[test]
+fn custom_layers_live_in_the_show() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    assert!(fake.show().layers.layers.is_empty(), "automatic layers");
+
+    ui.click_text("Edit");
+    // The name bar's Kick tile is the lowest Kick.
+    let painted = ui.frames(1);
+    let kick = painted
+        .iter()
+        .filter(|line| line.text == "Kick")
+        .max_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
+        .map(|line| line.rect.center())
+        .expect("the name bar shows Kick");
+    ui.click(kick);
+    let picker = ui.frames(2);
+    assert!(contains(&picker, "Column 1"));
+    ui.click(find(&picker, "03  Keys").center());
+    ui.frames(2);
+    let layers = fake.show().layers.layers;
+    assert_eq!(layers.len(), 2, "both automatic layers became the show's");
+    assert_eq!(
+        layers[0].columns[..3],
+        [
+            Some(StripRef::Channel(KEYS)),
+            Some(StripRef::Channel(VOX)),
+            Some(StripRef::Channel(KEYS)),
+        ]
+    );
+
+    ui.click_text("+ New");
+    let layers = fake.show().layers.layers;
+    assert_eq!(layers.len(), 3);
+    assert_eq!(
+        layers[2].columns,
+        [Some(StripRef::Channel(KICK))],
+        "Kick was on no layer"
+    );
+    let painted = ui.frames(2);
+    assert_eq!(
+        rail_letters(&painted),
+        ["A", "B", "C"],
+        "the new layer is C"
     );
 }
