@@ -358,7 +358,7 @@ impl Supervisor {
                     .unwrap_or_default()
             ));
         }
-        let entries = catalog::entries(scanner.catalog());
+        let entries = catalog::entries(scanner.catalog().entries(), false);
         let mut shared = lock(&self.shared);
         shared.notes.extend(notes);
         shared.notes.push(format!(

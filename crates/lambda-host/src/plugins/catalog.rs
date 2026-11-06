@@ -1,12 +1,12 @@
 //! The plug-ins that the host can load: the supported results of
-//! Superposition's isolated scanner (`sp_supervisor::Scanner`), as Lambda
-//! plug-in references.
+//! Superposition's isolated scanner (`sp_supervisor::Scanner`), and of the
+//! scans that the Windows VM's agent runs, as Lambda plug-in references.
 
 use std::path::PathBuf;
 
 use lambda_model::{PluginParamId, PluginPlatform, PluginRef};
 use lambda_protocol::PluginParam;
-use sp_supervisor::{BundleFingerprint, PluginCatalog};
+use sp_supervisor::{BundleFingerprint, CachedScan};
 
 /// One loadable plug-in class.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,26 +22,30 @@ pub(super) struct Entry {
     pub(super) outputs: u8,
     /// True if the class has an event input.
     pub(super) events: bool,
+    /// True if the plug-in is installed in the Windows VM: `bundle` is a guest path.
+    pub(super) vm: bool,
     /// The parameters.
     pub(super) params: Vec<PluginParam>,
 }
 
 impl Entry {
     /// The bundle path as the worker sees it: through Wine's `Z:` drive for
-    /// a Windows worker.
+    /// a Windows worker under Wine, as it is for a native or a VM worker.
     pub(super) fn bundle_argument(&self) -> String {
         match self.plugin.platform {
-            PluginPlatform::Native => self.bundle.display().to_string(),
-            PluginPlatform::Windows => sp_wine::WineEnvironment::windows_path(&self.bundle),
+            PluginPlatform::Windows if !self.vm => {
+                sp_wine::WineEnvironment::windows_path(&self.bundle)
+            }
+            PluginPlatform::Native | PluginPlatform::Windows => self.bundle.display().to_string(),
         }
     }
 }
 
 /// The insert-capable classes of every supported scan: a main audio input
-/// and output of one or two channels.
-pub(super) fn entries(catalog: &PluginCatalog) -> Vec<Entry> {
+/// and output of one or two channels. `vm` marks scans from the Windows VM.
+pub(super) fn entries<'a>(scans: impl Iterator<Item = &'a CachedScan>, vm: bool) -> Vec<Entry> {
     let mut entries = Vec::new();
-    for scan in catalog.entries().filter(|scan| scan.is_supported()) {
+    for scan in scans.filter(|scan| scan.is_supported()) {
         let platform = match scan.platform {
             sp_supervisor::PluginPlatform::Native => PluginPlatform::Native,
             sp_supervisor::PluginPlatform::Windows => PluginPlatform::Windows,
@@ -73,6 +77,7 @@ pub(super) fn entries(catalog: &PluginCatalog) -> Vec<Entry> {
                 inputs,
                 outputs,
                 events: class.buses.inputs.iter().any(|bus| bus.event),
+                vm,
                 params: class
                     .parameters
                     .iter()
