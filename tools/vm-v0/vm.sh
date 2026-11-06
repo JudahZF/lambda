@@ -19,7 +19,10 @@
 #   V0_ISO        the Windows ISO (install only)
 #   SP_BIN        a directory with Superposition's Linux `sp-ivshmem-server`
 #   SP_PROBE_EXE  Superposition's Windows `vm-probe.exe` (payload only)
-#   SP_AGENT_EXE  Superposition's Windows `sp-vm-agent.exe` (payload, optional)
+#   V0_MODE       probe (the default): vm-probe on each port. agent: the guest agent with
+#                 the Windows worker and scanner from SP_WINDOWS_BIN and the VST3 bundles
+#                 in V0_VST3 (folders of *.vst3), for an end-to-end run.
+#   SP_WINDOWS_BIN  Superposition's Windows release directory (agent mode)
 #
 # The VM has no network device and no display window: the screen is VNC on a Unix socket and
 # QMP screenshots. Tools: qemu, mtools, dosfstools, unzip, openssl, python3 (see README.md).
@@ -74,7 +77,15 @@ payload() {
   done
   sed 's/$/\r/' "$here/guest/autounattend.xml" >"$root/autounattend.xml"
   cp "$SP_PROBE_EXE" "$root/lambda-v0/vm-probe.exe"
-  if [[ -n ${SP_AGENT_EXE:-} ]]; then cp "$SP_AGENT_EXE" "$root/lambda-v0/sp-vm-agent.exe"; fi
+  if [[ ${V0_MODE:-probe} == agent ]]; then
+    : "${SP_WINDOWS_BIN:?set SP_WINDOWS_BIN for agent mode}"
+    cp "$SP_WINDOWS_BIN"/{sp-vm-agent,sp-plugin-worker,sp-plugin-scanner}.exe "$root/lambda-v0/"
+    : >"$root/lambda-v0/agent.mode"
+    echo v0 >"$root/lambda-v0/image-id.txt"
+    mkdir -p "$root/lambda-v0/vst3"
+    for folder in ${V0_VST3:-}; do cp -rL "$folder"/*.vst3 "$root/lambda-v0/vst3/"; done
+    chmod -R u+w "$root/lambda-v0/vst3"
+  fi
   # The virtio-serial driver for the agent's ports, from nixpkgs' virtio-win.
   local virtio_win
   virtio_win=${VIRTIO_WIN:-$(nix build --no-link --print-out-paths nixpkgs#virtio-win)}
@@ -128,7 +139,6 @@ start_vm() {
     -vnc "unix:$dir/vnc.sock"
     -serial "file:$dir/com1.log"
     -qmp "unix:$dir/qmp.sock,server=on,wait=off"
-    -daemonize -pidfile "$dir/qemu.pid"
   )
   if [[ ${1:-} == iso ]]; then
     args+=(-drive "file=${V0_ISO:?set V0_ISO to the Windows ISO},if=none,id=cd0,media=cdrom,readonly=on"
@@ -141,7 +151,10 @@ start_vm() {
       -device "virtserialport,bus=vser.0,chardev=worker$port,name=lambda.worker.$port")
   done
   rm -f "$dir/qmp.sock" "$dir/agent.sock" "$dir"/worker*.sock
-  qemu-system-x86_64 "${args[@]}"
+  # In the background, not -daemonize: its messages go to qemu.log, not /dev/null.
+  nohup qemu-system-x86_64 "${args[@]}" >>"$dir/qemu.log" 2>&1 &
+  echo $! >"$dir/qemu.pid"
+  for _ in $(seq 50); do [[ -S $dir/qmp.sock ]] && break; sleep 0.1; done
   echo "vm: started, pid $(cat "$dir/qemu.pid")"
 }
 

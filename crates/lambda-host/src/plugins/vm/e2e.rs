@@ -1,0 +1,138 @@
+//! The whole VM path with a real Windows worker: the phase V0 VM in agent mode
+//! (`tools/vm-v0`, `V0_MODE=agent`, with the Lambda test plug-in installed).
+//!
+//! `LAMBDA_TEST_VM_DIR=~/.local/share/lambda-vm-v0 cargo test -p lambda-host vm::e2e --
+//! --ignored --nocapture`
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sp_protocol::control::{BankIdentity, ControlOperation, ControlTarget, RackIdentity};
+use sp_protocol::payload::{Bypass, ControlPayloadCodec, PluginSlotConfiguration, RackTopology};
+use sp_rack_lane::GateOutcome;
+use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, port_bank_name};
+
+use super::super::supervisor::{CONTROL_TIMEOUT, request, slot, worker_arguments};
+use super::{AgentLink, VmPort};
+
+const FRAMES: u32 = 32;
+const RATE: u32 = 96_000;
+
+#[test]
+#[ignore = "needs the phase V0 VM in agent mode"]
+fn a_windows_worker_in_the_vm_runs_the_test_plugin_through_a_vm_port() {
+    let dir = PathBuf::from(std::env::var("LAMBDA_TEST_VM_DIR").expect("LAMBDA_TEST_VM_DIR"));
+    let mut agent = AgentLink::connect(&dir.join("agent.sock")).expect("agent");
+    let (image, _) = agent.hello().expect("hello");
+    println!("agent image {image}");
+
+    let scans = agent.scan().expect("scan");
+    let fixture = scans
+        .iter()
+        // A guest path: its backslashes are not separators on Linux.
+        .find(|scan| {
+            scan.bundle.to_string_lossy().ends_with("LambdaTestFx.vst3") && scan.is_supported()
+        })
+        .expect("the guest has the Lambda test plug-in");
+    let class = &fixture.metadata.classes[0];
+    let bundle = fixture.bundle.display().to_string();
+    let class_id = class.identity.unique_id.clone();
+
+    assert!(agent.stop(0), "port 0 is dead");
+    let mut port = VmPort::connect(&dir, 0).expect("port 0");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while port.guest().expect("port server").is_none() {
+        assert!(Instant::now() < deadline, "QEMU is not on port 0");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let clock = MonotonicClock::new().expect("clock");
+    let mut lane = port
+        .open_lane(clock, 1, Arc::new(RackRecoverySignal::new()))
+        .expect("lane");
+
+    let target = ControlTarget::new(
+        RackIdentity::new(1, 1).expect("rack"),
+        BankIdentity::new(0, 1).expect("bank"),
+    );
+    let arguments = worker_arguments(&port_bank_name(0, 0), 1, target, RATE, &bundle, &class_id);
+    let started = Instant::now();
+    let pid = agent
+        .start(port.index(), arguments.clone(), Some(1))
+        .expect("worker start");
+    let mut session = port
+        .control(pid, &arguments, target, CONTROL_TIMEOUT)
+        .unwrap_or_else(|error| panic!("{error}; agent events: {:?}", agent.drain()));
+    println!("worker {pid} answered after {:?}", started.elapsed());
+    let topology = RackTopology {
+        slots: vec![PluginSlotConfiguration {
+            slot: 0,
+            input_channels: 2,
+            output_channels: 2,
+            event_input_active: false,
+            sidechain_active: false,
+            bundle_path: bundle.clone(),
+            class_id: Some(class_id.clone()),
+        }],
+    };
+    request(
+        &mut session,
+        ControlOperation::RebuildRack,
+        None,
+        &topology.encode().expect("topology"),
+    )
+    .expect("rebuild rack");
+    let off = Bypass { enabled: false }.encode().expect("bypass");
+    request(
+        &mut session,
+        ControlOperation::SetSlotBypass,
+        Some(slot(0).expect("slot")),
+        &off,
+    )
+    .expect("bypass off");
+
+    let period = Duration::from_secs_f64(f64::from(FRAMES) / f64::from(RATE));
+    let mut worst = Duration::ZERO;
+    for block in 1..=3000_u64 {
+        lane.begin_block(block);
+        let value = f32::from(u16::try_from(block % 1000).unwrap_or_default()) / 1000.0;
+        let published = Instant::now();
+        assert!(
+            lane.publish(block, None, |slot| {
+                slot.input_audio[0][..FRAMES as usize].fill(value);
+                slot.input_audio[1][..FRAMES as usize].fill(-value);
+                sp_protocol::BlockRequest {
+                    frame_count: FRAMES,
+                    input_channel_count: 2,
+                    output_channel_count: 2,
+                    midi_event_count: 0,
+                    event_count: 0,
+                    flags: 0,
+                    sidechain_slots: 0,
+                }
+            }),
+            "block {block} was not published"
+        );
+        lane.wake();
+        while lane.poll(block) == GateOutcome::Awaiting {
+            assert!(
+                published.elapsed() < Duration::from_secs(1),
+                "block {block}: no completion"
+            );
+            std::hint::spin_loop();
+        }
+        worst = worst.max(published.elapsed());
+        let wet = lane
+            .wet()
+            .unwrap_or_else(|| panic!("block {block}: {:?}", lane.outcome()));
+        assert_eq!(
+            (wet[0], wet[1]),
+            (value, -value),
+            "block {block}: not a pass-through"
+        );
+        lane.end_block();
+        std::thread::sleep(period.saturating_sub(published.elapsed()));
+    }
+    println!("3000 blocks of {FRAMES} frames; worst round trip {worst:?}");
+    assert!(agent.stop(0), "the worker did not exit");
+}

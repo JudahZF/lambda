@@ -66,7 +66,7 @@ use super::state;
 pub(super) type RackId = u64;
 
 /// The timeout of one worker control request.
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How often the supervisor checks its racks when no command comes.
 const POLL: Duration = Duration::from_millis(2);
@@ -966,7 +966,7 @@ fn pin(process: u64, cores: &[usize]) {
     }
 }
 
-fn worker_arguments(
+pub(super) fn worker_arguments(
     bank: &str,
     worker: u32,
     target: ControlTarget,
@@ -997,12 +997,12 @@ fn worker_arguments(
 }
 
 /// The worker's slot identity of local slot `index` (from 1).
-fn slot(index: usize) -> Result<SlotIdentity, String> {
+pub(super) fn slot(index: usize) -> Result<SlotIdentity, String> {
     SlotIdentity::new(u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1))
         .map_err(|error| error.to_string())
 }
 
-fn request(
+pub(super) fn request(
     session: &mut WorkerControlSession,
     operation: ControlOperation,
     slot: Option<SlotIdentity>,

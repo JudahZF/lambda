@@ -47,6 +47,8 @@ sp-shared-memory-os.workspace = true
 sp-supervisor.workspace = true
 sp-protocol.workspace = true
 sp-wine.workspace = true
+sp-ivshmem.workspace = true
+sp-vm-agent.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # geteuid for the local socket's peer check.
