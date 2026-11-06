@@ -58,7 +58,8 @@ fn a_windows_worker_in_the_vm_runs_the_test_plugin_through_a_vm_port() {
     let arguments = worker_arguments(&port_bank_name(0, 0), 1, target, RATE, &bundle, &class_id);
     let started = Instant::now();
     let pid = agent
-        .start(port.index(), arguments.clone(), Some(1))
+        // The V0 layout: vCPU 0 runs Windows, vCPU 1 is port 0's real-time vCPU.
+        .start(port.index(), arguments.clone(), 1, 0b1)
         .expect("worker start");
     let mut session = port
         .control(pid, &arguments, target, CONTROL_TIMEOUT)

@@ -88,17 +88,20 @@ impl AgentLink {
     }
 
     /// Starts a worker on `port` and returns its guest process ID. The agent first ends any
-    /// worker there. `audio_cpu` is the port's real-time vCPU.
+    /// worker there. `audio_cpu` is the port's real-time vCPU and `windows_cpus` the mask
+    /// of the Windows vCPUs, for the worker's other threads.
     pub(crate) fn start(
         &mut self,
         port: u32,
         args: Vec<String>,
-        audio_cpu: Option<u32>,
+        audio_cpu: u32,
+        windows_cpus: u64,
     ) -> Result<u32, String> {
         self.send(&Request::Start {
             port,
             args,
-            audio_cpu,
+            audio_cpu: Some(audio_cpu),
+            windows_cpus: Some(windows_cpus),
         })
         .map_err(|error| format!("agent: {error}"))?;
         let answer = self.wait(START_TIMEOUT, |event| match event {
