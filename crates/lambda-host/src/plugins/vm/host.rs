@@ -268,6 +268,28 @@ impl VmHost {
         before != after
     }
 
+    /// Ends the worker of `port` before a replacement on the same port. False if it did not
+    /// exit: the port is dead.
+    pub(crate) fn stop_worker(&mut self, port: u32) -> bool {
+        let stopped = self.agent.as_mut().is_some_and(|agent| agent.stop(port));
+        if !stopped {
+            self.dead.insert(port);
+        }
+        stopped
+    }
+
+    /// The supervisor's own handles to `port`'s two banks, for the resets of a replacement.
+    /// They map the region that [`Self::open_lane`] wrote and write nothing themselves.
+    pub(crate) fn bank_handles(
+        &mut self,
+        port: u32,
+    ) -> Result<[sp_shared_memory_os::SharedMemoryRegion; 2], String> {
+        let vm_port = self.ports.get_mut(&port).ok_or("the VM port has no lane")?;
+        vm_port
+            .bank_handles()
+            .map_err(|error| format!("VM port {port}: {error}"))
+    }
+
     /// Ends the worker of `port` and frees the port. A worker that does not exit makes the
     /// port dead.
     pub(crate) fn release(&mut self, port: u32) {

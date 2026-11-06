@@ -68,6 +68,28 @@ impl PluginSide {
         None
     }
 
+    /// Runs a host-started recompile when the plug-in supervisor asks for one: the VM
+    /// catalogue, the VM generation or a port changed (plan section 08). A refused
+    /// recompile runs again with the required changes only, so it cannot be refused: racks
+    /// that a promotion would add stay without a runtime.
+    pub(crate) fn follow(
+        &self,
+        control: &mut lambda_engine::EngineControl,
+        now: std::time::Instant,
+        out: &mut Vec<lambda_engine::control::Outgoing>,
+    ) {
+        #[cfg(target_os = "linux")]
+        if let Some((supervisor, _)) = &self.supervisor {
+            let plugins = supervisor.handle();
+            if plugins.take_recompile() && control.recompile_racks(now, out).is_err() {
+                plugins.set_promotions(false);
+                let _ = control.recompile_racks(now, out);
+                plugins.set_promotions(true);
+            }
+        }
+        let _ = (control, now, out);
+    }
+
     /// The plug-in cores, which the DSP threads avoid.
     pub(crate) fn cores(&self) -> Arc<[usize]> {
         Arc::clone(&self.cores)

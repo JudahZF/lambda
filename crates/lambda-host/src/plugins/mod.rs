@@ -24,6 +24,8 @@ mod state;
 mod supervisor;
 mod vm;
 
+pub use vm::VmConfig;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -32,8 +34,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use lambda_engine::plan::Planar;
-use lambda_engine::rack::{Publish, RackHost, RackLane, RackSpec, Read};
-use lambda_model::{FxId, PluginParamId, PluginRef};
+use lambda_engine::rack::{
+    NoRuntime, Publish, RackHost, RackKey, RackLane, RackRuntime, RackSpec, Read, RuntimeKind,
+};
+use lambda_model::{FxId, PluginParamId, PluginPlatform, PluginRef};
 use lambda_protocol::PluginParam;
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
 
@@ -41,10 +45,14 @@ pub use crate::plugin_settings::PluginSettings;
 pub use supervisor::{RESTART_LIMIT, RESTART_WINDOW, SupervisorConfig, helper_dir};
 
 use lane::{Lane, LaneShared};
-use supervisor::{Command, OpenRack, Shared, Supervisor, lock};
+use supervisor::{Command, OpenRack, OpenVmRack, Shared, Supervisor, VmView, lock};
 
 /// How long `save_state` waits for the worker.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a VM rack's open may take: the agent ends an old worker (500 ms) and the
+/// supervisor writes the port's banks.
+const VM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The plug-in side of a host: the supervisor thread. Dropping it stops
 /// every worker.
@@ -125,6 +133,75 @@ impl Plugins {
         lock(&self.shared).scanned
     }
 
+    /// True once each time the racks need a host-started recompile
+    /// (`EngineControl::recompile_racks`): the VM catalogue, the VM generation or a
+    /// port changed. The host's control loop asks every tick.
+    pub fn take_recompile(&self) -> bool {
+        std::mem::take(&mut lock(&self.shared).recompile)
+    }
+
+    /// Uploads `bytes` as the file `name` to the Windows VM and runs it in the guest user's
+    /// session: an installer, whose windows show on the VM screen. VM racks play their
+    /// fallback until it exits; then the supervisor scans the VM again.
+    ///
+    /// # Errors
+    ///
+    /// The host has no running VM, or the upload failed.
+    pub fn install_in_vm(&self, name: &str, bytes: Vec<u8>) -> Result<(), String> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.commands
+            .send(Command::InstallVm(name.to_owned(), bytes, reply))
+            .map_err(|_| "the plug-in supervisor stopped".to_owned())?;
+        answer
+            .recv_timeout(Duration::from_mins(10))
+            .map_err(|_| "the plug-in supervisor did not answer".to_owned())?
+    }
+
+    /// Allows or stops promotions of racks from runtime none. The host stops them to retry
+    /// a refused host-started recompile with its required changes only (plan section 08).
+    pub fn set_promotions(&self, allowed: bool) {
+        lock(&self.shared).promotions = allowed;
+    }
+
+    /// Opens the lane of a VM rack through the supervisor. Without a VM port the rack
+    /// gets a lane that never has a worker: it plays its fallback.
+    fn open_vm_lane(&self, spec: &RackSpec) -> Result<Lane, String> {
+        let id = self.next_rack.fetch_add(1, Ordering::Relaxed);
+        let recovery = Arc::new(RackRecoverySignal::new());
+        let shared = Arc::new(LaneShared::default());
+        let clock = MonotonicClock::new().map_err(|error| error.to_string())?;
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.commands
+            .send(Command::OpenVm(Box::new(OpenVmRack {
+                id,
+                spec: spec.clone(),
+                recovery,
+                shared: Arc::clone(&shared),
+                reply,
+            })))
+            .map_err(|_| "the plug-in supervisor stopped".to_owned())?;
+        let lane = answer
+            .recv_timeout(VM_OPEN_TIMEOUT)
+            .map_err(|_| "the plug-in supervisor did not answer".to_owned())??;
+        lock(&self.shared).rack_keys.insert(
+            id,
+            RackKey {
+                strip: spec.strip,
+                fx: spec.plugins.iter().map(|fx| fx.id).collect(),
+            },
+        );
+        Ok(Lane::new(
+            lane,
+            shared,
+            clock,
+            spec.width.channels(),
+            spec.block.frames(),
+            spec.plugins.len(),
+            spec.window,
+            (id, self.commands.clone()),
+        ))
+    }
+
     /// Makes the first segment's bank pair and the lane that maps it.
     fn open_lane(&self, spec: &RackSpec) -> std::io::Result<Lane> {
         let id = self.next_rack.fetch_add(1, Ordering::Relaxed);
@@ -184,7 +261,35 @@ impl RackHost for Plugins {
         catalog::find(&shared.entries, plugin).map(|entry| entry.params.clone())
     }
 
+    fn runtime(&mut self, key: &RackKey, plugins: &[PluginRef]) -> RackRuntime {
+        let mut shared = lock(&self.shared);
+        let dead = shared
+            .vm
+            .dead_racks
+            .iter()
+            .any(|rack| shared.rack_keys.get(rack) == Some(key));
+        let stored = shared.runtimes.get(key).copied();
+        let runtime = choose_runtime(&shared.vm, stored, dead, shared.promotions, plugins);
+        shared.runtimes.insert(key.clone(), runtime);
+        runtime
+    }
+
+    fn live_vm_ports(&mut self) -> usize {
+        lock(&self.shared).vm.live_ports
+    }
+
     fn open(&mut self, rack: &RackSpec) -> Box<dyn RackLane> {
+        if rack.runtime.kind == RuntimeKind::Vm {
+            return match self.open_vm_lane(rack) {
+                Ok(lane) => Box::new(lane),
+                Err(error) => {
+                    lock(&self.shared)
+                        .notes
+                        .push(format!("VM rack on {:?}: {error}", rack.strip));
+                    Box::new(NoLane)
+                }
+            };
+        }
         match self.open_lane(rack) {
             Ok(lane) => Box::new(lane),
             Err(error) => {
@@ -208,6 +313,63 @@ impl RackHost for Plugins {
         let (reply, answer) = mpsc::sync_channel(1);
         self.commands.send(Command::Save(fx, reply)).ok()?;
         answer.recv_timeout(SAVE_TIMEOUT).ok().flatten()
+    }
+}
+
+/// The runtime of a rack (plan section 08). `stored` is its sticky runtime; `dead` is true
+/// if its VM port died; `promotions` is false while the host retries a refused recompile.
+///
+/// A new rack runs in the VM if every plug-in is a Windows plug-in in the VM catalogue
+/// (decision 14.4), else on Linux, as before the VM. A rack keeps its runtime, with these
+/// required changes for a VM rack: a new VM generation is a new epoch, a dead port or an
+/// update gives runtime none. A rack with runtime none goes to the VM again (a promotion)
+/// when the reason has gone.
+#[allow(
+    clippy::match_same_arms,
+    reason = "one arm for each rule of plan section 08"
+)]
+fn choose_runtime(
+    vm: &VmView,
+    stored: Option<RackRuntime>,
+    dead: bool,
+    promotions: bool,
+    plugins: &[PluginRef],
+) -> RackRuntime {
+    if !vm.configured {
+        return RackRuntime::LINUX;
+    }
+    let in_vm = !plugins.is_empty()
+        && plugins.iter().all(|plugin| {
+            plugin.platform == PluginPlatform::Windows
+                && catalog::find(&vm.entries, plugin).is_some()
+        });
+    let none = |reason| RackRuntime {
+        kind: RuntimeKind::None(reason),
+        epoch: vm.generation,
+    };
+    let in_this_vm = if vm.update_needed {
+        none(NoRuntime::VmUpdate)
+    } else {
+        RackRuntime {
+            kind: RuntimeKind::Vm,
+            epoch: vm.generation,
+        }
+    };
+    match stored.map(|runtime| runtime.kind) {
+        Some(RuntimeKind::Linux) => RackRuntime::LINUX,
+        Some(RuntimeKind::Vm) if dead => none(NoRuntime::DeadPort),
+        Some(RuntimeKind::Vm) => in_this_vm,
+        // A dead port stays dead until the next VM generation.
+        Some(RuntimeKind::None(NoRuntime::DeadPort))
+            if stored.is_some_and(|runtime| runtime.epoch == vm.generation) =>
+        {
+            none(NoRuntime::DeadPort)
+        }
+        Some(RuntimeKind::None(_)) if in_vm && !promotions => none(NoRuntime::NotAdmitted),
+        Some(RuntimeKind::None(_)) if in_vm => in_this_vm,
+        Some(RuntimeKind::None(_)) => none(NoRuntime::NotInstalled),
+        None if in_vm => in_this_vm,
+        None => RackRuntime::LINUX,
     }
 }
 
@@ -277,5 +439,132 @@ pub fn config(
         helpers,
         dir: paths.plugins().to_owned(),
         cores: settings.cores.clone(),
+        vm: VmConfig::from_env(),
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    //! The runtime of a rack (plan section 08): where a new rack runs, and how a stored
+    //! runtime changes.
+
+    use lambda_engine::rack::{NoRuntime, RackRuntime, RuntimeKind};
+    use lambda_model::{PluginPlatform, PluginRef};
+    use sp_supervisor::BundleFingerprint;
+
+    use super::catalog::Entry;
+    use super::choose_runtime;
+    use super::supervisor::VmView;
+
+    fn plugin(class_id: &str, platform: PluginPlatform) -> PluginRef {
+        PluginRef {
+            class_id: class_id.into(),
+            name: class_id.into(),
+            vendor: "Test".into(),
+            version: "1".into(),
+            platform,
+        }
+    }
+
+    fn vm_with(plugins: &[PluginRef]) -> VmView {
+        VmView {
+            configured: true,
+            entries: plugins
+                .iter()
+                .map(|plugin| Entry {
+                    plugin: plugin.clone(),
+                    bundle: format!("C:\\VST3\\{}.vst3", plugin.name).into(),
+                    fingerprint: BundleFingerprint {
+                        algorithm: "test".into(),
+                        digest: "0".into(),
+                    },
+                    inputs: 2,
+                    outputs: 2,
+                    events: false,
+                    vm: true,
+                    params: Vec::new(),
+                })
+                .collect(),
+            generation: 3,
+            live_ports: 2,
+            update_needed: false,
+            dead_racks: Vec::new(),
+        }
+    }
+
+    fn vm(epoch: u64) -> RackRuntime {
+        RackRuntime {
+            kind: RuntimeKind::Vm,
+            epoch,
+        }
+    }
+
+    fn none(reason: NoRuntime, epoch: u64) -> RackRuntime {
+        RackRuntime {
+            kind: RuntimeKind::None(reason),
+            epoch,
+        }
+    }
+
+    #[test]
+    fn a_new_rack_runs_in_the_vm_only_if_every_plugin_is_in_the_vm_catalogue() {
+        let ilok = plugin("A1", PluginPlatform::Windows);
+        let other = plugin("B2", PluginPlatform::Windows);
+        let native = plugin("C3", PluginPlatform::Native);
+        let view = vm_with(std::slice::from_ref(&ilok));
+
+        let choose = |plugins: &[PluginRef]| choose_runtime(&view, None, false, true, plugins);
+        assert_eq!(choose(std::slice::from_ref(&ilok)), vm(3));
+        assert_eq!(choose(&[ilok.clone(), other]), RackRuntime::LINUX);
+        assert_eq!(choose(&[ilok.clone(), native]), RackRuntime::LINUX);
+        let no_vm = VmView::default();
+        assert_eq!(
+            choose_runtime(&no_vm, None, false, true, &[ilok]),
+            RackRuntime::LINUX
+        );
+    }
+
+    #[test]
+    fn a_stored_runtime_stays_with_only_the_required_changes_and_promotions() {
+        let ilok = plugin("A1", PluginPlatform::Windows);
+        let rack = std::slice::from_ref(&ilok);
+        let mut view = vm_with(rack);
+
+        // Sticky: a Linux rack stays on Linux when its plug-ins appear in the VM.
+        assert_eq!(
+            choose_runtime(&view, Some(RackRuntime::LINUX), false, true, rack),
+            RackRuntime::LINUX
+        );
+        // A new VM generation is a new epoch: a new lane for the same rack.
+        assert_eq!(choose_runtime(&view, Some(vm(2)), false, true, rack), vm(3));
+        // A dead port gives runtime none until the next VM generation.
+        let dead = choose_runtime(&view, Some(vm(3)), true, true, rack);
+        assert_eq!(dead, none(NoRuntime::DeadPort, 3));
+        assert_eq!(choose_runtime(&view, Some(dead), false, true, rack), dead);
+        view.generation = 4;
+        assert_eq!(choose_runtime(&view, Some(dead), false, true, rack), vm(4));
+        // A D: image of another release needs a VM restart.
+        view.update_needed = true;
+        assert_eq!(
+            choose_runtime(&view, Some(vm(4)), false, true, rack),
+            none(NoRuntime::VmUpdate, 4)
+        );
+        view.update_needed = false;
+        // A promotion from none waits while the host retries without promotions.
+        let missing = none(NoRuntime::NotInstalled, 4);
+        assert_eq!(
+            choose_runtime(&view, Some(missing), false, false, rack),
+            none(NoRuntime::NotAdmitted, 4)
+        );
+        assert_eq!(
+            choose_runtime(&view, Some(missing), false, true, rack),
+            vm(4)
+        );
+        // Uninstalled from the VM: none.
+        let empty = vm_with(&[]);
+        assert_eq!(
+            choose_runtime(&empty, Some(missing), false, true, rack),
+            none(NoRuntime::NotInstalled, 3)
+        );
     }
 }

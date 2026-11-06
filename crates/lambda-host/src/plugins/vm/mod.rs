@@ -19,5 +19,5 @@ mod port;
 
 pub(crate) use agent::AgentLink;
 pub use host::VmConfig;
-pub(crate) use host::{HEARTBEAT_TIMEOUT, Serviced, VmHost};
+pub(crate) use host::VmHost;
 pub(crate) use port::VmPort;

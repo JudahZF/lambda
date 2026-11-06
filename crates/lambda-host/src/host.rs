@@ -1281,6 +1281,11 @@ impl ControlLoop {
                     let now = Instant::now();
                     if now >= next_tick {
                         session.control.tick(now, &mut self.clients.out);
+                        self.context.plugins.follow(
+                            &mut session.control,
+                            now,
+                            &mut self.clients.out,
+                        );
                         self.clients.inbox.deliver(self.clients.out.drain(..));
                         next_tick = now + TICK;
                     }

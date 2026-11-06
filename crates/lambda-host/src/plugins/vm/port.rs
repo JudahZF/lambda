@@ -1,7 +1,7 @@
 //! One VM port: its port server peer, its rack's banks, and its worker's control session.
 
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use sp_ivshmem::PortPeer;
 use sp_protocol::control::ControlTarget;
-use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal};
+use sp_shared_memory_os::{
+    MonotonicClock, RackRecoverySignal, SharedMemoryRegion, attach_port_bank,
+};
 use sp_supervisor::WorkerControlSession;
 
 /// A VM port as the engine sees it. The guest is the port server's only other peer: QEMU.
@@ -27,11 +29,6 @@ impl VmPort {
             peer: PortPeer::connect(&run.join(format!("port{index}.sock")), 1)?,
             run: run.to_owned(),
         })
-    }
-
-    /// The port number.
-    pub(crate) fn index(&self) -> u32 {
-        self.index
     }
 
     /// The guest's peer ID, or `None` while QEMU is not connected.
@@ -69,6 +66,24 @@ impl VmPort {
             doorbell.as_fd(),
             recovery,
         )
+    }
+
+    /// Handles to the two banks of the region that [`Self::open_lane`] wrote: a second
+    /// mapping that writes nothing, for the supervisor's bank resets.
+    pub(crate) fn bank_handles(&mut self) -> io::Result<[SharedMemoryRegion; 2]> {
+        let guest = self
+            .guest()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the VM is not running"))?;
+        let handle = |bank| {
+            let doorbell: OwnedFd = self.peer.doorbell(guest, 0)?.into();
+            attach_port_bank(
+                self.peer.memory().try_clone_to_owned()?,
+                self.index,
+                bank,
+                doorbell,
+            )
+        };
+        Ok([handle(0)?, handle(1)?])
     }
 
     /// The control session of the worker that the agent started on this port, as guest
@@ -195,6 +210,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::float_cmp, reason = "the fake guest returns the same samples")]
     fn a_lane_over_a_vm_port_gets_its_requests_answered_by_the_guest() {
         let run = std::env::temp_dir().join(format!("lambda-vm-port-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&run);
