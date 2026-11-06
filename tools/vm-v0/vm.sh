@@ -4,7 +4,13 @@
 #   vm.sh payload           build the USB payload: answer file, guest scripts, probe, driver
 #   vm.sh install           new disk, boot the Windows ISO, unattended install
 #   vm.sh start             start the port servers and the VM from its disk
-#   vm.sh stop              stop the VM (QMP quit) and the port servers
+#   vm.sh stop              shut Windows down (ACPI, then QMP quit after 90 s) and stop the
+#                           port servers
+#   vm.sh pin [--fifo]      pin vCPU n to host core V0_VCPU_CORES[n] (default 3 4 5), the
+#                           QEMU main and I/O threads to V0_HOUSE_CORES; --fifo puts the
+#                           RT vCPUs (all but vCPU 0) at SCHED_FIFO V0_FIFO (default 95)
+#   vm.sh measure ARGS...   run `vm-probe host` on every port at once, one host core each
+#                           (V0_HOST_CORES, default 1 2); reports go to $V0_DIR/reports
 #   vm.sh shot FILE.png     a screenshot of the VM screen
 #   vm.sh qmp JSON          one QMP command
 #
@@ -13,6 +19,7 @@
 #   V0_ISO        the Windows ISO (install only)
 #   SP_BIN        a directory with Superposition's Linux `sp-ivshmem-server`
 #   SP_PROBE_EXE  Superposition's Windows `vm-probe.exe` (payload only)
+#   SP_AGENT_EXE  Superposition's Windows `sp-vm-agent.exe` (payload, optional)
 #
 # The VM has no network device and no display window: the screen is VNC on a Unix socket and
 # QMP screenshots. Tools: qemu, mtools, dosfstools, unzip, openssl, python3 (see README.md).
@@ -30,6 +37,10 @@ first_port_device=16
 region_bytes=2097152
 
 mkdir -p "$dir"
+# On btrfs the disk image must be no-copy-on-write: with cache=none (O_DIRECT) the guest can
+# change a buffer while it is written, and btrfs then fails the block's checksum on read.
+# New files in the directory inherit the flag. Other file systems ignore it.
+chattr +C "$dir" 2>/dev/null || true
 
 ovmf() {
   if [[ -z ${OVMF_DIR:-} ]]; then
@@ -63,6 +74,13 @@ payload() {
   done
   sed 's/$/\r/' "$here/guest/autounattend.xml" >"$root/autounattend.xml"
   cp "$SP_PROBE_EXE" "$root/lambda-v0/vm-probe.exe"
+  if [[ -n ${SP_AGENT_EXE:-} ]]; then cp "$SP_AGENT_EXE" "$root/lambda-v0/sp-vm-agent.exe"; fi
+  # The virtio-serial driver for the agent's ports, from nixpkgs' virtio-win.
+  local virtio_win
+  virtio_win=${VIRTIO_WIN:-$(nix build --no-link --print-out-paths nixpkgs#virtio-win)}
+  mkdir -p "$root/lambda-v0/drivers/vioserial"
+  cp "$virtio_win"/vioserial/w11/amd64/vioser.{inf,sys,cat} "$root/lambda-v0/drivers/vioserial/"
+  chmod -R u+w "$root/lambda-v0/drivers/vioserial"
   rm -f "$dir/payload.img"
   mkfs.fat -C -n LAMBDAV0 "$dir/payload.img" 65536 >/dev/null
   mcopy -i "$dir/payload.img" -s "$root"/* ::
@@ -102,6 +120,9 @@ start_vm() {
     -device qemu-xhci,id=xhci
     -drive "file=$dir/payload.img,if=none,id=stick,format=raw"
     -device usb-storage,bus=xhci.0,drive=stick,removable=on
+    -device virtio-serial-pci,id=vser
+    -chardev "socket,id=agent,path=$dir/agent.sock,server=on,wait=off"
+    -device virtserialport,bus=vser.0,chardev=agent,name=lambda.agent
     -nic none
     -vga std -display none
     -vnc "unix:$dir/vnc.sock"
@@ -115,10 +136,48 @@ start_vm() {
   fi
   for port in "${ports[@]}"; do
     args+=(-chardev "socket,path=$dir/port$port.sock,id=port$port"
-      -device "ivshmem-doorbell,chardev=port$port,vectors=1,bus=pcie.0,addr=$(printf '0x%x' $((first_port_device + port)))")
+      -device "ivshmem-doorbell,chardev=port$port,vectors=1,bus=pcie.0,addr=$(printf '0x%x' $((first_port_device + port)))"
+      -chardev "socket,id=worker$port,path=$dir/worker$port.sock,server=on,wait=off"
+      -device "virtserialport,bus=vser.0,chardev=worker$port,name=lambda.worker.$port")
   done
+  rm -f "$dir/qmp.sock" "$dir/agent.sock" "$dir"/worker*.sock
   qemu-system-x86_64 "${args[@]}"
   echo "vm: started, pid $(cat "$dir/qemu.pid")"
+}
+
+pin() {
+  local cores=(${V0_VCPU_CORES:-3 4 5}) house=${V0_HOUSE_CORES:-0-2} fifo=${V0_FIFO:-95}
+  local pid
+  pid=$(cat "$dir/qemu.pid")
+  # Every QEMU thread to the housekeeping cores first, then each vCPU to its own core.
+  for task in /proc/"$pid"/task/*; do taskset -pc "$house" "$(basename "$task")" >/dev/null; done
+  qmp '{"execute": "query-cpus-fast"}' |
+    python3 -c 'import json,sys; [print(c["cpu-index"], c["thread-id"]) for c in json.load(sys.stdin)["return"]]' |
+    while read -r index thread; do
+      taskset -pc "${cores[$index]}" "$thread" >/dev/null
+      if [[ ${1:-} == --fifo && $index -gt 0 ]]; then chrt -f -p "$fifo" "$thread"; fi
+      echo "vCPU $index: thread $thread on core ${cores[$index]} ($(chrt -p "$thread" | sed -n 's/.*policy: //p' | head -1))"
+    done
+}
+
+measure() {
+  : "${SP_BIN:?set SP_BIN to the directory with vm-probe}"
+  local cores=(${V0_HOST_CORES:-1 2}) stamp
+  stamp=$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$dir/reports"
+  local pids=()
+  for port in "${ports[@]}"; do
+    "$SP_BIN/vm-probe" host --socket "$dir/port$port.sock" --port "$port" --cpu "${cores[$port]}" "$@" \
+      >"$dir/reports/$stamp-port$port.json" 2> >(sed "s/^/port $port: /" >&2) &
+    pids+=($!)
+  done
+  local status=0
+  for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+  for port in "${ports[@]}"; do
+    python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(sys.argv[2], {k: r[k] for k in r if k != "histogram_us"})' \
+      "$dir/reports/$stamp-port$port.json" "port $port" || true
+  done
+  return $status
 }
 
 case ${1:-} in
@@ -128,7 +187,7 @@ case ${1:-} in
       echo "vm.sh: $dir/disk.qcow2 exists; pass --force to replace it" >&2
       exit 1
     fi
-    rm -f "$dir/vars.fd"
+    rm -f "$dir/vars.fd" "$dir/disk.qcow2"
     qemu-img create -q -f qcow2 "$dir/disk.qcow2" 64G
     start_servers
     start_vm iso
@@ -140,12 +199,18 @@ case ${1:-} in
     start_vm
     ;;
   stop)
-    if [[ -S $dir/qmp.sock ]]; then qmp '{"execute": "quit"}' >/dev/null || true; fi
+    if [[ -S $dir/qmp.sock ]] && kill -0 "$(cat "$dir/qemu.pid")" 2>/dev/null; then
+      qmp '{"execute": "system_powerdown"}' >/dev/null || true
+      for _ in $(seq 90); do kill -0 "$(cat "$dir/qemu.pid")" 2>/dev/null || break; sleep 1; done
+      if kill -0 "$(cat "$dir/qemu.pid")" 2>/dev/null; then qmp '{"execute": "quit"}' >/dev/null || true; fi
+    fi
     for port in "${ports[@]}"; do
       if [[ -f $dir/port$port.pid ]]; then kill "$(cat "$dir/port$port.pid")" 2>/dev/null || true; fi
       rm -f "$dir/port$port.pid"
     done
     ;;
+  pin) pin "${2:-}" ;;
+  measure) shift; measure "$@" ;;
   shot) qmp "{\"execute\": \"screendump\", \"arguments\": {\"filename\": \"$(realpath -m "${2:?FILE.png}")\", \"format\": \"png\"}}" ;;
   qmp) qmp "${2:?JSON}" ;;
   *) sed -n '2,20p' "$0" >&2; exit 2 ;;

@@ -1,0 +1,57 @@
+# Phase V0: the Windows plug-in VM probe
+
+Phase V0 of `plans/2026-11-06-windows-plugin-vm.html` asks one question: can a Windows
+guest answer a rack lane at 32 frames and 96 kHz inside the window that the reference
+show gives its channel racks? This harness builds that guest by hand and measures it.
+
+It is not the product VM (phase V3 builds that in `nix/`). It has two VM ports, the
+layout of the plan's section 06 for devbox, no network device and no display window.
+
+## What runs
+
+- Two `sp-ivshmem-server` processes from Superposition, one per VM port.
+- QEMU with OVMF, the Hyper-V enlightenments, one `ivshmem-doorbell` device per port at
+  PCI 00:10.0 and 00:11.0, a USB stick with the payload, COM1 to `$V0_DIR/com1.log`.
+- In the guest: the virtio-win IVSHMEM driver (upstream build 0.1-161, pinned by hash) and
+  `vm-probe guest` on each port, started at every logon (`guest/run.cmd`).
+- On the host: `vm-probe host` on each port (`vm.sh measure`).
+
+## Use
+
+Tools: `nix shell nixpkgs#qemu nixpkgs#mtools nixpkgs#dosfstools nixpkgs#unzip nixpkgs#openssl`.
+Superposition's binaries come from its `windows-vm` branch:
+
+```sh
+cargo build --release -p vm-probe -p sp-ivshmem                      # Linux
+cargo build --release -p vm-probe --target x86_64-pc-windows-gnu    # the guest probe
+export SP_BIN=$SUPERPOSITION/target/release
+export SP_PROBE_EXE=$SUPERPOSITION/target/x86_64-pc-windows-gnu/release/vm-probe.exe
+export V0_ISO=/path/to/windows.iso
+
+tools/vm-v0/vm.sh payload     # the USB stick: answer file, scripts, driver, probe
+tools/vm-v0/vm.sh install     # 20-40 minutes; watch with `vm.sh shot /tmp/s.png`
+# The install ends at the desktop; COM1 shows "first logon done".
+tools/vm-v0/vm.sh pin --fifo  # vCPUs on cores 3 4 5, RT vCPUs 1 and 2 at FIFO 95
+tools/vm-v0/vm.sh measure --frames 32 --rate 96000 --seconds 1800 --realtime
+tools/vm-v0/vm.sh stop
+```
+
+After a change to the guest scripts or the probe: `vm.sh payload`, then restart the VM.
+`guest/logon.cmd` copies the newer payload from the stick at each logon.
+
+## The V0a boot entry
+
+`devbox-v0.nix` adds a boot entry "lambda-v0" to devbox: a PREEMPT_RT build of the same
+kernel, SMT off, cores 3-5 isolated for the vCPUs, 8 GiB of 1 GiB pages. Import it from
+devbox's configuration, switch, and pick the entry at boot. The default entry does not
+change. Variant screening and the 8-hour soak run in this entry.
+
+## Limits of this harness
+
+- The answer file wipes disk 0. The VM's only disk is its own `disk.qcow2`.
+- On btrfs, `$V0_DIR` is no-copy-on-write (`chattr +C`). Without it, QEMU's `O_DIRECT`
+  writes fail btrfs checksums when the guest changes a buffer in flight.
+- UAC is off and the local account `lambda` has the password `lambda`. The guest has no
+  network device.
+- Without the V0 boot entry (PREEMPT_RT, `isolcpus`, `nohz_full`), the host cores are
+  shared with the desktop. Such numbers screen variants; they do not pass the gate.
