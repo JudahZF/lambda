@@ -90,8 +90,8 @@ shown layer is accent. At its foot: Edit, which turns on edit mode, and
 Size, which picks 8, 12 or 16 columns. In edit mode the rail adds "+ New"
 under the layers and "Layer…" over Edit.
 
-- The strip picker (a click on an empty column, or on any column in edit
-  mode) lists every channel and bus with its number, marks the current
+- The strip picker (a click on an empty column, or in edit mode on any
+  name tile) lists every channel and bus with its number, marks the current
   one, and has Clear column, Add channels… and Add bus….
 - "+ New" adds a layer at the end, with the next strips that are on no
   layer.

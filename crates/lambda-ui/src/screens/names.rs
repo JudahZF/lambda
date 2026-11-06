@@ -66,7 +66,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
             Pos2::new(left, row.top()),
             Vec2::new(STRIP_WIDTH, row.height()),
         );
-        tile_at(ui, cx, show, strip, &label, rect);
+        tile_at(ui, cx, show, strip, &label, rect, None);
         left += STRIP_WIDTH + space::S6;
     }
     let rect = Rect::from_min_size(
@@ -241,19 +241,29 @@ fn tile(
     rect: Rect,
     index: usize,
 ) {
-    tile_at(ui, cx, show, strip, label, rect);
+    tile_at(ui, cx, show, strip, label, rect, Some(index));
     if cx.view.layer_edit {
         dashed_rect(ui, rect.expand(space::S2), Token::Accent, radius::TILE);
         assign_target(ui, cx, rect, index);
     }
 }
 
-/// One strip's tile in `rect`.
-fn tile_at(ui: &Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, label: &str, rect: Rect) {
+/// One strip's tile in `rect`: in layer column `column`, or in the main
+/// section for `None`. A main bus may show in both.
+#[allow(clippy::too_many_arguments, reason = "one tile's place")]
+fn tile_at(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    strip: StripRef,
+    label: &str,
+    rect: Rect,
+    column: Option<usize>,
+) {
     let Some(view) = mixer::strip_view(show, strip) else {
         return;
     };
-    let id = Id::new(("name-tile", strip));
+    let id = Id::new(("name-tile", strip, column));
     let response = ui.interact(rect, id, Sense::click());
     let selected = cx.view.selected == Some(strip);
     let border = if response.hovered() && !selected {
@@ -292,7 +302,7 @@ fn tile_at(ui: &Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, label: &str, 
         Pos2::new(right, y + 2.0),
     );
     if meter.width() > space::S8 {
-        horizontal_meter(ui, meter, &post[..1.min(post.len())], cx.now, cx.online);
+        horizontal_meter(ui, meter, &post, cx.now, cx.online);
     }
     let name = format!("{label} {}", view.name);
     response.widget_info(|| {

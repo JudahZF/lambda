@@ -297,7 +297,8 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
     let height = ui.available_height();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let narrow = width < NARROW;
-    let id = Id::new(("strip", view.strip));
+    // The parent's ID is in it: a main bus may show on a layer as well.
+    let id = ui.id().with(("strip", view.strip));
     // Under the controls: a click on the card's free space selects the
     // strip, a double-click opens it.
     let background = ui.interact(rect, id.with("card"), Sense::click());
@@ -391,7 +392,7 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
 /// side; a bus's width.
 fn chips(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CHIP), Sense::hover());
-    let id = Id::new(("strip-chips", view.strip));
+    let id = ui.id().with(("strip-chips", view.strip));
     let channel = match view.strip {
         StripRef::Channel(channel) => show.channel(channel).ok(),
         StripRef::Bus(_) => None,
@@ -613,7 +614,7 @@ pub fn placeholder_text(kind: FxKind) -> String {
 /// narrow column.
 fn toggles(ui: &mut Ui, cx: &mut Cx<'_>, view: &StripView<'_>) {
     let width = ui.available_width();
-    let id = Id::new(("strip-toggles", view.strip));
+    let id = ui.id().with(("strip-toggles", view.strip));
     let (mute, _) = ui.allocate_exact_size(Vec2::new(width, ROW), Sense::hover());
     if toggle_at(
         ui,

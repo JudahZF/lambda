@@ -8,10 +8,10 @@ use std::num::NonZeroU8;
 use egui::{Event, Pos2, RawInput, Rect, Shape, Vec2};
 use lambda_model::{
     Aes67Receive, Aes67Send, Change, Channel, ChannelId, ChannelParam, ClockSource, CueSource,
-    DirectTap, Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, MidiAction,
-    MidiChannel, MidiMessage, MidiPattern, ObjectRef, OutputPatch, OutputSource, PacketTime,
-    ParamGroup, ParamRef, ParamSet, ParamValue, PtpDomain, SendParam, Show, SourceSide, StreamId,
-    StripRef, U7, Width,
+    DirectTap, Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, Layer, LayerId,
+    MidiAction, MidiChannel, MidiMessage, MidiPattern, ObjectRef, OutputPatch, OutputSource,
+    PacketTime, ParamGroup, ParamRef, ParamSet, ParamValue, PtpDomain, SendParam, Show, SourceSide,
+    StreamId, StripRef, U7, Width,
 };
 use lambda_protocol::{
     Aes67Telemetry, ClockReport, DspTime, EngineMessage, HostFault, HostReport, InputReport, Limit,
@@ -841,6 +841,30 @@ fn a_click_on_mute_reaches_the_engine() {
     assert!(fake.show().channels[0].mute, "the engine has Kick muted");
     let mirror = ui.app.session().mirror();
     assert!(mirror.show().is_some_and(|show| show.channels[0].mute));
+}
+
+/// A main bus on a layer shows twice, in its column and in the main
+/// section. Each copy has its own controls: a click on the layer copy's
+/// Mute mutes the bus once.
+#[test]
+fn a_main_bus_on_a_layer_has_its_own_controls() {
+    let mut show = demo_show();
+    show.layers.layers = vec![Layer {
+        id: LayerId(Uuid::from_u128(0xA)),
+        columns: vec![Some(StripRef::Bus(MAIN))],
+    }];
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    let painted = ui.frames(4);
+    let mute = painted
+        .iter()
+        .filter(|line| line.text == "Mute")
+        .min_by(|a, b| a.rect.left().total_cmp(&b.rect.left()))
+        .map(|line| line.rect.center())
+        .expect("the layer column shows Mute");
+    ui.click(mute);
+    ui.frames(2);
+    assert!(fake.show().buses[0].mute, "the engine has Main muted");
 }
 
 /// A rejected transaction shows its reasons on the banner and marks the
