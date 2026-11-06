@@ -28,12 +28,12 @@ use lambda_protocol::{
     Capabilities, Chunk, ClientHello, ClientMessage, ClientToken, ClockIdentity, ClockReport,
     Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure,
     FoundStream, FxReduction, FxSupport, HostFault, HostReport, InputReport, Limit, MeterFrame,
-    NotReady, PROTOCOL_VERSION, PeerRequest, PeerStatus, PluginParam, PluginRequest, ProtectSide,
-    ProtocolVersion, PtpState, RackFault, RackReport, RackState, Reason, RedundancyReport,
-    RedundancyState, RefClock, Refusal, RefusalReason, Rejected, Request, RequestId, Response,
-    Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StreamCounters,
-    StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed, Telemetry,
-    Transaction, TunnelCounters,
+    NoRuntime, NotReady, PROTOCOL_VERSION, PeerRequest, PeerStatus, PluginParam, PluginRequest,
+    ProtectSide, ProtocolVersion, PtpState, RackFault, RackReport, RackState, Reason,
+    RedundancyReport, RedundancyState, RefClock, Refusal, RefusalReason, Rejected, Request,
+    RequestId, Response, Revision, RunId, RuntimeKind, SceneRequest, ShowEntry, ShowRequest,
+    StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe,
+    Subscribed, Telemetry, Transaction, TunnelCounters,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
@@ -495,6 +495,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 0,
                     replacements: 0,
                     latency: 12,
+                    runtime: RuntimeKind::Linux,
                 },
                 RackReport {
                     fx: vec![PLUGIN, COMP],
@@ -504,6 +505,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 3,
                     replacements: 2,
                     latency: 0,
+                    runtime: RuntimeKind::Vm,
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -513,6 +515,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 1,
                     replacements: 0,
                     latency: 4_096,
+                    runtime: RuntimeKind::None(NoRuntime::NotInstalled),
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -522,6 +525,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 1,
                     replacements: 1,
                     latency: 0,
+                    runtime: RuntimeKind::None(NoRuntime::DeadPort),
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -531,6 +535,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 0,
                     replacements: 0,
                     latency: 0,
+                    runtime: RuntimeKind::None(NoRuntime::NotAdmitted),
                 },
             ],
             redundancy: Some(RedundancyReport {
@@ -553,6 +558,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 (Limit::RackWindow, 137_500, 37_500),
                 (Limit::PluginWorkers, 17, 16),
                 (Limit::PluginCores, 1, 0),
+                (Limit::VmPorts, 5, 4),
             ]
             .map(|(limit, needed, available)| Reason {
                 limit,

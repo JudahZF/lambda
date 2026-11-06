@@ -388,6 +388,9 @@ pub fn reason_text(reason: &Reason) -> String {
             format!("Plug-in workers: needs {needed}, the engine allows {available}")
         }
         Limit::PluginCores => "Plug-in cores: no core is set for plug-in workers".to_owned(),
+        Limit::VmPorts => {
+            format!("Plug-in VM: needs {needed} VM racks, the VM has {available} ports")
+        }
     }
 }
 

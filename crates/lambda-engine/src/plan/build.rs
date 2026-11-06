@@ -13,7 +13,7 @@ use lambda_model::{BusSend, DirectTap, FxId, FxInstance, ParamRef, ParamValue, S
 use lambda_protocol::RackReport;
 
 use crate::exec::{Program, Task};
-use crate::rack::{RackHost, RackSpec};
+use crate::rack::{RackHost, RackSpec, RuntimeKind};
 
 use super::layout::{Job, OutputPlan, OutputSignal, Target, side_index};
 use super::rack::{Rack, RackStats};
@@ -120,8 +120,9 @@ impl Carry {
     /// Pairs every strip by ID and width, every FX instance by ID, kind and
     /// width, every bus source by (sending strip, bus), every output by
     /// (origin including direct tap, first channel), the cue delays by
-    /// strip, and every rack by strip, width and plug-in IDs. Delays pair
-    /// only when their stages match.
+    /// strip, and every rack by strip, width, plug-in IDs and runtime (kind,
+    /// with the none reason, and epoch). Delays pair only when their stages
+    /// match.
     fn new(old: &Plan, new: &Layout, rate: SampleRate) -> Self {
         let before = &old.layout;
         let by_strip: HashMap<_, _> = (before.strips.iter().enumerate())
@@ -136,7 +137,10 @@ impl Carry {
         let by_rack: HashMap<_, _> = (before.racks.iter().enumerate())
             .map(|(i, rack)| {
                 let strip = &before.strips[rack.strip];
-                ((strip.strip, strip.width, rack.ids.as_slice()), i)
+                (
+                    (strip.strip, strip.width, rack.ids.as_slice(), rack.runtime),
+                    i,
+                )
             })
             .collect();
         let by_output: HashMap<_, _> = before
@@ -190,7 +194,8 @@ impl Carry {
             racks: (new.racks.iter().enumerate())
                 .filter_map(|(n, rack)| {
                     let strip = &new.strips[rack.strip];
-                    let o = *by_rack.get(&(strip.strip, strip.width, rack.ids.as_slice()))?;
+                    let key = (strip.strip, strip.width, rack.ids.as_slice(), rack.runtime);
+                    let o = *by_rack.get(&key)?;
                     Some((o, n, before.racks[o].reserve == rack.reserve))
                 })
                 .collect(),
@@ -220,12 +225,12 @@ impl Plan {
     /// it: an FX instance carries over if its ID, kind and width are
     /// unchanged (also after `MoveFx`); strip state carries over by strip
     /// ID; send and compensation state by (sending strip, bus); a rack by
-    /// strip, width and plug-in IDs. With a `previous` plan, a new strip or
-    /// send fades in from off.
+    /// strip, width, plug-in IDs and runtime (kind and epoch). With a
+    /// `previous` plan, a new strip or send fades in from off.
     ///
     /// `racks` opens the lane of each new rack ([`RackHost::open`]); a
-    /// carried rack keeps its lane. Without it, a new rack has no lane and
-    /// plays its fallback.
+    /// carried rack keeps its lane. Without it, and for a rack with no
+    /// runtime, a new rack has no lane and plays its fallback.
     pub fn build(
         id: PlanId,
         layout: Layout,
@@ -375,6 +380,7 @@ impl Plan {
                     fallbacks: counts.fallbacks,
                     replacements: counts.replacements,
                     latency: counts.latency,
+                    runtime: rack.runtime.kind,
                 }
             })
             .collect()
@@ -809,7 +815,7 @@ struct Racks {
 impl Racks {
     /// Makes every rack of `layout`. A carried rack shares the counters of
     /// `previous` and gets its lane at install; `host` opens a lane for each
-    /// new rack.
+    /// new rack that has a runtime.
     fn build(
         layout: &Layout,
         show: &Show,
@@ -828,8 +834,9 @@ impl Racks {
         let cells = (layout.racks.iter().enumerate())
             .map(|(n, plan)| {
                 let width = layout.strips[plan.strip].width;
+                let runs = !matches!(plan.runtime.kind, RuntimeKind::None(_));
                 let lane = match &mut host {
-                    Some(host) if carried(n).is_none() => Some(
+                    Some(host) if runs && carried(n).is_none() => Some(
                         host.open(&RackSpec {
                             strip: layout.strips[plan.strip].strip,
                             width,
@@ -839,6 +846,7 @@ impl Racks {
                             plugins: (plan.ids.iter())
                                 .filter_map(|fx| show.fx(*fx).ok().cloned())
                                 .collect(),
+                            runtime: plan.runtime,
                         }),
                     ),
                     _ => None,

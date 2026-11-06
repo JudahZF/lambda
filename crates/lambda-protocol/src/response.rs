@@ -86,6 +86,10 @@ pub enum Limit {
     /// plug-in workers. Needed 1, available 0.
     #[n(12)]
     PluginCores,
+    /// VM ports: the show has more racks in the Windows plug-in VM than
+    /// the VM has live ports (configured, less the dead ones).
+    #[n(13)]
+    VmPorts,
 }
 
 /// One reason for a rejection. CDDL `reason`.

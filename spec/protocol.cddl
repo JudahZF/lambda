@@ -211,10 +211,11 @@ accepted = {
 ; the block size, available 0. rack-window: ns, needed (segments - 1) x hop
 ; margin + floor. plugin-workers: worker processes (segments) against the cap.
 ; plugin-cores: racks with no plug-in core set; needed 1, available 0.
+; vm-ports: racks in the Windows plug-in VM against its live ports.
 limit = &( dsp-budget: 0, io-channels: 1, inserts: 2, bus-inputs: 3,
            rate: 4, aes67: 5, racks: 6, rack-plugins: 7, rack-block: 8,
            plugin-platform: 9, rack-window: 10, plugin-workers: 11,
-           plugin-cores: 12 )
+           plugin-cores: 12, vm-ports: 13 )
 
 reason = {
   0 => limit,
@@ -336,7 +337,18 @@ rack-report = {
   4 => u64,                                   ; fallbacks after it played the plug-ins
   5 => u64,                                   ; replacements: new workers after a fault
   6 => u32,                                   ; latency the plug-ins report, frames
+  7 => rack-runtime,
 }
+
+; Where the host runs a rack. A rack with no runtime plays its fallback; it
+; is never an admission refusal.
+rack-runtime = [0]                            ; Linux: native and Wine workers
+             / [1]                            ; Vm: the Windows plug-in VM
+             / [2, no-runtime]                ; None
+
+; not-admitted: the host did not promote the rack because of a limit.
+; dead-port: the rack's VM port is dead and no free port is left.
+no-runtime = &( not-installed: 0, dead-port: 1, vm-update: 2, not-admitted: 3 )
 
 ; The role of an engine in a protected group of Tunnel flows (architecture
 ; section 8.8). Only an engine in control accepts edits.

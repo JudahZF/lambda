@@ -215,9 +215,38 @@ code.
   `RackHost::open`, and receives plug-in values (`set_value`, also each
   ramp step), states (`set_state`) and state saves (`save_state`) on the
   control thread. Values are not per-block events. A rack carries over a
-  recompile (same strip, width and plug-in IDs) with its lane and counters;
-  the lane gets the new plan's window (`RackLane::set_window`, at plan
-  install). A dropped lane ends the rack.
+  recompile (same strip, width, plug-in IDs and runtime kind and epoch)
+  with its lane and counters; the lane gets the new plan's window
+  (`RackLane::set_window`, at plan install). A change of runtime kind or
+  epoch ends the rack and opens a new lane; the old lane retires with the
+  old plan. A dropped lane ends the rack.
+- **Runtime.** When the compiler groups a rack, it asks the host where the
+  rack runs: `RackHost::runtime` with the rack's `RackKey` (strip and
+  plug-in IDs in signal order) and its plug-in references. It asks for
+  every compiled show, also for a candidate that admission then refuses.
+  The answer, `RackRuntime { kind, epoch }`, is in `RackPlan::runtime` and
+  in `RackSpec::runtime`. The kind is `Linux` (native and Wine segments),
+  `Vm` (one worker in the Windows plug-in VM) or `None` with a reason
+  (`NoRuntime`: not installed, dead port, VM restart needed for an update,
+  not admitted). The epoch is the host's: it increments it when a rack
+  needs a new lane with the same kind (a VM port move, a new VM
+  generation). The defaults of `RackHost::runtime` (Linux, epoch 0) and
+  `RackHost::live_vm_ports` (0) give a host without a VM the behaviour
+  before runtimes. Where each rack runs, and which runtimes are sticky, is
+  host policy (section 8.9).
+- **Runtime none.** A rack with no runtime gets no lane and plays its
+  fallback. It skips the platform, window, worker and core checks, so it
+  never refuses a show; it still counts for the worker ABI limits (rack
+  count, plug-ins per rack, block size), which are the same for every
+  runtime. The report gives the reason.
+- **Host-started recompile.** `EngineControl::recompile_racks` recompiles
+  the running show, so that new runtimes apply (a catalogue change, a dead
+  port, a port move, a new VM generation). It does not change the show or
+  the revision. It returns the admission result; on a refusal the running
+  plan stays. The engine does not know which runtimes add load: a host
+  that needs a recompile that cannot be refused answers only runtimes that
+  add no load (a new epoch, a change to none) and keeps promotions (none
+  to Linux or VM) for a later recompile.
 - **Window.** `RackSpec::window` is the rack's least worker window, from
   admission: one block period less the schedule bound up to the end of the
   rack's layer, at the admitted worker count (`RackPlan::window`). A
@@ -244,25 +273,30 @@ code.
   When every plug-in of a rack is bypassed, the rack plays the delayed dry
   signal and keeps running.
 - **Report.** The engine counts misses, worker faults, fallbacks and
-  replacements per rack, with the reported latency and the state
-  (`EngineControl::racks`, `HostReport::racks`).
+  replacements per rack, with the reported latency, the state and the
+  runtime kind with its none reason (`EngineControl::racks`,
+  `HostReport::racks`).
 - **Admission.** `RackRules` holds what the host qualified. After the DSP
   budget, admission refuses (with the plug-ins as objects): a block over
   256 frames (`RackBlock`), more than 64 racks (`Racks`), more than 8
   plug-ins in a rack (`RackPlugins`), a platform that is not qualified at
   the block size (`PluginPlatform`; a mixed rack also needs a mixed-rack
-  entry, `RackRules::mixed`, whose floor replaces the platform floors), a
-  window below (segments − 1) × hop margin + the measured floor
-  (`RackWindow`), more
-  worker processes than the cap (`PluginWorkers`; one per segment, a run of
-  one platform), and racks with no plug-in core set (`PluginCores`). The
-  window is one block period less the schedule bound up to the end of the
-  rack's layer, at the admitted worker count. The hop margin is an eighth
-  of a block, at least 100 µs. Plug-in CPU is not costed in v1; a rack's
-  insert costs two sources (its delays).
+  entry, `RackRules::mixed`, whose floor replaces the platform floors; a
+  VM rack needs a windows-vm entry, `RackRules::vm`), a window below
+  (segments − 1) × hop margin + the measured floor (`RackWindow`; a VM
+  rack has one segment), more Linux worker processes than the cap
+  (`PluginWorkers`; one per segment, a run of one platform), more VM racks
+  than live VM ports (`VmPorts`; `RackHost::live_vm_ports`, the configured
+  ports less the dead ones), and Linux racks with no plug-in core set
+  (`PluginCores`). VM racks need no plug-in core and are not Linux worker
+  processes. The window is one block period less the schedule bound up to
+  the end of the rack's layer, at the admitted worker count. The hop
+  margin is an eighth of a block, at least 100 µs. Plug-in CPU is not
+  costed in v1; a rack's insert costs two sources (its delays).
 - **Tests.** `rack::fake::FakeRacks` is an in-process host whose workers
   run inside the wake, so offline renders with racks are deterministic for
-  any worker count. It can crash, hang and change its latency.
+  any worker count. It can crash, hang and change its latency, and it sets
+  the runtime of a rack and the live VM ports.
 
 ## 6. Identity and persistence
 
