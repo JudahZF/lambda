@@ -388,7 +388,12 @@ Verified by tests on Linux (x86_64):
   --rack native:ZamComp` at 96 kHz and 32 frames on a private real-time
   dummy JACK server, 2 minutes: 96 frames handoff to handoff (1.000 ms) for
   all 120 impulses in both runs. One run had 2 rack misses (both replaced)
-  and 1 underrun; the other had none. The 8-hour P2 gate is still to run.
+  and 1 underrun; the other had none. The first 8-hour P2 gate (target
+  ≤ 2 ms, plan D7) failed on devbox: 1.000 ms for all 28 762 impulses, but
+  3 rack misses and 64 underruns. Wake-ups up to 147 µs on the cores with
+  the GPU, network and USB interrupts, and JACK threads on the plug-in core
+  (fixed: the host keeps every thread off the plug-in cores). The gate is
+  still to pass.
 - MIDI from an ALSA virtual port, including reconnect, and OSC over UDP.
 - All 128 Tunnel inputs and outputs in a simulated system at 96 kHz, at
   the declared latency, with receive counters in telemetry.
