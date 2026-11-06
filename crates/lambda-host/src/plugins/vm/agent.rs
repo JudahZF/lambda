@@ -213,3 +213,11 @@ impl AgentLink {
         .map_err(|error| format!("agent: {error}"))
     }
 }
+
+impl Drop for AgentLink {
+    /// Closes the socket, so the reader thread ends and QEMU, which takes one connection at
+    /// a time on the agent's port, accepts the next one.
+    fn drop(&mut self) {
+        let _ = self.writer.shutdown(std::net::Shutdown::Both);
+    }
+}

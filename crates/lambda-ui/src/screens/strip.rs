@@ -15,6 +15,7 @@ use lambda_model::{
 use crate::app::{Cx, Screen};
 use crate::meters::{Peak, fraction};
 use crate::scale::{Scale, fader_label};
+use crate::screens::plugin;
 use crate::theme::widgets::{
     drag_position, focus_outline, galley, horizontal_meter, keep_drag, paint_text, slider, toggle,
     vertical_meter,
@@ -327,9 +328,10 @@ fn input_meter(ui: &mut Ui, cx: &Cx<'_>, input: &[Peak]) {
 }
 
 /// The filled insert positions, at most four rows. A row shows the FX
-/// kind, `BYP` when bypassed and the gain reduction; a placeholder shows
-/// faint with `Not running`, as in the editor. Click opens the strip
-/// editor at that position.
+/// kind, `BYP` when bypassed, the gain reduction, and the runtime badge of
+/// a plug-in that does not run on Linux, with the reason on hover; a
+/// placeholder shows faint with `Not running`, as in the editor. Click
+/// opens the strip editor at that position.
 fn insert_summary(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
     let filled: Vec<(u8, FxId)> = (0u8..)
         .zip(view.inserts)
@@ -345,6 +347,9 @@ fn insert_summary(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_
     for row in 0..INSERT_ROWS {
         let (rect, response) = ui.allocate_exact_size(Vec2::new(width, LINE), Sense::click());
         let entry = filled.get(row).filter(|_| row < shown);
+        let runtime = entry
+            .and_then(|(_, fx)| cx.mirror.rack(*fx))
+            .map(|rack| rack.runtime);
         if response.hovered() {
             ui.painter()
                 .rect_filled(rect, 0.0, Token::HoverFill.color());
@@ -366,7 +371,9 @@ fn insert_summary(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_
                     } else if reduction >= 0.5 {
                         Some((format!("-{reduction:.0}"), Token::Dim))
                     } else {
-                        None
+                        runtime
+                            .and_then(plugin::runtime_badge)
+                            .map(|(badge, token)| (badge.to_owned(), token))
                     };
                     let token = if instance.bypass {
                         Token::Dim
@@ -409,9 +416,10 @@ fn insert_summary(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_
         let placeholder = entry
             .and_then(|(_, fx)| show.fx(*fx).ok())
             .filter(|instance| !cx.mirror.runs_fx(instance.kind));
-        let response = match placeholder {
-            Some(instance) => response.on_hover_text(placeholder_text(instance.kind)),
-            None => response,
+        let response = match (placeholder, runtime) {
+            (Some(instance), _) => response.on_hover_text(placeholder_text(instance.kind)),
+            (None, Some(runtime)) => response.on_hover_text(plugin::runtime_text(runtime)),
+            (None, None) => response,
         };
         if response.clicked() {
             cx.view.select(view.strip);

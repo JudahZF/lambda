@@ -14,8 +14,9 @@ use lambda_model::{
 };
 use lambda_protocol::{
     Aes67Telemetry, ClockReport, DspTime, EngineMessage, HostFault, HostReport, InputReport, Limit,
-    MeterFrame, NotReady, ProtectSide, PtpState, Reason, RedundancyReport, RedundancyState,
-    Request, StreamCounters, StripMeters, Telemetry, TunnelCounters,
+    MeterFrame, NoRuntime, NotReady, ProtectSide, PtpState, RackReport, RackState, Reason,
+    RedundancyReport, RedundancyState, Request, RuntimeKind, StreamCounters, StripMeters,
+    Telemetry, TunnelCounters, VmReport, VmRequest, VmState,
 };
 use lambda_ui::edits::{MIDI_FLOOR_DB, NewBus, NewChannels, create_fx};
 use lambda_ui::fake::cost;
@@ -565,6 +566,7 @@ fn the_host_report_shows_as_notices() {
         aes67: None,
         racks: Vec::new(),
         redundancy: None,
+        vm: None,
     });
     let painted = ui.frames(2);
     assert!(ui.app.shows_local_report());
@@ -604,6 +606,7 @@ fn a_start_fault_says_once_what_did_not_start() {
         aes67: None,
         racks: Vec::new(),
         redundancy: None,
+        vm: None,
     };
     let notices = lambda_ui::screens::notice::report_notices(&report, 0.0, None, true);
     assert_eq!(
@@ -633,6 +636,7 @@ fn redundancy(
             side,
             peer,
         }),
+        vm: None,
     }
 }
 
@@ -1395,4 +1399,72 @@ fn the_plugin_page_shows_the_parameters_and_sets_values() {
         1.0_f32.to_bits(),
         "Command-click sets the default"
     );
+}
+
+/// A plug-in insert whose rack does not run on Linux shows its runtime: a
+/// badge on the mixer and in the editor, and the reason on the plug-in
+/// page. Setup shows the VM and its ports; Restart goes at once, Reset
+/// needs a second click because it deletes C:. A host without a VM shows
+/// no VM section.
+#[test]
+fn the_runtime_badge_and_the_vm_section_follow_the_host_report() {
+    let mut show = demo_show();
+    let (plugin, _) = lambda_ui::fake::fake_plugins().remove(0);
+    let fx = lambda_model::FxInstance::plugin(
+        lambda_model::FxId::generate(),
+        lambda_model::Width::Mono,
+        plugin,
+    );
+    let id = fx.id;
+    show.channels[1].inserts[1] = Some(id);
+    show.fx.push(fx);
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    assert!(!contains(&ui.open(Screen::Setup), "Windows VM"));
+
+    fake.send_host(HostReport {
+        clock: ClockReport::Running,
+        fault: None,
+        unadmitted: Vec::new(),
+        midi: InputReport::Off,
+        osc: InputReport::Off,
+        aes67: None,
+        racks: vec![RackReport {
+            fx: vec![id],
+            state: RackState::Starting,
+            misses: 0,
+            faults: 0,
+            fallbacks: 0,
+            replacements: 0,
+            latency: 0,
+            runtime: RuntimeKind::None(NoRuntime::DeadPort),
+        }],
+        redundancy: None,
+        vm: Some(VmReport {
+            state: VmState::Ready,
+            ports: 2,
+            dead_ports: vec![1],
+            update_needed: true,
+            installing: false,
+        }),
+    });
+    assert!(contains(&ui.open(Screen::Mixer), "No runtime"));
+    ui.app.view_mut().select(StripRef::Channel(VOX));
+    ui.app.view_mut().insert = Some(1);
+    let strip = ui.open(Screen::Strip);
+    assert!(contains(&strip, "No runtime"));
+    assert!(contains(&strip, "Does not run: its VM port is dead"));
+
+    let setup = ui.open(Screen::Setup);
+    for text in ["Windows VM", "Ready", "1 of 2 live", "Update needed"] {
+        assert!(contains(&setup, text), "Setup lacks {text:?}");
+    }
+    ui.click_text("Restart VM");
+    assert_eq!(fake.vm_requests(), [VmRequest::Restart]);
+    let painted = ui.click_text("Reset VM");
+    assert_eq!(fake.vm_requests(), [VmRequest::Restart], "one click resets");
+    assert!(contains(&painted, "licences on C: are deleted"));
+    ui.click_text("Confirm reset");
+    assert_eq!(fake.vm_requests(), [VmRequest::Restart, VmRequest::Reset]);
 }

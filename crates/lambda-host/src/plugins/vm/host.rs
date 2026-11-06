@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lambda_protocol::{VmReport, VmState};
 use sp_protocol::control::ControlTarget;
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal};
 use sp_supervisor::{PluginCatalog, WorkerControlSession};
@@ -19,6 +20,9 @@ use super::{AgentLink, VmPort};
 pub(crate) const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often the host tries to reach an agent that is not connected.
 const CONNECT_INTERVAL: Duration = Duration::from_secs(1);
+/// A VM that QEMU does not run for this long has failed: systemd starts the unit again after
+/// 2 s (`RestartSec`), and QEMU opens its sockets within a second of that.
+const FAILED_AFTER: Duration = Duration::from_secs(15);
 
 /// The VM's place on the host, from the engine unit's environment (`nix/vm-module.nix`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +94,10 @@ pub(crate) struct VmHost {
     image: Option<String>,
     heartbeat: Option<Instant>,
     next_connect: Option<Instant>,
+    /// True if QEMU accepted the last connection to the agent's socket.
+    qemu: bool,
+    /// Since when QEMU refuses connections. `None` while it accepts, and before the first try.
+    off_since: Option<Instant>,
     ports: BTreeMap<u32, VmPort>,
     owners: BTreeMap<u32, RackId>,
     dead: BTreeSet<u32>,
@@ -109,6 +117,8 @@ impl VmHost {
             image: None,
             heartbeat: None,
             next_connect: None,
+            qemu: false,
+            off_since: None,
             ports: BTreeMap::new(),
             owners: BTreeMap::new(),
             dead: BTreeSet::new(),
@@ -120,12 +130,6 @@ impl VmHost {
         &self.entries
     }
 
-    /// The configured ports less the dead ones (plan section 08, `VmPorts`).
-    pub(crate) fn live_ports(&self) -> usize {
-        let dead = u32::try_from(self.dead.len()).unwrap_or(u32::MAX);
-        usize::try_from(self.config.ports.saturating_sub(dead)).unwrap_or(0)
-    }
-
     /// True if the agent runs a D: image of another Lambda release: the VM needs a restart.
     pub(crate) fn update_needed(&self) -> bool {
         matches!((&self.image, &self.config.image_id), (Some(running), Some(wanted)) if running != wanted)
@@ -133,11 +137,35 @@ impl VmHost {
 
     /// True if VM racks can run: the agent answers, with this release's image.
     pub(crate) fn ready(&self, now: Instant) -> bool {
-        self.agent.is_some()
-            && !self.update_needed()
-            && self
-                .heartbeat
-                .is_some_and(|beat| now.duration_since(beat) < HEARTBEAT_TIMEOUT)
+        !self.update_needed() && self.state(now) == VmState::Ready
+    }
+
+    /// The VM's state. The host cannot ask systemd, so a VM that QEMU does not run is off
+    /// for [`FAILED_AFTER`], then failed.
+    fn state(&self, now: Instant) -> VmState {
+        let beating = self
+            .heartbeat
+            .is_some_and(|beat| now.duration_since(beat) < HEARTBEAT_TIMEOUT);
+        match (&self.agent, self.off_since) {
+            (Some(_), _) if beating => VmState::Ready,
+            (Some(_), _) => VmState::Starting,
+            (None, _) if self.qemu => VmState::Starting,
+            (None, Some(since)) if now.duration_since(since) >= FAILED_AFTER => VmState::Failed,
+            (None, _) => VmState::Off,
+        }
+    }
+
+    /// The VM for the host report. `installing` comes from the supervisor.
+    pub(crate) fn report(&self, now: Instant, installing: bool) -> VmReport {
+        VmReport {
+            state: self.state(now),
+            ports: u16::try_from(self.config.ports).unwrap_or(u16::MAX),
+            dead_ports: (self.dead.iter())
+                .filter_map(|port| u16::try_from(*port).ok())
+                .collect(),
+            update_needed: self.update_needed(),
+            installing,
+        }
     }
 
     /// Reaches the agent when it is not connected (once a second), then reads its events.
@@ -177,7 +205,14 @@ impl VmHost {
     /// Connects to the agent, checks its image and scans the guest. `Some(changed)` on a
     /// connection, with whether the catalogue changed.
     fn connect(&mut self, now: Instant) -> Option<bool> {
-        let mut agent = AgentLink::connect(&self.config.run.join("agent.sock")).ok()?;
+        let agent = AgentLink::connect(&self.config.run.join("agent.sock"));
+        self.qemu = agent.is_ok();
+        if self.qemu {
+            self.off_since = None;
+        } else {
+            self.off_since.get_or_insert(now);
+        }
+        let mut agent = agent.ok()?;
         let (image, _) = agent.hello().ok()?;
         self.image = Some(image);
         self.heartbeat = Some(now);
@@ -299,5 +334,45 @@ impl VmHost {
         {
             self.dead.insert(port);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    /// The host cannot ask systemd: a VM that QEMU does not run is off, then failed after
+    /// [`FAILED_AFTER`]; a VM whose QEMU accepts the agent's socket is starting.
+    #[test]
+    fn the_vm_state_follows_qemu_and_time() {
+        let run = std::env::temp_dir().join(format!("lambda-vm-state-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&run).unwrap();
+        let config = VmConfig {
+            run: run.clone(),
+            ports: 2,
+            windows_vcpus: 1,
+            image_id: None,
+        };
+        let mut vm = VmHost::new(config, &run).unwrap();
+        let start = Instant::now();
+        assert_eq!(vm.report(start, false).state, VmState::Off);
+        vm.service(start);
+        assert_eq!(vm.report(start, false).state, VmState::Off);
+        let later = start + FAILED_AFTER;
+        vm.service(later);
+        let report = vm.report(later, true);
+        assert_eq!(report.state, VmState::Failed);
+        assert_eq!((report.ports, report.installing), (2, true));
+
+        // QEMU accepts and closes at once: the agent does not answer yet.
+        let listener = UnixListener::bind(run.join("agent.sock")).unwrap();
+        let qemu = std::thread::spawn(move || drop(listener.accept()));
+        let again = later + CONNECT_INTERVAL;
+        vm.service(again);
+        qemu.join().unwrap();
+        assert_eq!(vm.report(again, false).state, VmState::Starting);
+        std::fs::remove_dir_all(run).unwrap();
     }
 }

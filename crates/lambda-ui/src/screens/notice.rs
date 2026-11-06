@@ -434,6 +434,8 @@ impl NoticeText {
                     Failure::NotProtected => "This engine has no redundancy role.",
                     Failure::NotSwitched => "The Tunnel master has not switched the group.",
                     Failure::NoMaster => "The engine could not reach the Tunnel master.",
+                    Failure::NoVm => "This engine has no Windows plug-in VM.",
+                    Failure::VmControl => "The engine could not reach the Windows plug-in VM.",
                 }
                 .to_owned(),
             ),

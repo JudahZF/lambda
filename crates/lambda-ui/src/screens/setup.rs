@@ -1,5 +1,6 @@
-//! Setup: engine status and capabilities, the running show and the show
-//! library, the clock source, the MIDI map and the OSC settings.
+//! Setup: engine status and capabilities, the Windows plug-in VM, the
+//! running show and the show library, the clock source, the MIDI map and
+//! the OSC settings.
 //!
 //! The show name, the clock source, the MIDI map and OSC are part of the
 //! show, so each change is a transaction. A new clock source, or a new PTP
@@ -7,7 +8,10 @@
 //! confirmation. With the AES67 clock, the clock source shows the PTP
 //! state, the grandmaster and the offset from it. The show library uses show
 //! requests: list, save and load. MIDI learn binds the next MIDI message
-//! that the engine's inputs receive; the host report says if they run.
+//! that the engine's inputs receive; the host report says if they run. The
+//! VM shows on a host that has one: its state, its live ports, a needed
+//! update and a running installer, with Restart and Reset. Reset deletes
+//! the plug-ins and licences on C:, so it needs a second click.
 
 use std::num::NonZeroU16;
 
@@ -17,8 +21,8 @@ use lambda_model::{
     ParamRef, PtpDomain, Show, ShowId, Strip, StripRef,
 };
 use lambda_protocol::{
-    BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, InputReport, RequestId, Response,
-    ShowEntry, ShowRequest,
+    BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, InputReport, Request, RequestId,
+    Response, ShowEntry, ShowRequest, VmRequest, VmState,
 };
 
 use crate::app::{Armed, Command, Cx};
@@ -138,6 +142,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                 ui.vertical(|ui| {
                     ui.set_width(COLUMN);
                     engine(ui, cx, show);
+                    vm(ui, cx);
                 });
                 ui.vertical(|ui| {
                     ui.set_width(COLUMN);
@@ -280,6 +285,82 @@ fn engine(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
             Token::Text,
         );
     }
+}
+
+/// The Windows plug-in VM, on a host that has one: its state, its live
+/// ports, a needed update and a running installer, then Restart and Reset.
+fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let Some(report) = cx.mirror.vm() else {
+        return;
+    };
+    section(ui, "Windows VM");
+    let (state, token) = match report.state {
+        VmState::Off => ("Off, starting again", Token::Warn),
+        VmState::Starting => ("Starting", Token::Warn),
+        VmState::Ready => ("Ready", Token::Text),
+        VmState::Failed => ("Failed: restart it", Token::Fault),
+    };
+    status(ui, "State", state, token);
+    let live = usize::from(report.ports).saturating_sub(report.dead_ports.len());
+    let token = if report.dead_ports.is_empty() {
+        Token::Text
+    } else {
+        Token::Warn
+    };
+    status(
+        ui,
+        "Ports",
+        &format!("{live} of {} live", report.ports),
+        token,
+    );
+    if report.update_needed {
+        note(
+            ui,
+            "Update needed: restart the VM to run its plug-ins again.",
+            Token::Warn,
+        );
+    }
+    if report.installing {
+        note(
+            ui,
+            "Installing: VM plug-ins pass dry audio until the installer ends.",
+            Token::Warn,
+        );
+    }
+    let resetting = cx.view.armed == Some(Armed::ResetVm);
+    if resetting {
+        note(
+            ui,
+            "Reset the VM? Its plug-ins and licences on C: are deleted. Licences on the iLok \
+             key stay.",
+            Token::Warn,
+        );
+    }
+    let mut request = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        if action(ui, "Restart VM", cx.online, false).clicked() {
+            request = Some(VmRequest::Restart);
+        }
+        if two_step(
+            ui,
+            &mut cx.view.armed,
+            Armed::ResetVm,
+            "Reset VM",
+            "Confirm reset",
+            cx.online,
+        ) {
+            request = Some(VmRequest::Reset);
+        }
+    });
+    if let Some(request) = request {
+        cx.commands.push(Command::Request(Request::Vm(request)));
+    }
+    note(
+        ui,
+        "VM plug-ins pass dry audio while the VM restarts.",
+        Token::Dim,
+    );
 }
 
 /// DSP time per block and per worker, deadline misses, underruns and the

@@ -34,7 +34,7 @@ pub use hello::{
 };
 pub use host::{
     ClockReport, HostFault, HostReport, InputReport, NotReady, ProtectSide, RedundancyReport,
-    RedundancyState,
+    RedundancyState, VmReport, VmState,
 };
 pub use message::{ClientMessage, EngineMessage};
 pub use plugin::{
@@ -42,7 +42,7 @@ pub use plugin::{
 };
 pub use request::{
     Chunk, MAX_CHUNK, MAX_SHOW_BYTES, PeerRequest, PeerStatus, Request, RequestId, SceneRequest,
-    ShowRequest, StateMode, Subscribe, Transaction,
+    ShowRequest, StateMode, Subscribe, Transaction, VmRequest,
 };
 pub use response::{
     Accepted, Failure, Limit, Reason, Rejected, Response, Revision, ShowEntry, Subscribed,

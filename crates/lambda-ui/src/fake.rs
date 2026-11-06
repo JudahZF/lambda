@@ -41,7 +41,7 @@ use lambda_protocol::{
     MeterFrame, PROTOCOL_VERSION, PluginParam, PluginRequest, PtpState, Reason, RefClock, Refusal,
     RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
     ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport, StreamState, Subscribe,
-    Subscribed, Transaction,
+    Subscribed, Transaction, VmRequest,
 };
 use uuid::Uuid;
 
@@ -87,6 +87,7 @@ struct FakeEngine {
     ptp: PtpState,
     found: Vec<FoundStream>,
     hand_overs: usize,
+    vm_requests: Vec<VmRequest>,
 }
 
 impl FakeLink {
@@ -115,6 +116,7 @@ impl FakeLink {
                 aes67: None,
                 racks: Vec::new(),
                 redundancy: None,
+                vm: None,
             },
             fx: FxKind::ALL.to_vec(),
             local: false,
@@ -122,12 +124,18 @@ impl FakeLink {
             ptp: PtpState::Following,
             found: found_streams(),
             hand_overs: 0,
+            vm_requests: Vec::new(),
         })))
     }
 
     /// The `HandOver` requests that the fake answered.
     pub fn hand_overs(&self) -> usize {
         self.0.borrow().hand_overs
+    }
+
+    /// The VM requests that the fake answered, in order.
+    pub fn vm_requests(&self) -> Vec<VmRequest> {
+        self.0.borrow().vm_requests.clone()
     }
 
     /// The running show.
@@ -421,6 +429,11 @@ impl FakeEngine {
                 Response::Done
             }
             Request::Peer(_) => Response::Failed(Failure::NotProtected),
+            Request::Vm(request) if self.host.vm.is_some() => {
+                self.vm_requests.push(request);
+                Response::Done
+            }
+            Request::Vm(_) => Response::Failed(Failure::NoVm),
         };
         // The response goes before the deltas that the request committed.
         self.outbox

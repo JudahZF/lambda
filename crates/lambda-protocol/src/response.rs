@@ -198,6 +198,13 @@ pub enum Failure {
     /// The engine could not send the request to the Tunnel master.
     #[n(8)]
     NoMaster,
+    /// The host has no Windows plug-in VM.
+    #[n(9)]
+    NoVm,
+    /// The host could not reach the VM: no QMP answer, and the request
+    /// file could not be written.
+    #[n(10)]
+    VmControl,
 }
 
 /// The engine's response to a request. CDDL `response`.

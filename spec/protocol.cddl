@@ -131,6 +131,7 @@ request = [0, subscribe]
         / [6]                                 ; HandOver: ask the Tunnel master to switch the
                                               ; protected group to the other engine (ProtectSelect)
         / [7, peer-request]                   ; between the two engines of a protected group
+        / [8, vm-request]                     ; the host's Windows plug-in VM
 
 state-mode = [0]                              ; Off
            / [1]                              ; Snapshot
@@ -169,6 +170,11 @@ plugin-request = [0]                          ; Catalog: answer Plugins
 ; failed not-switched.
 peer-request = [0, peer-status]               ; Status
              / [1]                            ; Claim
+
+; Answer done once the host sent it to the VM; the host report shows the
+; result. reset: a new C: drive; its plug-ins and licences are lost, so a
+; client asks the operator to confirm it.
+vm-request = &( restart: 0, reset: 1 )
 
 peer-status = {
   ? 0 => [run-id, revision],                  ; the show of the engine in control; absent: not synced
@@ -252,8 +258,11 @@ plugin-param = {
 ; show, and HandOver. not-protected: no redundancy role. not-switched: the
 ; master has not switched the group to the engine that claims. no-master:
 ; the request could not be sent to the Tunnel master.
+; no-vm: the host has no Windows plug-in VM. vm-control: no QMP answer, and
+; the VM's request file could not be written.
 failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4,
-             not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8 )
+             not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8, no-vm: 9,
+             vm-control: 10 )
 
 ; ---------------------------------------------------------------- pushed
 
@@ -317,6 +326,7 @@ host-report = {
   ? 5 => aes67-report,                        ; absent while the show clock is not AES67
   6 => [* rack-report],                       ; racks of the running plan, in strip order
   ? 7 => redundancy-report,                   ; absent on a standalone engine
+  ? 8 => vm-report,                           ; absent on a host without a VM
 }
 
 rack-fault = &( miss: 0, worker: 1, latency: 2 )  ; latency: above the rack's reserve
@@ -349,6 +359,21 @@ rack-runtime = [0]                            ; Linux: native and Wine workers
 ; not-admitted: the host did not promote the rack because of a limit.
 ; dead-port: the rack's VM port is dead and no free port is left.
 no-runtime = &( not-installed: 0, dead-port: 1, vm-update: 2, not-admitted: 3 )
+
+; The Windows plug-in VM. Live ports: the configured ports less the dead ones.
+vm-report = {
+  0 => vm-state,
+  1 => u16,                                   ; configured VM ports
+  2 => [* u16],                               ; dead ports, in order; a VM restart frees them
+  3 => bool,                                  ; update needed: a VM restart applies it
+  4 => bool,                                  ; an installer runs; VM racks play their fallback
+}
+
+; off: systemd starts it again within seconds. starting: the VM runs, the
+; agent does not answer yet or its heartbeat is late. failed: it stayed off;
+; only a VM restart or reset brings it back. The host tells off from failed
+; by time alone.
+vm-state = &( off: 0, starting: 1, ready: 2, failed: 3 )
 
 ; The role of an engine in a protected group of Tunnel flows (architecture
 ; section 8.8). Only an engine in control accepts edits.

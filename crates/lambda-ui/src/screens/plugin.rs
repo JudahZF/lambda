@@ -6,12 +6,15 @@
 //! asks for the catalogue each time it opens (`PluginRequest::Catalog`).
 //! There are no plug-in editor GUIs: the page has one slider per
 //! parameter, with normalized values (0 to 1).
+//!
+//! The host chooses where each rack runs. The host report gives it, and an
+//! insert shows it as a badge ([`runtime_badge`]).
 
 use std::collections::HashMap;
 
 use egui::{Id, Ui};
 use lambda_model::{FxId, FxInstance, ParamRef, ParamValue, PluginFx, PluginPlatform, PluginRef};
-use lambda_protocol::{PluginParam, PluginRequest, RequestId, Response};
+use lambda_protocol::{NoRuntime, PluginParam, PluginRequest, RequestId, Response, RuntimeKind};
 
 use crate::app::{Command, Cx};
 use crate::scale::{Curve, Format, Scale};
@@ -105,6 +108,29 @@ pub fn plugin_detail(plugin: &PluginRef) -> String {
     )
 }
 
+/// The short badge of a rack's runtime and its colour. Linux, the default,
+/// has none.
+pub const fn runtime_badge(runtime: RuntimeKind) -> Option<(&'static str, Token)> {
+    match runtime {
+        RuntimeKind::Linux => None,
+        RuntimeKind::Vm => Some(("VM", Token::Dim)),
+        RuntimeKind::None(_) => Some(("No runtime", Token::Warn)),
+    }
+}
+
+/// Where a rack runs, as an operator reads it.
+pub fn runtime_text(runtime: RuntimeKind) -> String {
+    let reason = match runtime {
+        RuntimeKind::Linux => return "Runs on this machine (Linux).".to_owned(),
+        RuntimeKind::Vm => return "Runs in the Windows plug-in VM.".to_owned(),
+        RuntimeKind::None(NoRuntime::NotInstalled) => "a plug-in of the rack is not installed",
+        RuntimeKind::None(NoRuntime::DeadPort) => "its VM port is dead; restart the VM",
+        RuntimeKind::None(NoRuntime::VmUpdate) => "the VM needs a restart for an update",
+        RuntimeKind::None(NoRuntime::NotAdmitted) => "the show would break a limit",
+    };
+    format!("Does not run: {reason}. The rack passes dry audio.")
+}
+
 /// The generic parameter page of a plug-in instance: the plug-in, its
 /// latency reserve, and one slider per parameter that the engine lists.
 /// A stepped parameter snaps to its steps. Read-only parameters and a
@@ -112,6 +138,10 @@ pub fn plugin_detail(plugin: &PluginRef) -> String {
 pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, editable: bool) {
     text(ui, data.plugin.name.clone(), Role::Body, Token::Text);
     text(ui, plugin_detail(&data.plugin), Role::Body, Token::Dim);
+    if let Some(rack) = cx.mirror.rack(fx.id) {
+        let token = runtime_badge(rack.runtime).map_or(Token::Dim, |(_, token)| token);
+        text(ui, runtime_text(rack.runtime), Role::Body, token);
+    }
     text(
         ui,
         format!("Latency reserve: {} frames", data.reserve),

@@ -226,6 +226,8 @@ pub struct HostStatus {
     pub redundancy: Option<lambda_protocol::RedundancyReport>,
     /// The plug-in racks and their counters, read at each check.
     pub racks: Vec<lambda_protocol::RackReport>,
+    /// The Windows plug-in VM, read at each check. None on a host without a VM.
+    pub vm: Option<lambda_protocol::VmReport>,
 }
 
 impl HostStatus {
@@ -251,6 +253,7 @@ impl HostStatus {
             aes67: self.aes67.clone(),
             racks: self.racks.clone(),
             redundancy: self.redundancy.clone(),
+            vm: self.vm.clone(),
         }
     }
 }
@@ -825,6 +828,7 @@ impl Session {
             aes67: None,
             redundancy: None,
             racks: engine.control.racks(),
+            vm: None,
         };
         let mut session = Self {
             control: engine.control,
@@ -979,9 +983,16 @@ struct Clients {
 
 impl Clients {
     /// Handles one client event. The role answers `HandOver` and the
-    /// requests of the other engine. A request that changes the show gets
-    /// `Failure::NotInControl` while the role is not in control.
-    fn handle(&mut self, control: &mut EngineControl, redundancy: &mut Redundancy, event: Inbound) {
+    /// requests of the other engine; the plug-in side answers VM requests.
+    /// A request that changes the show gets `Failure::NotInControl` while
+    /// the role is not in control.
+    fn handle(
+        &mut self,
+        control: &mut EngineControl,
+        redundancy: &mut Redundancy,
+        plugins: &PluginSide,
+        event: Inbound,
+    ) {
         match event {
             Inbound::Message(id, ClientMessage::Hello(hello)) => {
                 // The transport authenticates a client before it forwards
@@ -1008,8 +1019,12 @@ impl Clients {
                     self.inbox.send(id, EngineMessage::Refused(refusal));
                     return;
                 }
-                let answer = redundancy
-                    .answer(id, &body, control, Instant::now())
+                let vm = match &body {
+                    Request::Vm(request) => Some(plugins.vm_request(*request)),
+                    _ => None,
+                };
+                let answer = vm
+                    .or_else(|| redundancy.answer(id, &body, control, Instant::now()))
                     .or_else(|| {
                         redundancy
                             .refuses(&body)
@@ -1260,8 +1275,12 @@ impl ControlLoop {
                     let mut events = std::mem::take(&mut self.clients.pending);
                     events.extend(self.clients.inbox.wait(wait));
                     for event in events {
-                        self.clients
-                            .handle(&mut session.control, &mut self.redundancy, event);
+                        self.clients.handle(
+                            &mut session.control,
+                            &mut self.redundancy,
+                            &self.context.plugins,
+                            event,
+                        );
                     }
                     let health = Health {
                         running: true,
@@ -1395,6 +1414,7 @@ impl ControlLoop {
         };
         *status = self.inputs.report(current);
         status.redundancy = self.redundancy.report();
+        status.vm = self.context.plugins.vm_report();
         let report = status.report();
         let retry = match (state, &report.fault) {
             (State::Down { retry, .. }, Some(HostFault::Dsp { .. })) => *retry,
@@ -1964,10 +1984,18 @@ mod tests {
     }
 
     fn handle_pending(control: &mut ControlLoop, session: &mut Session) {
-        for event in control.clients.inbox.drain() {
-            control
-                .clients
-                .handle(&mut session.control, &mut control.redundancy, event);
+        let events = control.clients.inbox.drain();
+        handle_events(control, session, events);
+    }
+
+    fn handle_events(control: &mut ControlLoop, session: &mut Session, events: Vec<Inbound>) {
+        for event in events {
+            control.clients.handle(
+                &mut session.control,
+                &mut control.redundancy,
+                &control.context.plugins,
+                event,
+            );
         }
     }
 
@@ -2168,11 +2196,8 @@ mod tests {
         let State::Running(mut session) = state else {
             panic!("manual restart must recover the engine");
         };
-        for event in std::mem::take(&mut control.clients.pending) {
-            control
-                .clients
-                .handle(&mut session.control, &mut control.redundancy, event);
-        }
+        let pending = std::mem::take(&mut control.clients.pending);
+        handle_events(&mut control, &mut session, pending);
         assert!(matches!(
             waiting.try_recv().unwrap(),
             Some(EngineMessage::Response(_, response))
@@ -2197,6 +2222,7 @@ mod tests {
             aes67: None,
             racks: Vec::new(),
             redundancy: None,
+            vm: None,
         };
         let mut clients = Clients {
             inbox,
@@ -2282,6 +2308,7 @@ mod tests {
             aes67: None,
             racks: Vec::new(),
             redundancy: None,
+            vm: None,
         };
         let mut clients = Clients {
             inbox,

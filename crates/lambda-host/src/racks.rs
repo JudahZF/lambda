@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use lambda_engine::rack::RackConfig;
+use lambda_protocol::{Failure, Response};
 
 use crate::paths::{Paths, PathsError};
 
@@ -88,6 +89,28 @@ impl PluginSide {
             }
         }
         let _ = (control, now, out);
+    }
+
+    /// The Windows plug-in VM for the host report, if the host has one.
+    pub(crate) fn vm_report(&self) -> Option<lambda_protocol::VmReport> {
+        #[cfg(target_os = "linux")]
+        if let Some((supervisor, _)) = &self.supervisor {
+            return supervisor.handle().vm_report();
+        }
+        None
+    }
+
+    /// The answer to an operator's VM restart or reset: `Done` once it went to the VM.
+    pub(crate) fn vm_request(&self, request: lambda_protocol::VmRequest) -> Response {
+        #[cfg(target_os = "linux")]
+        if let Some((supervisor, _)) = &self.supervisor {
+            return match supervisor.handle().vm_request(request) {
+                Ok(()) => Response::Done,
+                Err(failure) => Response::Failed(failure),
+            };
+        }
+        let _ = request;
+        Response::Failed(Failure::NoVm)
     }
 
     /// The plug-in cores, which the DSP threads avoid.
