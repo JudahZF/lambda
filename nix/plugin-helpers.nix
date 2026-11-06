@@ -2,7 +2,9 @@
 # (product plan section 04: Lambda ships them, it does not copy them):
 #
 #   $out/libexec/lambda/sp-plugin-worker, sp-plugin-scanner         native Linux helpers
-#   $out/libexec/lambda/windows/sp-plugin-worker.exe, ...scanner.exe   Windows helpers (Wine)
+#   $out/libexec/lambda/sp-ivshmem-server                           a VM port's server
+#   $out/libexec/lambda/windows/sp-plugin-worker.exe, ...scanner.exe   Windows helpers (Wine, VM)
+#   $out/libexec/lambda/windows/sp-vm-agent.exe                      the VM's guest agent
 #   $out/libexec/lambda/wine-bridge/x86_64-{windows,unix}/sp_wine_bridge.*   the Wine bridge
 #
 # The layout is the one Superposition's `cargo xtask windows-helpers` writes; lambda-host finds it
@@ -33,6 +35,16 @@ let
     "-p"
     "sp-plugin-scanner"
   ];
+  # The Windows plug-in VM (plans/2026-11-06-windows-plugin-vm.html): the port server on the
+  # host, the agent in the guest.
+  linuxHelpers = helpers ++ [
+    "-p"
+    "sp-ivshmem"
+  ];
+  windowsHelpers = helpers ++ [
+    "-p"
+    "sp-vm-agent"
+  ];
 in
 stdenv.mkDerivation {
   pname = "superposition-plugin-helpers";
@@ -55,10 +67,10 @@ stdenv.mkDerivation {
   buildPhase = ''
     runHook preBuild
     export CARGO_HOME=$PWD/.cargo-home
-    cargo build --offline --release ${lib.escapeShellArgs helpers}
+    cargo build --offline --release ${lib.escapeShellArgs linuxHelpers}
     export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=${mingw.stdenv.cc}/bin/x86_64-w64-mingw32-gcc
     export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=${mingw.windows.pthreads}/lib -L native=${mingw.windows.mcfgthreads}/lib"
-    cargo build --offline --release --target x86_64-pc-windows-gnu ${lib.escapeShellArgs helpers}
+    cargo build --offline --release --target x86_64-pc-windows-gnu ${lib.escapeShellArgs windowsHelpers}
     # The Wine bridge, as `cargo xtask wine-bridge` builds it.
     source=crates/sp-shared-memory-os/wine
     mkdir -p bridge/x86_64-windows bridge/x86_64-unix
@@ -77,9 +89,11 @@ stdenv.mkDerivation {
     runHook preInstall
     dir=$out/libexec/lambda
     mkdir -p $dir/windows $dir/wine-bridge
-    install -m755 target/release/sp-plugin-worker target/release/sp-plugin-scanner $dir/
+    install -m755 target/release/sp-plugin-worker target/release/sp-plugin-scanner \
+      target/release/sp-ivshmem-server $dir/
     install -m755 target/x86_64-pc-windows-gnu/release/sp-plugin-worker.exe \
-      target/x86_64-pc-windows-gnu/release/sp-plugin-scanner.exe $dir/windows/
+      target/x86_64-pc-windows-gnu/release/sp-plugin-scanner.exe \
+      target/x86_64-pc-windows-gnu/release/sp-vm-agent.exe $dir/windows/
     cp -r bridge/x86_64-windows bridge/x86_64-unix $dir/wine-bridge/
     runHook postInstall
   '';

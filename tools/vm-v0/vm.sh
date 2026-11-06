@@ -50,7 +50,7 @@ ovmf() {
 }
 
 qmp() {
-  python3 "$here/qmp.py" "$dir/qmp.sock" "$@"
+  python3 "$here/../../nix/lambda-vm/qmp.py" "$dir/qmp.sock" "$@"
 }
 
 payload() {

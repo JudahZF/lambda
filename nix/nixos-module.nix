@@ -57,7 +57,10 @@ let
     );
 in
 {
-  imports = [ superpositionModule ];
+  imports = [
+    superpositionModule
+    (import ./vm-module.nix { inherit packagesFor; })
+  ];
 
   options.services.lambda-engine = {
     enable = lib.mkEnableOption "the Lambda engine as a system service (the Lambda appliance)";
