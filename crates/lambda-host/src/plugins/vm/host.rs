@@ -1,0 +1,258 @@
+//! The VM half of the plug-in supervisor (plan sections 05, 07 and 08): the agent link, the
+//! ports and their owners, dead ports, and the persisted VM catalogue.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sp_protocol::control::ControlTarget;
+use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal};
+use sp_supervisor::{PluginCatalog, WorkerControlSession};
+
+use super::super::catalog::{self, Entry};
+use super::super::supervisor::{CONTROL_TIMEOUT, RackId};
+use super::{AgentLink, VmPort};
+
+/// An agent without a heartbeat for this long counts as gone (plan section 07).
+pub(crate) const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often the host tries to reach an agent that is not connected.
+const CONNECT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The VM's place on the host, from the engine unit's environment (`nix/vm-module.nix`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmConfig {
+    /// The runtime directory: the port, agent and worker sockets.
+    pub run: PathBuf,
+    /// The VM ports: one per real-time vCPU.
+    pub ports: u32,
+    /// The vCPUs that run Windows, before the real-time ones.
+    pub windows_vcpus: u32,
+    /// The ID of the D: image of this Lambda release, if known.
+    pub image_id: Option<String>,
+}
+
+impl VmConfig {
+    /// `LAMBDA_VM_RUN`, `LAMBDA_VM_PORTS`, `LAMBDA_VM_WINDOWS_VCPUS` and `LAMBDA_VM_IMAGE_ID`.
+    /// `None` without a runtime directory or a port: the host has no VM.
+    pub fn from_env() -> Option<Self> {
+        let number = |name: &str, default: u32| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        let config = Self {
+            run: std::env::var_os("LAMBDA_VM_RUN")?.into(),
+            ports: number("LAMBDA_VM_PORTS", 0).min(sp_shared_memory_os::MAX_VM_PORTS),
+            windows_vcpus: number("LAMBDA_VM_WINDOWS_VCPUS", 1).max(1),
+            image_id: std::env::var("LAMBDA_VM_IMAGE_ID").ok(),
+        };
+        (config.ports > 0).then_some(config)
+    }
+
+    /// The real-time vCPU of `port`: the vCPUs after the Windows ones, in port order.
+    fn audio_cpu(&self, port: u32) -> u32 {
+        self.windows_vcpus + port
+    }
+
+    /// The Windows vCPUs as a mask.
+    fn windows_mask(&self) -> u64 {
+        1_u64
+            .checked_shl(self.windows_vcpus)
+            .map_or(u64::MAX, |bit| bit - 1)
+    }
+}
+
+/// What one [`VmHost::service`] found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Serviced {
+    /// The agent connected: a new VM generation. Every VM lane needs a fresh worker.
+    pub(crate) connected: bool,
+    /// The agent went away: the VM stopped or restarted.
+    pub(crate) lost: bool,
+    /// The VM catalogue changed.
+    pub(crate) catalogue: bool,
+    /// Ports whose worker exited by itself.
+    pub(crate) exited: Vec<u32>,
+}
+
+/// The VM as the supervisor sees it.
+pub(crate) struct VmHost {
+    config: VmConfig,
+    catalogue: PluginCatalog,
+    entries: Vec<Entry>,
+    agent: Option<AgentLink>,
+    /// The agent's D: image ID.
+    image: Option<String>,
+    heartbeat: Option<Instant>,
+    next_connect: Option<Instant>,
+    ports: BTreeMap<u32, VmPort>,
+    owners: BTreeMap<u32, RackId>,
+    dead: BTreeSet<u32>,
+}
+
+impl VmHost {
+    /// The VM side, with the VM catalogue persisted in `dir`. The catalogue gives racks
+    /// their runtime before the VM has booted.
+    pub(crate) fn new(config: VmConfig, dir: &Path) -> io::Result<Self> {
+        let catalogue = PluginCatalog::open(dir.join("vm-catalog.json"))?;
+        let entries = catalog::entries(catalogue.entries(), true);
+        Ok(Self {
+            config,
+            catalogue,
+            entries,
+            agent: None,
+            image: None,
+            heartbeat: None,
+            next_connect: None,
+            ports: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            dead: BTreeSet::new(),
+        })
+    }
+
+    /// The plug-ins installed in the VM.
+    pub(crate) fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// The configured ports less the dead ones (plan section 08, `VmPorts`).
+    pub(crate) fn live_ports(&self) -> usize {
+        let dead = u32::try_from(self.dead.len()).unwrap_or(u32::MAX);
+        usize::try_from(self.config.ports.saturating_sub(dead)).unwrap_or(0)
+    }
+
+    /// True if the agent runs a D: image of another Lambda release: the VM needs a restart.
+    pub(crate) fn update_needed(&self) -> bool {
+        matches!((&self.image, &self.config.image_id), (Some(running), Some(wanted)) if running != wanted)
+    }
+
+    /// True if VM racks can run: the agent answers, with this release's image.
+    pub(crate) fn ready(&self, now: Instant) -> bool {
+        self.agent.is_some()
+            && !self.update_needed()
+            && self
+                .heartbeat
+                .is_some_and(|beat| now.duration_since(beat) < HEARTBEAT_TIMEOUT)
+    }
+
+    /// Reaches the agent when it is not connected (once a second), then reads its events.
+    /// A new connection scans the guest and saves the VM catalogue.
+    pub(crate) fn service(&mut self, now: Instant) -> Serviced {
+        let mut serviced = Serviced::default();
+        if self.agent.is_none() && self.next_connect.is_none_or(|next| now >= next) {
+            self.next_connect = Some(now + CONNECT_INTERVAL);
+            if let Some(changed) = self.connect(now) {
+                serviced.connected = true;
+                serviced.catalogue = changed;
+            }
+        }
+        let Some(agent) = &mut self.agent else {
+            return serviced;
+        };
+        for event in agent.drain() {
+            match event {
+                sp_vm_agent::Event::Heartbeat { .. } => self.heartbeat = Some(now),
+                sp_vm_agent::Event::Exited { port, .. } => serviced.exited.push(port),
+                _ => {}
+            }
+        }
+        if agent.closed() {
+            // A new VM generation: its ports and workers are new too.
+            self.agent = None;
+            self.image = None;
+            self.heartbeat = None;
+            self.ports.clear();
+            self.dead.clear();
+            serviced.lost = true;
+        }
+        serviced
+    }
+
+    /// Connects to the agent, checks its image and scans the guest. `Some(changed)` on a
+    /// connection, with whether the catalogue changed.
+    fn connect(&mut self, now: Instant) -> Option<bool> {
+        let mut agent = AgentLink::connect(&self.config.run.join("agent.sock")).ok()?;
+        let (image, _) = agent.hello().ok()?;
+        self.image = Some(image);
+        self.heartbeat = Some(now);
+        let changed = match agent.scan() {
+            Ok(scans) => {
+                let before: Vec<_> = self.catalogue.entries().cloned().collect();
+                self.catalogue.clear();
+                for scan in scans {
+                    self.catalogue.insert(scan);
+                }
+                let after: Vec<_> = self.catalogue.entries().cloned().collect();
+                let _ = self.catalogue.save();
+                self.entries = catalog::entries(self.catalogue.entries(), true);
+                before != after
+            }
+            Err(_) => false,
+        };
+        self.agent = Some(agent);
+        Some(changed)
+    }
+
+    /// Gives `rack` a free live port: one that no rack owns and that is not dead.
+    pub(crate) fn claim_port(&mut self, rack: RackId) -> Option<u32> {
+        let port = (0..self.config.ports)
+            .find(|port| !self.owners.contains_key(port) && !self.dead.contains(port))?;
+        self.owners.insert(port, rack);
+        Some(port)
+    }
+
+    /// Ends the worker on `port` and writes fresh banks into the port's region: the lane of
+    /// a new worker. A worker that does not exit makes the port dead (the one-owner rule).
+    pub(crate) fn open_lane(
+        &mut self,
+        port: u32,
+        clock: MonotonicClock,
+        generation: u64,
+        recovery: Arc<RackRecoverySignal>,
+    ) -> Result<sp_rack_lane::RackLane, String> {
+        let agent = self.agent.as_mut().ok_or("the VM is not running")?;
+        if !agent.stop(port) {
+            self.dead.insert(port);
+            return Err(format!("VM port {port} is dead: its old worker did not exit"));
+        }
+        let vm_port = match self.ports.entry(port) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                VmPort::connect(&self.config.run, port)
+                    .map_err(|error| format!("VM port {port}: {error}"))?,
+            ),
+        };
+        vm_port
+            .open_lane(clock, generation, recovery)
+            .map_err(|error| format!("VM port {port}: {error}"))
+    }
+
+    /// Starts the worker of `port` with `arguments` and attaches its control session.
+    pub(crate) fn launch(
+        &mut self,
+        port: u32,
+        arguments: &[String],
+        target: ControlTarget,
+    ) -> Result<WorkerControlSession, String> {
+        let audio_cpu = self.config.audio_cpu(port);
+        let windows = self.config.windows_mask();
+        let agent = self.agent.as_mut().ok_or("the VM is not running")?;
+        let pid = agent.start(port, arguments.to_vec(), audio_cpu, windows)?;
+        let vm_port = self.ports.get(&port).ok_or("the VM port has no lane")?;
+        vm_port.control(pid, arguments, target, CONTROL_TIMEOUT)
+    }
+
+    /// Ends the worker of `port` and frees the port. A worker that does not exit makes the
+    /// port dead.
+    pub(crate) fn release(&mut self, port: u32) {
+        self.owners.remove(&port);
+        if let Some(agent) = &mut self.agent
+            && !agent.stop(port)
+        {
+            self.dead.insert(port);
+        }
+    }
+}

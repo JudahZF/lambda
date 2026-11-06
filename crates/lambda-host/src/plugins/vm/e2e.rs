@@ -13,8 +13,8 @@ use sp_protocol::payload::{Bypass, ControlPayloadCodec, PluginSlotConfiguration,
 use sp_rack_lane::GateOutcome;
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, port_bank_name};
 
-use super::super::supervisor::{CONTROL_TIMEOUT, request, slot, worker_arguments};
-use super::{AgentLink, VmPort};
+use super::super::supervisor::{request, slot, worker_arguments};
+use super::{VmConfig, VmHost};
 
 const FRAMES: u32 = 32;
 const RATE: u32 = 96_000;
@@ -23,48 +23,44 @@ const RATE: u32 = 96_000;
 #[ignore = "needs the phase V0 VM in agent mode"]
 fn a_windows_worker_in_the_vm_runs_the_test_plugin_through_a_vm_port() {
     let dir = PathBuf::from(std::env::var("LAMBDA_TEST_VM_DIR").expect("LAMBDA_TEST_VM_DIR"));
-    let mut agent = AgentLink::connect(&dir.join("agent.sock")).expect("agent");
-    let (image, _) = agent.hello().expect("hello");
-    println!("agent image {image}");
-
-    let scans = agent.scan().expect("scan");
-    let fixture = scans
-        .iter()
-        // A guest path: its backslashes are not separators on Linux.
-        .find(|scan| {
-            scan.bundle.to_string_lossy().ends_with("LambdaTestFx.vst3") && scan.is_supported()
-        })
-        .expect("the guest has the Lambda test plug-in");
-    let class = &fixture.metadata.classes[0];
-    let bundle = fixture.bundle.display().to_string();
-    let class_id = class.identity.unique_id.clone();
-
-    assert!(agent.stop(0), "port 0 is dead");
-    let mut port = VmPort::connect(&dir, 0).expect("port 0");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while port.guest().expect("port server").is_none() {
-        assert!(Instant::now() < deadline, "QEMU is not on port 0");
-        std::thread::sleep(Duration::from_millis(10));
+    let catalogue = std::env::temp_dir().join(format!("lambda-vm-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&catalogue).expect("catalogue directory");
+    // The V0 layout: vCPU 0 runs Windows, vCPUs 1 and 2 are the ports' real-time vCPUs.
+    let config = VmConfig {
+        run: dir,
+        ports: 2,
+        windows_vcpus: 1,
+        image_id: None,
+    };
+    let mut vm = VmHost::new(config, &catalogue).expect("VM host");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !vm.service(Instant::now()).connected {
+        assert!(Instant::now() < deadline, "the agent did not answer");
+        std::thread::sleep(Duration::from_millis(100));
     }
-    let clock = MonotonicClock::new().expect("clock");
-    let mut lane = port
-        .open_lane(clock, 1, Arc::new(RackRecoverySignal::new()))
-        .expect("lane");
+    assert!(vm.ready(Instant::now()));
+    let fixture = vm
+        .entries()
+        .iter()
+        .find(|entry| entry.plugin.name == "Lambda Test FX")
+        .expect("the guest has the Lambda test plug-in")
+        .clone();
+    let bundle = fixture.bundle_argument();
+    let class_id = fixture.plugin.class_id.clone();
 
+    let port = vm.claim_port(1).expect("a free port");
+    let clock = MonotonicClock::new().expect("clock");
+    let mut lane = vm
+        .open_lane(port, clock, 1, Arc::new(RackRecoverySignal::new()))
+        .expect("lane");
     let target = ControlTarget::new(
         RackIdentity::new(1, 1).expect("rack"),
         BankIdentity::new(0, 1).expect("bank"),
     );
-    let arguments = worker_arguments(&port_bank_name(0, 0), 1, target, RATE, &bundle, &class_id);
+    let arguments = worker_arguments(&port_bank_name(port, 0), 1, target, RATE, &bundle, &class_id);
     let started = Instant::now();
-    let pid = agent
-        // The V0 layout: vCPU 0 runs Windows, vCPU 1 is port 0's real-time vCPU.
-        .start(port.index(), arguments.clone(), 1, 0b1)
-        .expect("worker start");
-    let mut session = port
-        .control(pid, &arguments, target, CONTROL_TIMEOUT)
-        .unwrap_or_else(|error| panic!("{error}; agent events: {:?}", agent.drain()));
-    println!("worker {pid} answered after {:?}", started.elapsed());
+    let mut session = vm.launch(port, &arguments, target).expect("worker");
+    println!("worker answered after {:?}", started.elapsed());
     let topology = RackTopology {
         slots: vec![PluginSlotConfiguration {
             slot: 0,
@@ -135,5 +131,7 @@ fn a_windows_worker_in_the_vm_runs_the_test_plugin_through_a_vm_port() {
         std::thread::sleep(period.saturating_sub(published.elapsed()));
     }
     println!("3000 blocks of {FRAMES} frames; worst round trip {worst:?}");
-    assert!(agent.stop(0), "the worker did not exit");
+    vm.release(port);
+    assert_eq!(vm.live_ports(), 2, "the worker did not exit");
+    let _ = std::fs::remove_dir_all(&catalogue);
 }

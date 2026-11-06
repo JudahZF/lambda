@@ -277,6 +277,7 @@ in
       environment = {
         LAMBDA_VM_RUN = run;
         LAMBDA_VM_PORTS = toString ports;
+        LAMBDA_VM_WINDOWS_VCPUS = toString cfg.windowsVcpus;
         LAMBDA_VM_IMAGE_ID = image.imageId;
       };
       serviceConfig.ReadWritePaths = [ run ];

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,8 @@ pub(crate) struct AgentLink {
     events: Receiver<Event>,
     /// Events that arrived while a wait looked for another one.
     backlog: VecDeque<Event>,
+    /// True once the reader thread has ended: the agent's port closed.
+    closed: bool,
 }
 
 impl AgentLink {
@@ -44,6 +46,7 @@ impl AgentLink {
             writer,
             events,
             backlog: VecDeque::new(),
+            closed: false,
         })
     }
 
@@ -63,7 +66,11 @@ impl AgentLink {
             match self.events.recv_timeout(left) {
                 Ok(event) if wanted(&event) => return Some(event),
                 Ok(event) => self.backlog.push_back(event),
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => return None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.closed = true;
+                    return None;
+                }
             }
         }
     }
@@ -71,8 +78,21 @@ impl AgentLink {
     /// Every event that no wait took, in order.
     pub(crate) fn drain(&mut self) -> Vec<Event> {
         let mut events: Vec<Event> = self.backlog.drain(..).collect();
-        events.extend(self.events.try_iter());
-        events
+        loop {
+            match self.events.try_recv() {
+                Ok(event) => events.push(event),
+                Err(TryRecvError::Empty) => return events,
+                Err(TryRecvError::Disconnected) => {
+                    self.closed = true;
+                    return events;
+                }
+            }
+        }
+    }
+
+    /// True once the agent's port has closed: the VM stopped or restarted.
+    pub(crate) fn closed(&self) -> bool {
+        self.closed
     }
 
     /// The agent's image ID and the ports that have a worker.
