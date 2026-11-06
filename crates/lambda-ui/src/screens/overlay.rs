@@ -1,32 +1,37 @@
 //! Popovers: the add-channels, add-bus, add-direct-output and AES67 send
 //! forms, the FX, send, input, output, cue source and AES67 receive input
-//! pickers, the remove confirmation, the notice reasons and the pairing
-//! request. A transparent scrim under an overlay closes it on an outside
+//! pickers, the strip settings, the remove confirmation, the notice
+//! reasons and the pairing request. A transparent scrim under an overlay closes it on an outside
 //! click.
 
 use egui::{Align2, Id, Pos2, Sense, Ui};
 use lambda_model::{
     AES67_CHANNELS, Aes67Receive, BusPreset, BusProfile, BusSend, ChannelId, CueSource, DirectTap,
-    Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, MAX_STREAM_CHANNELS, OutputPatch,
-    OutputSource, PacketTime, Show, SourceSide, StreamId, StripRef, Width, channel_count,
+    Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, MAX_LAYERS, MAX_STREAM_CHANNELS,
+    OutputPatch, OutputSource, PacketTime, Show, SourceSide, StreamId, Strip, StripRef, Width,
+    channel_count,
 };
 use lambda_protocol::PluginRequest;
 
-use crate::app::{Cx, Overlay, PairingAction, PairingRequest};
+use crate::app::{Armed, Command, Cx, Overlay, PairingAction, PairingRequest};
+use crate::edits;
 use crate::edits::{
     NewBus, NewChannels, SendForm, add_bus, add_channels, create_fx, create_plugin, remove_strip,
 };
+use crate::screens::editor::{PALETTE, kind_text};
+use crate::screens::mixer;
 use crate::screens::notice::{NoticeText, object_name};
 use crate::screens::patch::{
     active_backend, covers, io_label, offered_taps, packet_time_name, source_name, source_width,
     starts, tap_name,
 };
 use crate::screens::plugin::plugin_detail;
-use crate::screens::strip::width_name;
+use crate::screens::strip::{rail_colour, width_name};
 use crate::theme::widgets::{
     action, list_row, modal, note, number, popover, popover_title, text, text_field, toggle,
+    two_step,
 };
-use crate::theme::{LINE, Role, Token, space};
+use crate::theme::{LINE, Role, Token, radius, space};
 
 /// The width of a form popover.
 const WIDTH: f32 = 320.0;
@@ -88,6 +93,9 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
                 receive_input_picker(ui, cx, show, *id, session)
             }
             (Overlay::SendForm(form), Some(show)) => send_form(ui, cx, show, form),
+            (Overlay::StripSettings(strip), Some(show)) => strip_settings(ui, cx, show, *strip),
+            (Overlay::AssignColumn(column), Some(show)) => assign_column(ui, cx, show, *column),
+            (Overlay::LayerSettings, Some(show)) => layer_settings(ui, cx, show),
         },
     )
     .inner;
@@ -384,6 +392,226 @@ fn send_picker(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {
     if action(ui, "Cancel  Esc", true, false).clicked() {
         outcome = Outcome::Close;
     }
+    outcome
+}
+
+/// A strip's settings: its name, colour and place, and Remove, which asks
+/// first. A change goes at once; the popover stays.
+/// The strip picker for column `column` of the shown layer: every channel
+/// and bus, the current one marked; Clear column; and Add channels and Add
+/// bus, for a strip that is not there yet.
+fn assign_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, column: usize) -> Outcome {
+    let Some(layer) = mixer::current(show, cx.view) else {
+        return Outcome::Close;
+    };
+    let index = mixer::current_index(show, cx.view);
+    let current = layer.columns.get(column).copied().flatten();
+    popover_title(
+        ui,
+        &format!("Column {}", column + 1),
+        &format!("Layer {}", mixer::letter(index)),
+    );
+    let mut outcome = Outcome::Open;
+    let pick = |strip: Option<StripRef>| {
+        edits::assign_column(show, index, column, strip).map_or(Outcome::Close, Outcome::Commit)
+    };
+    egui::ScrollArea::vertical()
+        .max_height(LIST_HEIGHT)
+        .show(ui, |ui| {
+            let groups: [(&str, Vec<&dyn Strip>); 2] = [
+                (
+                    "Channels",
+                    show.channels.iter().map(|ch| ch as &dyn Strip).collect(),
+                ),
+                (
+                    "Buses",
+                    show.buses.iter().map(|bus| bus as &dyn Strip).collect(),
+                ),
+            ];
+            for (title, strips) in groups {
+                if strips.is_empty() {
+                    continue;
+                }
+                text(ui, title, Role::Label, Token::Dim);
+                for strip in strips {
+                    let at = strip.strip_ref();
+                    let label = format!("{}  {}", mixer::strip_label(show, at), strip.name());
+                    let row = list_row(
+                        ui,
+                        &label,
+                        width_name(strip.width()),
+                        current == Some(at),
+                        cx.online,
+                    );
+                    if row.clicked() {
+                        outcome = pick(Some(at));
+                    }
+                }
+                ui.add_space(space::S6);
+            }
+        });
+    ui.add_space(space::S4);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(space::S4, space::S4);
+        if action(ui, "Clear column", cx.online && current.is_some(), false).clicked() {
+            outcome = pick(None);
+        }
+        if action(ui, "Add channels…", cx.online, false).clicked() {
+            outcome = Outcome::Next(Overlay::AddChannels(NewChannels::default()));
+        }
+        if action(ui, "Add bus…", cx.online, false).clicked() {
+            outcome = Outcome::Next(Overlay::AddBus(NewBus::default()));
+        }
+    });
+    cancel(ui, outcome)
+}
+
+/// The shown layer's settings: its place, New layer and Remove, which asks
+/// first. For automatic layers, a note that a change makes them the show's
+/// own.
+fn layer_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> Outcome {
+    let Some(layer) = mixer::current(show, cx.view) else {
+        return Outcome::Close;
+    };
+    let index = mixer::current_index(show, cx.view);
+    let count = mixer::layers(show).len();
+    let online = cx.online;
+    popover_title(
+        ui,
+        "Layer settings",
+        &format!("Layer {}", mixer::letter(index)),
+    );
+    if layer.id.is_none() {
+        note(
+            ui,
+            "These are automatic layers. A change here makes them this show's own layers.",
+            Token::Dim,
+        );
+        ui.add_space(space::S8);
+    }
+    let mut outcome = Outcome::Open;
+    let commit = |edits: Option<Vec<Edit>>| edits.map_or(Outcome::Close, Outcome::Commit);
+    choice_row(ui, "Place", |ui| {
+        let up = action(ui, "Move up", online && index > 0, false).clicked();
+        let down = action(ui, "Move down", online && index + 1 < count, false).clicked();
+        let to = match (up, down) {
+            (true, _) => index - 1,
+            (_, true) => index + 1,
+            _ => return,
+        };
+        outcome = commit(edits::move_layer(show, index, to));
+        cx.view.layer = to;
+    });
+    ui.horizontal(|ui| {
+        let room = show.layers.layers.len() < MAX_LAYERS;
+        if action(ui, "New layer", online && room, false).clicked() {
+            outcome = Outcome::Commit(edits::new_layer(show));
+            cx.view.layer = count;
+        }
+        if two_step(
+            ui,
+            &mut cx.view.armed,
+            Armed::RemoveLayer(index),
+            "Remove layer",
+            "Confirm remove",
+            online && count > 1,
+        ) {
+            outcome = commit(edits::remove_layer(show, index));
+            cx.view.layer = index.saturating_sub(1);
+        }
+    });
+    cancel(ui, outcome)
+}
+
+fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) -> Outcome {
+    let Ok(view) = show.strip(strip) else {
+        return Outcome::Close;
+    };
+    let online = cx.online;
+    popover_title(ui, "Strip settings", &kind_text(show, strip));
+    let mut outcome = Outcome::Open;
+    choice_row(ui, "Name", |ui| {
+        if let Some(draft) = &mut cx.view.rename {
+            let response = text_field(ui, draft, "Strip name", 180.0);
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if action(ui, "Done", online, false).clicked() || enter {
+                let name = draft.trim().to_owned();
+                cx.view.rename = None;
+                if !name.is_empty() && name != view.name() {
+                    cx.commands
+                        .push(Command::Transact(vec![Edit::RenameStrip { strip, name }]));
+                }
+            } else if action(ui, "Cancel", true, false).clicked() {
+                cx.view.rename = None;
+            }
+        } else {
+            text(ui, view.name(), Role::Strong, Token::Text);
+            if action(ui, "Rename", online, false).clicked() {
+                cx.view.rename = Some(view.name().to_owned());
+            }
+        }
+    });
+    choice_row(ui, "Colour", |ui| {
+        for colour in PALETTE {
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+            ui.painter()
+                .rect_filled(rect.shrink(2.0), radius::SMALL, rail_colour(colour));
+            let border = if view.colour() == colour {
+                Some(Token::Text)
+            } else if response.hovered() {
+                Some(Token::Dim)
+            } else {
+                None
+            };
+            if let Some(border) = border {
+                ui.painter().rect_stroke(
+                    rect,
+                    radius::SMALL,
+                    border.hairline(),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if response.clicked() && view.colour() != colour && online {
+                cx.commands
+                    .push(Command::Transact(vec![Edit::SetColour { strip, colour }]));
+            }
+        }
+    });
+    choice_row(ui, "Place", |ui| {
+        let (index, count) = match strip {
+            StripRef::Channel(id) => (
+                show.channels.iter().position(|ch| ch.id == id),
+                show.channels.len(),
+            ),
+            StripRef::Bus(id) => (
+                show.buses.iter().position(|bus| bus.id == id),
+                show.buses.len(),
+            ),
+        };
+        let Some(index) = index else { return };
+        let left = action(ui, "Move left", online && index > 0, false).clicked();
+        let right = action(ui, "Move right", online && index + 1 < count, false).clicked();
+        let to = match (left, right) {
+            (true, _) => index - 1,
+            (_, true) => index + 1,
+            _ => return,
+        };
+        let Ok(to) = u32::try_from(to) else { return };
+        let edit = match strip {
+            StripRef::Channel(channel) => Edit::MoveChannel { channel, to },
+            StripRef::Bus(bus) => Edit::MoveBus { bus, to },
+        };
+        cx.commands.push(Command::Transact(vec![edit]));
+    });
+    ui.horizontal(|ui| {
+        if action(ui, "Remove…", online, false).clicked() {
+            outcome = Outcome::Next(Overlay::RemoveStrip(strip));
+        }
+        if action(ui, "Close  Esc", true, false).clicked() {
+            outcome = Outcome::Close;
+        }
+    });
     outcome
 }
 

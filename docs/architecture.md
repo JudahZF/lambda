@@ -21,7 +21,7 @@ Other documents:
 | Crate | Internal and product dependencies | Purpose |
 | --- | --- | --- |
 | `lambda-dsp` | nothing in the workspace | Kernels for the base strip operations and every FX kind. The FX catalogue: kinds and parameter descriptors. No threads, no I/O, no allocation after `prepare`. |
-| `lambda-model` | `lambda-dsp` (catalogue only) | The versioned show model: stable IDs, channels, buses, inserts, FX instances, patch, cue bus, scenes, recall safes, MIDI and OSC maps, templates, AES67 streams. Validation, edits and migrations. No I/O. |
+| `lambda-model` | `lambda-dsp` (catalogue only) | The versioned show model: stable IDs, channels, buses, inserts, FX instances, patch, cue bus, scenes, recall safes, MIDI and OSC maps, templates, AES67 streams, surface layers. Validation, edits and migrations. No I/O. |
 | `lambda-protocol` | `lambda-model` | Control messages, their CBOR encoding, capabilities, admission results, revisions. No transport. The CDDL schema is `spec/protocol.cddl`. |
 | `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), plug-in racks (`rack`, the engine side only), scenes, show store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime, no worker processes. |
 | `lambda-client` | `lambda-model`, `lambda-protocol` | The remote engine link, with no audio: the TLS WebSocket + CBOR transport (`RemoteLink`), reconnect after link loss (`Connection`), pairing, DNS-SD browsing (`discover`, `Browser`), and token and pin storage behind `CredentialStore` (`FileStore` on the desktop). Its `wire` module is the wire format that the server shares. It must not depend on `lambda-host` or `lambda-engine`, and must build for `aarch64-linux-android` (section 2). |
@@ -268,11 +268,18 @@ code.
 
 - Every model object has a stable 128-bit ID (UUIDv7). Names and order are
   separate from IDs.
+- Layers (`Layers`, key 16) are the operator's pages of strips for
+  surfaces, as on a console: each layer is a row of columns that hold a
+  strip or nothing, and the layer size (8, 12 or 16) says how many a
+  surface shows. No engine runs them; every engine keeps them with the
+  show, so every UI on that engine sees the same layers. A removed strip
+  leaves its columns empty. Layer edits need no new DSP plan.
 - The show document and every protocol message are CBOR (`minicbor`, integer
   map keys, deterministic encoding). `spec/protocol.cddl` is the schema.
 - The show format version is 1. A show section that holds only defaults is
-  left out of the document (the AES67 section, key 15), so a document
-  written before the section existed loads unchanged. A change that an
+  left out of the document (the AES67 section, key 15, and the layers,
+  key 16), so a document written before the section existed loads
+  unchanged. A change that an
   older document cannot express gets a new format version and a migration
   in `migrate.rs`.
 - The engine owns the running show and autosaves it atomically (temp file,

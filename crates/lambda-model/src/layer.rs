@@ -1,0 +1,87 @@
+//! Layers: the operator's own pages of strips, as on a console.
+//!
+//! A layer is a row of columns from the left; each column holds a strip or
+//! nothing. A layer has no name: a surface calls it by its place in the
+//! show, `A`, `B`, `C` and on. A surface shows one layer at a time, [`LayerSize`] columns of
+//! it. A layer may hold more columns than the size; a surface does not show
+//! them, and a later, larger size shows them again. No engine runs layers:
+//! every engine keeps them with the show for its surfaces.
+
+use minicbor::decode::{self, Decoder};
+use minicbor::encode::{self, Encoder, Write};
+use minicbor::{Decode, Encode};
+
+use crate::id::{LayerId, StripRef};
+use crate::strip::number_enum;
+
+/// The most layers in a show.
+pub const MAX_LAYERS: usize = 64;
+/// The most columns in a layer: the largest [`LayerSize`].
+pub const MAX_LAYER_COLUMNS: usize = 16;
+
+number_enum!(
+    /// The number of columns that a surface shows of a layer. CDDL
+    /// `layer-size`.
+    LayerSize: u8 {
+        /// 8 columns.
+        Eight = 8,
+        /// 12 columns.
+        Twelve = 12,
+        /// 16 columns.
+        Sixteen = 16,
+    }
+);
+
+#[allow(clippy::derivable_impls, reason = "number_enum! derives no Default")]
+impl Default for LayerSize {
+    fn default() -> Self {
+        Self::Twelve
+    }
+}
+
+impl LayerSize {
+    /// The number of columns.
+    pub fn columns(self) -> usize {
+        usize::from(self.get())
+    }
+}
+
+/// One layer. CDDL `layer`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct Layer {
+    /// Key 0: the ID.
+    #[n(0)]
+    pub id: LayerId,
+    /// Key 1: the columns from the left: a strip, or nothing. At most
+    /// [`MAX_LAYER_COLUMNS`]; columns past the end are empty.
+    #[n(1)]
+    pub columns: Vec<Option<StripRef>>,
+}
+
+impl Layer {
+    /// The strip in column `index`, if any.
+    pub fn column(&self, index: usize) -> Option<StripRef> {
+        self.columns.get(index).copied().flatten()
+    }
+}
+
+/// The layers of a show and the layer size. CDDL `layers`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct Layers {
+    /// Key 0: the number of columns that a surface shows.
+    #[n(0)]
+    pub size: LayerSize,
+    /// Key 1: the layers, in operator order. At most [`MAX_LAYERS`].
+    #[n(1)]
+    pub layers: Vec<Layer>,
+}
+
+impl Layers {
+    /// True for the default: no layers at the default size. A show writes
+    /// no layers section then.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}

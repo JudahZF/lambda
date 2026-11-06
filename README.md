@@ -37,6 +37,7 @@ through the control protocol. The repository was spelled `lamda` until
 
 - [Architecture](docs/architecture.md): the design contract of this
   workspace. Read it before you change code.
+- [UI design](docs/ui-design.md): the style and layout of the operator UI.
 - [Remote control](docs/remote-control.md): the TLS WebSocket server,
   pairing, certificate pins and DNS-SD.
 - [OSC](docs/osc.md): OSC addresses and limits.

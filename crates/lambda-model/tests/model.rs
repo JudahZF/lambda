@@ -14,11 +14,12 @@ use lambda_model::cbor::{self, CborError};
 use lambda_model::{
     Aes67, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId,
     ChannelParam, ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertCount,
-    InsertSlot, IoChannel, LoadError, MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES, MidiAction,
-    ModelError, ObjectRef, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind,
-    ParamRef, ParamSet, ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay,
-    SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo, SourceSide, StreamId,
-    StripRef, StripSet, Tap, TemplateFx, Width, load_show,
+    InsertSlot, IoChannel, Layer, LayerId, LayerSize, Layers, LoadError, MAX_LATENCY_RESERVE,
+    MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MidiAction, ModelError, ObjectRef,
+    OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind, ParamRef, ParamSet,
+    ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay, SampleRate, SceneId,
+    ScopeRule, SendParam, Setting, Show, ShowId, Solo, SourceSide, StreamId, StripRef, StripSet,
+    Tap, TemplateFx, Width, load_show,
 };
 use uuid::Uuid;
 
@@ -39,8 +40,8 @@ fn example_show_is_valid_and_round_trips_byte_exact() {
 #[test]
 fn load_rejects_unknown_format_and_rate() {
     let mut bytes = cbor::encode(&example_show());
-    // The document starts with map(16), key 0, then the format version 1.
-    assert_eq!(bytes[..3], [0xb0, 0x00, 0x01]);
+    // The document starts with map(17), key 0, then the format version 1.
+    assert_eq!(bytes[..3], [0xb1, 0x00, 0x01]);
     bytes[2] = 0x02;
     assert_eq!(load_show(&bytes), Err(LoadError::Format(2)));
 
@@ -58,16 +59,106 @@ fn load_rejects_unknown_format_and_rate() {
     );
 }
 
-/// A show without AES67 streams has no key 15, so a document written before
-/// AES67 existed loads unchanged, with the default receive delay.
+/// A show without AES67 streams has no key 15, and a show with no layers at
+/// the default size has no key 16, so a document written before either
+/// existed loads unchanged, with their defaults.
 #[test]
-fn shows_without_aes67_streams_omit_the_section() {
+fn shows_omit_default_aes67_and_layer_sections() {
     let mut show = example_show();
+    show.layers = Layers::default();
+    let bytes = cbor::encode(&show);
+    // map(16): keys 0 to 15.
+    assert_eq!(bytes[0], 0xb0);
+    assert_eq!(load_show(&bytes), Ok(show.clone()));
     show.aes67 = Aes67::default();
     let bytes = cbor::encode(&show);
     // map(15): keys 0 to 14 only.
     assert_eq!(bytes[0], 0xaf);
     assert_eq!(load_show(&bytes), Ok(show));
+}
+
+/// Layers change through edits. A removed strip leaves its column empty,
+/// in place, so the other columns keep their places.
+#[test]
+fn layer_edits_and_strip_removal() {
+    let mut show = example_show();
+    let extra = Layer {
+        id: LayerId(Uuid::from_u128(0x83)),
+        columns: vec![None, Some(StripRef::Channel(KEYS))],
+    };
+    show.apply(&[
+        Edit::PutLayer(extra.clone()),
+        Edit::MoveLayer {
+            layer: extra.id,
+            to: 0,
+        },
+        Edit::SetLayerSize(LayerSize::Eight),
+        Edit::RemoveLayer(MONITORS),
+        Edit::RemoveChannel(KICK),
+    ])
+    .unwrap();
+    let ids: Vec<LayerId> = show.layers.layers.iter().map(|l| l.id).collect();
+    assert_eq!(ids, [extra.id, FRONT]);
+    assert_eq!(show.layers.size, LayerSize::Eight);
+    assert_eq!(
+        show.layers.layers[1].columns,
+        [
+            None,
+            None,
+            Some(StripRef::Channel(VOX)),
+            Some(StripRef::Bus(MAIN))
+        ]
+    );
+    assert_eq!(
+        show.apply(&[Edit::RemoveLayer(MONITORS)]),
+        Err(ModelError::NotFound(ObjectRef::Layer(MONITORS)))
+    );
+}
+
+/// Each invalid set of layers fails validation with the error that names
+/// its fault.
+#[test]
+fn layer_validation_names_each_fault() {
+    let missing = ChannelId(Uuid::from_u128(0x99));
+    let cases: [(&str, Mutation, ModelError); 3] = [
+        (
+            "a column with a missing strip",
+            Box::new(move |s| s.layers.layers[0].columns[1] = Some(StripRef::Channel(missing))),
+            ModelError::Dangling {
+                from: ObjectRef::Layer(FRONT),
+                to: ObjectRef::Channel(missing),
+            },
+        ),
+        (
+            "more columns than the largest size",
+            Box::new(|s| {
+                s.layers.layers[0]
+                    .columns
+                    .resize(MAX_LAYER_COLUMNS + 1, None);
+            }),
+            ModelError::LayerColumns {
+                layer: FRONT,
+                columns: 17,
+            },
+        ),
+        (
+            "too many layers",
+            Box::new(|s| {
+                s.layers.layers = (0..=MAX_LAYERS as u128)
+                    .map(|n| Layer {
+                        id: LayerId(Uuid::from_u128(0x1000 + n)),
+                        columns: Vec::new(),
+                    })
+                    .collect();
+            }),
+            ModelError::TooManyLayers(65),
+        ),
+    ];
+    for (what, mutate, error) in cases {
+        let mut show = example_show();
+        mutate(&mut show);
+        assert_eq!(show.validate(), Err(error), "{what}");
+    }
 }
 
 /// A sent packet holds at most 1440 bytes of L24 and 64 channels.

@@ -1,16 +1,16 @@
-//! The painted primitives that every screen shares. Each is plain text on
-//! the 16 px line with hairline borders, inverted video for selection, no
-//! radii and no shadows.
+//! The painted primitives that every screen shares: cards with hairline
+//! borders and rounded corners, rounded controls that fill on hover, the
+//! accent for selection, and states as a word beside a dot.
 
 use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    Align2, Galley, Id, InnerResponse, Pos2, Rect, Response, Sense, StrokeKind, Ui, Vec2,
+    Align2, Galley, Id, InnerResponse, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
     WidgetInfo, WidgetType,
 };
 
-use super::{CAPTION, HAIRLINE, LINE, Role, Token, space};
+use super::{CHIP, CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, fit, radius, shadow, space};
 use crate::meters::{Peak, fraction};
 use crate::scale::Scale;
 
@@ -69,7 +69,7 @@ pub fn note(ui: &mut Ui, text: &str, token: Token) {
 pub fn section(ui: &mut Ui, title: &str) {
     ui.add_space(space::S16);
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE + space::S4), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE + space::S6), Sense::hover());
     paint_text(
         ui,
         Pos2::new(rect.left(), rect.top() + LINE / 2.0),
@@ -87,24 +87,205 @@ pub fn section(ui: &mut Ui, title: &str) {
     ui.add_space(space::S8);
 }
 
-/// A 1 px text-colour outline around a control with keyboard focus.
+/// The accent ring around a control with keyboard focus.
 pub fn focus_outline(ui: &Ui, response: &Response, rect: Rect) {
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(space::S2),
-            0.0,
-            Token::Text.hairline(),
+            radius::CONTROL,
+            Token::Accent.hairline(),
             StrokeKind::Outside,
         );
     }
 }
 
-/// Plain text that acts as a button: hover underlines it, `selected`
-/// inverts it, and a disabled action is faint.
+/// A card: surface fill, hairline border and rounded corners. With `ring`,
+/// the accent selection ring in place of the border.
+pub fn card(ui: &Ui, rect: Rect, ring: bool) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius::CARD, Token::Surface.color());
+    if ring {
+        painter.rect_stroke(
+            rect.expand(space::S2),
+            radius::CARD,
+            Stroke::new(space::S2, Token::Accent.color().gamma_multiply(0.3)),
+            StrokeKind::Outside,
+        );
+    }
+    let border = if ring { Token::Accent } else { Token::Hairline };
+    painter.rect_stroke(rect, radius::CARD, border.hairline(), StrokeKind::Inside);
+}
+
+/// A dashed outline with rounded corners: an empty slot or an add target.
+pub fn dashed_rect(ui: &Ui, rect: Rect, token: Token, corner: egui::CornerRadius) {
+    const ARC_STEPS: usize = 4;
+    let rect = rect.shrink(HAIRLINE / 2.0);
+    let r = f32::from(fit(corner, rect).nw);
+    let corners = [
+        (Pos2::new(rect.right() - r, rect.top() + r), -90.0_f32),
+        (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0),
+        (Pos2::new(rect.left() + r, rect.bottom() - r), 90.0),
+        (Pos2::new(rect.left() + r, rect.top() + r), 180.0),
+    ];
+    let mut points = vec![Pos2::new(rect.left() + r, rect.top())];
+    for (center, start) in corners {
+        for step in 0..=ARC_STEPS {
+            #[allow(clippy::cast_precision_loss, reason = "four arc steps")]
+            let angle = (start + 90.0 * step as f32 / ARC_STEPS as f32).to_radians();
+            points.push(center + Vec2::angled(angle) * r);
+        }
+    }
+    points.push(Pos2::new(rect.left() + r, rect.top()));
+    ui.painter().extend(egui::Shape::dashed_line(
+        &points,
+        token.hairline(),
+        space::S4,
+        space::S4,
+    ));
+}
+
+/// Diagonal hairlines across `rect`: a place that does not exist here,
+/// such as an insert position that a strip does not have.
+pub fn hatched_rect(ui: &Ui, rect: Rect) {
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_stroke(
+        rect,
+        fit(radius::CONTROL, rect),
+        Token::HoverFill.hairline(),
+        StrokeKind::Inside,
+    );
+    let step = space::S6;
+    let mut x = rect.left() - rect.height();
+    while x < rect.right() {
+        painter.line_segment(
+            [
+                Pos2::new(x, rect.bottom()),
+                Pos2::new(x + rect.height(), rect.top()),
+            ],
+            Token::HoverFill.hairline(),
+        );
+        x += step;
+    }
+}
+
+/// A status dot of `token` centred at `center`.
+pub fn dot(ui: &Ui, center: Pos2, token: Token) {
+    ui.painter().circle_filled(center, DOT / 2.0, token.color());
+}
+
+/// A state: a dot of `dot_token`, then `word` in `token`, from `left` on
+/// the line through `center_y`. Returns the rectangle of both.
+pub fn paint_state(
+    ui: &Ui,
+    left: f32,
+    center_y: f32,
+    dot_token: Token,
+    word: &str,
+    token: Token,
+    max_width: f32,
+) -> Rect {
+    dot(ui, Pos2::new(left + DOT / 2.0, center_y), dot_token);
+    let text = paint_text(
+        ui,
+        Pos2::new(left + DOT + space::S6, center_y),
+        Align2::LEFT_CENTER,
+        word,
+        Role::Body,
+        token,
+        (max_width - DOT - space::S6).max(0.0),
+    );
+    Rect::from_min_max(Pos2::new(left, text.top()), text.right_bottom())
+}
+
+/// A [`paint_state`] in layout, on the 16 px line.
+pub fn state(ui: &mut Ui, dot_token: Token, word: &str, token: Token) {
+    let width = galley(ui, word, Role::Body, token, f32::INFINITY).size().x + DOT + space::S6;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE), Sense::hover());
+    paint_state(
+        ui,
+        rect.left(),
+        rect.center().y,
+        dot_token,
+        word,
+        token,
+        width,
+    );
+}
+
+/// How a button is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonKind {
+    /// Accent fill: the one main action of a place.
+    Primary,
+    /// Hairline border.
+    Outline,
+    /// No border until hovered.
+    Ghost,
+    /// Fault fill: a removal that the operator confirms.
+    Danger,
+}
+
+/// A rounded button of control height, sized to its label.
+pub fn button(ui: &mut Ui, label: &str, kind: ButtonKind, enabled: bool) -> Response {
+    let text_token = match (enabled, kind) {
+        (false, _) => Token::Faint,
+        (true, ButtonKind::Primary | ButtonKind::Danger) => Token::AccentText,
+        (true, _) => Token::Text,
+    };
+    let text = galley(ui, label, Role::Body, text_token, f32::INFINITY);
+    let size = Vec2::new(text.size().x + space::S10 * 2.0, CONTROL);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && response.hovered();
+        let painter = ui.painter();
+        match kind {
+            ButtonKind::Primary | ButtonKind::Danger => {
+                let fill = match (enabled, kind) {
+                    (false, _) => Token::SegmentOff,
+                    (true, ButtonKind::Danger) => Token::Fault,
+                    (true, _) => Token::Accent,
+                }
+                .color();
+                let fill = if hovered {
+                    fill.gamma_multiply(0.85)
+                } else {
+                    fill
+                };
+                painter.rect_filled(rect, radius::CONTROL, fill);
+            }
+            ButtonKind::Outline | ButtonKind::Ghost => {
+                if hovered {
+                    painter.rect_filled(rect, radius::CONTROL, Token::HoverFill.color());
+                }
+                if kind == ButtonKind::Outline {
+                    painter.rect_stroke(
+                        rect,
+                        radius::CONTROL,
+                        Token::Hairline.hairline(),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        let pos = rect.center() - text.size() / 2.0;
+        painter.galley(pos, text, text_token.color());
+        focus_outline(ui, &response, rect);
+    }
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+    response
+}
+
+/// Text that acts as a button on a 20 px row: hover fills it, `selected`
+/// fills it with the accent, and a disabled action is faint.
 pub fn action(ui: &mut Ui, label: &str, enabled: bool, selected: bool) -> Response {
     let token = match (enabled, selected) {
         (false, _) => Token::Faint,
-        (true, true) => Token::Base,
+        (true, true) => Token::AccentText,
         (true, false) => Token::Text,
     };
     action_in(ui, label, token, enabled, selected)
@@ -120,7 +301,7 @@ pub fn dim_action(ui: &mut Ui, label: &str) -> Response {
 fn action_in(ui: &mut Ui, label: &str, token: Token, enabled: bool, selected: bool) -> Response {
     let galley = galley(ui, label, Role::Body, token, f32::INFINITY);
     let pad = space::S6;
-    let size = Vec2::new(galley.size().x + pad * 2.0, LINE);
+    let size = Vec2::new(galley.size().x + pad * 2.0, LINE + space::S4);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -130,18 +311,12 @@ fn action_in(ui: &mut Ui, label: &str, token: Token, enabled: bool, selected: bo
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if selected {
-            painter.rect_filled(rect, 0.0, Token::Text.color());
+            painter.rect_filled(rect, radius::SMALL, Token::Accent.color());
+        } else if enabled && response.hovered() {
+            painter.rect_filled(rect, radius::SMALL, Token::HoverFill.color());
         }
         let pos = Pos2::new(rect.left() + pad, rect.center().y - galley.size().y / 2.0);
-        let width = galley.size().x;
         painter.galley(pos, galley, token.color());
-        if enabled && !selected && response.hovered() {
-            painter.hline(
-                pos.x..=pos.x + width,
-                rect.bottom() - space::S2,
-                token.hairline(),
-            );
-        }
         focus_outline(ui, &response, rect);
     }
     response.widget_info(|| WidgetInfo::selected(WidgetType::Button, enabled, selected, label));
@@ -151,7 +326,7 @@ fn action_in(ui: &mut Ui, label: &str, token: Token, enabled: bool, selected: bo
 /// One line of text in a cell of `width`, cut with an ellipsis: a column
 /// of a table row.
 pub fn cell(ui: &mut Ui, text: &str, width: f32, role: Role, token: Token) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW), Sense::hover());
     if ui.is_rect_visible(rect) {
         paint_text(
             ui,
@@ -165,27 +340,27 @@ pub fn cell(ui: &mut Ui, text: &str, width: f32, role: Role, token: Token) {
     }
 }
 
-/// A bordered box that shows a choice and opens a picker: its value in
-/// `token`, a faint border that brightens on hover.
+/// A rounded field that shows a choice and opens a picker: its value in
+/// `token`, a hairline border that brightens on hover.
 pub fn picker(ui: &mut Ui, value: &str, token: Token, width: f32) -> Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, LINE + HAIRLINE * 2.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW), Sense::click());
     if ui.is_rect_visible(rect) {
         let border = if response.hovered() {
             Token::Dim
         } else {
-            Token::Faint
+            Token::Hairline
         };
-        ui.painter()
-            .rect_stroke(rect, 0.0, border.hairline(), StrokeKind::Inside);
+        let painter = ui.painter();
+        painter.rect_filled(rect, radius::CONTROL, Token::Base.color());
+        painter.rect_stroke(rect, radius::CONTROL, border.hairline(), StrokeKind::Inside);
         paint_text(
             ui,
-            Pos2::new(rect.left() + space::S6, rect.center().y),
+            Pos2::new(rect.left() + space::S8, rect.center().y),
             Align2::LEFT_CENTER,
             value,
             Role::Body,
             token,
-            width - space::S12,
+            width - space::S16,
         );
         focus_outline(ui, &response, rect);
     }
@@ -202,13 +377,14 @@ pub fn number<N: egui::emath::Numeric>(
     width: f32,
 ) -> Response {
     ui.add_sized(
-        Vec2::new(width, LINE + HAIRLINE * 2.0),
+        Vec2::new(width, ROW),
         egui::DragValue::new(value).range(range).speed(0.1),
     )
 }
 
-/// A bordered text toggle, as wide as its label or `width`. When on, it
-/// fills with `lit`. A disabled toggle is faint and does not react.
+/// A rounded toggle, as wide as its label or `width`. When on, it fills
+/// with the tint of `lit` and draws in `lit`. A disabled toggle is faint
+/// and does not react.
 pub fn toggle(
     ui: &mut Ui,
     label: &str,
@@ -217,33 +393,83 @@ pub fn toggle(
     lit: Token,
     width: Option<f32>,
 ) -> Response {
-    let galley = galley(ui, label, Role::Body, Token::Dim, f32::INFINITY);
-    let width = width.unwrap_or(galley.size().x + space::S6 * 2.0);
+    let width = width.unwrap_or_else(|| {
+        galley(ui, label, Role::Body, Token::Dim, f32::INFINITY)
+            .size()
+            .x
+            + space::S8 * 2.0
+    });
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, LINE + HAIRLINE * 2.0), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW), sense);
+    paint_toggle(ui, rect, response, label, enabled, on, lit)
+}
+
+/// A [`toggle`] that fills `rect`.
+pub fn toggle_at(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    label: &str,
+    enabled: bool,
+    on: bool,
+    lit: Token,
+) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, id, sense);
+    paint_toggle(ui, rect, response, label, enabled, on, lit)
+}
+
+fn paint_toggle(
+    ui: &Ui,
+    rect: Rect,
+    response: Response,
+    label: &str,
+    enabled: bool,
+    on: bool,
+    lit: Token,
+) -> Response {
     if ui.is_rect_visible(rect) {
+        // Text lit, as for A and B, fills grey: there is no text tint.
+        let lit_fill = if lit == Token::Text {
+            Token::SegmentOff
+        } else {
+            lit.tint()
+        };
         let (fill, border, text) = match (enabled, on) {
-            (false, true) => (Some(Token::Faint), Token::Faint, Token::Dim),
-            (false, false) => (None, Token::Faint, Token::Faint),
-            (true, true) => (Some(lit), lit, Token::Base),
-            (true, false) if response.hovered() => (None, Token::Dim, Token::Text),
-            (true, false) => (None, Token::Faint, Token::Dim),
+            (false, true) => (Some(Token::HoverFill), Token::Hairline, Token::Dim),
+            (false, false) => (None, Token::HoverFill, Token::Faint),
+            (true, true) => (Some(lit_fill), lit, lit),
+            (true, false) if response.hovered() => {
+                (Some(Token::HoverFill), Token::Faint, Token::Text)
+            }
+            (true, false) => (Some(Token::Base), Token::Hairline, Token::Dim),
         };
         let painter = ui.painter();
         if let Some(fill) = fill {
-            painter.rect_filled(rect, 0.0, fill.color());
+            painter.rect_filled(rect, radius::CONTROL, fill.color());
         }
-        painter.rect_stroke(rect, 0.0, border.hairline(), StrokeKind::Inside);
-        painter.text(
+        let stroke = if enabled && on {
+            Stroke::new(HAIRLINE, border.color().gamma_multiply(0.5))
+        } else {
+            border.hairline()
+        };
+        painter.rect_stroke(rect, radius::CONTROL, stroke, StrokeKind::Inside);
+        paint_text(
+            ui,
             rect.center(),
             Align2::CENTER_CENTER,
             label,
-            Role::Body.font(),
-            text.color(),
+            Role::Body,
+            text,
+            rect.width() - space::S4,
         );
         focus_outline(ui, &response, rect);
     }
@@ -251,36 +477,192 @@ pub fn toggle(
     response
 }
 
-/// A readout cell: a 10 px dim label over a 12 px value. Draws nothing
-/// and returns false when the cell does not fit the available width.
-pub fn readout(ui: &mut Ui, label: &str, value: &str, token: Token) -> bool {
-    let label_galley = galley(ui, label, Role::Label, Token::Dim, f32::INFINITY);
-    let value_galley = galley(ui, value, Role::Body, token, 240.0);
-    let size = Vec2::new(
-        label_galley.size().x.max(value_galley.size().x),
-        CAPTION * 2.0,
-    );
-    if size.x > ui.available_width() {
-        return false;
-    }
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter();
-    painter.galley(rect.min, label_galley, Token::Dim.color());
-    painter.galley(
-        Pos2::new(rect.left(), rect.top() + CAPTION),
-        value_galley,
-        token.color(),
-    );
-    response.widget_info(|| {
-        let mut info = WidgetInfo::labeled(WidgetType::Label, true, label);
-        info.current_text_value = Some(value.to_owned());
-        info
-    });
-    true
+/// The colouring of a chip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipTone {
+    /// Routes and counts: text on a grey fill.
+    Neutral,
+    /// Secondary facts: dim text in a hairline border.
+    Quiet,
+    /// A route that is missing or that the device lacks.
+    Warn,
+    /// A pre-fader tap or a lit solo.
+    Info,
+    /// A rejection.
+    Fault,
 }
 
-/// A full-width list row: inverted when `current` or hovered, a dim detail
-/// at the right. A disabled row is faint and does not react.
+/// The width of a chip that holds `text`.
+pub fn chip_width(ui: &Ui, text: &str) -> f32 {
+    galley(ui, text, Role::Mono, Token::Text, f32::INFINITY)
+        .size()
+        .x
+        + space::S6 * 2.0
+}
+
+/// A small rounded mono chip in `rect`. A clickable chip shows its border
+/// on hover.
+pub fn chip_at(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    text: &str,
+    tone: ChipTone,
+    clickable: bool,
+) -> Response {
+    let sense = if clickable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, id, sense);
+    if ui.is_rect_visible(rect) {
+        let (fill, token) = match tone {
+            ChipTone::Neutral => (Some(Token::SegmentOff), Token::Text),
+            ChipTone::Quiet => (None, Token::Dim),
+            ChipTone::Warn => (Some(Token::WarnTint), Token::Warn),
+            ChipTone::Info => (Some(Token::InfoTint), Token::Info),
+            ChipTone::Fault => (Some(Token::FaultTint), Token::Fault),
+        };
+        let painter = ui.painter();
+        if let Some(fill) = fill {
+            painter.rect_filled(rect, radius::SMALL, fill.color());
+        }
+        let border = match (fill, clickable && response.hovered()) {
+            (_, true) => Some(Token::Dim),
+            (None, false) => Some(Token::Hairline),
+            (Some(_), false) => None,
+        };
+        if let Some(border) = border {
+            painter.rect_stroke(rect, radius::SMALL, border.hairline(), StrokeKind::Inside);
+        }
+        paint_text(
+            ui,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            Role::Mono,
+            token,
+            rect.width() - space::S4,
+        );
+        focus_outline(ui, &response, rect);
+    }
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, clickable, text));
+    response
+}
+
+/// A chip sized to its text, in layout.
+pub fn chip(ui: &mut Ui, text: &str, tone: ChipTone, clickable: bool) -> Response {
+    let size = Vec2::new(chip_width(ui, text), CHIP);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let id = ui.auto_id_with(("chip", text));
+    chip_at(ui, rect, id, text, tone, clickable)
+}
+
+/// A bordered pill: a dot of `dot_token`, then `text`.
+pub fn pill(ui: &mut Ui, dot_token: Token, text: &str) -> Response {
+    let galley = galley(ui, text, Role::Body, Token::Text, 240.0);
+    let pad = space::S10;
+    let size = Vec2::new(galley.size().x + pad * 2.0 + DOT + space::S6, CONTROL);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, radius::PILL, Token::Surface.color());
+        painter.rect_stroke(
+            rect,
+            radius::PILL,
+            Token::Hairline.hairline(),
+            StrokeKind::Inside,
+        );
+        dot(
+            ui,
+            Pos2::new(rect.left() + pad + DOT / 2.0, rect.center().y),
+            dot_token,
+        );
+        ui.painter().galley(
+            Pos2::new(
+                rect.left() + pad + DOT + space::S6,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            Token::Text.color(),
+        );
+    }
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, text));
+    response
+}
+
+/// Segmented tabs in a rounded box: the selected tab is filled. Returns
+/// the index of the tab that the operator clicked.
+pub fn tabs(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize> {
+    let pad = space::S10;
+    let inset = space::S2;
+    let widths: Vec<f32> = labels
+        .iter()
+        .map(|label| {
+            galley(ui, *label, Role::Body, Token::Text, f32::INFINITY)
+                .size()
+                .x
+                + pad * 2.0
+        })
+        .collect();
+    #[allow(clippy::cast_precision_loss, reason = "a few tabs")]
+    let gaps = labels.len().saturating_sub(1) as f32 * inset;
+    let size = Vec2::new(
+        widths.iter().sum::<f32>() + gaps + inset * 2.0,
+        CONTROL + inset * 2.0,
+    );
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius::TILE, Token::Surface.color());
+    painter.rect_stroke(
+        rect,
+        radius::TILE,
+        Token::Hairline.hairline(),
+        StrokeKind::Inside,
+    );
+    let mut left = rect.left() + inset;
+    let mut clicked = None;
+    for (index, (label, width)) in labels.iter().zip(widths).enumerate() {
+        let item = Rect::from_min_size(
+            Pos2::new(left, rect.top() + inset),
+            Vec2::new(width, CONTROL),
+        );
+        left += width + inset;
+        let response = ui.interact(item, ui.id().with(("tab", *label)), Sense::click());
+        let active = index == selected;
+        if active {
+            ui.painter()
+                .rect_filled(item, radius::CONTROL, Token::SegmentOff.color());
+        } else if response.hovered() {
+            ui.painter()
+                .rect_filled(item, radius::CONTROL, Token::HoverFill.color());
+        }
+        let token = if active || response.hovered() {
+            Token::Text
+        } else {
+            Token::Dim
+        };
+        paint_text(
+            ui,
+            item.center(),
+            Align2::CENTER_CENTER,
+            *label,
+            Role::Body,
+            token,
+            item.width(),
+        );
+        focus_outline(ui, &response, item);
+        response.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, active, *label));
+        if response.clicked() {
+            clicked = Some(index);
+        }
+    }
+    clicked
+}
+
+/// A full-width list row: filled on hover, the accent when `current`, a
+/// dim detail at the right. A disabled row is faint and does not react.
 pub fn list_row(ui: &mut Ui, label: &str, detail: &str, current: bool, enabled: bool) -> Response {
     let width = ui.available_width();
     let sense = if enabled {
@@ -288,16 +670,17 @@ pub fn list_row(ui: &mut Ui, label: &str, detail: &str, current: bool, enabled: 
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, LINE), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW), sense);
     if ui.is_rect_visible(rect) {
-        let inverted = enabled && (current || response.hovered());
-        let (text, secondary) = match (enabled, inverted) {
-            (false, _) => (Token::Faint, Token::Faint),
-            (true, true) => (Token::Base, Token::Faint),
-            (true, false) => (Token::Text, Token::Dim),
+        let (fill, text, secondary) = match (enabled, current, response.hovered()) {
+            (false, _, _) => (None, Token::Faint, Token::Faint),
+            (true, true, _) => (Some(Token::Accent), Token::AccentText, Token::AccentText),
+            (true, false, true) => (Some(Token::HoverFill), Token::Text, Token::Text),
+            (true, false, false) => (None, Token::Text, Token::Dim),
         };
-        if inverted {
-            ui.painter().rect_filled(rect, 0.0, Token::Text.color());
+        if let Some(fill) = fill {
+            ui.painter()
+                .rect_filled(rect, radius::CONTROL, fill.color());
         }
         let inset = space::S8;
         let right = paint_text(
@@ -334,13 +717,13 @@ pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Re
                     .font(Role::Body.font())
                     .color(Token::Faint.color()),
             )
-            .margin(egui::Margin::symmetric(6, 2))
+            .margin(egui::Margin::symmetric(8, 3))
             .desired_width(width),
     )
 }
 
-/// A bordered popover box at `pos`: base fill, dim border, 12 × 8 px
-/// padding, no shadow.
+/// A popover card at `pos`: surface fill, hairline border, rounded
+/// corners and a soft shadow.
 pub fn popover<R>(
     ctx: &egui::Context,
     id: Id,
@@ -365,12 +748,14 @@ pub fn popover<R>(
         })
 }
 
-/// The frame of a popover: the base fill and a dim hairline border.
+/// The frame of a popover or a modal.
 fn popover_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(Token::Base.color())
-        .stroke(Token::Dim.hairline())
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .fill(Token::Surface.color())
+        .stroke(Token::Hairline.hairline())
+        .corner_radius(radius::CARD)
+        .shadow(shadow())
+        .inner_margin(egui::Margin::symmetric(12, 10))
 }
 
 /// A popover in the middle of the screen over a dimmed backdrop. The UI
@@ -395,7 +780,7 @@ pub fn modal<R>(
     (response.inner, escape)
 }
 
-/// A popover title: medium text at the left, a dim detail at the right.
+/// A popover title: semibold text at the left, a dim detail at the right.
 pub fn popover_title(ui: &mut Ui, title: &str, detail: &str) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE), Sense::hover());
@@ -420,12 +805,24 @@ pub fn popover_title(ui: &mut Ui, title: &str, detail: &str) {
     ui.add_space(space::S8);
 }
 
-/// A label row and a horizontal track for a continuous value: the name at
-/// the left, the reading at the right, a 2 px track with a 2 × 12 px
-/// marker under them. Drag moves the value (Shift: finely); a click alone
-/// does not. Ctrl-click (Cmd-click on macOS) sets `reset`. Returns the new value
-/// while the operator moves it. A disabled slider is faint and does not
-/// react.
+/// A rounded 4 px track across `rect`'s middle with an 8 × 14 px thumb at
+/// `position`. Returns the track.
+fn paint_track(ui: &Ui, rect: Rect, position: f32, enabled: bool) -> Rect {
+    let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 4.0));
+    let painter = ui.painter();
+    painter.rect_filled(track, radius::SMALL, Token::SegmentOff.color());
+    let x = track.left() + track.width() * position;
+    let thumb = Rect::from_center_size(Pos2::new(x, track.center().y), Vec2::new(8.0, 14.0));
+    let token = if enabled { Token::Text } else { Token::Faint };
+    painter.rect_filled(thumb, egui::CornerRadius::same(3), token.color());
+    track
+}
+
+/// A label row and a rounded track for a continuous value: the name at the
+/// left, the reading at the right, the track under them. Drag moves the
+/// value (Shift: finely); a click alone does not. Ctrl-click (Cmd-click on
+/// macOS) sets `reset`. Returns the new value while the operator moves it.
+/// A disabled slider is faint and does not react.
 pub fn slider(
     ui: &mut Ui,
     id: Id,
@@ -438,20 +835,19 @@ pub fn slider(
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE * 2.0), Sense::hover());
     let label_row = Rect::from_min_size(rect.min, Vec2::new(width, LINE));
-    let track = Rect::from_center_size(
+    let track_rect = Rect::from_center_size(
         Pos2::new(rect.center().x, label_row.bottom() + space::S6),
-        Vec2::new(width, 2.0),
+        Vec2::new(width - 8.0, 14.0),
     );
     let sense = if enabled {
         Sense::click_and_drag()
     } else {
         Sense::hover()
     };
-    let response = ui.interact(track.expand2(Vec2::Y * space::S6), id, sense);
+    let response = ui.interact(track_rect.expand2(Vec2::new(4.0, 2.0)), id, sense);
     // The drag keeps a position, not a value, so it can leave "Off".
     let position = drag_position(ui, &response, id, scale.position(value));
     let shown = scale.value(position);
-    let painter = ui.painter();
     paint_text(
         ui,
         label_row.left_center(),
@@ -466,23 +862,68 @@ pub fn slider(
         label_row.right_center(),
         Align2::RIGHT_CENTER,
         scale.label(shown),
-        Role::Body,
+        Role::Mono,
         if enabled { Token::Text } else { Token::Dim },
         width / 2.0,
     );
-    painter.rect_filled(track, 0.0, Token::Faint.color());
-    let x = track.left() + track.width() * position;
-    let marker = match (enabled, response.hovered() || response.dragged()) {
-        (false, _) => Token::Faint,
-        (true, true) => Token::Text,
-        (true, false) => Token::Dim,
+    let track = paint_track(ui, track_rect, position, enabled);
+    focus_outline(ui, &response, track_rect);
+    response.widget_info(|| WidgetInfo::slider(enabled, f64::from(shown), name));
+    let target = horizontal_target(ui, &response, track, position, scale.position(reset));
+    keep_drag(ui, &response, id, target);
+    target
+        .map(|position| scale.value(position))
+        .filter(|target| target.total_cmp(&shown).is_ne())
+}
+
+/// A one-row slider: a track, then the reading in mono at the right. It
+/// acts as [`slider`]; `name` is for screen readers. Under 80 px wide it
+/// leaves out the reading and shows it on hover.
+pub fn inline_slider(
+    ui: &mut Ui,
+    id: Id,
+    name: &str,
+    value: f32,
+    scale: Scale,
+    reset: f32,
+    enabled: bool,
+) -> Option<f32> {
+    const READING: f32 = 30.0;
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE), Sense::hover());
+    let reading = if width >= 80.0 {
+        READING + space::S4
+    } else {
+        4.0
     };
-    painter.rect_filled(
-        Rect::from_center_size(Pos2::new(x, track.center().y), Vec2::new(2.0, 12.0)),
-        0.0,
-        marker.color(),
+    let track_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 4.0, rect.top()),
+        Pos2::new(rect.right() - reading, rect.bottom()),
     );
-    focus_outline(ui, &response, track);
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(track_rect, id, sense);
+    let position = drag_position(ui, &response, id, scale.position(value));
+    let shown = scale.value(position);
+    let track = paint_track(ui, track_rect, position, enabled);
+    let response = if width >= 80.0 {
+        paint_text(
+            ui,
+            rect.right_center(),
+            Align2::RIGHT_CENTER,
+            scale.label(shown),
+            Role::Mono,
+            Token::Dim,
+            READING,
+        );
+        response
+    } else {
+        response.on_hover_text(scale.label(shown))
+    };
+    focus_outline(ui, &response, track_rect);
     response.widget_info(|| WidgetInfo::slider(enabled, f64::from(shown), name));
     let target = horizontal_target(ui, &response, track, position, scale.position(reset));
     keep_drag(ui, &response, id, target);
@@ -516,7 +957,7 @@ fn horizontal_target(
 
 /// An action for a change that cannot be undone, such as a removal. The
 /// first click arms it: `armed` holds `this`, and the action shows
-/// `confirm`, inverted. The second click returns true and disarms it.
+/// `confirm`, selected. The second click returns true and disarms it.
 pub fn two_step<T: PartialEq>(
     ui: &mut Ui,
     armed: &mut Option<T>,
@@ -568,23 +1009,29 @@ fn segment_token(lit: bool, hot: bool, online: bool) -> Token {
     }
 }
 
-/// The number of segments that fit `length` at 3 px plus a 2 px gap.
+/// A meter segment's length and the gap after it: fine segments.
+const SEGMENT: f32 = 2.0;
+const SEGMENT_GAP: f32 = 1.0;
+
+/// The number of segments that fit `length`.
 fn segment_count(length: f32) -> usize {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "a meter is a few hundred pixels long"
     )]
-    let count = ((length + space::S2) / (3.0 + space::S2)).floor().max(1.0) as usize;
+    let count = ((length + SEGMENT_GAP) / (SEGMENT + SEGMENT_GAP))
+        .floor()
+        .max(1.0) as usize;
     count
 }
 
 /// Segments in the fault colour at the top of every meter: above -3 dBFS.
 const HOT_DB: f32 = -3.0;
 
-/// A vertical segmented meter in `rect`: one column per peak, 3 px
-/// segments with 2 px gaps, the held peak lit, the top segments in the
-/// fault colour. `online` false draws lit segments faint.
+/// A vertical segmented meter in `rect`: one column per peak, fine
+/// segments, the held peak lit, the top segments in the fault colour.
+/// `online` false draws lit segments faint.
 pub fn vertical_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: bool) {
     let columns = peaks.len().max(1);
     #[allow(clippy::cast_precision_loss, reason = "one or two columns")]
@@ -599,18 +1046,17 @@ pub fn vertical_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: boo
         let left = rect.left() + column as f32 * (column_width + space::S2);
         for index in 0..count {
             #[allow(clippy::cast_precision_loss, reason = "small counts")]
-            let (bottom, top_fraction) = (
-                rect.bottom() - index as f32 * (3.0 + space::S2),
+            let (bottom, base_fraction, top_fraction) = (
+                rect.bottom() - index as f32 * (SEGMENT + SEGMENT_GAP),
+                index as f32 / count as f32,
                 (index + 1) as f32 / count as f32,
             );
-            #[allow(clippy::cast_precision_loss, reason = "small counts")]
-            let base_fraction = index as f32 / count as f32;
             let lit = level > base_fraction
                 || (held > base_fraction && held <= top_fraction && held > 0.0);
             let hot = top_fraction > fraction(HOT_DB);
             painter.rect_filled(
                 Rect::from_min_max(
-                    Pos2::new(left, bottom - 3.0),
+                    Pos2::new(left, bottom - SEGMENT),
                     Pos2::new(left + column_width, bottom),
                 ),
                 0.0,
@@ -625,18 +1071,18 @@ pub fn vertical_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: boo
 pub fn horizontal_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: bool) {
     let rows = peaks.len().max(1);
     #[allow(clippy::cast_precision_loss, reason = "one or two rows")]
-    let row_height = (rect.height() - space::S2 * (rows - 1) as f32) / rows as f32;
+    let row_height = (rect.height() - HAIRLINE * (rows - 1) as f32) / rows as f32;
     let count = segment_count(rect.width());
     let painter = ui.painter();
     for row in 0..rows {
         let peak = peaks.get(row).copied().unwrap_or_default();
         let level = fraction(peak.level(now));
         #[allow(clippy::cast_precision_loss, reason = "small counts")]
-        let top = rect.top() + row as f32 * (row_height + space::S2);
+        let top = rect.top() + row as f32 * (row_height + HAIRLINE);
         for index in 0..count {
             #[allow(clippy::cast_precision_loss, reason = "small counts")]
             let (left, base_fraction, top_fraction) = (
-                rect.left() + index as f32 * (3.0 + space::S2),
+                rect.left() + index as f32 * (SEGMENT + SEGMENT_GAP),
                 index as f32 / count as f32,
                 (index + 1) as f32 / count as f32,
             );
@@ -644,7 +1090,7 @@ pub fn horizontal_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: b
             painter.rect_filled(
                 Rect::from_min_max(
                     Pos2::new(left, top),
-                    Pos2::new(left + 3.0, top + row_height),
+                    Pos2::new(left + SEGMENT, top + row_height),
                 ),
                 0.0,
                 segment_token(level > base_fraction, hot, online).color(),
@@ -654,7 +1100,7 @@ pub fn horizontal_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: b
 }
 
 /// A horizontal gain-reduction bar in `rect`: fills from the right, 0 to
-/// 24 dB, in the text colour.
+/// 24 dB, in the warn colour.
 pub fn reduction_meter(ui: &Ui, rect: Rect, db: f32) {
     let count = segment_count(rect.width());
     let lit = (db / 24.0).clamp(0.0, 1.0);
@@ -662,16 +1108,21 @@ pub fn reduction_meter(ui: &Ui, rect: Rect, db: f32) {
     for index in 0..count {
         #[allow(clippy::cast_precision_loss, reason = "small counts")]
         let (right, base_fraction) = (
-            rect.right() - index as f32 * (3.0 + space::S2),
+            rect.right() - index as f32 * (SEGMENT + SEGMENT_GAP),
             index as f32 / count as f32,
         );
+        let token = if lit > base_fraction && db > 0.05 {
+            Token::Warn
+        } else {
+            Token::SegmentOff
+        };
         painter.rect_filled(
             Rect::from_min_max(
-                Pos2::new(right - 3.0, rect.top()),
+                Pos2::new(right - SEGMENT, rect.top()),
                 Pos2::new(right, rect.bottom()),
             ),
             0.0,
-            segment_token(lit > base_fraction && db > 0.05, false, true).color(),
+            token.color(),
         );
     }
 }

@@ -1,0 +1,335 @@
+//! The name bar: one tile per strip, always at the bottom of the window.
+//!
+//! The tiles show the mixer's layer and line up with its columns; the
+//! main section's tiles stay at the right. At the left, under the layer
+//! rail, a cell names the layer and steps through the layers, so the
+//! operator can change layer from every screen. A tile shows the strip's
+//! number, name and colour, its post-fader level, and a flag when it is
+//! muted, soloed or named by a rejection. A click selects the strip; a
+//! double-click opens it on the strip page.
+
+use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
+use lambda_model::{Show, Solo, StripRef};
+
+use crate::app::{Cx, Overlay, Screen};
+use crate::screens::mixer::{self, Slot, solo_of};
+use crate::screens::strip::{STRIP_WIDTH, peaks, rail_colour, rejected};
+use crate::theme::widgets::{
+    ChipTone, chip_at, chip_width, dashed_rect, dot, horizontal_meter, paint_text,
+};
+use crate::theme::{CHIP, DOT, HAIRLINE, Role, Token, radius, space};
+
+/// Draws the name bar into the bottom panel.
+pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let full = ui.max_rect();
+    ui.painter().hline(
+        full.x_range(),
+        full.top() + HAIRLINE / 2.0,
+        Token::Hairline.hairline(),
+    );
+    let Some(show) = cx.mirror.show() else {
+        return;
+    };
+    let row = Rect::from_min_max(
+        Pos2::new(full.left() + space::S12, full.top() + space::S6),
+        Pos2::new(full.right() - space::S12, full.bottom() - space::S10),
+    );
+    let (rail, strips, main) = mixer::split(row, show);
+    ui.painter().vline(
+        mixer::divider(main),
+        main.y_range(),
+        Token::Hairline.hairline(),
+    );
+    layer_cell(ui, cx, show, rail);
+    let size = show.layers.size;
+    let slots = mixer::current(show, cx.view)
+        .map(|layer| mixer::layer_slots(show, &layer))
+        .unwrap_or_default();
+    for (index, slot) in slots.into_iter().enumerate() {
+        let rect = mixer::column_rect(strips, size, index);
+        match slot {
+            Slot::Strip(strip, label) => tile(ui, cx, show, strip, &label, rect, index),
+            Slot::Add(_) | Slot::Empty => {
+                let border = if cx.view.layer_edit {
+                    Token::Accent
+                } else {
+                    Token::HoverFill
+                };
+                dashed_rect(ui, rect, border, radius::TILE);
+                assign_target(ui, cx, rect, index);
+            }
+        }
+    }
+    let mut left = main.left();
+    for (strip, label) in mixer::mains(show) {
+        let rect = Rect::from_min_size(
+            Pos2::new(left, row.top()),
+            Vec2::new(STRIP_WIDTH, row.height()),
+        );
+        tile_at(ui, cx, show, strip, &label, rect);
+        left += STRIP_WIDTH + space::S6;
+    }
+    let rect = Rect::from_min_size(
+        Pos2::new(left, row.top()),
+        Vec2::new(STRIP_WIDTH, row.height()),
+    );
+    cue_tile(ui, show, rect);
+}
+
+/// The layer cell under the rail: "Layer" over the shown layer's letter,
+/// with a step to the previous layer at the left and the next at the
+/// right.
+fn layer_cell(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius::TILE, Token::Surface.color());
+    painter.rect_stroke(
+        rect,
+        radius::TILE,
+        Token::Hairline.hairline(),
+        egui::StrokeKind::Inside,
+    );
+    let count = mixer::layers(show).len();
+    let shown = mixer::current_index(show, cx.view);
+    let label = mixer::letter(shown);
+    paint_text(
+        ui,
+        Pos2::new(rect.center().x, rect.top() + space::S6 + 8.0),
+        Align2::CENTER_CENTER,
+        "Layer",
+        Role::Label,
+        Token::Dim,
+        rect.width(),
+    );
+    let y = rect.bottom() - space::S6 - CHIP / 2.0;
+    paint_text(
+        ui,
+        Pos2::new(rect.center().x, y),
+        Align2::CENTER_CENTER,
+        label,
+        Role::Label,
+        Token::Text,
+        rect.width() - space::S24,
+    );
+    let half = |left: bool| {
+        let x = if left { rect.left() } else { rect.center().x };
+        Rect::from_min_size(
+            Pos2::new(x, rect.top()),
+            Vec2::new(rect.width() / 2.0, rect.height()),
+        )
+    };
+    for (left, arrow, enabled, to) in [
+        (true, "‹", shown > 0, shown.saturating_sub(1)),
+        (false, "›", shown + 1 < count, shown + 1),
+    ] {
+        let area = half(left);
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let response = ui.interact(area, Id::new(("layer-step", left)), sense);
+        let token = match (enabled, response.hovered()) {
+            (false, _) => Token::Faint,
+            (true, true) => Token::Text,
+            (true, false) => Token::Dim,
+        };
+        let x = if left {
+            rect.left() + space::S8
+        } else {
+            rect.right() - space::S8
+        };
+        paint_text(
+            ui,
+            Pos2::new(x, y),
+            Align2::CENTER_CENTER,
+            arrow,
+            Role::Body,
+            token,
+            f32::INFINITY,
+        );
+        let hint = if left { "Previous layer" } else { "Next layer" };
+        if response.on_hover_text(hint).clicked() {
+            cx.view.layer = to;
+        }
+    }
+}
+
+/// The frame of a tile: the surface, a wash of the strip colour, the
+/// colour bar and the border.
+fn frame(ui: &Ui, rect: Rect, colour: egui::Color32, border: Token, ring: bool) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius::TILE, Token::Surface.color());
+    painter.rect_filled(rect, radius::TILE, colour.gamma_multiply(0.08));
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(rect.left() + space::S8, rect.top()),
+            Pos2::new(rect.right() - space::S8, rect.top() + 3.0),
+        ),
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 2,
+            se: 2,
+        },
+        colour,
+    );
+    if ring {
+        painter.rect_stroke(
+            rect.expand(space::S2),
+            radius::TILE,
+            egui::Stroke::new(space::S2, Token::Accent.color().gamma_multiply(0.3)),
+            egui::StrokeKind::Outside,
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        radius::TILE,
+        border.hairline(),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// The number and the name on the tile's first line.
+fn title(ui: &Ui, rect: Rect, label: &str, name: &str) {
+    let y = rect.top() + space::S6 + 9.0;
+    let number = paint_text(
+        ui,
+        Pos2::new(rect.left() + space::S8, y),
+        Align2::LEFT_CENTER,
+        label,
+        Role::Mono,
+        Token::Dim,
+        f32::INFINITY,
+    );
+    paint_text(
+        ui,
+        Pos2::new(number.right() + space::S6, y),
+        Align2::LEFT_CENTER,
+        name,
+        Role::Strong,
+        Token::Text,
+        (rect.right() - number.right() - space::S6 * 2.0).max(0.0),
+    );
+}
+
+/// In layer edit mode, `rect` picks the strip of column `index`: a click
+/// opens the strip picker.
+fn assign_target(ui: &Ui, cx: &mut Cx<'_>, rect: Rect, index: usize) {
+    if !cx.view.layer_edit {
+        return;
+    }
+    let response = ui
+        .interact(rect, Id::new(("name-assign", index)), Sense::click())
+        .on_hover_text("Pick the strip of this column");
+    if response.clicked() {
+        cx.view.overlay = Some((
+            Overlay::AssignColumn(index),
+            Pos2::new(rect.left(), rect.top() - 420.0),
+        ));
+    }
+}
+
+/// The tile of the strip in column `index` of the shown layer. In layer
+/// edit mode it has the accent outline and a click picks its strip.
+#[allow(clippy::too_many_arguments, reason = "one tile's place")]
+fn tile(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    strip: StripRef,
+    label: &str,
+    rect: Rect,
+    index: usize,
+) {
+    tile_at(ui, cx, show, strip, label, rect);
+    if cx.view.layer_edit {
+        dashed_rect(ui, rect.expand(space::S2), Token::Accent, radius::TILE);
+        assign_target(ui, cx, rect, index);
+    }
+}
+
+/// One strip's tile in `rect`.
+fn tile_at(ui: &Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, label: &str, rect: Rect) {
+    let Some(view) = mixer::strip_view(show, strip) else {
+        return;
+    };
+    let id = Id::new(("name-tile", strip));
+    let response = ui.interact(rect, id, Sense::click());
+    let selected = cx.view.selected == Some(strip);
+    let border = if response.hovered() && !selected {
+        Token::Dim
+    } else {
+        Token::Hairline
+    };
+    frame(ui, rect, rail_colour(view.colour), border, selected);
+    title(ui, rect, label, view.name);
+    let y = rect.bottom() - space::S6 - CHIP / 2.0;
+    let mut right = rect.right() - space::S8;
+    let flag = |ui: &Ui, right: f32, text: &str, tone: ChipTone| {
+        let width = chip_width(ui, text);
+        let chip = Rect::from_min_size(
+            Pos2::new(right - width, y - CHIP / 2.0),
+            Vec2::new(width, CHIP),
+        );
+        chip_at(ui, chip, id.with(text), text, tone, false);
+        chip.left() - space::S4
+    };
+    if rejected(cx, show, strip) {
+        dot(ui, Pos2::new(right - DOT / 2.0, y), Token::Fault);
+        right -= DOT + space::S4;
+    }
+    match view.solo {
+        Solo::Pfl => right = flag(ui, right, "PFL", ChipTone::Info),
+        Solo::Afl => right = flag(ui, right, "AFL", ChipTone::Info),
+        Solo::Off => {}
+    }
+    if view.mute {
+        right = flag(ui, right, "M", ChipTone::Warn);
+    }
+    let [_, _, post] = peaks(cx, strip, view.width);
+    let meter = Rect::from_min_max(
+        Pos2::new(rect.left() + space::S8, y - 2.0),
+        Pos2::new(right, y + 2.0),
+    );
+    if meter.width() > space::S8 {
+        horizontal_meter(ui, meter, &post[..1.min(post.len())], cx.now, cx.online);
+    }
+    let name = format!("{label} {}", view.name);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &name)
+    });
+    if response.clicked() {
+        cx.view.select(strip);
+    }
+    if response.double_clicked() {
+        cx.view.select(strip);
+        cx.view.screen = Screen::Strip;
+    }
+}
+
+/// The cue bus's tile: its name and the solo count.
+fn cue_tile(ui: &Ui, show: &Show, rect: Rect) {
+    frame(ui, rect, Token::Info.color(), Token::Hairline, false);
+    title(ui, rect, "Q", "Cue");
+    let soloed = show
+        .strips()
+        .filter(|strip| solo_of(show, strip.strip_ref()) != Solo::Off)
+        .count();
+    let text = if soloed == 0 {
+        "No solo".to_owned()
+    } else {
+        format!("Solo · {soloed}")
+    };
+    paint_text(
+        ui,
+        Pos2::new(
+            rect.left() + space::S8,
+            rect.bottom() - space::S6 - CHIP / 2.0,
+        ),
+        Align2::LEFT_CENTER,
+        text,
+        Role::Label,
+        if soloed == 0 { Token::Dim } else { Token::Info },
+        rect.width() - space::S16,
+    );
+}

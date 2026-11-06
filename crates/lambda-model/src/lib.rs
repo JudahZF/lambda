@@ -1,5 +1,5 @@
 //! Versioned Lambda show model: channels, buses, inserts, FX instances,
-//! patch, cue bus, scenes, AES67 streams.
+//! patch, cue bus, scenes, AES67 streams, layers.
 //!
 //! - [`Show`] is the show document. [`load_show`] reads one of any
 //!   supported format version; [`cbor::encode`] writes one.
@@ -23,6 +23,7 @@ mod edit;
 mod error;
 mod fx;
 mod id;
+mod layer;
 mod migrate;
 mod param;
 mod patch;
@@ -46,7 +47,10 @@ pub use fx::{
     FxInstance, MAX_CLASS_ID_BYTES, MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES, ParamValues,
     PluginFx, PluginParamId, PluginPlatform, PluginRef, PluginValues,
 };
-pub use id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StreamId, StripRef, TemplateId};
+pub use id::{
+    BusId, ChannelId, FxId, LayerId, ObjectRef, SceneId, ShowId, StreamId, StripRef, TemplateId,
+};
+pub use layer::{Layer, LayerSize, Layers, MAX_LAYER_COLUMNS, MAX_LAYERS};
 pub use migrate::{LoadError, load_show};
 pub use param::{
     BusParam, ChannelParam, MAX_RAMP_MS, ParamGroup, ParamRef, ParamSet, ParamValue, Ramp,

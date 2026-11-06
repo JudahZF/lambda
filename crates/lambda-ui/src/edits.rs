@@ -1,5 +1,6 @@
 //! Builds the transactions of the screens: new channels (with a
-//! template), new buses, new FX instances, MIDI bindings and AES67 sends.
+//! template), new buses, new FX instances, MIDI bindings, AES67 sends and
+//! layers.
 //! Pure: the engine admits and commits them.
 
 use std::net::Ipv4Addr;
@@ -7,11 +8,13 @@ use std::num::NonZeroU8;
 
 use lambda_model::{
     AES67_CHANNELS, Aes67Send, Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId,
-    Edit, FxId, FxInstance, FxKind, InsertCount, InsertSlot, IoChannel, MidiAction, MidiBinding,
-    MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup, PacketTime,
-    ParamRef, PluginRef, SceneId, Show, StreamId, StripRef, TemplateId, U7, Width, range,
+    Edit, FxId, FxInstance, FxKind, InsertCount, InsertSlot, IoChannel, Layer, LayerId, MidiAction,
+    MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup,
+    PacketTime, ParamRef, PluginRef, SceneId, Show, StreamId, StripRef, TemplateId, U7, Width,
+    range,
 };
 
+use crate::screens::mixer::automatic_layers;
 use crate::screens::strip::{Base, base_param};
 
 /// What the add-channels form asks for.
@@ -373,6 +376,99 @@ impl SendForm {
             group,
         })
     }
+}
+
+/// The show's layers as its own: its layers, or for a show with none, its
+/// automatic layers with new IDs. With them, the edits that put the new
+/// ones in the show. Every layer edit starts here, so the first change to
+/// an automatic layer keeps the others as they showed.
+pub fn own_layers(show: &Show) -> (Vec<Layer>, Vec<Edit>) {
+    if !show.layers.layers.is_empty() {
+        return (show.layers.layers.clone(), Vec::new());
+    }
+    let layers: Vec<Layer> = automatic_layers(show, show.layers.size)
+        .into_iter()
+        .map(|shown| {
+            let mut columns = shown.columns;
+            trim(&mut columns);
+            Layer {
+                id: LayerId::generate(),
+                columns,
+            }
+        })
+        .collect();
+    let edits = layers.iter().cloned().map(Edit::PutLayer).collect();
+    (layers, edits)
+}
+
+/// Drops the empty columns at the end of a layer.
+fn trim(columns: &mut Vec<Option<StripRef>>) {
+    while columns.last() == Some(&None) {
+        columns.pop();
+    }
+}
+
+/// The edits that put `strip`, or nothing, in column `column` of layer
+/// `index`. `None` when there is no such layer.
+pub fn assign_column(
+    show: &Show,
+    index: usize,
+    column: usize,
+    strip: Option<StripRef>,
+) -> Option<Vec<Edit>> {
+    let (mut layers, mut edits) = own_layers(show);
+    let layer = layers.get_mut(index)?;
+    if layer.columns.len() <= column {
+        layer.columns.resize(column + 1, None);
+    }
+    layer.columns[column] = strip;
+    trim(&mut layer.columns);
+    edits.push(Edit::PutLayer(layer.clone()));
+    Some(edits)
+}
+
+/// The edits that add a layer at the end, with the next
+/// strips that are on no layer: channels, then buses that are not main
+/// buses, as many as the layer size.
+pub fn new_layer(show: &Show) -> Vec<Edit> {
+    let (layers, mut edits) = own_layers(show);
+    let placed: Vec<StripRef> = layers
+        .iter()
+        .flat_map(|layer| layer.columns.iter().flatten().copied())
+        .collect();
+    let channels = show.channels.iter().map(|ch| StripRef::Channel(ch.id));
+    let buses = show
+        .buses
+        .iter()
+        .filter(|bus| bus.preset != BusPreset::Main)
+        .map(|bus| StripRef::Bus(bus.id));
+    let columns = channels
+        .chain(buses)
+        .filter(|strip| !placed.contains(strip))
+        .take(show.layers.size.columns())
+        .map(Some)
+        .collect();
+    edits.push(Edit::PutLayer(Layer {
+        id: LayerId::generate(),
+        columns,
+    }));
+    edits
+}
+
+/// The edits that move layer `index` to position `to`.
+pub fn move_layer(show: &Show, index: usize, to: usize) -> Option<Vec<Edit>> {
+    let (layers, mut edits) = own_layers(show);
+    let layer = layers.get(index)?.id;
+    let to = u32::try_from(to).ok()?;
+    edits.push(Edit::MoveLayer { layer, to });
+    Some(edits)
+}
+
+/// The edits that remove layer `index`.
+pub fn remove_layer(show: &Show, index: usize) -> Option<Vec<Edit>> {
+    let (layers, mut edits) = own_layers(show);
+    edits.push(Edit::RemoveLayer(layers.get(index)?.id));
+    Some(edits)
 }
 
 #[cfg(test)]

@@ -82,7 +82,10 @@ impl Rejection {
                 ObjectRef::Fx(fx) => show
                     .fx_owner(fx)
                     .or_else(|| self.new_fx_slot(fx).map(|slot| slot.strip)),
-                ObjectRef::Scene(_) | ObjectRef::Template(_) | ObjectRef::Stream(_) => None,
+                ObjectRef::Scene(_)
+                | ObjectRef::Template(_)
+                | ObjectRef::Stream(_)
+                | ObjectRef::Layer(_) => None,
             })
             .collect()
     }

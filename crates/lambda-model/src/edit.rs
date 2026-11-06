@@ -11,7 +11,10 @@ use crate::aes67::{Aes67Receive, Aes67Send, ReceiveDelay};
 use crate::control::{MidiAction, MidiMap, OscSettings};
 use crate::error::ModelError;
 use crate::fx::{FxInstance, PluginFx};
-use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, StreamId, StripRef, TemplateId};
+use crate::id::{
+    BusId, ChannelId, FxId, LayerId, ObjectRef, SceneId, StreamId, StripRef, TemplateId,
+};
+use crate::layer::{Layer, LayerSize};
 use crate::param::{ParamRef, ParamSet};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
 use crate::scene::{RecallScope, Scene, StripSet};
@@ -247,6 +250,25 @@ pub enum Edit {
         #[n(1)]
         frames: u32,
     },
+    /// Adds a layer at the end, or replaces the one with the same ID.
+    #[n(35)]
+    PutLayer(#[n(0)] Layer),
+    /// Removes a layer.
+    #[n(36)]
+    RemoveLayer(#[n(0)] LayerId),
+    /// Moves a layer to position `to` of the layer order.
+    #[n(37)]
+    MoveLayer {
+        /// The layer.
+        #[n(0)]
+        layer: LayerId,
+        /// The new position.
+        #[n(1)]
+        to: u32,
+    },
+    /// Sets the number of columns that a surface shows of a layer.
+    #[n(38)]
+    SetLayerSize(#[n(0)] LayerSize),
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -526,6 +548,23 @@ impl Show {
                 self.aes67.delay = *delay;
                 Ok(())
             }
+            Edit::PutLayer(layer) => {
+                put(&mut self.layers.layers, layer.clone(), |l| l.id == layer.id);
+                Ok(())
+            }
+            Edit::RemoveLayer(id) => {
+                let index = self.layer_index(*id)?;
+                self.layers.layers.remove(index);
+                Ok(())
+            }
+            Edit::MoveLayer { layer, to } => {
+                let from = self.layer_index(*layer)?;
+                move_to(&mut self.layers.layers, from, *to)
+            }
+            Edit::SetLayerSize(size) => {
+                self.layers.size = *size;
+                Ok(())
+            }
             Edit::SetPluginState { fx, state } => {
                 state.clone_into(&mut self.plugin_mut(*fx)?.state);
                 Ok(())
@@ -650,8 +689,17 @@ impl Show {
         self.purge_all(&gone);
     }
 
-    /// Removes every reference to `gone` from scenes, safes and the MIDI
-    /// map.
+    /// The position of the layer `id` in the layer order.
+    fn layer_index(&self, id: LayerId) -> Result<usize, ModelError> {
+        self.layers
+            .layers
+            .iter()
+            .position(|layer| layer.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::Layer(id)))
+    }
+
+    /// Removes every reference to `gone` from scenes, safes, the MIDI map
+    /// and the layers. A layer keeps the column of a removed strip, empty.
     fn purge_all(&mut self, gone: &[Gone]) {
         let hit = |target: &ParamRef| gone.iter().any(|g| g.hits(target));
         let strip_gone = |strip: &StripRef| {
@@ -673,6 +721,16 @@ impl Show {
         self.midi
             .0
             .retain(|binding| !gone.iter().any(|g| g.hits_action(&binding.action)));
+        for column in self
+            .layers
+            .layers
+            .iter_mut()
+            .flat_map(|layer| layer.columns.iter_mut())
+        {
+            if column.as_ref().is_some_and(strip_gone) {
+                *column = None;
+            }
+        }
     }
 
     /// Removes every output patch that feeds one of the `len` output

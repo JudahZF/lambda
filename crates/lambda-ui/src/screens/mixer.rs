@@ -1,20 +1,243 @@
-//! The mixer: channel strips, then bus strips, in one horizontal scroll;
-//! the main section (main buses and the cue bus) stays at the right.
+//! The mixer: one layer of strips, chosen on the layer rail at the left,
+//! and the main section (main buses and the cue bus) at the right.
+//!
+//! As on a console, the operator makes layers and puts any strip on any of
+//! their columns. The show keeps them ([`lambda_model::Layers`]). A
+//! surface shows the layer size of columns (8, 12 or 16), so a layer never
+//! scrolls. A show with no layers shows automatic layers: the channels in
+//! order, then the buses that are not main buses, each with an "Add" column
+//! at its end. The first change to a layer makes the automatic layers the
+//! show's own ([`crate::edits::own_layers`]).
+//!
+//! The strip names are in the name bar ([`super::names`]), which shows the
+//! same layer and lines up with these columns through [`split`] and
+//! [`column_rect`].
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    BusPreset, CueSource, ParamRef, ParamSet, ParamValue, Show, Solo, Strip, StripRef,
+    Bus, BusPreset, CueSource, LayerId, LayerSize, MAX_LAYERS, ParamRef, ParamSet, ParamValue,
+    Show, Solo, Strip, StripRef,
 };
 use lambda_protocol::Request;
 
-use crate::app::{Command, Cx, Overlay};
-use crate::edits::{NewBus, NewChannels};
+use crate::app::{Command, Cx, Overlay, View};
+use crate::edits::{NewBus, NewChannels, new_layer};
 use crate::screens::strip::{STRIP_WIDTH, StripView, column, fader};
-use crate::theme::widgets::{action, paint_text, picker};
-use crate::theme::{LINE, Role, Token, space};
+use crate::theme::widgets::{
+    ChipTone, card, chip_at, chip_width, dashed_rect, paint_text, picker, toggle_at,
+};
+use crate::theme::{CHIP, HAIRLINE, LINE, ROW, Role, Token, radius, space};
 
-/// The height of the mixer's action line.
-const TOOLBAR: f32 = LINE + space::S16;
+/// The width of the layer rail.
+pub const RAIL: f32 = 72.0;
+
+/// The strips of automatic layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripGroup {
+    /// Channels.
+    Channels,
+    /// Buses that are not main buses.
+    Buses,
+}
+
+/// A layer as the mixer shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownLayer {
+    /// The show's layer; `None` for an automatic layer.
+    pub id: Option<LayerId>,
+    /// The columns, exactly the layer size of them.
+    pub columns: Vec<Option<StripRef>>,
+    /// An automatic layer's "Add" column and what it adds.
+    pub add: Option<(usize, StripGroup)>,
+}
+
+/// One column of a layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// A strip and its operator number, such as `01` or `B2`.
+    Strip(StripRef, String),
+    /// The dashed "Add channels" or "Add bus" column of an automatic layer.
+    Add(StripGroup),
+    /// No strip. A click puts one there.
+    Empty,
+}
+
+/// The buses that automatic layers hold: every bus but the main buses.
+fn layer_buses(show: &Show) -> impl Iterator<Item = &Bus> {
+    show.buses
+        .iter()
+        .filter(|bus| bus.preset != BusPreset::Main)
+}
+
+/// The strips of a group, in order, with their operator numbers.
+fn strips_of(show: &Show, group: StripGroup) -> Vec<(StripRef, String)> {
+    match group {
+        StripGroup::Channels => (1..)
+            .zip(&show.channels)
+            .map(|(number, ch)| (StripRef::Channel(ch.id), format!("{number:02}")))
+            .collect(),
+        StripGroup::Buses => (1..)
+            .zip(layer_buses(show))
+            .map(|(number, bus)| (StripRef::Bus(bus.id), format!("B{number}")))
+            .collect(),
+    }
+}
+
+/// The letter of the layer at `index`: `A` to `Z`, then `AA`, `AB` and on.
+pub fn letter(index: usize) -> String {
+    const LETTERS: &[u8; 26] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut letters = Vec::new();
+    let mut rest = index + 1;
+    while rest > 0 {
+        rest -= 1;
+        letters.push(char::from(LETTERS[rest % 26]));
+        rest /= 26;
+    }
+    letters.iter().rev().collect()
+}
+
+/// The automatic layers of `show` at `size`: the channels, then the buses
+/// that are not main buses. Each group has room for its "Add" column.
+pub fn automatic_layers(show: &Show, size: LayerSize) -> Vec<ShownLayer> {
+    let count = size.columns();
+    let mut layers = Vec::new();
+    for group in [StripGroup::Channels, StripGroup::Buses] {
+        let strips: Vec<StripRef> = strips_of(show, group).into_iter().map(|(s, _)| s).collect();
+        for first in (0..=strips.len()).step_by(count) {
+            let columns = (first..first + count)
+                .map(|position| strips.get(position).copied())
+                .collect();
+            let add = (first..first + count)
+                .contains(&strips.len())
+                .then_some((strips.len() - first, group));
+            layers.push(ShownLayer {
+                id: None,
+                columns,
+                add,
+            });
+        }
+    }
+    layers
+}
+
+/// The layers that the mixer shows: the show's own, or its automatic
+/// layers when it has none.
+pub fn layers(show: &Show) -> Vec<ShownLayer> {
+    let size = show.layers.size;
+    if show.layers.layers.is_empty() {
+        return automatic_layers(show, size);
+    }
+    show.layers
+        .layers
+        .iter()
+        .map(|layer| ShownLayer {
+            id: Some(layer.id),
+            columns: (0..size.columns())
+                .map(|index| layer.column(index))
+                .collect(),
+            add: None,
+        })
+        .collect()
+}
+
+/// The index of the shown layer: the view's, or the last layer when the
+/// show has fewer.
+pub fn current_index(show: &Show, view: &View) -> usize {
+    view.layer.min(layers(show).len().saturating_sub(1))
+}
+
+/// The shown layer.
+pub fn current(show: &Show, view: &View) -> Option<ShownLayer> {
+    layers(show).into_iter().nth(current_index(show, view))
+}
+
+/// The columns of `layer`.
+pub fn layer_slots(show: &Show, layer: &ShownLayer) -> Vec<Slot> {
+    (0..layer.columns.len())
+        .map(|index| match (layer.columns[index], layer.add) {
+            (Some(strip), _) => Slot::Strip(strip, strip_label(show, strip)),
+            (None, Some((at, group))) if at == index => Slot::Add(group),
+            (None, _) => Slot::Empty,
+        })
+        .collect()
+}
+
+/// Asks for a new layer size. With automatic layers, the view moves to
+/// the layer that holds the first strip of the layer that showed.
+pub fn set_layer_size(cx: &mut Cx<'_>, show: &Show, size: LayerSize) {
+    if show.layers.layers.is_empty() {
+        let first =
+            current(show, cx.view).and_then(|layer| layer.columns.into_iter().flatten().next());
+        cx.view.layer = automatic_layers(show, size)
+            .iter()
+            .position(|layer| first.is_some_and(|first| layer.columns.contains(&Some(first))))
+            .unwrap_or(0);
+    }
+    cx.transact(vec![lambda_model::Edit::SetLayerSize(size)]);
+}
+
+/// The main buses of the main section and their numbers, `M1` on.
+pub fn mains(show: &Show) -> Vec<(StripRef, String)> {
+    (1..)
+        .zip(
+            show.buses
+                .iter()
+                .filter(|bus| bus.preset == BusPreset::Main),
+        )
+        .map(|(number, bus)| (StripRef::Bus(bus.id), format!("M{number}")))
+        .collect()
+}
+
+/// The operator number of a strip: `01`, `B1` or `M1`.
+pub fn strip_label(show: &Show, strip: StripRef) -> String {
+    [StripGroup::Channels, StripGroup::Buses]
+        .into_iter()
+        .flat_map(|group| strips_of(show, group))
+        .chain(mains(show))
+        .find_map(|(found, label)| (found == strip).then_some(label))
+        .unwrap_or_default()
+}
+
+/// Splits `rect` into the layer rail at the left, the layer's columns, and
+/// the main section at the right: the main buses, then the cue column,
+/// after a divider.
+pub fn split(rect: Rect, show: &Show) -> (Rect, Rect, Rect) {
+    #[allow(clippy::cast_precision_loss, reason = "a few main buses")]
+    let count = (mains(show).len() + 1) as f32;
+    let width = count * STRIP_WIDTH + (count - 1.0) * space::S6;
+    let main = Rect::from_min_max(Pos2::new(rect.right() - width, rect.top()), rect.max);
+    let rail = Rect::from_min_size(rect.min, Vec2::new(RAIL, rect.height()));
+    let strips = Rect::from_min_max(
+        Pos2::new(rail.right() + space::S12, rect.top()),
+        Pos2::new(main.left() - space::S6 * 2.0 - HAIRLINE, rect.bottom()),
+    );
+    (rail, strips, main)
+}
+
+/// The rectangle of column `index` of a layer of `size` in `strips`.
+pub fn column_rect(strips: Rect, size: LayerSize, index: usize) -> Rect {
+    #[allow(clippy::cast_precision_loss, reason = "at most 16 columns")]
+    let (count, index) = (size.columns() as f32, index as f32);
+    let width = (strips.width() - space::S6 * (count - 1.0)) / count;
+    Rect::from_min_size(
+        Pos2::new(strips.left() + index * (width + space::S6), strips.top()),
+        Vec2::new(width, strips.height()),
+    )
+}
+
+/// The x of the divider between the strips and the main section.
+pub fn divider(main: Rect) -> f32 {
+    main.left() - space::S6 - HAIRLINE / 2.0
+}
+
+/// The mixer's area in the central panel: the gutter at the sides and the
+/// top, a smaller one over the name bar.
+pub fn area(full: Rect) -> Rect {
+    Rect::from_min_max(
+        full.min + Vec2::splat(space::S12),
+        full.max - Vec2::new(space::S12, space::S10),
+    )
+}
 
 /// Draws the mixer.
 pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
@@ -28,94 +251,54 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         centred(ui, message);
         return;
     };
-    toolbar(ui, cx, show);
-    let body = ui.available_rect_before_wrap();
-    let mains: Vec<_> = show
-        .buses
-        .iter()
-        .filter(|bus| bus.preset == BusPreset::Main)
-        .collect();
-    #[allow(clippy::cast_precision_loss, reason = "a few main buses")]
-    let main_width = (mains.len() + 1) as f32 * STRIP_WIDTH + space::S8;
-    let main_rect = Rect::from_min_max(
-        Pos2::new(body.right() - main_width, body.top()),
-        body.right_bottom(),
+    let full = ui.available_rect_before_wrap();
+    ui.allocate_rect(full, Sense::hover());
+    let (rail_rect, strips_rect, main_rect) = split(area(full), show);
+    ui.painter().vline(
+        divider(main_rect),
+        main_rect.y_range(),
+        Token::Hairline.hairline(),
     );
-    let strips_rect =
-        Rect::from_min_max(body.left_top(), Pos2::new(main_rect.left(), body.bottom()));
-    let mut strips = ui.new_child(UiBuilder::new().id_salt("strips").max_rect(strips_rect));
-    egui::ScrollArea::horizontal()
-        .auto_shrink(false)
-        .show(&mut strips, |ui| {
-            // Not `horizontal`: it caps the row at one line, and a strip
-            // column takes the full height.
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                if show.channels.is_empty() {
-                    let (rect, _) = ui.allocate_exact_size(
-                        Vec2::new(320.0, ui.available_height()),
-                        Sense::hover(),
-                    );
-                    paint_text(
-                        ui,
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        "No channels yet. Add channels to start.",
-                        Role::Body,
-                        Token::Dim,
-                        rect.width(),
-                    );
+    rail(ui, cx, show, rail_rect);
+    let size = show.layers.size;
+    let slots = current(show, cx.view)
+        .map(|layer| layer_slots(show, &layer))
+        .unwrap_or_default();
+    for (index, slot) in slots.into_iter().enumerate() {
+        let rect = column_rect(strips_rect, size, index);
+        match slot {
+            Slot::Strip(strip, _) => {
+                if let Some(view) = strip_view(show, strip) {
+                    let mut child =
+                        ui.new_child(UiBuilder::new().id_salt(("column", index)).max_rect(rect));
+                    column(&mut child, cx, show, view, rect.width());
                 }
-                for (index, channel) in show.channels.iter().enumerate() {
-                    column(
-                        ui,
-                        cx,
-                        show,
-                        StripView::channel(channel),
-                        &format!("{:02}", index + 1),
-                    );
-                }
-                let buses = show
-                    .buses
-                    .iter()
-                    .filter(|bus| bus.preset != BusPreset::Main);
-                for (index, bus) in buses.enumerate() {
-                    if index == 0 {
-                        ui.add_space(space::S8);
-                    }
-                    column(
-                        ui,
-                        cx,
-                        show,
-                        StripView::bus(bus),
-                        &format!("B{}", index + 1),
-                    );
-                }
-            });
-        });
+            }
+            Slot::Add(group) => add_column(ui, cx, rect, group),
+            Slot::Empty => empty_column(ui, cx, rect, index),
+        }
+    }
     let mut main = ui.new_child(
         UiBuilder::new()
             .id_salt("main")
             .max_rect(main_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Min)),
     );
-    main.spacing_mut().item_spacing.x = 0.0;
-    main.painter().vline(
-        main_rect.left() + 0.5,
-        main_rect.y_range(),
-        Token::Dim.hairline(),
-    );
-    main.add_space(space::S8);
-    for (index, bus) in mains.iter().enumerate() {
-        column(
-            &mut main,
-            cx,
-            show,
-            StripView::bus(bus),
-            &format!("M{}", index + 1),
-        );
+    main.spacing_mut().item_spacing.x = space::S6;
+    for (strip, _) in mains(show) {
+        if let Some(view) = strip_view(show, strip) {
+            column(&mut main, cx, show, view, STRIP_WIDTH);
+        }
     }
     cue_column(&mut main, cx, show);
+}
+
+/// What a strip column shows of `strip`.
+pub fn strip_view(show: &Show, strip: StripRef) -> Option<StripView<'_>> {
+    match strip {
+        StripRef::Channel(id) => show.channel(id).ok().map(StripView::channel),
+        StripRef::Bus(id) => show.bus(id).ok().map(StripView::bus),
+    }
 }
 
 /// A dim message in the middle of the screen.
@@ -133,53 +316,273 @@ fn centred(ui: &mut Ui, message: &str) {
     ui.allocate_rect(rect, Sense::hover());
 }
 
-/// The action line: add channels, add a bus, and the strip counts.
-fn toolbar(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), TOOLBAR), Sense::hover());
-    ui.painter().hline(
-        rect.x_range(),
-        rect.bottom() - 0.5,
-        Token::Hairline.hairline(),
-    );
-    let mut line = ui.new_child(
-        UiBuilder::new()
-            .max_rect(rect.shrink2(Vec2::new(space::S12, 0.0)))
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    line.spacing_mut().item_spacing.x = space::S8;
-    let online = cx.online;
-    let add_channels = action(&mut line, "Add channels", online, false);
-    if add_channels.clicked() {
-        cx.view.overlay = Some((
-            Overlay::AddChannels(NewChannels::default()),
-            add_channels.rect.left_bottom(),
-        ));
-    }
-    let add_bus = action(&mut line, "Add bus", online, false);
-    if add_bus.clicked() {
-        cx.view.overlay = Some((
-            Overlay::AddBus(NewBus::default()),
-            add_bus.rect.left_bottom(),
-        ));
-    }
-    let count = |count: usize, one: &str, many: &str| {
-        format!("{count} {}", if count == 1 { one } else { many })
+/// An empty column: dashed. A click opens the strip picker for it;
+/// "+ Assign" shows on hover and in edit mode.
+fn empty_column(ui: &Ui, cx: &mut Cx<'_>, rect: Rect, index: usize) {
+    let sense = if cx.online {
+        Sense::click()
+    } else {
+        Sense::hover()
     };
-    let counts = format!(
-        "{}  {}",
-        count(show.channels.len(), "channel", "channels"),
-        count(show.buses.len(), "bus", "buses")
+    let response = ui.interact(rect, Id::new(("empty-column", index)), sense);
+    let hovered = cx.online && response.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, radius::CARD, Token::HoverFill.color());
+    }
+    let border = match (cx.view.layer_edit, hovered) {
+        (true, _) => Token::Accent,
+        (false, true) => Token::Dim,
+        (false, false) => Token::HoverFill,
+    };
+    dashed_rect(ui, rect, border, radius::CARD);
+    if hovered || cx.view.layer_edit {
+        paint_text(
+            ui,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "+ Assign",
+            Role::Label,
+            Token::Dim,
+            rect.width(),
+        );
+    }
+    if response.clicked() {
+        cx.view.overlay = Some((
+            Overlay::AssignColumn(index),
+            Pos2::new(rect.left(), rect.top() + 80.0),
+        ));
+    }
+}
+
+/// The layer rail: a button per layer, then in edit mode New; at the foot,
+/// Layer… (in edit mode), Edit and the layer size.
+fn rail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
+    card(ui, rect, false);
+    let inner = rect.shrink(space::S6);
+    let edit = cx.view.layer_edit;
+    let foot_height =
+        LINE + space::S2 + ROW + space::S6 + ROW + if edit { ROW + space::S4 } else { 0.0 };
+    let foot = Rect::from_min_max(
+        Pos2::new(inner.left(), inner.bottom() - foot_height),
+        inner.max,
     );
+    rail_foot(ui, cx, show, rect, foot);
+    let list = Rect::from_min_max(inner.min, Pos2::new(inner.right(), foot.top() - space::S8));
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt("layers")
+            .max_rect(list)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    egui::ScrollArea::vertical()
+        .id_salt("layers-scroll")
+        .auto_shrink(false)
+        .show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing.y = space::S4;
+            let (title_rect, title) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), LINE), Sense::hover());
+            paint_text(
+                ui,
+                title_rect.center(),
+                Align2::CENTER_CENTER,
+                "Layers",
+                Role::Label,
+                Token::Dim,
+                title_rect.width(),
+            );
+            if show.layers.layers.is_empty() {
+                title.on_hover_text(
+                    "Automatic layers: the first change makes them this show's own.",
+                );
+            }
+            let shown = current_index(show, cx.view);
+            let count = layers(show).len();
+            for index in 0..count {
+                if layer_button(ui, &letter(index), index == shown).clicked() {
+                    cx.view.layer = index;
+                }
+            }
+            if edit
+                && layer_button(ui, "+ New", false).clicked()
+                && cx.online
+                && show.layers.layers.len() < MAX_LAYERS
+            {
+                // Automatic layers become the show's own first, in the same
+                // order, so the new layer comes after `count` of them.
+                cx.transact(new_layer(show));
+                cx.view.layer = count;
+            }
+        });
+}
+
+/// The foot of the layer rail in `foot`: Layer… in edit mode, Edit, and
+/// the layer size. `rail` places the layer popover beside the rail.
+fn rail_foot(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rail: Rect, foot: Rect) {
+    let edit = cx.view.layer_edit;
+    let mut y = foot.top();
+    if edit {
+        let settings = Rect::from_min_size(Pos2::new(foot.left(), y), Vec2::new(foot.width(), ROW));
+        let response = toggle_at(
+            ui,
+            settings,
+            Id::new("layer-settings"),
+            "Layer…",
+            cx.online,
+            false,
+            Token::Text,
+        )
+        .on_hover_text("Move or remove this layer");
+        if response.clicked() {
+            cx.view.overlay = Some((
+                Overlay::LayerSettings,
+                Pos2::new(rail.right() + space::S6, settings.top() - 200.0),
+            ));
+        }
+        y += ROW + space::S4;
+    }
+    let edit_rect = Rect::from_min_size(Pos2::new(foot.left(), y), Vec2::new(foot.width(), ROW));
+    if toggle_at(
+        ui,
+        edit_rect,
+        Id::new("layer-edit"),
+        "Edit",
+        true,
+        edit,
+        Token::Accent,
+    )
+    .on_hover_text("Edit layers: a click on a column picks its strip")
+    .clicked()
+    {
+        cx.view.layer_edit = !edit;
+    }
+    y += ROW + space::S6;
     paint_text(
         ui,
-        Pos2::new(rect.right() - space::S12, rect.center().y),
-        Align2::RIGHT_CENTER,
-        counts,
-        Role::Body,
+        Pos2::new(foot.center().x, y + LINE / 2.0),
+        Align2::CENTER_CENTER,
+        "Size",
+        Role::Label,
         Token::Dim,
-        rect.width() / 2.0,
+        foot.width(),
     );
+    let width = (foot.width() - space::S2 * 2.0) / 3.0;
+    for (index, size) in (0u8..).zip(LayerSize::ALL.iter().copied()) {
+        let toggle = Rect::from_min_size(
+            Pos2::new(
+                foot.left() + f32::from(index) * (width + space::S2),
+                foot.bottom() - ROW,
+            ),
+            Vec2::new(width, ROW),
+        );
+        let label = size.get().to_string();
+        let on = show.layers.size == size;
+        let response = toggle_at(
+            ui,
+            toggle,
+            Id::new(("layer-size", index)),
+            &label,
+            cx.online,
+            on,
+            Token::Accent,
+        )
+        .on_hover_text(format!("{label} columns per layer"));
+        if response.clicked() && !on {
+            set_layer_size(cx, show, size);
+        }
+    }
+}
+
+/// One layer's button: the accent when it shows.
+fn layer_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), ROW + space::S6),
+        Sense::click(),
+    );
+    let painter = ui.painter();
+    let (fill, token) = match (selected, response.hovered()) {
+        (true, _) => (Some(Token::Accent), Token::AccentText),
+        (false, true) => (Some(Token::HoverFill), Token::Text),
+        (false, false) => (None, Token::Text),
+    };
+    if let Some(fill) = fill {
+        painter.rect_filled(rect, radius::CONTROL, fill.color());
+    } else {
+        painter.rect_stroke(
+            rect,
+            radius::CONTROL,
+            Token::Hairline.hairline(),
+            egui::StrokeKind::Inside,
+        );
+    }
+    paint_text(
+        ui,
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        Role::Body,
+        token,
+        rect.width() - space::S8,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label)
+    });
+    response
+}
+
+/// A dashed column in `rect` that opens the form of `kind`: `+`, then
+/// "Add" over "channels" or "bus".
+fn add_column(ui: &Ui, cx: &mut Cx<'_>, rect: Rect, kind: StripGroup) {
+    let (what, form) = match kind {
+        StripGroup::Channels => ("channels", Overlay::AddChannels(NewChannels::default())),
+        StripGroup::Buses => ("bus", Overlay::AddBus(NewBus::default())),
+    };
+    let sense = if cx.online {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, Id::new(("add-column", what)), sense);
+    let hovered = cx.online && response.hovered();
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, radius::CARD, Token::HoverFill.color());
+    }
+    dashed_rect(
+        ui,
+        rect,
+        if hovered { Token::Dim } else { Token::Faint },
+        radius::CARD,
+    );
+    let text = if cx.online { Token::Dim } else { Token::Faint };
+    let center = rect.center();
+    paint_text(
+        ui,
+        center - Vec2::new(0.0, LINE),
+        Align2::CENTER_CENTER,
+        "+",
+        Role::Title,
+        Token::Faint,
+        rect.width(),
+    );
+    for (line, word) in ["Add", what].into_iter().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "two lines")]
+        let y = center.y + line as f32 * LINE;
+        paint_text(
+            ui,
+            Pos2::new(center.x, y),
+            Align2::CENTER_CENTER,
+            word,
+            Role::Label,
+            text,
+            rect.width(),
+        );
+    }
+    let label = format!("Add {what}");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+    if response.clicked() {
+        cx.view.overlay = Some((form, Pos2::new(rect.right() + space::S6, rect.top() + 80.0)));
+    }
 }
 
 /// The cue column: solo state, the idle source, Clear solo and the cue
@@ -189,56 +592,48 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         Vec2::new(STRIP_WIDTH, ui.available_height()),
         Sense::hover(),
     );
-    let inner = rect.shrink(space::S8);
-    paint_text(
-        ui,
-        Pos2::new(inner.left(), rect.top() + f32::midpoint(LINE, space::S4)),
-        Align2::LEFT_CENTER,
-        "Cue",
-        Role::Title,
-        Token::Text,
-        inner.width(),
+    card(ui, rect, false);
+    ui.painter().rect_filled(
+        Rect::from_min_max(
+            Pos2::new(rect.left() + space::S12, rect.top()),
+            Pos2::new(rect.right() - space::S12, rect.top() + space::S2),
+        ),
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 2,
+            se: 2,
+        },
+        Token::Info.color(),
     );
+    let inner = rect.shrink(space::S8);
     let soloed: Vec<StripRef> = show
         .strips()
         .filter(|strip| solo_of(show, strip.strip_ref()) != Solo::Off)
         .map(Strip::strip_ref)
         .collect();
-    let (state, token) = if soloed.is_empty() {
-        ("No solo".to_owned(), Token::Dim)
+    let (state, tone) = if soloed.is_empty() {
+        ("No solo".to_owned(), ChipTone::Quiet)
     } else {
-        (format!("Solo {}", soloed.len()), Token::Info)
+        (format!("Solo · {}", soloed.len()), ChipTone::Info)
     };
-    let top = rect.top() + LINE + space::S12;
-    paint_text(
-        ui,
-        Pos2::new(inner.left(), top + LINE / 2.0),
-        Align2::LEFT_CENTER,
-        state,
-        Role::Body,
-        token,
-        inner.width(),
+    let chip = Rect::from_min_size(inner.min, Vec2::new(chip_width(ui, &state), CHIP));
+    chip_at(ui, chip, Id::new("cue-solo"), &state, tone, false);
+    let source = idle_source(ui, cx, show, inner, chip.bottom() + space::S6);
+    let clear = Rect::from_min_size(
+        Pos2::new(inner.left(), source.bottom() + space::S6),
+        Vec2::new(inner.width(), ROW),
     );
-    let idle = match show.cue.idle {
-        CueSource::Silent => "Silent".to_owned(),
-        CueSource::Bus(id) => show
-            .bus(id)
-            .map_or_else(|_| "Missing".to_owned(), |bus| bus.name.clone()),
-    };
-    let mut source = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
-        Pos2::new(inner.left(), top + LINE + space::S4),
-        Vec2::new(inner.width(), LINE + space::S2),
-    )));
-    let response = picker(&mut source, &idle, Token::Text, inner.width())
-        .on_hover_text("What the cue bus plays when no strip is soloed");
-    if response.clicked() && cx.online {
-        cx.view.overlay = Some((Overlay::CueSource, response.rect.left_bottom()));
-    }
-    let mut clear = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
-        Pos2::new(inner.left() - space::S6, top + LINE * 2.0 + space::S12),
-        Vec2::new(inner.width() + space::S6, LINE),
-    )));
-    if action(&mut clear, "Clear solo", !soloed.is_empty(), false).clicked() {
+    let clear = toggle_at(
+        ui,
+        clear,
+        Id::new("cue-clear"),
+        "Clear solo",
+        cx.online && !soloed.is_empty(),
+        false,
+        Token::Info,
+    );
+    if clear.clicked() {
         let sets = soloed
             .into_iter()
             .map(|strip| ParamSet {
@@ -250,8 +645,8 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         cx.commands.push(Command::Request(Request::Set(sets)));
     }
     let area = Rect::from_min_max(
-        Pos2::new(inner.left(), top + LINE * 4.0 + space::S8),
-        Pos2::new(inner.right(), inner.bottom() - LINE - space::S4),
+        Pos2::new(inner.left(), clear.rect.bottom() + space::S12),
+        Pos2::new(inner.right(), inner.bottom() - LINE - space::S6),
     );
     let shown = fader(
         ui,
@@ -262,21 +657,74 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         ParamRef::CueLevel,
         &[],
     );
+    let footer = Pos2::new(inner.left(), inner.bottom() - LINE / 2.0);
     paint_text(
         ui,
-        Pos2::new(area.center().x, inner.bottom() - LINE / 2.0),
-        Align2::CENTER_CENTER,
+        footer,
+        Align2::LEFT_CENTER,
+        "level",
+        Role::Label,
+        Token::Dim,
+        inner.width(),
+    );
+    paint_text(
+        ui,
+        Pos2::new(inner.right(), footer.y),
+        Align2::RIGHT_CENTER,
         crate::scale::fader_label(shown),
-        Role::Body,
+        Role::Mono,
         Token::Text,
         inner.width(),
     );
 }
 
+/// "When no solo" and the picker of the cue bus's idle source, from `top`
+/// in `inner`. Returns the picker's rectangle.
+fn idle_source(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, inner: Rect, top: f32) -> Rect {
+    paint_text(
+        ui,
+        Pos2::new(inner.left(), top + LINE / 2.0),
+        Align2::LEFT_CENTER,
+        "When no solo",
+        Role::Label,
+        Token::Dim,
+        inner.width(),
+    );
+    let idle = match show.cue.idle {
+        CueSource::Silent => "Silent".to_owned(),
+        CueSource::Bus(id) => show
+            .bus(id)
+            .map_or_else(|_| "Missing".to_owned(), |bus| bus.name.clone()),
+    };
+    let mut source = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
+        Pos2::new(inner.left(), top + LINE + space::S2),
+        Vec2::new(inner.width(), ROW),
+    )));
+    let response = picker(&mut source, &idle, Token::Text, inner.width())
+        .on_hover_text("What the cue bus plays when no strip is soloed");
+    if response.clicked() && cx.online {
+        cx.view.overlay = Some((Overlay::CueSource, response.rect.left_bottom()));
+    }
+    response.rect
+}
+
 /// The solo state of a strip; off for a strip that does not exist.
-fn solo_of(show: &Show, strip: StripRef) -> Solo {
+pub fn solo_of(show: &Show, strip: StripRef) -> Solo {
     match strip {
         StripRef::Channel(id) => show.channel(id).map_or(Solo::Off, |ch| ch.solo),
         StripRef::Bus(id) => show.bus(id).map_or(Solo::Off, |bus| bus.solo),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::letter;
+
+    /// Layer letters run `A` to `Z`, then go on as `AA`, `AB`, so a show
+    /// with more than 26 layers still names each one.
+    #[test]
+    fn layer_letters_go_past_z() {
+        let letters: Vec<String> = [0, 1, 25, 26, 27, 51, 52, 63].map(letter).into();
+        assert_eq!(letters, ["A", "B", "Z", "AA", "AB", "AZ", "BA", "BL"]);
     }
 }

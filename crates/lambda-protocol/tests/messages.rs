@@ -18,10 +18,10 @@ use std::num::NonZeroU16;
 
 use lambda_model::{
     BusProfile, Change, ChannelParam, ClockSource, Colour, DirectTap, Edit, FxKind, InsertCount,
-    InsertSlot, IoChannel, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel, MidiMessage,
-    MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet, ParamValue,
-    PluginParamId, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId, SourceSide,
-    StripRef, U7,
+    InsertSlot, IoChannel, LayerSize, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel,
+    MidiMessage, MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet,
+    ParamValue, PluginParamId, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId,
+    SourceSide, StripRef, U7,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
@@ -39,7 +39,9 @@ use minicbor::{Decode, Encode};
 use uuid::Uuid;
 
 use deterministic::assert_deterministic;
-use example::{COMP, KICK, MAIN, MIX, MULTITRACK, PLUGIN, STAGE, VERSE, VOCAL, VOX, example_show};
+use example::{
+    COMP, FRONT, KICK, MAIN, MIX, MULTITRACK, PLUGIN, STAGE, VERSE, VOCAL, VOX, example_show,
+};
 
 const SCHEMA: &str = include_str!("../../../spec/protocol.cddl");
 const RUN: RunId = RunId(Uuid::from_u128(0xf));
@@ -659,6 +661,13 @@ fn all_edits() -> Vec<Edit> {
             fx: PLUGIN,
             frames: 64,
         },
+        Edit::PutLayer(show.layers.layers[0].clone()),
+        Edit::RemoveLayer(FRONT),
+        Edit::MoveLayer {
+            layer: FRONT,
+            to: 1,
+        },
+        Edit::SetLayerSize(LayerSize::Eight),
     ]
 }
 
@@ -757,6 +766,12 @@ fn all_model_errors() -> Vec<ModelError> {
             template: VOCAL,
             position: 1,
         },
+        ModelError::LayerColumns {
+            layer: FRONT,
+            columns: 17,
+        },
+        ModelError::TooManyLayers(65),
+        ModelError::NotFound(ObjectRef::Layer(FRONT)),
         ModelError::OutOfRange {
             target: ParamRef::Plugin(PLUGIN, PluginParamId(u32::MAX)),
             value: 1.5,
