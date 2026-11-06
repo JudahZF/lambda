@@ -10,9 +10,9 @@
     # The appliance module extends Superposition's module. Superposition keeps its own nixpkgs:
     # it pins the Wine build.
     superposition = {
-      # rack-lane until it merges into main: the plug-in helpers must speak the
-      # protocol of the sp-rack-lane revision in Cargo.toml.
-      url = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?ref=rack-lane";
+      # The plug-in helpers must speak the protocol of the sp-rack-lane revision in Cargo.toml:
+      # update this input when that revision changes.
+      url = "git+ssh://git@origin.cursor.com/judahzf/superposition.git";
       inputs.rust-overlay.follows = "rust-overlay";
     };
   };
@@ -175,9 +175,7 @@
         }
         // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
           # The plug-in tests (lambda-host tests/plugins_jack.rs) and the best_path rack run:
-          # the pinned Wine, Xvfb, Superposition's helpers and the test plug-ins. Until
-          # Superposition `rack-lane` is pushed, add
-          # `--override-input superposition path:../superposition` (README "Build").
+          # the pinned Wine, Xvfb, Superposition's helpers and the test plug-ins.
           plugins =
             let
               packages = self.packages.x86_64-linux;

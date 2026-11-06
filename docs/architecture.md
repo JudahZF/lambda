@@ -35,11 +35,9 @@ Other documents:
 External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
 Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`) and, on Linux,
 Superposition's plug-in crates (section 8.9). All are pinned git revisions
-on SSH remotes. Superposition is pinned at `416270f` (its `rack-lane`
-branch), which is not on the remote yet: until it is, build with the local
-override in the README ("Build and test"). The Nix package and the
-`plugins` dev shell need `--override-input superposition
-path:../superposition` for the same reason.
+on SSH remotes. Superposition is pinned at `39f6b9e` on its `main`; the
+flake's Superposition input, which builds the plug-in helpers, must be at
+the same revision.
 
 ## 2. Build
 
@@ -512,11 +510,9 @@ outputs", of 128 channels each; their IDs are kept in `tunnel/endpoints`.
   commands of `Device::take_protect_switches` and sends `ProtectSelect`
   through a control client that acts as the device, made at the first need
   after adoption. A standalone engine never withholds.
-- Dependency: the protected-flow API is on Tunnel's `protected-flows`
-  branch (`f80719b`), and Lambda pins `473102d` on top of it, which changes
-  the host cycle size at T of its commit (before, a cycle change switched
-  every receiver). Until Tunnel pushes both, build with the local override
-  in the README.
+- Dependency: Lambda pins Tunnel `473102d` on its `main`: the
+  protected-flow API, and the host cycle size changed at T of its commit
+  (before, a cycle change switched every receiver).
 
 **AES67 (Linux).** AES67 is off until the host settings contain the AES67
 interface (`--aes67-interface IPv4[/PREFIX]`). The first session with the

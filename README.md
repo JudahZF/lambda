@@ -68,12 +68,13 @@ Dependencies outside this repository:
   agent (`.cargo/config.toml`).
 - Superposition (Linux): `sp-rack-lane`, `sp-shared-memory`,
   `sp-shared-memory-os`, `sp-supervisor`, `sp-protocol` and `sp-wine`, for
-  plug-in racks, pinned to `416270f` (the `rack-lane` branch). The package
+  plug-in racks, pinned to `39f6b9e` on its `main`. The package
   ships its `sp-plugin-worker`, `sp-plugin-scanner` and Wine bridge
   (`nix/plugin-helpers.nix`).
-- `Cargo.toml` pins Superposition `rack-lane` (`416270f`) and Tunnel
-  `protected-flows-cycle-at-t` (`473102d`), and the flake's Superposition
-  input follows `rack-lane`. Move them to `main` when those branches merge.
+- Tunnel is pinned to `473102d` and Superposition to `39f6b9e`, both on
+  their `main`. The flake's Superposition input must be at the same
+  revision as the `sp-*` crates in `Cargo.toml`, because the package
+  builds Superposition's plug-in helpers from it.
 
 The plug-in JACK tests run in the `plugins` shell:
 
