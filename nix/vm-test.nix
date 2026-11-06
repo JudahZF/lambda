@@ -20,8 +20,9 @@
       virtualisation.qemu.options = [ "-device i6300esb" ];
       virtualisation.memorySize = 2048;
       virtualisation.cores = 4;
-      # The data directory on its own disk.
-      virtualisation.emptyDiskImages = [ 256 ];
+      # The data directory on its own disk, with room for the Wine prefix that
+      # the first start makes (about 250 MB).
+      virtualisation.emptyDiskImages = [ 2048 ];
       virtualisation.fileSystems."/var/lib/lambda" = {
         device = "/dev/vdb";
         fsType = "ext4";

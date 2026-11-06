@@ -10,7 +10,9 @@
     # The appliance module extends Superposition's module. Superposition keeps its own nixpkgs:
     # it pins the Wine build.
     superposition = {
-      url = "git+ssh://git@origin.cursor.com/judahzf/superposition.git";
+      # rack-lane until it merges into main: the plug-in helpers must speak the
+      # protocol of the sp-rack-lane revision in Cargo.toml.
+      url = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?ref=rack-lane";
       inputs.rust-overlay.follows = "rust-overlay";
     };
   };

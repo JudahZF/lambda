@@ -141,6 +141,7 @@ in
     # Install plug-ins over SSH or at the console: native VST3 bundles in
     # <dataDir>/.vst3, Windows ones with their installers in the Wine prefix
     # <dataDir>/plugins/wine. Restart the service after an install. No remote installer in v1.
+    # The first start makes that prefix (about 250 MB), so give the data directory room for it.
     plugins = {
       cores = mkOption {
         type = types.nullOr types.str;
