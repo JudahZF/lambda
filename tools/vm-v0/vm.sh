@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Phase V0 of the Windows plug-in VM plan: one Windows guest with two VM ports, run by hand.
+#
+#   vm.sh payload           build the USB payload: answer file, guest scripts, probe, driver
+#   vm.sh install           new disk, boot the Windows ISO, unattended install
+#   vm.sh start             start the port servers and the VM from its disk
+#   vm.sh stop              stop the VM (QMP quit) and the port servers
+#   vm.sh shot FILE.png     a screenshot of the VM screen
+#   vm.sh qmp JSON          one QMP command
+#
+# Environment:
+#   V0_DIR        state: disk, firmware variables, sockets, logs (~/.local/share/lambda-vm-v0)
+#   V0_ISO        the Windows ISO (install only)
+#   SP_BIN        a directory with Superposition's Linux `sp-ivshmem-server`
+#   SP_PROBE_EXE  Superposition's Windows `vm-probe.exe` (payload only)
+#
+# The VM has no network device and no display window: the screen is VNC on a Unix socket and
+# QMP screenshots. Tools: qemu, mtools, dosfstools, unzip, openssl, python3 (see README.md).
+set -euo pipefail
+unset LD_LIBRARY_PATH
+
+here=$(cd "$(dirname "$0")" && pwd)
+dir=${V0_DIR:-$HOME/.local/share/lambda-vm-v0}
+ports=(0 1)
+# The IVSHMEM driver: virtio-win upstream build 0.1-161, the newest build that ships it.
+driver_url=https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/upstream-virtio/virtio-win10-prewhql-0.1-161.zip
+driver_sha256=e99f15320b5617c64784776ef4803248eefe1607d6e636948df618dee9909dd8
+# Port n is PCI 00:(0x10 + n).0, as sp_shared_memory_os::VM_PORT_FIRST_PCI_DEVICE says.
+first_port_device=16
+region_bytes=2097152
+
+mkdir -p "$dir"
+
+ovmf() {
+  if [[ -z ${OVMF_DIR:-} ]]; then
+    OVMF_DIR=$(nix build --no-link --print-out-paths nixpkgs#OVMF.fd)/FV
+  fi
+  echo "$OVMF_DIR"
+}
+
+qmp() {
+  python3 "$here/qmp.py" "$dir/qmp.sock" "$@"
+}
+
+payload() {
+  : "${SP_PROBE_EXE:?set SP_PROBE_EXE to vm-probe.exe}"
+  local zip=$dir/virtio-win10-prewhql-0.1-161.zip root=$dir/payload
+  if [[ ! -f $zip ]]; then
+    curl -sSfL -o "$zip.part" "$driver_url"
+    mv "$zip.part" "$zip"
+  fi
+  echo "$driver_sha256  $zip" | sha256sum -c --quiet
+  rm -rf "$root"
+  mkdir -p "$root/lambda-v0/drivers/ivshmem"
+  unzip -q -j "$zip" 'Win10/amd64/ivshmem.inf' 'Win10/amd64/ivshmem.sys' 'Win10/amd64/ivshmem.cat' \
+    -d "$root/lambda-v0/drivers/ivshmem"
+  # The catalogue's Red Hat signing certificate, for the guest's TrustedPublisher store.
+  openssl pkcs7 -inform DER -in "$root/lambda-v0/drivers/ivshmem/ivshmem.cat" -print_certs |
+    awk '/^subject=.*O=Red Hat/ {take=1} take {print} /END CERTIFICATE/ {if (take) exit}' |
+    openssl x509 -outform DER -out "$root/lambda-v0/drivers/redhat.cer"
+  for file in "$here"/guest/*.cmd; do
+    sed 's/$/\r/' "$file" >"$root/lambda-v0/$(basename "$file")"
+  done
+  sed 's/$/\r/' "$here/guest/autounattend.xml" >"$root/autounattend.xml"
+  cp "$SP_PROBE_EXE" "$root/lambda-v0/vm-probe.exe"
+  rm -f "$dir/payload.img"
+  mkfs.fat -C -n LAMBDAV0 "$dir/payload.img" 65536 >/dev/null
+  mcopy -i "$dir/payload.img" -s "$root"/* ::
+  echo "payload: $dir/payload.img"
+}
+
+start_servers() {
+  : "${SP_BIN:?set SP_BIN to the directory with sp-ivshmem-server}"
+  for port in "${ports[@]}"; do
+    local socket=$dir/port$port.sock
+    if [[ -f $dir/port$port.pid ]] && kill -0 "$(cat "$dir/port$port.pid")" 2>/dev/null; then
+      continue
+    fi
+    rm -f "$socket"
+    "$SP_BIN/sp-ivshmem-server" --socket "$socket" --size "$region_bytes" \
+      >>"$dir/port$port.log" 2>&1 &
+    echo $! >"$dir/port$port.pid"
+    for _ in $(seq 50); do [[ -S $socket ]] && break; sleep 0.1; done
+  done
+}
+
+start_vm() {
+  local fw
+  fw=$(ovmf)
+  [[ -f $dir/vars.fd ]] || install -m 644 "$fw/OVMF_VARS.fd" "$dir/vars.fd"
+  local args=(
+    -name lambda-v0
+    -machine q35,accel=kvm,hpet=off
+    -cpu host,migratable=no,+invtsc,hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-vpindex,hv-runtime,hv-synic,hv-stimer,hv-stimer-direct,hv-time,hv-frequencies,hv-ipi,hv-tlbflush,hv-avic
+    -smp 3,sockets=1,cores=3,threads=1
+    -m 8G
+    -rtc base=utc,driftfix=none
+    -drive "if=pflash,format=raw,readonly=on,file=$fw/OVMF_CODE.fd"
+    -drive "if=pflash,format=raw,file=$dir/vars.fd"
+    -drive "file=$dir/disk.qcow2,if=none,id=disk0,format=qcow2,cache=none,aio=native"
+    -device ide-hd,drive=disk0,bus=ide.0,bootindex=1
+    -device qemu-xhci,id=xhci
+    -drive "file=$dir/payload.img,if=none,id=stick,format=raw"
+    -device usb-storage,bus=xhci.0,drive=stick,removable=on
+    -nic none
+    -vga std -display none
+    -vnc "unix:$dir/vnc.sock"
+    -serial "file:$dir/com1.log"
+    -qmp "unix:$dir/qmp.sock,server=on,wait=off"
+    -daemonize -pidfile "$dir/qemu.pid"
+  )
+  if [[ ${1:-} == iso ]]; then
+    args+=(-drive "file=${V0_ISO:?set V0_ISO to the Windows ISO},if=none,id=cd0,media=cdrom,readonly=on"
+      -device ide-cd,drive=cd0,bus=ide.1,bootindex=2)
+  fi
+  for port in "${ports[@]}"; do
+    args+=(-chardev "socket,path=$dir/port$port.sock,id=port$port"
+      -device "ivshmem-doorbell,chardev=port$port,vectors=1,bus=pcie.0,addr=$(printf '0x%x' $((first_port_device + port)))")
+  done
+  qemu-system-x86_64 "${args[@]}"
+  echo "vm: started, pid $(cat "$dir/qemu.pid")"
+}
+
+case ${1:-} in
+  payload) payload ;;
+  install)
+    if [[ -e $dir/disk.qcow2 && ${2:-} != --force ]]; then
+      echo "vm.sh: $dir/disk.qcow2 exists; pass --force to replace it" >&2
+      exit 1
+    fi
+    rm -f "$dir/vars.fd"
+    qemu-img create -q -f qcow2 "$dir/disk.qcow2" 64G
+    start_servers
+    start_vm iso
+    # The ISO waits for a key before it boots ("Press any key to boot from CD").
+    qmp --keys spc 20
+    ;;
+  start)
+    start_servers
+    start_vm
+    ;;
+  stop)
+    if [[ -S $dir/qmp.sock ]]; then qmp '{"execute": "quit"}' >/dev/null || true; fi
+    for port in "${ports[@]}"; do
+      if [[ -f $dir/port$port.pid ]]; then kill "$(cat "$dir/port$port.pid")" 2>/dev/null || true; fi
+      rm -f "$dir/port$port.pid"
+    done
+    ;;
+  shot) qmp "{\"execute\": \"screendump\", \"arguments\": {\"filename\": \"$(realpath -m "${2:?FILE.png}")\", \"format\": \"png\"}}" ;;
+  qmp) qmp "${2:?JSON}" ;;
+  *) sed -n '2,20p' "$0" >&2; exit 2 ;;
+esac
