@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use lambda_engine::rack::{RackKey, RackRuntime, RackSpec};
 use lambda_model::{FxId, PluginParamId, PluginPlatform};
+use lambda_protocol::VmReport;
 use sp_protocol::control::{
     BankIdentity, ControlOperation, ControlResponseStatus, ControlTarget, RackIdentity,
     SlotIdentity,
@@ -186,16 +187,13 @@ impl Default for Shared {
 /// What the control thread knows of the VM (plan section 08).
 #[derive(Debug, Default)]
 pub(super) struct VmView {
-    /// The host has a VM.
-    pub(super) configured: bool,
+    /// The VM's state, ports and update, as the host report gives them. `None`: the host has
+    /// no VM.
+    pub(super) report: Option<VmReport>,
     /// The plug-ins installed in the VM.
     pub(super) entries: Vec<Entry>,
     /// Counts VM starts: the epoch of VM racks.
     pub(super) generation: u64,
-    /// The configured ports less the dead ones.
-    pub(super) live_ports: usize,
-    /// The VM runs another Lambda release's D: image.
-    pub(super) update_needed: bool,
     /// Racks whose port died: their runtime becomes none.
     pub(super) dead_racks: Vec<RackId>,
 }
@@ -327,9 +325,8 @@ impl Supervisor {
             let mut shared = lock(&shared);
             shared.notes.extend(notes);
             if let Some(vm) = &vm {
-                shared.vm.configured = true;
+                shared.vm.report = Some(vm.report(Instant::now(), false));
                 shared.vm.entries = vm.entries().to_vec();
-                shared.vm.live_ports = vm.live_ports();
             }
         }
         Self {
@@ -629,28 +626,28 @@ impl Supervisor {
             self.vm_installs = 0;
         }
         let changed = serviced.connected || serviced.lost || catalogue;
-        {
-            let mut shared = lock(&self.shared);
-            shared.notes.extend(notes);
-            if serviced.connected || serviced.lost {
-                shared.vm.generation += 1;
-            }
-            shared.recompile |= changed;
+        let report = vm.report(now, self.vm_installs > 0);
+        let mut shared = lock(&self.shared);
+        shared.notes.extend(notes);
+        if serviced.connected || serviced.lost {
+            shared.vm.generation += 1;
         }
+        shared.recompile |= changed;
         if changed {
-            self.publish_vm();
+            shared.vm.entries = vm.entries().to_vec();
         }
+        // The state changes with time too: a late heartbeat, a VM that stays off.
+        shared.vm.report = Some(report);
     }
 
-    /// Copies the VM's catalogue, ports and update state to the control thread.
+    /// Copies the VM's catalogue, ports, state and update to the control thread.
     fn publish_vm(&self) {
         let Some(vm) = &self.vm else {
             return;
         };
         let mut shared = lock(&self.shared);
         shared.vm.entries = vm.entries().to_vec();
-        shared.vm.live_ports = vm.live_ports();
-        shared.vm.update_needed = vm.update_needed();
+        shared.vm.report = Some(vm.report(Instant::now(), self.vm_installs > 0));
     }
 
     /// One pass over the racks: start new racks, notice exited workers,

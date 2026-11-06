@@ -368,6 +368,16 @@ host (architecture section 8.4):
   is down, or the show is not admitted). Empty: ready. For an engine in
   control, `peer` is the other engine's last status in the same terms;
   absent while the other engine does not follow it.
+- `vm`: absent on a host without a Windows plug-in VM. The state (`Off`:
+  systemd starts it again within seconds; `Starting`: the VM runs and its
+  agent does not answer yet, or its heartbeat is late; `Ready`; `Failed`:
+  it stayed off, and only a VM restart or reset brings it back), the
+  configured VM ports, the dead ports (the live ports are the configured
+  ports less these), `update_needed` (the VM runs the D: image of another
+  Lambda release; its racks have runtime `None` with `VmUpdate` until a VM
+  restart) and `installing` (an installer runs in the VM; VM racks play
+  their fallback). The host tells `Off` from `Failed` by time alone: QEMU
+  did not run for 15 s.
 
 The host sends the report after each hello and capabilities, and again to every
 client with an accepted hello whenever it changes, also while the engine is
@@ -409,6 +419,21 @@ size), `RackWindow` (too little worker time in the block), `PluginWorkers`
 (more worker processes than the cap), `VmPorts` (more racks in the
 Windows plug-in VM than it has live ports) or `PluginCores` (no plug-in
 core set).
+
+### Windows plug-in VM
+
+`Request::Vm` goes to the host's Windows plug-in VM (architecture section
+8.9). The host answers `Done` once it sent the request to the VM; the
+host report's `vm` field shows the result. A host without a VM answers
+`Failed(NoVm)`; `Failed(VmControl)` means that the host could not reach
+the VM.
+
+- `VmRequest::Restart`: the VM stops and starts again. Every VM rack plays
+  its fallback until the VM is ready. A restart frees dead ports and
+  applies an update. It also starts a VM that stayed off (`Failed`).
+- `VmRequest::Reset`: a restart with a new C: drive from the installed
+  image. The plug-ins and licences on C: are lost; licences on the iLok
+  key stay. A client must ask the operator to confirm it.
 
 ### Engines that are not in control
 

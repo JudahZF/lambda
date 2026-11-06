@@ -1125,6 +1125,17 @@ A heartbeat older than 2 s means the agent is gone.
 - *Installs.* `Plugins::install_in_vm` uploads a file through the agent and
   runs it in the guest user's session. VM racks play their fallback until
   it exits; then the supervisor scans again.
+- *Restart and reset* (`plugins::vm::control`, `Request::Vm`). The control
+  thread answers them, not the supervisor, which can wait on the agent. A
+  restart sends QMP `quit` on `qmp.sock`; systemd starts the unit again. If
+  QEMU does not answer, the host writes the request file `recover`, and the
+  root-owned `lambda-vm-recover.path` clears the start limit and starts the
+  VM. A reset first writes `reset`, so the unit's start script makes a new
+  C: overlay. The engine never runs as root and never calls systemctl.
+- *Report.* `HostReport::vm` gives the VM's state, its ports and dead
+  ports, a needed update and a running installer. The host cannot ask
+  systemd: a VM whose QEMU refuses the agent's socket for 15 s is
+  `Failed`, before that `Off`.
 - *Clocks.* The guest's ticks are its own (QPC). A VM worker writes its
   claim and completion ticks anchored at the host's publication tick
   (`MonotonicClock::slot_tick`); the host's deadline decides late or fault.

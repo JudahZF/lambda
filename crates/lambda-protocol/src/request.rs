@@ -215,6 +215,29 @@ pub enum Request {
     /// A request between the two engines of a protected group.
     #[n(7)]
     Peer(#[n(0)] PeerRequest),
+    /// A request to the host's Windows plug-in VM. Answer: `Done` once the
+    /// host sent it to the VM; the host report shows the result.
+    /// `Failed(NoVm)` on a host without a VM, `Failed(VmControl)` if the
+    /// host could not reach the VM's control files.
+    #[n(8)]
+    Vm(#[n(0)] VmRequest),
+}
+
+/// A request to the Windows plug-in VM (plan section 07). CDDL
+/// `vm-request`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum VmRequest {
+    /// Restarts the VM: QMP quit while it runs, else a start that clears
+    /// the start limit. Every VM rack plays its fallback until the VM is
+    /// ready again. It also frees dead ports and applies an update.
+    #[n(0)]
+    Restart,
+    /// Restarts the VM with a new C: drive from the installed image. The
+    /// plug-ins and licences on C: are lost; licences on the key stay. A
+    /// client must ask the operator to confirm it.
+    #[n(1)]
+    Reset,
 }
 
 /// A request from the engine that follows to the engine in control of a

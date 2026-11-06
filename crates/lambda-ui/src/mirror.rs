@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use lambda_model::{Edit, FxId, FxKind, InsertSlot, ModelError, ObjectRef, Show, StripRef};
 use lambda_protocol::{
     Aes67Report, Capabilities, Delta, DspLoad, EngineHello, EngineMessage, Failure, HostReport,
-    MeterFrame, NotReady, Reason, RefusalReason, Rejected, Request, RequestId, Response, Revision,
-    RunId, StateMode, Telemetry,
+    MeterFrame, NotReady, RackReport, Reason, RefusalReason, Rejected, Request, RequestId,
+    Response, Revision, RunId, StateMode, Telemetry, VmReport,
 };
 
 use crate::meters::{Peak, StripLevels};
@@ -45,6 +45,9 @@ pub enum Pending {
     /// A hand-over or another redundancy request. Its result comes in the
     /// host report; a refusal becomes the notice.
     Redundancy,
+    /// A VM restart or reset. Its result comes in the host report; a
+    /// failure becomes the notice.
+    Vm,
 }
 
 impl Pending {
@@ -58,6 +61,7 @@ impl Pending {
             Request::Scene(_) => Self::Scene,
             Request::Plugin(_) => Self::Plugin,
             Request::HandOver | Request::Peer(_) => Self::Redundancy,
+            Request::Vm(_) => Self::Vm,
         }
     }
 }
@@ -198,6 +202,19 @@ impl Mirror {
     /// the show clock is AES67.
     pub fn aes67(&self) -> Option<&Aes67Report> {
         self.host.as_ref()?.0.aes67.as_ref()
+    }
+
+    /// The rack of the running plan that holds plug-in instance `fx`, from
+    /// the latest host report.
+    pub fn rack(&self, fx: FxId) -> Option<&RackReport> {
+        let (report, _) = self.host.as_ref()?;
+        report.racks.iter().find(|rack| rack.fx.contains(&fx))
+    }
+
+    /// The host's Windows plug-in VM, from the latest host report. `None`
+    /// on a host without a VM.
+    pub fn vm(&self) -> Option<&VmReport> {
+        self.host.as_ref()?.0.vm.as_ref()
     }
 
     /// The local copy of the running show, after the first snapshot. It

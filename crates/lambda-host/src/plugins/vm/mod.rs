@@ -10,14 +10,17 @@
 //!   persisted VM catalogue.
 //! - [`VmPort`]: one VM port. A peer of `portN.sock` gives the rack's banks and the guest's
 //!   doorbell; `workerN.sock` carries the worker's control session through the agent.
+//! - [`control`]: the operator's restart and reset, over `qmp.sock` and the request files.
 
 mod agent;
+mod control;
 #[cfg(test)]
 mod e2e;
 mod host;
 mod port;
 
 pub(crate) use agent::AgentLink;
+pub(crate) use control::send as send_request;
 pub use host::VmConfig;
 pub(crate) use host::VmHost;
 pub(crate) use port::VmPort;

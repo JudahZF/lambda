@@ -287,6 +287,8 @@ impl EngineControl {
             // The host's redundancy role answers these; an engine alone has
             // no role.
             Request::HandOver | Request::Peer(_) => Response::Failed(Failure::NotProtected),
+            // The host answers this; an engine alone has no VM.
+            Request::Vm(_) => Response::Failed(Failure::NoVm),
         }
     }
 

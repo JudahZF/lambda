@@ -33,7 +33,7 @@ use lambda_protocol::{
     RedundancyReport, RedundancyState, RefClock, Refusal, RefusalReason, Rejected, Request,
     RequestId, Response, Revision, RunId, RuntimeKind, SceneRequest, ShowEntry, ShowRequest,
     StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe,
-    Subscribed, Telemetry, Transaction, TunnelCounters,
+    Subscribed, Telemetry, Transaction, TunnelCounters, VmReport, VmRequest, VmState,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
@@ -176,11 +176,32 @@ fn client_messages() -> Vec<ClientMessage> {
             })),
         ),
         request(23, Request::Peer(PeerRequest::Claim)),
+        request(24, Request::Vm(VmRequest::Restart)),
+        request(25, Request::Vm(VmRequest::Reset)),
     ]
 }
 
 fn engine_messages() -> Vec<EngineMessage> {
     let response = |n, response| EngineMessage::Response(RequestId(n), Box::new(response));
+    let vm_report = |state| {
+        EngineMessage::Host(Box::new(HostReport {
+            clock: ClockReport::Running,
+            fault: None,
+            unadmitted: vec![],
+            midi: InputReport::Off,
+            osc: InputReport::Off,
+            aes67: None,
+            racks: vec![],
+            redundancy: None,
+            vm: Some(VmReport {
+                state,
+                ports: 1,
+                dead_ports: vec![0],
+                update_needed: false,
+                installing: false,
+            }),
+        }))
+    };
     let load = DspLoad {
         used_ns: 412_000,
         budget_ns: 466_666,
@@ -349,6 +370,8 @@ fn engine_messages() -> Vec<EngineMessage> {
         response(17, Response::Failed(Failure::NotProtected)),
         response(18, Response::Failed(Failure::NotSwitched)),
         response(19, Response::Failed(Failure::NoMaster)),
+        response(20, Response::Failed(Failure::NoVm)),
+        response(21, Response::Failed(Failure::VmControl)),
         response(20, Response::Released(Revision(48))),
         response(21, Response::PeerNotReady(vec![NotReady::Inputs])),
         response(22, Response::PeerNotReady(vec![])),
@@ -473,6 +496,13 @@ fn engine_messages() -> Vec<EngineMessage> {
                     NotReady::Inputs,
                 ],
             }),
+            vm: Some(VmReport {
+                state: VmState::Failed,
+                ports: 4,
+                dead_ports: vec![],
+                update_needed: false,
+                installing: false,
+            }),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -545,6 +575,13 @@ fn engine_messages() -> Vec<EngineMessage> {
                 side: ProtectSide::Backup,
                 peer: Some(vec![NotReady::Syncing]),
             }),
+            vm: Some(VmReport {
+                state: VmState::Ready,
+                ports: 4,
+                dead_ports: vec![1, 3],
+                update_needed: true,
+                installing: true,
+            }),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -572,7 +609,10 @@ fn engine_messages() -> Vec<EngineMessage> {
             aes67: None,
             racks: vec![],
             redundancy: None,
+            vm: None,
         })),
+        vm_report(VmState::Off),
+        vm_report(VmState::Starting),
         EngineMessage::Midi(MidiPattern {
             channel: MidiChannel::new(9).unwrap(),
             message: MidiMessage::ControlChange(U7::new(7).unwrap()),

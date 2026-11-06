@@ -26,7 +26,7 @@ mod vm;
 
 pub use vm::VmConfig;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -38,7 +38,7 @@ use lambda_engine::rack::{
     NoRuntime, Publish, RackHost, RackKey, RackLane, RackRuntime, RackSpec, Read, RuntimeKind,
 };
 use lambda_model::{FxId, PluginParamId, PluginPlatform, PluginRef};
-use lambda_protocol::PluginParam;
+use lambda_protocol::{Failure, PluginParam, VmReport, VmRequest};
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
 
 pub use crate::plugin_settings::PluginSettings;
@@ -71,6 +71,7 @@ impl PluginHost {
     pub fn start(config: SupervisorConfig) -> std::io::Result<Self> {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let generations = Arc::new(AtomicU64::new(1));
+        let vm_run = config.vm.as_ref().map(|vm| Arc::from(vm.run.as_path()));
         let (commands, receiver) = mpsc::channel();
         let supervisor = Supervisor::new(config, Arc::clone(&shared), Arc::clone(&generations));
         let thread = thread::Builder::new()
@@ -80,6 +81,7 @@ impl PluginHost {
             handle: Plugins {
                 commands,
                 shared,
+                vm_run,
                 generations,
                 next_rack: Arc::new(AtomicU64::new(1)),
             },
@@ -107,6 +109,8 @@ impl Drop for PluginHost {
 pub struct Plugins {
     commands: Sender<Command>,
     shared: Arc<Mutex<Shared>>,
+    /// The VM's runtime directory, for operator restarts and resets. `None`: no VM.
+    vm_run: Option<Arc<Path>>,
     generations: Arc<AtomicU64>,
     next_rack: Arc<AtomicU64>,
 }
@@ -155,6 +159,29 @@ impl Plugins {
         answer
             .recv_timeout(Duration::from_mins(10))
             .map_err(|_| "the plug-in supervisor did not answer".to_owned())?
+    }
+
+    /// The Windows plug-in VM for the host report. `None` on a host without a VM.
+    pub fn vm_report(&self) -> Option<VmReport> {
+        lock(&self.shared).vm.report.clone()
+    }
+
+    /// Sends an operator's VM restart or reset (plan section 07). It does not wait for the
+    /// VM; [`Self::vm_report`] shows the result. Not real-time: it may wait for QEMU for a
+    /// few seconds.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::NoVm`] on a host without a VM; [`Failure::VmControl`] if the host could
+    /// not reach QEMU or write the request file.
+    pub fn vm_request(&self, request: VmRequest) -> Result<(), Failure> {
+        let run = self.vm_run.as_deref().ok_or(Failure::NoVm)?;
+        vm::send_request(run, request).map_err(|error| {
+            lock(&self.shared)
+                .notes
+                .push(format!("VM {request:?} failed: {error}"));
+            Failure::VmControl
+        })
     }
 
     /// Allows or stops promotions of racks from runtime none. The host stops them to retry
@@ -281,7 +308,9 @@ impl RackHost for Plugins {
     }
 
     fn live_vm_ports(&mut self) -> usize {
-        lock(&self.shared).vm.live_ports
+        lock(&self.shared).vm.report.as_ref().map_or(0, |report| {
+            usize::from(report.ports).saturating_sub(report.dead_ports.len())
+        })
     }
 
     fn open(&mut self, rack: &RackSpec) -> Box<dyn RackLane> {
@@ -341,9 +370,9 @@ fn choose_runtime(
     promotions: bool,
     plugins: &[PluginRef],
 ) -> RackRuntime {
-    if !vm.configured {
+    let Some(report) = &vm.report else {
         return RackRuntime::LINUX;
-    }
+    };
     let in_vm = !plugins.is_empty()
         && plugins.iter().all(|plugin| {
             plugin.platform == PluginPlatform::Windows
@@ -353,7 +382,7 @@ fn choose_runtime(
         kind: RuntimeKind::None(reason),
         epoch: vm.generation,
     };
-    let in_this_vm = if vm.update_needed {
+    let in_this_vm = if report.update_needed {
         none(NoRuntime::VmUpdate)
     } else {
         RackRuntime {
@@ -456,6 +485,7 @@ mod runtime_tests {
 
     use lambda_engine::rack::{NoRuntime, RackRuntime, RuntimeKind};
     use lambda_model::{PluginPlatform, PluginRef};
+    use lambda_protocol::{VmReport, VmState};
     use sp_supervisor::BundleFingerprint;
 
     use super::catalog::Entry;
@@ -474,7 +504,13 @@ mod runtime_tests {
 
     fn vm_with(plugins: &[PluginRef]) -> VmView {
         VmView {
-            configured: true,
+            report: Some(VmReport {
+                state: VmState::Ready,
+                ports: 2,
+                dead_ports: Vec::new(),
+                update_needed: false,
+                installing: false,
+            }),
             entries: plugins
                 .iter()
                 .map(|plugin| Entry {
@@ -492,8 +528,6 @@ mod runtime_tests {
                 })
                 .collect(),
             generation: 3,
-            live_ports: 2,
-            update_needed: false,
             dead_racks: Vec::new(),
         }
     }
@@ -550,12 +584,13 @@ mod runtime_tests {
         view.generation = 4;
         assert_eq!(choose_runtime(&view, Some(dead), false, true, rack), vm(4));
         // A D: image of another release needs a VM restart.
-        view.update_needed = true;
+        let report = view.report.as_mut().unwrap();
+        report.update_needed = true;
         assert_eq!(
             choose_runtime(&view, Some(vm(4)), false, true, rack),
             none(NoRuntime::VmUpdate, 4)
         );
-        view.update_needed = false;
+        view.report.as_mut().unwrap().update_needed = false;
         // A promotion from none waits while the host retries without promotions.
         let missing = none(NoRuntime::NotInstalled, 4);
         assert_eq!(
