@@ -665,6 +665,8 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 | `plugins/settings` | Plug-in settings, CBOR, version 1: cores, worker cap, qualification table (section 8.9) | `PluginSettings`, `lambda-engine serve` |
 | `plugins/catalog.json`, `plugins/quarantine.json` | Superposition's scan catalogue and quarantine | plug-in supervisor |
 | `plugins/wine/` | The Wine prefix: Windows plug-ins and their licences (unless `SUPERPOSITION_WINE_PREFIX` names another) | Wine, installers |
+| `plugins/vm-catalog.json` | The VM catalogue: the guest's scans, from the VM agent (section 8.9) | plug-in supervisor |
+| `vm/` | The Windows plug-in VM: `base.qcow2`, the C: overlay `user.qcow2`, the firmware variables (`nix/vm-module.nix`) | `lambda-vm.service` |
 
 The settings hold the stable engine ID (made at first start), the engine
 name, the control port (default 5190), the MIDI input names and the Tunnel
@@ -990,7 +992,7 @@ Windows scans get a private Xvfb display (`SUPERPOSITION_XVFB` or `Xvfb` on
 of one or two channels. A bundle that does not load is a note
 (`Plugins::notes`, which `serve` prints). Plug-ins are installed on the
 appliance from the console or over SSH, then the service is restarted.
-There is no remote installer in v1.
+Plug-ins in the Windows VM install through `Plugins::install_in_vm` (below).
 
 **Workers.** A rack's plug-ins split into segments, runs of one platform.
 Each segment has one worker process (native, or the Windows worker under
@@ -1055,7 +1057,9 @@ The supervisor keeps each plug-in's last state and values for a new worker.
 
 **Qualification table.** `plugins/settings` holds the plug-in cores, the
 worker cap (16 by default) and the table that `RackRules` comes from: rows
-of platform (native, Windows or mixed) × block size with a window floor.
+of platform (native, Windows, mixed or windows-vm) × block size with a window
+floor. The windows-vm rows are `RackRules::vm`; there are none by default, so
+VM racks are refused until the V0b and V5 soaks give them.
 `lambda-engine serve` prints it. Refusals are admission reasons, so the
 host report gives them (`unadmitted`). The default table holds the P1
 smoke values (Ryzen 5 9600X, 96 kHz, 2-minute runs under load). They are
@@ -1078,6 +1082,52 @@ supervisor maps memory or starts a process; that is not measured. The
 rack test replaces a worker twice while an output without a rack stays
 bit-identical (no lost engine block at 128 frames); the 8-hour P2 gate
 (`best_path --rack`) counts replacements and underruns at 32 frames.
+
+**Windows plug-in VM** (`plugins::vm`, `plans/2026-11-06-windows-plugin-vm.html`).
+With `LAMBDA_VM_RUN` (the NixOS module sets it, with `LAMBDA_VM_PORTS`,
+`LAMBDA_VM_WINDOWS_VCPUS` and `LAMBDA_VM_IMAGE_ID`), the supervisor has a
+`VmHost`. `lambda-vm.service` runs QEMU and one `sp-ivshmem-server` per VM
+port; an engine restart does not restart it. `VmHost` connects to the guest
+agent (`agent.sock`, JSON lines over virtio-serial) once a second until it
+answers, checks the agent's D: image ID against `LAMBDA_VM_IMAGE_ID`, scans
+the guest's VST3 folder through the agent and saves the VM catalogue in
+`plugins/vm-catalog.json`, so a rack's runtime is known before the VM boots.
+A heartbeat older than 2 s means the agent is gone.
+
+- *Runtime.* `RackHost::runtime` keeps a sticky runtime by rack key. A new
+  rack runs in the VM when every plug-in is a Windows plug-in in the VM
+  catalogue, else on Linux. A VM rack gets a new epoch with each new VM
+  generation, and runtime none for a dead port (until the next generation)
+  or a D: image update. A rack with runtime none goes to the VM again when
+  the reason has gone, unless promotions are off. `live_vm_ports` is the
+  configured ports less the dead ones.
+- *Host-started recompile.* When the VM catalogue, the VM generation or a
+  port changes, the supervisor sets a flag that the control loop takes
+  after each tick: it runs `EngineControl::recompile_racks`, and if that is
+  refused, runs it again with promotions off. Required changes add no load,
+  so the second run is admitted.
+- *Open.* For a rack with runtime VM, `open` asks the supervisor thread and
+  waits (10 s at most): it claims a free live port, has the agent end any
+  worker there and confirm its exit (500 ms; else the port is dead), and
+  writes the port's two banks (`RackLane::over_vm_port`). The lane is the
+  same `plugins::lane::Lane`; its wake is one eventfd write to the guest's
+  doorbell. The supervisor keeps its own mapping of both banks
+  (`attach_port_bank`) for the resets of a replacement. Without a VM, the
+  rack gets a lane that never has a worker: it plays its fallback.
+- *Workers.* A VM rack has one segment. The agent starts the worker in the
+  guest user's session with the worker arguments of a local worker (the
+  bank is `vmport-N-bank-B`), its real-time vCPU and the Windows vCPU mask.
+  The control session runs over the port's virtio-serial channel
+  (`WorkerControlSession::attach_remote`). A VM worker's process ID is the
+  guest's: only the agent stops it. Exits come from the agent's events.
+  Replacement is the local one, with the agent's stop first; a worker that
+  does not exit makes the port dead and the rack's runtime none.
+- *Installs.* `Plugins::install_in_vm` uploads a file through the agent and
+  runs it in the guest user's session. VM racks play their fallback until
+  it exits; then the supervisor scans again.
+- *Clocks.* The guest's ticks are its own (QPC). A VM worker writes its
+  claim and completion ticks anchored at the host's publication tick
+  (`MonotonicClock::slot_tick`); the host's deadline decides late or fault.
 
 ## 9. Applications
 
