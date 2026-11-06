@@ -76,6 +76,8 @@ pub(crate) struct Serviced {
     pub(crate) catalogue: bool,
     /// Ports whose worker exited by itself.
     pub(crate) exited: Vec<u32>,
+    /// Installers that exited, with their exit codes.
+    pub(crate) installed: Vec<(String, Option<i32>)>,
 }
 
 /// The VM as the supervisor sees it.
@@ -156,6 +158,7 @@ impl VmHost {
             match event {
                 sp_vm_agent::Event::Heartbeat { .. } => self.heartbeat = Some(now),
                 sp_vm_agent::Event::Exited { port, .. } => serviced.exited.push(port),
+                sp_vm_agent::Event::Ran { name, code } => serviced.installed.push((name, code)),
                 _ => {}
             }
         }
@@ -178,20 +181,9 @@ impl VmHost {
         let (image, _) = agent.hello().ok()?;
         self.image = Some(image);
         self.heartbeat = Some(now);
-        let changed = match agent.scan() {
-            Ok(scans) => {
-                let before: Vec<_> = self.catalogue.entries().cloned().collect();
-                self.catalogue.clear();
-                for scan in scans {
-                    self.catalogue.insert(scan);
-                }
-                let after: Vec<_> = self.catalogue.entries().cloned().collect();
-                let _ = self.catalogue.save();
-                self.entries = catalog::entries(self.catalogue.entries(), true);
-                before != after
-            }
-            Err(_) => false,
-        };
+        let changed = agent
+            .scan()
+            .is_ok_and(|scans| self.replace_catalogue(scans));
         self.agent = Some(agent);
         Some(changed)
     }
@@ -216,7 +208,9 @@ impl VmHost {
         let agent = self.agent.as_mut().ok_or("the VM is not running")?;
         if !agent.stop(port) {
             self.dead.insert(port);
-            return Err(format!("VM port {port} is dead: its old worker did not exit"));
+            return Err(format!(
+                "VM port {port} is dead: its old worker did not exit"
+            ));
         }
         let vm_port = match self.ports.entry(port) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -243,6 +237,35 @@ impl VmHost {
         let pid = agent.start(port, arguments.to_vec(), audio_cpu, windows)?;
         let vm_port = self.ports.get(&port).ok_or("the VM port has no lane")?;
         vm_port.control(pid, arguments, target, CONTROL_TIMEOUT)
+    }
+
+    /// Uploads an installer to the guest and runs it there (part A's "Install into the VM").
+    /// Its windows show on the VM screen; [`Serviced::installed`] reports its exit. Rescan
+    /// after it with [`Self::rescan`].
+    pub(crate) fn install(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.agent
+            .as_mut()
+            .ok_or("the VM is not running")?
+            .install(name, bytes)
+    }
+
+    /// Scans the guest again and saves the VM catalogue. True if it changed.
+    pub(crate) fn rescan(&mut self) -> Result<bool, String> {
+        let agent = self.agent.as_mut().ok_or("the VM is not running")?;
+        let scans = agent.scan().map_err(|error| error.to_string())?;
+        Ok(self.replace_catalogue(scans))
+    }
+
+    fn replace_catalogue(&mut self, scans: Vec<sp_supervisor::CachedScan>) -> bool {
+        let before: Vec<_> = self.catalogue.entries().cloned().collect();
+        self.catalogue.clear();
+        for scan in scans {
+            self.catalogue.insert(scan);
+        }
+        let after: Vec<_> = self.catalogue.entries().cloned().collect();
+        let _ = self.catalogue.save();
+        self.entries = catalog::entries(self.catalogue.entries(), true);
+        before != after
     }
 
     /// Ends the worker of `port` and frees the port. A worker that does not exit makes the

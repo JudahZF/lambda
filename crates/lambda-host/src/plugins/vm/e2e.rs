@@ -57,7 +57,14 @@ fn a_windows_worker_in_the_vm_runs_the_test_plugin_through_a_vm_port() {
         RackIdentity::new(1, 1).expect("rack"),
         BankIdentity::new(0, 1).expect("bank"),
     );
-    let arguments = worker_arguments(&port_bank_name(port, 0), 1, target, RATE, &bundle, &class_id);
+    let arguments = worker_arguments(
+        &port_bank_name(port, 0),
+        1,
+        target,
+        RATE,
+        &bundle,
+        &class_id,
+    );
     let started = Instant::now();
     let mut session = vm.launch(port, &arguments, target).expect("worker");
     println!("worker answered after {:?}", started.elapsed());
