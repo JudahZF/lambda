@@ -350,9 +350,13 @@ host (architecture section 8.4):
 - `racks`: one entry per plug-in rack of the running plan, in strip order:
   its plug-in instances, its state (`Starting`, `Running`, `Recovering`, or
   `Fallback` with `Miss`, `Worker` or `Latency`), the counts of misses,
-  worker faults, fallbacks and replacements, and the latency that the
-  plug-ins report. `Fallback(Latency)` tells the operator that the plug-ins
-  report more latency than the rack's reserve: raise the reserve with
+  worker faults, fallbacks and replacements, the latency that the
+  plug-ins report, and where the rack runs (`runtime`: `Linux` for native
+  and Wine workers, `Vm` for the Windows plug-in VM, or `None` with the
+  reason `NotInstalled`, `DeadPort`, `VmUpdate` or `NotAdmitted`). A rack
+  with runtime `None` plays its fallback; it does not stop the show.
+  `Fallback(Latency)` tells the operator that the plug-ins report more
+  latency than the rack's reserve: raise the reserve with
   `Edit::SetLatencyReserve` (a recompile) to bring the rack back.
 - `redundancy`: absent on a standalone engine. The protected group, this
   engine's side (`main` or `backup`), the state (`in-control` or
@@ -402,8 +406,9 @@ report's `unadmitted` gives the reason: `Racks` (more than 64),
 `RackPlugins` (more than 8 in one rack), `RackBlock` (block over 256
 frames), `PluginPlatform` (the platform is not qualified at this block
 size), `RackWindow` (too little worker time in the block), `PluginWorkers`
-(more worker processes than the cap) or `PluginCores` (no plug-in core
-set).
+(more worker processes than the cap), `VmPorts` (more racks in the
+Windows plug-in VM than it has live ports) or `PluginCores` (no plug-in
+core set).
 
 ### Engines that are not in control
 

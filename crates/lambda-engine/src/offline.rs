@@ -19,7 +19,7 @@ use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
 use lambda_model::Show;
-use lambda_protocol::{EngineId, Request, Response};
+use lambda_protocol::{EngineId, Reason, Request, Response};
 
 use crate::control::{Origin, Outgoing};
 use crate::cost::{BudgetPercent, CostModel, Policy, WorkerChoice};
@@ -128,6 +128,18 @@ impl Offline {
             .handle(Origin::Local, request, self.now, &mut self.out);
         self.out.clear();
         response
+    }
+
+    /// Recompiles the running show at the simulated time, so that new rack
+    /// runtimes apply ([`EngineControl::recompile_racks`]).
+    ///
+    /// # Errors
+    ///
+    /// All failing limits; the running plan stays.
+    pub fn recompile_racks(&mut self) -> Result<(), Vec<Reason>> {
+        let result = self.engine.control.recompile_racks(self.now, &mut self.out);
+        self.out.clear();
+        result
     }
 
     /// Runs one block. `input` and `output` are planar slices of one block,

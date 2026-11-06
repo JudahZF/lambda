@@ -11,7 +11,10 @@
 //! A test can make a rack's worker crash ([`FakeRack::crash`]: the next
 //! read or publish faults), hang ([`FakeRack::hang`]: the next read is
 //! late), or change its latency, and then replace the worker
-//! ([`FakeRack::replace`]).
+//! ([`FakeRack::replace`]). It can also set where a rack runs
+//! ([`FakeRacks::set_runtime`]) and the live VM ports
+//! ([`FakeRacks::set_vm_ports`]); by default every rack runs on Linux and
+//! there is no VM.
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
@@ -21,7 +24,7 @@ use atomic_refcell::AtomicRefCell;
 use lambda_model::{FxId, PluginParamId, PluginPlatform, PluginRef};
 use lambda_protocol::PluginParam;
 
-use super::{Publish, RackHost, RackLane, RackSpec, Read};
+use super::{Publish, RackHost, RackKey, RackLane, RackRuntime, RackSpec, Read};
 use crate::plan::Planar;
 
 /// The gain parameter of every fake plug-in.
@@ -58,6 +61,9 @@ struct Shared {
     racks: Vec<Arc<FakeRack>>,
     states: Vec<(FxId, Vec<u8>)>,
     values: Vec<(FxId, PluginParamId, f32)>,
+    /// The runtime of the racks that hold each plug-in.
+    runtimes: Vec<(FxId, RackRuntime)>,
+    vm_ports: usize,
 }
 
 impl FakeRacks {
@@ -95,6 +101,19 @@ impl FakeRacks {
     /// order.
     pub fn values(&self) -> Vec<(FxId, PluginParamId, f32)> {
         self.shared().values.clone()
+    }
+
+    /// From now on, a rack that holds `fx` runs on `runtime`. The latest
+    /// call for a plug-in of the rack wins.
+    pub fn set_runtime(&self, fx: FxId, runtime: RackRuntime) {
+        let mut shared = self.shared();
+        shared.runtimes.retain(|(id, _)| *id != fx);
+        shared.runtimes.push((fx, runtime));
+    }
+
+    /// From now on, the host has `ports` live VM ports.
+    pub fn set_vm_ports(&self, ports: usize) {
+        self.shared().vm_ports = ports;
     }
 }
 
@@ -139,6 +158,7 @@ impl RackHost for FakeRacks {
             .collect();
         let control = Arc::new(FakeRack {
             ids: rack.plugins.iter().map(|fx| fx.id).collect(),
+            runtime: rack.runtime,
             gains,
             states: Mutex::new(states),
             latency: AtomicU32::new(0),
@@ -190,12 +210,24 @@ impl RackHost for FakeRacks {
         let position = rack.ids.iter().position(|id| *id == fx)?;
         Some(rack.lock_states()[position].clone())
     }
+
+    fn runtime(&mut self, key: &RackKey, _plugins: &[PluginRef]) -> RackRuntime {
+        let shared = self.shared();
+        (shared.runtimes.iter().rev())
+            .find(|(fx, _)| key.fx.contains(fx))
+            .map_or(RackRuntime::LINUX, |(_, runtime)| *runtime)
+    }
+
+    fn live_vm_ports(&mut self) -> usize {
+        self.shared().vm_ports
+    }
 }
 
 /// The control of one fake rack: what its worker does next.
 #[derive(Debug)]
 pub struct FakeRack {
     ids: Vec<FxId>,
+    runtime: RackRuntime,
     /// The linear gain of each plug-in, as `f32` bits.
     gains: Box<[AtomicU32]>,
     /// The state of each plug-in, as the worker holds it.
@@ -213,6 +245,11 @@ impl FakeRack {
     /// The plug-in instances of the rack, in signal order.
     pub fn ids(&self) -> &[FxId] {
         &self.ids
+    }
+
+    /// The runtime that the rack was opened with.
+    pub fn runtime(&self) -> RackRuntime {
+        self.runtime
     }
 
     /// The worker crashes: the next read or publish faults.

@@ -215,6 +215,8 @@ impl PluginSettings {
                     floor: row.floor,
                 })
                 .collect(),
+            // No VM yet: the host answers no VM racks.
+            vm: Vec::new(),
             max_workers: self.max_workers,
             cores: self.cores.clone(),
         }

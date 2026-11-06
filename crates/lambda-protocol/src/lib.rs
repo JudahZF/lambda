@@ -37,7 +37,9 @@ pub use host::{
     RedundancyState,
 };
 pub use message::{ClientMessage, EngineMessage};
-pub use plugin::{PluginParam, PluginRequest, RackFault, RackReport, RackState};
+pub use plugin::{
+    NoRuntime, PluginParam, PluginRequest, RackFault, RackReport, RackState, RuntimeKind,
+};
 pub use request::{
     Chunk, MAX_CHUNK, MAX_SHOW_BYTES, PeerRequest, PeerStatus, Request, RequestId, SceneRequest,
     ShowRequest, StateMode, Subscribe, Transaction,
