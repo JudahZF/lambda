@@ -7,8 +7,8 @@ use crate::{
     db_to_gain, flush_subnormal,
 };
 
-const PHASE_TAPS: usize = 32;
-const LATENCY_FRAMES: usize = 32;
+pub(crate) const PHASE_TAPS: usize = 32;
+pub(crate) const LATENCY_FRAMES: usize = 32;
 
 // The odd taps of a 65-tap Blackman half-band FIR. The centre tap is 0.5;
 // all other even taps are zero. See the coefficient recipe in the spec.
@@ -48,13 +48,13 @@ const HALF_BAND_ODD: [f32; PHASE_TAPS] = [
 ];
 
 #[derive(Clone, Copy, Debug)]
-enum ShelfKind {
+pub(crate) enum ShelfKind {
     Low,
     High,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ShelfCoefficients {
+pub(crate) struct ShelfCoefficients {
     b0: f32,
     b1: f32,
     a1: f32,
@@ -64,7 +64,7 @@ struct ShelfCoefficients {
     clippy::cast_possible_truncation,
     reason = "filter coefficients are designed in f64 and stored in f32"
 )]
-fn shelf_coefficients(kind: ShelfKind, gain_db: f32, k: f64) -> ShelfCoefficients {
+pub(crate) fn shelf_coefficients(kind: ShelfKind, gain_db: f32, k: f64) -> ShelfCoefficients {
     let gain = 10.0_f64.powf(f64::from(gain_db) / 20.0);
     let root = gain.sqrt();
     let (b0, b1, a1, a0) = match kind {
@@ -102,16 +102,16 @@ impl ShelfState {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct FrameControls {
-    drive_gain: f32,
-    bass: ShelfCoefficients,
-    treble: ShelfCoefficients,
-    output_gain: f32,
-    mix: f32,
+pub(crate) struct FrameControls {
+    pub(crate) drive_gain: f32,
+    pub(crate) bass: ShelfCoefficients,
+    pub(crate) treble: ShelfCoefficients,
+    pub(crate) output_gain: f32,
+    pub(crate) mix: f32,
 }
 
 #[derive(Clone, Debug, Default)]
-struct ChannelState {
+pub(crate) struct ChannelState {
     bass: ShelfState,
     treble: ShelfState,
     input_history: [f32; PHASE_TAPS],
@@ -122,7 +122,7 @@ struct ChannelState {
 }
 
 impl ChannelState {
-    fn process(&mut self, input: f32, controls: FrameControls) -> f32 {
+    pub(crate) fn process(&mut self, input: f32, controls: FrameControls) -> f32 {
         let dry = self.dry_history[self.cursor];
         self.dry_history[self.cursor] = flush_subnormal(input);
 
