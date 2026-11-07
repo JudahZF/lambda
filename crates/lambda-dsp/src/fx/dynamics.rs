@@ -770,7 +770,7 @@ impl PeakDetector {
     clippy::cast_possible_truncation,
     reason = "coefficients are computed in f64 and stored in f32"
 )]
-fn time_step(milliseconds: f32, rate: SampleRate) -> f32 {
+pub(crate) fn time_step(milliseconds: f32, rate: SampleRate) -> f32 {
     let exponent = -1_000.0 / (f64::from(milliseconds) * f64::from(rate.hz()));
     -exponent.exp_m1() as f32
 }
@@ -860,7 +860,7 @@ impl KeyHighPass {
     clippy::cast_possible_truncation,
     reason = "coefficients are computed in f64 and stored in f32"
 )]
-fn high_pass_coefficient(frequency: f32, rate: SampleRate) -> f32 {
+pub(crate) fn high_pass_coefficient(frequency: f32, rate: SampleRate) -> f32 {
     let warped = (std::f64::consts::PI * f64::from(frequency) / f64::from(rate.hz())).tan();
     (1.0 / (1.0 + warped)) as f32
 }

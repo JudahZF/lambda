@@ -12,7 +12,7 @@ pub(crate) const LATENCY_FRAMES: usize = 32;
 
 // The odd taps of a 65-tap Blackman half-band FIR. The centre tap is 0.5;
 // all other even taps are zero. See the coefficient recipe in the spec.
-const HALF_BAND_ODD: [f32; PHASE_TAPS] = [
+pub(crate) const HALF_BAND_ODD: [f32; PHASE_TAPS] = [
     -8.937_776e-6,
     8.832_842e-5,
     -2.768_658_2e-4,
