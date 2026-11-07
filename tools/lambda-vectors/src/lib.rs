@@ -365,7 +365,8 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first.len(), lambda_dsp::FxKind::KERNELS.len() + 2);
         let size: usize = first.iter().map(|file| file.bytes.len()).sum();
-        assert!(size <= 4_000_000, "reference set is {size} bytes");
+        // About 300 kB per kind keeps the set reviewable.
+        assert!(size <= 10_000_000, "reference set is {size} bytes");
     }
 
     #[test]

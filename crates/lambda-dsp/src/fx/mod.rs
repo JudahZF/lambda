@@ -3,11 +3,20 @@
 //! Each kernel module owns its kernel types and their parameter lists. The
 //! table in this file maps each [`FxKind`] to its kernel type.
 
+pub mod character;
+pub mod console_eq;
 pub mod deesser;
 pub mod delay;
 pub mod dynamics;
+pub mod enhancer;
 pub mod eq;
+pub mod gated_reverb;
+pub mod graphic_eq;
+pub mod modulation;
+pub mod multiband;
+pub mod pitch;
 pub mod reverb;
+pub mod rotary;
 pub mod saturation;
 
 use crate::{FxKind, Kernel, KernelConfig, ParamDesc, ParamId, SampleRate};
@@ -127,6 +136,20 @@ kernels! {
     ToneSaturation => saturation::ToneSaturation,
     Reverb => reverb::Reverb,
     Delay => delay::Delay,
+    GraphicEq => graphic_eq::GraphicEq,
+    ConsoleEq => console_eq::ConsoleEq,
+    DynamicEq => multiband::DynamicEq,
+    Multiband => multiband::Multiband,
+    CharacterCompressor => character::CharacterCompressor,
+    DualExpander => dynamics::DualExpander,
+    TransientShaper => enhancer::TransientShaper,
+    GatedReverb => gated_reverb::GatedReverb,
+    Chorus => modulation::Chorus,
+    Flanger => modulation::Flanger,
+    Phaser => modulation::Phaser,
+    PitchShift => pitch::PitchShift,
+    Rotary => rotary::Rotary,
+    BassEnhancer => enhancer::BassEnhancer,
 }
 
 impl Fx {

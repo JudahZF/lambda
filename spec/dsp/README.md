@@ -7,7 +7,7 @@ A DSP spec is the contract for one kernel. Two implementations follow it:
 - the PC kernels in `crates/lambda-dsp` (the first implementation and the reference), and
 - the Qubit RTL of the Lambda Mixer role (the second implementation).
 
-`tools/lambda-vectors` renders reference vectors from the PC kernels. Qubit tests run the same inputs and compare the outputs against the tolerances in each spec. Vectors are per kernel, not per engine, so engine latency does not change them. Reverb and delay have specs and vectors, but Qubit does not run them yet.
+`tools/lambda-vectors` renders reference vectors from the PC kernels. Qubit tests run the same inputs and compare the outputs against the tolerances in each spec. Vectors are per kernel, not per engine, so engine latency does not change them. Reverb, delay and the kinds from code 13 on have specs and vectors, but Qubit does not run them yet.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119 and RFC 8174.
 
@@ -23,6 +23,16 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 | [reverb.md](reverb.md) | Reverb (PC only) | `Reverb` (10) |
 | [delay.md](delay.md) | Delay (PC only) | `Delay` (11) |
 | none | A hosted VST3 plug-in (PC only); no kernel here | `Plugin` (12) |
+| [graphic_eq.md](graphic_eq.md) | 31-band graphic EQ (PC only) | `GraphicEq` (13) |
+| [console_eq.md](console_eq.md) | British console-style EQ with transformer drive (PC only) | `ConsoleEq` (14) |
+| [multiband.md](multiband.md) | Dynamic EQ and multiband compressor (PC only) | `DynamicEq` (15), `Multiband` (16) |
+| [character.md](character.md) | Character compressor with circuit models (PC only) | `CharacterCompressor` (17) |
+| [dynamics.md](dynamics.md) | Dual-threshold expander (PC only) | `DualExpander` (18) |
+| [enhancer.md](enhancer.md) | Transient shaper and bass enhancer (PC only) | `TransientShaper` (19), `BassEnhancer` (26) |
+| [gated_reverb.md](gated_reverb.md) | Gated reverb (PC only) | `GatedReverb` (20) |
+| [modulation.md](modulation.md) | Chorus, flanger, phaser (PC only) | `Chorus` (21), `Flanger` (22), `Phaser` (23) |
+| [pitch.md](pitch.md) | Pitch shifter and doubler (PC only) | `PitchShift` (24) |
+| [rotary.md](rotary.md) | Rotary speaker (PC only) | `Rotary` (25) |
 
 ## Document format
 

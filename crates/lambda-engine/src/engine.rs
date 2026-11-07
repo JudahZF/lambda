@@ -19,7 +19,7 @@ pub const DEFAULT_HISTORY: usize = 1024;
 
 /// The FX kinds this engine runs. Other kinds remain pass-through placeholders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FxKinds(u16);
+pub struct FxKinds(u32);
 
 impl FxKinds {
     /// No kernels enabled.
@@ -29,7 +29,7 @@ impl FxKinds {
         let mut bits = 0;
         let mut i = 0;
         while i < FxKind::ALL.len() {
-            bits |= 1 << FxKind::ALL[i] as u16;
+            bits |= 1 << FxKind::ALL[i] as u32;
             i += 1;
         }
         Self(bits)
@@ -37,13 +37,13 @@ impl FxKinds {
 
     /// True when this kind runs a kernel.
     pub const fn contains(self, kind: FxKind) -> bool {
-        self.0 & (1 << kind as u16) != 0
+        self.0 & (1 << kind as u32) != 0
     }
 
     /// Enables or disables one kind.
     #[must_use]
     pub const fn with(self, kind: FxKind, enabled: bool) -> Self {
-        let bit = 1 << kind as u16;
+        let bit = 1 << kind as u32;
         Self(if enabled { self.0 | bit } else { self.0 & !bit })
     }
 }

@@ -1,4 +1,16 @@
 //! Named parameter points from the DSP specifications.
+//!
+//! The kinds from wire code 13 on keep their points, checks and extra
+//! cases in one submodule per spec family.
+
+mod character;
+mod dynamics_extra;
+mod enhancer;
+mod eq_extra;
+mod gated_reverb;
+mod modulation;
+mod multiband;
+mod pitch;
 
 use lambda_dsp::{Fx, FxKind, KernelConfig, MAX_BLOCK_FRAMES, SampleRate, Width};
 
@@ -33,6 +45,20 @@ pub(crate) fn render(kind: FxKind) -> Result<(String, Bundle), Error> {
         FxKind::Reverb => ("reverb", "reverb.md"),
         FxKind::Delay => ("delay", "delay.md"),
         FxKind::Plugin => return Err(Error::NoKernel),
+        FxKind::GraphicEq => ("graphic_eq", "graphic_eq.md"),
+        FxKind::ConsoleEq => ("console_eq", "console_eq.md"),
+        FxKind::DualExpander => ("dual_expander", "dynamics.md"),
+        FxKind::CharacterCompressor => ("character_compressor", "character.md"),
+        FxKind::DynamicEq => ("dynamic_eq", "multiband.md"),
+        FxKind::Multiband => ("multiband", "multiband.md"),
+        FxKind::Chorus => ("chorus", "modulation.md"),
+        FxKind::Flanger => ("flanger", "modulation.md"),
+        FxKind::Phaser => ("phaser", "modulation.md"),
+        FxKind::PitchShift => ("pitch_shift", "pitch.md"),
+        FxKind::Rotary => ("rotary", "rotary.md"),
+        FxKind::GatedReverb => ("gated_reverb", "gated_reverb.md"),
+        FxKind::TransientShaper => ("transient_shaper", "enhancer.md"),
+        FxKind::BassEnhancer => ("bass_enhancer", "enhancer.md"),
     };
     let mut cases = Vec::new();
     for rate in SampleRate::ALL {
@@ -198,6 +224,14 @@ fn points(kind: FxKind) -> Vec<Point> {
             ("plate", vec![(1, 2.0), (2, 0.0)]),
         ],
         FxKind::Plugin => Vec::new(),
+        FxKind::GraphicEq | FxKind::ConsoleEq => eq_extra::points(kind),
+        FxKind::DualExpander => dynamics_extra::points(kind),
+        FxKind::CharacterCompressor => character::points(kind),
+        FxKind::DynamicEq | FxKind::Multiband => multiband::points(kind),
+        FxKind::Chorus | FxKind::Flanger | FxKind::Phaser => modulation::points(kind),
+        FxKind::PitchShift | FxKind::Rotary => pitch::points(kind),
+        FxKind::GatedReverb => gated_reverb::points(kind),
+        FxKind::TransientShaper | FxKind::BassEnhancer => enhancer::points(kind),
         FxKind::Delay => vec![
             (
                 "integer_1ms",
@@ -275,6 +309,14 @@ fn checks(kind: FxKind, changes: &[(u16, f32)]) -> Vec<Check> {
             },
             Check::ZeroReferenceError { absolute: 1e-7 },
         ],
+        FxKind::GraphicEq | FxKind::ConsoleEq => eq_extra::checks(kind, changes),
+        FxKind::DualExpander => dynamics_extra::checks(kind, changes),
+        FxKind::CharacterCompressor => character::checks(kind, changes),
+        FxKind::DynamicEq | FxKind::Multiband => multiband::checks(kind, changes),
+        FxKind::Chorus | FxKind::Flanger | FxKind::Phaser => modulation::checks(kind, changes),
+        FxKind::PitchShift | FxKind::Rotary => pitch::checks(kind, changes),
+        FxKind::GatedReverb => gated_reverb::checks(kind, changes),
+        FxKind::TransientShaper | FxKind::BassEnhancer => enhancer::checks(kind, changes),
     }
 }
 
@@ -409,6 +451,18 @@ fn special_cases(
         FxKind::Reverb => reverb_cases(kind, rate, width, cases),
         FxKind::Delay => delay_cases(kind, rate, width, cases),
         FxKind::Plugin => Err(Error::NoKernel),
+        FxKind::GraphicEq | FxKind::ConsoleEq => eq_extra::special_cases(kind, rate, width, cases),
+        FxKind::DualExpander => dynamics_extra::special_cases(kind, rate, width, cases),
+        FxKind::CharacterCompressor => character::special_cases(kind, rate, width, cases),
+        FxKind::DynamicEq | FxKind::Multiband => multiband::special_cases(kind, rate, width, cases),
+        FxKind::Chorus | FxKind::Flanger | FxKind::Phaser => {
+            modulation::special_cases(kind, rate, width, cases)
+        }
+        FxKind::PitchShift | FxKind::Rotary => pitch::special_cases(kind, rate, width, cases),
+        FxKind::GatedReverb => gated_reverb::special_cases(kind, rate, width, cases),
+        FxKind::TransientShaper | FxKind::BassEnhancer => {
+            enhancer::special_cases(kind, rate, width, cases)
+        }
     }
 }
 
@@ -814,6 +868,15 @@ struct AutomationPoint {
 fn automation_points(kind: FxKind) -> Option<AutomationPoint> {
     let (initial, first_targets, retargets, stimulus) = match kind {
         FxKind::EqBand | FxKind::HpLp | FxKind::Eq4 | FxKind::Eq8 | FxKind::Plugin => return None,
+        FxKind::GraphicEq | FxKind::ConsoleEq => return eq_extra::automation(kind),
+        FxKind::DualExpander => return dynamics_extra::automation(kind),
+        FxKind::CharacterCompressor => return character::automation(kind),
+        FxKind::DynamicEq | FxKind::Multiband => return multiband::automation(kind),
+        FxKind::Chorus | FxKind::Flanger | FxKind::Phaser => return modulation::automation(kind),
+        FxKind::PitchShift | FxKind::Rotary => return pitch::automation(kind),
+        FxKind::GatedReverb => return gated_reverb::automation(kind),
+        FxKind::TransientShaper | FxKind::BassEnhancer => return enhancer::automation(kind),
+
         FxKind::Compressor => (
             vec![],
             vec![(1, -20.0), (2, 4.0), (5, 0.0)],
