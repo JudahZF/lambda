@@ -1,6 +1,6 @@
 # Tone + saturation
 
-Status: **reference contract**, 3 October 2026. Kernel:
+Status: **reference contract**, 3 October 2026. The dual stage (IDs 6 and 7) is a **draft**, 7 November 2026: PC only until Qubit adopts it. Kernel:
 `crates/lambda-dsp/src/fx/saturation.rs`, `ToneSaturation`, FX wire code 9.
 The requirements in [README.md](README.md) also apply.
 
@@ -10,15 +10,24 @@ The kernel is a preamp with input drive, two first-order tone shelves, symmetric
 `tanh` saturation at twice the system rate, output gain and a linear wet/dry mix.
 Two 65-tap polyphase half-band FIR filters perform rate conversion. The engine
 MUST align other paths to its fixed 32-frame latency. This is a basic colour
-effect, not a physical valve model. There is no asymmetry, automatic gain
-compensation or DC blocker. At default settings, small signals pass nearly
-unchanged after the declared delay; larger signals are saturated.
+effect, not a physical valve model. There is no automatic gain compensation.
+At default settings, small signals pass nearly unchanged after the declared
+delay; larger signals are saturated.
+
+The **Dual** stage setting (ID 6, added 7 November 2026) is a two-stage
+valve-style preamp. A second, triode-like stage follows the `tanh` stage in
+the same oversampled domain: an interstage coupling high-pass, its own drive,
+an asymmetric (biased) `tanh` curve that adds even harmonics, and an output
+coupling high-pass. The latency does not change. In **Single** (the default)
+stage two does not run, and the output is bit-identical to the kernel before
+IDs 6 and 7 existed, at any stage-two drive.
 
 ## Parameters
 
-All parameters are continuous. Values MUST be finite and inside their ranges.
-An unknown parameter ID is ignored. IDs 1 through 4 retain the initial catalogue
-assignments. Mix is the new ID 5.
+IDs 1 to 5 and 7 are continuous; ID 6 is a choice. Values MUST be finite and
+inside their ranges. An unknown parameter ID is ignored. IDs 1 through 4 retain
+the initial catalogue assignments. Mix is ID 5. IDs 6 and 7 are the dual-stage
+extension.
 
 | ID | key | name | unit | min | max | default | taper | kind | smoothing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -27,6 +36,13 @@ assignments. Mix is the new ID 5.
 | 3 | `treble_db` | Treble | dB | -12 | 12 | 0 | linear | continuous | 20 ms, linear in dB |
 | 4 | `output_db` | Output | dB | -24 | 12 | 0 | linear | continuous | 20 ms, linear in dB |
 | 5 | `mix_percent` | Mix | % | 0 | 100 | 100 | linear | continuous | 20 ms, linear in percentage points |
+| 6 | `stages` | Stages | none | 0 | 1 | 0 | linear | choice: `Single`, `Dual` | 20 ms crossfade: the stage-two blend ramps linearly from 0 to 1 or back |
+| 7 | `stage_two_drive_db` | Stage two drive | dB | 0 | 24 | 6 | linear | continuous | 20 ms, linear in dB |
+
+Why a choice and a drive, not a drive alone: `Single` is an exact bypass, so
+old shows stay bit-identical, and the drive keeps its full range in `Dual`.
+At 0 dB stage-two drive the second stage still colours loud signals with
+its asymmetric curve. A stage switch crossfades, so it does not click.
 
 The bass shelf centre is fixed at **200 Hz**. The treble shelf centre is fixed at
 **4000 Hz**. These are base-rate frequencies, not oversampled frequencies.
@@ -57,6 +73,8 @@ For channel c and base-rate frame n:
 4. Apply the 4000 Hz high shelf.
 5. Insert one zero between samples; interpolate with `2 * h` at `2 * Fs`.
 6. Apply `tanh` independently to every oversampled value.
+   In `Dual` (blend above 0), pass each value through stage two, even phase
+   first, then odd phase (see "Stage two").
 7. Filter with `h` at `2 * Fs`; retain high-rate frames **2n**, not 2n+1.
 8. Multiply the decimated wet signal by the current output gain.
 9. Mix it with the delayed original input using the current linear mix.
@@ -238,6 +256,57 @@ Start the sum with the centre-tap contribution, then add the odd contributions
 in increasing j. The current odd sample v[2n+1] is for future frames; it MUST
 NOT be used in wet[n]. No extra gain factor is applied on decimation.
 
+### Stage two
+
+Stage two runs at `2 * Fs` on each saturated value `v[m] = F(tanh(u[m]))`,
+in high-rate order: at base frame n, first `v[2(n-16)]`, then `v[2(n-16)+1]`.
+Its constants are fixed for the rate. `K` and the coefficients are designed
+in binary64 and rounded once to binary32:
+
+```text
+K   = tan(pi * 10 / (2 * Fs))        coupling corner 10 Hz at the high rate
+c0  = 1 / (1 + K)
+c1  = (K - 1) / (K + 1)
+B   = 0.25 (binary32)                bias
+t_B = tanh(B), evaluated in binary32, so that zero input gives exactly 0
+k_B = 1 / (1 - t_B^2), in binary64 from t_B, rounded to binary32
+```
+
+Each coupling high-pass is first order, `H(z) = c0 (1 - z^-1) / (1 + c1 z^-1)`,
+in transposed direct form II with one state s, in this order:
+
+```text
+y = F(c0*x + s)
+s = F(-c0*x - c1*y)
+```
+
+There are two of them per channel, with separate states: interstage (`s_i`)
+and output (`s_o`). With the current stage-two gain `g2 = 10^(D2/20)` and
+blend `beta`, for each high-rate value v:
+
+```text
+a = HP_i(v)
+c = (tanh(g2*a + B) - t_B) * k_B
+o = HP_o(c)
+v' = F(v + beta * (o - v))
+```
+
+`v'` replaces v in the decimator history. The curve has slope 1 at 0, a
+positive limit `(1 - t_B) k_B ≈ 0.803` and a negative limit
+`(-1 - t_B) k_B ≈ -1.324`. For small a it is `a - t_B a^2 + ...`, so a sine
+gains a 2nd harmonic. The output high-pass removes the DC that the asymmetry
+makes. Each high-pass is -3 dB at 10 Hz; the two together are about -0.34 dB
+at 50 Hz. Small signals at 0 dB stage-two drive keep unity gain in the
+passband.
+
+`beta` is the stage blend: a smoother at 0 (Single) or 1 (Dual), with the
+20 ms ramp. A set value of 1 or more targets 1; a lower value targets 0. When
+`beta` is exactly 0, stage two does not run and both states are set to 0, so
+the output is the single-stage output bit for bit. Stage-two drive and the
+blend are advanced once per base-rate frame, with the other smoothers; both
+phases of a frame use the same values. During a drive ramp `g2` is
+recomputed each frame from the ramped dB value.
+
 ### Wet/dry mix
 
 For current smoothed mix P in percent:
@@ -261,7 +330,8 @@ current base-rate frame n, not the frame index of the delayed input.
 Each symmetric FIR has a group delay `(65-1)/2 = 32` at the high rate. Their
 sum is 64 high-rate frames, exactly 32 base-rate frames. The dry delay is
 exactly 32 base-rate frames. Latency MUST NOT change with drive, tone, output,
-mix, width or block size. The host engine's one-block latency is separate.
+mix, stages, stage-two drive, width or block size. Stage two runs inside the
+oversampled domain and adds no delay. The host engine's one-block latency is separate.
 
 At flat tone and small amplitude, the wet impulse response peaks at frame 32
 when the input impulse is at frame 0. This is **group delay**, not a guarantee
@@ -281,13 +351,16 @@ remain silent when the other channel has a signal.
 ## Reset and warm-up
 
 Creation sets parameters to the table defaults. Creation and `reset` zero all
-shelf states, all four histories per channel and the history cursor. `reset`
+shelf states, all four histories per channel, the history cursor and both
+stage-two coupling states. `reset`
 keeps parameter targets, jumps each smoother to its target and redesigns the
 shelves at those targets. It does not wait for a ramp. Reset output is identical
 to a newly created instance with the same targets applied and then reset.
 
 For flat tone and settled parameters, the FIR pair has at most 64 base-rate
-frames of history. The 32-frame dry history fills sooner. A constant input has
+frames of history. The 32-frame dry history fills sooner. In `Dual`, the
+10 Hz coupling high-passes add an exponential tail with a time constant of
+about 16 ms; a DC step decays below 1e-5 within 1 s. A constant input has
 reached its steady output by frame 64, apart from binary32 rounding. Non-flat
 shelves have exponentially decaying history as specified by their pole.
 
@@ -316,13 +389,15 @@ For general vector agreement, let `e[n] = y_qubit[n] - y_ref[n]`. Include one
 in the vector:
 
 ```text
-g_drive_max = max_n(g_drive[n])
+g_drive_max = max_n(g_drive[n]) * g2_max
 g_output_max = max_n(g_output[n])
 g_shelf_max = max_(n,f)(abs(H_low(f,n) * H_high(f,n))), 0 <= f <= Fs/2
 q_gain = 2^-23 * g_drive_max * g_output_max * g_shelf_max
 ```
 
-Use the shelf magnitude formulas above, including their DC and Nyquist limits.
+Here `g2_max` is the largest stage-two gain `10^(D2/20)` in the vector when
+the stages setting is `Dual`, and 1 in `Single`. Use the shelf magnitude
+formulas above, including their DC and Nyquist limits.
 For automation, include every ramped setting in these maxima. The allowance
 uses full wet gain even at a partial mix and ignores `tanh` compression; it is
 conservative in the small-signal region. It allows Qubit to quantise inputs or
@@ -347,6 +422,11 @@ A(f) = (2/N) * abs(sum(y[k] * exp(-i*2*pi*f*k/Fs), k=0..N-1))
 | Distortion versus drive | 1 kHz sine, peak 0.125; drive 0/12/24 dB, flat tone, output 0, mix 100% | Define `THD_3,5,7 = sqrt(A(3f)^2+A(5f)^2+A(7f)^2)/A(f)`. Each drive increase more than doubles this value. At 24 dB it exceeds 0.10. Measured harmonic amplitudes above -80 dBc agree with reference within **0.5 dB**. |
 | High-frequency alias limit | **48 kHz only**: 18 kHz sine, peak **0.125** (-18.06179974 dBFS peak), drive **+24 dB**, flat tone, output 0, mix 100% | `20*log10(A(6000)/A(18000)) < -24 dBc`. This includes folded harmonics at 6 kHz and residual decimator leakage. The 6 kHz product is the only non-fundamental odd-harmonic frequency in the base-rate band for this coherent stimulus. |
 | Automation and stereo isolation | Start from defaults; at frame 0 target drive +24 dB, bass +12 dB, treble -12 dB, output -6 dB and mix 37%. Left: 1730 Hz sine, peak 0.5; right: silence. Render 4096 frames with 7-frame and 1024-frame blocks and a mono instance with the same left input and control calls | CPU renders are bit-identical for both block divisions and between stereo left and mono. Qubit renders MUST be independent of block division and meet the general vector tolerance. Every ramp is still active after R-1 frames and ends exactly on its target on frame R (960/1920). Silent channel remains zero; all outputs are finite. |
+| Dual-stage agreement | Impulse and 1 kHz sine (peak 0.1); drive 12 dB, `Dual`, stage-two drive 12 dB | General vector agreement, with `g2_max` in `q_gain`. |
+| Dual-stage latency | Impulse of amplitude 1e-4 at frame 0, flat tone, mix 100%, `Dual` | Largest absolute response sample at **frame 32 exactly**. |
+| Dual-stage harmonics | 1 kHz sine, peak 0.125; drive 12 dB, `Dual`, stage-two drive 12 dB; flat tone, output 0, mix 100% | `A(1000)`, `A(2000)`, `A(3000)`, `A(4000)` agree with the reference within **0.5 dB** (above -80 dBc). Kernel test, sine peak 0.25: `A(2f)/A(f)` is below 1e-4 in `Single` and above 0.03 in `Dual`. |
+| Dual-stage DC and small signal | Kernel test: constant 0.5 for 1 s at stage-two drive 24 dB; 1 kHz sine at 1e-4, stage-two drive 0 dB | Final output below 1e-5 in magnitude. Small-signal gain within ±0.01 dB. |
+| Single is exact | Kernel test: drive 12 dB; `Single` with stage-two drive 24 dB against the defaults of IDs 6 and 7 | Bit-identical outputs. |
 | Reset during automation | Process nonzero audio, change all targets, process 173 frames, then reset | Signal history is zero; parameters are at their targets, with no remaining ramp. Subsequent output matches a fresh reset instance at those targets. CPU outputs are bit-identical; Qubit uses the general vector tolerance. |
 
 The alias limit is a bound for the named input level and drive, not an

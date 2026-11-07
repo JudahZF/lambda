@@ -276,6 +276,10 @@ fn points(kind: FxKind) -> Vec<Point> {
                 "tone_plus12_minus12_drive12",
                 vec![(1, 12.0), (2, 12.0), (3, -12.0)],
             ),
+            (
+                "dual_drive12_stage_two12",
+                vec![(1, 12.0), (6, 1.0), (7, 12.0)],
+            ),
         ],
         FxKind::Reverb => vec![
             ("room", vec![(1, 0.0), (2, 0.0)]),
@@ -364,8 +368,18 @@ fn checks(kind: FxKind, changes: &[(u16, f32)]) -> Vec<Check> {
                     .find_map(|&(key, value)| (key == id).then_some(value))
                     .unwrap_or(0.0)
             };
+            // Stage two adds its small-signal drive gain when it is in.
+            let stage_two_db = if param(6) >= 1.0 {
+                changes
+                    .iter()
+                    .find_map(|&(key, value)| (key == 7).then_some(value))
+                    .unwrap_or(kind.params()[6].default)
+            } else {
+                0.0
+            };
             // The product of independent shelf maxima is a conservative upper bound.
-            let max_gain_db = param(1) + param(4) + param(2).max(0.0) + param(3).max(0.0);
+            let max_gain_db =
+                param(1) + param(4) + param(2).max(0.0) + param(3).max(0.0) + stage_two_db;
             let q_gain = lambda_dsp::db_to_gain(max_gain_db) / 8_388_608.0;
             vec![
                 Check::SampleError {
@@ -764,6 +778,67 @@ fn saturation_cases(
         }
         cases.push(case);
     }
+    dual_stage_cases(kind, rate, width, cases)
+}
+
+/// The dual-stage preamp: the same latency, and even harmonics.
+fn dual_stage_cases(
+    kind: FxKind,
+    rate: SampleRate,
+    width: Width,
+    cases: &mut Vec<Case>,
+) -> Result<(), Error> {
+    let point = Point {
+        name: "latency32",
+        changes: vec![(6, 1.0)],
+    };
+    let mut case = render_case(
+        kind,
+        rate,
+        width,
+        &point,
+        Stimulus::Impulse {
+            amplitude: 1e-4,
+            side: 0,
+        },
+        128,
+    )?;
+    "latency32-dual".clone_into(&mut case.name);
+    case.checks.push(Check::PeakFrame {
+        channel: 0,
+        frame: 32,
+    });
+    if width == Width::Stereo {
+        case.checks.push(Check::SilentChannel { channel: 1 });
+    }
+    cases.push(case);
+
+    let point = Point {
+        name: "distortion_1khz",
+        changes: vec![(1, 12.0), (6, 1.0), (7, 12.0)],
+    };
+    let mut case = render_case(
+        kind,
+        rate,
+        width,
+        &point,
+        Stimulus::Sine {
+            frequency_hz: 1000,
+            amplitude: 0.125,
+        },
+        4096 + rate.hz() / 10,
+    )?;
+    "distortion_1khz-dual-drive12-stage_two12".clone_into(&mut case.name);
+    // The fundamental and the first even and odd harmonics.
+    for frequency in [1000.0, 2000.0, 3000.0, 4000.0] {
+        case.checks.push(Check::ResponseDb {
+            frequency_hz: frequency,
+            first_frame: 4096,
+            frames: rate.hz() / 10,
+            tolerance_db: 0.5,
+        });
+    }
+    cases.push(case);
     Ok(())
 }
 

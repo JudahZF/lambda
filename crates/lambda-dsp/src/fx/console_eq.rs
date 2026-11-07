@@ -10,7 +10,7 @@ use crate::{
 
 use super::eq::{Coefficients, Design, FilterState, Shape, flush_state, tangent};
 use super::saturation::{
-    ChannelState, FrameControls, LATENCY_FRAMES, ShelfKind, shelf_coefficients,
+    ChannelState, FrameControls, LATENCY_FRAMES, ShelfKind, StageTwoCurve, shelf_coefficients,
 };
 
 /// High-pass corners, by choice index. `None` is Off.
@@ -327,6 +327,10 @@ impl Kernel for ConsoleEq {
                 treble: flat_shelf,
                 output_gain: 1.0,
                 mix: 0.0,
+                // The transformer is one stage: the second stage stays out.
+                stage_two_gain: 1.0,
+                stage_two_blend: 0.0,
+                stage_two_curve: StageTwoCurve::new(rate),
             },
             transformer: std::array::from_fn(|_| ChannelState::default()),
             output: Smoother::new(0.0, rate, PARAM_RAMP_MS),
