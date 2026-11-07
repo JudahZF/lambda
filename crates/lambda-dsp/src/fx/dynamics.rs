@@ -5,7 +5,7 @@ use crate::{
     db_to_gain, flush_subnormal, gain_to_db,
 };
 
-const LEVEL_FLOOR: f32 = 1e-20;
+pub(crate) const LEVEL_FLOOR: f32 = 1e-20;
 
 /// A log-domain compressor with a soft knee, an optional key high-pass and
 /// four detector types.
@@ -679,21 +679,21 @@ impl Kernel for DualExpander {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum CurveMode {
+pub(crate) enum CurveMode {
     Compress,
     Expand,
 }
 
 #[derive(Debug)]
-struct GainComputer {
-    threshold: f32,
-    ratio: f32,
-    knee: f32,
-    mode: CurveMode,
+pub(crate) struct GainComputer {
+    pub(crate) threshold: f32,
+    pub(crate) ratio: f32,
+    pub(crate) knee: f32,
+    pub(crate) mode: CurveMode,
 }
 
 impl GainComputer {
-    fn reduction_db(&self, level: f32) -> f32 {
+    pub(crate) fn reduction_db(&self, level: f32) -> f32 {
         let (distance, slope) = match self.mode {
             CurveMode::Compress => (level - self.threshold, 1.0 - self.ratio.recip()),
             CurveMode::Expand => (self.threshold - level, self.ratio - 1.0),
@@ -712,7 +712,7 @@ impl GainComputer {
 // Decoupled log-domain peak detector. Its input is nonnegative reduction for
 // compression, or lift above the attenuation floor for expansion and gating.
 #[derive(Debug)]
-struct PeakDetector {
+pub(crate) struct PeakDetector {
     rate: SampleRate,
     attack_step: f32,
     release_step: f32,
@@ -721,7 +721,7 @@ struct PeakDetector {
 }
 
 impl PeakDetector {
-    fn new(rate: SampleRate, attack_ms: f32, release_ms: f32) -> Self {
+    pub(crate) fn new(rate: SampleRate, attack_ms: f32, release_ms: f32) -> Self {
         Self {
             rate,
             attack_step: time_step(attack_ms, rate),
@@ -731,11 +731,11 @@ impl PeakDetector {
         }
     }
 
-    fn set_attack(&mut self, milliseconds: f32) {
+    pub(crate) fn set_attack(&mut self, milliseconds: f32) {
         self.attack_step = time_step(milliseconds, self.rate);
     }
 
-    fn set_release(&mut self, milliseconds: f32) {
+    pub(crate) fn set_release(&mut self, milliseconds: f32) {
         self.release_step = time_step(milliseconds, self.rate);
     }
 
@@ -743,7 +743,7 @@ impl PeakDetector {
         clippy::cast_possible_truncation,
         reason = "the envelope is a bounded dB control value"
     )]
-    fn tick(&mut self, target: f32, ceiling: f64) -> f32 {
+    pub(crate) fn tick(&mut self, target: f32, ceiling: f64) -> f32 {
         let target = f64::from(target);
         self.peak = (self.peak + f64::from(self.release_step) * (target - self.peak)).max(target);
         self.envelope += f64::from(self.attack_step) * (self.peak - self.envelope);
@@ -760,7 +760,7 @@ impl PeakDetector {
         self.envelope as f32
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.peak = 0.0;
         self.envelope = 0.0;
     }

@@ -7,8 +7,8 @@ use crate::{
     Unit, flush_subnormal,
 };
 
-const SHAPES: &[&str] = &["Bell", "Low shelf", "High shelf"];
-const DEFAULT_Q: f32 = 0.707;
+pub(crate) const SHAPES: &[&str] = &["Bell", "Low shelf", "High shelf"];
+pub(crate) const DEFAULT_Q: f32 = 0.707;
 
 macro_rules! band_params {
     ($(($band:literal, $freq_hz:literal)),+ $(,)?) => {
@@ -56,9 +56,9 @@ pub(crate) enum Shape {
 }
 
 impl Shape {
-    const ALL: [Self; 3] = [Self::Bell, Self::LowShelf, Self::HighShelf];
+    pub(crate) const ALL: [Self; 3] = [Self::Bell, Self::LowShelf, Self::HighShelf];
 
-    fn from_param(value: f32) -> Self {
+    pub(crate) fn from_param(value: f32) -> Self {
         match value {
             1.0 => Self::LowShelf,
             2.0 => Self::HighShelf,
@@ -69,9 +69,9 @@ impl Shape {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Design {
-    g: f64,
-    k: f64,
-    mix: [f64; 3],
+    pub(crate) g: f64,
+    pub(crate) k: f64,
+    pub(crate) mix: [f64; 3],
 }
 
 impl Design {
