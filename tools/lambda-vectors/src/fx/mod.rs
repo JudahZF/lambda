@@ -165,6 +165,39 @@ fn points(kind: FxKind) -> Vec<Point> {
                 "parallel_makeup",
                 vec![(1, -20.0), (2, 4.0), (5, 0.0), (6, 6.0), (7, 50.0)],
             ),
+            (
+                "rms_hard_knee",
+                vec![
+                    (1, -20.0),
+                    (2, 4.0),
+                    (3, 2.0),
+                    (4, 100.0),
+                    (5, 0.0),
+                    (10, 1.0),
+                ],
+            ),
+            (
+                "slow_opto",
+                vec![
+                    (1, -20.0),
+                    (2, 4.0),
+                    (3, 2.0),
+                    (4, 100.0),
+                    (5, 0.0),
+                    (10, 2.0),
+                ],
+            ),
+            (
+                "punch",
+                vec![
+                    (1, -20.0),
+                    (2, 4.0),
+                    (3, 2.0),
+                    (4, 100.0),
+                    (5, 0.0),
+                    (10, 3.0),
+                ],
+            ),
         ],
         FxKind::Gate => vec![
             (
@@ -187,6 +220,32 @@ fn points(kind: FxKind) -> Vec<Point> {
                     (4, 0.0),
                     (5, 100.0),
                     (6, 0.0),
+                ],
+            ),
+            (
+                "key_low_pass_200hz",
+                vec![
+                    (1, -30.0),
+                    (2, 20.0),
+                    (3, 2.0),
+                    (4, 0.0),
+                    (5, 100.0),
+                    (6, 0.0),
+                    (7, 2.0),
+                    (8, 200.0),
+                ],
+            ),
+            (
+                "key_band_pass_1khz",
+                vec![
+                    (1, -30.0),
+                    (2, 20.0),
+                    (3, 2.0),
+                    (4, 0.0),
+                    (5, 100.0),
+                    (6, 0.0),
+                    (7, 3.0),
+                    (8, 1000.0),
                 ],
             ),
         ],
@@ -855,6 +914,137 @@ fn dynamics_cases(
         },
     ]);
     cases.push(case);
+    match kind {
+        FxKind::Compressor => compressor_type_cases(kind, rate, width, cases),
+        FxKind::Gate => gate_key_cases(kind, rate, width, cases),
+        _ => Ok(()),
+    }
+}
+
+/// Settled curves of the added compressor types, and their release after a
+/// short and a long burst.
+fn compressor_type_cases(
+    kind: FxKind,
+    rate: SampleRate,
+    width: Width,
+    cases: &mut Vec<Case>,
+) -> Result<(), Error> {
+    for point in &points(kind)[3..] {
+        // The reduction only rises from reset: attack and the 10 ms mean
+        // square set the warm-up.
+        let frames = rate.hz() / 4 + 64;
+        let mut case = render_case(
+            kind,
+            rate,
+            width,
+            point,
+            Stimulus::Constant(lambda_dsp::db_to_gain(-10.0)),
+            frames,
+        )?;
+        case.name = format!("{}-static--10dbfs", point.name);
+        case.checks.push(Check::ReductionDb {
+            first_frame: frames - 64,
+            frames: 64,
+            target_db: 7.5,
+            tolerance_db: 0.2,
+        });
+        "Signed constant samples; includes reset startup. The reduction rises from reset, so 250 ms is above 12*max(attack, 10 ms)."
+            .clone_into(&mut case.note);
+        cases.push(case);
+    }
+    // Mono only: the point cases cover the stereo link of each type.
+    if width == Width::Stereo {
+        return Ok(());
+    }
+    // -40 dBFS, a 20 ms burst at -10 dBFS at 50 ms, -40 dBFS, a 500 ms burst
+    // at 300 ms, then -40 dBFS from 800 ms to 1.1 s.
+    let edges = [
+        rate.hz() / 20,
+        7 * rate.hz() / 100,
+        3 * rate.hz() / 10,
+        8 * rate.hz() / 10,
+    ];
+    let frames = 11 * rate.hz() / 10;
+    let high = lambda_dsp::db_to_gain(-10.0);
+    let low = lambda_dsp::db_to_gain(-40.0);
+    let input: Vec<f32> = (0..frames)
+        .map(|n| {
+            let burst = (edges[0]..edges[1]).contains(&n) || (edges[2]..edges[3]).contains(&n);
+            if burst { high } else { low }
+        })
+        .collect();
+    let input = vec![input];
+    for (name, kind_index) in [("slow_opto", 2.0), ("punch", 3.0)] {
+        let point = Point {
+            name,
+            changes: vec![
+                (1, -20.0),
+                (2, 4.0),
+                (3, 0.5),
+                (4, 100.0),
+                (5, 0.0),
+                (10, kind_index),
+            ],
+        };
+        let mut case = render_input(kind, rate, width, &point, Schedule::default(), &input)?;
+        case.name = format!("{name}-program_release");
+        "constant -40 dBFS; -10 dBFS from 50 to 70 ms and from 300 to 800 ms"
+            .clone_into(&mut case.stimulus);
+        if name == "punch" {
+            let e = std::f32::consts::E.recip();
+            // Short burst: the fast stage (release / 4). Long burst: the memory (release).
+            case.checks.extend([
+                Check::TimeConstant {
+                    first_frame: edges[1],
+                    crossing_db: 7.5 * e,
+                    rising: false,
+                    expected_frames: rate.hz() / 40,
+                    fraction_tolerance: 0.1,
+                },
+                Check::TimeConstant {
+                    first_frame: edges[3],
+                    crossing_db: 7.5 * e,
+                    rising: false,
+                    expected_frames: rate.hz() / 10,
+                    fraction_tolerance: 0.1,
+                },
+            ]);
+        }
+        cases.push(case);
+    }
+    Ok(())
+}
+
+/// Gate key filter cases: a high-pass key keeps a low sine gated and opens
+/// for a high one.
+fn gate_key_cases(
+    kind: FxKind,
+    rate: SampleRate,
+    width: Width,
+    cases: &mut Vec<Case>,
+) -> Result<(), Error> {
+    let point = Point {
+        name: "key_high_pass_1khz",
+        changes: vec![
+            (1, -30.0),
+            (2, 20.0),
+            (3, 2.0),
+            (4, 0.0),
+            (5, 100.0),
+            (6, 0.0),
+            (7, 1.0),
+            (8, 1000.0),
+        ],
+    };
+    for frequency_hz in [100, 5000] {
+        let stimulus = Stimulus::Sine {
+            frequency_hz,
+            amplitude: 0.1,
+        };
+        let mut case = render_case(kind, rate, width, &point, stimulus, rate.hz() / 8)?;
+        case.name = format!("key_high_pass_1khz-sine{frequency_hz}");
+        cases.push(case);
+    }
     Ok(())
 }
 
