@@ -1150,8 +1150,20 @@ a unit file and a README; it needs the glibc version that the README names.
 - An FX kind that the engine does not run is a placeholder (section 5):
   the show keeps it with all its settings and admission does not reject
   it. A new nested wire-enum value, including a new FX kind, requires a
-  protocol major version. `FxKind::Plugin` (12) was added before the first
-  release.
+  protocol major version. `FxKind::Plugin` (12) and the kinds 13 to 26
+  were added before the first release.
+- The native FX library covers the Allen & Heath Avantis set, DEEP models
+  included, by function and circuit family, not by product emulation
+  (7 November 2026). New kinds: graphic EQ, console EQ, dynamic EQ,
+  multiband compressor, character compressor (eight models), dual-threshold
+  expander, transient shaper, gated reverb, chorus, flanger, phaser, pitch
+  shifter, rotary speaker and bass enhancer. Existing kinds gained the
+  compressor types, a gate key filter, delay characters, two reverb modes
+  and a second preamp stage; their old defaults stay bit-identical. Codes
+  13 to 26 are PC only; the Qubit role decides when it adopts them. The
+  Compressor and Gate additions change the Qubit baseline contract.
+  Avantis features that are not FX (the automatic mic mixer, duckers) are
+  not in this set.
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. A plug-in state blob is at most 256 KiB; a show snapshot is one
   WebSocket message of at most 1 MiB, so a show with large states needs a

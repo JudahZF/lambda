@@ -19,7 +19,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 | [eq.md](eq.md) | EQ band, HP/LP section, 4-band and 8-band EQ | `EqBand` (1), `HpLp` (2), `Eq4` (3), `Eq8` (4) |
 | [dynamics.md](dynamics.md) | Compressor, gate, expander | `Compressor` (5), `Gate` (6), `Expander` (7) |
 | [deesser.md](deesser.md) | Wideband de-esser | `DeEsser` (8) |
-| [saturation.md](saturation.md) | Tone + 2× oversampled saturation | `ToneSaturation` (9) |
+| [saturation.md](saturation.md) | Tone + 2× oversampled saturation, with an optional second stage | `ToneSaturation` (9) |
 | [reverb.md](reverb.md) | Reverb (PC only) | `Reverb` (10) |
 | [delay.md](delay.md) | Delay (PC only) | `Delay` (11) |
 | none | A hosted VST3 plug-in (PC only); no kernel here | `Plugin` (12) |

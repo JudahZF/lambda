@@ -34,6 +34,7 @@ pub const fn reduces_gain(kind: FxKind) -> bool {
             | FxKind::Multiband
             | FxKind::CharacterCompressor
             | FxKind::DualExpander
+            | FxKind::TransientShaper
     )
 }
 
