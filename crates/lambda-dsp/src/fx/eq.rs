@@ -7,8 +7,8 @@ use crate::{
     Unit, flush_subnormal,
 };
 
-const SHAPES: &[&str] = &["Bell", "Low shelf", "High shelf"];
-const DEFAULT_Q: f32 = 0.707;
+pub(crate) const SHAPES: &[&str] = &["Bell", "Low shelf", "High shelf"];
+pub(crate) const DEFAULT_Q: f32 = 0.707;
 
 macro_rules! band_params {
     ($(($band:literal, $freq_hz:literal)),+ $(,)?) => {
@@ -49,16 +49,16 @@ macro_rules! band_params {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shape {
+pub(crate) enum Shape {
     Bell,
     LowShelf,
     HighShelf,
 }
 
 impl Shape {
-    const ALL: [Self; 3] = [Self::Bell, Self::LowShelf, Self::HighShelf];
+    pub(crate) const ALL: [Self; 3] = [Self::Bell, Self::LowShelf, Self::HighShelf];
 
-    fn from_param(value: f32) -> Self {
+    pub(crate) fn from_param(value: f32) -> Self {
         match value {
             1.0 => Self::LowShelf,
             2.0 => Self::HighShelf,
@@ -68,14 +68,14 @@ impl Shape {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Design {
-    g: f64,
-    k: f64,
-    mix: [f64; 3],
+pub(crate) struct Design {
+    pub(crate) g: f64,
+    pub(crate) k: f64,
+    pub(crate) mix: [f64; 3],
 }
 
 impl Design {
-    fn band(shape: Shape, tangent: f64, a: f64, sqrt_a: f64, q: f64) -> Self {
+    pub(crate) fn band(shape: Shape, tangent: f64, a: f64, sqrt_a: f64, q: f64) -> Self {
         match shape {
             Shape::Bell => {
                 let k = 1.0 / (q * a);
@@ -104,7 +104,7 @@ impl Design {
         }
     }
 
-    fn hp_lp(tangent: f64, k: f64, low_pass_mix: f64) -> Self {
+    pub(crate) fn hp_lp(tangent: f64, k: f64, low_pass_mix: f64) -> Self {
         let high_pass_mix = 1.0 - low_pass_mix;
         Self {
             g: tangent,
@@ -115,7 +115,7 @@ impl Design {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Coefficients {
+pub(crate) struct Coefficients {
     a1: f64,
     a2: f64,
     a3: f64,
@@ -136,13 +136,13 @@ impl From<Design> for Coefficients {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct FilterState {
+pub(crate) struct FilterState {
     ic1: f64,
     ic2: f64,
 }
 
 impl FilterState {
-    fn tick(&mut self, input: f64, coefficients: Coefficients) -> f64 {
+    pub(crate) fn tick(&mut self, input: f64, coefficients: Coefficients) -> f64 {
         let v3 = input - self.ic2;
         let v1 = coefficients.a1 * self.ic1 + coefficients.a2 * v3;
         let v2 = self.ic2 + coefficients.a2 * self.ic1 + coefficients.a3 * v3;
@@ -160,7 +160,7 @@ fn flush_state(value: f64) -> f64 {
     }
 }
 
-fn tangent(freq_hz: f32, rate_hz: f64) -> f64 {
+pub(crate) fn tangent(freq_hz: f32, rate_hz: f64) -> f64 {
     let frequency = f64::from(freq_hz).min(0.49 * rate_hz);
     (PI * frequency / rate_hz).tan()
 }
