@@ -1,6 +1,7 @@
 # Reverb
 
-Status: **reference implemented**, 3 October 2026. Kernel:
+Status: **reference implemented**, 3 October 2026; the Classic and
+Ambience modes are a **draft**, 7 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/reverb.rs`. FX kind: `Reverb` (wire code 10).
 This is the first implemented parameter schema. Reverb is not in the current
 Qubit baseline. These rules also apply to a later Qubit implementation.
@@ -8,8 +9,11 @@ Qubit baseline. These rules also apply to a later Qubit implementation.
 ## Purpose
 
 An eight-line feedback delay network (FDN) makes a diffuse reverb tail for a
-send/return bus. Room, Hall and Plate use different delay lengths and input
-diffusion. The feedback matrix is orthogonal. Each line has an absorption
+send/return bus. Room, Hall, Plate, Classic and Ambience use different delay
+lengths and input diffusion. Classic is a bright, dense, vintage-digital
+hall: its damping control has half the effect. Ambience is a short space:
+eight discrete early reflections carry most of its energy, over a quiet
+short-line FDN. The feedback matrix is orthogonal. Each line has an absorption
 filter with specified low-frequency and high-frequency decay times. Fixed
 phase seeds drive slow delay modulation. There is no random source in the
 kernel. The default output is 100% wet.
@@ -18,7 +22,7 @@ kernel. The default output is 100% wet.
 
 | ID | key | name | unit | min | max | default | taper | kind | smoothing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `mode` | Mode | None | 0 | 2 | 1 | Linear | Choice: 0 Room, 1 Hall, 2 Plate | None |
+| 1 | `mode` | Mode | None | 0 | 4 | 1 | Linear | Choice: 0 Room, 1 Hall, 2 Plate, 3 Classic, 4 Ambience | None |
 | 2 | `predelay_ms` | Pre-delay | ms | 0 | 200 | 20 | Linear | Continuous | 20 ms, linear in ms |
 | 3 | `decay_ms` | Decay | ms | 200 | 10000 | 1800 | Log | Continuous | 20 ms, linear in ms |
 | 5 | `mix_percent` | Mix | % | 0 | 100 | 100 | Linear | Continuous | 20 ms, linear in percent |
@@ -29,7 +33,9 @@ kernel. The default output is 100% wet.
 ID 4 was the unimplemented `damping_hz` draft. It is removed and reserved. An
 implementation MUST NOT reuse it. Unknown IDs, including 4, do nothing.
 Callers supply finite values in the descriptor range; choice values are whole
-numbers. The kernel also ignores a mode value other than 0, 1 or 2.
+numbers. The kernel also ignores a mode value other than 0 to 4. Classic
+and Ambience were appended on 7 November 2026; modes 0 to 2 are unchanged,
+bit for bit.
 
 For normalized UI position `u` in `[0,1]`, a Linear taper is
 `min + u*(max-min)`. A Log taper is `min*(max/min)^u`. Taper controls the UI,
@@ -54,6 +60,8 @@ For each frame, in this order:
 
 1. Tick all six continuous controls. Update absorption coefficients if due.
 2. Predelay each input channel. A zero predelay reads the current input.
+   Ambience only: read the eight early-reflection taps from the same
+   predelay ring.
 3. Pass each predelayed input through three serial all-pass diffusers.
 4. Read all eight modulated FDN delay taps **before** writing any FDN line.
 5. Apply each line's one-pole absorption filter to its tap. Advance each
@@ -62,6 +70,8 @@ For each frame, in this order:
 7. Add the diffused input injection to each mixed feedback value. Write the
    resulting value to its FDN line.
 8. Sum the unfiltered taps with the left and right output vectors.
+   Ambience only: scale them by the late gain and add the early
+   reflections.
 9. For stereo only, apply width to the wet mid/side signal.
 10. Blend the wet signal with the original, undelayed input.
 
@@ -122,10 +132,15 @@ At creation, allocate a ring capacity `ceil(maximum_delay_frames)+2` for each
 line. Keep all rings for the life of the instance, including the unused
 right input bank of a mono instance. Maximum delays are:
 
-- Each of two predelays: `0.200*Fs`.
+- Each of two predelays: `0.200*Fs + 1231*Fs/48000*2*1.113`, the
+  maximum predelay plus the longest early-reflection tap at size 200% on
+  the right. The ring length does not change any read.
 - Each of three diffusers in each of two channels:
   `Hall_diffuser_base*Fs/48000*2*1.113`.
 - FDN line `i`: `Hall_line_base[i]*Fs/48000*2 + 0.0001*Fs`.
+
+Hall has the longest line and diffuser bases of every mode, index by
+index, so these rings serve all five modes.
 
 No processing, parameter update or reset allocates or frees memory.
 
@@ -139,6 +154,8 @@ Indices in each row start at zero. Use `s` from the control scaling above.
 | Room | 1013, 1213, 1429, 1637, 1889, 2099, 2357, 2633 | 61, 173, 337 | 0.55 |
 | Hall | 1789, 2081, 2543, 2957, 3449, 3821, 4297, 4871 | 149, 349, 557 | 0.65 |
 | Plate | 541, 659, 859, 947, 1151, 1409, 1493, 1789 | 31, 83, 149 | 0.75 |
+| Classic | 1327, 1607, 1949, 2243, 2617, 3019, 3407, 3881 | 113, 263, 431 | 0.72 |
+| Ambience | 263, 317, 389, 461, 547, 643, 739, 857 | 43, 101, 197 | 0.5 |
 
 A diffuser's delay is `base*rate_scale*s` on the left or mono input, and
 `base*rate_scale*s*1.113` on the right. Delay values are not rounded to whole
@@ -192,8 +209,11 @@ The phases continue through silence, dry-only operation and parameter changes.
 ### Absorption filters and RT60
 
 Use `T` seconds and `d` from the control scaling above, and set
-`r=1-0.9*d`. The requested high-frequency decay ratio is exactly 1 at 0%
-damping, 0.55 at 50%, and 0.1 at 100%. Design the absorption filter at a
+`r=1-0.9*d*kd` in `f64`, in that operation order. The mode damping scale
+`kd` is 0.5 for Classic and 1 for every other mode; multiplying by 1 is
+exact, so modes 0 to 2 keep `r=1-0.9*d`. For those modes the requested
+high-frequency decay ratio is exactly 1 at 0% damping, 0.55 at 50%, and
+0.1 at 100%. Classic gives 1, 0.775 and 0.55: a brighter tail. Design the absorption filter at a
 fixed **48000 Hz reference rate**. Its high-frequency target `gH` is at the
 reference Nyquist frequency, **24000 Hz**, not at the actual rate's Nyquist.
 A reference pole ceiling limits this request for very short decay times
@@ -305,6 +325,31 @@ zero, and multiplies by `h` after the sum. These output vectors are also
 orthogonal. They differ from the input vectors. The network shares feedback
 between lines; it is not eight independent echo generators.
 
+### Ambience early reflections and late gain
+
+Ambience reads eight taps from each predelay ring after that frame's write.
+`Rw(D)` is the ring read `R` relative to the slot just written: delay 0
+is the current predelay input. Tap `k` reads
+
+```text
+De[k] = predelay_frames + base_e[k]*rate_scale*s*cs   // f64, in this order
+eL = sum(gL[k]*Rw_left(De[k]))     // cs = 1
+eR = sum(gR[k]*Rw_right(De[k]))    // cs = 1.113; eR = 0 in mono
+```
+
+Each sum adds `f32` products in increasing `k` order, from zero.
+
+| `k` | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `base_e`, frames at 48 kHz | 149 | 251 | 379 | 509 | 661 | 829 | 1013 | 1231 |
+| `gL` | 0.17 | -0.145 | 0.125 | -0.105 | 0.09 | -0.075 | 0.065 | -0.055 |
+| `gR` | 0.17 | 0.145 | -0.125 | -0.105 | 0.09 | 0.075 | -0.065 | -0.055 |
+
+The taps span 3.1 to 25.6 ms at size 100% and scale with size. After the
+FDN output sums, Ambience replaces each wet value with
+`F(0.35*w + e)` (`f32`), before width. Other modes skip this step and
+these taps entirely.
+
 ### Width and wet/dry mix
 
 For stereo, use the `f32` width scale `w` from the control scaling above:
@@ -387,7 +432,8 @@ Two reference runs with the same input and frame-aligned parameter events
 MUST be bit-identical. Splitting the same frames into blocks of 1, 7, 128 or
 1024 MUST NOT change any output bit, even during a control ramp. A reset
 response MUST be bit-identical to a fresh, settled instance with the same
-targets. Modulation seeds, integer steps and control-update frame indices
+targets. Modes 0 to 2 MUST stay bit-identical to the kernel before Classic
+and Ambience were added; their vectors did not change. Modulation seeds, integer steps and control-update frame indices
 MUST match, not merely have a similar frequency.
 
 For another implementation, compare samples over each complete vector:
@@ -402,8 +448,9 @@ For another implementation, compare samples over each complete vector:
   reference Nyquist RT60 from
   `f64(stored_g0)*(1-a48_check)/(1+a48_check)`, using nominal `ti`. This
   checks the reference design and rate matching, not the actual Nyquist
-  response at 96 kHz. Check all three modes, sizes 50 and 200%, decays
-  200 and 10000 ms, and damping 0, 50 and 100%.
+  response at 96 kHz. Check all five modes, sizes 50 and 200%, decays
+  200 and 10000 ms, and damping 0, 50 and 100%. `TN` uses the mode's `r`,
+  including `kd`.
 
 These are conformance limits, not permission to use a different interpolation,
 modulation generator, matrix, or absorption design.
@@ -411,7 +458,9 @@ modulation generator, matrix, or absorption design.
 ### Impulse energy decay
 
 For each rate, render a ten-second mono impulse (`x[0]=1`, all later input
-zero), Hall mode, decays 800 and 2400 ms, damping 0%, and other defaults.
+zero), Hall and Classic modes, decays 800 and 2400 ms, damping 0%, and
+other defaults. Ambience is not measured this way: its early reflections
+bend the start of the energy curve.
 Compute the Schroeder energy decay in `f64`:
 
 ```text
@@ -421,14 +470,14 @@ level[n] = 10*log10(E[n]/E[0])
 
 Fit a straight line `level=slope*time+intercept` by ordinary least squares,
 using every sample with level from -35 to -5 dB inclusive. Time is `n/Fs`
-seconds. Infer RT60 as `-60/slope`. Each of the four measurements MUST be
+seconds. Infer RT60 as `-60/slope`. Each of the eight measurements MUST be
 within **15%** of the setting. Ten seconds includes enough tail for these
 settings; no noise-floor subtraction or dry-path sample removal is used.
 Damping 0% isolates the RT60 law from the intentional high-frequency decay.
 
 ### Maximum-decay stability
 
-Render 20 seconds of independent stereo noise for every mode at both rates.
+Render 20 seconds of independent stereo noise for all five modes at both rates.
 Set decay 10000 ms, damping 0%, size 50%, predelay 200 ms; keep width and mix
 at 100%. The small size gives the highest feedback gains and shortest loops.
 Start a test-only `u32` generator at `0x12345678` for each run. For each
@@ -446,7 +495,7 @@ random generator; this generator is only the vector stimulus.
 
 ### Stereo decorrelation, predelay and dry latency
 
-For each rate and mode, render a three-second stereo impulse with both
+For each rate and each of the five modes, render a three-second stereo impulse with both
 inputs 1 at frame zero. Use descriptor defaults except the selected mode.
 Measure frames from 0.1 seconds inclusive to 2 seconds exclusive:
 
@@ -492,3 +541,17 @@ at the update. After the next frame, absorption gains and poles MUST match
 a fresh, settled Room instance at the same controls. Invalid mode 1.5 and
 reserved ID 4 with value 1000 MUST change neither mode nor output relative
 to an instance without those updates.
+
+### Ambience early energy
+
+At both rates, render a three-second mono impulse with predelay 0 and other
+defaults. The share of output energy in the first 30 ms MUST be above 0.5
+for Ambience (the reference gives about 0.92) and below 0.1 for Hall.
+The block-split and reset regression above also runs in Ambience.
+
+### Reference vector cases
+
+`spec/vectors/reverb.cbor` holds the Room, Hall and Plate points with every
+stimulus, a maximum-decay noise burst, an automation case, and 2048-frame
+(per 48 kHz) 0.5 impulse cases `classic-impulse` and `ambience-impulse` at
+predelay 0. All use the per-sample and relative RMS bounds above.
