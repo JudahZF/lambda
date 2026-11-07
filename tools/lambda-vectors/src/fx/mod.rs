@@ -245,6 +245,30 @@ fn points(kind: FxKind) -> Vec<Point> {
                 "nine_repeats",
                 vec![(1, 1.0), (2, 50.0), (3, 20000.0), (8, 0.0)],
             ),
+            (
+                "bucket_brigade_5ms",
+                vec![
+                    (1, 5.0),
+                    (2, 50.0),
+                    (3, 20000.0),
+                    (8, 0.0),
+                    (10, 1.0),
+                    (11, 50.0),
+                    (12, 1.0),
+                ],
+            ),
+            (
+                "tape_5ms",
+                vec![
+                    (1, 5.0),
+                    (2, 50.0),
+                    (3, 20000.0),
+                    (8, 0.0),
+                    (10, 2.0),
+                    (11, 50.0),
+                    (12, 1.0),
+                ],
+            ),
         ],
     };
     definitions
@@ -301,6 +325,16 @@ fn checks(kind: FxKind, changes: &[(u16, f32)]) -> Vec<Check> {
                 relative: 2e-3,
             },
             Check::RelativeRmsError { limit: 0.005 },
+        ],
+        // The analog characters add saturation, an f64 bell and tape
+        // modulation, so they get a relative bound.
+        FxKind::Delay if changes.iter().any(|&(id, value)| id == 10 && value != 0.0) => vec![
+            Check::SampleError {
+                absolute: 2e-5,
+                relative: 2e-3,
+            },
+            Check::RelativeRmsError { limit: 0.005 },
+            Check::ZeroReferenceError { absolute: 1e-7 },
         ],
         FxKind::Delay => vec![
             Check::SampleError {
@@ -691,6 +725,26 @@ fn reverb_cases(
         exclusive_limit: 8.0,
     });
     cases.push(case);
+    // The appended modes get an impulse only, to keep the file small.
+    for (name, mode) in [("classic", 3.0), ("ambience", 4.0)] {
+        let point = Point {
+            name,
+            changes: vec![(1, mode), (2, 0.0)],
+        };
+        let mut case = render_case(
+            kind,
+            rate,
+            width,
+            &point,
+            Stimulus::Impulse {
+                amplitude: 0.5,
+                side: 0,
+            },
+            2048 * (rate.hz() / 48_000),
+        )?;
+        case.name = format!("{name}-impulse");
+        cases.push(case);
+    }
     Ok(())
 }
 
