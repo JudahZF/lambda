@@ -67,15 +67,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1793961911,
-        "narHash": "sha256-zs00S3JMgwmR5kUg1w27weodsLNB3xMnBU9zwXPLizQ=",
-        "ref": "refs/heads/main",
-        "rev": "39f6b9e7c3ee8e4abb13e98caaa742df2c449509",
-        "revCount": 128,
+        "lastModified": 1793982321,
+        "narHash": "sha256-ThG+bf2N2jPabwqgxc1TexAgKnscpkniC+dPLMHC21Y=",
+        "ref": "windows-vm",
+        "rev": "6d612bc28ebec981b8642c1a36d0283a83cb5988",
+        "revCount": 151,
         "type": "git",
         "url": "ssh://git@origin.cursor.com/judahzf/superposition.git"
       },
       "original": {
+        "ref": "windows-vm",
         "type": "git",
         "url": "ssh://git@origin.cursor.com/judahzf/superposition.git"
       }

@@ -11,8 +11,9 @@
     # it pins the Wine build.
     superposition = {
       # The plug-in helpers must speak the protocol of the sp-rack-lane revision in Cargo.toml:
-      # update this input when that revision changes.
-      url = "git+ssh://git@origin.cursor.com/judahzf/superposition.git";
+      # update this input when that revision changes. Branch windows-vm (the Windows plug-in
+      # VM) until it is merged to main.
+      url = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?ref=windows-vm";
       inputs.rust-overlay.follows = "rust-overlay";
     };
   };
