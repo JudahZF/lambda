@@ -217,9 +217,24 @@ mod tests {
         }
     }
 
-    fn response_target(kind: u16, shape: f32, gain: f32) -> Option<f64> {
+    /// The ideal response of a settled case, for the kinds that have one.
+    fn response_target(kind: u16, case: &data::Case) -> Option<f64> {
+        let parameter = |id| {
+            case.parameters
+                .iter()
+                .find(|parameter| parameter.id == id)
+                .expect("declared parameter")
+                .value
+        };
         match kind {
-            1 => Some(f64::from(gain) * if shape.to_bits() == 0 { 1.0 } else { 0.5 }),
+            1 => Some(
+                f64::from(parameter(3))
+                    * if parameter(1).to_bits() == 0 {
+                        1.0
+                    } else {
+                        0.5
+                    },
+            ),
             2 => Some(-10.0 * 2.0_f64.log10()),
             8 => Some(-8.9691),
             _ => None,
@@ -234,13 +249,6 @@ mod tests {
         check: &data::Check,
     ) {
         use data::Check;
-        let parameter = |id| {
-            case.parameters
-                .iter()
-                .find(|parameter| parameter.id == id)
-                .expect("declared parameter")
-                .value
-        };
         match *check {
             Check::ResponseDb {
                 first_frame,
@@ -253,7 +261,7 @@ mod tests {
                 );
                 let first = (first_frame - case.expected_first_frame) as usize;
                 let count = frames as usize;
-                let Some(target) = response_target(kind, parameter(1), parameter(3)) else {
+                let Some(target) = response_target(kind, case) else {
                     return;
                 };
                 let gain_db = 20.0
