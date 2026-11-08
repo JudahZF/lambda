@@ -179,4 +179,26 @@ mod tests {
         let config = KernelConfig::new(SampleRate::Hz48000, Width::Mono, 64).expect("valid");
         assert!(Fx::new(FxKind::Plugin, &config).is_none());
     }
+
+    /// The `Kernel` contract: a kernel ignores a parameter ID it does not
+    /// list, and does not panic on it.
+    #[test]
+    fn every_kind_ignores_unknown_param_ids() {
+        let config = KernelConfig::new(SampleRate::Hz48000, Width::Mono, 64).expect("valid");
+        let input: Vec<f32> = (0..64_u16).map(|n| (f32::from(n) * 0.3).sin()).collect();
+        for kind in FxKind::KERNELS {
+            let mut plain = Fx::new(kind, &config).expect("a kernel kind");
+            let mut probed = Fx::new(kind, &config).expect("a kernel kind");
+            for id in 0..=1_024 {
+                if kind.params().iter().all(|param| param.id.0 != id) {
+                    probed.set_param(ParamId(id), 1.0);
+                }
+            }
+            let mut expected = input.clone();
+            let mut actual = input.clone();
+            plain.process(&mut [expected.as_mut_slice()]);
+            probed.process(&mut [actual.as_mut_slice()]);
+            assert_eq!(actual, expected, "{}", kind.name());
+        }
+    }
 }

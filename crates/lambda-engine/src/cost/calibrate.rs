@@ -16,8 +16,9 @@ const WARMUP_BLOCKS: usize = 64;
 const SAMPLE_BLOCKS: usize = 1_024;
 
 /// Measures every op at both widths, and a barrier at every pool size.
-/// Keeps the larger p99 of settled controls and moving controls, so parameter
-/// changes need no new admission. Buffers are refilled outside the timed call.
+/// Keeps the larger p99 of settled controls and moving controls, and for an
+/// FX the largest over its choice values, so parameter changes need no new
+/// admission. Buffers are refilled outside the timed call.
 ///
 /// A source covers sends, bus inputs and cue sums. An I/O op covers patch
 /// copies. Barrier samples include pool wake and completion costs; this is
@@ -73,10 +74,26 @@ fn measure_table(
             let mut workload = FxWorkload {
                 fx,
                 width,
+                choice: 0.0,
                 signal: signal(block),
                 audio: Audio::new(block),
             };
-            ops.insert(Op::Fx(kind, width), measure(&mut workload, warmup, samples));
+            // A model or mode choice can change the cost, so measure every
+            // choice value and keep the largest.
+            let last_choice = kind
+                .params()
+                .iter()
+                .filter_map(|param| match param.kind {
+                    ParamKind::Choice(labels) => u16::try_from(labels.len().saturating_sub(1)).ok(),
+                    ParamKind::Continuous | ParamKind::Toggle => None,
+                })
+                .max()
+                .unwrap_or(0);
+            let cost = (0..=last_choice).fold(0, |cost, choice| {
+                workload.choice = f32::from(choice);
+                cost.max(measure(&mut workload, warmup, samples))
+            });
+            ops.insert(Op::Fx(kind, width), cost);
         }
     }
     ops.insert(
@@ -194,6 +211,8 @@ impl Audio {
 struct FxWorkload {
     fx: Fx,
     width: Width,
+    /// The value for every choice parameter, capped at its last label.
+    choice: f32,
     signal: Vec<f32>,
     audio: Audio,
 }
@@ -202,14 +221,14 @@ impl Workload for FxWorkload {
     fn prepare(&mut self, index: usize, moving: bool) {
         self.audio.refill(&self.signal);
         for param in self.fx.kind().params() {
-            let value = if moving
-                && index.is_multiple_of(2)
-                && matches!(param.kind, ParamKind::Continuous)
-                && param.key != "mix_percent"
-            {
-                param.default
-            } else {
-                param.max
+            let value = match param.kind {
+                ParamKind::Choice(_) => self.choice.min(param.max),
+                ParamKind::Continuous
+                    if moving && index.is_multiple_of(2) && param.key != "mix_percent" =>
+                {
+                    param.default
+                }
+                ParamKind::Continuous | ParamKind::Toggle => param.max,
             };
             self.fx.set_param(param.id, value);
         }

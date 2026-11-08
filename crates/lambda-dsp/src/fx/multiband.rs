@@ -141,7 +141,7 @@ fn band_id(id: ParamId) -> Option<(usize, u16)> {
     let number = usize::from(id.0 / 16);
     (1..=BANDS)
         .contains(&number)
-        .then_some((number - 1, id.0 % 16))
+        .then(|| (number - 1, id.0 % 16))
 }
 
 /// The level of the loudest channel in dB, as the dynamics kernels measure it.
