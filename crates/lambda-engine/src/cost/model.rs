@@ -47,7 +47,10 @@ impl CostModel {
     /// The numbers are about twice the p99 that a release-build calibration
     /// measured on a desktop x86-64 CPU (Ryzen 5 9600X) at 48 and 96 kHz and
     /// 16 to 1024 frames: a fixed part plus a part per frame. They do not
-    /// depend on the rate; a higher rate has a shorter block period.
+    /// depend on the rate; a higher rate has a shorter block period. The
+    /// kinds from code 13 on, and the November 2026 additions to the older
+    /// kinds, were measured at 48 kHz and 256 frames on a loaded machine,
+    /// so their numbers are rougher.
     pub fn estimate(rate: SampleRate, block: BlockFrames) -> Self {
         /// The fixed part of each DSP op, in nanoseconds.
         const FIXED_NS: u64 = 500;
@@ -66,13 +69,27 @@ impl CostModel {
                     FxKind::HpLp => [55, 80],
                     FxKind::Eq4 => [350, 370],
                     FxKind::Eq8 => [670, 810],
-                    FxKind::Compressor => [55, 60],
-                    FxKind::Gate => [45, 50],
+                    FxKind::Compressor => [70, 80],
+                    FxKind::Gate => [50, 55],
                     FxKind::Expander => [45, 45],
                     FxKind::DeEsser => [95, 95],
-                    FxKind::ToneSaturation => [165, 260],
-                    FxKind::Reverb => [250, 280],
-                    FxKind::Delay => [65, 75],
+                    FxKind::ToneSaturation => [220, 500],
+                    FxKind::Reverb => [460, 680],
+                    FxKind::Delay => [120, 160],
+                    FxKind::GraphicEq => [1_800, 2_200],
+                    FxKind::ConsoleEq => [600, 900],
+                    FxKind::DynamicEq => [480, 560],
+                    FxKind::Multiband => [340, 420],
+                    FxKind::CharacterCompressor => [290, 420],
+                    FxKind::DualExpander => [60, 65],
+                    FxKind::TransientShaper => [50, 50],
+                    FxKind::GatedReverb => [310, 410],
+                    FxKind::Chorus => [300, 700],
+                    FxKind::Flanger => [150, 260],
+                    FxKind::Phaser => [260, 460],
+                    FxKind::PitchShift => [240, 270],
+                    FxKind::Rotary => [400, 450],
+                    FxKind::BassEnhancer => [120, 130],
                     // Plug-ins run in worker processes; v1 does not cost them.
                     FxKind::Plugin => [0, 0],
                 });

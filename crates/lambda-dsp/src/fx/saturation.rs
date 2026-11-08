@@ -1,4 +1,5 @@
-//! Tone shelves and a 2x oversampled saturation preamp.
+//! Tone shelves and a 2x oversampled saturation preamp with an optional
+//! second, asymmetric valve-like stage. See `spec/dsp/saturation.md`.
 
 use std::f64::consts::PI;
 
@@ -7,12 +8,18 @@ use crate::{
     db_to_gain, flush_subnormal,
 };
 
-const PHASE_TAPS: usize = 32;
-const LATENCY_FRAMES: usize = 32;
+pub(crate) const PHASE_TAPS: usize = 32;
+pub(crate) const LATENCY_FRAMES: usize = 32;
+const STAGES: &[&str] = &["Single", "Dual"];
+/// The corner of both stage-two coupling high-passes, in Hz.
+const COUPLING_HZ: f64 = 10.0;
+/// The bias of the stage-two curve. It moves the operating point off the
+/// centre of `tanh`, so the curve is asymmetric and adds even harmonics.
+const STAGE_TWO_BIAS: f64 = 0.25;
 
 // The odd taps of a 65-tap Blackman half-band FIR. The centre tap is 0.5;
 // all other even taps are zero. See the coefficient recipe in the spec.
-const HALF_BAND_ODD: [f32; PHASE_TAPS] = [
+pub(crate) const HALF_BAND_ODD: [f32; PHASE_TAPS] = [
     -8.937_776e-6,
     8.832_842e-5,
     -2.768_658_2e-4,
@@ -48,13 +55,13 @@ const HALF_BAND_ODD: [f32; PHASE_TAPS] = [
 ];
 
 #[derive(Clone, Copy, Debug)]
-enum ShelfKind {
+pub(crate) enum ShelfKind {
     Low,
     High,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct ShelfCoefficients {
+pub(crate) struct ShelfCoefficients {
     b0: f32,
     b1: f32,
     a1: f32,
@@ -64,7 +71,7 @@ struct ShelfCoefficients {
     clippy::cast_possible_truncation,
     reason = "filter coefficients are designed in f64 and stored in f32"
 )]
-fn shelf_coefficients(kind: ShelfKind, gain_db: f32, k: f64) -> ShelfCoefficients {
+pub(crate) fn shelf_coefficients(kind: ShelfKind, gain_db: f32, k: f64) -> ShelfCoefficients {
     let gain = 10.0_f64.powf(f64::from(gain_db) / 20.0);
     let root = gain.sqrt();
     let (b0, b1, a1, a0) = match kind {
@@ -101,17 +108,78 @@ impl ShelfState {
     }
 }
 
+/// The fixed constants of stage two, at the oversampled rate.
 #[derive(Clone, Copy, Debug)]
-struct FrameControls {
-    drive_gain: f32,
-    bass: ShelfCoefficients,
-    treble: ShelfCoefficients,
-    output_gain: f32,
-    mix: f32,
+pub(crate) struct StageTwoCurve {
+    /// The coupling high-pass: `b1 = -b0`.
+    b0: f32,
+    a1: f32,
+    bias: f32,
+    offset: f32,
+    scale: f32,
+}
+
+impl StageTwoCurve {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "constants are designed in f64 and stored in f32"
+    )]
+    pub(crate) fn new(rate: SampleRate) -> Self {
+        let k = (PI * COUPLING_HZ / (2.0 * f64::from(rate.hz()))).tan();
+        let bias = STAGE_TWO_BIAS as f32;
+        // The binary32 tanh of the bias, so that a zero input gives exactly 0.
+        let offset = bias.tanh();
+        Self {
+            b0: (1.0 / (1.0 + k)) as f32,
+            a1: ((k - 1.0) / (k + 1.0)) as f32,
+            bias,
+            offset,
+            scale: (1.0 / (1.0 - f64::from(offset).powi(2))) as f32,
+        }
+    }
+
+    fn high_pass(self, memory: &mut f32, input: f32) -> f32 {
+        let output = flush_subnormal(self.b0 * input + *memory);
+        *memory = flush_subnormal(-self.b0 * input - self.a1 * output);
+        output
+    }
+}
+
+/// The signal state of stage two: the interstage and output coupling
+/// high-passes.
+#[derive(Clone, Copy, Debug, Default)]
+struct StageTwoState {
+    interstage: f32,
+    output: f32,
+}
+
+impl StageTwoState {
+    /// Runs one oversampled sample `v` (the stage-one output) through stage
+    /// two and blends the result with `v`.
+    fn process(&mut self, v: f32, controls: &FrameControls) -> f32 {
+        let curve = controls.stage_two_curve;
+        let coupled = curve.high_pass(&mut self.interstage, v);
+        let driven = controls.stage_two_gain * coupled;
+        let shaped = ((driven + curve.bias).tanh() - curve.offset) * curve.scale;
+        let output = curve.high_pass(&mut self.output, shaped);
+        v + controls.stage_two_blend * (output - v)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FrameControls {
+    pub(crate) drive_gain: f32,
+    pub(crate) bass: ShelfCoefficients,
+    pub(crate) treble: ShelfCoefficients,
+    pub(crate) output_gain: f32,
+    pub(crate) mix: f32,
+    pub(crate) stage_two_gain: f32,
+    pub(crate) stage_two_blend: f32,
+    pub(crate) stage_two_curve: StageTwoCurve,
 }
 
 #[derive(Clone, Debug, Default)]
-struct ChannelState {
+pub(crate) struct ChannelState {
     bass: ShelfState,
     treble: ShelfState,
     input_history: [f32; PHASE_TAPS],
@@ -119,10 +187,11 @@ struct ChannelState {
     odd_history: [f32; PHASE_TAPS],
     dry_history: [f32; LATENCY_FRAMES],
     cursor: usize,
+    stage_two: StageTwoState,
 }
 
 impl ChannelState {
-    fn process(&mut self, input: f32, controls: FrameControls) -> f32 {
+    pub(crate) fn process(&mut self, input: f32, controls: FrameControls) -> f32 {
         let dry = self.dry_history[self.cursor];
         self.dry_history[self.cursor] = flush_subnormal(input);
 
@@ -139,8 +208,16 @@ impl ChannelState {
             let index = (self.cursor + PHASE_TAPS - tap) % PHASE_TAPS;
             odd += coefficient * self.input_history[index];
         }
-        self.even_history[self.cursor] = flush_subnormal(even.tanh());
-        let saturated_odd = flush_subnormal((2.0 * odd).tanh());
+        let mut saturated_even = flush_subnormal(even.tanh());
+        let mut saturated_odd = flush_subnormal((2.0 * odd).tanh());
+        if controls.stage_two_blend > 0.0 {
+            // High-rate order: the even phase comes first.
+            saturated_even = flush_subnormal(self.stage_two.process(saturated_even, &controls));
+            saturated_odd = flush_subnormal(self.stage_two.process(saturated_odd, &controls));
+        } else {
+            self.stage_two = StageTwoState::default();
+        }
+        self.even_history[self.cursor] = saturated_even;
 
         // Keep high-rate frame 2n. The odd phase uses frame 2n-1 and older,
         // so store the current odd phase only after this convolution.
@@ -156,7 +233,9 @@ impl ChannelState {
     }
 }
 
-/// Two tone shelves and a symmetric, 2x oversampled tanh preamp.
+/// Two tone shelves and a symmetric, 2x oversampled tanh preamp. A
+/// second, asymmetric stage with coupling high-passes is optional
+/// ("Dual"). It runs in the same oversampled domain.
 ///
 /// Both the wet and dry paths have a fixed delay of 32 base-rate frames.
 #[derive(Debug)]
@@ -170,6 +249,9 @@ pub struct ToneSaturation {
     treble: Smoother,
     output: Smoother,
     mix: Smoother,
+    /// The stage-two blend, 0 (Single) to 1 (Dual).
+    stages: Smoother,
+    stage_two_drive: Smoother,
     controls: FrameControls,
 }
 
@@ -189,7 +271,24 @@ impl ToneSaturation {
             self.controls.output_gain = db_to_gain(self.output.tick());
         }
         self.controls.mix = self.mix.tick() / 100.0;
+        if !self.stage_two_drive.is_settled() {
+            self.controls.stage_two_gain = db_to_gain(self.stage_two_drive.tick());
+        }
+        self.controls.stage_two_blend = self.stages.tick();
         self.controls
+    }
+
+    fn settled_controls(&self) -> FrameControls {
+        FrameControls {
+            drive_gain: db_to_gain(self.drive.value()),
+            bass: shelf_coefficients(ShelfKind::Low, self.bass.value(), self.bass_k),
+            treble: shelf_coefficients(ShelfKind::High, self.treble.value(), self.treble_k),
+            output_gain: db_to_gain(self.output.value()),
+            mix: self.mix.value() / 100.0,
+            stage_two_gain: db_to_gain(self.stage_two_drive.value()),
+            stage_two_blend: self.stages.value(),
+            stage_two_curve: self.controls.stage_two_curve,
+        }
     }
 }
 
@@ -200,6 +299,16 @@ impl Kernel for ToneSaturation {
         ParamDesc::linear(3, "treble_db", "Treble", Unit::Db, -12.0, 12.0, 0.0),
         ParamDesc::linear(4, "output_db", "Output", Unit::Db, -24.0, 12.0, 0.0),
         ParamDesc::linear(5, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
+        ParamDesc::choice(6, "stages", "Stages", STAGES, 0),
+        ParamDesc::linear(
+            7,
+            "stage_two_drive_db",
+            "Stage two drive",
+            Unit::Db,
+            0.0,
+            24.0,
+            6.0,
+        ),
     ];
 
     fn latency(_rate: SampleRate) -> u32 {
@@ -220,12 +329,17 @@ impl Kernel for ToneSaturation {
             treble: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             output: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             mix: Smoother::new(100.0, rate, PARAM_RAMP_MS),
+            stages: Smoother::new(0.0, rate, PARAM_RAMP_MS),
+            stage_two_drive: Smoother::new(6.0, rate, PARAM_RAMP_MS),
             controls: FrameControls {
                 drive_gain: 1.0,
                 bass: shelf_coefficients(ShelfKind::Low, 0.0, bass_k),
                 treble: shelf_coefficients(ShelfKind::High, 0.0, treble_k),
                 output_gain: 1.0,
                 mix: 1.0,
+                stage_two_gain: db_to_gain(6.0),
+                stage_two_blend: 0.0,
+                stage_two_curve: StageTwoCurve::new(rate),
             },
         }
     }
@@ -237,6 +351,8 @@ impl Kernel for ToneSaturation {
             ParamId(3) => self.treble.set_target(value),
             ParamId(4) => self.output.set_target(value),
             ParamId(5) => self.mix.set_target(value),
+            ParamId(6) => self.stages.set_target(if value >= 1.0 { 1.0 } else { 0.0 }),
+            ParamId(7) => self.stage_two_drive.set_target(value),
             _ => {}
         }
     }
@@ -262,13 +378,9 @@ impl Kernel for ToneSaturation {
         self.treble.jump(self.treble.target());
         self.output.jump(self.output.target());
         self.mix.jump(self.mix.target());
-        self.controls = FrameControls {
-            drive_gain: db_to_gain(self.drive.value()),
-            bass: shelf_coefficients(ShelfKind::Low, self.bass.value(), self.bass_k),
-            treble: shelf_coefficients(ShelfKind::High, self.treble.value(), self.treble_k),
-            output_gain: db_to_gain(self.output.value()),
-            mix: self.mix.value() / 100.0,
-        };
+        self.stages.jump(self.stages.target());
+        self.stage_two_drive.jump(self.stage_two_drive.target());
+        self.controls = self.settled_controls();
     }
 }
 
@@ -331,8 +443,8 @@ mod tests {
     fn reported_latency_matches_low_level_impulse_and_dry_delay() {
         for rate in SampleRate::ALL {
             for width in Width::ALL {
-                for mix in [0.0, 100.0] {
-                    let mut kernel = kernel(rate, width, &[(5, mix)]);
+                for (mix, stages) in [(0.0, 0.0), (100.0, 0.0), (0.0, 1.0), (100.0, 1.0)] {
+                    let mut kernel = kernel(rate, width, &[(5, mix), (6, stages)]);
                     let mut left = [0.0; 128];
                     let mut right = [0.0; 128];
                     left[0] = 1e-4;
@@ -463,7 +575,15 @@ mod tests {
             let mut split = ToneSaturation::new(&config);
             let mut mono = ToneSaturation::new(&mono_config);
             let mut ramping = ToneSaturation::new(&config);
-            let params = [(1, 24.0), (2, 12.0), (3, -12.0), (4, -6.0), (5, 37.0)];
+            let params = [
+                (1, 24.0),
+                (2, 12.0),
+                (3, -12.0),
+                (4, -6.0),
+                (5, 37.0),
+                (6, 1.0),
+                (7, 24.0),
+            ];
             for instance in [&mut whole, &mut split, &mut mono, &mut ramping] {
                 for &(id, value) in &params {
                     instance.set_param(ParamId(id), value);
@@ -507,6 +627,8 @@ mod tests {
                 &ramping.treble,
                 &ramping.output,
                 &ramping.mix,
+                &ramping.stages,
+                &ramping.stage_two_drive,
             ] {
                 assert!(
                     !smoother.is_settled(),
@@ -520,6 +642,8 @@ mod tests {
                 &ramping.treble,
                 &ramping.output,
                 &ramping.mix,
+                &ramping.stages,
+                &ramping.stage_two_drive,
             ]
             .into_iter()
             .zip(params)
@@ -530,12 +654,70 @@ mod tests {
         }
     }
 
+    /// Single stage ignores the stage-two drive, so old shows keep their
+    /// exact output.
+    #[test]
+    fn single_stage_is_bit_identical_at_any_stage_two_drive() {
+        for rate in SampleRate::ALL {
+            let mut plain = kernel(rate, Width::Mono, &[(1, 12.0)]);
+            let mut set = kernel(rate, Width::Mono, &[(1, 12.0), (6, 0.0), (7, 24.0)]);
+            let mut plain_signal = sine(rate, 1000.0, 0.5, 4096);
+            let mut set_signal = plain_signal.clone();
+            process_mono(&mut plain, &mut plain_signal);
+            process_mono(&mut set, &mut set_signal);
+            assert!(
+                plain_signal
+                    .iter()
+                    .zip(&set_signal)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{rate:?}"
+            );
+        }
+    }
+
+    /// The asymmetric second stage adds even harmonics; the single stage
+    /// has none.
+    #[test]
+    fn dual_stage_adds_even_harmonics() {
+        for rate in SampleRate::ALL {
+            let ratio = |params: &[(u16, f32)]| {
+                let signal = response(rate, 1000.0, 0.25, params);
+                amplitude(&signal, rate, 2000.0) / amplitude(&signal, rate, 1000.0)
+            };
+            let single = ratio(&[(1, 12.0)]);
+            let dual = ratio(&[(1, 12.0), (6, 1.0), (7, 12.0)]);
+            assert!(single < 1e-4, "{rate:?}: single H2/H1 {single}");
+            assert!(dual > 0.03, "{rate:?}: dual H2/H1 {dual}");
+        }
+    }
+
+    /// The coupling high-passes block DC in the dual stage; small signals
+    /// keep unity gain at 0 dB stage-two drive.
+    #[test]
+    fn dual_stage_blocks_dc_and_is_unity_for_small_signals() {
+        for rate in SampleRate::ALL {
+            let mut kernel = kernel(rate, Width::Mono, &[(6, 1.0), (7, 24.0)]);
+            let mut signal = vec![0.5; rate.hz() as usize];
+            process_mono(&mut kernel, &mut signal);
+            assert!(signal[signal.len() - 1].abs() < 1e-5, "{rate:?}: DC");
+
+            let signal = response(rate, 1000.0, 1e-4, &[(6, 1.0), (7, 0.0)]);
+            let gain_db = 20.0 * (amplitude(&signal, rate, 1000.0) / 1e-4).log10();
+            assert!(gain_db.abs() < 0.01, "{rate:?}: {gain_db} dB");
+        }
+    }
+
     #[test]
     fn impulse_tail_flushes_small_outputs_and_signal_state() {
         for rate in SampleRate::ALL {
-            let mut kernel = kernel(rate, Width::Mono, &[(1, 24.0), (2, 12.0), (3, 12.0)]);
+            let mut kernel = kernel(
+                rate,
+                Width::Mono,
+                &[(1, 24.0), (2, 12.0), (3, 12.0), (6, 1.0)],
+            );
             let mut block = [0.0; MAX_BLOCK_FRAMES];
-            for block_index in 0..16 {
+            // The 10 Hz coupling high-passes need about 70 blocks at 96 kHz.
+            for block_index in 0..80 {
                 block.fill(0.0);
                 if block_index == 0 {
                     block[0] = 1.0;
@@ -554,7 +736,12 @@ mod tests {
                             .chain(&state.even_history)
                             .chain(&state.odd_history)
                             .chain(&state.dry_history)
-                            .chain([&state.bass.memory, &state.treble.memory])
+                            .chain([
+                                &state.bass.memory,
+                                &state.treble.memory,
+                                &state.stage_two.interstage,
+                                &state.stage_two.output,
+                            ])
                             .all(|&sample| sample == 0.0 || sample.abs() >= SUBNORMAL_FLOOR),
                         "{rate:?}, block {block_index}, frame {frame}: small signal state was not flushed"
                     );

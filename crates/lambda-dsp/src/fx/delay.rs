@@ -1,5 +1,7 @@
-//! A stereo delay with filtered feedback. See `spec/dsp/delay.md`.
+//! A stereo delay with filtered feedback and digital, bucket-brigade or
+//! tape character. See `spec/dsp/delay.md`.
 
+use super::eq::{Coefficients, Design, FilterState, Shape, tangent};
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
     flush_subnormal,
@@ -20,6 +22,233 @@ const DIVISIONS: &[&str] = &[
 ];
 const MAX_TIME_MS: f32 = 2_000.0;
 const LOW_PASS_OFF_HZ: f32 = 20_000.0;
+const CHARACTERS: &[&str] = &["Digital", "Bucket brigade", "Tape"];
+const DEFAULT_AGE_PERCENT: f32 = 25.0;
+const ANALOG_INTERVAL: u8 = 32;
+const NOISE_SEED: u32 = 0x6d2b_79f5;
+const DRIFT_SEED: u32 = 0x9e37_79b9;
+const WOW_PHASE_SEED: u32 = 0;
+const FLUTTER_PHASE_SEED: u32 = 0x4000_0000;
+const WOW_HZ: f64 = 0.55;
+const FLUTTER_HZ: f64 = 6.3;
+const DRIFT_HZ: f64 = 1.5;
+const HEAD_BUMP_HZ: f32 = 100.0;
+const HEAD_BUMP_Q: f64 = 0.9;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Character {
+    Digital,
+    BucketBrigade,
+    Tape,
+}
+
+impl Character {
+    fn from_param(value: f32) -> Self {
+        match value {
+            1.0 => Self::BucketBrigade,
+            2.0 => Self::Tape,
+            _ => Self::Digital,
+        }
+    }
+}
+
+/// One xorshift32 step. Returns a uniform value in `[-1, 1)`.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "a 24-bit integer is exact in f32"
+)]
+fn uniform(seed: &mut u32) -> f32 {
+    let mut x = *seed;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *seed = x;
+    (x >> 8) as f32 / 8_388_608.0 - 1.0
+}
+
+/// A parabolic sine of a `u32` phase: 0 at phase 0, +1 at a quarter turn.
+fn parabolic_sine(phase: u32) -> f64 {
+    let t = 1.0 - 2.0 * (f64::from(phase) / 4_294_967_296.0);
+    4.0 * t * (1.0 - t.abs())
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "a filter pole is finite and in 0..=1"
+)]
+/// The pole of a one-pole filter: `exp(-2 * pi * cutoff / rate)`.
+pub(crate) fn one_pole(cutoff_hz: f64, rate_hz: f64) -> f32 {
+    (-std::f64::consts::TAU * cutoff_hz / rate_hz).exp() as f32
+}
+
+/// The state of the bucket-brigade and tape characters: the record-path
+/// saturation and filters, the noise source and the tape transport.
+#[derive(Debug)]
+struct Analog {
+    age_percent: Smoother,
+    clock_ms: Smoother,
+    coefficient_clock: u8,
+    noise_on: bool,
+    drive: f32,
+    noise_gain: f32,
+    low_pass_pole: f32,
+    bump: Coefficients,
+    bump_scale: f32,
+    wow_frames: f64,
+    flutter_frames: f64,
+    low_pass_state: [[f32; 2]; 2],
+    bump_state: [FilterState; 2],
+    noise_seed: u32,
+    drift_seed: u32,
+    drift: f32,
+    drift_coefficient: f32,
+    drift_scale: f32,
+    wow_phase: u32,
+    wow_step: u32,
+    flutter_phase: u32,
+    flutter_step: u32,
+}
+
+impl Analog {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "phase steps are positive and below 2^32; scales fit f32"
+    )]
+    fn new(rate: SampleRate) -> Self {
+        let rate_hz = f64::from(rate.hz());
+        let step = |hz: f64| (hz * 4_294_967_296.0 / rate_hz).round() as u32;
+        let drift = 1.0 - (-std::f64::consts::TAU * DRIFT_HZ / rate_hz).exp();
+        Self {
+            age_percent: Smoother::new(DEFAULT_AGE_PERCENT, rate, PARAM_RAMP_MS),
+            clock_ms: Smoother::new(350.0, rate, PARAM_RAMP_MS),
+            coefficient_clock: 0,
+            noise_on: false,
+            drive: 0.0,
+            noise_gain: 0.0,
+            low_pass_pole: 0.0,
+            bump: Design::band(Shape::Bell, tangent(HEAD_BUMP_HZ, rate_hz), 1.0, 1.0, 1.0).into(),
+            bump_scale: 1.0,
+            wow_frames: 0.0,
+            flutter_frames: 0.0,
+            low_pass_state: [[0.0; 2]; 2],
+            bump_state: [FilterState::default(); 2],
+            noise_seed: NOISE_SEED,
+            drift_seed: DRIFT_SEED,
+            drift: 0.0,
+            drift_coefficient: drift as f32,
+            drift_scale: (3.0 * (2.0 - drift) / drift).sqrt() as f32,
+            wow_phase: WOW_PHASE_SEED,
+            wow_step: step(WOW_HZ),
+            flutter_phase: FLUTTER_PHASE_SEED,
+            flutter_step: step(FLUTTER_HZ),
+        }
+    }
+
+    /// Designs the record path of `character` from the smoothed controls.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "gains and scales are finite and fit f32"
+    )]
+    fn update(&mut self, character: Character, rate_hz: f64) {
+        let age = f64::from(self.age_percent.value()) * 0.01;
+        match character {
+            Character::Digital => return,
+            Character::BucketBrigade => {
+                let clock_seconds = f64::from(self.clock_ms.value()) * 0.001;
+                let cutoff = (1_200.0 / clock_seconds).clamp(1_000.0, 12_000.0) * (1.0 - 0.5 * age);
+                self.low_pass_pole = one_pole(cutoff, rate_hz);
+                self.drive = (0.2 + 0.6 * age) as f32;
+                self.wow_frames = 0.0;
+                self.flutter_frames = 0.0;
+            }
+            Character::Tape => {
+                self.low_pass_pole = one_pole(10_000.0 * (1.0 - 0.65 * age), rate_hz);
+                self.drive = (0.3 + 1.2 * age) as f32;
+                let bump_db = 1.5 + 2.5 * age;
+                let a = 10.0_f64.powf(bump_db / 40.0);
+                self.bump = Design::band(
+                    Shape::Bell,
+                    tangent(HEAD_BUMP_HZ, rate_hz),
+                    a,
+                    a.sqrt(),
+                    HEAD_BUMP_Q,
+                )
+                .into();
+                self.bump_scale = 10.0_f64.powf(-bump_db / 20.0) as f32;
+                self.wow_frames = (0.2 + 1.4 * age) * rate_hz * 0.001;
+                self.flutter_frames = (0.01 + 0.05 * age) * rate_hz * 0.001;
+            }
+        }
+        self.noise_gain = (10.0_f64.powf(-78.0 / 20.0) * (1.0 + 3.0 * age)) as f32;
+    }
+
+    /// Advances one frame. Returns the noise values for left and right and
+    /// the tape read offset in frames.
+    fn advance(&mut self, character: Character, rate_hz: f64) -> ([f32; 2], f64) {
+        self.age_percent.tick();
+        self.clock_ms.tick();
+        if self.coefficient_clock == 0 {
+            self.update(character, rate_hz);
+        }
+        self.coefficient_clock += 1;
+        if self.coefficient_clock == ANALOG_INTERVAL {
+            self.coefficient_clock = 0;
+        }
+        let u = uniform(&mut self.drift_seed);
+        self.drift = flush_subnormal(self.drift + self.drift_coefficient * (u - self.drift));
+        let random = (self.drift_scale * self.drift).clamp(-2.0, 2.0);
+        let wow = parabolic_sine(self.wow_phase);
+        let flutter = parabolic_sine(self.flutter_phase);
+        self.wow_phase = self.wow_phase.wrapping_add(self.wow_step);
+        self.flutter_phase = self.flutter_phase.wrapping_add(self.flutter_step);
+        let noise = [uniform(&mut self.noise_seed), uniform(&mut self.noise_seed)];
+        let offset = if character == Character::Tape {
+            self.wow_frames * (0.7 * wow + 0.3 * f64::from(random)) + self.flutter_frames * flutter
+        } else {
+            0.0
+        };
+        (noise, offset)
+    }
+
+    /// The record path: saturation, noise, then the character filters.
+    fn record(&mut self, character: Character, channel: usize, input: f32, noise: f32) -> f32 {
+        let mut sample = input / (1.0 + self.drive * input.abs());
+        if self.noise_on {
+            sample += self.noise_gain * noise;
+        }
+        if character == Character::Tape {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "the filter output is audio in the f32 range"
+            )]
+            let bumped = self.bump_state[channel].tick(f64::from(sample), self.bump) as f32;
+            sample = self.bump_scale * bumped;
+        }
+        let pole = self.low_pass_pole;
+        let [first, second] = &mut self.low_pass_state;
+        first[channel] = flush_subnormal((1.0 - pole) * sample + pole * first[channel]);
+        second[channel] = flush_subnormal((1.0 - pole) * first[channel] + pole * second[channel]);
+        second[channel]
+    }
+
+    fn clear_filters(&mut self) {
+        self.low_pass_state = [[0.0; 2]; 2];
+        self.bump_state = [FilterState::default(); 2];
+    }
+
+    fn reset(&mut self) {
+        self.clear_filters();
+        self.coefficient_clock = 0;
+        self.noise_seed = NOISE_SEED;
+        self.drift_seed = DRIFT_SEED;
+        self.drift = 0.0;
+        self.wow_phase = WOW_PHASE_SEED;
+        self.flutter_phase = FLUTTER_PHASE_SEED;
+        self.age_percent.jump(self.age_percent.target());
+        self.clock_ms.jump(self.clock_ms.target());
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Division {
@@ -140,34 +369,36 @@ pub struct Delay {
     low_pass_state: [f32; 2],
     ping_pong: Smoother,
     mix: Smoother,
+    character: Character,
+    analog: Analog,
 }
 
 impl Delay {
+    fn target_ms(&self) -> f64 {
+        if self.sync {
+            (60_000.0 * self.division.beats() / f64::from(self.tempo_bpm))
+                .clamp(1.0, f64::from(MAX_TIME_MS))
+        } else {
+            f64::from(self.time_ms)
+        }
+    }
+
     #[allow(
         clippy::cast_possible_truncation,
         reason = "delay frames are finite and at most 192000"
     )]
     fn target_frames(&self) -> f32 {
-        let time_ms = if self.sync {
-            (60_000.0 * self.division.beats() / f64::from(self.tempo_bpm))
-                .clamp(1.0, f64::from(MAX_TIME_MS))
-        } else {
-            f64::from(self.time_ms)
-        };
-        (time_ms * self.sample_rate_hz / 1_000.0) as f32
-    }
-
-    fn update_time(&mut self) {
-        let target = f64::from(self.target_frames());
-        self.time_frames.set_target(target);
+        (self.target_ms() * self.sample_rate_hz / 1_000.0) as f32
     }
 
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "a filter pole is finite and in 0..=1"
+        reason = "delay times are at most 2000 ms"
     )]
-    fn pole(&self, cutoff_hz: f32) -> f32 {
-        (-std::f64::consts::TAU * f64::from(cutoff_hz) / self.sample_rate_hz).exp() as f32
+    fn update_time(&mut self) {
+        let target = f64::from(self.target_frames());
+        self.time_frames.set_target(target);
+        self.analog.clock_ms.set_target(self.target_ms() as f32);
     }
 
     #[allow(
@@ -226,6 +457,17 @@ impl Kernel for Delay {
         ParamDesc::choice(7, "division", "Division", DIVISIONS, 2),
         ParamDesc::linear(8, "low_cut_hz", "Low cut", Unit::Hz, 0.0, 2_000.0, 120.0),
         ParamDesc::toggle(9, "ping_pong", "Ping-pong", false),
+        ParamDesc::choice(10, "character", "Character", CHARACTERS, 0),
+        ParamDesc::linear(
+            11,
+            "age_percent",
+            "Age",
+            Unit::Percent,
+            0.0,
+            100.0,
+            DEFAULT_AGE_PERCENT,
+        ),
+        ParamDesc::toggle(12, "noise", "Noise", false),
     ];
 
     fn latency(_rate: SampleRate) -> u32 {
@@ -262,11 +504,17 @@ impl Kernel for Delay {
             low_pass_state: [0.0; 2],
             ping_pong: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             mix: Smoother::new(1.0, rate, PARAM_RAMP_MS),
+            character: Character::Digital,
+            analog: Analog::new(rate),
         };
         delay.time_frames.requested = f64::from(delay.target_frames());
         delay.time_frames.reset();
-        delay.high_pass_pole.jump(delay.pole(120.0));
-        delay.low_pass_pole.jump(delay.pole(8_000.0));
+        delay
+            .high_pass_pole
+            .jump(one_pole(120.0, delay.sample_rate_hz));
+        delay
+            .low_pass_pole
+            .jump(one_pole(8_000.0, delay.sample_rate_hz));
         delay
     }
 
@@ -281,7 +529,7 @@ impl Kernel for Delay {
                 let pole = if value >= LOW_PASS_OFF_HZ {
                     0.0
                 } else {
-                    self.pole(value)
+                    one_pole(f64::from(value), self.sample_rate_hz)
                 };
                 self.low_pass_pole.set_target(pole);
             }
@@ -300,11 +548,23 @@ impl Kernel for Delay {
             }
             8 => {
                 let cutoff = if value > 0.0 { value } else { 20.0 };
-                self.high_pass_pole.set_target(self.pole(cutoff));
+                self.high_pass_pole
+                    .set_target(one_pole(f64::from(cutoff), self.sample_rate_hz));
                 self.high_pass_amount
                     .set_target(if value > 0.0 { 1.0 } else { 0.0 });
             }
             9 => self.ping_pong.set_target(value),
+            10 => {
+                let character = Character::from_param(value);
+                if character != self.character {
+                    self.character = character;
+                    self.analog.clear_filters();
+                }
+                // Apply the new character's design on the next frame.
+                self.analog.coefficient_clock = 0;
+            }
+            11 => self.analog.age_percent.set_target(value),
+            12 => self.analog.noise_on = value != 0.0,
             _ => {}
         }
     }
@@ -318,13 +578,14 @@ impl Kernel for Delay {
             let low_pass_pole = self.low_pass_pole.tick().clamp(0.0, 1.0);
             let ping_pong = self.ping_pong.tick().clamp(0.0, 1.0);
             let mix = self.mix.tick().clamp(0.0, 1.0);
+            let (noise, offset) = self.analog.advance(self.character, self.sample_rate_hz);
             let mut wet = [0.0; 2];
             let mut filtered = [0.0; 2];
 
             for channel in 0..self.channels {
-                let old = self.read_tap(channel, old_tap);
+                let old = self.read_tap(channel, old_tap + offset);
                 wet[channel] = if fraction > 0.0 {
-                    let new = self.read_tap(channel, new_tap);
+                    let new = self.read_tap(channel, new_tap + offset);
                     flush_subnormal(old + fraction * (new - old))
                 } else {
                     old
@@ -350,7 +611,13 @@ impl Kernel for Delay {
                 let return_sample =
                     filtered[channel] + ping_pong * (filtered[cross] - filtered[channel]);
                 let dry = samples[frame];
-                self.buffer[self.write][channel] = flush_subnormal(dry + feedback * return_sample);
+                let record = dry + feedback * return_sample;
+                self.buffer[self.write][channel] = flush_subnormal(match self.character {
+                    Character::Digital => record,
+                    character => self
+                        .analog
+                        .record(character, channel, record, noise[channel]),
+                });
                 samples[frame] = if mix <= 0.0 {
                     dry
                 } else {
@@ -377,6 +644,8 @@ impl Kernel for Delay {
         self.low_pass_pole.jump(self.low_pass_pole.target());
         self.ping_pong.jump(self.ping_pong.target());
         self.mix.jump(self.mix.target());
+        self.analog.reset();
+        self.analog.update(self.character, self.sample_rate_hz);
     }
 }
 
@@ -414,6 +683,355 @@ mod tests {
                 .map(|channel| &mut channel[start..end])
                 .collect();
             delay.process(&mut channels);
+        }
+    }
+
+    fn set_character(delay: &mut Delay, character: f32, age: f32) {
+        delay.set_param(ParamId(10), character);
+        delay.set_param(ParamId(11), age);
+        delay.reset();
+    }
+
+    fn rms(samples: &[f32]) -> f64 {
+        (samples.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / samples.len() as f64).sqrt()
+    }
+
+    fn sine(rate: SampleRate, frequency: f64, amplitude: f32, frames: usize) -> Vec<f32> {
+        (0..frames)
+            .map(|n| {
+                amplitude
+                    * (std::f64::consts::TAU * frequency * n as f64 / f64::from(rate.hz())).sin()
+                        as f32
+            })
+            .collect()
+    }
+
+    fn noise(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*seed >> 8) as f32 / 8_388_608.0 - 1.0
+    }
+
+    /// Age and noise act only on the analog characters. Digital stays the
+    /// original kernel, bit for bit.
+    #[test]
+    fn analog_controls_do_not_change_the_digital_character() {
+        for rate in SampleRate::ALL {
+            for width in Width::ALL {
+                let mut plain = make_delay(rate, width);
+                let mut touched = make_delay(rate, width);
+                for delay in [&mut plain, &mut touched] {
+                    for (id, value) in [(1, 3.3), (2, 80.0), (9, 1.0)] {
+                        delay.set_param(ParamId(id), value);
+                    }
+                }
+                for (id, value) in [(11, 100.0), (12, 1.0), (10, 2.0), (10, 0.0)] {
+                    touched.set_param(ParamId(id), value);
+                }
+                plain.reset();
+                touched.reset();
+                let mut seed = 0x2468_ace0;
+                let input: Vec<Vec<f32>> = (0..width.channels())
+                    .map(|_| (0..4_096).map(|_| noise(&mut seed) * 0.5).collect())
+                    .collect();
+                let mut expected = input.clone();
+                let mut actual = input;
+                render(&mut plain, &mut expected, 97);
+                render(&mut touched, &mut actual, 97);
+                touched.set_param(ParamId(11), 0.0);
+                render(&mut plain, &mut expected, 97);
+                render(&mut touched, &mut actual, 97);
+                assert!(
+                    actual
+                        .iter()
+                        .flatten()
+                        .zip(expected.iter().flatten())
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+        }
+    }
+
+    /// The bucket-brigade low-pass is two one-poles at
+    /// `clamp(1200 / T, 1000, 12000) * (1 - 0.5 * age)` Hz.
+    #[test]
+    fn bucket_brigade_bandwidth_falls_with_delay_time() {
+        for rate in SampleRate::ALL {
+            let hz = f64::from(rate.hz());
+            for (time_ms, age, cutoff) in [
+                (50.0, 0.0, 12_000.0),
+                (600.0, 0.0, 2_000.0),
+                (2_000.0, 0.0, 1_000.0),
+                (600.0, 100.0, 1_000.0),
+            ] {
+                let mut delay = make_delay(rate, Width::Mono);
+                unfiltered(&mut delay, time_ms, 0.0);
+                set_character(&mut delay, 1.0, age);
+                let delay_frames = (f64::from(time_ms) * hz / 1_000.0) as usize;
+                let window = rate.hz() as usize / 20;
+                let mut audio = vec![sine(rate, 3_000.0, 0.01, delay_frames + 2 * window)];
+                render(&mut delay, &mut audio, MAX_BLOCK_FRAMES);
+                let pole = (-std::f64::consts::TAU * cutoff / hz).exp();
+                let omega = std::f64::consts::TAU * 3_000.0 / hz;
+                let one_pole = (1.0 - pole) / (1.0 + pole * pole - 2.0 * pole * omega.cos()).sqrt();
+                let expected = 0.01 / 2.0_f64.sqrt() * one_pole * one_pole;
+                let measured = rms(&audio[0][delay_frames + window..]);
+                let error_db = 20.0 * (measured / expected).log10();
+                assert!(
+                    error_db.abs() < 0.1,
+                    "{rate:?}, {time_ms} ms, age {age}: {error_db} dB"
+                );
+            }
+        }
+    }
+
+    /// Both analog characters saturate the record path with
+    /// `x / (1 + drive * |x|)`. Tape scales by the head-bump normalization.
+    #[test]
+    fn analog_saturation_follows_the_rational_curve() {
+        for rate in SampleRate::ALL {
+            for (character, age, drive, bump_db) in [
+                (1.0, 0.0, 0.2, 0.0),
+                (1.0, 100.0, 0.8, 0.0),
+                (2.0, 0.0, 0.3, 1.5),
+                (2.0, 100.0, 1.5, 4.0),
+            ] {
+                let mut delay = make_delay(rate, Width::Mono);
+                unfiltered(&mut delay, 1.0, 0.0);
+                set_character(&mut delay, character, age);
+                let mut audio = vec![vec![0.5; rate.hz() as usize / 2]];
+                render(&mut delay, &mut audio, MAX_BLOCK_FRAMES);
+                let expected = 0.5 / (1.0 + drive * 0.5) * 10.0_f64.powf(-bump_db / 20.0);
+                let actual = f64::from(*audio[0].last().expect("frames"));
+                assert!(
+                    (actual - expected).abs() < 1e-4,
+                    "{rate:?}, {character}, {age}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    /// The tape head bump lifts 100 Hz by `1.5 + 2.5 * age` dB over 1 kHz,
+    /// beside the high loss of two one-poles at `10000 * (1 - 0.65 * age)` Hz.
+    #[test]
+    fn tape_head_bump_lifts_the_low_end() {
+        for rate in SampleRate::ALL {
+            let hz = f64::from(rate.hz());
+            for (age, bump_db, cutoff) in [(0.0, 1.5, 10_000.0), (100.0, 4.0, 3_500.0)] {
+                let pole = (-std::f64::consts::TAU * cutoff / hz).exp();
+                let loss_db = |frequency: f64| {
+                    let omega = std::f64::consts::TAU * frequency / hz;
+                    40.0 * ((1.0 - pole) / (1.0 + pole * pole - 2.0 * pole * omega.cos()).sqrt())
+                        .log10()
+                };
+                let gain = |frequency: f64| {
+                    let mut delay = make_delay(rate, Width::Mono);
+                    unfiltered(&mut delay, 10.0, 0.0);
+                    set_character(&mut delay, 2.0, age);
+                    let window = rate.hz() as usize / 10;
+                    let mut audio = vec![sine(rate, frequency, 0.01, 3 * window)];
+                    render(&mut delay, &mut audio, MAX_BLOCK_FRAMES);
+                    rms(&audio[0][2 * window..])
+                };
+                let lift = 20.0 * (gain(100.0) / gain(1_000.0)).log10();
+                let expected = bump_db + loss_db(100.0) - loss_db(1_000.0);
+                assert!(
+                    (lift - expected).abs() < 0.3,
+                    "{rate:?}, age {age}: {lift} dB"
+                );
+            }
+        }
+    }
+
+    /// Tape wow and flutter move the read position inside the stated depth.
+    /// The sequence repeats from reset. Other characters do not move it.
+    #[test]
+    fn tape_transport_moves_within_its_depth_and_repeats() {
+        for rate in SampleRate::ALL {
+            let hz = f64::from(rate.hz());
+            for age in [0.0, 100.0] {
+                let offsets = |character: f32| {
+                    let mut delay = make_delay(rate, Width::Mono);
+                    set_character(&mut delay, character, age);
+                    (0..rate.hz() * 10)
+                        .map(|_| delay.analog.advance(delay.character, hz).1)
+                        .collect::<Vec<f64>>()
+                };
+                let tape = offsets(2.0);
+                let wow = (0.2 + 1.4 * f64::from(age) * 0.01) * hz * 0.001;
+                let flutter = (0.01 + 0.05 * f64::from(age) * 0.01) * hz * 0.001;
+                let bound = wow * (0.7 + 0.3 * 2.0) + flutter + 1e-9;
+                let (low, high) = tape
+                    .iter()
+                    .fold((f64::MAX, f64::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+                assert!(-bound <= low && high <= bound, "{rate:?}, {age}");
+                assert!(high - low > wow, "{rate:?}, {age}: {low}..{high}");
+                assert_eq!(tape, offsets(2.0));
+                assert!(offsets(1.0).iter().all(|&x| x == 0.0));
+            }
+        }
+    }
+
+    /// The noise is faint, seeded, different on each side, and runs only
+    /// on an analog character with noise on.
+    #[test]
+    fn noise_is_faint_and_only_on_analog_characters() {
+        for rate in SampleRate::ALL {
+            for width in Width::ALL {
+                for (character, noise_on, audible) in [
+                    (0.0, 1.0, false),
+                    (1.0, 0.0, false),
+                    (1.0, 1.0, true),
+                    (2.0, 1.0, true),
+                ] {
+                    let mut delay = make_delay(rate, width);
+                    delay.set_param(ParamId(12), noise_on);
+                    unfiltered(&mut delay, 10.0, 50.0);
+                    set_character(&mut delay, character, 100.0);
+                    let mut audio = vec![vec![0.0; rate.hz() as usize / 2]; width.channels()];
+                    render(&mut delay, &mut audio, 256);
+                    let peak = audio.iter().flatten().fold(0.0_f32, |p, &x| p.max(x.abs()));
+                    if audible {
+                        assert!(peak > 0.0 && peak < 1e-3, "{rate:?}, {character}: {peak}");
+                        if width == Width::Stereo {
+                            assert_ne!(audio[0], audio[1]);
+                        }
+                    } else {
+                        assert!(peak == 0.0, "{rate:?}, {character}, {noise_on}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every character stays finite and bounded at 95 % feedback with loud
+    /// noise, ping-pong on and both feedback filters off.
+    #[test]
+    fn every_character_is_stable_at_maximum_feedback() {
+        for rate in SampleRate::ALL {
+            for character in [0.0, 1.0, 2.0] {
+                for age in [0.0, 100.0] {
+                    let mut delay = make_delay(rate, Width::Stereo);
+                    delay.set_param(ParamId(9), 1.0);
+                    delay.set_param(ParamId(12), 1.0);
+                    unfiltered(&mut delay, 1.0, 95.0);
+                    set_character(&mut delay, character, age);
+                    let mut seed = 0x1234_5678;
+                    for _ in 0..(3 * rate.hz() as usize).div_ceil(MAX_BLOCK_FRAMES) {
+                        let mut left: Vec<f32> =
+                            (0..MAX_BLOCK_FRAMES).map(|_| noise(&mut seed)).collect();
+                        let mut right: Vec<f32> =
+                            (0..MAX_BLOCK_FRAMES).map(|_| noise(&mut seed)).collect();
+                        delay.process(&mut [&mut left, &mut right]);
+                        assert!(
+                            left.iter()
+                                .chain(&right)
+                                .all(|x| x.is_finite() && x.abs() < 25.0),
+                            "{rate:?}, {character}, {age}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sync, ping-pong and the low cut keep working with every character.
+    #[test]
+    fn sync_ping_pong_and_low_cut_work_with_every_character() {
+        for rate in SampleRate::ALL {
+            for character in [0.0, 1.0, 2.0] {
+                let mut delay = make_delay(rate, Width::Stereo);
+                unfiltered(&mut delay, 1.0, 50.0);
+                // 120 BPM, 1/16: 125 ms.
+                for (id, value) in [(5, 1.0), (6, 120.0), (7, 8.0), (8, 200.0), (9, 1.0)] {
+                    delay.set_param(ParamId(id), value);
+                }
+                set_character(&mut delay, character, 0.0);
+                let period = rate.hz() as usize / 8;
+                let half = rate.hz() as usize / 100;
+                let mut audio = vec![vec![0.0; 2 * period + half]; 2];
+                audio[0][0] = 0.5;
+                render(&mut delay, &mut audio, 211);
+                let window =
+                    |side: usize, center: usize| &audio[side][center - half..center + half];
+                let energy = |samples: &[f32]| samples.iter().map(|&x| x * x).sum::<f32>();
+                let sum = |samples: &[f32]| samples.iter().sum::<f32>();
+                // The first tap stays left; the first repeat moves right.
+                assert!(energy(window(0, period)) > 1e4 * energy(window(1, period)));
+                assert!(energy(window(1, 2 * period)) > 1e4 * energy(window(0, 2 * period)));
+                // The low cut removes DC from the repeat but not from the first tap.
+                let first = sum(window(0, period));
+                assert!(first > 0.3, "{rate:?}, {character}: {first}");
+                let repeat = sum(window(1, 2 * period));
+                assert!(
+                    repeat.abs() < 0.02 * first,
+                    "{rate:?}, {character}: {repeat}"
+                );
+            }
+        }
+    }
+
+    /// Analog output does not depend on block size, and reset matches a new
+    /// instance.
+    #[test]
+    fn analog_characters_are_block_invariant_and_reset_like_new() {
+        for rate in SampleRate::ALL {
+            for width in Width::ALL {
+                for character in [1.0, 2.0] {
+                    let configure = |delay: &mut Delay| {
+                        for (id, value) in [(1, 7.0), (2, 70.0), (9, 1.0), (12, 1.0)] {
+                            delay.set_param(ParamId(id), value);
+                        }
+                        set_character(delay, character, 60.0);
+                    };
+                    let mut one = make_delay(rate, width);
+                    let mut many = make_delay(rate, width);
+                    configure(&mut one);
+                    configure(&mut many);
+                    let mut seed = 0x1357_9bdf;
+                    for segment in 0..6 {
+                        let params: &[(u16, f32)] = match segment {
+                            1 => &[(11, 10.0), (1, 30.0)],
+                            2 => &[(10, 3.0 - character), (8, 0.0)],
+                            3 => &[(5, 1.0), (6, 300.0), (7, 10.0), (12, 0.0)],
+                            _ => &[],
+                        };
+                        for &(id, value) in params {
+                            one.set_param(ParamId(id), value);
+                            many.set_param(ParamId(id), value);
+                        }
+                        let input: Vec<Vec<f32>> = (0..width.channels())
+                            .map(|_| (0..1_201).map(|_| noise(&mut seed) * 0.8).collect())
+                            .collect();
+                        let mut expected = input.clone();
+                        let mut actual = input;
+                        render(&mut one, &mut expected, 1);
+                        render(&mut many, &mut actual, 173);
+                        assert_eq!(actual, expected, "{rate:?}, {width:?}, segment {segment}");
+                    }
+                    let mut fresh = make_delay(rate, width);
+                    configure(&mut fresh);
+                    for (id, value) in [
+                        (11, 10.0),
+                        (1, 30.0),
+                        (10, 3.0 - character),
+                        (8, 0.0),
+                        (5, 1.0),
+                        (6, 300.0),
+                        (7, 10.0),
+                        (12, 0.0),
+                    ] {
+                        fresh.set_param(ParamId(id), value);
+                    }
+                    fresh.reset();
+                    many.reset();
+                    let mut impulse = vec![vec![0.0; 4_096]; width.channels()];
+                    impulse[0][0] = 1.0;
+                    let mut expected = impulse.clone();
+                    render(&mut fresh, &mut expected, MAX_BLOCK_FRAMES);
+                    render(&mut many, &mut impulse, 61);
+                    assert_eq!(impulse, expected, "{rate:?}, {width:?}, {character}");
+                }
+            }
         }
     }
 

@@ -1,0 +1,1271 @@
+//! The dynamic EQ and multiband compressor kernels. See `spec/dsp/multiband.md`.
+
+use std::f64::consts::SQRT_2;
+
+use super::dynamics::{CurveMode, GainComputer, LEVEL_FLOOR, PeakDetector};
+use super::eq::{Coefficients, DEFAULT_Q, Design, FilterState, SHAPES, Shape, tangent};
+use crate::{
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
+    db_to_gain, flush_subnormal, gain_to_db,
+};
+
+/// The number of bands in each kind.
+const BANDS: usize = 4;
+/// The descriptors per dynamic EQ band.
+const DYNAMIC_EQ_BAND_PARAMS: usize = 10;
+/// The shared descriptors of the multiband compressor, before the bands.
+const MULTIBAND_SHARED_PARAMS: usize = 5;
+/// The descriptors per multiband compressor band.
+const MULTIBAND_BAND_PARAMS: usize = 6;
+
+macro_rules! dynamic_eq_params {
+    ($(($band:literal, $freq_hz:literal)),+ $(,)?) => {
+        &[$(
+            ParamDesc::choice(
+                $band * 16 + 1,
+                concat!("band", $band, "_shape"),
+                concat!("Band ", $band, " shape"),
+                SHAPES,
+                0,
+            ),
+            ParamDesc::log(
+                $band * 16 + 2,
+                concat!("band", $band, "_freq_hz"),
+                concat!("Band ", $band, " frequency"),
+                Unit::Hz, 20.0, 20_000.0, $freq_hz,
+            ),
+            ParamDesc::linear(
+                $band * 16 + 3,
+                concat!("band", $band, "_gain_db"),
+                concat!("Band ", $band, " gain"),
+                Unit::Db, -18.0, 18.0, 0.0,
+            ),
+            ParamDesc::log(
+                $band * 16 + 4,
+                concat!("band", $band, "_q"),
+                concat!("Band ", $band, " Q"),
+                Unit::None, 0.1, 10.0, DEFAULT_Q,
+            ),
+            ParamDesc::toggle(
+                $band * 16 + 5,
+                concat!("band", $band, "_enabled"),
+                concat!("Band ", $band, " enabled"),
+                true,
+            ),
+            ParamDesc::linear(
+                $band * 16 + 6,
+                concat!("band", $band, "_threshold_db"),
+                concat!("Band ", $band, " threshold"),
+                Unit::Db, -60.0, 0.0, -30.0,
+            ),
+            ParamDesc::log(
+                $band * 16 + 7,
+                concat!("band", $band, "_ratio"),
+                concat!("Band ", $band, " ratio"),
+                Unit::Ratio, 1.0, 20.0, 3.0,
+            ),
+            ParamDesc::linear(
+                $band * 16 + 8,
+                concat!("band", $band, "_range_db"),
+                concat!("Band ", $band, " dynamic range"),
+                Unit::Db, -18.0, 18.0, 0.0,
+            ),
+            ParamDesc::log(
+                $band * 16 + 9,
+                concat!("band", $band, "_attack_ms"),
+                concat!("Band ", $band, " attack"),
+                Unit::Ms, 0.1, 100.0, 5.0,
+            ),
+            ParamDesc::log(
+                $band * 16 + 10,
+                concat!("band", $band, "_release_ms"),
+                concat!("Band ", $band, " release"),
+                Unit::Ms, 10.0, 2_000.0, 100.0,
+            ),
+        )+]
+    };
+}
+
+macro_rules! multiband_params {
+    ($($band:literal),+ $(,)?) => {
+        &[
+            ParamDesc::log(1, "xover1_freq_hz", "Crossover 1", Unit::Hz, 20.0, 20_000.0, 120.0),
+            ParamDesc::log(2, "xover2_freq_hz", "Crossover 2", Unit::Hz, 20.0, 20_000.0, 1_000.0),
+            ParamDesc::log(3, "xover3_freq_hz", "Crossover 3", Unit::Hz, 20.0, 20_000.0, 6_000.0),
+            ParamDesc::linear(4, "knee_db", "Knee", Unit::Db, 0.0, 24.0, 3.0),
+            ParamDesc::linear(5, "output_db", "Output", Unit::Db, -24.0, 24.0, 0.0),
+            $(
+                ParamDesc::linear(
+                    $band * 16 + 1,
+                    concat!("band", $band, "_threshold_db"),
+                    concat!("Band ", $band, " threshold"),
+                    Unit::Db, -60.0, 0.0, -20.0,
+                ),
+                ParamDesc::log(
+                    $band * 16 + 2,
+                    concat!("band", $band, "_ratio"),
+                    concat!("Band ", $band, " ratio"),
+                    Unit::Ratio, 1.0, 20.0, 2.0,
+                ),
+                ParamDesc::log(
+                    $band * 16 + 3,
+                    concat!("band", $band, "_attack_ms"),
+                    concat!("Band ", $band, " attack"),
+                    Unit::Ms, 0.1, 100.0, 10.0,
+                ),
+                ParamDesc::log(
+                    $band * 16 + 4,
+                    concat!("band", $band, "_release_ms"),
+                    concat!("Band ", $band, " release"),
+                    Unit::Ms, 10.0, 2_000.0, 150.0,
+                ),
+                ParamDesc::linear(
+                    $band * 16 + 5,
+                    concat!("band", $band, "_gain_db"),
+                    concat!("Band ", $band, " gain"),
+                    Unit::Db, -18.0, 18.0, 0.0,
+                ),
+                ParamDesc::toggle(
+                    $band * 16 + 6,
+                    concat!("band", $band, "_bypass"),
+                    concat!("Band ", $band, " bypass"),
+                    false,
+                ),
+            )+
+        ]
+    };
+}
+
+/// Splits a band ID `band * 16 + n` into a band index and `n`.
+fn band_id(id: ParamId) -> Option<(usize, u16)> {
+    let number = usize::from(id.0 / 16);
+    (1..=BANDS)
+        .contains(&number)
+        .then(|| (number - 1, id.0 % 16))
+}
+
+/// The level of the loudest channel in dB, as the dynamics kernels measure it.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "detector levels are f32, as in the dynamics kernels"
+)]
+fn linked_level_db(samples: impl Iterator<Item = f64>) -> f32 {
+    let peak = samples.fold(0.0_f32, |peak, sample| peak.max((sample as f32).abs()));
+    gain_to_db(peak.max(LEVEL_FLOOR))
+}
+
+/// One dynamic EQ band: a static EQ band whose gain also follows a detector.
+#[derive(Debug)]
+struct DynamicBand {
+    rate_hz: f64,
+    shape_mix: [Smoother; 3],
+    frequency: Smoother,
+    gain: Smoother,
+    q: Smoother,
+    enabled: Smoother,
+    threshold: Smoother,
+    ratio: Smoother,
+    range: Smoother,
+    detector: PeakDetector,
+    tangent: f64,
+    weights: [f64; 3],
+    /// The total gain in dB that `eq` was designed for.
+    applied_db: f32,
+    eq: Coefficients,
+    key: Coefficients,
+    eq_state: [FilterState; 2],
+    key_state: [FilterState; 2],
+}
+
+impl DynamicBand {
+    fn new(rate: SampleRate, params: &[ParamDesc]) -> Self {
+        let shape = Shape::from_param(params[0].default);
+        let smoother = |value| Smoother::new(value, rate, PARAM_RAMP_MS);
+        let unset = Design {
+            g: 0.0,
+            k: 0.0,
+            mix: [0.0; 3],
+        };
+        let mut band = Self {
+            rate_hz: f64::from(rate.hz()),
+            shape_mix: Shape::ALL.map(|candidate| smoother(f32::from(candidate == shape))),
+            frequency: smoother(params[1].default),
+            gain: smoother(params[2].default),
+            q: smoother(params[3].default),
+            enabled: smoother(params[4].default),
+            threshold: smoother(params[5].default),
+            ratio: smoother(params[6].default),
+            range: smoother(params[7].default),
+            detector: PeakDetector::new(rate, params[8].default, params[9].default),
+            tangent: 0.0,
+            weights: [0.0; 3],
+            applied_db: 0.0,
+            eq: unset.into(),
+            key: unset.into(),
+            eq_state: [FilterState::default(); 2],
+            key_state: [FilterState::default(); 2],
+        };
+        band.update_filter();
+        band.update_eq(band.gain.value());
+        band
+    }
+
+    fn set_param(&mut self, id: u16, value: f32) {
+        match id {
+            1 => {
+                let shape = Shape::from_param(value);
+                for (mix, candidate) in self.shape_mix.iter_mut().zip(Shape::ALL) {
+                    mix.set_target(f32::from(shape == candidate));
+                }
+            }
+            2 => self.frequency.set_target(value),
+            3 => self.gain.set_target(value),
+            4 => self.q.set_target(value),
+            5 => self.enabled.set_target(value),
+            6 => self.threshold.set_target(value),
+            7 => self.ratio.set_target(value),
+            8 => self.range.set_target(value),
+            9 => self.detector.set_attack(value),
+            10 => self.detector.set_release(value),
+            _ => {}
+        }
+    }
+
+    /// Updates the shape weights, the tangent and the key filter.
+    fn update_filter(&mut self) {
+        let weights = self
+            .shape_mix
+            .map(|mix| f64::from(mix.value().clamp(0.0, 1.0)));
+        let total: f64 = weights.iter().sum();
+        self.weights = weights.map(|weight| weight / total);
+        self.tangent = tangent(self.frequency.value(), self.rate_hz);
+        let k = 1.0 / f64::from(self.q.value());
+        let [bell, low, high] = self.weights;
+        // Band-pass (unity peak), low-pass and high-pass outputs of one SVF.
+        self.key = Design {
+            g: self.tangent,
+            k,
+            mix: [high, k * (bell - high), low - high],
+        }
+        .into();
+    }
+
+    /// Designs the EQ filter for a total band gain, as `Eq4` blends shapes.
+    fn update_eq(&mut self, gain_db: f32) {
+        let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
+        let sqrt_a = a.sqrt();
+        let q = f64::from(self.q.value());
+        let mut design = Design {
+            g: 0.0,
+            k: 0.0,
+            mix: [0.0; 3],
+        };
+        for (shape, weight) in Shape::ALL.into_iter().zip(self.weights) {
+            if weight <= 0.0 {
+                continue;
+            }
+            let component = Design::band(shape, self.tangent, a, sqrt_a, q);
+            design.g += weight * component.g;
+            design.k += weight * component.k;
+            for (sum, value) in design.mix.iter_mut().zip(component.mix) {
+                *sum += weight * value;
+            }
+        }
+        if gain_db == 0.0 {
+            design.mix = [1.0, 0.0, 0.0];
+        }
+        self.applied_db = gain_db;
+        self.eq = design.into();
+    }
+
+    /// Processes one frame of every channel in place. The key filter reads
+    /// `inputs`, the kernel input. Returns the dynamic cut for the meter.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "audio is f32; recursive state stays f64"
+    )]
+    fn tick(&mut self, inputs: &[f32], channels: &mut [&mut [f32]], frame: usize) -> f32 {
+        let filter_moving = !self.frequency.is_settled()
+            || !self.q.is_settled()
+            || self.shape_mix.iter().any(|mix| !mix.is_settled());
+        self.frequency.tick();
+        self.q.tick();
+        for mix in &mut self.shape_mix {
+            mix.tick();
+        }
+        let gain = self.gain.tick();
+        let enabled = self.enabled.tick().clamp(0.0, 1.0);
+        let threshold = self.threshold.tick();
+        let ratio = self.ratio.tick();
+        let range = self.range.tick();
+        if filter_moving {
+            self.update_filter();
+        }
+
+        let key = self.key;
+        let level = linked_level_db(
+            inputs
+                .iter()
+                .zip(&mut self.key_state)
+                .map(|(input, state)| state.tick(f64::from(*input), key)),
+        );
+        let depth = range.abs();
+        let curve = GainComputer {
+            threshold,
+            ratio,
+            knee: 0.0,
+            mode: CurveMode::Compress,
+        };
+        let amount = self
+            .detector
+            .tick(curve.reduction_db(level).min(depth), f64::from(depth));
+        let dynamic = if range < 0.0 { -amount } else { amount };
+        let total = gain + dynamic;
+        // Any change of the total gain needs a new design; equal values do not.
+        if filter_moving || total.to_bits() != self.applied_db.to_bits() {
+            self.update_eq(total);
+        }
+
+        for (samples, state) in channels.iter_mut().zip(&mut self.eq_state) {
+            let dry = f64::from(samples[frame]);
+            let wet = state.tick(dry, self.eq);
+            // A band that is off or at 0 dB keeps the input bits.
+            if enabled != 0.0 && total != 0.0 {
+                samples[frame] = flush_subnormal((dry + f64::from(enabled) * (wet - dry)) as f32);
+            }
+        }
+        enabled * (-dynamic).max(0.0)
+    }
+
+    fn reset(&mut self) {
+        for smoother in self.shape_mix.iter_mut().chain([
+            &mut self.frequency,
+            &mut self.gain,
+            &mut self.q,
+            &mut self.enabled,
+            &mut self.threshold,
+            &mut self.ratio,
+            &mut self.range,
+        ]) {
+            smoother.jump(smoother.target());
+        }
+        self.detector.reset();
+        self.eq_state = [FilterState::default(); 2];
+        self.key_state = [FilterState::default(); 2];
+        self.update_filter();
+        self.update_eq(self.gain.value());
+    }
+}
+
+/// Four bands of dynamic EQ in series. Each band detects its own region of
+/// the kernel input and moves its gain by up to its signed range.
+#[derive(Debug)]
+pub struct DynamicEq {
+    bands: [DynamicBand; BANDS],
+    reduction: f32,
+}
+
+impl Kernel for DynamicEq {
+    const PARAMS: &'static [ParamDesc] =
+        dynamic_eq_params![(1, 120.0), (2, 480.0), (3, 2_000.0), (4, 8_500.0),];
+
+    fn latency(_rate: SampleRate) -> u32 {
+        0
+    }
+
+    fn new(config: &KernelConfig) -> Self {
+        Self {
+            bands: std::array::from_fn(|index| {
+                let first = index * DYNAMIC_EQ_BAND_PARAMS;
+                DynamicBand::new(
+                    config.rate(),
+                    &Self::PARAMS[first..first + DYNAMIC_EQ_BAND_PARAMS],
+                )
+            }),
+            reduction: 0.0,
+        }
+    }
+
+    fn set_param(&mut self, id: ParamId, value: f32) {
+        if let Some((index, local)) = band_id(id) {
+            self.bands[index].set_param(local, value);
+        }
+    }
+
+    fn process(&mut self, channels: &mut [&mut [f32]]) {
+        self.reduction = 0.0;
+        let mut inputs = [0.0_f32; 2];
+        for frame in 0..channels[0].len() {
+            for (input, samples) in inputs.iter_mut().zip(channels.iter()) {
+                *input = samples[frame];
+            }
+            for band in &mut self.bands {
+                let cut = band.tick(&inputs[..channels.len()], channels, frame);
+                self.reduction = self.reduction.max(cut);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        for band in &mut self.bands {
+            band.reset();
+        }
+        self.reduction = 0.0;
+    }
+
+    fn gain_reduction_db(&self) -> f32 {
+        self.reduction
+    }
+}
+
+/// The filters of one Linkwitz-Riley crossover point.
+#[derive(Clone, Copy, Debug)]
+struct SplitCoefficients {
+    low: Coefficients,
+    high: Coefficients,
+    all: Coefficients,
+}
+
+impl SplitCoefficients {
+    fn new(freq_hz: f32, rate_hz: f64) -> Self {
+        let g = tangent(freq_hz, rate_hz);
+        Self {
+            low: Design::hp_lp(g, SQRT_2, 1.0).into(),
+            high: Design::hp_lp(g, SQRT_2, 0.0).into(),
+            // LP4 + HP4 of this split: a second-order all-pass.
+            all: Design {
+                g,
+                k: SQRT_2,
+                mix: [1.0, -2.0 * SQRT_2, 0.0],
+            }
+            .into(),
+        }
+    }
+}
+
+/// The state of one 4th-order Linkwitz-Riley split of one channel.
+#[derive(Clone, Copy, Debug, Default)]
+struct Split {
+    low: [FilterState; 2],
+    high: [FilterState; 2],
+}
+
+impl Split {
+    fn tick(&mut self, input: f64, coefficients: &SplitCoefficients) -> (f64, f64) {
+        let low = self.low[0].tick(input, coefficients.low);
+        let high = self.high[0].tick(input, coefficients.high);
+        (
+            self.low[1].tick(low, coefficients.low),
+            self.high[1].tick(high, coefficients.high),
+        )
+    }
+}
+
+/// The band-split tree of one channel. Split 2 divides the signal, splits 1
+/// and 3 divide each half, and each half passes the all-pass of the other
+/// half's split, so the bands sum to an all-pass.
+#[derive(Clone, Copy, Debug, Default)]
+struct ChannelSplit {
+    middle: Split,
+    low: Split,
+    high: Split,
+    low_all_pass: FilterState,
+    high_all_pass: FilterState,
+}
+
+impl ChannelSplit {
+    fn bands(&mut self, input: f64, splits: &[SplitCoefficients; 3]) -> [f64; BANDS] {
+        let (low, high) = self.middle.tick(input, &splits[1]);
+        let low = self.low_all_pass.tick(low, splits[2].all);
+        let high = self.high_all_pass.tick(high, splits[0].all);
+        let (band1, band2) = self.low.tick(low, &splits[0]);
+        let (band3, band4) = self.high.tick(high, &splits[2]);
+        [band1, band2, band3, band4]
+    }
+}
+
+/// The compressor of one multiband band.
+#[derive(Debug)]
+struct CompressorBand {
+    threshold: Smoother,
+    ratio: Smoother,
+    gain: Smoother,
+    bypass: Smoother,
+    detector: PeakDetector,
+}
+
+impl CompressorBand {
+    fn new(rate: SampleRate, params: &[ParamDesc]) -> Self {
+        Self {
+            threshold: Smoother::new(params[0].default, rate, PARAM_RAMP_MS),
+            ratio: Smoother::new(params[1].default, rate, PARAM_RAMP_MS),
+            gain: Smoother::new(params[4].default, rate, PARAM_RAMP_MS),
+            bypass: Smoother::new(params[5].default, rate, PARAM_RAMP_MS),
+            detector: PeakDetector::new(rate, params[2].default, params[3].default),
+        }
+    }
+
+    fn set_param(&mut self, id: u16, value: f32) {
+        match id {
+            1 => self.threshold.set_target(value),
+            2 => self.ratio.set_target(value),
+            3 => self.detector.set_attack(value),
+            4 => self.detector.set_release(value),
+            5 => self.gain.set_target(value),
+            6 => self.bypass.set_target(value),
+            _ => {}
+        }
+    }
+
+    /// Returns the linear band gain and the reduction for the meter.
+    fn tick(&mut self, level: f32, knee: f32) -> (f32, f32) {
+        let curve = GainComputer {
+            threshold: self.threshold.tick(),
+            ratio: self.ratio.tick(),
+            knee,
+            mode: CurveMode::Compress,
+        };
+        let reduction = self.detector.tick(curve.reduction_db(level), f64::INFINITY);
+        let wet = db_to_gain(self.gain.tick() - reduction);
+        let bypass = self.bypass.tick().clamp(0.0, 1.0);
+        (bypass + (1.0 - bypass) * wet, (1.0 - bypass) * reduction)
+    }
+
+    fn reset(&mut self) {
+        for smoother in [
+            &mut self.threshold,
+            &mut self.ratio,
+            &mut self.gain,
+            &mut self.bypass,
+        ] {
+            smoother.jump(smoother.target());
+        }
+        self.detector.reset();
+    }
+}
+
+/// A four-band compressor on three Linkwitz-Riley crossovers. The bands sum
+/// to an all-pass, so unity bands give a flat magnitude.
+#[derive(Debug)]
+pub struct Multiband {
+    rate_hz: f64,
+    crossovers: [Smoother; 3],
+    knee: Smoother,
+    output: Smoother,
+    splits: [SplitCoefficients; 3],
+    channels: [ChannelSplit; 2],
+    bands: [CompressorBand; BANDS],
+    reduction: f32,
+}
+
+impl Multiband {
+    fn update_splits(&mut self) {
+        let rate_hz = self.rate_hz;
+        self.splits = self
+            .crossovers
+            .each_ref()
+            .map(|crossover| SplitCoefficients::new(crossover.value(), rate_hz));
+    }
+}
+
+impl Kernel for Multiband {
+    const PARAMS: &'static [ParamDesc] = multiband_params![1, 2, 3, 4];
+
+    fn latency(_rate: SampleRate) -> u32 {
+        0
+    }
+
+    fn new(config: &KernelConfig) -> Self {
+        let rate = config.rate();
+        let rate_hz = f64::from(rate.hz());
+        let params = Self::PARAMS;
+        let crossovers: [Smoother; 3] =
+            std::array::from_fn(|index| Smoother::new(params[index].default, rate, PARAM_RAMP_MS));
+        Self {
+            rate_hz,
+            splits: crossovers
+                .each_ref()
+                .map(|crossover| SplitCoefficients::new(crossover.value(), rate_hz)),
+            crossovers,
+            knee: Smoother::new(params[3].default, rate, PARAM_RAMP_MS),
+            output: Smoother::new(params[4].default, rate, PARAM_RAMP_MS),
+            channels: [ChannelSplit::default(); 2],
+            bands: std::array::from_fn(|index| {
+                let first = MULTIBAND_SHARED_PARAMS + index * MULTIBAND_BAND_PARAMS;
+                CompressorBand::new(rate, &params[first..first + MULTIBAND_BAND_PARAMS])
+            }),
+            reduction: 0.0,
+        }
+    }
+
+    fn set_param(&mut self, id: ParamId, value: f32) {
+        match id.0 {
+            1..=3 => self.crossovers[usize::from(id.0 - 1)].set_target(value),
+            4 => self.knee.set_target(value),
+            5 => self.output.set_target(value),
+            _ => {
+                if let Some((index, local)) = band_id(id) {
+                    self.bands[index].set_param(local, value);
+                }
+            }
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "audio is f32; recursive state stays f64"
+    )]
+    fn process(&mut self, channels: &mut [&mut [f32]]) {
+        self.reduction = 0.0;
+        let mut signals = [[0.0_f64; BANDS]; 2];
+        for frame in 0..channels[0].len() {
+            let moving = self
+                .crossovers
+                .iter()
+                .any(|crossover| !crossover.is_settled());
+            for crossover in &mut self.crossovers {
+                crossover.tick();
+            }
+            if moving {
+                self.update_splits();
+            }
+            let knee = self.knee.tick();
+            let output = f64::from(db_to_gain(self.output.tick()));
+            let width = channels.len();
+            for ((bands, split), samples) in signals
+                .iter_mut()
+                .zip(&mut self.channels)
+                .zip(channels.iter())
+            {
+                *bands = split.bands(f64::from(samples[frame]), &self.splits);
+            }
+            let mut gains = [0.0_f64; BANDS];
+            for (index, (band, gain)) in self.bands.iter_mut().zip(&mut gains).enumerate() {
+                let level = linked_level_db(signals[..width].iter().map(|bands| bands[index]));
+                let (linear, reduction) = band.tick(level, knee);
+                *gain = f64::from(linear);
+                self.reduction = self.reduction.max(reduction);
+            }
+            for (samples, bands) in channels.iter_mut().zip(&signals) {
+                let sum: f64 = bands
+                    .iter()
+                    .zip(gains)
+                    .map(|(band, gain)| band * gain)
+                    .sum();
+                samples[frame] = flush_subnormal((sum * output) as f32);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        for smoother in self
+            .crossovers
+            .iter_mut()
+            .chain([&mut self.knee, &mut self.output])
+        {
+            smoother.jump(smoother.target());
+        }
+        self.update_splits();
+        self.channels = [ChannelSplit::default(); 2];
+        for band in &mut self.bands {
+            band.reset();
+        }
+        self.reduction = 0.0;
+    }
+
+    fn gain_reduction_db(&self) -> f32 {
+        self.reduction
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::float_cmp,
+    reason = "tests use bounded frame counts and check exact replay and dry samples"
+)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use super::*;
+    use crate::fx::eq::{Eq4, EqBand};
+    use crate::kernel::testing::assert_passes_through;
+    use crate::{MAX_BLOCK_FRAMES, Width};
+
+    fn config(rate: SampleRate, width: Width) -> KernelConfig {
+        KernelConfig::new(rate, width, MAX_BLOCK_FRAMES).expect("valid block size")
+    }
+
+    fn make<K: Kernel>(rate: SampleRate, width: Width, values: &[(u16, f32)]) -> K {
+        let mut kernel = K::new(&config(rate, width));
+        for &(id, value) in values {
+            kernel.set_param(ParamId(id), value);
+        }
+        kernel.reset();
+        kernel
+    }
+
+    fn render<K: Kernel>(kernel: &mut K, input: &[f32], block: usize) -> Vec<f32> {
+        let mut output = input.to_vec();
+        for chunk in output.chunks_mut(block) {
+            kernel.process(&mut [chunk]);
+        }
+        output
+    }
+
+    fn sine(rate: SampleRate, frequency: f64, amplitude: f64, frames: usize) -> Vec<f32> {
+        (0..frames)
+            .map(|n| {
+                (amplitude * (2.0 * PI * frequency * n as f64 / f64::from(rate.hz())).sin()) as f32
+            })
+            .collect()
+    }
+
+    /// The output/input power ratio in dB over the last half of the signal.
+    fn gain_db(input: &[f32], output: &[f32]) -> f64 {
+        let power = |samples: &[f32]| samples.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>();
+        let half = input.len() / 2;
+        10.0 * (power(&output[half..]) / power(&input[half..])).log10()
+    }
+
+    /// The settled gain of a sine through `kernel`, after 1 s of warm-up.
+    fn sine_gain_db<K: Kernel>(
+        kernel: &mut K,
+        rate: SampleRate,
+        frequency: f64,
+        amplitude: f64,
+    ) -> f64 {
+        let input = sine(rate, frequency, amplitude, 2 * rate.hz() as usize);
+        let output = render(kernel, &input, MAX_BLOCK_FRAMES);
+        gain_db(&input, &output)
+    }
+
+    fn noise(frames: usize, amplitude: f32) -> Vec<f32> {
+        let mut seed = 0x1234_5678_u32;
+        (0..frames)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                amplitude * (seed as f32 / u32::MAX as f32 * 2.0 - 1.0)
+            })
+            .collect()
+    }
+
+    // Dynamic EQ band 1 IDs.
+    const SHAPE: u16 = 17;
+    const FREQ: u16 = 18;
+    const GAIN: u16 = 19;
+    const Q: u16 = 20;
+    const ENABLED: u16 = 21;
+    const THRESHOLD: u16 = 22;
+    const RATIO: u16 = 23;
+    const RANGE: u16 = 24;
+    const ATTACK: u16 = 25;
+    const RELEASE: u16 = 26;
+
+    #[test]
+    fn dynamic_eq_off_or_flat_bands_keep_the_input_bits() {
+        assert_passes_through::<DynamicEq>();
+        let original = [0.9_f32, -0.0, 1e-25, -f32::MIN_POSITIVE, 0.0, -0.7];
+        for rate in SampleRate::ALL {
+            let mut off = Vec::new();
+            for band in 1..=4_u16 {
+                let base = band * 16;
+                off.extend([
+                    (base + 3, 12.0),
+                    (base + 5, 0.0),
+                    (base + 6, -60.0),
+                    (base + 8, -18.0),
+                ]);
+            }
+            let mut disabled = make::<DynamicEq>(rate, Width::Mono, &off);
+            let mut flat = make::<DynamicEq>(rate, Width::Mono, &[(THRESHOLD, -60.0)]);
+            for _ in 0..1_000 {
+                for kernel in [&mut disabled, &mut flat] {
+                    let mut block = original;
+                    kernel.process(&mut [&mut block]);
+                    assert_eq!(block.map(f32::to_bits), original.map(f32::to_bits));
+                }
+            }
+            assert_eq!(disabled.gain_reduction_db(), 0.0);
+        }
+    }
+
+    #[test]
+    fn dynamic_eq_static_gain_matches_eq4() {
+        for rate in SampleRate::ALL {
+            let mut values = Vec::new();
+            for band in 1..=4_u16 {
+                let base = band * 16;
+                values.extend([
+                    (base + 1, f32::from((band - 1) % 3)),
+                    (base + 2, 60.0 * 4.0_f32.powi(i32::from(band))),
+                    (base + 3, if band % 2 == 0 { 6.0 } else { -9.0 }),
+                    (base + 4, 1.5),
+                ]);
+            }
+            let input = noise(4096, 0.5);
+            let mut eq4 = make::<Eq4>(rate, Width::Mono, &values);
+            let mut dynamic = make::<DynamicEq>(rate, Width::Mono, &values);
+            assert_eq!(
+                render(&mut dynamic, &input, 333),
+                render(&mut eq4, &input, 333)
+            );
+        }
+    }
+
+    /// Compares the settled gain of a sine with an `EqBand` at the expected
+    /// total gain, and returns the meter.
+    fn assert_dynamic_gain(
+        rate: SampleRate,
+        values: &[(u16, f32)],
+        frequency: f64,
+        expected_db: f32,
+    ) -> f32 {
+        let mut dynamic = make::<DynamicEq>(rate, Width::Mono, values);
+        let measured = sine_gain_db(&mut dynamic, rate, frequency, 0.5);
+        let reference: Vec<(u16, f32)> = values
+            .iter()
+            .filter(|(id, _)| (SHAPE..=Q).contains(id) && *id != GAIN)
+            .map(|&(id, value)| (id - 16, value))
+            .chain([(3, expected_db)])
+            .collect();
+        let mut eq = make::<EqBand>(rate, Width::Mono, &reference);
+        let expected = sine_gain_db(&mut eq, rate, frequency, 0.5);
+        assert!(
+            (measured - expected).abs() < 0.1,
+            "{rate:?} {values:?} at {frequency} Hz: {measured} dB, expected {expected} dB"
+        );
+        dynamic.gain_reduction_db()
+    }
+
+    #[test]
+    fn dynamic_eq_moves_the_band_by_its_signed_range_above_threshold() {
+        for rate in SampleRate::ALL {
+            let bell = |range: f32, gain: f32| {
+                vec![
+                    (FREQ, 1_000.0),
+                    (Q, 2.0),
+                    (GAIN, gain),
+                    (THRESHOLD, -20.0),
+                    (RATIO, 20.0),
+                    (RANGE, range),
+                    (ATTACK, 1.0),
+                    (RELEASE, 2_000.0),
+                ]
+            };
+            // A -6 dBFS sine at the centre is 14 dB over: the range limits the move.
+            let meter = assert_dynamic_gain(rate, &bell(-12.0, 0.0), 1_000.0, -12.0);
+            assert!((meter - 12.0).abs() < 0.05, "{meter}");
+            let meter = assert_dynamic_gain(rate, &bell(6.0, 3.0), 1_000.0, 9.0);
+            assert_eq!(meter, 0.0, "a boost is not metered as reduction");
+            // Out of the band-pass region the detector stays below threshold.
+            let meter = assert_dynamic_gain(rate, &bell(-12.0, 0.0), 100.0, 0.0);
+            assert_eq!(meter, 0.0);
+            // Ratio 2 and 4 dB over give a 2 dB cut, inside the range.
+            let mut values = bell(-12.0, 0.0);
+            values.extend([(THRESHOLD, -10.0), (RATIO, 2.0)]);
+            assert_dynamic_gain(rate, &values, 1_000.0, -2.0);
+        }
+    }
+
+    #[test]
+    fn dynamic_eq_shelf_detectors_listen_to_the_shelf_region() {
+        for rate in SampleRate::ALL {
+            for (shape, corner, inside, outside) in
+                [(1.0, 200.0, 50.0, 5_000.0), (2.0, 5_000.0, 15_000.0, 200.0)]
+            {
+                let values = [
+                    (SHAPE, shape),
+                    (FREQ, corner),
+                    (THRESHOLD, -30.0),
+                    (RATIO, 20.0),
+                    (RANGE, -9.0),
+                    (ATTACK, 1.0),
+                    (RELEASE, 2_000.0),
+                ];
+                let meter = assert_dynamic_gain(rate, &values, inside, -9.0);
+                assert!((meter - 9.0).abs() < 0.05, "{meter}");
+                let meter = assert_dynamic_gain(rate, &values, outside, 0.0);
+                assert!(meter < 0.01, "{meter}");
+            }
+        }
+    }
+
+    fn reduction_step<K: Kernel>(kernel: &mut K, input: f32, boundary: f32, rising: bool) -> usize {
+        for elapsed in 1..=96_000 {
+            kernel.process(&mut [&mut [input]]);
+            let reduction = kernel.gain_reduction_db();
+            if (rising && reduction >= boundary) || (!rising && reduction <= boundary) {
+                return elapsed;
+            }
+        }
+        panic!("the reduction did not reach {boundary} dB");
+    }
+
+    fn assert_time_constants<K: Kernel>(rate: SampleRate, values: &[(u16, f32)]) {
+        // Level steps -40 -> -10 -> -40 dBFS on a curve of T=-20, r=4: 7.5 dB.
+        let mut kernel = make::<K>(rate, Width::Mono, values);
+        let frames_per_ms = rate.hz() as f32 / 1_000.0;
+        let e = (-1.0_f32).exp();
+        render(
+            &mut kernel,
+            &vec![db_to_gain(-40.0); rate.hz() as usize / 10],
+            1_000,
+        );
+        let attack = reduction_step(&mut kernel, db_to_gain(-10.0), 7.5 * (1.0 - e), true);
+        render(
+            &mut kernel,
+            &vec![db_to_gain(-10.0); rate.hz() as usize],
+            1_000,
+        );
+        let release = reduction_step(&mut kernel, db_to_gain(-40.0), 7.5 * e, false);
+        for (measured, expected) in [
+            (attack, 2.0 * frames_per_ms),
+            (release, 100.0 * frames_per_ms),
+        ] {
+            assert!(
+                (measured as f32 / expected - 1.0).abs() < 0.1,
+                "{rate:?}: {measured} frames, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn attack_and_release_follow_the_shared_detector() {
+        for rate in SampleRate::ALL {
+            // A fast, well-damped low-shelf key passes the constant level.
+            assert_time_constants::<DynamicEq>(
+                rate,
+                &[
+                    (SHAPE, 1.0),
+                    (FREQ, 5_000.0),
+                    (Q, 0.5),
+                    (THRESHOLD, -20.0),
+                    (RATIO, 4.0),
+                    (RANGE, -18.0),
+                    (ATTACK, 2.0),
+                    (RELEASE, 100.0),
+                ],
+            );
+            // A constant level is all in band 1 of the multiband.
+            assert_time_constants::<Multiband>(
+                rate,
+                &[
+                    (1, 4_000.0),
+                    (2, 8_000.0),
+                    (3, 16_000.0),
+                    (4, 0.0),
+                    (17, -20.0),
+                    (18, 4.0),
+                    (19, 2.0),
+                    (20, 100.0),
+                    (34, 1.0),
+                    (50, 1.0),
+                    (66, 1.0),
+                ],
+            );
+        }
+    }
+
+    fn assert_linked<K: Kernel>(rate: SampleRate, values: &[(u16, f32)]) {
+        let mut stereo = make::<K>(rate, Width::Stereo, values);
+        let mut mono = make::<K>(rate, Width::Mono, values);
+        let loud = sine(rate, 1_000.0, 0.5, 8_192);
+        let quiet: Vec<f32> = loud.iter().map(|sample| sample * 0.125).collect();
+        let mut expected = loud.clone();
+        let mut left = quiet.clone();
+        let mut right = loud;
+        for ((l, r), m) in left
+            .chunks_mut(256)
+            .zip(right.chunks_mut(256))
+            .zip(expected.chunks_mut(256))
+        {
+            stereo.process(&mut [l, r]);
+            mono.process(&mut [m]);
+            assert_eq!(stereo.gain_reduction_db(), mono.gain_reduction_db());
+        }
+        assert!(stereo.gain_reduction_db() > 1.0);
+        assert_eq!(right, expected, "the louder channel sets the detector");
+        for (quiet, loud) in left.iter().zip(&right) {
+            assert!(
+                (quiet - loud * 0.125).abs() < 1e-6,
+                "both channels get equal gain"
+            );
+        }
+    }
+
+    #[test]
+    fn stereo_detection_is_linked_by_the_louder_channel() {
+        for rate in SampleRate::ALL {
+            assert_linked::<DynamicEq>(
+                rate,
+                &[
+                    (FREQ, 1_000.0),
+                    (THRESHOLD, -30.0),
+                    (RANGE, -12.0),
+                    (ATTACK, 0.1),
+                ],
+            );
+            assert_linked::<Multiband>(rate, &[(49, -40.0), (50, 8.0), (51, 0.1)]);
+        }
+    }
+
+    /// Renders with live changes, so ramps and detectors cross blocks. Then
+    /// checks that reset gives the output of a new kernel at the same targets.
+    fn replay<K: Kernel>(rate: SampleRate, values: &[(u16, f32)], live: &[(u16, f32)]) {
+        let input: Vec<f32> = noise(4_000, 0.5)
+            .into_iter()
+            .chain(sine(rate, 3_000.0, 0.7, 4_192))
+            .collect();
+        let run = |block: usize| {
+            let mut kernel = make::<K>(rate, Width::Mono, values);
+            for &(id, value) in live {
+                kernel.set_param(ParamId(id), value);
+            }
+            kernel.set_param(ParamId(u16::MAX), 1.0);
+            let output = render(&mut kernel, &input, block);
+            (kernel, output)
+        };
+        let (mut kernel, reference) = run(MAX_BLOCK_FRAMES);
+        assert!(reference.iter().all(|sample| sample.is_finite()));
+        for block in [1, 17, 512] {
+            assert_eq!(run(block).1, reference, "{rate:?} block {block}");
+        }
+        kernel.reset();
+        assert_eq!(kernel.gain_reduction_db(), 0.0);
+        let mut fresh = make::<K>(rate, Width::Mono, &[values, live].concat());
+        assert_eq!(
+            render(&mut kernel, &input, 100),
+            render(&mut fresh, &input, 100)
+        );
+    }
+
+    #[test]
+    fn output_does_not_depend_on_block_size_or_history_after_reset() {
+        for rate in SampleRate::ALL {
+            replay::<DynamicEq>(
+                rate,
+                &[
+                    (THRESHOLD, -40.0),
+                    (RANGE, -12.0),
+                    (FREQ, 3_000.0),
+                    (50, 6.0),
+                ],
+                &[
+                    (SHAPE, 2.0),
+                    (FREQ, 500.0),
+                    (RANGE, 9.0),
+                    (ENABLED, 0.0),
+                    (41, 1.0),
+                ],
+            );
+            replay::<Multiband>(
+                rate,
+                &[(17, -40.0), (33, -40.0), (49, -40.0), (65, -40.0)],
+                &[
+                    (1, 400.0),
+                    (2, 300.0),
+                    (4, 12.0),
+                    (5, -6.0),
+                    (54, 1.0),
+                    (21, 6.0),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn extreme_settings_and_loud_noise_stay_finite() {
+        let input = noise(2 * 96_000, 4.0);
+        let bounded = |output: &[f32]| {
+            output
+                .iter()
+                .all(|sample| sample.is_finite() && sample.abs() < 1e5)
+        };
+        for rate in SampleRate::ALL {
+            let input = &input[..2 * rate.hz() as usize];
+            for freq in [20.0, 20_000.0] {
+                // One band at a time: bands in series would multiply their boosts.
+                for shape in 0..3_u8 {
+                    let mut values = vec![
+                        (SHAPE, f32::from(shape)),
+                        (FREQ, freq),
+                        (GAIN, 18.0),
+                        (Q, 10.0),
+                        (THRESHOLD, -60.0),
+                        (RATIO, 20.0),
+                        (RANGE, 18.0),
+                        (ATTACK, 0.1),
+                        (RELEASE, 10.0),
+                    ];
+                    values.extend((2..=4_u16).map(|band| (band * 16 + 5, 0.0)));
+                    let mut dynamic = make::<DynamicEq>(rate, Width::Mono, &values);
+                    assert!(bounded(&render(&mut dynamic, input, 256)), "{freq} {shape}");
+                }
+                let mut values = vec![(1, freq), (2, freq), (3, freq), (4, 24.0), (5, 24.0)];
+                for band in 1..=4_u16 {
+                    values.extend([(band * 16 + 2, 1.0), (band * 16 + 5, 18.0)]);
+                }
+                let mut multiband = make::<Multiband>(rate, Width::Mono, &values);
+                assert!(bounded(&render(&mut multiband, input, 256)), "{freq}");
+            }
+        }
+    }
+
+    /// The magnitude of the impulse response at `frequency`, in dB.
+    fn response_db(impulse: &[f32], rate: SampleRate, frequency: f64) -> f64 {
+        let omega = 2.0 * PI * frequency / f64::from(rate.hz());
+        let (re, im) = impulse
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(re, im), (n, h)| {
+                let phase = omega * n as f64;
+                (
+                    re + f64::from(*h) * phase.cos(),
+                    im - f64::from(*h) * phase.sin(),
+                )
+            });
+        10.0 * (re * re + im * im).log10()
+    }
+
+    #[test]
+    fn multiband_unity_bands_sum_to_a_flat_magnitude() {
+        let frequencies: Vec<f64> = (0..=30)
+            .map(|i| 20.0 * 1_000.0_f64.powf(f64::from(i) / 30.0))
+            .collect();
+        for rate in SampleRate::ALL {
+            for crossovers in [
+                [120.0, 1_000.0, 6_000.0],
+                [20.0, 1_000.0, 20_000.0],
+                [5_000.0, 200.0, 1_000.0],
+            ] {
+                for unity in [(2, 1.0), (6, 1.0)] {
+                    let mut values =
+                        vec![(1, crossovers[0]), (2, crossovers[1]), (3, crossovers[2])];
+                    for band in 1..=4_u16 {
+                        values.extend([(band * 16 + 1, -60.0), (band * 16 + unity.0, unity.1)]);
+                    }
+                    let mut kernel = make::<Multiband>(rate, Width::Mono, &values);
+                    let mut impulse = vec![0.0; rate.hz() as usize];
+                    impulse[0] = 1.0;
+                    let impulse = render(&mut kernel, &impulse, MAX_BLOCK_FRAMES);
+                    for &frequency in &frequencies {
+                        let magnitude = response_db(&impulse, rate, frequency);
+                        assert!(
+                            magnitude.abs() < 0.001,
+                            "{rate:?} {crossovers:?} {unity:?} at {frequency} Hz: {magnitude} dB"
+                        );
+                    }
+                    assert_eq!(kernel.gain_reduction_db(), 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multiband_bands_select_their_frequency_region() {
+        for rate in SampleRate::ALL {
+            for (band, frequency) in [(1_u16, 40.0), (2, 350.0), (3, 2_500.0), (4, 14_000.0)] {
+                let mut values = Vec::new();
+                for other in 1..=4_u16 {
+                    values.extend([
+                        (other * 16 + 2, 1.0),
+                        (other * 16 + 5, if other == band { 6.0 } else { -18.0 }),
+                    ]);
+                }
+                let mut kernel = make::<Multiband>(rate, Width::Mono, &values);
+                let measured = sine_gain_db(&mut kernel, rate, frequency, 0.25);
+                assert!(
+                    (5.5..6.2).contains(&measured),
+                    "{rate:?} band {band}: {measured} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multiband_static_curves_on_the_outer_bands() {
+        for rate in SampleRate::ALL {
+            for (knee, level, expected) in [
+                (0.0, -30.0, 0.0),
+                (0.0, -10.0, 7.5),
+                (6.0, -20.0, 0.5625),
+                (6.0, -17.0, 2.25),
+            ] {
+                // A constant input is all in band 1; alternating samples
+                // (half the sample rate) are all in band 4.
+                for (band, alternating) in [(1_u16, false), (4, true)] {
+                    let base = band * 16;
+                    let mut values = vec![
+                        (4, knee),
+                        (base + 1, -20.0),
+                        (base + 2, 4.0),
+                        (base + 3, 1.0),
+                        (base + 4, 10.0),
+                    ];
+                    // The other bands stay at unity, so the meter shows this band.
+                    values.extend(
+                        (1..=4_u16)
+                            .filter(|other| *other != band)
+                            .map(|other| (other * 16 + 2, 1.0)),
+                    );
+                    let mut kernel = make::<Multiband>(rate, Width::Mono, &values);
+                    let amplitude = db_to_gain(level);
+                    let input: Vec<f32> = (0..rate.hz() as usize / 2)
+                        .map(|n| {
+                            if alternating && n % 2 == 1 {
+                                -amplitude
+                            } else {
+                                amplitude
+                            }
+                        })
+                        .collect();
+                    let output = render(&mut kernel, &input, MAX_BLOCK_FRAMES);
+                    let measured = gain_to_db(input[input.len() - 1] / output[output.len() - 1]);
+                    assert!(
+                        (measured - expected).abs() < 0.02,
+                        "{rate:?} band {band} knee {knee} level {level}: {measured}"
+                    );
+                    assert!((kernel.gain_reduction_db() - expected).abs() < 0.02);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multiband_bypass_and_gain_shape_the_band_output() {
+        for rate in SampleRate::ALL {
+            let input = vec![db_to_gain(-10.0); rate.hz() as usize / 2];
+            let run = |values: &[(u16, f32)]| {
+                let mut kernel = make::<Multiband>(rate, Width::Mono, values);
+                let output = render(&mut kernel, &input, MAX_BLOCK_FRAMES);
+                (
+                    gain_to_db(output[output.len() - 1] / input[0]),
+                    kernel.gain_reduction_db(),
+                )
+            };
+            let compressed = [
+                (4, 0.0),
+                (17, -20.0),
+                (18, 4.0),
+                (21, 6.0),
+                (34, 1.0),
+                (50, 1.0),
+                (66, 1.0),
+            ];
+            let (gain, meter) = run(&compressed);
+            assert!((gain - (6.0 - 7.5)).abs() < 0.02, "{gain}");
+            assert!((meter - 7.5).abs() < 0.02);
+            let (gain, meter) = run(&[compressed.as_slice(), &[(22, 1.0), (5, -3.0)]].concat());
+            assert!(
+                (gain + 3.0).abs() < 1e-3,
+                "a bypassed band is unity: {gain}"
+            );
+            assert_eq!(meter, 0.0, "a bypassed band is not metered");
+        }
+    }
+}

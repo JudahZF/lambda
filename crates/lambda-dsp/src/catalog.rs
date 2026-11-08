@@ -40,11 +40,39 @@ pub enum FxKind {
     /// A hosted VST3 plug-in. It has no kernel in this crate, no catalogue
     /// parameters and no fixed latency: the engine runs it in a rack.
     Plugin = 12,
+    /// 31-band graphic EQ on ISO third-octave centres.
+    GraphicEq = 13,
+    /// A British console-style EQ with stepped bands and transformer drive.
+    ConsoleEq = 14,
+    /// Four bands of dynamic EQ.
+    DynamicEq = 15,
+    /// A four-band multiband compressor.
+    Multiband = 16,
+    /// A compressor with selectable circuit models (VCA, bus, FET, opto and more).
+    CharacterCompressor = 17,
+    /// A dual-threshold downward expander with a key filter.
+    DualExpander = 18,
+    /// A transient shaper: attack and sustain gain.
+    TransientShaper = 19,
+    /// A gated reverb.
+    GatedReverb = 20,
+    /// Chorus, ensemble, dimension and doubler models.
+    Chorus = 21,
+    /// Flanger.
+    Flanger = 22,
+    /// Phaser with 4, 8 or 12 stages.
+    Phaser = 23,
+    /// Two-voice pitch shifter and pitch doubler.
+    PitchShift = 24,
+    /// A rotary speaker: horn and drum.
+    Rotary = 25,
+    /// Sub-harmonic and harmonic bass enhancer.
+    BassEnhancer = 26,
 }
 
 impl FxKind {
     /// Every kind, in wire-code order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 26] = [
         Self::EqBand,
         Self::HpLp,
         Self::Eq4,
@@ -57,11 +85,25 @@ impl FxKind {
         Self::Reverb,
         Self::Delay,
         Self::Plugin,
+        Self::GraphicEq,
+        Self::ConsoleEq,
+        Self::DynamicEq,
+        Self::Multiband,
+        Self::CharacterCompressor,
+        Self::DualExpander,
+        Self::TransientShaper,
+        Self::GatedReverb,
+        Self::Chorus,
+        Self::Flanger,
+        Self::Phaser,
+        Self::PitchShift,
+        Self::Rotary,
+        Self::BassEnhancer,
     ];
 
     /// Every kind with a kernel in this crate, in wire-code order: all
     /// kinds but [`FxKind::Plugin`].
-    pub const KERNELS: [Self; 11] = [
+    pub const KERNELS: [Self; 25] = [
         Self::EqBand,
         Self::HpLp,
         Self::Eq4,
@@ -73,6 +115,20 @@ impl FxKind {
         Self::ToneSaturation,
         Self::Reverb,
         Self::Delay,
+        Self::GraphicEq,
+        Self::ConsoleEq,
+        Self::DynamicEq,
+        Self::Multiband,
+        Self::CharacterCompressor,
+        Self::DualExpander,
+        Self::TransientShaper,
+        Self::GatedReverb,
+        Self::Chorus,
+        Self::Flanger,
+        Self::Phaser,
+        Self::PitchShift,
+        Self::Rotary,
+        Self::BassEnhancer,
     ];
 
     /// The name shown to operators.
@@ -90,6 +146,20 @@ impl FxKind {
             Self::Reverb => "Reverb",
             Self::Delay => "Delay",
             Self::Plugin => "Plug-in",
+            Self::GraphicEq => "Graphic EQ",
+            Self::ConsoleEq => "Console EQ",
+            Self::DynamicEq => "Dynamic EQ",
+            Self::Multiband => "Multiband compressor",
+            Self::CharacterCompressor => "Character compressor",
+            Self::DualExpander => "Dual-threshold expander",
+            Self::TransientShaper => "Transient shaper",
+            Self::GatedReverb => "Gated reverb",
+            Self::Chorus => "Chorus",
+            Self::Flanger => "Flanger",
+            Self::Phaser => "Phaser",
+            Self::PitchShift => "Pitch shifter",
+            Self::Rotary => "Rotary speaker",
+            Self::BassEnhancer => "Bass enhancer",
         }
     }
 
@@ -98,10 +168,12 @@ impl FxKind {
         !matches!(self, Self::Plugin)
     }
 
-    /// True if the kind is in the Qubit FX baseline. Qubit does not run
-    /// reverb, delay or plug-ins.
+    /// True if the kind is in the Qubit FX baseline: the kinds up to
+    /// [`FxKind::ToneSaturation`]. Qubit does not run reverb, delay,
+    /// plug-ins or the kinds from code 13 on; the Qubit role decides when
+    /// it adopts them.
     pub const fn in_qubit_baseline(self) -> bool {
-        !matches!(self, Self::Reverb | Self::Delay | Self::Plugin)
+        (self as u16) <= Self::ToneSaturation as u16
     }
 }
 
@@ -162,12 +234,13 @@ mod tests {
     }
 
     #[test]
-    fn qubit_baseline_excludes_reverb_delay_and_plugins_only() {
-        let outside: Vec<FxKind> = FxKind::ALL
+    fn qubit_baseline_ends_at_tone_saturation() {
+        let inside: Vec<FxKind> = FxKind::ALL
             .into_iter()
-            .filter(|kind| !kind.in_qubit_baseline())
+            .filter(|kind| kind.in_qubit_baseline())
             .collect();
-        assert_eq!(outside, [FxKind::Reverb, FxKind::Delay, FxKind::Plugin]);
+        assert_eq!(inside, FxKind::KERNELS[..9]);
+        assert_eq!(inside.last(), Some(&FxKind::ToneSaturation));
     }
 
     /// Every descriptor list (each FX kind and the base strip) is well formed.

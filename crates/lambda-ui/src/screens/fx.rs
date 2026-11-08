@@ -26,7 +26,15 @@ const PARAM_COLUMN: f32 = 240.0;
 pub const fn reduces_gain(kind: FxKind) -> bool {
     matches!(
         kind,
-        FxKind::Compressor | FxKind::Gate | FxKind::Expander | FxKind::DeEsser
+        FxKind::Compressor
+            | FxKind::Gate
+            | FxKind::Expander
+            | FxKind::DeEsser
+            | FxKind::DynamicEq
+            | FxKind::Multiband
+            | FxKind::CharacterCompressor
+            | FxKind::DualExpander
+            | FxKind::TransientShaper
     )
 }
 

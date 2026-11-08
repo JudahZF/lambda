@@ -5,9 +5,10 @@ use crate::{
     db_to_gain, flush_subnormal, gain_to_db,
 };
 
-const LEVEL_FLOOR: f32 = 1e-20;
+pub(crate) const LEVEL_FLOOR: f32 = 1e-20;
 
-/// A log-domain compressor with a soft knee and an optional key high-pass.
+/// A log-domain compressor with a soft knee, an optional key high-pass and
+/// four detector types.
 #[derive(Debug)]
 pub struct Compressor {
     threshold: Smoother,
@@ -17,7 +18,68 @@ pub struct Compressor {
     mix: Smoother,
     detector: PeakDetector,
     key: KeyHighPass,
+    rate: SampleRate,
+    kind: CompressorType,
+    release_ms: f32,
+    mean_square: MeanSquare,
+    memory: ReleaseMemory,
     reduction: f32,
+}
+
+/// The detector type of a [`Compressor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompressorType {
+    /// Peak key and one release stage: the original behaviour.
+    Peak,
+    /// Mean-square key and one release stage.
+    Rms,
+    /// Mean-square key, a knee of at least 12 dB and a two-stage release.
+    SlowOpto,
+    /// Peak key and an auto release that is fast after short peaks.
+    Punch,
+}
+
+impl CompressorType {
+    fn from_param(value: f32) -> Self {
+        match value {
+            1.0 => Self::Rms,
+            2.0 => Self::SlowOpto,
+            3.0 => Self::Punch,
+            _ => Self::Peak,
+        }
+    }
+
+    /// The fast-stage release time for a release parameter of `release_ms`.
+    fn fast_release_ms(self, release_ms: f32) -> f32 {
+        match self {
+            Self::Punch => release_ms * 0.25,
+            Self::Peak | Self::Rms | Self::SlowOpto => release_ms,
+        }
+    }
+
+    /// The charge and discharge times of the release memory.
+    fn memory_ms(self, release_ms: f32) -> (f32, f32) {
+        match self {
+            Self::SlowOpto => (release_ms * 4.0, release_ms * 10.0),
+            Self::Peak | Self::Rms | Self::Punch => (release_ms, release_ms),
+        }
+    }
+}
+
+/// The smallest knee of the slow opto type, in dB.
+const OPTO_MIN_KNEE_DB: f32 = 12.0;
+/// The share of the release memory that holds the slow opto reduction.
+const OPTO_MEMORY_WEIGHT: f32 = 0.5;
+/// The time constant of the mean-square key, in ms.
+const MEAN_SQUARE_MS: f32 = 10.0;
+
+impl Compressor {
+    fn retime(&mut self) {
+        self.detector
+            .set_release(self.kind.fast_release_ms(self.release_ms));
+        let (charge, discharge) = self.kind.memory_ms(self.release_ms);
+        self.memory.set_times(charge, discharge, self.rate);
+    }
 }
 
 impl Kernel for Compressor {
@@ -39,6 +101,13 @@ impl Kernel for Compressor {
             2_000.0,
             80.0,
         ),
+        ParamDesc::choice(
+            10,
+            "type",
+            "Type",
+            &["Peak", "RMS", "Slow opto", "Punch"],
+            0,
+        ),
     ];
 
     fn latency(_rate: SampleRate) -> u32 {
@@ -48,16 +117,25 @@ impl Kernel for Compressor {
     fn new(config: &KernelConfig) -> Self {
         let rate = config.rate();
         let params = Self::PARAMS;
-        Self {
+        let release_ms = params[3].default;
+        let kind = CompressorType::from_param(params[9].default);
+        let mut kernel = Self {
             threshold: Smoother::new(params[0].default, rate, PARAM_RAMP_MS),
             ratio: Smoother::new(params[1].default, rate, PARAM_RAMP_MS),
             knee: Smoother::new(params[4].default, rate, PARAM_RAMP_MS),
             makeup: Smoother::new(params[5].default, rate, PARAM_RAMP_MS),
             mix: Smoother::new(params[6].default, rate, PARAM_RAMP_MS),
-            detector: PeakDetector::new(rate, params[2].default, params[3].default),
+            detector: PeakDetector::new(rate, params[2].default, release_ms),
             key: KeyHighPass::new(rate, params[8].default),
+            rate,
+            kind,
+            release_ms,
+            mean_square: MeanSquare::new(rate),
+            memory: ReleaseMemory::default(),
             reduction: 0.0,
-        }
+        };
+        kernel.retime();
+        kernel
     }
 
     fn set_param(&mut self, id: ParamId, value: f32) {
@@ -65,12 +143,19 @@ impl Kernel for Compressor {
             1 => self.threshold.set_target(value),
             2 => self.ratio.set_target(value),
             3 => self.detector.set_attack(value),
-            4 => self.detector.set_release(value),
+            4 => {
+                self.release_ms = value;
+                self.retime();
+            }
             5 => self.knee.set_target(value),
             6 => self.makeup.set_target(value),
             7 => self.mix.set_target(value),
             8 => self.key.enabled.set_target(value),
             9 => self.key.set_frequency(value),
+            10 => {
+                self.kind = CompressorType::from_param(value);
+                self.retime();
+            }
             _ => {}
         }
     }
@@ -78,14 +163,37 @@ impl Kernel for Compressor {
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         self.reduction = 0.0;
         for frame in 0..channels[0].len() {
-            let level = self.key.level_db(channels, frame);
+            let peak_db = self.key.level_db(channels, frame);
+            let mean_square = self.mean_square.tick(&self.key.keys[..channels.len()]);
+            let level = match self.kind {
+                CompressorType::Peak | CompressorType::Punch => peak_db,
+                CompressorType::Rms | CompressorType::SlowOpto => {
+                    10.0 * mean_square.max(LEVEL_FLOOR).log10()
+                }
+            };
+            let threshold = self.threshold.tick();
+            let ratio = self.ratio.tick();
+            let knee = self.knee.tick();
             let curve = GainComputer {
-                threshold: self.threshold.tick(),
-                ratio: self.ratio.tick(),
-                knee: self.knee.tick(),
+                threshold,
+                ratio,
+                knee: if self.kind == CompressorType::SlowOpto {
+                    knee.max(OPTO_MIN_KNEE_DB)
+                } else {
+                    knee
+                },
                 mode: CurveMode::Compress,
             };
-            let reduction = self.detector.tick(curve.reduction_db(level), f64::INFINITY);
+            let target = curve.reduction_db(level);
+            let fast = self.detector.tick(target, f64::INFINITY);
+            let reduction = match self.kind {
+                CompressorType::Peak | CompressorType::Rms => {
+                    self.memory.follow(fast);
+                    fast
+                }
+                CompressorType::SlowOpto => fast.max(OPTO_MEMORY_WEIGHT * self.memory.tick(target)),
+                CompressorType::Punch => fast.max(self.memory.tick(target)),
+            };
             self.reduction = self.reduction.max(reduction);
             let wet_gain = db_to_gain(self.makeup.tick() - reduction);
             let mix = self.mix.tick() * 0.01;
@@ -111,6 +219,8 @@ impl Kernel for Compressor {
         }
         self.detector.reset();
         self.key.reset();
+        self.mean_square.reset();
+        self.memory.reset();
         self.reduction = 0.0;
     }
 
@@ -119,7 +229,8 @@ impl Kernel for Compressor {
     }
 }
 
-/// A linked gate with hysteresis, an exact hold timer and a finite range.
+/// A linked gate with hysteresis, an exact hold timer, a finite range and a
+/// key filter.
 #[derive(Debug)]
 pub struct Gate {
     rate: SampleRate,
@@ -128,9 +239,31 @@ pub struct Gate {
     hold: Smoother,
     hysteresis: Smoother,
     detector: PeakDetector,
+    key_mode: KeyFilter,
+    key: KeySvf,
     open: bool,
     hold_remaining: u32,
     reduction: f32,
+}
+
+/// The key filter of a [`Gate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyFilter {
+    Off,
+    HighPass,
+    LowPass,
+    BandPass,
+}
+
+impl KeyFilter {
+    fn from_param(value: f32) -> Self {
+        match value {
+            1.0 => Self::HighPass,
+            2.0 => Self::LowPass,
+            3.0 => Self::BandPass,
+            _ => Self::Off,
+        }
+    }
 }
 
 impl Kernel for Gate {
@@ -141,6 +274,22 @@ impl Kernel for Gate {
         ParamDesc::linear(4, "hold_ms", "Hold", Unit::Ms, 0.0, 2_000.0, 60.0),
         ParamDesc::log(5, "release_ms", "Release", Unit::Ms, 5.0, 4_000.0, 120.0),
         ParamDesc::linear(6, "hysteresis_db", "Hysteresis", Unit::Db, 0.0, 24.0, 3.0),
+        ParamDesc::choice(
+            7,
+            "key_filter",
+            "Key filter",
+            &["Off", "High-pass", "Low-pass", "Band-pass"],
+            0,
+        ),
+        ParamDesc::log(
+            8,
+            "key_freq_hz",
+            "Key filter frequency",
+            Unit::Hz,
+            20.0,
+            20_000.0,
+            1_000.0,
+        ),
     ];
 
     fn latency(_rate: SampleRate) -> u32 {
@@ -157,6 +306,8 @@ impl Kernel for Gate {
             hold: Smoother::new(params[3].default, rate, PARAM_RAMP_MS),
             hysteresis: Smoother::new(params[5].default, rate, PARAM_RAMP_MS),
             detector: PeakDetector::new(rate, params[2].default, params[4].default),
+            key_mode: KeyFilter::from_param(params[6].default),
+            key: KeySvf::new(rate, params[7].default),
             open: false,
             hold_remaining: 0,
             reduction: 0.0,
@@ -171,6 +322,8 @@ impl Kernel for Gate {
             4 => self.hold.set_target(value),
             5 => self.detector.set_release(value),
             6 => self.hysteresis.set_target(value),
+            7 => self.key_mode = KeyFilter::from_param(value),
+            8 => self.key.set_frequency(value),
             _ => {}
         }
     }
@@ -178,7 +331,25 @@ impl Kernel for Gate {
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         self.reduction = 0.0;
         for frame in 0..channels[0].len() {
-            let level = linked_level_db(channels, frame);
+            // The filter runs in every mode, so a mode change starts from warm state.
+            let damping = if self.key_mode == KeyFilter::BandPass {
+                SVF_BAND_DAMPING
+            } else {
+                SVF_BUTTERWORTH_DAMPING
+            };
+            let coefficients = self.key.coefficients(damping);
+            let mut peak = 0.0_f32;
+            for (index, channel) in channels.iter().enumerate() {
+                let output = self.key.tick(index, channel[frame], &coefficients);
+                let key = match self.key_mode {
+                    KeyFilter::Off => channel[frame],
+                    KeyFilter::HighPass => output.high,
+                    KeyFilter::LowPass => output.low,
+                    KeyFilter::BandPass => output.band,
+                };
+                peak = peak.max(key.abs());
+            }
+            let level = gain_to_db(peak.max(LEVEL_FLOOR));
             let threshold = self.threshold.tick();
             let range = self.range.tick();
             let hold = self.hold.tick();
@@ -217,6 +388,7 @@ impl Kernel for Gate {
             smoother.jump(smoother.target());
         }
         self.detector.reset();
+        self.key.reset();
         self.open = false;
         self.hold_remaining = 0;
         self.reduction = 0.0;
@@ -308,22 +480,220 @@ impl Kernel for Expander {
     }
 }
 
+/// A linked dual-threshold downward expander for spill control. A gentle
+/// slope works between the two thresholds and a steep slope below the lower
+/// one. The key has an optional high-pass and low-pass.
+#[derive(Debug)]
+pub struct DualExpander {
+    rate: SampleRate,
+    upper_threshold: Smoother,
+    upper_ratio: Smoother,
+    lower_threshold: Smoother,
+    lower_ratio: Smoother,
+    range: Smoother,
+    hold: Smoother,
+    detector: PeakDetector,
+    key_high_pass: KeySvf,
+    key_low_pass: KeySvf,
+    high_pass_on: bool,
+    low_pass_on: bool,
+    open: bool,
+    hold_remaining: u32,
+    reduction: f32,
+}
+
+impl Kernel for DualExpander {
+    const PARAMS: &'static [ParamDesc] = &[
+        ParamDesc::linear(
+            1,
+            "upper_threshold_db",
+            "Upper threshold",
+            Unit::Db,
+            -80.0,
+            0.0,
+            -30.0,
+        ),
+        ParamDesc::log(2, "upper_ratio", "Upper ratio", Unit::Ratio, 1.0, 4.0, 1.5),
+        ParamDesc::linear(
+            3,
+            "lower_threshold_db",
+            "Lower threshold",
+            Unit::Db,
+            -80.0,
+            0.0,
+            -50.0,
+        ),
+        ParamDesc::log(4, "lower_ratio", "Lower ratio", Unit::Ratio, 1.0, 10.0, 4.0),
+        ParamDesc::linear(5, "range_db", "Range", Unit::Db, 0.0, 80.0, 40.0),
+        ParamDesc::log(6, "attack_ms", "Attack", Unit::Ms, 0.05, 50.0, 1.0),
+        ParamDesc::linear(7, "hold_ms", "Hold", Unit::Ms, 0.0, 2_000.0, 50.0),
+        ParamDesc::log(8, "release_ms", "Release", Unit::Ms, 5.0, 4_000.0, 200.0),
+        ParamDesc::toggle(9, "key_hp_enabled", "Key high-pass", false),
+        ParamDesc::log(
+            10,
+            "key_hp_freq_hz",
+            "Key high-pass frequency",
+            Unit::Hz,
+            20.0,
+            4_000.0,
+            100.0,
+        ),
+        ParamDesc::toggle(11, "key_lp_enabled", "Key low-pass", false),
+        ParamDesc::log(
+            12,
+            "key_lp_freq_hz",
+            "Key low-pass frequency",
+            Unit::Hz,
+            200.0,
+            20_000.0,
+            8_000.0,
+        ),
+    ];
+
+    fn latency(_rate: SampleRate) -> u32 {
+        0
+    }
+
+    fn new(config: &KernelConfig) -> Self {
+        let rate = config.rate();
+        let params = Self::PARAMS;
+        let smoother = |index: usize| Smoother::new(params[index].default, rate, PARAM_RAMP_MS);
+        Self {
+            rate,
+            upper_threshold: smoother(0),
+            upper_ratio: smoother(1),
+            lower_threshold: smoother(2),
+            lower_ratio: smoother(3),
+            range: smoother(4),
+            hold: smoother(6),
+            detector: PeakDetector::new(rate, params[5].default, params[7].default),
+            key_high_pass: KeySvf::new(rate, params[9].default),
+            key_low_pass: KeySvf::new(rate, params[11].default),
+            high_pass_on: params[8].default != 0.0,
+            low_pass_on: params[10].default != 0.0,
+            open: false,
+            hold_remaining: 0,
+            reduction: 0.0,
+        }
+    }
+
+    fn set_param(&mut self, id: ParamId, value: f32) {
+        match id.0 {
+            1 => self.upper_threshold.set_target(value),
+            2 => self.upper_ratio.set_target(value),
+            3 => self.lower_threshold.set_target(value),
+            4 => self.lower_ratio.set_target(value),
+            5 => self.range.set_target(value),
+            6 => self.detector.set_attack(value),
+            7 => self.hold.set_target(value),
+            8 => self.detector.set_release(value),
+            9 => self.high_pass_on = value != 0.0,
+            10 => self.key_high_pass.set_frequency(value),
+            11 => self.low_pass_on = value != 0.0,
+            12 => self.key_low_pass.set_frequency(value),
+            _ => {}
+        }
+    }
+
+    fn process(&mut self, channels: &mut [&mut [f32]]) {
+        self.reduction = 0.0;
+        for frame in 0..channels[0].len() {
+            // Both filters run while off, so switching one on starts from warm state.
+            let high_pass = self.key_high_pass.coefficients(SVF_BUTTERWORTH_DAMPING);
+            let low_pass = self.key_low_pass.coefficients(SVF_BUTTERWORTH_DAMPING);
+            let mut peak = 0.0_f32;
+            for (index, channel) in channels.iter().enumerate() {
+                let input = channel[frame];
+                let filtered = self.key_high_pass.tick(index, input, &high_pass).high;
+                let key = if self.high_pass_on { filtered } else { input };
+                let filtered = self.key_low_pass.tick(index, key, &low_pass).low;
+                let key = if self.low_pass_on { filtered } else { key };
+                peak = peak.max(key.abs());
+            }
+            let level = gain_to_db(peak.max(LEVEL_FLOOR));
+            let upper = self.upper_threshold.tick();
+            let upper_ratio = self.upper_ratio.tick();
+            let lower = self.lower_threshold.tick().min(upper);
+            let lower_ratio = self.lower_ratio.tick();
+            let range = self.range.tick();
+            let hold = self.hold.tick();
+            if level >= upper {
+                self.open = true;
+                self.hold_remaining = hold_frames(hold, self.rate);
+            } else if self.open {
+                if self.hold_remaining == 0 {
+                    self.open = false;
+                } else {
+                    self.hold_remaining -= 1;
+                }
+            }
+            let target = if self.open {
+                0.0
+            } else {
+                let gentle = GainComputer {
+                    threshold: upper,
+                    ratio: upper_ratio,
+                    knee: 0.0,
+                    mode: CurveMode::Expand,
+                };
+                let steep = GainComputer {
+                    threshold: lower,
+                    ratio: lower_ratio,
+                    knee: 0.0,
+                    mode: CurveMode::Expand,
+                };
+                (gentle.reduction_db(level.max(lower)) + steep.reduction_db(level)).min(range)
+            };
+            let lift = self.detector.tick(range - target, f64::from(range));
+            let reduction = (range - lift).max(0.0);
+            self.reduction = self.reduction.max(reduction);
+            let gain = db_to_gain(-reduction);
+            for channel in channels.iter_mut() {
+                channel[frame] = flush_subnormal(channel[frame] * gain);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        for smoother in [
+            &mut self.upper_threshold,
+            &mut self.upper_ratio,
+            &mut self.lower_threshold,
+            &mut self.lower_ratio,
+            &mut self.range,
+            &mut self.hold,
+        ] {
+            smoother.jump(smoother.target());
+        }
+        self.detector.reset();
+        self.key_high_pass.reset();
+        self.key_low_pass.reset();
+        self.open = false;
+        self.hold_remaining = 0;
+        self.reduction = 0.0;
+    }
+
+    fn gain_reduction_db(&self) -> f32 {
+        self.reduction
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
-enum CurveMode {
+pub(crate) enum CurveMode {
     Compress,
     Expand,
 }
 
 #[derive(Debug)]
-struct GainComputer {
-    threshold: f32,
-    ratio: f32,
-    knee: f32,
-    mode: CurveMode,
+pub(crate) struct GainComputer {
+    pub(crate) threshold: f32,
+    pub(crate) ratio: f32,
+    pub(crate) knee: f32,
+    pub(crate) mode: CurveMode,
 }
 
 impl GainComputer {
-    fn reduction_db(&self, level: f32) -> f32 {
+    pub(crate) fn reduction_db(&self, level: f32) -> f32 {
         let (distance, slope) = match self.mode {
             CurveMode::Compress => (level - self.threshold, 1.0 - self.ratio.recip()),
             CurveMode::Expand => (self.threshold - level, self.ratio - 1.0),
@@ -342,7 +712,7 @@ impl GainComputer {
 // Decoupled log-domain peak detector. Its input is nonnegative reduction for
 // compression, or lift above the attenuation floor for expansion and gating.
 #[derive(Debug)]
-struct PeakDetector {
+pub(crate) struct PeakDetector {
     rate: SampleRate,
     attack_step: f32,
     release_step: f32,
@@ -351,7 +721,7 @@ struct PeakDetector {
 }
 
 impl PeakDetector {
-    fn new(rate: SampleRate, attack_ms: f32, release_ms: f32) -> Self {
+    pub(crate) fn new(rate: SampleRate, attack_ms: f32, release_ms: f32) -> Self {
         Self {
             rate,
             attack_step: time_step(attack_ms, rate),
@@ -361,11 +731,11 @@ impl PeakDetector {
         }
     }
 
-    fn set_attack(&mut self, milliseconds: f32) {
+    pub(crate) fn set_attack(&mut self, milliseconds: f32) {
         self.attack_step = time_step(milliseconds, self.rate);
     }
 
-    fn set_release(&mut self, milliseconds: f32) {
+    pub(crate) fn set_release(&mut self, milliseconds: f32) {
         self.release_step = time_step(milliseconds, self.rate);
     }
 
@@ -373,7 +743,7 @@ impl PeakDetector {
         clippy::cast_possible_truncation,
         reason = "the envelope is a bounded dB control value"
     )]
-    fn tick(&mut self, target: f32, ceiling: f64) -> f32 {
+    pub(crate) fn tick(&mut self, target: f32, ceiling: f64) -> f32 {
         let target = f64::from(target);
         self.peak = (self.peak + f64::from(self.release_step) * (target - self.peak)).max(target);
         self.envelope += f64::from(self.attack_step) * (self.peak - self.envelope);
@@ -390,7 +760,7 @@ impl PeakDetector {
         self.envelope as f32
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.peak = 0.0;
         self.envelope = 0.0;
     }
@@ -400,7 +770,7 @@ impl PeakDetector {
     clippy::cast_possible_truncation,
     reason = "coefficients are computed in f64 and stored in f32"
 )]
-fn time_step(milliseconds: f32, rate: SampleRate) -> f32 {
+pub(crate) fn time_step(milliseconds: f32, rate: SampleRate) -> f32 {
     let exponent = -1_000.0 / (f64::from(milliseconds) * f64::from(rate.hz()));
     -exponent.exp_m1() as f32
 }
@@ -433,6 +803,8 @@ struct KeyHighPass {
     coefficient: Smoother,
     enabled: Smoother,
     state: [KeyState; 2],
+    /// The key samples of the last frame, one per channel.
+    keys: [f32; 2],
 }
 
 impl KeyHighPass {
@@ -442,6 +814,7 @@ impl KeyHighPass {
             coefficient: Smoother::new(high_pass_coefficient(frequency, rate), rate, PARAM_RAMP_MS),
             enabled: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             state: [KeyState::default(); 2],
+            keys: [0.0; 2],
         }
     }
 
@@ -454,7 +827,11 @@ impl KeyHighPass {
         let coefficient = self.coefficient.tick();
         let enabled = self.enabled.tick();
         let mut peak = 0.0_f32;
-        for (channel, state) in channels.iter().zip(self.state.iter_mut()) {
+        for ((channel, state), last) in channels
+            .iter()
+            .zip(self.state.iter_mut())
+            .zip(self.keys.iter_mut())
+        {
             let input = channel[frame];
             let filtered =
                 coefficient * (input - state.input) + (2.0 * coefficient - 1.0) * state.output;
@@ -465,6 +842,7 @@ impl KeyHighPass {
             } else {
                 (1.0 - enabled) * input + enabled * state.output
             };
+            *last = key;
             peak = peak.max(key.abs());
         }
         gain_to_db(peak.max(LEVEL_FLOOR))
@@ -474,6 +852,7 @@ impl KeyHighPass {
         self.coefficient.jump(self.coefficient.target());
         self.enabled.jump(self.enabled.target());
         self.state = [KeyState::default(); 2];
+        self.keys = [0.0; 2];
     }
 }
 
@@ -481,9 +860,167 @@ impl KeyHighPass {
     clippy::cast_possible_truncation,
     reason = "coefficients are computed in f64 and stored in f32"
 )]
-fn high_pass_coefficient(frequency: f32, rate: SampleRate) -> f32 {
+pub(crate) fn high_pass_coefficient(frequency: f32, rate: SampleRate) -> f32 {
     let warped = (std::f64::consts::PI * f64::from(frequency) / f64::from(rate.hz())).tan();
     (1.0 / (1.0 + warped)) as f32
+}
+
+/// A one-pole mean-square follower of the key, one state per channel.
+#[derive(Debug)]
+struct MeanSquare {
+    step: f32,
+    state: [f32; 2],
+}
+
+impl MeanSquare {
+    fn new(rate: SampleRate) -> Self {
+        Self {
+            step: time_step(MEAN_SQUARE_MS, rate),
+            state: [0.0; 2],
+        }
+    }
+
+    /// Advances each channel and returns the largest mean square.
+    fn tick(&mut self, keys: &[f32]) -> f32 {
+        let mut largest = 0.0_f32;
+        for (key, state) in keys.iter().zip(self.state.iter_mut()) {
+            *state = flush_subnormal(*state + self.step * (key * key - *state));
+            largest = largest.max(*state);
+        }
+        largest
+    }
+
+    fn reset(&mut self) {
+        self.state = [0.0; 2];
+    }
+}
+
+/// The slow stage of a two-stage release: a one-pole on the desired reduction
+/// that charges at one rate and discharges at another.
+#[derive(Debug, Default)]
+struct ReleaseMemory {
+    charge_step: f32,
+    discharge_step: f32,
+    value: f64,
+}
+
+impl ReleaseMemory {
+    fn set_times(&mut self, charge_ms: f32, discharge_ms: f32, rate: SampleRate) {
+        self.charge_step = time_step(charge_ms, rate);
+        self.discharge_step = time_step(discharge_ms, rate);
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the memory is a bounded dB control value"
+    )]
+    fn tick(&mut self, input: f32) -> f32 {
+        let input = f64::from(input);
+        let step = if input > self.value {
+            self.charge_step
+        } else {
+            self.discharge_step
+        };
+        self.value += f64::from(step) * (input - self.value);
+        if self.value.abs() < f64::from(LEVEL_FLOOR) {
+            self.value = 0.0;
+        }
+        self.value as f32
+    }
+
+    /// Copies the fast detector output, so a later type change starts without
+    /// a step.
+    fn follow(&mut self, input: f32) {
+        self.value = f64::from(input);
+    }
+
+    fn reset(&mut self) {
+        self.value = 0.0;
+    }
+}
+
+/// The damping `k = 1/Q` of a Butterworth (Q = 0.7071) key filter.
+const SVF_BUTTERWORTH_DAMPING: f32 = std::f32::consts::SQRT_2;
+/// The damping of the one-octave (Q = 1.4142) key band-pass.
+const SVF_BAND_DAMPING: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+#[derive(Clone, Copy, Debug)]
+struct SvfCoefficients {
+    damping: f32,
+    a1: f32,
+    a2: f32,
+    a3: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SvfOutput {
+    low: f32,
+    /// The band output scaled by the damping: unity gain at the centre.
+    band: f32,
+    high: f32,
+}
+
+/// A topology-preserving-transform state-variable filter for a key signal,
+/// with one state per channel and a ramped warped frequency.
+#[derive(Debug)]
+struct KeySvf {
+    rate: SampleRate,
+    warp: Smoother,
+    state: [[f32; 2]; 2],
+}
+
+impl KeySvf {
+    fn new(rate: SampleRate, frequency: f32) -> Self {
+        Self {
+            rate,
+            warp: Smoother::new(svf_warp(frequency, rate), rate, PARAM_RAMP_MS),
+            state: [[0.0; 2]; 2],
+        }
+    }
+
+    fn set_frequency(&mut self, frequency: f32) {
+        self.warp.set_target(svf_warp(frequency, self.rate));
+    }
+
+    /// Advances the frequency ramp one frame and returns the coefficients.
+    fn coefficients(&mut self, damping: f32) -> SvfCoefficients {
+        let g = self.warp.tick();
+        let a1 = 1.0 / (1.0 + g * (g + damping));
+        let a2 = g * a1;
+        SvfCoefficients {
+            damping,
+            a1,
+            a2,
+            a3: g * a2,
+        }
+    }
+
+    fn tick(&mut self, channel: usize, input: f32, c: &SvfCoefficients) -> SvfOutput {
+        let [ic1, ic2] = &mut self.state[channel];
+        let v3 = input - *ic2;
+        let v1 = c.a1 * *ic1 + c.a2 * v3;
+        let v2 = *ic2 + c.a2 * *ic1 + c.a3 * v3;
+        *ic1 = flush_subnormal(2.0 * v1 - *ic1);
+        *ic2 = flush_subnormal(2.0 * v2 - *ic2);
+        SvfOutput {
+            low: v2,
+            band: c.damping * v1,
+            high: input - c.damping * v1 - v2,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.warp.jump(self.warp.target());
+        self.state = [[0.0; 2]; 2];
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "coefficients are computed in f64 and stored in f32"
+)]
+fn svf_warp(frequency: f32, rate: SampleRate) -> f32 {
+    (std::f64::consts::PI * f64::from(frequency) / f64::from(rate.hz())).tan() as f32
 }
 
 #[cfg(test)]
@@ -835,6 +1372,10 @@ mod tests {
             linked::<Compressor>(rate, &[(1, -20.0), (8, 1.0), (9, 120.0)]);
             linked::<Gate>(rate, &[(1, -30.0), (4, 1.0)]);
             linked::<Expander>(rate, &[(1, -30.0)]);
+            linked::<Compressor>(rate, &[(1, -20.0), (10, 1.0)]);
+            linked::<Compressor>(rate, &[(1, -20.0), (10, 2.0)]);
+            linked::<Gate>(rate, &[(1, -30.0), (4, 1.0), (7, 3.0), (8, 500.0)]);
+            linked::<DualExpander>(rate, &[(1, -20.0), (7, 1.0), (9, 1.0), (11, 1.0)]);
         }
     }
 
@@ -931,6 +1472,21 @@ mod tests {
             );
             replay::<Gate>(rate, &[(1, -40.0), (2, 60.0), (4, 5.0), (6, 6.0)]);
             replay::<Expander>(rate, &[(1, -30.0), (2, 4.0), (3, 40.0)]);
+            for kind in [1.0, 2.0, 3.0] {
+                replay::<Compressor>(rate, &[(1, -30.0), (4, 20.0), (10, kind)]);
+            }
+            replay::<Gate>(rate, &[(1, -40.0), (7, 1.0), (8, 300.0)]);
+            replay::<DualExpander>(
+                rate,
+                &[
+                    (1, -20.0),
+                    (3, -40.0),
+                    (7, 5.0),
+                    (9, 1.0),
+                    (10, 300.0),
+                    (11, 1.0),
+                ],
+            );
         }
     }
 
@@ -980,6 +1536,412 @@ mod tests {
             meter_peak::<Compressor>(rate, &[(3, 1.0), (4, 10.0)]);
             meter_peak::<Gate>(rate, &[(3, 1.0), (4, 0.0), (5, 5.0)]);
             meter_peak::<Expander>(rate, &[(4, 1.0), (5, 5.0)]);
+            meter_peak::<Compressor>(rate, &[(3, 1.0), (4, 10.0), (10, 2.0)]);
+            meter_peak::<DualExpander>(rate, &[(6, 1.0), (7, 0.0), (8, 5.0)]);
+        }
+    }
+
+    /// Runs a sine through a mono kernel and returns the last output block.
+    fn sine<K: Kernel>(
+        kernel: &mut K,
+        rate: SampleRate,
+        frequency: f64,
+        peak: f32,
+        frames: usize,
+    ) -> [f32; MAX_BLOCK_FRAMES] {
+        let step = 2.0 * std::f64::consts::PI * frequency / f64::from(rate.hz());
+        let mut block = [0.0; MAX_BLOCK_FRAMES];
+        let mut index = 0;
+        while index < frames {
+            let count = (frames - index).min(MAX_BLOCK_FRAMES);
+            for (offset, sample) in block[..count].iter_mut().enumerate() {
+                *sample = peak * ((index + offset) as f64 * step).sin() as f32;
+            }
+            kernel.process(&mut [&mut block[..count]]);
+            index += count;
+        }
+        block
+    }
+
+    #[test]
+    fn compressor_types_keep_the_static_curve_on_constant_levels() {
+        for rate in SampleRate::ALL {
+            // The slow opto knee is at least 12 dB, so L = T gives 0.75 * 6^2 / 24.
+            for &(kind, level, expected) in &[
+                (1.0, -10.0, 7.5),
+                (1.0, -30.0, 0.0),
+                (2.0, -10.0, 7.5),
+                (2.0, -20.0, 1.125),
+                (2.0, -27.0, 0.0),
+                (3.0, -10.0, 7.5),
+                (3.0, -20.0, 0.0),
+            ] {
+                let mut kernel = Compressor::new(&config(rate, Width::Mono));
+                set(
+                    &mut kernel,
+                    &[
+                        (1, -20.0),
+                        (2, 4.0),
+                        (3, 1.0),
+                        (4, 10.0),
+                        (5, 0.0),
+                        (10, kind),
+                    ],
+                );
+                let input = db_to_gain(level);
+                let output = constant(&mut kernel, input, rate.hz() as usize);
+                let measured = gain_to_db(input / output);
+                assert!(
+                    (measured - expected).abs() < 0.02,
+                    "{rate:?}: type {kind}, level {level}: {measured}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rms_type_reads_a_sine_three_db_below_its_peak() {
+        for rate in SampleRate::ALL {
+            for &(kind, expected) in &[(0.0, 7.5), (1.0, 0.75 * (10.0 - 10.0 * 2.0_f32.log10()))] {
+                let mut kernel = Compressor::new(&config(rate, Width::Mono));
+                set(
+                    &mut kernel,
+                    &[
+                        (1, -20.0),
+                        (2, 4.0),
+                        (3, 1.0),
+                        (4, 1_000.0),
+                        (5, 0.0),
+                        (10, kind),
+                    ],
+                );
+                sine(
+                    &mut kernel,
+                    rate,
+                    1_000.0,
+                    db_to_gain(-10.0),
+                    12 * rate.hz() as usize,
+                );
+                let measured = kernel.gain_reduction_db();
+                assert!(
+                    (measured - expected).abs() < 0.1,
+                    "{rate:?}: type {kind}: {measured}, expected {expected}"
+                );
+            }
+        }
+    }
+
+    /// Holds -4 dBFS (12 dB opto reduction) for `burst` frames, then steps to
+    /// -60 dBFS. Returns the reduction 300 ms and 800 ms after the step.
+    fn opto_release(rate: SampleRate, burst: usize) -> (f32, f32) {
+        let mut kernel = Compressor::new(&config(rate, Width::Mono));
+        set(
+            &mut kernel,
+            &[
+                (1, -20.0),
+                (2, 4.0),
+                (3, 1.0),
+                (4, 50.0),
+                (5, 0.0),
+                (10, 2.0),
+            ],
+        );
+        constant(&mut kernel, db_to_gain(-4.0), burst);
+        let input = db_to_gain(-60.0);
+        let early = gain_to_db(input / constant(&mut kernel, input, rate.hz() as usize * 3 / 10));
+        let late = gain_to_db(input / constant(&mut kernel, input, rate.hz() as usize / 2));
+        (early, late)
+    }
+
+    #[test]
+    fn slow_opto_release_has_a_fast_half_and_a_program_dependent_tail() {
+        for rate in SampleRate::ALL {
+            // After a long burst the memory holds half the reduction. The fast
+            // stage is gone by 300 ms; the tail then falls with 10 * release.
+            let (early, late) = opto_release(rate, 3 * rate.hz() as usize);
+            assert!(
+                (late / early - (-1.0_f32).exp()).abs() < 0.005,
+                "{rate:?}: {early} -> {late}"
+            );
+            // The 10 ms mean-square key delays the tail by less than 50 ms.
+            let (lowest, highest) = (6.0 * (-0.6_f32).exp(), 6.0 * (-0.5_f32).exp());
+            assert!((lowest..highest).contains(&early), "{rate:?}: {early}");
+            // A 20 ms burst charges the memory (4 * release) only a little.
+            let (short, _) = opto_release(rate, rate.hz() as usize / 50);
+            assert!(
+                short < 0.15 * early,
+                "{rate:?}: {short} after a short burst"
+            );
+        }
+    }
+
+    #[test]
+    fn punch_release_is_fast_after_short_peaks_and_slow_after_long_ones() {
+        for rate in SampleRate::ALL {
+            let frames_per_ms = rate.hz() as f32 / 1_000.0;
+            let limit = rate.hz() as usize;
+            let e = (-1.0_f32).exp();
+            for &(burst_ms, expected_ms) in &[(3_000.0, 200.0), (10.0, 50.0)] {
+                let mut kernel = Compressor::new(&config(rate, Width::Mono));
+                set(
+                    &mut kernel,
+                    &[
+                        (1, -20.0),
+                        (2, 4.0),
+                        (3, 1.0),
+                        (4, 200.0),
+                        (5, 0.0),
+                        (10, 3.0),
+                    ],
+                );
+                constant(
+                    &mut kernel,
+                    db_to_gain(-10.0),
+                    (burst_ms * frames_per_ms) as usize,
+                );
+                assert!((kernel.gain_reduction_db() - 7.5).abs() < 0.02);
+                let elapsed = measure_step(&mut kernel, db_to_gain(-40.0), 7.5 * e, false, limit);
+                near_time(elapsed, expected_ms * frames_per_ms);
+            }
+        }
+    }
+
+    #[test]
+    fn compressor_type_change_keeps_the_gain_continuous() {
+        for rate in SampleRate::ALL {
+            let mut kernel = Compressor::new(&config(rate, Width::Mono));
+            set(
+                &mut kernel,
+                &[(1, -20.0), (2, 4.0), (3, 1.0), (4, 100.0), (5, 0.0)],
+            );
+            constant(&mut kernel, db_to_gain(-10.0), rate.hz() as usize);
+            for kind in [3.0, 1.0, 2.0, 0.0] {
+                kernel.set_param(ParamId(10), kind);
+                let reduction = frame(&mut kernel, db_to_gain(-10.0));
+                assert!((reduction - 7.5).abs() < 1e-3, "type {kind}: {reduction}");
+            }
+        }
+    }
+
+    /// The level response of a key filter output, in dB, for a sine.
+    fn svf_response(rate: SampleRate, mode: KeyFilter, cutoff: f32, frequency: f64) -> f64 {
+        let mut filter = KeySvf::new(rate, cutoff);
+        let damping = if mode == KeyFilter::BandPass {
+            SVF_BAND_DAMPING
+        } else {
+            SVF_BUTTERWORTH_DAMPING
+        };
+        let frames = 2 * rate.hz() as usize;
+        let step = 2.0 * std::f64::consts::PI * frequency / f64::from(rate.hz());
+        let (mut input_energy, mut output_energy) = (0.0, 0.0);
+        for index in 0..frames {
+            let input = (0.5 * (index as f64 * step).sin()) as f32;
+            let coefficients = filter.coefficients(damping);
+            let output = filter.tick(0, input, &coefficients);
+            let output = match mode {
+                KeyFilter::HighPass => output.high,
+                KeyFilter::LowPass => output.low,
+                KeyFilter::BandPass => output.band,
+                KeyFilter::Off => input,
+            };
+            if index >= frames / 2 {
+                input_energy += f64::from(input).powi(2);
+                output_energy += f64::from(output).powi(2);
+            }
+        }
+        10.0 * (output_energy / input_energy).log10()
+    }
+
+    #[test]
+    fn key_filters_meet_their_corner_and_centre_gains() {
+        let half_power = -10.0 * 2.0_f64.log10();
+        for rate in SampleRate::ALL {
+            for cutoff in [100.0_f32, 1_000.0, 10_000.0] {
+                let f = f64::from(cutoff);
+                for &(mode, frequency, expected) in &[
+                    (KeyFilter::HighPass, f, half_power),
+                    (KeyFilter::LowPass, f, half_power),
+                    (KeyFilter::BandPass, f, 0.0),
+                    // The bilinear map keeps the octave edges only well below fs/2.
+                    (KeyFilter::BandPass, f / 2.0_f64.sqrt(), half_power),
+                    (KeyFilter::BandPass, f * 2.0_f64.sqrt(), half_power),
+                ] {
+                    if cutoff > 1_000.0 && frequency != f {
+                        continue;
+                    }
+                    let measured = svf_response(rate, mode, cutoff, frequency);
+                    assert!(
+                        (measured - expected).abs() < 0.02,
+                        "{rate:?}: {mode:?} at {cutoff} Hz, {frequency} Hz: {measured}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gate_key_filter_selects_the_band_that_opens_it() {
+        for rate in SampleRate::ALL {
+            for &(mode, key_hz, signal_hz, opens) in &[
+                (0.0, 1_000.0, 100.0, true),
+                (1.0, 1_000.0, 100.0, false),
+                (1.0, 1_000.0, 5_000.0, true),
+                (2.0, 200.0, 5_000.0, false),
+                (2.0, 200.0, 50.0, true),
+                (3.0, 1_000.0, 1_000.0, true),
+                (3.0, 1_000.0, 100.0, false),
+                (3.0, 1_000.0, 10_000.0, false),
+            ] {
+                let mut gate = Gate::new(&config(rate, Width::Mono));
+                set(
+                    &mut gate,
+                    &[
+                        (1, -30.0),
+                        (2, 40.0),
+                        (4, 0.0),
+                        (6, 0.0),
+                        (7, mode),
+                        (8, key_hz),
+                    ],
+                );
+                let output = sine(&mut gate, rate, signal_hz, 0.1, rate.hz() as usize / 2);
+                let peak = output.iter().fold(0.0_f32, |peak, x| peak.max(x.abs()));
+                let reduction = gain_to_db(0.1 / peak);
+                let expected = if opens { 0.0 } else { 40.0 };
+                assert!(
+                    (reduction - expected).abs() < 0.2,
+                    "{rate:?}: mode {mode}, {signal_hz} Hz: {reduction} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn key_filters_stay_finite_on_loud_noise_at_the_limits() {
+        for rate in SampleRate::ALL {
+            for &(mode, frequency) in &[(1.0, 20.0), (2.0, 20_000.0), (3.0, 20.0), (3.0, 20_000.0)]
+            {
+                let mut gate = Gate::new(&config(rate, Width::Mono));
+                set(&mut gate, &[(7, mode), (8, frequency)]);
+                let mut seed = 0x1234_5678_u32;
+                let mut block = [0.0; MAX_BLOCK_FRAMES];
+                for _ in 0..(3 * rate.hz() as usize / MAX_BLOCK_FRAMES) {
+                    for sample in &mut block {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        *sample = 8.0 * (seed as f32 / u32::MAX as f32 - 0.5);
+                    }
+                    gate.process(&mut [&mut block]);
+                    assert!(block.iter().all(|x| x.is_finite()));
+                    assert!(gate.key.state.iter().flatten().all(|x| x.is_finite()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dual_expander_has_two_slopes_and_a_range() {
+        for rate in SampleRate::ALL {
+            for &(upper, lower, range, level, expected) in &[
+                (-30.0, -50.0, 80.0, -20.0, 0.0),
+                (-30.0, -50.0, 80.0, -30.0, 0.0),
+                (-30.0, -50.0, 80.0, -40.0, 10.0),
+                (-30.0, -50.0, 80.0, -50.0, 20.0),
+                (-30.0, -50.0, 80.0, -60.0, 50.0),
+                (-30.0, -50.0, 40.0, -60.0, 40.0),
+                // A lower threshold above the upper one acts at the upper one.
+                (-40.0, -30.0, 80.0, -45.0, 15.0),
+            ] {
+                let mut kernel = DualExpander::new(&config(rate, Width::Mono));
+                set(
+                    &mut kernel,
+                    &[
+                        (1, upper),
+                        (2, 2.0),
+                        (3, lower),
+                        (4, 4.0),
+                        (5, range),
+                        (6, 1.0),
+                        (7, 0.0),
+                        (8, 10.0),
+                    ],
+                );
+                let input = db_to_gain(level);
+                let output = constant(&mut kernel, input, rate.hz() as usize / 5);
+                let measured = gain_to_db(input / output);
+                assert!(
+                    (measured - expected).abs() < 0.02,
+                    "{rate:?}: {upper}/{lower}, range {range}, level {level}: {measured}"
+                );
+                assert!((kernel.gain_reduction_db() - expected).abs() < 0.02);
+            }
+        }
+    }
+
+    #[test]
+    fn dual_expander_time_constants_and_exact_hold() {
+        for rate in SampleRate::ALL {
+            let frames_per_ms = rate.hz() as f32 / 1_000.0;
+            let limit = rate.hz() as usize;
+            let e = (-1.0_f32).exp();
+            let mut kernel = DualExpander::new(&config(rate, Width::Mono));
+            set(
+                &mut kernel,
+                &[
+                    (1, -30.0),
+                    (3, -50.0),
+                    (5, 20.0),
+                    (6, 2.0),
+                    (7, 0.0),
+                    (8, 100.0),
+                ],
+            );
+            let elapsed = measure_step(&mut kernel, db_to_gain(-20.0), 20.0 * e, false, limit);
+            near_time(elapsed, 2.0 * frames_per_ms);
+            constant(&mut kernel, db_to_gain(-20.0), limit);
+            let elapsed = measure_step(
+                &mut kernel,
+                db_to_gain(-80.0),
+                20.0 * (1.0 - e),
+                true,
+                limit,
+            );
+            near_time(elapsed, 100.0 * frames_per_ms);
+
+            set(&mut kernel, &[(6, 0.05), (7, 5.0), (8, 5.0)]);
+            constant(&mut kernel, db_to_gain(-20.0), limit / 10);
+            constant(&mut kernel, db_to_gain(-80.0), rate.hz() as usize / 200);
+            assert!(kernel.open);
+            assert_eq!(kernel.hold_remaining, 0);
+            assert!(kernel.gain_reduction_db() < 1e-4);
+            assert!(frame(&mut kernel, db_to_gain(-80.0)) > 0.0);
+            assert!(!kernel.open);
+        }
+    }
+
+    #[test]
+    fn dual_expander_key_filters_ignore_out_of_band_spill() {
+        for rate in SampleRate::ALL {
+            for &(changes, signal_hz, expected) in &[
+                (&[][..], 100.0, 0.0),
+                (&[(9, 1.0), (10, 1_000.0)][..], 100.0, 40.0),
+                (&[(9, 1.0), (10, 1_000.0)][..], 5_000.0, 0.0),
+                (&[(11, 1.0), (12, 1_000.0)][..], 10_000.0, 40.0),
+                (&[(11, 1.0), (12, 1_000.0)][..], 100.0, 0.0),
+            ] {
+                let mut kernel = DualExpander::new(&config(rate, Width::Mono));
+                let mut values = vec![(1, -30.0), (3, -40.0), (4, 10.0), (5, 40.0), (7, 0.0)];
+                values.extend_from_slice(changes);
+                set(&mut kernel, &values);
+                let output = sine(&mut kernel, rate, signal_hz, 0.1, rate.hz() as usize / 2);
+                let peak = output.iter().fold(0.0_f32, |peak, x| peak.max(x.abs()));
+                let reduction = gain_to_db(0.1 / peak);
+                assert!(
+                    (reduction - expected).abs() < 0.2,
+                    "{rate:?}: {changes:?}, {signal_hz} Hz: {reduction} dB"
+                );
+            }
         }
     }
 

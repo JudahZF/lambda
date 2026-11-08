@@ -1,18 +1,21 @@
 //! The eight-line feedback delay network reverb. See `spec/dsp/reverb.md`.
+//!
+//! The delay rings, all-pass diffusers and FDN core are shared with the
+//! gated reverb (`gated_reverb.rs`).
 
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit, Width,
     flush_subnormal,
 };
 
-const LINES: usize = 8;
-const DIFFUSERS: usize = 3;
+pub(crate) const LINES: usize = 8;
+pub(crate) const DIFFUSERS: usize = 3;
+pub(crate) const RIGHT_DIFFUSION_SCALE: f64 = 1.113;
 const COEFFICIENT_INTERVAL: u8 = 32;
 const MAX_REFERENCE_ABSORPTION_POLE: f64 = 0.99;
 const INV_SQRT_8: f32 = std::f32::consts::FRAC_1_SQRT_2 * 0.5;
 const INPUT_GAIN: f32 = 0.5;
 const MODULATION_MS: f64 = 0.1;
-const RIGHT_DIFFUSION_SCALE: f64 = 1.113;
 const PHASE_SEEDS: [u32; LINES] = [
     0x243f_6a88,
     0x85a3_08d3,
@@ -26,16 +29,38 @@ const PHASE_SEEDS: [u32; LINES] = [
 const MODULATION_HZ: [f64; LINES] = [0.071, 0.083, 0.097, 0.113, 0.127, 0.139, 0.157, 0.173];
 const LEFT_OUTPUT_SIGNS: [f32; LINES] = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0];
 const RIGHT_OUTPUT_SIGNS: [f32; LINES] = [1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0];
+const MODES: &[&str] = &["Room", "Hall", "Plate", "Classic", "Ambience"];
+/// Early reflection taps of the Ambience mode: base frames at 48 kHz.
+const EARLY_FRAMES: [f64; LINES] = [149.0, 251.0, 379.0, 509.0, 661.0, 829.0, 1013.0, 1231.0];
+const EARLY_LEFT_GAINS: [f32; LINES] = [0.17, -0.145, 0.125, -0.105, 0.09, -0.075, 0.065, -0.055];
+const EARLY_RIGHT_GAINS: [f32; LINES] = [0.17, 0.145, -0.125, -0.105, 0.09, 0.075, -0.065, -0.055];
+/// The FDN output gain of the Ambience mode. Early reflections carry most
+/// of its energy.
+const AMBIENCE_LATE_GAIN: f32 = 0.35;
 
-#[derive(Clone, Copy, Debug)]
-enum Mode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
     Room,
     Hall,
     Plate,
+    Classic,
+    Ambience,
 }
 
 impl Mode {
-    fn line_frames(self) -> [f64; LINES] {
+    fn from_param(value: f32) -> Option<Self> {
+        match value {
+            0.0 => Some(Self::Room),
+            1.0 => Some(Self::Hall),
+            2.0 => Some(Self::Plate),
+            3.0 => Some(Self::Classic),
+            4.0 => Some(Self::Ambience),
+            _ => None,
+        }
+    }
+
+    /// The FDN line delays: base frames at 48 kHz.
+    pub(crate) fn line_frames(self) -> [f64; LINES] {
         match self {
             Self::Room => [
                 1013.0, 1213.0, 1429.0, 1637.0, 1889.0, 2099.0, 2357.0, 2633.0,
@@ -44,31 +69,49 @@ impl Mode {
                 1789.0, 2081.0, 2543.0, 2957.0, 3449.0, 3821.0, 4297.0, 4871.0,
             ],
             Self::Plate => [541.0, 659.0, 859.0, 947.0, 1151.0, 1409.0, 1493.0, 1789.0],
+            Self::Classic => [
+                1327.0, 1607.0, 1949.0, 2243.0, 2617.0, 3019.0, 3407.0, 3881.0,
+            ],
+            Self::Ambience => [263.0, 317.0, 389.0, 461.0, 547.0, 643.0, 739.0, 857.0],
         }
     }
 
-    fn diffusion(self) -> ([f64; DIFFUSERS], f32) {
+    /// The diffuser delays (base frames at 48 kHz) and the all-pass gain.
+    pub(crate) fn diffusion(self) -> ([f64; DIFFUSERS], f32) {
         match self {
             Self::Room => ([61.0, 173.0, 337.0], 0.55),
             Self::Hall => ([149.0, 349.0, 557.0], 0.65),
             Self::Plate => ([31.0, 83.0, 149.0], 0.75),
+            Self::Classic => ([113.0, 263.0, 431.0], 0.72),
+            Self::Ambience => ([43.0, 101.0, 197.0], 0.5),
+        }
+    }
+
+    /// Scales the damping control. Classic is brighter: its damping has half
+    /// the effect.
+    fn damping_scale(self) -> f64 {
+        match self {
+            Self::Classic => 0.5,
+            _ => 1.0,
         }
     }
 }
 
+/// A ring of samples with linear-interpolated reads.
 #[derive(Debug)]
-struct DelayLine {
+pub(crate) struct DelayLine {
     samples: Box<[f32]>,
     next: usize,
 }
 
 impl DelayLine {
+    /// Allocates a ring for delays up to `max_delay` frames.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "maximum delay is positive and below 20000 frames"
+        reason = "maximum delay is positive and below 40000 frames"
     )]
-    fn new(max_delay: f64) -> Self {
+    pub(crate) fn new(max_delay: f64) -> Self {
         Self {
             samples: vec![0.0; max_delay.ceil() as usize + 2].into_boxed_slice(),
             next: 0,
@@ -80,13 +123,13 @@ impl DelayLine {
         clippy::cast_sign_loss,
         reason = "delay is nonnegative and inside the allocated ring"
     )]
-    fn tap(&self, delay: f64) -> f32 {
+    fn tap_from(&self, newest: usize, delay: f64) -> f32 {
         let whole = delay.floor() as usize;
         let fraction = (delay - delay.floor()) as f32;
-        let newer = if self.next >= whole {
-            self.next - whole
+        let newer = if newest >= whole {
+            newest - whole
         } else {
-            self.samples.len() + self.next - whole
+            self.samples.len() + newest - whole
         };
         let older = if newer == 0 {
             self.samples.len() - 1
@@ -96,7 +139,22 @@ impl DelayLine {
         self.samples[newer] + fraction * (self.samples[older] - self.samples[newer])
     }
 
-    fn push(&mut self, input: f32) {
+    /// Reads `delay` frames before the slot that the next push writes.
+    pub(crate) fn tap(&self, delay: f64) -> f32 {
+        self.tap_from(self.next, delay)
+    }
+
+    /// Reads `delay` frames before the last written slot.
+    fn tap_written(&self, delay: f64) -> f32 {
+        let last = if self.next == 0 {
+            self.samples.len() - 1
+        } else {
+            self.next - 1
+        };
+        self.tap_from(last, delay)
+    }
+
+    pub(crate) fn push(&mut self, input: f32) {
         self.samples[self.next] = flush_subnormal(input);
         self.next += 1;
         if self.next == self.samples.len() {
@@ -104,7 +162,9 @@ impl DelayLine {
         }
     }
 
-    fn predelay(&mut self, input: f32, delay: f64) -> f32 {
+    /// Writes `input`, then reads `delay` frames back. A zero delay returns
+    /// `input`.
+    pub(crate) fn predelay(&mut self, input: f32, delay: f64) -> f32 {
         // Store first: a zero predelay must return this frame, not old ring data.
         self.samples[self.next] = flush_subnormal(input);
         let output = self.tap(delay);
@@ -115,19 +175,20 @@ impl DelayLine {
         flush_subnormal(output)
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.samples.fill(0.0);
         self.next = 0;
     }
 }
 
+/// A Schroeder all-pass diffuser with an interpolated delay.
 #[derive(Debug)]
-struct AllPass {
-    delay: DelayLine,
+pub(crate) struct AllPass {
+    pub(crate) delay: DelayLine,
 }
 
 impl AllPass {
-    fn process(&mut self, input: f32, frames: f64, gain: f32) -> f32 {
+    pub(crate) fn process(&mut self, input: f32, frames: f64, gain: f32) -> f32 {
         let delayed = self.delay.tap(frames);
         let output = flush_subnormal(delayed - gain * input);
         self.delay.push(input + gain * output);
@@ -135,7 +196,89 @@ impl AllPass {
     }
 }
 
-/// A room, hall or plate reverb for mono and stereo return buses.
+/// The eight-line FDN: delay lines, absorption filters, the Hadamard
+/// feedback matrix and the stereo injection and output vectors.
+#[derive(Debug)]
+pub(crate) struct Fdn {
+    lines: [DelayLine; LINES],
+    absorption_state: [f32; LINES],
+    absorption_gain: [f32; LINES],
+    absorption_pole: [f32; LINES],
+}
+
+impl Fdn {
+    /// Allocates line `i` for delays up to `max_frames[i]`.
+    pub(crate) fn new(max_frames: [f64; LINES]) -> Self {
+        Self {
+            lines: max_frames.map(DelayLine::new),
+            absorption_state: [0.0; LINES],
+            absorption_gain: [0.0; LINES],
+            absorption_pole: [0.0; LINES],
+        }
+    }
+
+    /// Designs the absorption filters at the 48 kHz reference rate.
+    /// `high_decay_ratio` is the Nyquist RT60 over the DC RT60.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "stable filter coefficients are in the f32 range"
+    )]
+    pub(crate) fn design(
+        &mut self,
+        base_frames: [f64; LINES],
+        size: f64,
+        rt60_seconds: f64,
+        high_decay_ratio: f64,
+        rate: f64,
+    ) {
+        for (i, base_frames) in base_frames.into_iter().enumerate() {
+            let delay_seconds = base_frames * size / 48_000.0;
+            let gain = (-3.0 * std::f64::consts::LN_10 * delay_seconds / rt60_seconds).exp();
+            let high_gain = (-3.0 * std::f64::consts::LN_10 * delay_seconds
+                / (rt60_seconds * high_decay_ratio))
+                .exp();
+            self.absorption_gain[i] = gain as f32;
+            // Limit the 48 kHz pole, then preserve its time constant at this rate.
+            let reference_pole =
+                ((gain - high_gain) / (gain + high_gain)).min(MAX_REFERENCE_ABSORPTION_POLE);
+            self.absorption_pole[i] = reference_pole.powf(48_000.0 / rate) as f32;
+        }
+    }
+
+    /// Runs one frame: reads every line at `frames`, then writes feedback
+    /// plus the injected input. Returns the left and right wet outputs.
+    pub(crate) fn step(&mut self, frames: &[f64; LINES], input: [f32; 2]) -> [f32; 2] {
+        let mut taps = [0.0; LINES];
+        let mut feedback = [0.0; LINES];
+        for i in 0..LINES {
+            taps[i] = flush_subnormal(self.lines[i].tap(frames[i]));
+            let pole = self.absorption_pole[i];
+            self.absorption_state[i] =
+                flush_subnormal((1.0 - pole) * taps[i] + pole * self.absorption_state[i]);
+            feedback[i] = flush_subnormal(self.absorption_gain[i] * self.absorption_state[i]);
+        }
+        hadamard(&mut feedback);
+        let mut wet = [0.0; 2];
+        for i in 0..LINES {
+            let right_sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let injection = (INPUT_GAIN * INV_SQRT_8) * (input[0] + right_sign * input[1]);
+            self.lines[i].push(feedback[i] + injection);
+            wet[0] += LEFT_OUTPUT_SIGNS[i] * taps[i];
+            wet[1] += RIGHT_OUTPUT_SIGNS[i] * taps[i];
+        }
+        [wet[0] * INV_SQRT_8, wet[1] * INV_SQRT_8]
+    }
+
+    pub(crate) fn reset(&mut self) {
+        for line in &mut self.lines {
+            line.reset();
+        }
+        self.absorption_state.fill(0.0);
+    }
+}
+
+/// A room, hall, plate, classic or ambience reverb for mono and stereo
+/// return buses.
 #[derive(Debug)]
 pub struct Reverb {
     rate: f64,
@@ -149,37 +292,25 @@ pub struct Reverb {
     mix_percent: Smoother,
     predelays: [DelayLine; 2],
     diffusers: [[AllPass; DIFFUSERS]; 2],
-    lines: [DelayLine; LINES],
-    absorption_state: [f32; LINES],
-    absorption_gain: [f32; LINES],
-    absorption_pole: [f32; LINES],
+    fdn: Fdn,
     phases: [u32; LINES],
     phase_steps: [u32; LINES],
     coefficient_clock: u8,
 }
 
 impl Reverb {
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "stable filter coefficients are in the f32 range"
-    )]
     fn update_absorption(&mut self) {
         let size = f64::from(self.size_percent.value()) * 0.01;
         let rt60_seconds = f64::from(self.decay_ms.value()) * 0.001;
         let damping = f64::from(self.damping_percent.value()) * 0.01;
-        let high_decay_ratio = 1.0 - 0.9 * damping;
-        for (i, base_frames) in self.mode.line_frames().into_iter().enumerate() {
-            let delay_seconds = base_frames * size / 48_000.0;
-            let gain = (-3.0 * std::f64::consts::LN_10 * delay_seconds / rt60_seconds).exp();
-            let high_gain = (-3.0 * std::f64::consts::LN_10 * delay_seconds
-                / (rt60_seconds * high_decay_ratio))
-                .exp();
-            self.absorption_gain[i] = gain as f32;
-            // Limit the 48 kHz pole, then preserve its time constant at this rate.
-            let reference_pole =
-                ((gain - high_gain) / (gain + high_gain)).min(MAX_REFERENCE_ABSORPTION_POLE);
-            self.absorption_pole[i] = reference_pole.powf(48_000.0 / self.rate) as f32;
-        }
+        let high_decay_ratio = 1.0 - 0.9 * damping * self.mode.damping_scale();
+        self.fdn.design(
+            self.mode.line_frames(),
+            size,
+            rt60_seconds,
+            high_decay_ratio,
+            self.rate,
+        );
     }
 
     fn frame(&mut self, input: [f32; 2]) -> [f32; 2] {
@@ -200,6 +331,7 @@ impl Reverb {
         let rate_scale = self.rate / 48_000.0;
         let (diffusion_frames, diffusion_gain) = self.mode.diffusion();
         let mut diffused = [0.0; 2];
+        let mut early = [0.0; 2];
         for channel in 0..self.width.channels() {
             let mut sample = self.predelays[channel].predelay(input[channel], predelay);
             let channel_scale = if channel == 0 {
@@ -207,6 +339,17 @@ impl Reverb {
             } else {
                 RIGHT_DIFFUSION_SCALE
             };
+            if self.mode == Mode::Ambience {
+                let gains = if channel == 0 {
+                    EARLY_LEFT_GAINS
+                } else {
+                    EARLY_RIGHT_GAINS
+                };
+                for (base_frames, gain) in EARLY_FRAMES.into_iter().zip(gains) {
+                    let frames = predelay + base_frames * rate_scale * size * channel_scale;
+                    early[channel] += gain * self.predelays[channel].tap_written(frames);
+                }
+            }
             for (diffuser, base_frames) in self.diffusers[channel].iter_mut().zip(diffusion_frames)
             {
                 sample = diffuser.process(
@@ -218,8 +361,7 @@ impl Reverb {
             diffused[channel] = sample;
         }
 
-        let mut taps = [0.0; LINES];
-        let mut feedback = [0.0; LINES];
+        let mut frames = [0.0; LINES];
         for (i, base_frames) in self.mode.line_frames().into_iter().enumerate() {
             let phase = f64::from(self.phases[i]) / 4_294_967_296.0;
             let triangle = if phase < 0.5 {
@@ -227,26 +369,16 @@ impl Reverb {
             } else {
                 3.0 - 4.0 * phase
             };
-            let frames =
+            frames[i] =
                 base_frames * rate_scale * size + MODULATION_MS * self.rate * 0.001 * triangle;
-            taps[i] = flush_subnormal(self.lines[i].tap(frames));
-            let pole = self.absorption_pole[i];
-            self.absorption_state[i] =
-                flush_subnormal((1.0 - pole) * taps[i] + pole * self.absorption_state[i]);
-            feedback[i] = flush_subnormal(self.absorption_gain[i] * self.absorption_state[i]);
             self.phases[i] = self.phases[i].wrapping_add(self.phase_steps[i]);
         }
-        hadamard(&mut feedback);
-        let mut wet = [0.0; 2];
-        for i in 0..LINES {
-            let right_sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-            let injection = (INPUT_GAIN * INV_SQRT_8) * (diffused[0] + right_sign * diffused[1]);
-            self.lines[i].push(feedback[i] + injection);
-            wet[0] += LEFT_OUTPUT_SIGNS[i] * taps[i];
-            wet[1] += RIGHT_OUTPUT_SIGNS[i] * taps[i];
+        let mut wet = self.fdn.step(&frames, diffused);
+        if self.mode == Mode::Ambience {
+            for channel in 0..2 {
+                wet[channel] = flush_subnormal(AMBIENCE_LATE_GAIN * wet[channel] + early[channel]);
+            }
         }
-        wet[0] *= INV_SQRT_8;
-        wet[1] *= INV_SQRT_8;
         if self.width == Width::Stereo {
             let mid = 0.5 * (wet[0] + wet[1]);
             let stereo_side = 0.5 * (wet[0] - wet[1]) * width;
@@ -259,6 +391,7 @@ impl Reverb {
     }
 }
 
+/// The normalized eight-point Hadamard transform, in place.
 fn hadamard(values: &mut [f32; LINES]) {
     for stride in [1, 2, 4] {
         for start in (0..LINES).step_by(stride * 2) {
@@ -277,7 +410,7 @@ fn hadamard(values: &mut [f32; LINES]) {
 
 impl Kernel for Reverb {
     const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::choice(1, "mode", "Mode", &["Room", "Hall", "Plate"], 1),
+        ParamDesc::choice(1, "mode", "Mode", MODES, 1),
         ParamDesc::linear(2, "predelay_ms", "Pre-delay", Unit::Ms, 0.0, 200.0, 20.0),
         ParamDesc::log(3, "decay_ms", "Decay", Unit::Ms, 200.0, 10_000.0, 1_800.0),
         ParamDesc::linear(5, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
@@ -316,6 +449,8 @@ impl Kernel for Reverb {
         let rate = f64::from(config.rate().hz());
         let rate_scale = rate / 48_000.0;
         let smoother = |value| Smoother::new(value, config.rate(), PARAM_RAMP_MS);
+        // Hall has the longest lines and diffusers of every mode.
+        let max_early = EARLY_FRAMES[LINES - 1] * rate_scale * 2.0 * RIGHT_DIFFUSION_SCALE;
         let mut reverb = Self {
             rate,
             width: config.width(),
@@ -326,7 +461,7 @@ impl Kernel for Reverb {
             size_percent: smoother(100.0),
             width_percent: smoother(100.0),
             mix_percent: smoother(100.0),
-            predelays: std::array::from_fn(|_| DelayLine::new(0.2 * rate)),
+            predelays: std::array::from_fn(|_| DelayLine::new(0.2 * rate + max_early)),
             diffusers: std::array::from_fn(|_| {
                 std::array::from_fn(|stage| AllPass {
                     delay: DelayLine::new(
@@ -334,14 +469,11 @@ impl Kernel for Reverb {
                     ),
                 })
             }),
-            lines: std::array::from_fn(|i| {
-                DelayLine::new(
-                    Mode::Hall.line_frames()[i] * rate_scale * 2.0 + MODULATION_MS * rate * 0.001,
-                )
-            }),
-            absorption_state: [0.0; LINES],
-            absorption_gain: [0.0; LINES],
-            absorption_pole: [0.0; LINES],
+            fdn: Fdn::new(
+                Mode::Hall
+                    .line_frames()
+                    .map(|base| base * rate_scale * 2.0 + MODULATION_MS * rate * 0.001),
+            ),
             phases: PHASE_SEEDS,
             phase_steps: std::array::from_fn(|i| {
                 (MODULATION_HZ[i] * 4_294_967_296.0 / rate).round() as u32
@@ -355,12 +487,10 @@ impl Kernel for Reverb {
     fn set_param(&mut self, id: ParamId, value: f32) {
         match id.0 {
             1 => {
-                self.mode = match value {
-                    0.0 => Mode::Room,
-                    1.0 => Mode::Hall,
-                    2.0 => Mode::Plate,
-                    _ => return,
+                let Some(mode) = Mode::from_param(value) else {
+                    return;
                 };
+                self.mode = mode;
                 // Apply the new mode's absorption on the next frame.
                 self.coefficient_clock = 0;
             }
@@ -401,10 +531,7 @@ impl Kernel for Reverb {
                 diffuser.delay.reset();
             }
         }
-        for line in &mut self.lines {
-            line.reset();
-        }
-        self.absorption_state.fill(0.0);
+        self.fdn.reset();
         self.phases = PHASE_SEEDS;
         self.coefficient_clock = 0;
         for smoother in [
@@ -492,16 +619,20 @@ mod tests {
     #[test]
     fn reverb_rt60_matches_two_decay_settings() {
         for rate in SampleRate::ALL {
-            for decay_ms in [800.0, 2_400.0] {
-                let mut reverb = configured(rate, Width::Mono, &[(3, decay_ms), (8, 0.0)]);
+            // Hall and Classic. Ambience's early reflections bend the energy curve.
+            for (mode, decay_ms) in [(1.0, 800.0), (1.0, 2_400.0), (3.0, 800.0), (3.0, 2_400.0)] {
+                let mut reverb =
+                    configured(rate, Width::Mono, &[(1, mode), (3, decay_ms), (8, 0.0)]);
                 let mut audio = impulse(rate, 10, Width::Mono);
                 render(&mut reverb, &mut audio, 1024);
                 let measured = measured_rt60(&audio[0], rate);
                 let target = f64::from(decay_ms) * 0.001;
-                println!("RT60 {rate:?}, target={target:.3} s, measured={measured:.3} s");
+                println!(
+                    "RT60 {rate:?}, mode={mode}, target={target:.3} s, measured={measured:.3} s"
+                );
                 assert!(
                     (measured / target - 1.0).abs() <= 0.15,
-                    "rate={rate:?}, target={target}, measured={measured}"
+                    "rate={rate:?}, mode={mode}, target={target}, measured={measured}"
                 );
             }
         }
@@ -510,7 +641,7 @@ mod tests {
     #[test]
     fn reverb_absorption_matches_dc_and_reference_nyquist_decay() {
         for rate in SampleRate::ALL {
-            for mode in [0.0, 1.0, 2.0] {
+            for mode in [0.0, 1.0, 2.0, 3.0, 4.0] {
                 for size in [50.0, 200.0] {
                     for decay_ms in [200.0, 10_000.0] {
                         for damping in [0.0, 50.0, 100.0] {
@@ -523,9 +654,9 @@ mod tests {
                                 let delay_seconds = reverb.mode.line_frames()[i]
                                     * (f64::from(size) * 0.01)
                                     / 48_000.0;
-                                let gain = f64::from(reverb.absorption_gain[i]);
+                                let gain = f64::from(reverb.fdn.absorption_gain[i]);
                                 // Undo rate matching before checking the 24 kHz reference gain.
-                                let reference_pole = f64::from(reverb.absorption_pole[i])
+                                let reference_pole = f64::from(reverb.fdn.absorption_pole[i])
                                     .powf(f64::from(rate.hz()) / 48_000.0);
                                 let reference_nyquist_gain =
                                     gain * (1.0 - reference_pole) / (1.0 + reference_pole);
@@ -534,8 +665,11 @@ mod tests {
                                 let high_rt60 = -3.0 * std::f64::consts::LN_10 * delay_seconds
                                     / reference_nyquist_gain.ln();
                                 let target = f64::from(decay_ms) * 0.001;
-                                let requested_high =
-                                    target * (1.0 - 0.9 * (f64::from(damping) * 0.01));
+                                let requested_high = target
+                                    * (1.0
+                                        - 0.9
+                                            * (f64::from(damping) * 0.01)
+                                            * reverb.mode.damping_scale());
                                 let reference_nyquist_floor = gain
                                     * (1.0 - MAX_REFERENCE_ABSORPTION_POLE)
                                     / (1.0 + MAX_REFERENCE_ABSORPTION_POLE);
@@ -571,10 +705,26 @@ mod tests {
             assert_eq!(line.tap(delay).to_bits(), fraction.to_bits());
         }
 
+        // Every mode fits the Hall allocation.
+        for mode in [Mode::Room, Mode::Plate, Mode::Classic, Mode::Ambience] {
+            let (diffusers, _) = mode.diffusion();
+            assert!(
+                mode.line_frames()
+                    .iter()
+                    .zip(Mode::Hall.line_frames())
+                    .all(|(a, b)| *a <= b)
+            );
+            assert!(
+                diffusers
+                    .iter()
+                    .zip(Mode::Hall.diffusion().0)
+                    .all(|(a, b)| *a <= b)
+            );
+        }
         for rate in SampleRate::ALL {
             let mut reverb = configured(rate, Width::Stereo, &[(2, 200.0), (6, 200.0)]);
             let hz = f64::from(rate.hz());
-            for (line, base) in reverb.lines.iter_mut().zip(Mode::Hall.line_frames()) {
+            for (line, base) in reverb.fdn.lines.iter_mut().zip(Mode::Hall.line_frames()) {
                 check_tap(line, base * hz / 48_000.0 * 2.0 + 0.0001 * hz);
             }
             for channel in &mut reverb.diffusers {
@@ -583,8 +733,9 @@ mod tests {
                 }
             }
             let max_predelay = 0.2 * hz;
+            let max_early = EARLY_FRAMES[LINES - 1] * hz / 48_000.0 * 2.0 * 1.113;
             for predelay in &mut reverb.predelays {
-                check_tap(predelay, max_predelay);
+                check_tap(predelay, max_predelay + max_early);
                 predelay.reset();
                 assert_eq!(predelay.predelay(1.0, max_predelay).to_bits(), 0);
                 for _ in 1..max_predelay as usize {
@@ -598,6 +749,8 @@ mod tests {
             // Exercise process at the maximum delays, including the modulation peak.
             reverb.reset();
             reverb.phases.fill(0x8000_0000);
+            reverb.process(&mut [&mut [1.0], &mut [1.0]]);
+            reverb.set_param(ParamId(1), 4.0);
             reverb.process(&mut [&mut [1.0], &mut [1.0]]);
         }
     }
@@ -615,25 +768,31 @@ mod tests {
             render(&mut reverb, &mut warmup, 1024);
             render(&mut control, &mut control_audio, 1024);
             assert_ne!(reverb.coefficient_clock, 0);
-            assert!(reverb.absorption_state.iter().any(|&state| state != 0.0));
+            assert!(
+                reverb
+                    .fdn
+                    .absorption_state
+                    .iter()
+                    .any(|&state| state != 0.0)
+            );
 
             reverb.set_param(ParamId(1), 0.0);
             assert!(matches!(reverb.mode, Mode::Room));
             assert_eq!(reverb.phases, control.phases);
             assert_eq!(
-                reverb.absorption_state.map(f32::to_bits),
-                control.absorption_state.map(f32::to_bits)
+                reverb.fdn.absorption_state.map(f32::to_bits),
+                control.fdn.absorption_state.map(f32::to_bits)
             );
             let rings = reverb
                 .predelays
                 .iter()
                 .chain(reverb.diffusers.iter().flatten().map(|stage| &stage.delay))
-                .chain(&reverb.lines);
+                .chain(&reverb.fdn.lines);
             let control_rings = control
                 .predelays
                 .iter()
                 .chain(control.diffusers.iter().flatten().map(|stage| &stage.delay))
-                .chain(&control.lines);
+                .chain(&control.fdn.lines);
             for (ring, control_ring) in rings.zip(control_rings) {
                 assert_eq!(ring.next, control_ring.next);
                 assert_eq!(ring.samples, control_ring.samples);
@@ -645,12 +804,12 @@ mod tests {
             control.process(&mut [&mut [0.0], &mut [0.0]]);
             let fresh_room = configured(rate, Width::Stereo, &[(1, 0.0)]);
             assert_eq!(
-                reverb.absorption_gain.map(f32::to_bits),
-                fresh_room.absorption_gain.map(f32::to_bits)
+                reverb.fdn.absorption_gain.map(f32::to_bits),
+                fresh_room.fdn.absorption_gain.map(f32::to_bits)
             );
             assert_eq!(
-                reverb.absorption_pole.map(f32::to_bits),
-                fresh_room.absorption_pole.map(f32::to_bits)
+                reverb.fdn.absorption_pole.map(f32::to_bits),
+                fresh_room.fdn.absorption_pole.map(f32::to_bits)
             );
 
             reverb.set_param(ParamId(1), 1.5);
@@ -673,7 +832,7 @@ mod tests {
     #[test]
     fn reverb_maximum_decay_is_finite_and_bounded_for_twenty_seconds() {
         for rate in SampleRate::ALL {
-            for mode in [0.0, 1.0, 2.0] {
+            for mode in [0.0, 1.0, 2.0, 3.0, 4.0] {
                 let mut reverb = configured(
                     rate,
                     Width::Stereo,
@@ -705,7 +864,7 @@ mod tests {
     #[test]
     fn reverb_stereo_tail_is_decorrelated_and_width_zero_is_mono() {
         for rate in SampleRate::ALL {
-            for mode in [0.0, 1.0, 2.0] {
+            for mode in [0.0, 1.0, 2.0, 3.0, 4.0] {
                 let mut reverb = configured(rate, Width::Stereo, &[(1, mode)]);
                 let mut audio = impulse(rate, 3, Width::Stereo);
                 render(&mut reverb, &mut audio, 128);
@@ -733,8 +892,12 @@ mod tests {
 
     #[test]
     fn reverb_is_deterministic_block_invariant_and_resettable() {
-        for rate in SampleRate::ALL {
-            for width in Width::ALL {
+        for (rate, width, mode) in SampleRate::ALL
+            .into_iter()
+            .flat_map(|rate| Width::ALL.map(|width| (rate, width)))
+            .flat_map(|(rate, width)| [1.0, 4.0].map(|mode| (rate, width, mode)))
+        {
+            {
                 let mut source = impulse(rate, 1, width);
                 let mut seed = 0x89ab_cdef;
                 for channel in &mut source {
@@ -742,8 +905,8 @@ mod tests {
                         *sample = noise(&mut seed);
                     }
                 }
-                let mut first = configured(rate, width, &[]);
-                let mut second = configured(rate, width, &[]);
+                let mut first = configured(rate, width, &[(1, mode)]);
+                let mut second = configured(rate, width, &[(1, mode)]);
                 let mut a = source.clone();
                 let mut b = source.clone();
                 // Compare moving parameters too. Updates start at the same frame.
@@ -762,11 +925,41 @@ mod tests {
                 render(&mut first, &mut a, 1);
                 render(&mut second, &mut b, 1024);
                 assert_eq!(a, b);
-                let mut fresh = configured(rate, width, &[(3, 2_700.0), (8, 75.0), (6, 120.0)]);
+                let mut fresh = configured(
+                    rate,
+                    width,
+                    &[(1, mode), (3, 2_700.0), (8, 75.0), (6, 120.0)],
+                );
                 let mut c = source;
                 render(&mut fresh, &mut c, 128);
                 assert_eq!(a, c);
             }
+        }
+    }
+
+    /// Ambience is a short space: most of its energy is in the early
+    /// reflections. Hall is not.
+    #[test]
+    fn ambience_energy_is_mostly_early() {
+        for rate in SampleRate::ALL {
+            let early_fraction = |mode: f32| {
+                let mut reverb = configured(rate, Width::Mono, &[(1, mode), (2, 0.0)]);
+                let mut audio = impulse(rate, 3, Width::Mono);
+                render(&mut reverb, &mut audio, 1024);
+                let energy = |samples: &[f32]| {
+                    samples
+                        .iter()
+                        .map(|&sample| f64::from(sample).powi(2))
+                        .sum::<f64>()
+                };
+                let early_end = 3 * rate.hz() as usize / 100;
+                energy(&audio[0][..early_end]) / energy(&audio[0])
+            };
+            let ambience = early_fraction(4.0);
+            let hall = early_fraction(1.0);
+            println!("Early energy {rate:?}: ambience={ambience:.3}, hall={hall:.3}");
+            assert!(ambience > 0.5, "{rate:?}, {ambience}");
+            assert!(hall < 0.1, "{rate:?}, {hall}");
         }
     }
 

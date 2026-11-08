@@ -369,7 +369,8 @@ Verified by tests on Linux (x86_64):
 - An FX kind that the engine does not run stays in the show as a
   placeholder: it keeps its settings and passes audio through unchanged.
   The UI shows it as "Not running". The PC engine runs every catalogue
-  FX kind; on Linux with the plug-in helpers, plug-ins run in racks;
+  FX kind: 25 native kinds that cover the Avantis library, DEEP models
+  included (`spec/dsp/README.md` lists them); on Linux with the plug-in helpers, plug-ins run in racks;
   elsewhere they are placeholders.
 - Plug-in racks in the engine, with an in-process fake worker: a rack
   plays at its declared latency (one block plus its reserve), a crash, a
