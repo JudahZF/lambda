@@ -17,7 +17,7 @@ const SAMPLE_BLOCKS: usize = 1_024;
 
 /// Measures every op at both widths, and a barrier at every pool size.
 /// Keeps the larger p99 of settled controls and moving controls, and for an
-/// FX the largest over its choice values, so parameter changes need no new
+/// FX its costliest choice setting found, so parameter changes need no new
 /// admission. Buffers are refilled outside the timed call.
 ///
 /// A source covers sends, bus inputs and cue sums. An I/O op covers patch
@@ -74,26 +74,14 @@ fn measure_table(
             let mut workload = FxWorkload {
                 fx,
                 width,
-                choice: 0.0,
+                choices: vec![0; kind.params().len()],
                 signal: signal(block),
                 audio: Audio::new(block),
             };
-            // A model or mode choice can change the cost, so measure every
-            // choice value and keep the largest.
-            let last_choice = kind
-                .params()
-                .iter()
-                .filter_map(|param| match param.kind {
-                    ParamKind::Choice(labels) => u16::try_from(labels.len().saturating_sub(1)).ok(),
-                    ParamKind::Continuous | ParamKind::Toggle => None,
-                })
-                .max()
-                .unwrap_or(0);
-            let cost = (0..=last_choice).fold(0, |cost, choice| {
-                workload.choice = f32::from(choice);
-                cost.max(measure(&mut workload, warmup, samples))
-            });
-            ops.insert(Op::Fx(kind, width), cost);
+            ops.insert(
+                Op::Fx(kind, width),
+                measure_fx(&mut workload, warmup, samples),
+            );
         }
     }
     ops.insert(
@@ -164,6 +152,31 @@ fn measure(workload: &mut impl Workload, warmup: usize, samples: usize) -> u64 {
     largest
 }
 
+/// A model, mode or stage choice can change the cost of an FX. This sweeps
+/// one choice parameter at a time and keeps its costliest value, so each
+/// later sweep runs on the costliest setting found so far. It returns the
+/// cost of that last setting, the largest it measured.
+fn measure_fx(workload: &mut FxWorkload, warmup: usize, samples: usize) -> u64 {
+    let mut largest = measure(workload, warmup, samples);
+    for (index, param) in workload.fx.kind().params().iter().enumerate() {
+        let ParamKind::Choice(labels) = param.kind else {
+            continue;
+        };
+        // Every choice starts at 0, and `largest` already holds that cost.
+        let mut costliest = 0;
+        for (value, _) in (0_u16..).zip(labels).skip(1) {
+            workload.choices[index] = value;
+            let cost = measure(workload, warmup, samples);
+            if cost > largest {
+                largest = cost;
+                costliest = value;
+            }
+        }
+        workload.choices[index] = costliest;
+    }
+    largest
+}
+
 fn elapsed_ns(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos())
         .unwrap_or(u64::MAX)
@@ -211,8 +224,9 @@ impl Audio {
 struct FxWorkload {
     fx: Fx,
     width: Width,
-    /// The value for every choice parameter, capped at its last label.
-    choice: f32,
+    /// The value of each choice parameter, by its place in the parameter
+    /// list. Other entries are not used.
+    choices: Vec<u16>,
     signal: Vec<f32>,
     audio: Audio,
 }
@@ -220,9 +234,9 @@ struct FxWorkload {
 impl Workload for FxWorkload {
     fn prepare(&mut self, index: usize, moving: bool) {
         self.audio.refill(&self.signal);
-        for param in self.fx.kind().params() {
+        for (param, &choice) in self.fx.kind().params().iter().zip(&self.choices) {
             let value = match param.kind {
-                ParamKind::Choice(_) => self.choice.min(param.max),
+                ParamKind::Choice(_) => f32::from(choice),
                 ParamKind::Continuous
                     if moving && index.is_multiple_of(2) && param.key != "mix_percent" =>
                 {
