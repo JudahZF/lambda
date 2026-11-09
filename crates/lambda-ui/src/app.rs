@@ -7,10 +7,10 @@
 
 use std::time::Duration;
 
-use egui::{Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
+use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     BusId, ChannelId, DirectTap, Edit, FxId, InsertSlot, IoChannel, MidiPattern, OutputSource,
-    ParamRef, ParamSet, ParamValue, SceneId, ShowId, SourceSide, StreamId, StripRef,
+    ParamRef, ParamSet, ParamValue, SceneId, SendParam, ShowId, SourceSide, StreamId, StripRef,
 };
 use lambda_protocol::{ClientToken, EngineKind, PluginRequest, Request, RequestId, ShowRequest};
 
@@ -25,9 +25,12 @@ use crate::screens::network::NetworkView;
 use crate::screens::plugin::PluginView;
 use crate::screens::scenes::ScenesView;
 use crate::screens::setup::SetupView;
+use crate::screens::strip::{adding_send, rail_colour};
 use crate::session::Session;
-use crate::theme::widgets::{galley, paint_text, pill, tabs, text};
-use crate::theme::{self, BANNER, HAIRLINE, NAME_BAR, Role, TOP_BAR, Token, space};
+use crate::theme::widgets::{galley, paint_text, pill, tabs, text, toggle};
+use crate::theme::{
+    self, BANNER, CONTROL, DOT, HAIRLINE, NAME_BAR, Role, TOP_BAR, Token, radius, space,
+};
 
 /// A screen of the app. The head shows one tab per screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +94,8 @@ pub enum Overlay {
     PluginBrowser(InsertSlot),
     /// The bus picker for a new send from a strip.
     AddSend(StripRef),
+    /// The strip picker for a new send to a bus.
+    AddSource(BusId),
     /// Confirms the removal of a strip.
     RemoveStrip(StripRef),
     /// The backend inputs for one source of a channel.
@@ -185,6 +190,25 @@ pub struct View {
     /// Layer edit mode: a click on a column picks its strip, and the rail
     /// offers New and the layer's settings.
     pub layer_edit: bool,
+    /// The active mix: a bus whose sends the strip faders set, or a channel
+    /// whose sends the bus faders set. `None`: each fader is its strip's.
+    pub mix: Option<StripRef>,
+    /// The send that a fader move adds in mix mode, until the show holds it.
+    pub send_draft: Option<SendDraft>,
+}
+
+/// A send that a fader move adds in mix mode. It lives from the first move
+/// until the show holds the send, and keeps the level of the latest move, so
+/// the level that the operator dragged to is not lost while the engine
+/// admits the send. While it lives, no other move adds the same send.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SendDraft {
+    /// The sending strip.
+    pub from: StripRef,
+    /// The bus.
+    pub to: BusId,
+    /// The level of the latest move, dB.
+    pub level_db: f32,
 }
 
 impl Default for View {
@@ -205,6 +229,8 @@ impl Default for View {
             plugins: PluginView::default(),
             layer: 0,
             layer_edit: false,
+            mix: None,
+            send_draft: None,
         }
     }
 }
@@ -216,6 +242,17 @@ impl View {
             self.selected = Some(strip);
             self.insert = None;
             self.rename = None;
+        }
+    }
+
+    /// Makes `strip` the active mix and shows the mixer, where the mix
+    /// works; or ends the mix when `strip` is the active mix.
+    pub fn toggle_mix(&mut self, strip: StripRef) {
+        if self.mix == Some(strip) {
+            self.mix = None;
+        } else {
+            self.mix = Some(strip);
+            self.screen = Screen::Mixer;
         }
     }
 }
@@ -399,6 +436,8 @@ impl LambdaApp {
         self.view.overlay = None;
         self.view.rename = None;
         self.view.armed = None;
+        self.view.mix = None;
+        self.view.send_draft = None;
         self.view.scenes = ScenesView::default();
         self.view.receive_delay = None;
         self.view.setup.forget_engine();
@@ -462,14 +501,18 @@ impl LambdaApp {
         let failure = self.session.link_failure();
         let midi = self.session.take_midi();
         let engine_notices = self.report_notices(link, now);
-        // While the pairing modal shows, Esc is for it alone.
+        // While the pairing modal shows, Esc is for it alone. Else it
+        // closes the overlay, disarms, ends the mix, or dismisses the
+        // notice: the first that applies.
         if host.pairing.is_none()
             && ui.input(|input| input.key_pressed(egui::Key::Escape))
             && self.view.overlay.take().is_none()
             && self.view.armed.take().is_none()
+            && self.view.mix.take().is_none()
         {
             self.session.dismiss_notice();
         }
+        let pointer_down = ui.input(|input| input.pointer.any_down());
         let mut dismiss = false;
         let mut cx = Cx {
             mirror: self.session.mirror(),
@@ -479,6 +522,7 @@ impl LambdaApp {
             online: link == LinkState::Connected && self.session.mirror().is_live(),
             midi,
         };
+        settle_mix(&mut cx, pointer_down);
         bars(ui, &mut cx, link, &screens);
         let fault_panel = |id: egui::Id| {
             egui::Panel::top(id)
@@ -620,6 +664,52 @@ impl eframe::App for LambdaApp {
     }
 }
 
+/// Keeps mix mode true to the show. Ends a mix whose strip is gone, unless
+/// a transaction in flight adds it (an FX return that its form put in mix
+/// mode). Finishes a [`SendDraft`]: once the show holds the send, sets the
+/// level of the latest move. A draft whose send the engine did not admit
+/// goes when the pointer is up, so one drag adds a send once at most.
+fn settle_mix(cx: &mut Cx<'_>, pointer_down: bool) {
+    let Some(show) = cx.mirror.show() else {
+        return;
+    };
+    if let Some(mix) = cx.view.mix
+        && show.strip(mix).is_err()
+        && !cx.mirror.in_flight().any(|edit| {
+            matches!((edit, mix), (Edit::AddBus { bus, .. }, StripRef::Bus(id)) if bus.id == id)
+        })
+    {
+        cx.view.mix = None;
+    }
+    let Some(draft) = cx.view.send_draft else {
+        return;
+    };
+    let send = show.strip(draft.from).ok().and_then(|strip| {
+        strip
+            .sends()
+            .iter()
+            .find(|send| send.bus == draft.to)
+            .copied()
+    });
+    match send {
+        Some(send) => {
+            if send.level_db.total_cmp(&draft.level_db).is_ne() {
+                let target = ParamRef::Send {
+                    from: draft.from,
+                    to: draft.to,
+                    param: SendParam::Level,
+                };
+                cx.set(target, ParamValue::Number(draft.level_db));
+            }
+            cx.view.send_draft = None;
+        }
+        None if !pointer_down && !adding_send(cx.mirror, draft.from, draft.to) => {
+            cx.view.send_draft = None;
+        }
+        None => {}
+    }
+}
+
 /// The top bar and the name bar, around every screen.
 fn bars(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
     let panel = |panel: egui::Panel, size| {
@@ -679,6 +769,17 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
         cx.view.screen = *screen;
         cx.view.overlay = None;
     }
+    let mix = cx
+        .view
+        .mix
+        .and_then(|mix| Some((mix, cx.mirror.show()?.strip(mix).ok()?)));
+    if let Some((mix, strip)) = mix {
+        left.add_space(space::S12);
+        let colour = rail_colour(strip.colour());
+        if mix_state(&mut left, mix, strip.name(), colour) {
+            cx.view.mix = None;
+        }
+    }
     let right_rect = Rect::from_min_max(
         Pos2::new(left.min_rect().right() + space::S24, inner.top()),
         inner.max,
@@ -706,6 +807,52 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
         readout(&mut right, label, value, *token);
     }
     ui.allocate_rect(rect, Sense::hover());
+}
+
+/// The active mix in the top bar: a box in the mix strip's colour that
+/// names it, then End mix. Every fader of the mixer then means something
+/// else, so it must not be missed. Returns true when the operator ends it.
+fn mix_state(ui: &mut Ui, mix: StripRef, name: &str, colour: Color32) -> bool {
+    let label = format!("Mix · {name}");
+    let hint = match mix {
+        StripRef::Bus(_) => format!("The faders set the sends to {name}. Esc ends the mix."),
+        StripRef::Channel(_) => {
+            format!("The bus faders set the sends of {name}. Esc ends the mix.")
+        }
+    };
+    let pad = space::S10;
+    let text_galley = galley(ui, &label, Role::Strong, Token::Text, 220.0);
+    let size = Vec2::new(pad * 2.0 + DOT + space::S6 + text_galley.size().x, CONTROL);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius::CONTROL, Token::Surface.color());
+    painter.rect_filled(rect, radius::CONTROL, colour.gamma_multiply(0.16));
+    painter.rect_stroke(
+        rect,
+        radius::CONTROL,
+        egui::Stroke::new(HAIRLINE, colour),
+        egui::StrokeKind::Inside,
+    );
+    painter.circle_filled(
+        Pos2::new(rect.left() + pad + DOT / 2.0, rect.center().y),
+        DOT / 2.0,
+        colour,
+    );
+    paint_text(
+        ui,
+        Pos2::new(rect.left() + pad + DOT + space::S6, rect.center().y),
+        Align2::LEFT_CENTER,
+        &label,
+        Role::Strong,
+        Token::Text,
+        f32::INFINITY,
+    );
+    response
+        .on_hover_text(hint)
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+    toggle(ui, "End mix", true, false, Token::Text, None)
+        .on_hover_text("Esc also ends it")
+        .clicked()
 }
 
 /// The engine pill: a dot and the engine's kind and state.

@@ -4,6 +4,8 @@
 
 #![allow(dead_code, reason = "each test file uses part of the fixture")]
 
+pub mod harness;
+
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelTemplate, ClockSource,
     FxId, FxInstance, FxKind, InsertCount, ParamValues, SampleRate, Show, ShowId, Tap, TemplateFx,

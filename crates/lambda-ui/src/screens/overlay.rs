@@ -1,22 +1,23 @@
 //! Popovers: the add-channels, add-bus, add-direct-output and AES67 send
-//! forms, the FX, send, input, output, cue source and AES67 receive input
-//! pickers, the strip settings, the remove confirmation, the notice
+//! forms, the FX, send, source, input, output, cue source and AES67 receive
+//! input pickers, the strip settings, the remove confirmation, the notice
 //! reasons and the pairing request. A transparent scrim under an overlay closes it on an outside
 //! click.
 
 use egui::{Align2, Id, Pos2, Sense, Ui};
 use lambda_model::{
-    AES67_CHANNELS, Aes67Receive, BusPreset, BusProfile, BusSend, ChannelId, CueSource, DirectTap,
-    Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, MAX_LAYERS, MAX_STREAM_CHANNELS,
-    OutputPatch, OutputSource, PacketTime, Show, SourceSide, StreamId, Strip, StripRef, Width,
-    channel_count,
+    AES67_CHANNELS, Aes67Receive, BusId, BusPreset, BusProfile, BusSend, ChannelId, CueSource,
+    DirectTap, Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, MAX_LAYERS,
+    MAX_STREAM_CHANNELS, OutputPatch, OutputSource, PacketTime, Show, SourceSide, StreamId, Strip,
+    StripRef, Width, channel_count,
 };
 use lambda_protocol::PluginRequest;
 
-use crate::app::{Armed, Command, Cx, Overlay, PairingAction, PairingRequest};
+use crate::app::{Armed, Command, Cx, Overlay, PairingAction, PairingRequest, Screen};
 use crate::edits;
 use crate::edits::{
-    NewBus, NewChannels, SendForm, add_bus, add_channels, create_fx, create_plugin, remove_strip,
+    NewBus, NewChannels, SendForm, add_bus, add_channels, can_send, create_fx, create_plugin,
+    remove_strip, return_effects,
 };
 use crate::screens::editor::{PALETTE, kind_text};
 use crate::screens::mixer;
@@ -80,6 +81,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             (Overlay::FxPicker(slot), Some(show)) => fx_picker(ui, cx, show, *slot),
             (Overlay::PluginBrowser(slot), Some(show)) => plugin_browser(ui, cx, show, *slot),
             (Overlay::AddSend(strip), Some(show)) => send_picker(ui, show, *strip),
+            (Overlay::AddSource(bus), Some(show)) => source_picker(ui, show, *bus),
             (Overlay::RemoveStrip(strip), Some(show)) => remove(ui, show, *strip),
             (Overlay::InputPicker(channel, side), Some(show)) => {
                 input_picker(ui, cx, show, *channel, *side)
@@ -108,6 +110,16 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
                 && cx.view.selected == Some(strip)
             {
                 cx.view.selected = None;
+            }
+            // An FX return with its effect goes into mix mode, so the next
+            // move raises a send to it. The mix waits for the bus.
+            if let Overlay::AddBus(form) = overlay
+                && form.preset == BusPreset::FxReturn
+                && form.effect.is_some()
+                && let Some(Edit::AddBus { bus, .. }) = edits.first()
+            {
+                cx.view.mix = Some(StripRef::Bus(bus.id));
+                cx.view.screen = Screen::Mixer;
             }
             cx.view.overlay = None;
             cx.transact(edits);
@@ -327,6 +339,23 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
         });
         ui.add_space(space::S8);
     }
+    if form.preset == BusPreset::FxReturn {
+        let effects = return_effects(|kind| cx.mirror.runs_fx(kind));
+        choice_row(ui, "Effect", |ui| {
+            if toggle(ui, "None", true, form.effect.is_none(), Token::Text, None).clicked() {
+                form.effect = None;
+            }
+            for kind in effects {
+                let on = form.effect == Some(kind);
+                if toggle(ui, kind.name(), true, on, Token::Text, None)
+                    .on_hover_text("In insert 1, fully wet; the bus takes its name")
+                    .clicked()
+                {
+                    form.effect = Some(kind);
+                }
+            }
+        });
+    }
     let outputs =
         active_backend(show, cx.mirror.capabilities()).map_or(0, |backend| backend.outputs);
     buttons(ui, "Add", cx.online, || Some(add_bus(show, *form, outputs)))
@@ -437,8 +466,46 @@ fn send_picker(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {
     outcome
 }
 
-/// A strip's settings: its name, colour and place, and Remove, which asks
-/// first. A change goes at once; the popover stays.
+/// The strips that can send to `bus` and do not: channels, then buses that
+/// the bus does not feed. A click adds the send at the bus's default tap.
+fn source_picker(ui: &mut Ui, show: &Show, bus: BusId) -> Outcome {
+    let Ok(target) = show.bus(bus) else {
+        return Outcome::Close;
+    };
+    popover_title(ui, "Add source", &format!("to {}", target.name));
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut outcome = Outcome::Open;
+    let mut any = false;
+    let candidates = show.strips().filter(|strip| {
+        let from = strip.strip_ref();
+        can_send(show, from, bus) && !strip.sends().iter().any(|send| send.bus == bus)
+    });
+    for strip in candidates {
+        any = true;
+        let from = strip.strip_ref();
+        let label = format!("{}  {}", mixer::strip_label(show, from), strip.name());
+        if list_row(ui, &label, &kind_text(show, from), false, true).clicked() {
+            outcome = Outcome::Commit(vec![Edit::AddSend {
+                from,
+                send: BusSend::new(bus, target.preset.default_tap()),
+            }]);
+        }
+    }
+    if !any {
+        text(
+            ui,
+            "Every strip that can sends to it.",
+            Role::Body,
+            Token::Dim,
+        );
+    }
+    ui.add_space(space::S8);
+    if action(ui, "Cancel  Esc", true, false).clicked() {
+        outcome = Outcome::Close;
+    }
+    outcome
+}
+
 /// The strip picker for column `column` of the shown layer: every channel
 /// and bus, the current one marked; Clear column; and Add channels and Add
 /// bus, for a strip that is not there yet.
@@ -565,6 +632,8 @@ fn layer_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> Outcome {
     cancel(ui, outcome)
 }
 
+/// A strip's settings: its name, colour and place, and Remove, which asks
+/// first. A change goes at once; the popover stays.
 fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) -> Outcome {
     let Ok(view) = show.strip(strip) else {
         return Outcome::Close;

@@ -6,23 +6,25 @@
 //! then the eight insert positions, the same eight that a mixer column
 //! shows. The selected block opens in a popout under the row: the input
 //! settings, or the FX of an insert. The sends and the output stay at the
-//! right. [`View::insert`](crate::app::View::insert) selects the block:
+//! right. A bus's input popout lists its sources: the strips that send to
+//! it, each with its send. [`View::insert`](crate::app::View::insert) selects the block:
 //! `None` is the input.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    BusSend, ChannelParam, Colour, Edit, FxInstance, InsertSlot, ObjectRef, ParamRef, ParamValue,
-    SendParam, Show, Solo, SourceSide, Strip, StripRef, Tap, Width,
+    BusId, BusSend, ChannelParam, Colour, Edit, FxInstance, InsertSlot, ObjectRef, ParamRef,
+    ParamValue, SendParam, Show, Solo, SourceSide, Strip, StripRef, Tap, Width,
 };
 
 use crate::app::{Armed, Cx, Overlay};
+use crate::edits::{can_send, sources};
 use crate::scale::{Scale, fader_label};
 use crate::screens::fx;
 use crate::screens::mixer::{self, strip_label};
 use crate::screens::notice::reason_text;
 use crate::screens::strip::{
-    Base, SLOTS, SlotState, base_param, fader, input_label, paint_rail, peaks, placeholder_text,
-    rail_colour, reduction, rejected, width_name,
+    Base, FaderLook, SLOTS, SlotState, base_param, fader, find_send, input_label, paint_rail,
+    peaks, placeholder_text, rail_colour, reduction, rejected, width_name,
 };
 use crate::theme::widgets::{
     ButtonKind, ChipTone, button, card, chip, dashed_rect, galley, hatched_rect, inline_slider,
@@ -379,7 +381,7 @@ fn input_block(ui: &Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, rect: Rect) -
                 vec![
                     ("Preset", bus.preset.default_name().to_owned()),
                     ("Inputs", bus.profile.get().to_string()),
-                    ("Sends in", count_sends(show, strip).to_string()),
+                    ("Sources", sources(show, id).len().to_string()),
                 ]
             },
         ),
@@ -407,14 +409,6 @@ fn input_block(ui: &Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, rect: Rect) -
         );
     }
     response
-}
-
-/// The number of strips that send to the bus `strip`.
-fn count_sends(show: &Show, strip: StripRef) -> usize {
-    let StripRef::Bus(bus) = strip else { return 0 };
-    show.strips()
-        .filter(|from| from.sends().iter().any(|send| send.bus == bus))
-        .count()
 }
 
 /// One insert block: the position, the state dot, the FX name, and the
@@ -663,20 +657,19 @@ fn popout_title(ui: &mut Ui, title: &str, detail: &str, state: Option<(Token, &s
     ui.add_space(space::S12);
 }
 
-/// The input settings of a channel; a note for a bus.
+/// The input settings of a channel; the sources of a bus.
 fn input_page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
     let name = show
         .strip(strip)
         .map(|view| view.name().to_owned())
         .unwrap_or_default();
     popout_title(ui, "Input", &name, None);
-    let StripRef::Channel(channel_id) = strip else {
-        note(
-            ui,
-            "A bus sums the sends that target it. Its inserts follow; select one to edit it.",
-            Token::Dim,
-        );
-        return;
+    let channel_id = match strip {
+        StripRef::Channel(id) => id,
+        StripRef::Bus(id) => {
+            bus_sources(ui, cx, show, id);
+            return;
+        }
     };
     let Ok(channel) = show.channel(channel_id) else {
         return;
@@ -748,6 +741,48 @@ fn input_page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
         cx.online,
     ) {
         cx.set(param(ChannelParam::Align), ParamValue::Number(value));
+    }
+}
+
+/// The sources of a bus: Mix, which puts the sends to the bus on the
+/// mixer's faders, and Add source; then each strip that sends to the bus,
+/// with its send. A click on a source's name selects that strip.
+fn bus_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
+    let Ok(stereo) = show.bus(bus).map(|bus| bus.width == Width::Stereo) else {
+        return;
+    };
+    let fed = sources(show, bus);
+    let more = show.strips().any(|strip| {
+        let from = strip.strip_ref();
+        can_send(show, from, bus) && find_send(show, from, bus).is_none()
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S6;
+        let mix = StripRef::Bus(bus);
+        let on = cx.view.mix == Some(mix);
+        if toggle(ui, "Mix", true, on, Token::Accent, None)
+            .on_hover_text("Put the sends to this bus on the mixer's faders")
+            .clicked()
+        {
+            cx.view.toggle_mix(mix);
+        }
+        let add = button(ui, "+ Add source", ButtonKind::Ghost, cx.online && more);
+        if add.clicked() {
+            cx.view.overlay = Some((Overlay::AddSource(bus), add.rect.left_bottom()));
+        }
+    });
+    ui.add_space(space::S8);
+    if fed.is_empty() {
+        note(ui, "No strip sends to this bus.", Token::Dim);
+        return;
+    }
+    ui.set_max_width(ui.available_width().min(520.0));
+    for (from, send) in fed {
+        let name = show
+            .strip(from)
+            .map(|strip| strip.name().to_owned())
+            .unwrap_or_default();
+        send_controls(ui, cx, from, &send, &name, Some(from), stereo);
     }
 }
 
@@ -902,33 +937,58 @@ fn sends(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect)
                 text(ui, "No sends.", Role::Body, Token::Dim);
             }
             for send in view.sends() {
-                send_controls(ui, cx, show, strip, send);
+                let name = show
+                    .bus(send.bus)
+                    .map_or_else(|_| "Missing bus".to_owned(), |bus| bus.name.clone());
+                send_controls(ui, cx, strip, send, &name, None, true);
             }
         });
 }
 
-fn send_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, send: &BusSend) {
+/// One send from `strip`, under `name`: On, Pre fader, Remove, the level,
+/// and the pan when `pan`. With `select`, a click on the name selects that
+/// strip.
+fn send_controls(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    strip: StripRef,
+    send: &BusSend,
+    name: &str,
+    select: Option<StripRef>,
+    pan: bool,
+) {
     let target = |param| ParamRef::Send {
         from: strip,
         to: send.bus,
         param,
     };
-    let bus_name = show
-        .bus(send.bus)
-        .map_or_else(|_| "Missing bus".to_owned(), |bus| bus.name.clone());
     ui.add_space(space::S4);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S4;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(120.0, ROW), Sense::hover());
+        let sense = if select.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(120.0, ROW), sense);
+        let token = match (send.on, select.is_some() && response.hovered()) {
+            (_, true) | (true, false) => Token::Text,
+            (false, false) => Token::Dim,
+        };
         paint_text(
             ui,
             rect.left_center(),
             Align2::LEFT_CENTER,
-            bus_name,
+            name,
             Role::Strong,
-            if send.on { Token::Text } else { Token::Dim },
+            token,
             rect.width(),
         );
+        if let Some(select) = select
+            && response.on_hover_text("Select this strip").clicked()
+        {
+            cx.view.select(select);
+        }
         if toggle(ui, "On", cx.online, send.on, Token::Text, None).clicked() {
             cx.set(target(SendParam::On), ParamValue::Switch(!send.on));
         }
@@ -966,17 +1026,19 @@ fn send_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, sen
     ) {
         cx.set(target(SendParam::Level), ParamValue::Number(value));
     }
-    ui.add_space(space::S4);
-    if let Some(value) = slider(
-        ui,
-        id.with("pan"),
-        "Pan",
-        send.pan,
-        Scale::PAN,
-        0.0,
-        cx.online,
-    ) {
-        cx.set(target(SendParam::Pan), ParamValue::Number(value));
+    if pan {
+        ui.add_space(space::S4);
+        if let Some(value) = slider(
+            ui,
+            id.with("pan"),
+            "Pan",
+            send.pan,
+            Scale::PAN,
+            0.0,
+            cx.online,
+        ) {
+            cx.set(target(SendParam::Pan), ParamValue::Number(value));
+        }
     }
     ui.add_space(space::S8);
     let (rule, _) =
@@ -1025,15 +1087,18 @@ fn output(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
         Pos2::new(inner.right(), inner.bottom() - controls),
     );
     let [_, _, post] = peaks(cx, strip, view.width());
-    let shown = fader(
+    let (shown, moved) = fader(
         &column,
         cx,
         id.with("fader"),
         area,
         fader_db,
-        base_param(strip, Base::Fader),
+        FaderLook::Plain,
         &post,
     );
+    if let Some(db) = moved {
+        cx.set(base_param(strip, Base::Fader), ParamValue::Number(db));
+    }
     let mut y = area.bottom() + space::S8 + LINE / 2.0;
     paint_text(
         ui,

@@ -24,7 +24,7 @@ use lambda_protocol::Request;
 
 use crate::app::{Command, Cx, Overlay, Screen, View};
 use crate::edits::{NewBus, NewChannels, new_layer};
-use crate::screens::strip::{STRIP_WIDTH, StripView, column, fader};
+use crate::screens::strip::{FaderLook, STRIP_WIDTH, StripView, column, fader};
 use crate::theme::widgets::{
     ChipTone, card, chip_at, chip_width, dashed_rect, galley, paint_state, paint_text, picker,
     toggle_at,
@@ -776,15 +776,18 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         Pos2::new(inner.left(), clear.rect.bottom() + space::S12),
         Pos2::new(inner.right(), inner.bottom() - LINE - space::S6),
     );
-    let shown = fader(
+    let (shown, moved) = fader(
         ui,
         cx,
         Id::new("cue-level"),
         area,
         show.cue.level_db,
-        ParamRef::CueLevel,
+        FaderLook::Plain,
         &[],
     );
+    if let Some(db) = moved {
+        cx.set(ParamRef::CueLevel, ParamValue::Number(db));
+    }
     let footer = Pos2::new(inner.left(), inner.bottom() - LINE / 2.0);
     paint_text(
         ui,

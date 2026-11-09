@@ -88,6 +88,7 @@ struct FakeEngine {
     ptp: PtpState,
     found: Vec<FoundStream>,
     hand_overs: usize,
+    held: bool,
 }
 
 impl FakeLink {
@@ -123,6 +124,7 @@ impl FakeLink {
             ptp: PtpState::Following,
             found: found_streams(),
             hand_overs: 0,
+            held: false,
         })))
     }
 
@@ -144,6 +146,13 @@ impl FakeLink {
     /// Every delta that the fake committed in this run, in order.
     pub fn history(&self) -> Vec<Delta> {
         self.0.borrow().history.clone()
+    }
+
+    /// Holds the messages to the client while `held`, as a slow link
+    /// does: the engine still commits at once, and its messages come, in
+    /// order, when the hold ends.
+    pub fn hold(&self, held: bool) {
+        self.0.borrow_mut().held = held;
     }
 
     /// Sets the DSP budget in nanoseconds per block. Every channel, bus and
@@ -361,7 +370,11 @@ impl EngineLink for FakeLink {
     }
 
     fn poll(&mut self) -> Option<EngineMessage> {
-        self.0.borrow_mut().outbox.pop_front()
+        let mut engine = self.0.borrow_mut();
+        if engine.held {
+            return None;
+        }
+        engine.outbox.pop_front()
     }
 
     fn state(&self) -> LinkState {

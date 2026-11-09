@@ -7,13 +7,21 @@
 //! number, name and colour, its post-fader level, and a flag when it is
 //! muted, soloed or named by a rejection. A click selects the strip; a
 //! double-click opens it on the strip page.
+//!
+//! A tile's Mix chip makes the strip the active mix. While a mix is
+//! active, its tile has a ring in its colour, and the other tiles show
+//! their send in the mix (the tap and the level, or `No send`) in place of
+//! the level meter.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
-use lambda_model::{Show, Solo, StripRef};
+use lambda_model::{Show, Solo, StripRef, Tap};
 
 use crate::app::{Cx, Overlay, Screen};
+use crate::scale::fader_label;
 use crate::screens::mixer::{self, Slot, solo_of};
-use crate::screens::strip::{STRIP_WIDTH, peaks, rail_colour, rejected};
+use crate::screens::strip::{
+    MixRole, NARROW, STRIP_WIDTH, find_send, peaks, rail_colour, rejected,
+};
 use crate::theme::widgets::{
     ChipTone, chip_at, chip_width, dashed_rect, dot, horizontal_meter, paint_text,
 };
@@ -271,8 +279,41 @@ fn tile_at(
     } else {
         Token::Hairline
     };
-    frame(ui, rect, rail_colour(view.colour), border, selected);
-    title(ui, rect, label, view.name);
+    let colour = rail_colour(view.colour);
+    frame(ui, rect, colour, border, selected);
+    let mixing = cx.view.mix == Some(strip);
+    if mixing {
+        ui.painter().rect_stroke(
+            rect.expand(space::S2),
+            radius::TILE,
+            egui::Stroke::new(space::S2, colour),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let mut title_rect = rect;
+    if rect.width() >= NARROW {
+        let width = chip_width(ui, "Mix");
+        let chip = Rect::from_min_size(
+            Pos2::new(
+                rect.right() - space::S8 - width,
+                rect.top() + space::S6 + 9.0 - CHIP / 2.0,
+            ),
+            Vec2::new(width, CHIP),
+        );
+        let tone = if mixing {
+            ChipTone::Neutral
+        } else {
+            ChipTone::Quiet
+        };
+        if chip_at(ui, chip, id.with("mix"), "Mix", tone, true)
+            .on_hover_text("Make this strip the active mix")
+            .clicked()
+        {
+            cx.view.toggle_mix(strip);
+        }
+        title_rect.max.x = chip.left() - space::S4;
+    }
+    title(ui, title_rect, label, view.name);
     let y = rect.bottom() - space::S6 - CHIP / 2.0;
     let mut right = rect.right() - space::S8;
     let flag = |ui: &Ui, right: f32, text: &str, tone: ChipTone| {
@@ -296,13 +337,17 @@ fn tile_at(
     if view.mute {
         right = flag(ui, right, "M", ChipTone::Warn);
     }
-    let [_, _, post] = peaks(cx, strip, view.width);
-    let meter = Rect::from_min_max(
-        Pos2::new(rect.left() + space::S8, y - 2.0),
-        Pos2::new(right, y + 2.0),
-    );
-    if meter.width() > space::S8 {
-        horizontal_meter(ui, meter, &post, cx.now, cx.online);
+    let left = rect.left() + space::S8;
+    match MixRole::of(show, cx.view.mix, strip) {
+        MixRole::Own => {
+            let [_, _, post] = peaks(cx, strip, view.width);
+            let meter = Rect::from_min_max(Pos2::new(left, y - 2.0), Pos2::new(right, y + 2.0));
+            if meter.width() > space::S8 {
+                horizontal_meter(ui, meter, &post, cx.now, cx.online);
+            }
+        }
+        MixRole::Send { from, to } => send_state(ui, show, from, to, id, left, right, y),
+        MixRole::Out => {}
     }
     let name = format!("{label} {}", view.name);
     response.widget_info(|| {
@@ -315,6 +360,58 @@ fn tile_at(
         cx.view.select(strip);
         cx.view.screen = Screen::Strip;
     }
+}
+
+/// The state of the send from `from` to `to` on a tile's lower line, from
+/// `left` to `right`: a `Pre` or `Post` chip and the level (or `Send off`),
+/// or `No send`.
+#[allow(clippy::too_many_arguments, reason = "one line's place")]
+fn send_state(
+    ui: &Ui,
+    show: &Show,
+    from: StripRef,
+    to: lambda_model::BusId,
+    id: Id,
+    left: f32,
+    right: f32,
+    y: f32,
+) {
+    let Some(send) = find_send(show, from, to) else {
+        paint_text(
+            ui,
+            Pos2::new(left, y),
+            Align2::LEFT_CENTER,
+            "No send",
+            Role::Label,
+            Token::Dim,
+            (right - left).max(0.0),
+        );
+        return;
+    };
+    let (tap, tone) = match send.tap {
+        Tap::PreFader => ("Pre", ChipTone::Info),
+        Tap::PostFader => ("Post", ChipTone::Quiet),
+    };
+    let width = chip_width(ui, tap);
+    if left + width > right {
+        return;
+    }
+    let chip = Rect::from_min_size(Pos2::new(left, y - CHIP / 2.0), Vec2::new(width, CHIP));
+    chip_at(ui, chip, id.with("tap"), tap, tone, false);
+    let level = if send.on {
+        fader_label(send.level_db)
+    } else {
+        "Send off".to_owned()
+    };
+    paint_text(
+        ui,
+        Pos2::new(chip.right() + space::S4, y),
+        Align2::LEFT_CENTER,
+        level,
+        Role::Mono,
+        if send.on { Token::Text } else { Token::Dim },
+        (right - chip.right() - space::S4).max(0.0),
+    );
 }
 
 /// The cue bus's tile: its name and the solo count.
