@@ -163,6 +163,9 @@ pub struct Mirror {
     subscribed: bool,
     load: Option<DspLoad>,
     pending: BTreeMap<RequestId, Pending>,
+    /// The edits of accepted transactions whose delta did not come yet, by
+    /// the revision that commits them.
+    accepted: BTreeMap<Revision, Vec<Edit>>,
     answers: BTreeMap<RequestId, Response>,
     notice: Option<Notice>,
     meters: HashMap<StripRef, StripLevels>,
@@ -235,6 +238,17 @@ impl Mirror {
         &self.pending
     }
 
+    /// The edits of the transactions that the UI sent and that the show
+    /// does not hold yet: those that wait for a response, and those that the
+    /// engine accepted and whose delta did not come.
+    pub fn in_flight(&self) -> impl Iterator<Item = &Edit> {
+        let waiting = self.pending.values().filter_map(|pending| match pending {
+            Pending::Transaction(edits) => Some(edits),
+            _ => None,
+        });
+        waiting.chain(self.accepted.values()).flatten()
+    }
+
     /// Takes the response to a show request, once it came.
     pub fn take_answer(&mut self, id: RequestId) -> Option<Response> {
         self.answers.remove(&id)
@@ -292,6 +306,7 @@ impl Mirror {
         self.hello = None;
         self.subscribed = false;
         self.pending.clear();
+        self.accepted.clear();
     }
 
     /// Takes one engine message at UI time `now`. Returns the state mode
@@ -335,6 +350,7 @@ impl Mirror {
         match &response {
             Response::Subscribed(subscribed) => {
                 if let Some(snapshot) = &subscribed.snapshot {
+                    self.accepted.clear();
                     self.show = Some(Show::clone(snapshot));
                     self.revision = subscribed.revision;
                     self.run = self.hello.map(|hello| hello.run);
@@ -343,6 +359,11 @@ impl Mirror {
             }
             Response::Accepted(accepted) => {
                 self.load = Some(accepted.load);
+                if let Some(Pending::Transaction(edits)) = &pending
+                    && accepted.revision > self.revision
+                {
+                    self.accepted.insert(accepted.revision, edits.clone());
+                }
                 if !matches!(self.notice, Some(Notice::Refused(_))) {
                     self.notice = None;
                 }
@@ -388,6 +409,8 @@ impl Mirror {
         }
         if delta.revision == self.revision.next() && show.apply_change(&delta.change).is_ok() {
             self.revision = delta.revision;
+            self.accepted
+                .retain(|revision, _| *revision > delta.revision);
             return None;
         }
         // A gap, or the copy no longer matches the engine: start again.

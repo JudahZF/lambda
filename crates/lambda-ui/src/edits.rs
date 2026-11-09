@@ -1,7 +1,9 @@
 //! Builds the transactions of the screens: new channels (with a
 //! template and their inputs), new buses (a main bus with its sends and
-//! outputs), new FX instances, MIDI bindings, AES67 sends and layers.
-//! Pure: the engine admits and commits them.
+//! outputs, an FX return with its effect), new FX instances, MIDI bindings,
+//! AES67 sends and layers. Also the facts that mix mode needs: which strips
+//! can send to a bus, and which strips feed it. Pure: the engine admits and
+//! commits the edits.
 
 use std::net::Ipv4Addr;
 use std::num::NonZeroU8;
@@ -77,6 +79,9 @@ pub struct NewBus {
     pub feed_main: bool,
     /// For a main bus: true to patch it to the first free outputs.
     pub patch_output: bool,
+    /// For an FX return: the effect to create in its first insert, with its
+    /// mix at 100 %. The bus takes the effect's name.
+    pub effect: Option<FxKind>,
 }
 
 impl Default for NewBus {
@@ -87,6 +92,7 @@ impl Default for NewBus {
             profile: BusProfile::In64,
             feed_main: true,
             patch_output: true,
+            effect: None,
         }
     }
 }
@@ -189,19 +195,49 @@ pub fn add_channels(show: &Show, form: &NewChannels, inputs: u16) -> Result<Vec<
     Ok(edits)
 }
 
+/// The catalogue key of the wet and dry mix of an effect.
+const MIX_KEY: &str = "mix_percent";
+
+/// The effects that the add-bus form offers for an FX return: the kernel
+/// kinds that `runs` says the engine runs and that have a mix parameter.
+pub fn return_effects(runs: impl Fn(FxKind) -> bool) -> Vec<FxKind> {
+    FxKind::KERNELS
+        .into_iter()
+        .filter(|kind| runs(*kind) && kind.params().iter().any(|param| param.key == MIX_KEY))
+        .collect()
+}
+
+/// `name`, or the first of `name 2`, `name 3` and on that no bus of `show`
+/// has.
+fn free_bus_name(show: &Show, name: &str) -> String {
+    let taken = |candidate: &str| show.buses.iter().any(|bus| bus.name == candidate);
+    if !taken(name) {
+        return name.to_owned();
+    }
+    // One more candidate than the buses: one of them is free.
+    (2..=show.buses.len() + 1)
+        .map(|count| format!("{name} {count}"))
+        .find(|candidate| !taken(candidate))
+        .unwrap_or_default()
+}
+
 /// The edits that add a bus at the end of the bus order. A group or FX
 /// return sends to every main bus; its name counts the buses of its preset.
-/// A main bus, as the form asks, gets a send from every channel, group and
-/// FX return that sends to no main bus, and the first free outputs of the
-/// `outputs` backend outputs.
+/// An FX return with [`NewBus::effect`] gets that effect in its first
+/// insert, fully wet, and the effect's name. A main bus, as the form asks,
+/// gets a send from every channel, group and FX return that sends to no main
+/// bus, and the first free outputs of the `outputs` backend outputs.
 pub fn add_bus(show: &Show, form: NewBus, outputs: u16) -> Vec<Edit> {
     let mut bus = Bus::new(BusId::generate(), form.preset, form.width, form.profile);
+    let effect = form.effect.filter(|_| form.preset == BusPreset::FxReturn);
     let same = show
         .buses
         .iter()
         .filter(|other| other.preset == form.preset)
         .count();
-    if same > 0 {
+    if let Some(kind) = effect {
+        bus.name = free_bus_name(show, kind.name());
+    } else if same > 0 {
         bus.name = format!("{} {}", form.preset.default_name(), same + 1);
     }
     if matches!(form.preset, BusPreset::Group | BusPreset::FxReturn) {
@@ -212,6 +248,19 @@ pub fn add_bus(show: &Show, form: NewBus, outputs: u16) -> Vec<Edit> {
         at: u32::try_from(show.buses.len()).unwrap_or(u32::MAX),
         bus,
     }];
+    if let Some(kind) = effect {
+        let mut fx = FxInstance::new(FxId::generate(), kind, form.width);
+        if let Some(mix) = kind.params().iter().find(|param| param.key == MIX_KEY) {
+            fx.params.0.insert(mix.id, 100.0);
+        }
+        edits.push(Edit::CreateFx {
+            fx,
+            slot: InsertSlot {
+                strip: StripRef::Bus(id),
+                index: 0,
+            },
+        });
+    }
     if form.preset != BusPreset::Main {
         return edits;
     }
@@ -247,6 +296,41 @@ pub fn add_bus(show: &Show, form: NewBus, outputs: u16) -> Vec<Edit> {
         }));
     }
     edits
+}
+
+/// True if `from` can send to the bus `to`: a channel always can; a bus can
+/// when it is not `to` and `to` does not feed it, through any chain of bus
+/// sends, as a send back would make a loop.
+pub fn can_send(show: &Show, from: StripRef, to: BusId) -> bool {
+    let StripRef::Bus(from) = from else {
+        return true;
+    };
+    let mut seen = Vec::new();
+    let mut next = vec![to];
+    while let Some(bus) = next.pop() {
+        if bus == from {
+            return false;
+        }
+        if seen.contains(&bus) {
+            continue;
+        }
+        seen.push(bus);
+        if let Ok(bus) = show.bus(bus) {
+            next.extend(bus.sends.iter().map(|send| send.bus));
+        }
+    }
+    true
+}
+
+/// The strips that send to `bus`, in show order (channels, then buses),
+/// with their sends.
+pub fn sources(show: &Show, bus: BusId) -> Vec<(StripRef, BusSend)> {
+    show.strips()
+        .filter_map(|strip| {
+            let send = strip.sends().iter().find(|send| send.bus == bus)?;
+            Some((strip.strip_ref(), *send))
+        })
+        .collect()
 }
 
 /// The edit that creates an FX instance of `kind` in an empty insert
@@ -589,7 +673,9 @@ pub fn remove_layer(show: &Show, index: usize) -> Option<Vec<Edit>> {
 
 #[cfg(test)]
 mod tests {
-    use lambda_model::{ChannelTemplate, ClockSource, ParamValues, SampleRate, ShowId, TemplateFx};
+    use lambda_model::{
+        ChannelTemplate, ClockSource, ParamValues, SampleRate, ShowId, Tap, TemplateFx,
+    };
 
     use super::*;
 
@@ -646,5 +732,86 @@ mod tests {
         assert!(channel.inserts[0].is_some() && channel.inserts[1].is_none());
         assert_eq!(channel.sends.len(), 1);
         assert_eq!(channel.sends[0].bus, show.buses[0].id);
+    }
+
+    fn empty_show() -> Show {
+        Show::new(
+            ShowId::generate(),
+            "Test",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        )
+    }
+
+    /// A bus can send to a bus only when no chain of sends leads back: the
+    /// model refuses a loop, so mix mode must not offer one.
+    #[test]
+    fn a_send_that_makes_a_loop_is_refused() {
+        let mut show = empty_show();
+        let ids: Vec<BusId> = (0..3).map(|_| BusId::generate()).collect();
+        let mut buses: Vec<Bus> = ids
+            .iter()
+            .map(|id| Bus::new(*id, BusPreset::Group, Width::Stereo, BusProfile::In32))
+            .collect();
+        // 0 feeds 1, 1 feeds 2.
+        buses[0].sends.push(BusSend::new(ids[1], Tap::PostFader));
+        buses[1].sends.push(BusSend::new(ids[2], Tap::PostFader));
+        show.buses = buses;
+        let bus = StripRef::Bus;
+        assert!(can_send(&show, bus(ids[0]), ids[2]), "a second path");
+        assert!(!can_send(&show, bus(ids[2]), ids[0]), "2 to 0 is a loop");
+        assert!(!can_send(&show, bus(ids[1]), ids[1]), "a bus to itself");
+        let channel = StripRef::Channel(ChannelId::generate());
+        assert!(can_send(&show, channel, ids[0]));
+    }
+
+    /// An FX return with an effect is one valid transaction: the bus takes
+    /// the effect's name (counted when taken), the effect sits fully wet in
+    /// its first insert, and the return sends to main. The form offers only
+    /// effects with a mix that the engine runs.
+    #[test]
+    fn an_fx_return_takes_its_effect_and_its_name() {
+        let mut show = empty_show();
+        let main = NewBus {
+            preset: BusPreset::Main,
+            ..NewBus::default()
+        };
+        show.apply(&add_bus(&show, main, 0)).expect("main applies");
+        let effects = return_effects(|_| true);
+        assert!(effects.contains(&FxKind::Reverb) && effects.contains(&FxKind::Delay));
+        assert!(!effects.contains(&FxKind::Eq4), "no mix parameter");
+        assert!(!return_effects(|kind| kind != FxKind::Reverb).contains(&FxKind::Reverb));
+
+        let form = NewBus {
+            preset: BusPreset::FxReturn,
+            effect: Some(FxKind::Reverb),
+            ..NewBus::default()
+        };
+        for name in ["Reverb", "Reverb 2"] {
+            let edits = add_bus(&show, form, 0);
+            show.apply(&edits).expect("the return applies");
+            let bus = show.buses.last().expect("the new bus");
+            assert_eq!(bus.name, name);
+            assert_eq!(bus.sends.len(), 1, "it sends to main");
+            let fx = show
+                .fx(bus.inserts[0].expect("the effect"))
+                .expect("it exists");
+            let mix = fx
+                .kind
+                .params()
+                .iter()
+                .find(|p| p.key == MIX_KEY)
+                .expect("a mix");
+            assert_eq!(fx.params.0.get(&mix.id).copied(), Some(100.0));
+        }
+        let aux = NewBus {
+            preset: BusPreset::Aux,
+            ..form
+        };
+        assert_eq!(
+            add_bus(&show, aux, 0).len(),
+            1,
+            "only a return takes an effect"
+        );
     }
 }

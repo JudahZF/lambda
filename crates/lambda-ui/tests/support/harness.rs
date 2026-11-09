@@ -102,6 +102,37 @@ impl Harness {
             .unwrap_or_default()
     }
 
+    /// Drags from `from` to `to` over `steps` frames of pointer moves,
+    /// then releases. The button stays down until [`Self::release`] when
+    /// `hold`.
+    pub fn drag(&mut self, from: Pos2, to: Pos2, steps: u16, hold: bool) {
+        let modifiers = self.modifiers;
+        self.frame(vec![Event::PointerMoved(from)]);
+        self.frame(vec![Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers,
+        }]);
+        for step in 1..=steps {
+            let pos = from + (to - from) * f32::from(step) / f32::from(steps);
+            self.frame(vec![Event::PointerMoved(pos)]);
+        }
+        if !hold {
+            self.release(to);
+        }
+    }
+
+    /// Releases the pointer button at `pos`.
+    pub fn release(&mut self, pos: Pos2) {
+        self.frame(vec![Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: self.modifiers,
+        }]);
+    }
+
     /// Clicks at `pos`: move, press, release.
     pub fn click(&mut self, pos: Pos2) {
         let modifiers = self.modifiers;
