@@ -112,7 +112,7 @@ dashed. The main buses and the cue column stay at the right, after a
 divider; a layer may also hold a main bus. Over them, "+ Add bus" is always
 there.
 
-When the show has no main bus, or no bus is patched to an output, a state
+When the show has no bus, or no bus is patched to an output, a state
 line over the strips says so: a warn dot and `No main bus` or `No output`,
 one sentence, and the one action that fixes it ("Add main bus…" opens the
 add-bus form on Main; "Open Patch" opens the Patch screen).

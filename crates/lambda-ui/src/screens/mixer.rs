@@ -1,6 +1,6 @@
 //! The mixer: one layer of strips, chosen on the layer rail at the left,
 //! and the main section (Add bus, the main buses and the cue bus) at the
-//! right. When no main bus exists, or no bus feeds an output, a state over
+//! right. When the show has no bus, or no bus feeds an output, a state over
 //! the strips says so and offers the one action that fixes it.
 //!
 //! As on a console, the operator makes layers and puts any strip on any of
@@ -301,16 +301,18 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
 /// Why the show plays nothing at an output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoSound {
-    /// The show has no main bus.
+    /// The show has no bus.
     NoMain,
     /// No bus feeds an output.
     NoOutput,
 }
 
 impl NoSound {
-    /// The reason of `show`, if it has one.
+    /// The reason of `show`, if it has one. A show whose buses reach an
+    /// output has none, also with no main bus: a monitor show has only
+    /// auxes.
     pub fn of(show: &Show) -> Option<Self> {
-        if !show.buses.iter().any(|bus| bus.preset == BusPreset::Main) {
+        if show.buses.is_empty() {
             Some(Self::NoMain)
         } else if !show
             .patch
@@ -844,7 +846,37 @@ pub fn solo_of(show: &Show, strip: StripRef) -> Solo {
 
 #[cfg(test)]
 mod tests {
-    use super::letter;
+    use lambda_model::{ClockSource, SampleRate, Show, ShowId, Starter};
+
+    use super::{NoSound, letter};
+
+    fn starter(starter: Starter, outputs: u16) -> Show {
+        let mut show = Show::new(
+            ShowId::generate(),
+            "Test",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        show.apply(&starter.edits(2, outputs).unwrap()).unwrap();
+        show
+    }
+
+    /// The empty state names what stops the sound, and stays away from a
+    /// monitor show, which has patched auxes and no main bus by design.
+    #[test]
+    fn no_sound_follows_the_buses_and_the_output_patch() {
+        assert_eq!(
+            NoSound::of(&starter(Starter::Empty, 2)),
+            Some(NoSound::NoMain)
+        );
+        assert_eq!(NoSound::of(&starter(Starter::FrontOfHouse, 2)), None);
+        assert_eq!(NoSound::of(&starter(Starter::Monitors, 2)), None);
+        // One output: the stereo main bus has no pair to take.
+        assert_eq!(
+            NoSound::of(&starter(Starter::MainOnly, 1)),
+            Some(NoSound::NoOutput)
+        );
+    }
 
     /// Layer letters run `A` to `Z`, then go on as `AA`, `AB`, so a show
     /// with more than 26 layers still names each one.
