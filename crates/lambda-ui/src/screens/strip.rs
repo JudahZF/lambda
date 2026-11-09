@@ -27,6 +27,7 @@ use crate::edits::can_send;
 use crate::meters::{Peak, fraction};
 use crate::mirror::Mirror;
 use crate::scale::{Scale, fader_label};
+use crate::screens::fx;
 use crate::screens::patch::io_label;
 use crate::theme::widgets::{
     ChipTone, card, chip_at, chip_width, dashed_rect, dot, drag_position, focus_outline, galley,
@@ -41,6 +42,10 @@ pub const STRIP_WIDTH: f32 = 112.0;
 pub const SLOTS: u8 = 8;
 /// The height of an insert slot in a column.
 const SLOT: f32 = 19.0;
+/// The width of the small curve in an insert slot, and the narrowest slot
+/// that draws it.
+const SLOT_CURVE: f32 = 28.0;
+const SLOT_CURVE_MIN: f32 = 120.0;
 /// Below this width, a column or a name tile leaves out words that do not
 /// fit.
 pub const NARROW: f32 = 96.0;
@@ -967,6 +972,25 @@ fn paint_slot(
         let (token, _) = state.look();
         dot(ui, Pos2::new(right - 3.0, rect.center().y), token);
         right -= 3.0 * 2.0 + space::S4;
+    }
+    // A wide slot draws the curve of an EQ or dynamics FX before its
+    // reading; the name takes the rest.
+    if let (Some(fx), Some(show)) = (instance, cx.mirror.show())
+        && rect.width() >= SLOT_CURVE_MIN
+        && fx::small::has_curve(fx.kind)
+        && state != SlotState::Missing
+    {
+        let curve = Rect::from_min_max(
+            Pos2::new(right - SLOT_CURVE, rect.top() + space::S4),
+            Pos2::new(right, rect.bottom() - space::S4),
+        );
+        let token = if state == SlotState::Ready {
+            Token::Dim
+        } else {
+            Token::Faint
+        };
+        fx::small::paint(ui, curve, fx, show.rate, token);
+        right = curve.left() - space::S4;
     }
     let name = match (state, instance) {
         (SlotState::Missing, _) => "Missing".to_owned(),

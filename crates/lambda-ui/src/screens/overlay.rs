@@ -5,6 +5,7 @@
 //! transparent scrim under an overlay closes it on an outside click.
 
 use egui::{Align2, Id, Pos2, Sense, Ui};
+use lambda_dsp::FxFamily;
 use lambda_model::{
     AES67_CHANNELS, Aes67Receive, BusId, BusPreset, BusProfile, BusSend, ChannelId, CueSource,
     DirectTap, Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, MAX_LAYERS,
@@ -394,36 +395,82 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
 
 fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome {
     let strip = object_name(Some(show), &[], slot.strip.into());
+    // Two columns of families.
+    ui.set_width(WIDTH * 2.0);
     popover_title(ui, "Add FX", &format!("{strip}, insert {}", slot.index + 1));
     ui.spacing_mut().item_spacing.y = 0.0;
-    let mut outcome = Outcome::Open;
-    // Only kernel kinds that the engine runs: others would be placeholders.
-    for kind in FxKind::KERNELS
+    // Only kinds that the engine runs: others would be placeholders.
+    let families: Vec<(FxFamily, Vec<FxKind>)> = FxFamily::ALL
         .into_iter()
-        .filter(|kind| cx.mirror.runs_fx(*kind))
-    {
-        let detail = if kind.in_qubit_baseline() {
-            ""
-        } else {
-            "PC only"
-        };
-        if list_row(ui, kind.name(), detail, false, cx.online).clicked() {
-            outcome = create_fx(show, slot, kind)
-                .map_or(Outcome::Close, |edit| Outcome::Commit(vec![edit]));
+        .map(|family| {
+            let kinds: Vec<FxKind> = FxKind::ALL
+                .into_iter()
+                .filter(|kind| kind.family() == family && cx.mirror.runs_fx(*kind))
+                .collect();
+            (family, kinds)
+        })
+        .filter(|(_, kinds)| !kinds.is_empty())
+        .collect();
+    // The first column takes families until it holds half of the rows.
+    let rows: usize = families.iter().map(|(_, kinds)| kinds.len() + 1).sum();
+    let mut split = 0;
+    let mut first = 0;
+    while split < families.len() && first * 2 < rows {
+        first += families[split].1.len() + 1;
+        split += 1;
+    }
+    let mut outcome = Outcome::Open;
+    ui.columns(2, |columns| {
+        for (ui, part) in columns
+            .iter_mut()
+            .zip([&families[..split], &families[split..]])
+        {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (family, kinds) in part {
+                ui.add_space(space::S8);
+                text(ui, family.name(), Role::Label, Token::Dim);
+                for kind in kinds {
+                    if let Some(next) = picker_row(ui, cx, show, slot, *kind) {
+                        outcome = next;
+                    }
+                }
+            }
         }
-    }
-    if cx.mirror.runs_fx(FxKind::Plugin)
-        && list_row(ui, "Plug-in…", "VST3", false, cx.online).clicked()
-    {
-        // The browser asks for a fresh catalogue each time it opens.
-        cx.view.plugins.catalog = None;
-        outcome = Outcome::Next(Overlay::PluginBrowser(slot));
-    }
+    });
     ui.add_space(space::S8);
     if action(ui, "Cancel  Esc", true, false).clicked() {
         outcome = Outcome::Close;
     }
     outcome
+}
+
+/// One row of the FX picker. A click creates `kind` in `slot`; a plug-in
+/// opens the plug-in browser.
+fn picker_row(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    slot: InsertSlot,
+    kind: FxKind,
+) -> Option<Outcome> {
+    if kind == FxKind::Plugin {
+        if !list_row(ui, "Plug-in…", "VST3", false, cx.online).clicked() {
+            return None;
+        }
+        // The browser asks for a fresh catalogue each time it opens.
+        cx.view.plugins.catalog = None;
+        return Some(Outcome::Next(Overlay::PluginBrowser(slot)));
+    }
+    let detail = if kind.in_qubit_baseline() {
+        ""
+    } else {
+        "PC only"
+    };
+    list_row(ui, kind.name(), detail, false, cx.online)
+        .clicked()
+        .then(|| {
+            create_fx(show, slot, kind).map_or(Outcome::Close, |edit| Outcome::Commit(vec![edit]))
+        })
 }
 
 /// The engine's plug-in catalogue. A click creates a plug-in instance in
