@@ -1,0 +1,618 @@
+//! The host settings on the Setup screen: the engine name, workers and
+//! budget; the rate, block size and channels of the audio I/O; the MIDI
+//! inputs; the network audio interfaces; a new plug-in scan; and a new
+//! session.
+//!
+//! Each change is a `HostRequest::Change`. The host saves it and says when
+//! it takes effect. A change that starts a new session
+//! ([`HostEffect::NewSession`]) needs a second click, as a new rate does:
+//! audio stops for a moment. The latest settings and the outcome of the
+//! last change are in the mirror; the screen reads the settings once per
+//! engine and again on Refresh.
+
+use std::net::Ipv4Addr;
+use std::num::NonZeroU16;
+
+use egui::Ui;
+use lambda_model::{ClockSource, Edit, SampleRate, Show};
+use lambda_protocol::{
+    BackendKind, Capabilities, HostChange, HostEffect, HostRequest, HostSettings, Request,
+};
+
+use super::{COLUMN, LABEL, status};
+use crate::app::{Command, Cx};
+use crate::mirror::HostOutcome;
+use crate::screens::patch::{active_backend, port_label};
+use crate::theme::widgets::{
+    action, cell, note, number, section, state, text, text_field, toggle, two_step,
+};
+use crate::theme::{LINE, Role, Token, space};
+
+/// The width of a value field.
+const FIELD: f32 = 64.0;
+/// The priority1 of a new AES67 master: the host's default, below real
+/// grandmasters.
+const DEFAULT_PRIORITY1: u8 = 250;
+
+/// The drafts of the host settings, while they differ from the host's,
+/// and what waits for a second click.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostView {
+    /// True once the screen asked this engine for its settings.
+    pub asked: bool,
+    /// The engine name draft.
+    pub name: Option<String>,
+    /// The worker count draft.
+    pub workers: Option<u16>,
+    /// The budget draft, in percent.
+    pub budget: Option<u8>,
+    /// The block size draft, in frames.
+    pub block: Option<u16>,
+    /// The drafts of Tunnel paths A and B.
+    pub tunnel: [Option<String>; 2],
+    /// The AES67 interface draft.
+    pub aes67: Option<String>,
+    /// The AES67 master draft: `Some(None)` turns master off.
+    #[allow(
+        clippy::option_option,
+        reason = "absent: no draft; Some(None): master off, as the wire has it"
+    )]
+    pub master: Option<Option<u8>>,
+    /// The group of the last change: its outcome shows there.
+    pub sent: Option<Group>,
+    /// The change that waits for its second click.
+    pub armed: Option<Armed>,
+}
+
+/// A group of settings on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    /// Name, workers and budget.
+    Engine,
+    /// The block size.
+    Audio,
+    /// The MIDI inputs.
+    Midi,
+    /// Tunnel and AES67 interfaces.
+    Network,
+}
+
+/// A change that waits for its second click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Armed {
+    /// The show rate.
+    Rate(SampleRate),
+    /// The changes of a group.
+    Apply(Group),
+    /// A new session.
+    Restart,
+}
+
+/// True if `text` is `IPv4[/PREFIX]` with a prefix of 0 to 32, as the
+/// host reads an interface.
+pub fn interface_ok(text: &str) -> bool {
+    let (address, prefix) = text.split_once('/').unwrap_or((text, "24"));
+    address.parse::<Ipv4Addr>().is_ok() && prefix.parse::<u8>().is_ok_and(|prefix| prefix <= 32)
+}
+
+/// Asks for the settings once per engine.
+pub(super) fn ask(cx: &mut Cx<'_>) {
+    let view = &mut cx.view.setup.host;
+    if cx.online && !view.asked && cx.mirror.host_settings().is_none() {
+        view.asked = true;
+        cx.commands
+            .push(Command::Request(Request::Host(HostRequest::Read)));
+    }
+}
+
+/// Clears the armed change on Esc.
+pub(super) fn escape(ui: &Ui, cx: &mut Cx<'_>) {
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        cx.view.setup.host.armed = None;
+    }
+}
+
+/// Sends `changes` of `group`.
+fn send(cx: &mut Cx<'_>, group: Group, changes: Vec<HostChange>) {
+    cx.view.setup.host.sent = Some(group);
+    cx.commands
+        .push(Command::Request(Request::Host(HostRequest::Change(
+            changes,
+        ))));
+}
+
+/// Apply for the `changes` of `group`. A change that starts a new session
+/// needs a second click. Returns true when the changes went.
+fn apply(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: Group, changes: &[HostChange]) -> bool {
+    let online = cx.online && !changes.is_empty();
+    let session = changes
+        .iter()
+        .any(|change| change.effect(&show.clock) == HostEffect::NewSession);
+    let clicked = if session {
+        two_step(
+            ui,
+            &mut cx.view.setup.host.armed,
+            Armed::Apply(group),
+            "Apply",
+            "Confirm apply",
+            online,
+        )
+    } else {
+        action(ui, "Apply", online, false).clicked()
+    };
+    if clicked {
+        send(cx, group, changes.to_vec());
+    }
+    clicked
+}
+
+/// The warning under an armed change.
+fn armed_note(ui: &mut Ui, cx: &Cx<'_>, armed: Armed, what: &str) {
+    if cx.view.setup.host.armed == Some(armed) {
+        note(
+            ui,
+            &format!("{what} starts a new session: audio stops for a moment. Esc cancels."),
+            Token::Warn,
+        );
+    }
+}
+
+/// What became of the last change of `group`.
+fn outcome(ui: &mut Ui, cx: &Cx<'_>, group: Group) {
+    if cx.view.setup.host.sent != Some(group) {
+        return;
+    }
+    match cx.mirror.host_outcome() {
+        Some(HostOutcome::Refused(reason)) => {
+            note(ui, &format!("Not saved: {reason}."), Token::Warn);
+        }
+        Some(HostOutcome::Applied(effects)) => {
+            let words = if effects.contains(&HostEffect::NewSession) {
+                "Saved. A new session started with it."
+            } else if effects.contains(&HostEffect::NextStart) {
+                "Saved. The name shows on the network from the next start of the engine."
+            } else {
+                "Saved."
+            };
+            note(ui, words, Token::Dim);
+        }
+        None => {}
+    }
+}
+
+/// A label, then the contents, on one line.
+fn row(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        cell(ui, label, LABEL, Role::Body, Token::Dim);
+        contents(ui);
+    });
+    ui.add_space(space::S4);
+}
+
+/// The engine name, workers and budget, with Apply. Without the host's
+/// settings, the worker count of the capabilities.
+pub(super) fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, caps: &Capabilities) {
+    let Some(settings) = cx.mirror.host_settings().cloned() else {
+        status(ui, "Workers", &caps.workers.to_string(), Token::Text);
+        return;
+    };
+    let view = &mut cx.view.setup.host;
+    row(ui, "Name", |ui| {
+        let mut name = view.name.clone().unwrap_or_else(|| settings.name.clone());
+        text_field(ui, &mut name, "Engine name", COLUMN - LABEL - space::S8);
+        view.name = (name != settings.name).then_some(name);
+    });
+    row(ui, "Workers", |ui| {
+        let mut workers = view.workers.unwrap_or(caps.workers);
+        number(ui, &mut workers, 1..=u16::MAX, FIELD);
+        view.workers = (workers != caps.workers).then_some(workers);
+        let words = if settings.workers.is_some() {
+            "set here"
+        } else {
+            "machine default"
+        };
+        text(ui, words, Role::Body, Token::Dim);
+    });
+    let budget = settings.budget.unwrap_or(70);
+    row(ui, "Budget", |ui| {
+        let mut percent = view.budget.unwrap_or(budget);
+        number(ui, &mut percent, 1..=100, FIELD);
+        view.budget = (percent != budget).then_some(percent);
+        text(ui, "% of a block", Role::Body, Token::Dim);
+    });
+    let mut changes = Vec::new();
+    if let Some(name) = view.name.as_ref().map(|name| name.trim().to_owned()) {
+        changes.push(HostChange::Name(name));
+    }
+    if let Some(workers) = view.workers.and_then(NonZeroU16::new) {
+        changes.push(HostChange::Workers(workers));
+    }
+    if let Some(percent) = view.budget {
+        changes.push(HostChange::Budget(percent));
+    }
+    ui.horizontal(|ui| {
+        if apply(ui, cx, show, Group::Engine, &changes) {
+            let view = &mut cx.view.setup.host;
+            (view.name, view.workers, view.budget) = (None, None, None);
+        }
+    });
+    armed_note(
+        ui,
+        cx,
+        Armed::Apply(Group::Engine),
+        "A new worker count or budget",
+    );
+    outcome(ui, cx, Group::Engine);
+}
+
+/// The audio I/O after the device list: Refresh, the show rate, the
+/// block size and the channels of the clock source, with the names of the
+/// open device.
+pub(super) fn audio(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    if action(ui, "Refresh", cx.online, false)
+        .on_hover_text("List the audio devices and MIDI inputs again")
+        .clicked()
+    {
+        cx.commands
+            .push(Command::Request(Request::Host(HostRequest::Devices)));
+        cx.commands
+            .push(Command::Request(Request::Host(HostRequest::Read)));
+    }
+    ui.add_space(space::S8);
+    rate(ui, cx, show);
+    block(ui, cx, show);
+    channels(ui, cx, show);
+}
+
+/// The show rate, with a second click to change it.
+fn rate(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    let khz = |rate: SampleRate| format!("{} kHz", rate.hz() / 1_000);
+    row(ui, "Rate", |ui| {
+        cell(ui, &khz(show.rate), FIELD, Role::Body, Token::Text);
+        for rate in SampleRate::ALL
+            .into_iter()
+            .filter(|rate| *rate != show.rate)
+        {
+            if two_step(
+                ui,
+                &mut cx.view.setup.host.armed,
+                Armed::Rate(rate),
+                &format!("Use {}", khz(rate)),
+                &format!("Confirm {}", khz(rate)),
+                cx.online,
+            ) {
+                cx.transact(vec![Edit::SetRate(rate)]);
+            }
+        }
+    });
+    if let Some(Armed::Rate(rate)) = cx.view.setup.host.armed {
+        armed_note(ui, cx, Armed::Rate(rate), "A new rate");
+        if !matches!(show.clock, ClockSource::Local(_)) {
+            note(
+                ui,
+                "The show waits for a clock at its rate: set the network to it too.",
+                Token::Warn,
+            );
+        }
+    }
+}
+
+/// The block size: a control for a local device that takes one; else the
+/// block and who sets it.
+fn block(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    let caps = cx.mirror.capabilities();
+    let running = caps.map(|caps| caps.block_frames);
+    let kind = active_backend(show, caps).map(|backend| backend.kind);
+    let fixed = match (&show.clock, kind) {
+        (ClockSource::Tunnel, _) => Some("the Tunnel system sets it"),
+        (ClockSource::Aes67 { .. }, _) => Some("AES67 runs 1 ms blocks"),
+        (ClockSource::Local(_), Some(BackendKind::Jack)) => Some("the JACK server sets it"),
+        (ClockSource::Local(_), _) => None,
+    };
+    let settings = cx.mirror.host_settings().cloned();
+    match (fixed, settings) {
+        (None, Some(settings)) => {
+            let (low, high) = settings.blocks.unwrap_or((1, 1024));
+            let view = &mut cx.view.setup.host;
+            row(ui, "Block", |ui| {
+                let mut frames = view.block.unwrap_or(settings.block);
+                number(ui, &mut frames, low.max(1)..=high.min(1024), FIELD);
+                view.block = (frames != settings.block).then_some(frames);
+                text(ui, "frames", Role::Body, Token::Dim);
+            });
+            let changes: Vec<HostChange> = view.block.map(HostChange::Block).into_iter().collect();
+            ui.horizontal(|ui| {
+                if apply(ui, cx, show, Group::Audio, &changes) {
+                    cx.view.setup.host.block = None;
+                }
+            });
+            armed_note(ui, cx, Armed::Apply(Group::Audio), "A new block size");
+            outcome(ui, cx, Group::Audio);
+        }
+        (fixed, _) => {
+            let frames =
+                running.map_or_else(|| "—".to_owned(), |frames| format!("{frames} frames"));
+            let words = fixed.map_or(frames.clone(), |why| format!("{frames}: {why}"));
+            status(ui, "Block", &words, Token::Text);
+        }
+    }
+}
+
+/// The channel counts of the clock source and the names of the open
+/// device.
+fn channels(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
+    let Some(backend) = active_backend(show, cx.mirror.capabilities()) else {
+        return;
+    };
+    status(
+        ui,
+        "Channels",
+        &format!("{} in, {} out", backend.inputs, backend.outputs),
+        Token::Text,
+    );
+    if backend.input_names.is_empty() && backend.output_names.is_empty() {
+        return;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("port-names")
+        .max_height(LINE * 6.0)
+        .show(ui, |ui| {
+            let names = |prefix, names: &[String]| {
+                (0..u16::try_from(names.len()).unwrap_or(u16::MAX))
+                    .map(|index| {
+                        let channel = lambda_model::IoChannel(index);
+                        port_label(prefix, channel, 1, names)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for label in names("In", &backend.input_names)
+                .into_iter()
+                .chain(names("Out", &backend.output_names))
+            {
+                cell(ui, &label, COLUMN, Role::Body, Token::Dim);
+            }
+        });
+}
+
+/// The MIDI inputs that exist, as switches; an input that is set and
+/// missing shows as missing.
+pub(super) fn midi_inputs(ui: &mut Ui, cx: &mut Cx<'_>) {
+    section(ui, "MIDI inputs");
+    let Some(settings) = cx.mirror.host_settings().cloned() else {
+        text(ui, "Reading the host settings.", Role::Body, Token::Dim);
+        return;
+    };
+    let available = settings.midi_available.clone().unwrap_or_default();
+    let mut names = available.clone();
+    names.extend(
+        settings
+            .midi_inputs
+            .iter()
+            .filter(|name| !available.contains(name))
+            .cloned(),
+    );
+    if names.is_empty() {
+        text(ui, "No MIDI inputs found.", Role::Body, Token::Dim);
+    }
+    for name in &names {
+        let on = settings.midi_inputs.contains(name);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
+            let label = if on { "On" } else { "Off" };
+            if toggle(ui, label, cx.online, on, Token::Text, Some(40.0)).clicked() {
+                let inputs: Vec<String> = if on {
+                    settings
+                        .midi_inputs
+                        .iter()
+                        .filter(|input| *input != name)
+                        .cloned()
+                        .collect()
+                } else {
+                    settings
+                        .midi_inputs
+                        .iter()
+                        .cloned()
+                        .chain([name.clone()])
+                        .collect()
+                };
+                send(cx, Group::Midi, vec![HostChange::MidiInputs(inputs)]);
+            }
+            cell(ui, name, COLUMN - 48.0, Role::Body, Token::Text);
+        });
+        if !available.contains(name) {
+            note(ui, "Not found now. The engine tries it again.", Token::Warn);
+        }
+        ui.add_space(space::S4);
+    }
+    if settings.midi_available.is_none() {
+        note(ui, "The engine cannot list its MIDI inputs.", Token::Warn);
+    }
+    outcome(ui, cx, Group::Midi);
+}
+
+/// A text field for an interface. The draft holds the text while it
+/// differs from `saved`.
+fn interface_field(ui: &mut Ui, label: &str, draft: &mut Option<String>, saved: &str) {
+    row(ui, label, |ui| {
+        let mut value = draft.clone().unwrap_or_else(|| saved.to_owned());
+        text_field(ui, &mut value, "IPv4/prefix", COLUMN - LABEL - space::S8);
+        *draft = (value.trim() != saved).then(|| value.trim().to_owned());
+    });
+}
+
+/// The network audio interfaces: Tunnel paths A and B, and (where the
+/// engine runs AES67) the AES67 interface and master mode.
+pub(super) fn network(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "Network audio");
+    let Some(settings) = cx.mirror.host_settings().cloned() else {
+        text(ui, "Reading the host settings.", Role::Body, Token::Dim);
+        return;
+    };
+    let runs_aes67 = cx
+        .mirror
+        .capabilities()
+        .is_some_and(|caps| caps.aes67.is_some());
+    let view = &mut cx.view.setup.host;
+    let saved = |index: usize| {
+        settings
+            .tunnel_interfaces
+            .get(index)
+            .cloned()
+            .unwrap_or_default()
+    };
+    interface_field(ui, "Tunnel path A", &mut view.tunnel[0], &saved(0));
+    interface_field(ui, "Tunnel path B", &mut view.tunnel[1], &saved(1));
+    if runs_aes67 {
+        aes67_fields(ui, view, &settings);
+    }
+    let tunnel: [String; 2] =
+        [0, 1].map(|index| view.tunnel[index].clone().unwrap_or_else(|| saved(index)));
+    let mut bad = Vec::new();
+    for (path, text) in ["Tunnel path A", "Tunnel path B"].iter().zip(&tunnel) {
+        if !text.is_empty() && !interface_ok(text) {
+            bad.push(*path);
+        }
+    }
+    if tunnel[0].is_empty() && !tunnel[1].is_empty() {
+        bad.push("Tunnel path A");
+    }
+    let mut changes = Vec::new();
+    if view.tunnel.iter().any(Option::is_some) {
+        changes.push(HostChange::TunnelInterfaces(
+            tunnel
+                .iter()
+                .filter(|text| !text.is_empty())
+                .cloned()
+                .collect(),
+        ));
+    }
+    if let Some(text) = view.aes67.clone() {
+        if !text.is_empty() && !interface_ok(&text) {
+            bad.push("AES67 interface");
+        }
+        changes.push(HostChange::Aes67Interface(
+            (!text.is_empty()).then_some(text),
+        ));
+    }
+    if let Some(master) = view.master {
+        changes.push(HostChange::Aes67Master(master));
+    }
+    if !bad.is_empty() {
+        note(
+            ui,
+            &format!(
+                "{} needs an IPv4 address, with an optional prefix: 10.0.0.2/24.",
+                bad.join(" and ")
+            ),
+            Token::Warn,
+        );
+        changes.clear();
+    }
+    ui.horizontal(|ui| {
+        if apply(ui, cx, show, Group::Network, &changes) {
+            let view = &mut cx.view.setup.host;
+            (view.tunnel, view.aes67, view.master) = ([None, None], None, None);
+        }
+    });
+    armed_note(
+        ui,
+        cx,
+        Armed::Apply(Group::Network),
+        "A new interface of the running clock",
+    );
+    note(
+        ui,
+        "An empty Tunnel path A turns Tunnel off. The control link stays: it listens on every interface.",
+        Token::Dim,
+    );
+    outcome(ui, cx, Group::Network);
+}
+
+/// The AES67 interface and PTP master mode, with priority1 while it is on.
+fn aes67_fields(ui: &mut Ui, view: &mut HostView, settings: &HostSettings) {
+    let aes67 = settings.aes67_interface.clone().unwrap_or_default();
+    interface_field(ui, "AES67 interface", &mut view.aes67, &aes67);
+    row(ui, "PTP master", |ui| {
+        let master = view.master.unwrap_or(settings.aes67_master);
+        let on = master.is_some();
+        let label = if on { "On" } else { "Off" };
+        let next = if toggle(ui, label, true, on, Token::Text, Some(40.0)).clicked() {
+            if on { None } else { Some(DEFAULT_PRIORITY1) }
+        } else if let Some(mut priority1) = master {
+            number(ui, &mut priority1, 0..=254, FIELD);
+            text(ui, "priority1", Role::Body, Token::Dim);
+            Some(priority1)
+        } else {
+            None
+        };
+        view.master = (next != settings.aes67_master).then_some(next);
+    });
+}
+
+/// A new plug-in scan, with its state.
+pub(super) fn plugins(ui: &mut Ui, cx: &mut Cx<'_>) {
+    section(ui, "Plug-ins");
+    let scanning = cx
+        .mirror
+        .waits_for_host(|request| *request == HostRequest::ScanPlugins);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        if action(ui, "Scan again", cx.online && !scanning, false)
+            .on_hover_text("Find plug-ins installed since the last scan. Racks keep playing.")
+            .clicked()
+        {
+            cx.commands
+                .push(Command::Request(Request::Host(HostRequest::ScanPlugins)));
+        }
+        if scanning {
+            state(ui, Token::Warn, "Scanning", Token::Text);
+        }
+    });
+}
+
+/// A new session of the engine, on a second click.
+pub(super) fn restart(ui: &mut Ui, cx: &mut Cx<'_>) {
+    section(ui, "Session");
+    if two_step(
+        ui,
+        &mut cx.view.setup.host.armed,
+        Armed::Restart,
+        "Restart the engine",
+        "Confirm restart",
+        cx.online,
+    ) {
+        cx.commands
+            .push(Command::Request(Request::Host(HostRequest::Restart)));
+    }
+    if cx.view.setup.host.armed == Some(Armed::Restart) {
+        note(
+            ui,
+            "The engine starts a new session: audio stops for a moment. Esc cancels.",
+            Token::Warn,
+        );
+    } else {
+        note(
+            ui,
+            "A new session clears DSP faults and opens the clock again.",
+            Token::Dim,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interface_ok;
+
+    /// The screen accepts the interface text that the host accepts, so
+    /// Apply does not send a value that the host refuses.
+    #[test]
+    fn interfaces_are_ipv4_with_an_optional_prefix() {
+        for good in ["10.0.0.2", "10.0.0.2/24", "192.168.1.20/32", "0.0.0.0/0"] {
+            assert!(interface_ok(good), "{good}");
+        }
+        for bad in ["", "10.0.0.300", "10.0.0.2/33", "host", "10.0.0.2/", "::1"] {
+            assert!(!interface_ok(bad), "{bad}");
+        }
+    }
+}

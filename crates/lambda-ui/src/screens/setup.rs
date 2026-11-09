@@ -1,15 +1,21 @@
 //! Setup: engine status and capabilities, the running show and the show
 //! library, the clock source, the MIDI map and the OSC settings.
 //!
-//! The show name, the clock source, the MIDI map and OSC are part of the
-//! show, so each change is a transaction. A new clock source, or a new PTP
-//! domain of the AES67 clock, restarts the engine, so it needs a
-//! confirmation. With the AES67 clock, the clock source shows the PTP
-//! state, the grandmaster and the offset from it. The show library uses show
+//! The show name, the clock source, the rate, the MIDI map and OSC are part
+//! of the show, so each change is a transaction. A new clock source, a new
+//! rate, or a new PTP domain of the AES67 clock, restarts the engine, so it
+//! needs a confirmation. "Audio and I/O" lists the devices as clock
+//! sources, with the rate, the block size and the channels; with the AES67
+//! clock it shows the PTP state, the grandmaster and the offset from it.
+//! The host settings ([`host`]) are host requests: the engine name,
+//! workers and budget, the block size, the MIDI inputs, the network audio
+//! interfaces, a new plug-in scan and a new session. The show library uses show
 //! requests: list, save, save as, load, rename and delete. New show makes a
 //! show from a starter in place of the running show; like Load and Delete,
 //! it needs a confirmation. MIDI learn binds the next MIDI message that the
 //! engine's inputs receive; the host report says if they run.
+
+mod host;
 
 use std::num::NonZeroU16;
 
@@ -34,6 +40,8 @@ use crate::theme::{LINE, Role, Token, space};
 
 /// The width of the engine and clock columns.
 const COLUMN: f32 = 320.0;
+/// The width of the MIDI column: a binding row is wider.
+const MIDI_COLUMN: f32 = 440.0;
 /// The width of a label in a status row.
 const LABEL: f32 = 128.0;
 /// The width of a load bar.
@@ -61,6 +69,8 @@ pub struct SetupView {
     pub new_show: Option<NewShow>,
     /// The engine's show library.
     pub library: ShowLibrary,
+    /// The host settings drafts.
+    pub host: host::HostView,
 }
 
 /// What the new-show form asks for.
@@ -108,6 +118,7 @@ impl SetupView {
         self.save_as = None;
         self.new_show = None;
         self.library = ShowLibrary::default();
+        self.host = host::HostView::default();
     }
 }
 
@@ -177,6 +188,8 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         return;
     };
     learn(cx, show);
+    host::ask(cx);
+    host::escape(ui, cx);
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
@@ -191,13 +204,20 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                     ui.set_width(COLUMN);
                     running_show(ui, cx, show);
                     library(ui, cx, show);
-                    clock(ui, cx, show);
+                    audio_io(ui, cx, show);
                     osc(ui, cx, show);
                 });
                 ui.vertical(|ui| {
-                    ui.set_width((ui.available_width() - space::S16).max(COLUMN));
+                    ui.set_width(MIDI_COLUMN);
                     midi_map(ui, cx, show);
                     new_binding(ui, cx, show);
+                    host::midi_inputs(ui, cx);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(COLUMN);
+                    host::network(ui, cx, show);
+                    host::plugins(ui, cx);
+                    host::restart(ui, cx);
                 });
             });
             ui.add_space(space::S24);
@@ -259,10 +279,12 @@ fn micros(ns: u32) -> String {
     format!("{:.0} µs", f64::from(ns) / 1_000.0)
 }
 
-/// The engine status: capabilities, admitted load, telemetry, backends.
-fn engine(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
+/// The engine status: capabilities, the engine settings, admitted load,
+/// telemetry, backends.
+fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Engine");
-    let Some(caps) = cx.mirror.capabilities() else {
+    let mirror = cx.mirror;
+    let Some(caps) = mirror.capabilities() else {
         text(ui, "No capabilities yet.", Role::Body, Token::Dim);
         return;
     };
@@ -297,13 +319,13 @@ fn engine(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
         &format!("{} samples, {:.2} ms", caps.latency, ms(caps.latency)),
         Token::Text,
     );
-    status(ui, "Workers", &caps.workers.to_string(), Token::Text);
     let basis = match caps.budget.basis {
         BudgetBasis::Estimate => ("Estimated costs", Token::Warn),
         BudgetBasis::Measured => ("Measured on this machine", Token::Text),
     };
     status(ui, "Costs", basis.0, basis.1);
-    if let Some(admitted) = cx.mirror.load().filter(|load| load.budget_ns > 0) {
+    host::engine(ui, cx, show, caps);
+    if let Some(admitted) = mirror.load().filter(|load| load.budget_ns > 0) {
         let share = f64::from(admitted.used_ns) / f64::from(admitted.budget_ns);
         load(
             ui,
@@ -628,11 +650,12 @@ fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     }
 }
 
-/// The clock source: a local device by name, Tunnel, or AES67 with its
-/// PTP domain. AES67 is a choice only when the engine runs it. With the
-/// AES67 clock, the PTP state follows.
-fn clock(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "Clock source");
+/// Audio and I/O: the clock source (a local device by name, Tunnel, or
+/// AES67 with its PTP domain), Refresh, the show rate, the block size and
+/// the channels. AES67 is a choice only when the engine runs it. With the
+/// AES67 clock, the PTP state follows the devices.
+fn audio_io(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "Audio and I/O");
     ui.spacing_mut().item_spacing.y = 0.0;
     let caps = cx.mirror.capabilities();
     let mut choices: Vec<(ClockSource, String, String)> = caps
@@ -711,6 +734,7 @@ fn clock(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     if aes67_clock {
         ptp(ui, cx);
     }
+    host::audio(ui, cx, show);
     note(
         ui,
         "One clock domain per show: the other backend is not available in this show.",
