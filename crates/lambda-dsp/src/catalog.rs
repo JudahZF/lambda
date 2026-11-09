@@ -168,6 +168,24 @@ impl FxKind {
         !matches!(self, Self::Plugin)
     }
 
+    /// True if the kind's kernel reports gain reduction for a meter: its
+    /// [`crate::Fx::gain_reduction_db`] can be above 0. False for kinds
+    /// that always report 0 and for [`FxKind::Plugin`].
+    pub const fn reports_gain_reduction(self) -> bool {
+        matches!(
+            self,
+            Self::Compressor
+                | Self::Gate
+                | Self::Expander
+                | Self::DeEsser
+                | Self::DynamicEq
+                | Self::Multiband
+                | Self::CharacterCompressor
+                | Self::DualExpander
+                | Self::TransientShaper
+        )
+    }
+
     /// True if the kind is in the Qubit FX baseline: the kinds up to
     /// [`FxKind::ToneSaturation`]. Qubit does not run reverb, delay,
     /// plug-ins or the kinds from code 13 on; the Qubit role decides when

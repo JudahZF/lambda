@@ -11,7 +11,7 @@
 //! keeps the values as the show holds them. Remove still works.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
-use lambda_model::{FxInstance, FxKind, ParamDesc, ParamKind, ParamRef, ParamValue};
+use lambda_model::{FxInstance, ParamDesc, ParamKind, ParamRef, ParamValue};
 
 use crate::app::{Armed, Cx};
 use crate::scale::Scale;
@@ -21,22 +21,6 @@ use crate::theme::{LINE, Role, Token, space};
 
 /// The narrowest column of parameters.
 const PARAM_COLUMN: f32 = 240.0;
-
-/// True if the kind reports gain reduction.
-pub const fn reduces_gain(kind: FxKind) -> bool {
-    matches!(
-        kind,
-        FxKind::Compressor
-            | FxKind::Gate
-            | FxKind::Expander
-            | FxKind::DeEsser
-            | FxKind::DynamicEq
-            | FxKind::Multiband
-            | FxKind::CharacterCompressor
-            | FxKind::DualExpander
-            | FxKind::TransientShaper
-    )
-}
 
 /// The FX panel of one instance: bypass, remove, gain reduction and every
 /// parameter. Remove is apart from Bypass and needs a second click. When
@@ -61,7 +45,7 @@ pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool) -> bo
         );
     });
     ui.add_space(space::S8);
-    if running && reduces_gain(fx.kind) {
+    if running && fx.kind.reports_gain_reduction() {
         reduction_row(ui, cx, fx);
     }
     if let Some(data) = &fx.plugin {

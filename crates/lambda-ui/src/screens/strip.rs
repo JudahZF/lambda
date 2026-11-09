@@ -19,7 +19,6 @@ use lambda_model::{
 use crate::app::{Cx, Overlay, Screen};
 use crate::meters::{Peak, fraction};
 use crate::scale::{Scale, fader_label};
-use crate::screens::fx::reduces_gain;
 use crate::screens::patch::io_label;
 use crate::theme::widgets::{
     ChipTone, card, chip_at, chip_width, dashed_rect, dot, drag_position, focus_outline, galley,
@@ -281,7 +280,7 @@ impl SlotState {
 /// The gain reduction of a running FX that reports it, in dB, when it is
 /// at least half a dB.
 pub fn reduction(cx: &Cx<'_>, instance: &FxInstance) -> Option<f32> {
-    if !reduces_gain(instance.kind) || instance.bypass {
+    if !instance.kind.reports_gain_reduction() || instance.bypass {
         return None;
     }
     cx.mirror

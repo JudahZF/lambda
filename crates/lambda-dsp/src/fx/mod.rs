@@ -180,6 +180,52 @@ mod tests {
         assert!(Fx::new(FxKind::Plugin, &config).is_none());
     }
 
+    /// `FxKind::reports_gain_reduction` agrees with the kernels: a kind that
+    /// says true meters some reduction, and a kind that says false never
+    /// does. Each kind runs at its defaults, with every parameter at its
+    /// minimum and with every parameter at its maximum, on loud noise, then
+    /// silence, then noise again.
+    #[test]
+    fn gain_reduction_flag_matches_the_kernels() {
+        let config = KernelConfig::new(SampleRate::Hz48000, Width::Mono, MAX_BLOCK_FRAMES)
+            .expect("valid config");
+        let mut seed = 0x9e37_79b9_u32;
+        let noise: Vec<f32> = (0..MAX_BLOCK_FRAMES * 10)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                f32::from(u16::try_from(seed >> 16).expect("16 bits")) / 32_768.0 - 1.0
+            })
+            .collect();
+        let silence = vec![0.0; noise.len()];
+        for kind in FxKind::KERNELS {
+            let mut largest = 0.0_f32;
+            for extreme in [None, Some(false), Some(true)] {
+                let mut fx = Fx::new(kind, &config).expect("a kernel kind");
+                if let Some(maximum) = extreme {
+                    for param in kind.params() {
+                        fx.set_param(param.id, if maximum { param.max } else { param.min });
+                    }
+                }
+                for signal in [&noise, &silence, &noise] {
+                    let mut audio = signal.clone();
+                    for block in audio.chunks_mut(MAX_BLOCK_FRAMES) {
+                        fx.process(&mut [block]);
+                        largest = largest.max(fx.gain_reduction_db());
+                    }
+                }
+            }
+            assert_eq!(
+                kind.reports_gain_reduction(),
+                largest > 0.0,
+                "{}: largest reduction {largest} dB",
+                kind.name()
+            );
+        }
+        assert!(!FxKind::Plugin.reports_gain_reduction());
+    }
+
     /// The `Kernel` contract: a kernel ignores a parameter ID it does not
     /// list, and does not panic on it.
     #[test]
