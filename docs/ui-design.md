@@ -1,6 +1,7 @@
 # Lambda UI design
 
-Status: implemented 6 November 2026; mix mode (§4.1) 9 November 2026. It
+Status: implemented 6 November 2026; mix mode (§4.1), the verbs (§3.1),
+names and the layer drag 9 November 2026. It
 replaces the Quanta Bench style (one monospace face, hairline columns,
 inverted selection). The style is
 Superposition's (`../superposition/docs/ui-design.md`), after T3 Code's
@@ -61,7 +62,9 @@ buttons and tabs 26 px, toggles, pickers and rows 22 px, chips 18 px.
 ## 3. Frame
 
 Top bar, left to right: `λ Lambda`, the show name with its channel and bus
-counts, the screen tabs, and while a mix is active, the mix state (§4.1).
+counts, the screen tabs, the verbs Copy, Paste and Reset with the armed
+verb and the clipboard in words (§3.1), and while a mix is active, the mix
+state (§4.1).
 At the right: the engine readouts in mono (DSP,
 misses, underruns, a waiting transaction, rate, block, latency, workers),
 then the engine pill (`PC · Online`, `Connecting`, `Offline`). Readouts
@@ -69,7 +72,14 @@ that do not fit are left out whole, from the end.
 
 Banners sit under the top bar, one per notice: a rounded card in the tint
 of its level, the title in the level colour, the message, and its actions
-at the right.
+at the right. A line of the UI itself, such as what a paste did, uses the
+same banner as the engine's notice and replaces it: the title is the verb,
+in the info colour, or in the warn colour when the UI refused. It stays
+until Dismiss, Esc or the next notice.
+
+Esc does the first of these that applies: it closes the overlay, cancels a
+rename in place, disarms a two-step action, disarms the verb, ends the mix,
+or dismisses the notice.
 
 The name bar sits at the bottom of every screen. Each strip has a 112 px
 tile in the mixer's layer: the strip colour as a top bar and a faint wash,
@@ -85,7 +95,63 @@ Under the layer rail, the layer cell shows the shown layer's letter and
 steps to the previous (‹) or next (›) layer, so the layer changes from
 every screen. In
 edit mode the tiles and empty columns have a dashed accent outline, and a
-click on one opens the strip picker for its column.
+click on one opens the strip picker for its column. A tile also drags onto
+another column of the layer: the column under the pointer has an accent
+ring and says "Move here", and the drop swaps the two columns (one
+`PutLayer`), so an empty column takes the strip and leaves its own column
+empty.
+
+### 3.1 Copy, Paste and Reset
+
+As the verb keys of a console: a click on Copy, Paste or Reset in the top
+bar arms the verb (`View::verb`, UI state), and the next click on a target
+does the verb in place of the target's usual action. The armed verb's
+button is lit, and the words beside it say what to click (`Paste EQ 4 from
+Vox insert 2: click insert positions`); with no verb armed they name the
+clipboard (`Clipboard: …`). Valid targets have an accent ring, a wash on
+hover and a hover that says what a click does; other controls work as
+usual. Copy disarms after one target. Paste and Reset stay armed for many
+targets until Esc or a second click on the button. Paste needs a
+clipboard; Paste and Reset need the link.
+
+The targets:
+
+- An insert: a slot of a mixer column, or an insert block of the strip
+  page. Copy and Reset need an FX there; Paste takes any position that the
+  strip has.
+- A strip's processing: its name tile, or its name in the strip page
+  header. That is every insert, and for a channel its trim, polarity,
+  alignment and pan. Not its name, colour, fader, mute, solo, sends or
+  patch.
+- A strip's sends: its Mix button (column, tile chip, bus page), for Copy
+  and Paste. Every send, with level, pan, tap and on.
+
+The clipboard (`View::clipboard`) holds values, not the source's IDs, so it
+works after the source is gone. It lasts for the session.
+
+Each paste is one transaction, plus parameter sets where nothing structural
+changes:
+
+- An insert onto a position: an empty position gets a new FX at the
+  strip's width; an FX of the same kind takes the values and the bypass
+  (sets only); another kind is replaced (remove, then create). A plug-in is
+  always replaced, so its state, values and latency reserve come whole.
+- A strip onto a strip: position by position as above; a position that the
+  copy has empty, or does not have, becomes empty. Then, from a channel to
+  a channel, the input values and pan. When the copy fills a position that
+  the target lacks (8 against 4), nothing is pasted and the line says why.
+- Sends onto a strip: each send that the target lacks is added, and every
+  copied send's level, pan, tap and on are set. A send that would make a
+  loop (or to the strip itself) is left out, and the line names it. The
+  target's other sends stay.
+
+Reset sets an insert to the catalogue defaults of its kind, bypass off (a
+plug-in only turns bypass off: its values are not in the catalogue), and a
+strip's inserts so, with its input values and pan at the model defaults. It
+removes nothing, and it is not on the Mix button.
+
+Each action shows one line as the notice: `Copied EQ 4 from Vox insert 2`,
+`Pasted the processing of Vox to Kick`, or why it did not.
 
 ## 4. Mixer
 
@@ -96,7 +162,10 @@ under the layers and "Layer…" over Edit.
 
 - The strip picker (a click on an empty column, or in edit mode on any
   name tile) lists every channel and bus with its number, marks the current
-  one, and has Clear column, Add channels… and Add bus….
+  one, and has Clear column, Add channels… and Add bus…. With "Fill from
+  here" on, a pick puts that strip on this column and the strips after it,
+  in show order, on the columns after it to the end of the layer (one
+  `PutLayer`); columns past the last strip stay.
 - "+ New" adds a layer at the end, with the next strips that are on no
   layer.
 - "Layer…" moves the shown layer up or down, adds a layer, or removes it
@@ -122,7 +191,8 @@ one sentence, and the one action that fixes it ("Add main bus…" opens the
 add-bus form on Main; "Open Patch" opens the Patch screen).
 
 The add-channels form selects the template named Standard when the show
-has one ("None" stays a choice). "Patch inputs" (on) patches source A of
+has one ("None" stays a choice). Each template row has Remove, then
+Confirm, which removes the template and leaves the form open. "Patch inputs" (on) patches source A of
 each new channel to the next input that no channel uses, in order; a
 stereo channel takes the next free pair. Channels past the last free input
 stay unpatched. The add-bus form starts on Main when the show has no main
@@ -158,7 +228,8 @@ faders; Mix on a channel puts that channel's sends on the bus faders. Mix
 is on every column (an accent toggle under PFL and AFL), on the name tiles
 and on the strip page of a bus. One mix is active at a time. It is UI state
 (`View::mix`), not show state. Mix on the active mix, "End mix" in the top
-bar, or Esc with no overlay open and nothing armed ends it. A change of
+bar, or Esc with no overlay open and nothing armed (no two-step action, no
+verb) ends it. A change of
 layer or screen keeps it; the removal of its strip ends it. Turning a mix on
 shows the mixer.
 
@@ -208,8 +279,18 @@ Mix stays.
 
 The header: the colour, the number, the name, chips for width, input and
 insert count (and `Rejected`), then at the right previous, next and
-"Strip settings…". The settings popover holds the name, the colour, Move
-left and right, and Remove.
+"Strip settings…". A click on the name edits it in place: Enter renames
+the strip, Esc or a click elsewhere cancels. The settings popover holds the
+name, the colour, Move left and right, "Save inserts as template…" (a
+channel), "Name strips…" and Remove.
+
+- "Save inserts as template…" asks for a name (the strip's at first) and
+  saves each insert's kind, values and bypass by position as a new
+  template. A template holds built-in effects only, so plug-ins are left
+  out, and the form says so.
+- "Name strips…" asks for a prefix, a first number and a count, shows the
+  names it gives (`Names them Tom 1 to Tom 4.`), and names this strip and
+  the next strips of its kind in show order in one transaction.
 
 Under the header, the reasons of a rejection that names the strip.
 
@@ -218,18 +299,29 @@ alignment of a channel; preset, inputs and the count of sources of a bus),
 then the
 eight insert blocks. An insert block shows the FX name and its gain
 reduction or state. Empty positions are dashed; missing ones are hatched.
+An insert block with an FX drags onto an empty position of the same strip
+(`MoveFx`); the position under the pointer says "Move here". A filled
+position is not a target: `MoveFx` needs an empty one, so two moves in one
+transaction cannot swap two FX.
 
 The selected block opens in a popout under the row, with a caret that
 points at it. `View::insert` selects the block: `None` is the input. The
 input popout of a channel has the source, trim, polarity and alignment. The
-input popout of a bus has Mix (the bus becomes the active mix and the
+input popout of a bus has its input connections (32, 64, 128 or 256, as
+the engine offers; a pick sends `SetBusProfile`, and a refusal shows as
+usual), Mix (the bus becomes the active mix and the
 mixer shows), "+ Add source" (a picker of the strips that can send to the
 bus and do not; a click adds the send at the bus's preset tap), and its
 sources: each strip that sends to it, with On, Pre fader, Remove (two
 steps), the level, and the pan when the bus is stereo. A click on a
 source's name selects that strip. An insert
 popout has the FX state, Bypass and Remove, and the FX parameters. An
-empty insert's popout offers Add FX.
+empty insert's popout offers Add FX. A plug-in's page has its latency
+reserve as a number field with Apply, then "Confirm: recompiles" (a new
+reserve recompiles the show), and "Store state in show": the engine keeps a
+plug-in's state in the show only when a client asks
+(`PluginRequest::State`; it commits `SetPluginState` when the state
+changed).
 
 At the right: the sends card (on, pre fader, remove, level and pan of each
 send, and Add send) and the output card (pan, fader and meter, Mute, PFL,
@@ -249,3 +341,4 @@ Rename, and Refresh.
 - Response curves for EQ and dynamics in the blocks and the popout.
 - One shared token crate for Lambda and Superposition. Until then, a change
   to Superposition's tokens is copied here.
+- Undo, and Copy and Paste through the system clipboard.
