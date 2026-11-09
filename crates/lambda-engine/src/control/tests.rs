@@ -1054,6 +1054,136 @@ fn show_library_requests_and_shutdown_autosave_use_the_store() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// `New`, `SaveAs`, `Delete` and `Rename`: what each changes in the
+/// library and in the running show, and the delta that clients get.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one walk through the four requests")]
+fn new_save_as_delete_and_rename_keep_library_and_running_show_apart() {
+    let test = crate::store::test_support::TestStore::new();
+    let store = test.store.clone();
+    let original = empty_show();
+    let mut engine = start(config(8, Some(store.clone())), original.clone(), ()).unwrap();
+    let control = &mut engine.control;
+    let now = Instant::now();
+    let client = ClientId(1);
+    let mut out = vec![];
+    control.handle(
+        Origin::Client(client),
+        Request::Subscribe(Subscribe {
+            state: StateMode::Snapshot,
+            meters: vec![],
+            telemetry: false,
+            midi: false,
+        }),
+        now,
+        &mut out,
+    );
+
+    // New: a new ID, the old rate and clock, the starter sized from the
+    // engine's two inputs and two outputs. It is not stored.
+    let response = request(
+        control,
+        Request::Show(ShowRequest::New {
+            name: "Front".into(),
+            starter: Starter::FrontOfHouse,
+        }),
+        now,
+    );
+    assert_eq!(response, Response::Committed(control.revision()));
+    let new = control.show().clone();
+    assert_ne!(new.id, original.id);
+    assert_eq!(new.name, "Front");
+    assert_eq!((new.rate, &new.clock), (original.rate, &original.clock));
+    assert_eq!(new.patch.inputs.len(), 2);
+    assert!(store.list().unwrap().is_empty());
+
+    // SaveAs: the running show gets a new ID and is stored; the earlier
+    // entry stays.
+    assert_eq!(
+        request(control, Request::Show(ShowRequest::Save), now),
+        Response::Done
+    );
+    let response = request(
+        control,
+        Request::Show(ShowRequest::SaveAs {
+            name: "Front copy".into(),
+        }),
+        now,
+    );
+    assert_eq!(response, Response::Committed(control.revision()));
+    let copy = control.show().clone();
+    assert_ne!(copy.id, new.id);
+    assert_eq!(copy.channels, new.channels);
+    assert_eq!(store.load(copy.id).unwrap(), copy);
+    assert_eq!(store.load(new.id).unwrap().name, "Front");
+
+    // Rename of a stored show that is not running changes only the library.
+    let revision = control.revision();
+    assert_eq!(
+        request(
+            control,
+            Request::Show(ShowRequest::Rename {
+                show: new.id,
+                name: "Front A".into(),
+            }),
+            now,
+        ),
+        Response::Done
+    );
+    assert_eq!(store.load(new.id).unwrap().name, "Front A");
+    assert_eq!(control.revision(), revision);
+
+    // Rename of the running show renames it too, as a RenameShow edit.
+    out.clear();
+    let response = control.handle(
+        Origin::Local,
+        Request::Show(ShowRequest::Rename {
+            show: copy.id,
+            name: "Front B".into(),
+        }),
+        now,
+        &mut out,
+    );
+    assert_eq!(response, Response::Committed(control.revision()));
+    assert_eq!(control.show().name, "Front B");
+    assert_eq!(store.load(copy.id).unwrap().name, "Front B");
+    assert!(matches!(
+        &out[..],
+        [Outgoing { to, message: EngineMessage::Delta(delta) }]
+            if *to == client
+                && delta.change == Change::Edits(vec![Edit::RenameShow("Front B".into())])
+    ));
+
+    // Delete removes the entry, not the running show. A missing ID fails.
+    let running = control.show().clone();
+    assert_eq!(
+        request(control, Request::Show(ShowRequest::Delete(copy.id)), now),
+        Response::Done
+    );
+    assert_eq!(control.show(), &running);
+    assert!(matches!(
+        store.load(copy.id),
+        Err(crate::store::StoreError::NotFound(_))
+    ));
+    assert_eq!(
+        request(control, Request::Show(ShowRequest::Delete(copy.id)), now),
+        Response::Failed(Failure::ShowNotFound)
+    );
+    assert_eq!(
+        request(
+            control,
+            Request::Show(ShowRequest::Rename {
+                show: copy.id,
+                name: "Gone".into(),
+            }),
+            now,
+        ),
+        Response::Failed(Failure::ShowNotFound)
+    );
+    let names: Vec<String> = store.list().unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["Front A"]);
+}
+
 #[test]
 fn scene_store_update_scope_and_safes_commit_without_compilation() {
     let mut engine = engine(show_with_channel(channel("One")), 16);

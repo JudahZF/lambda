@@ -13,7 +13,7 @@ use lambda_engine::control::{ClientId, Origin, Outgoing};
 use lambda_engine::cost::{BudgetPercent, CostModel, Policy, WorkerChoice};
 use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
 use lambda_engine::{DEFAULT_HISTORY, EngineConfig, EngineControl};
-use lambda_model::{ClockSource, Edit, SampleRate, Show, ShowId};
+use lambda_model::{ClockSource, Edit, SampleRate, Show, ShowId, Starter};
 use lambda_protocol::{
     ClientMessage, ClockReport, EngineId, EngineMessage, Failure, HostReport, InputReport,
     NotReady, RedundancyState, Request, Response, ShowRequest, StateMode, Subscribe, Transaction,
@@ -600,13 +600,29 @@ fn edits_wait_for_the_switch_and_link_loss_is_not_one() {
     {
         let backup = pair.backup();
         assert!(backup.role.refuses(&edit()));
-        assert!(
-            backup
-                .role
-                .refuses(&Request::Show(ShowRequest::Load(ShowId::generate())))
-        );
+        let id = ShowId::generate();
+        for changes in [
+            ShowRequest::Load(id),
+            ShowRequest::New {
+                name: "New".into(),
+                starter: Starter::Empty,
+            },
+            ShowRequest::SaveAs { name: "As".into() },
+            ShowRequest::Rename {
+                show: id,
+                name: "Renamed".into(),
+            },
+        ] {
+            assert!(backup.role.refuses(&Request::Show(changes)));
+        }
         assert!(!backup.role.refuses(&subscribe), "clients can still watch");
-        assert!(!backup.role.refuses(&Request::Show(ShowRequest::List)));
+        for library in [
+            ShowRequest::List,
+            ShowRequest::Save,
+            ShowRequest::Delete(id),
+        ] {
+            assert!(!backup.role.refuses(&Request::Show(library)));
+        }
     }
 
     // The main dies: the link goes down, and nothing else happens.

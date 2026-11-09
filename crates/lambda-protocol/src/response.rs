@@ -200,11 +200,13 @@ pub enum Failure {
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(flat)]
 pub enum Response {
-    /// Done, with no change to the running show (save, an upload chunk).
+    /// Done, with no change to the running show (save, an upload chunk, a
+    /// delete, a rename of a stored show that is not running).
     #[n(0)]
     Done,
     /// Committed with no admission (parameter sets, scene requests, show
-    /// load), at this revision.
+    /// load, new show, save as, a rename of the running show), at this
+    /// revision.
     #[n(1)]
     Committed(#[n(0)] Revision),
     /// A transaction is admitted and committed.

@@ -152,6 +152,36 @@ impl ShowStore {
         Ok(show)
     }
 
+    /// Removes the stored show with `id`. The removal is atomic: the file
+    /// is there or it is not.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`] or [`StoreError::Io`].
+    pub fn delete(&self, id: ShowId) -> Result<(), StoreError> {
+        let library = self.dir.join("shows");
+        let directory = File::open(&library)?;
+        fs::remove_file(library.join(format!("{id}.show"))).map_err(|error| {
+            match error.kind() {
+                io::ErrorKind::NotFound => StoreError::NotFound(id),
+                _ => StoreError::Io(error),
+            }
+        })?;
+        directory.sync_all()?;
+        Ok(())
+    }
+
+    /// Renames the stored show with `id`, atomically.
+    ///
+    /// # Errors
+    ///
+    /// As [`ShowStore::load`] and [`ShowStore::save`].
+    pub fn rename(&self, id: ShowId, name: &str) -> Result<(), StoreError> {
+        let mut show = self.load(id)?;
+        name.clone_into(&mut show.name);
+        self.save(&show)
+    }
+
     /// Validates an uploaded document and stores it in the current format.
     /// Returns its ID.
     ///

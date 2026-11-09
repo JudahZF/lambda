@@ -21,7 +21,7 @@ use lambda_model::{
     InsertSlot, IoChannel, LayerSize, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel,
     MidiMessage, MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet,
     ParamValue, PluginParamId, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId,
-    SourceSide, StripRef, U7,
+    SourceSide, Starter, StripRef, U7,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
@@ -126,6 +126,30 @@ fn client_messages() -> Vec<ClientMessage> {
             Request::Show(ShowRequest::Download {
                 show: ShowId(Uuid::from_u128(9)),
                 offset: 65_536,
+            }),
+        ),
+        request(
+            10,
+            Request::Show(ShowRequest::New {
+                name: "Sunday".into(),
+                starter: Starter::FrontOfHouse,
+            }),
+        ),
+        request(
+            10,
+            Request::Show(ShowRequest::SaveAs {
+                name: "Sunday 2".into(),
+            }),
+        ),
+        request(
+            10,
+            Request::Show(ShowRequest::Delete(ShowId(Uuid::from_u128(9)))),
+        ),
+        request(
+            10,
+            Request::Show(ShowRequest::Rename {
+                show: ShowId(Uuid::from_u128(9)),
+                name: "Evening".into(),
             }),
         ),
         request(

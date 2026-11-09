@@ -1,6 +1,6 @@
 //! Client requests.
 
-use lambda_model::{Edit, ParamSet, Ramp, RecallScope, SceneId, ShowId, StripRef};
+use lambda_model::{Edit, ParamSet, Ramp, RecallScope, SceneId, ShowId, Starter, StripRef};
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::{Decode, Encode};
 
@@ -134,6 +134,41 @@ pub enum ShowRequest {
         /// The byte offset.
         #[n(1)]
         offset: u64,
+    },
+    /// Makes a new show the running show, as `Load` does. The new show has
+    /// a new ID, the running show's rate and clock, and the content of
+    /// `starter` for the engine's current I/O channels.
+    #[n(5)]
+    New {
+        /// The name.
+        #[n(0)]
+        name: String,
+        /// The content.
+        #[n(1)]
+        starter: Starter,
+    },
+    /// Gives the running show a new ID and this name, and stores it. The
+    /// stored show with the old ID stays.
+    #[n(6)]
+    SaveAs {
+        /// The new name.
+        #[n(0)]
+        name: String,
+    },
+    /// Removes a stored show. The running show does not change, also when
+    /// it has this ID.
+    #[n(7)]
+    Delete(#[n(0)] ShowId),
+    /// Renames a stored show. When the running show has this ID, it is
+    /// renamed too, as `Edit::RenameShow` does.
+    #[n(8)]
+    Rename {
+        /// The stored show.
+        #[n(0)]
+        show: ShowId,
+        /// The new name.
+        #[n(1)]
+        name: String,
     },
 }
 

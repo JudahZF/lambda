@@ -60,7 +60,7 @@ use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
 use lambda_engine::runtime::Lead;
 use lambda_engine::store::{ShowStore, StoreError};
 use lambda_engine::{DEFAULT_HISTORY, EngineConfig, EngineControl, StartError};
-use lambda_model::{ClockSource, MidiPattern, OscSettings, SampleRate, Show, ShowId};
+use lambda_model::{ClockSource, MidiPattern, OscSettings, SampleRate, Show, ShowId, Starter};
 use lambda_protocol::{
     Aes67Report, BudgetBasis, ClientMessage, ClockReport, EngineMessage, HostFault, HostReport,
     InputReport, PROTOCOL_VERSION, PtpState, Refusal, RefusalReason, Request, RunId, StreamReport,
@@ -1552,24 +1552,54 @@ fn load_calibration(path: &Path, plan: PlanConfig) -> Option<CostModel> {
     .then_some(model)
 }
 
-/// An empty show on the default output device.
+/// The first show of a new data directory: the Front of house starter on
+/// the default output device, sized from its channel counts. It runs at
+/// 48 kHz when the device supports that rate or does not say, else at the
+/// first Lambda rate that it supports. The show has strips, so it does not
+/// take the clock's rate as an empty show does (section 8.3); JACK reports
+/// its one rate here.
 fn new_show() -> Show {
     let device = quanta_audio_io::enumerate_devices()
         .ok()
         .and_then(|devices| {
             let default = devices.iter().position(|device| device.is_default_output);
-            devices
-                .into_iter()
-                .nth(default.unwrap_or(0))
-                .map(|device| device.uid)
-        })
-        .unwrap_or_else(|| "default".into());
-    Show::new(
+            devices.into_iter().nth(default.unwrap_or(0))
+        });
+    let count = |channels: u32| u16::try_from(channels).unwrap_or(u16::MAX);
+    let (uid, inputs, outputs, rates) = device.map_or_else(
+        || ("default".into(), 0, 0, Vec::new()),
+        |device| {
+            (
+                device.uid,
+                count(device.input_channels),
+                count(device.output_channels),
+                device.sample_rates,
+            )
+        },
+    );
+    let supports = |rate: SampleRate| {
+        let hz = f64::from(rate.hz());
+        rates.is_empty()
+            || rates
+                .iter()
+                .any(|range| (range.minimum..=range.maximum).contains(&hz))
+    };
+    let rate = std::iter::once(SampleRate::Hz48000)
+        .chain(SampleRate::ALL)
+        .find(|rate| supports(*rate))
+        .unwrap_or(SampleRate::Hz48000);
+    let mut show = Show::new(
         ShowId::generate(),
         "New show",
-        SampleRate::Hz48000,
-        ClockSource::Local(device),
-    )
+        rate,
+        ClockSource::Local(uid),
+    );
+    // The starter always applies to an empty show. If it did not, the
+    // show stays empty, which is still a valid first show.
+    let _ = Starter::FrontOfHouse
+        .edits(inputs, outputs)
+        .and_then(|edits| show.apply(&edits));
+    show
 }
 
 /// The default pool size: the cores that this thread may use, less one for

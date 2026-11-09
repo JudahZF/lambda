@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use lambda_model::{
     Change, ClockSource, DirectTap, Edit, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, ModelError,
     ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, Ramp, RecallPlan, Scene,
-    Show, StripRef,
+    Show, ShowId, Starter, StripRef,
 };
 use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, ClientHello, Delta,
@@ -767,10 +767,15 @@ impl EngineControl {
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
+        // A new show needs no store.
         let Some(store) = self.store.clone() else {
-            return Response::Failed(Failure::Storage);
+            return match request {
+                ShowRequest::New { name, starter } => self.new_show(name, starter, now, out),
+                _ => Response::Failed(Failure::Storage),
+            };
         };
         match request {
+            ShowRequest::New { name, starter } => self.new_show(name, starter, now, out),
             ShowRequest::List => store.list().map_or_else(
                 |error| Response::Failed(error.failure()),
                 Response::ShowList,
@@ -783,6 +788,32 @@ impl EngineControl {
                 |error| Response::Failed(error.failure()),
                 Response::ShowChunk,
             ),
+            ShowRequest::SaveAs { name } => {
+                let mut show = self.show.clone();
+                show.id = ShowId::generate();
+                show.name = name;
+                if let Err(error) = store.save(&show) {
+                    return Response::Failed(error.failure());
+                }
+                // Only the ID and the name change, so the plan stays.
+                self.show = show;
+                self.commit(Change::Show(Box::new(self.show.clone())), now, out);
+                Response::Committed(self.revision)
+            }
+            ShowRequest::Delete(id) => store.delete(id).map_or_else(
+                |error| Response::Failed(error.failure()),
+                |()| Response::Done,
+            ),
+            ShowRequest::Rename { show, name } => {
+                if let Err(error) = store.rename(show, &name) {
+                    return Response::Failed(error.failure());
+                }
+                if show == self.show.id {
+                    self.edits(vec![Edit::RenameShow(name)], now, out, false)
+                } else {
+                    Response::Done
+                }
+            }
             ShowRequest::Load(id) => match store.load(id) {
                 Ok(show) => self.install_show(show, now, out),
                 Err(error) => Response::Failed(error.failure()),
@@ -815,6 +846,31 @@ impl EngineControl {
                     }
                 }
             }
+        }
+    }
+
+    /// Makes a new show from `starter` for the current I/O channels, with
+    /// the running show's rate and clock, and installs it as a load does.
+    fn new_show(
+        &mut self,
+        name: String,
+        starter: Starter,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        let io = self.plan_config.io;
+        let mut show = Show::new(
+            ShowId::generate(),
+            name,
+            self.show.rate,
+            self.show.clock.clone(),
+        );
+        match starter
+            .edits(io.inputs, io.outputs)
+            .and_then(|edits| show.apply(&edits))
+        {
+            Ok(()) => self.install_show(show, now, out),
+            Err(error) => self.invalid(error),
         }
     }
 

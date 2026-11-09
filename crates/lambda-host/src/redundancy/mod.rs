@@ -465,8 +465,9 @@ impl Redundancy {
         }
     }
 
-    /// True if `request` must get `Failure::NotInControl`: it changes the
-    /// running show, and this engine follows.
+    /// True if `request` must get `Failure::NotInControl`: it changes or
+    /// can change the running show, and this engine follows. A rename
+    /// counts, as it renames the running show when that has the ID.
     pub fn refuses(&self, request: &Request) -> bool {
         matches!(self.state, State::Following(_))
             && matches!(
@@ -474,7 +475,12 @@ impl Redundancy {
                 Request::Transaction(_)
                     | Request::Set(_)
                     | Request::Scene(_)
-                    | Request::Show(ShowRequest::Load(_))
+                    | Request::Show(
+                        ShowRequest::Load(_)
+                            | ShowRequest::New { .. }
+                            | ShowRequest::SaveAs { .. }
+                            | ShowRequest::Rename { .. }
+                    )
             )
     }
 

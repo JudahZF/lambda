@@ -318,7 +318,9 @@ fn show_rate_change_needs_a_clock_at_the_new_rate() {
             };
             let show = subscribed.snapshot.unwrap();
             assert_eq!(show.rate, SampleRate::Hz96000);
-            assert_eq!(show.channels.len(), 1);
+            // The first show has the starter's channels; the pass-through
+            // channel shows that the edits survive the restart.
+            assert!(show.channels.iter().any(|channel| channel.name == "In 1"));
             host.shutdown();
         },
     );
