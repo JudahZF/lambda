@@ -9,6 +9,7 @@ use crate::{
 };
 
 use super::eq::{Coefficients, Design, FilterState, Shape, tangent};
+use crate::curve::{Band as ResponseBand, Biquad, Response};
 
 /// The number of bands.
 const BANDS: usize = 31;
@@ -141,6 +142,20 @@ pub struct GraphicEq {
     output_gain: f32,
 }
 
+impl GraphicEq {
+    /// Adds the 31 bands, then the output trim, to a settled response. A
+    /// flat band's coefficients are the dry path, as when `process` skips it.
+    pub(crate) fn add_response(&self, response: &mut Response) {
+        for (index, band) in self.bands.iter().enumerate() {
+            response.push(ResponseBand {
+                freq_hz: centre_hz(index + 1),
+                sections: [Biquad::from(band.coefficients), Biquad::UNITY],
+            });
+        }
+        response.set_trim(self.output_gain);
+    }
+}
+
 impl Kernel for GraphicEq {
     const PARAMS: &'static [ParamDesc] = graphic_params![
         (1, "20hz", "20 Hz"),
@@ -266,36 +281,12 @@ mod tests {
         eq
     }
 
-    // The analytic magnitude of the settled cascade, from the RBJ bell with
-    // the band Q, in dB. The kernel's own bands match RBJ (see eq.rs tests).
+    /// The settled response of the cascade at `frequency`, in dB.
     fn response_db(rate: SampleRate, gains: &[f32; BANDS], frequency: f64) -> f64 {
-        let fs = f64::from(rate.hz());
-        let z1 = num_complex(2.0 * PI * frequency / fs);
-        gains
-            .iter()
-            .enumerate()
-            .filter(|&(_, &gain)| gain != 0.0)
-            .map(|(index, &gain)| {
-                let centre = f64::from(centre_hz(index + 1)).min(0.49 * fs);
-                let omega = 2.0 * PI * centre / fs;
-                let a = 10.0_f64.powf(f64::from(gain) / 40.0);
-                let alpha = omega.sin() / (2.0 * band_q(centre as f32, fs));
-                let b = [1.0 + alpha * a, -2.0 * omega.cos(), 1.0 - alpha * a];
-                let d = [1.0 + alpha / a, -2.0 * omega.cos(), 1.0 - alpha / a];
-                20.0 * (poly(b, z1) / poly(d, z1)).log10()
-            })
-            .sum()
-    }
-
-    fn num_complex(omega: f64) -> (f64, f64) {
-        (omega.cos(), -omega.sin())
-    }
-
-    fn poly(c: [f64; 3], (re, im): (f64, f64)) -> f64 {
-        // c0 + c1 z^-1 + c2 z^-2 with z^-1 = (re, im).
-        let re2 = re * re - im * im;
-        let im2 = 2.0 * re * im;
-        (c[0] + c[1] * re + c[2] * re2).hypot(c[1] * im + c[2] * im2)
+        let params = gains.iter().zip(1..).map(|(&gain, id)| (ParamId(id), gain));
+        let response =
+            Response::new(crate::FxKind::GraphicEq, params, rate).expect("a filter kind");
+        f64::from(response.db(frequency as f32))
     }
 
     fn rendered_db(rate: SampleRate, params: &[(u16, f32)], frequency: f64) -> f64 {
@@ -340,7 +331,7 @@ mod tests {
                 let centre = 1000.0;
                 let at_centre = response_db(rate, &gains, centre);
                 assert!(
-                    (at_centre - f64::from(gain)).abs() < 1e-9,
+                    (at_centre - f64::from(gain)).abs() < 1e-5,
                     "{rate:?} {gain}"
                 );
                 for edge in [

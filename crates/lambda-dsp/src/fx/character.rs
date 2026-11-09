@@ -7,7 +7,7 @@
 //! a residual to a 32-frame delay of the compressed signal, so colour 0 is an
 //! exact delay and the latency is the same for every model.
 
-use super::dynamics::{high_pass_coefficient, time_step};
+use super::dynamics::{high_pass_coefficient, parallel_gain, time_step};
 use super::saturation::{HALF_BAND_ODD, PHASE_TAPS};
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
@@ -141,6 +141,39 @@ struct Model {
     /// The two-stage release is always on, not only with auto release.
     always_two_stage: bool,
     colour: Colour,
+}
+
+impl Model {
+    /// The reduction target in dB for a level `over` dB above the
+    /// threshold. A feedback model reads `over` after the last reduction.
+    fn target_db(&self, over: f32, ratio: f32) -> f32 {
+        let slope = match self.topology {
+            Topology::FeedForward => 1.0 - ratio.recip(),
+            Topology::Feedback => ratio - 1.0,
+        };
+        slope * self.knee.excess(over)
+    }
+
+    /// The settled reduction in dB for a level `over` dB above the
+    /// threshold. A feedback model settles where `R = target(over - R)`:
+    /// `R - target(over - R)` rises with `R`, so bisection finds it in
+    /// `0..=target(over)`.
+    fn settled_db(&self, over: f32, ratio: f32) -> f32 {
+        let open = self.target_db(over, ratio);
+        if self.topology == Topology::FeedForward {
+            return open;
+        }
+        let (mut low, mut high) = (0.0_f32, open);
+        for _ in 0..40 {
+            let middle = 0.5 * (low + high);
+            if middle < self.target_db(over - middle, ratio) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        0.5 * (low + high)
+    }
 }
 
 const ANY_RATIO: Rule = Rule::Range(1.0, 20.0);
@@ -539,6 +572,41 @@ impl CharacterCompressor {
     }
 }
 
+/// The settled static curve of a [`CharacterCompressor`], without the
+/// colour stage.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CharacterCurve {
+    model: &'static Model,
+    threshold: f32,
+    /// The ratio after the model's rule.
+    ratio: f32,
+    makeup_gain: f32,
+    mix: f32,
+}
+
+impl CharacterCurve {
+    /// The output level for a detector level of `input_db`, both in dBFS.
+    pub(crate) fn output_db(&self, input_db: f32) -> f32 {
+        let reduction = self.model.settled_db(input_db - self.threshold, self.ratio);
+        let wet = self.makeup_gain * db_to_gain(-reduction);
+        input_db + gain_to_db(parallel_gain(self.mix, wet))
+    }
+}
+
+impl CharacterCompressor {
+    /// The settled static curve. At a settled level the follower output is
+    /// the target: the slow stage holds at most half of it.
+    pub(crate) fn transfer(&self) -> CharacterCurve {
+        CharacterCurve {
+            model: self.model(),
+            threshold: self.threshold.value(),
+            ratio: self.ratio.value(),
+            makeup_gain: self.makeup_gain,
+            mix: self.mix.value() * 0.01,
+        }
+    }
+}
+
 impl Kernel for CharacterCompressor {
     const PARAMS: &'static [ParamDesc] = &[
         ParamDesc::choice(1, "model", "Model", MODEL_LABELS, 0),
@@ -696,25 +764,19 @@ impl Kernel for CharacterCompressor {
                 clippy::cast_possible_truncation,
                 reason = "the reduction is a bounded dB control value"
             )]
-            let (over, slope, attack, release) = if feedback {
+            let (over, attack, release) = if feedback {
                 // The loop gain is `ratio`; a step of at most 1/ratio keeps
                 // the loop monotone.
                 let limit = f64::from(ratio.recip());
                 (
                     level - threshold - self.follower.reduction as f32,
-                    ratio - 1.0,
                     self.steps.attack.min(limit),
                     self.steps.release.min(limit),
                 )
             } else {
-                (
-                    level - threshold,
-                    1.0 - ratio.recip(),
-                    self.steps.attack,
-                    self.steps.release,
-                )
+                (level - threshold, self.steps.attack, self.steps.release)
             };
-            let target = f64::from(slope * model.knee.excess(over));
+            let target = f64::from(model.target_db(over, ratio));
             #[allow(
                 clippy::cast_possible_truncation,
                 reason = "the reduction is a bounded dB control value"
