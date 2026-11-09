@@ -1,8 +1,8 @@
 //! The wideband de-esser kernel. See `spec/dsp/deesser.md`.
 
 use crate::{
-    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother,
-    Unit, db_to_gain, flush_subnormal,
+    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
+    db_to_gain, flush_subnormal,
 };
 
 const DETECTOR_MS: f32 = 1.0;

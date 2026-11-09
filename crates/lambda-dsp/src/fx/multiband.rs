@@ -7,8 +7,8 @@ use super::eq::{Coefficients, DEFAULT_Q, Design, FilterState, SHAPES, Shape, tan
 use crate::curve::{Band as ResponseBand, Biquad, Response};
 use crate::meter::BAND_CHANGES;
 use crate::{
-    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother,
-    Unit, db_to_gain, flush_subnormal, gain_to_db,
+    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
+    db_to_gain, flush_subnormal, gain_to_db,
 };
 
 /// The number of bands in each kind.
@@ -1389,7 +1389,11 @@ mod tests {
                     (ATTACK, 1.0),
                 ];
                 let mut dynamic = make::<DynamicEq>(rate, Width::Mono, &values);
-                render(&mut dynamic, &sine(rate, 1_000.0, 0.5, rate.hz() as usize), 256);
+                render(
+                    &mut dynamic,
+                    &sine(rate, 1_000.0, 0.5, rate.hz() as usize),
+                    256,
+                );
                 let mut meters = [f32::NAN; 4];
                 dynamic.meters(&mut meters);
                 assert!(
@@ -1406,7 +1410,11 @@ mod tests {
                 Width::Mono,
                 &[(17, -40.0), (18, 4.0), (33, 0.0), (49, 0.0), (65, 0.0)],
             );
-            render(&mut multiband, &sine(rate, 50.0, 0.5, rate.hz() as usize), 256);
+            render(
+                &mut multiband,
+                &sine(rate, 50.0, 0.5, rate.hz() as usize),
+                256,
+            );
             let mut meters = [f32::NAN; 4];
             multiband.meters(&mut meters);
             let reduction = multiband.gain_reduction_db();
