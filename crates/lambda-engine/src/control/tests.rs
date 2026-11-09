@@ -15,10 +15,11 @@ use lambda_protocol::{Chunk, ProtocolVersion, Transaction};
 
 use super::*;
 use crate::cost::{BudgetPercent, Op, WorkerChoice};
-use crate::plan::{BlockFrames, IoChannels, MeterTap, ParamSlot};
+use crate::plan::{BlockFrames, IoChannels, ParamSlot};
 use crate::runtime::{PARAM_RING, PLAN_RING, Step};
 use crate::{Engine, start};
 use lambda_model::{ChannelParam, SampleRate, Width};
+use lambda_protocol::MeterTap;
 
 fn empty_show() -> Show {
     Show::new(
@@ -187,6 +188,7 @@ fn aes67_latency_includes_the_receive_delay() {
         meters: vec![],
         telemetry: false,
         midi: false,
+        ..Subscribe::default()
     });
     engine.control.handle(client, subscribe, now, &mut vec![]);
     let mut out = vec![];
@@ -422,6 +424,7 @@ fn deltas_replay_exactly_and_only_structural_commits_make_transactions_stale() {
             meters: vec![],
             telemetry: false,
             midi: false,
+            ..Subscribe::default()
         }),
         now,
         &mut out,
@@ -546,6 +549,7 @@ fn reconnect_replays_only_missing_deltas_or_returns_a_snapshot() {
                 meters: vec![],
                 telemetry: false,
                 midi: false,
+                ..Subscribe::default()
             }),
             now,
             &mut out,
@@ -629,6 +633,7 @@ fn scene_ramp_emits_intermediate_targets_and_respects_mutes_switches_scope_and_s
             meters: vec![],
             telemetry: false,
             midi: false,
+            ..Subscribe::default()
         }),
         now,
         &mut out,
@@ -897,6 +902,7 @@ fn meters_read_the_installed_plan_once_for_all_clients_and_telemetry_has_a_caden
                 meters: vec![strip, strip],
                 telemetry: true,
                 midi: false,
+                ..Subscribe::default()
             }),
             now,
             &mut vec![],
@@ -1074,6 +1080,7 @@ fn new_save_as_delete_and_rename_keep_library_and_running_show_apart() {
             meters: vec![],
             telemetry: false,
             midi: false,
+            ..Subscribe::default()
         }),
         now,
         &mut out,
@@ -1450,6 +1457,7 @@ fn meter_intervals_drain_strips_without_subscribers() {
             meters: vec![strip],
             telemetry: false,
             midi: false,
+            ..Subscribe::default()
         }),
         now,
         &mut vec![],

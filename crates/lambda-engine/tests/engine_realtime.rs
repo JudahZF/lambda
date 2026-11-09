@@ -4,7 +4,9 @@
 //!
 //! - Real-time rules (architecture section 4): the I/O side, the lead and
 //!   every pool helper run under `assert_no_alloc`. An allocation or a free
-//!   there aborts the test binary.
+//!   there aborts the test binary. Each added channel runs with the FX
+//!   detail meters of its inserts, the output meters and an analyser tap
+//!   on, through every plan swap.
 //! - One block of latency (section 5): the simulated device waits for the
 //!   lead after each block, so no block is late. A unity-gain path (input 0
 //!   to the main bus to output 0) must then play every input block exactly
@@ -34,7 +36,8 @@ use lambda_model::{
     ParamValues, Ramp, SendParam, Show, ShowId, SourceSide, StripRef, Tap, TemplateFx, TemplateId,
 };
 use lambda_protocol::{
-    EngineId, EngineMessage, Limit, Request, Response, StateMode, Subscribe, Transaction,
+    EngineId, EngineMessage, Limit, MeterTap, Request, Response, SpectrumTap, StateMode, Subscribe,
+    Transaction,
 };
 
 #[global_allocator]
@@ -299,18 +302,49 @@ impl Driver {
         });
     }
 
-    /// Ticks until a meter frame shows `channel` with input signal. Meters
-    /// come from the installed plan only, so this proves that the lead runs
-    /// a plan with the channel.
-    fn wait_for_meter(&mut self, channel: ChannelId) {
+    /// Asks for the strip meters of `added`, the detail meters of
+    /// `inserts`, the cue and output meters, and the spectrum of `channel`
+    /// before its fader.
+    fn subscribe_views(&mut self, added: &[ChannelId], channel: ChannelId, inserts: &[FxId]) {
+        let response = self.request(Request::Subscribe(Subscribe {
+            meters: added.iter().map(|&id| StripRef::Channel(id)).collect(),
+            fx: inserts.to_vec(),
+            cue: true,
+            outputs: true,
+            spectrum: Some(SpectrumTap::Strip(
+                StripRef::Channel(channel),
+                MeterTap::PreFader,
+            )),
+            ..Subscribe::default()
+        }));
+        assert!(matches!(response, Response::Subscribed(_)), "{response:?}");
+    }
+
+    /// Ticks until meter frames show `channel` with input signal, the
+    /// detail meters of its first insert, and its spectrum. Meters come from
+    /// the installed plan only, so this proves that the lead runs a plan
+    /// with the channel, its detail meters and its analyser tap.
+    fn wait_for_meter(&mut self, channel: ChannelId, first: FxId) {
         let strip = StripRef::Channel(channel);
-        self.tick_until("the new channel's meter", |_, out| {
-            out.iter().any(|outgoing| match &outgoing.message {
-                EngineMessage::Meters(frame) => frame.strips.iter().any(|meters| {
+        let (mut input, mut detail, mut spectrum) = (false, false, false);
+        self.tick_until("the new channel's meters", |_, out| {
+            for outgoing in out {
+                let EngineMessage::Meters(frame) = &outgoing.message else {
+                    continue;
+                };
+                input |= frame.strips.iter().any(|meters| {
                     meters.strip == strip && meters.input.iter().any(|db| db.is_finite())
-                }),
-                _ => false,
-            })
+                });
+                detail |= frame
+                    .fx
+                    .iter()
+                    .any(|fx| fx.fx == first && fx.input.iter().any(|db| db.is_finite()));
+                spectrum |= frame
+                    .spectrum
+                    .as_ref()
+                    .is_some_and(|spectrum| spectrum.bands.iter().any(|band| band.is_finite()));
+            }
+            input && detail && spectrum
         });
     }
 
@@ -547,6 +581,7 @@ fn live_engine_takes_transactions_and_sets_during_audio_without_allocation_or_gl
         meters: added.iter().map(|&id| StripRef::Channel(id)).collect(),
         telemetry: false,
         midi: false,
+        ..Subscribe::default()
     }));
     assert!(
         matches!(subscribed, Response::Subscribed(_)),
@@ -557,8 +592,9 @@ fn live_engine_takes_transactions_and_sets_during_audio_without_allocation_or_gl
     let fx_fader = ParamRef::Channel(driver.fixture.fx, ChannelParam::Fader);
     for (cycle, &id) in added.iter().enumerate() {
         let inserts = driver.add_template_channel(id);
+        driver.subscribe_views(&added, id, &inserts);
         driver.move_aux_path(id, &inserts, cycle % 2 == 1);
-        driver.wait_for_meter(id);
+        driver.wait_for_meter(id, inserts[0]);
         driver.toggle_aux_delay();
         if cycle == OVERSIZED_CYCLE {
             driver.reject_oversized();

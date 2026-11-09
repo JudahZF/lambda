@@ -122,6 +122,23 @@ pub struct Budget {
     pub load: DspLoad,
 }
 
+/// Meters and analysis beyond the strip meters. CDDL `meter-support`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct MeterSupport {
+    /// Key 0: true if the engine sends FX detail meters
+    /// ([`crate::Subscribe::fx`]).
+    #[n(0)]
+    pub fx: bool,
+    /// Key 1: true if it sends the cue and output meters.
+    #[n(1)]
+    pub cue_and_outputs: bool,
+    /// Key 2: the most spectrum taps that it analyses at a time. 0: no
+    /// analyser.
+    #[n(2)]
+    pub spectrum_taps: u8,
+}
+
 /// What an engine runs. The engine sends it after its hello, and again
 /// when it changes. CDDL `capabilities`.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -170,6 +187,10 @@ pub struct Capabilities {
     /// AES67, and an AES67 show does not run ([`crate::Limit::Aes67`]).
     #[n(11)]
     pub aes67: Option<Aes67Support>,
+    /// Key 12: the meters and analysis beyond the strip meters. Absent: the
+    /// engine sends strip meters only, as the Qubit role does.
+    #[n(12)]
+    pub meters: Option<MeterSupport>,
 }
 
 /// Codec for a list of rates, each as `lambda_model::cbor::rate`.

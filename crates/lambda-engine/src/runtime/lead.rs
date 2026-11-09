@@ -22,6 +22,8 @@ pub(super) struct Rings {
     pub(super) params: Consumer<ParamRecord>,
     pub(super) input: Vec<Consumer<f32>>,
     pub(super) output: Vec<Producer<f32>>,
+    /// One per analyser slot.
+    pub(super) spectrum: Vec<Producer<f32>>,
 }
 
 /// What one [`Lead::step`] did.
@@ -52,6 +54,8 @@ pub struct Lead {
     taken: u64,
     /// Output blocks written. The lead owns `Shared::published`.
     published: u64,
+    /// True if the last block had an analyser slot.
+    analysing: bool,
 }
 
 impl Lead {
@@ -70,6 +74,7 @@ impl Lead {
             period,
             taken: 0,
             published: 0,
+            analysing: false,
         }
     }
 
@@ -107,10 +112,11 @@ impl Lead {
     /// 2. Apply parameter records: a record for an older plan is dropped (the
     ///    new plan already holds the show value); a record for a newer plan
     ///    stays in the ring until that plan is installed.
-    /// 3. Copy the input block into the plan, run the pool, copy the plan's
-    ///    output block into the output rings. If the I/O side has not taken
-    ///    the older output blocks (only after a long lead stall), the new
-    ///    block is not written.
+    /// 3. Latch the analyser taps. Copy the input block into the plan, run
+    ///    the pool, copy the plan's output block into the output rings, and
+    ///    push the analyser blocks into the spectrum rings. If the I/O side
+    ///    has not taken the older output blocks (only after a long lead
+    ///    stall), the new output block is not written.
     /// 4. Count the block, its time, and a deadline miss if it took longer
     ///    than one period.
     ///
@@ -129,9 +135,13 @@ impl Lead {
         if self.shared.captured.load(Acquire) == self.taken {
             return Step::Idle;
         }
+        self.analysing = self.current.latch_taps(self.analysing);
         self.take_input();
         self.pool.run_block();
         self.publish_output();
+        if self.analysing {
+            self.current.push_taps(&mut self.rings.spectrum);
+        }
         let elapsed = start.elapsed();
 
         let shared = &*self.shared;

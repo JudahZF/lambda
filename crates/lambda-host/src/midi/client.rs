@@ -129,6 +129,7 @@ impl ControlLink {
                 meters: Vec::new(),
                 telemetry: false,
                 midi: false,
+                ..Subscribe::default()
             }),
         ))?;
         self.pending = Some(Pending::Subscribe(id));

@@ -1721,6 +1721,7 @@ mod tests {
                             meters: Vec::new(),
                             telemetry: false,
                             midi: false,
+                            ..Subscribe::default()
                         }),
                     ) else {
                         panic!("snapshot request failed");
@@ -1984,6 +1985,7 @@ mod tests {
                 meters: Vec::new(),
                 telemetry: false,
                 midi: enabled,
+                ..lambda_protocol::Subscribe::default()
             }),
         )
     }

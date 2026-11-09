@@ -73,6 +73,7 @@ fn client_messages() -> Vec<ClientMessage> {
                 meters: vec![StripRef::Channel(KICK), StripRef::Bus(MAIN)],
                 telemetry: true,
                 midi: true,
+                ..Subscribe::default()
             }),
         ),
         request(
@@ -82,6 +83,7 @@ fn client_messages() -> Vec<ClientMessage> {
                 meters: vec![],
                 telemetry: false,
                 midi: false,
+                ..Subscribe::default()
             }),
         ),
         request(
@@ -91,6 +93,7 @@ fn client_messages() -> Vec<ClientMessage> {
                 meters: vec![],
                 telemetry: false,
                 midi: false,
+                ..Subscribe::default()
             }),
         ),
         request(
@@ -263,6 +266,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 max_payload: MAX_PAYLOAD_BYTES,
                 max_channels: MAX_STREAM_CHANNELS,
             }),
+            meters: None,
         })),
         EngineMessage::Capabilities(Box::new(Capabilities {
             kind: EngineKind::Qubit,
@@ -280,6 +284,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             },
             direct_taps: vec![],
             aes67: None,
+            meters: None,
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -402,6 +407,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 post_fader: vec![f32::NEG_INFINITY],
                 reduction: vec![FxReduction { fx: COMP, db: 3.2 }],
             }],
+            ..MeterFrame::default()
         }),
         EngineMessage::Telemetry(Telemetry {
             block: DspTime {
@@ -949,4 +955,155 @@ fn decoding_rejects_schema_breaks() {
         cbor::decode::<Reason>(&reason),
         Err(CborError::UnknownValue)
     );
+}
+
+// ------------------------------------------------------------ meter views
+//
+// FX detail meters, cue and output meters, and the spectrum (P5, effect
+// views).
+
+/// Every new subscription key, meter frame key and capability round-trips
+/// and matches the schema.
+#[test]
+fn meter_views_round_trip_and_match_the_schema() {
+    use lambda_protocol::{
+        FxMeter, FxMeters, MeterSupport, MeterTap, SPECTRUM_BANDS, Spectrum, SpectrumTap, TapLimit,
+    };
+    let clients = vec![
+        ClientMessage::Request(
+            RequestId(40),
+            Request::Subscribe(Subscribe {
+                meters: vec![StripRef::Channel(KICK)],
+                fx: vec![COMP],
+                cue: true,
+                outputs: true,
+                spectrum: Some(SpectrumTap::Strip(StripRef::Bus(MAIN), MeterTap::PostFader)),
+                ..Subscribe::default()
+            }),
+        ),
+        ClientMessage::Request(
+            RequestId(41),
+            Request::Subscribe(Subscribe {
+                spectrum: Some(SpectrumTap::Cue),
+                ..Subscribe::default()
+            }),
+        ),
+    ];
+    let bands: Vec<f32> = (0..SPECTRUM_BANDS)
+        .map(|band| if band == 34 { -6.0 } else { f32::NEG_INFINITY })
+        .collect();
+    let engines = vec![
+        EngineMessage::Meters(MeterFrame {
+            strips: vec![],
+            cue: vec![-3.5, f32::NEG_INFINITY],
+            outputs: vec![-1.0, -120.25, f32::NEG_INFINITY],
+            fx: vec![FxMeters {
+                fx: COMP,
+                input: vec![-10.0, -11.0],
+                output: vec![-14.5, -15.5],
+                values: vec![FxMeter {
+                    id: 1,
+                    value: -10.03,
+                }],
+            }],
+            spectrum: Some(Spectrum {
+                tap: SpectrumTap::Strip(StripRef::Channel(KICK), MeterTap::Input),
+                bands,
+                refused: None,
+            }),
+        }),
+        EngineMessage::Meters(MeterFrame {
+            spectrum: Some(Spectrum {
+                tap: SpectrumTap::Cue,
+                bands: vec![],
+                refused: Some(TapLimit {
+                    needed: 5,
+                    available: 4,
+                }),
+            }),
+            ..MeterFrame::default()
+        }),
+        EngineMessage::Capabilities(Box::new(Capabilities {
+            kind: EngineKind::Pc,
+            rates: vec![SampleRate::Hz48000],
+            block_frames: 64,
+            latency: 64,
+            backends: vec![],
+            fx: vec![],
+            insert_counts: vec![InsertCount::Four],
+            bus_profiles: vec![BusProfile::In32],
+            workers: 2,
+            budget: Budget {
+                basis: BudgetBasis::Estimate,
+                load: DspLoad {
+                    used_ns: 1,
+                    budget_ns: 2,
+                },
+            },
+            direct_taps: vec![],
+            aes67: None,
+            meters: Some(MeterSupport {
+                fx: true,
+                cue_and_outputs: true,
+                spectrum_taps: 4,
+            }),
+        })),
+    ];
+    for message in &clients {
+        round_trip(message);
+    }
+    for message in &engines {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* client-message]",
+        &cbor::encode(&clients),
+        "meter view subscriptions",
+    );
+    assert_matches_schema(
+        "[* engine-message]",
+        &cbor::encode(&engines),
+        "meter view frames",
+    );
+}
+
+/// Older clients keep working: a subscription without the new keys decodes
+/// with nothing new asked for, and a subscription that asks for nothing new
+/// encodes without them. A frame of strips alone encodes as before.
+#[test]
+fn meter_views_leave_the_old_encodings_unchanged() {
+    let old = Subscribe {
+        state: StateMode::Snapshot,
+        meters: vec![StripRef::Channel(KICK)],
+        telemetry: true,
+        midi: false,
+        ..Subscribe::default()
+    };
+    let mut encoded = minicbor::Encoder::new(Vec::new());
+    encoded
+        .map(4)
+        .and_then(|e| e.u8(0)?.encode(old.state))
+        .and_then(|e| e.u8(1)?.encode(&old.meters))
+        .and_then(|e| e.u8(2)?.bool(true))
+        .and_then(|e| e.u8(3)?.bool(false))
+        .unwrap();
+    assert_eq!(encoded.writer(), &cbor::encode(&old));
+    assert_eq!(cbor::decode::<Subscribe>(encoded.writer()).unwrap(), old);
+    let frame = MeterFrame::default();
+    assert_eq!(cbor::encode(&frame), [0xa1, 0x00, 0x80]);
+}
+
+/// The band centres follow the stated formula: 1/6 octave base-10 steps
+/// from 19.95 Hz to 19 953 Hz, with 1 kHz at band 34.
+#[test]
+fn spectrum_band_centres_follow_the_formula() {
+    use lambda_protocol::{SPECTRUM_BANDS, spectrum_band_hz};
+    assert_eq!(spectrum_band_hz(34).to_bits(), 1_000.0_f32.to_bits());
+    assert!((spectrum_band_hz(0) - 19.953).abs() < 0.001);
+    let last = u8::try_from(SPECTRUM_BANDS - 1).unwrap();
+    assert!((spectrum_band_hz(last) - 19_952.62).abs() < 0.01);
+    for band in 1..=last {
+        let ratio = spectrum_band_hz(band) / spectrum_band_hz(band - 1);
+        assert!((ratio - 10.0_f32.powf(0.05)).abs() < 1e-5, "band {band}");
+    }
 }

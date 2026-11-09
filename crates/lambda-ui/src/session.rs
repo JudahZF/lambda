@@ -158,6 +158,7 @@ impl Session {
             telemetry: true,
             // The host limits the rate, so learn can listen all the time.
             midi: true,
+            ..Subscribe::default()
         };
         if self.request(Request::Subscribe(subscribe)).is_ok() {
             self.metered = Some(meters);

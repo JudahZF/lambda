@@ -140,6 +140,7 @@ fn jack_clock_passes_audio_at_the_declared_latency() {
                 meters: Vec::new(),
                 telemetry: false,
                 midi: false,
+                ..Subscribe::default()
             }));
             let Response::Subscribed(subscribed) = subscribed else {
                 panic!("subscribe failed: {subscribed:?}");
@@ -313,6 +314,7 @@ fn show_rate_change_needs_a_clock_at_the_new_rate() {
                 meters: Vec::new(),
                 telemetry: false,
                 midi: false,
+                ..Subscribe::default()
             })) else {
                 panic!("subscribe failed");
             };

@@ -1,10 +1,10 @@
 //! Client requests.
 
-use lambda_model::{Edit, ParamSet, Ramp, RecallScope, SceneId, ShowId, Starter, StripRef};
+use lambda_model::{Edit, FxId, ParamSet, Ramp, RecallScope, SceneId, ShowId, Starter, StripRef};
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::{Decode, Encode};
 
-use crate::{PluginRequest, Revision, RunId};
+use crate::{PluginRequest, Revision, RunId, SpectrumTap};
 
 /// A request ID, chosen by the client. The response echoes it. CDDL
 /// `request-id`.
@@ -13,10 +13,11 @@ use crate::{PluginRequest, Revision, RunId};
 pub struct RequestId(#[n(0)] pub u32);
 
 /// The state that a subscription asks for. CDDL `state-mode`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
 #[cbor(flat)]
 pub enum StateMode {
     /// No show state.
+    #[default]
     #[n(0)]
     Off,
     /// A snapshot of the running show, then deltas.
@@ -37,9 +38,13 @@ pub enum StateMode {
 }
 
 /// What a client wants to receive. A new subscription replaces the earlier
-/// one. CDDL `subscribe`.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+/// one. The default asks for nothing. CDDL `subscribe`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one independent key on the wire"
+)]
 pub struct Subscribe {
     /// Key 0: show state.
     #[n(0)]
@@ -54,6 +59,19 @@ pub struct Subscribe {
     /// for MIDI learn.
     #[n(3)]
     pub midi: bool,
+    /// Key 4: the FX instances whose detail meters the client wants
+    /// ([`crate::FxMeters`]): for the view of one or a few effects.
+    #[cbor(n(4), default, skip_if = "Vec::is_empty")]
+    pub fx: Vec<FxId>,
+    /// Key 5: true for the cue bus meter.
+    #[cbor(n(5), default, skip_if = "std::ops::Not::not")]
+    pub cue: bool,
+    /// Key 6: true for the output meters.
+    #[cbor(n(6), default, skip_if = "std::ops::Not::not")]
+    pub outputs: bool,
+    /// Key 7: the tap whose spectrum the client wants ([`crate::Spectrum`]).
+    #[n(7)]
+    pub spectrum: Option<SpectrumTap>,
 }
 
 /// Structural edits that commit together or not at all. CDDL

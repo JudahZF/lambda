@@ -115,6 +115,14 @@ capabilities = {
   9 => budget,
   10 => [* direct-tap],                       ; empty: no channel direct outputs
   ? 11 => aes67-support,                      ; absent: the engine does not run AES67
+  ? 12 => meter-support,                      ; absent: strip meters only (the Qubit role)
+}
+
+; Meters and analysis beyond the strip meters.
+meter-support = {
+  0 => bool,                                  ; FX detail meters (subscribe key 4)
+  1 => bool,                                  ; cue and output meters (subscribe keys 5, 6)
+  2 => u8,                                    ; most spectrum taps at a time; 0: no analyser
 }
 
 ; ---------------------------------------------------------------- requests
@@ -141,6 +149,10 @@ subscribe = {
   1 => [* strip-ref],                         ; strips to meter
   2 => bool,                                  ; telemetry
   3 => bool,                                  ; MIDI messages, for MIDI learn
+  ? 4 => [* fx-id],                           ; FX detail meters; absent: none
+  ? 5 => bool,                                ; cue meter; absent: false
+  ? 6 => bool,                                ; output meters; absent: false
+  ? 7 => spectrum-tap,                        ; spectrum of one tap; absent: none
 }
 
 transaction = {
@@ -279,8 +291,50 @@ strip-meters = {
   4 => [* fx-reduction],
 }
 
+; spec/dsp/base.md "Engine meters" gives every meter point. Peaks are
+; sample peaks since the last frame, in dBFS; -inf is silence.
+meter-tap = &( input: 0, pre-fader: 1, post-fader: 2 )
+
+fx-meter = [id: u16, value: f32]              ; lambda_dsp MeterDesc ID, in its unit
+
+fx-meters = {
+  0 => fx-id,
+  1 => [* f32],                               ; peaks before the insert, per channel
+  2 => [* f32],                               ; peaks after the insert, per channel
+  3 => [* fx-meter],                          ; the kind's meter values, in list order; a
+                                              ; value with no block since the last frame
+                                              ; is left out
+}
+
+spectrum-tap = [0, strip-ref, meter-tap]      ; a strip; stereo: the mean of its sides
+             / [1]                            ; the cue bus, after the cue level
+
+; A refused tap: every analyser slot is in use. As a reason does, it gives
+; what clients ask for and what the engine has. The tap gets a slot when one
+; frees, with no new subscription.
+tap-limit = {
+  0 => u16,                                   ; needed: different taps that clients ask for
+  1 => u16,                                   ; available: taps at a time (meter-support key 2)
+}
+
+; 61 bands, 1/6 octave apart (IEC 61260-1 base 10). The centre of band k is
+; 1000 * 10^((k - 34) / 20) Hz, 19.95 Hz to 19953 Hz; band 34 is 1 kHz. A
+; band holds the frequencies within a factor 10^(1/40) of its centre. A sine
+; of peak amplitude A in a band reads 20 log10(A) dB there: a full-scale
+; sine reads 0 (below about 90 Hz, up to 3 dB less; architecture section
+; 5.2). -inf is silence. The engine sends it at the meter rate.
+spectrum = {
+  0 => spectrum-tap,
+  ? 1 => [61*61 f32],                         ; band levels, dB; absent while refused
+  ? 2 => tap-limit,                           ; absent while the engine analyses the tap
+}
+
 meter-frame = {
   0 => [* strip-meters],
+  ? 1 => [2*2 f32],                           ; cue bus peaks, left and right
+  ? 2 => [* f32],                             ; peak of each I/O output channel
+  ? 3 => [* fx-meters],                       ; subscribed FX that run
+  ? 4 => spectrum,                            ; the subscribed tap
 }
 
 dsp-time = [mean: u32, max: u32]              ; ns

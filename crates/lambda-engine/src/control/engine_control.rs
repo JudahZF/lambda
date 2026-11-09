@@ -5,35 +5,56 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lambda_model::{
-    Change, ClockSource, DirectTap, Edit, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, ModelError,
+    Change, ClockSource, DirectTap, Edit, FxId, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, ModelError,
     ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, Ramp, RecallPlan, Scene,
     Show, ShowId, Starter, StripRef,
 };
 use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, ClientHello, Delta,
     DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxSupport, Limit,
-    MeterFrame, PROTOCOL_VERSION, PluginRequest, RackReport, Reason, Refusal, RefusalReason,
-    Rejected, Request, Response, Revision, RunId, SceneRequest, ShowRequest, StateMode, Subscribe,
-    Subscribed, Telemetry,
+    MeterFrame, MeterSupport, PROTOCOL_VERSION, PluginRequest, RackReport, Reason, Refusal,
+    RefusalReason, Rejected, Request, Response, Revision, RunId, SPECTRUM_BANDS, SceneRequest,
+    ShowRequest, Spectrum, SpectrumTap, StateMode, Subscribe, Subscribed, TapLimit, Telemetry,
 };
 
 use super::history::History;
 use super::ramp::Ramps;
+use super::spectrum::Analyser;
 use super::{ClientId, METER_INTERVAL, Origin, Outgoing, Restart, TELEMETRY_INTERVAL};
 use crate::cost::{self, Admission, BUS_PROFILES, CostModel, INSERT_COUNTS, Policy};
 use crate::engine::{EngineConfig, FxKinds};
-use crate::plan::{Layout, ParamRecord, Plan, PlanConfig, PlanId};
+use crate::plan::{Layout, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS};
 use crate::rack::RackConfig;
 use crate::runtime::RuntimeLink;
 use crate::store::{Autosave, ShowStore, StoreError, Upload};
 
 /// What one client receives.
 #[derive(Debug, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one independent subscription"
+)]
 struct Client {
     state: bool,
     meters: Vec<StripRef>,
     telemetry: bool,
     upload: Option<Upload>,
+    /// FX detail meters, sorted.
+    fx: Vec<FxId>,
+    cue: bool,
+    outputs: bool,
+    spectrum: Option<SpectrumTap>,
+}
+
+impl Client {
+    /// True if the client gets meter frames.
+    fn wants_meters(&self) -> bool {
+        !self.meters.is_empty()
+            || !self.fx.is_empty()
+            || self.cue
+            || self.outputs
+            || self.spectrum.is_some()
+    }
 }
 
 /// The engine's control side. It owns the show and may allocate and do storage I/O.
@@ -79,6 +100,13 @@ pub struct EngineControl {
     tunnel_counters: Option<lambda_protocol::TunnelCounters>,
     aes67_telemetry: Option<Aes67Telemetry>,
     racks: Option<RackConfig>,
+    /// The FX detail meters that any client asks for, sorted.
+    meter_fx: Vec<FxId>,
+    /// True if any client asks for the output meters.
+    meter_outputs: bool,
+    /// The different spectrum taps that clients ask for.
+    spectrum_wanted: usize,
+    analyser: Analyser,
 }
 
 impl EngineControl {
@@ -139,6 +167,10 @@ impl EngineControl {
             tunnel_counters: None,
             aes67_telemetry: None,
             racks: config.racks,
+            meter_fx: Vec::new(),
+            meter_outputs: false,
+            spectrum_wanted: 0,
+            analyser: Analyser::new(config.plan.rate),
         }
     }
 
@@ -202,6 +234,11 @@ impl EngineControl {
                 packet_times: PacketTime::ALL.to_vec(),
                 max_payload: MAX_PAYLOAD_BYTES,
                 max_channels: MAX_STREAM_CHANNELS,
+            }),
+            meters: Some(MeterSupport {
+                fx: true,
+                cue_and_outputs: true,
+                spectrum_taps: u8::try_from(SPECTRUM_TAPS).unwrap_or(u8::MAX),
             }),
         }
     }
@@ -305,7 +342,9 @@ impl EngineControl {
 
     /// Removes a client's subscriptions and upload.
     pub fn disconnect(&mut self, client: ClientId) {
-        self.clients.remove(&client);
+        if self.clients.remove(&client).is_some() {
+            self.request_meters();
+        }
     }
 
     /// Retries rings, steps recalls, reads meters and telemetry, and polls autosave.
@@ -314,6 +353,7 @@ impl EngineControl {
         for _ in 0..returned {
             self.plans.pop_front();
         }
+        self.analyser.drain(self.link.spectrum_rings());
         self.send_plans();
         let mut intermediate = Vec::new();
         self.ramps.step(now, |target, value| {
@@ -382,10 +422,18 @@ impl EngineControl {
         let mut meters = subscribe.meters;
         meters.sort_unstable();
         meters.dedup();
+        let mut fx = subscribe.fx;
+        fx.sort_unstable();
+        fx.dedup();
         let entry = self.clients.entry(client).or_default();
         entry.state = !matches!(subscribe.state, StateMode::Off);
         entry.meters = meters;
         entry.telemetry = subscribe.telemetry;
+        entry.fx = fx;
+        entry.cue = subscribe.cue;
+        entry.outputs = subscribe.outputs;
+        entry.spectrum = subscribe.spectrum;
+        self.request_meters();
         let snapshot = match subscribe.state {
             StateMode::Off => None,
             StateMode::Since { run, revision } if run == self.run => {
@@ -535,6 +583,7 @@ impl EngineControl {
             self.plans.back().map(AsRef::as_ref),
             self.racks.as_mut().map(|racks| &mut *racks.host),
         ));
+        self.request_plan_meters(&plan);
         self.next_plan.0 += 1;
         self.admission = admission;
         self.unadmitted = None;
@@ -1018,26 +1067,112 @@ impl EngineControl {
         response
     }
 
-    fn publish_meters(&self, out: &mut Vec<Outgoing>) {
+    /// Applies the meter subscriptions of every client: the FX detail
+    /// meters, the output meters and the analyser slots, in every plan
+    /// that the lead may run.
+    fn request_meters(&mut self) {
+        let ids = self.client_ids();
+        let clients = || ids.iter().map(|id| &self.clients[id]);
+        let mut fx: Vec<FxId> = clients().flat_map(|client| client.fx.clone()).collect();
+        fx.sort_unstable();
+        fx.dedup();
+        self.meter_fx = fx;
+        self.meter_outputs = clients().any(|client| client.outputs);
+        let mut wanted: Vec<SpectrumTap> = Vec::new();
+        for tap in clients().filter_map(|client| client.spectrum) {
+            if !wanted.contains(&tap) {
+                wanted.push(tap);
+            }
+        }
+        self.spectrum_wanted = wanted.len();
+        self.analyser.assign(&wanted);
+        for plan in &self.plans {
+            self.request_plan_meters(plan);
+        }
+    }
+
+    /// Applies the meter subscriptions to one plan. No allocation.
+    fn request_plan_meters(&self, plan: &Plan) {
+        plan.meters().request(&self.meter_fx, self.meter_outputs);
+        for slot in 0..SPECTRUM_TAPS {
+            let source = self.analyser.tap(slot).and_then(|tap| plan.tap_source(tap));
+            plan.request_tap(slot, source);
+        }
+    }
+
+    fn publish_meters(&mut self, out: &mut Vec<Outgoing>) {
         let installed = self.link.installed();
         let Some(plan) = self.plans.iter().find(|plan| plan.id() == installed) else {
             return;
         };
-        // Drain every installed strip each interval, even with no subscriber.
-        let meters = plan.meters().read_all();
+        let meters = plan.meters();
+        // Drain every installed strip and the cue bus each interval, even
+        // with no subscriber.
+        let strips = meters.read_all();
+        let cue = meters.read_cue();
+        let outputs = if self.meter_outputs {
+            meters.read_outputs()
+        } else {
+            Vec::new()
+        };
+        let fx = meters.read_fx(&self.meter_fx);
+        let mut spectra = Vec::new();
+        for slot in 0..SPECTRUM_TAPS {
+            let Some(tap) = self.analyser.tap(slot) else {
+                continue;
+            };
+            let bands = if plan.tap_source(tap).is_some() {
+                self.analyser.bands(slot)
+            } else {
+                self.analyser.clear(slot);
+                vec![f32::NEG_INFINITY; SPECTRUM_BANDS]
+            };
+            spectra.push((tap, bands));
+        }
+        let refused = TapLimit {
+            needed: u16::try_from(self.spectrum_wanted).unwrap_or(u16::MAX),
+            available: u16::try_from(SPECTRUM_TAPS).unwrap_or(u16::MAX),
+        };
         for to in self.client_ids() {
             let client = &self.clients[&to];
-            if !client.meters.is_empty() {
-                let strips = meters
-                    .iter()
+            if !client.wants_meters() {
+                continue;
+            }
+            let spectrum = client.spectrum.map(|tap| {
+                match spectra.iter().find(|(running, _)| *running == tap) {
+                    Some((_, bands)) => Spectrum {
+                        tap,
+                        bands: bands.clone(),
+                        refused: None,
+                    },
+                    None => Spectrum {
+                        tap,
+                        bands: Vec::new(),
+                        refused: Some(refused),
+                    },
+                }
+            });
+            let frame = MeterFrame {
+                strips: (strips.iter())
                     .filter(|meter| client.meters.contains(&meter.strip))
                     .cloned()
-                    .collect();
-                out.push(Outgoing {
-                    to,
-                    message: EngineMessage::Meters(MeterFrame { strips }),
-                });
-            }
+                    .collect(),
+                cue: if client.cue { cue.clone() } else { Vec::new() },
+                outputs: if client.outputs {
+                    outputs.clone()
+                } else {
+                    Vec::new()
+                },
+                fx: (fx.iter())
+                    .filter(|meter| client.fx.binary_search(&meter.fx).is_ok())
+                    .cloned()
+                    .collect(),
+                spectrum,
+            };
+            out.push(Outgoing {
+                to,
+                message: EngineMessage::Meters(frame),
+            });
         }
     }
 

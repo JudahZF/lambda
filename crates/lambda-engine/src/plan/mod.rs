@@ -87,11 +87,17 @@
 //! - A cue solo delay runs only while its strip is soloed; a new solo starts
 //!   with a clear delay, so it plays silence for its delay length first.
 //!
+//! Meters (architecture section 5.2): each plan has its meter cells
+//! ([`Meters`]) and its analyser slots. FX detail meters, output meters and
+//! analyser slots run only while a client asks for them; the control
+//! thread sets them in every plan that the lead may run.
+//!
 //! Carry-over: [`Plan::build`] pairs the state of surviving objects with
 //! the previous plan; `Plan::install` swaps it in, so effects, delay
 //! lines (also output and cue compensation) and ramps continue. A new strip
 //! or send fades in.
 
+mod analyser;
 mod buffer;
 mod build;
 mod layout;
@@ -106,11 +112,12 @@ use std::time::Duration;
 use lambda_dsp::{MAX_BLOCK_FRAMES, SampleRate};
 use lambda_model::ParamValue;
 
+pub use analyser::{SPECTRUM_TAPS, TapSource};
 pub use buffer::Planar;
 pub use build::Plan;
 pub use layout::Layout;
 pub(crate) use layout::RackPlan;
-pub use meters::{MeterTap, Meters};
+pub use meters::{FxCells, MeteredFx, Meters};
 
 /// The number of channels in one layer-0 task.
 pub const BATCH_CHANNELS: usize = 8;

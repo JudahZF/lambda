@@ -21,6 +21,7 @@
 //! | parameter | control | lead | [`ParamRecord`] | [`PARAM_RING`] |
 //! | input, one per channel | I/O | lead | `f32` | 2 blocks |
 //! | output, one per channel | lead | I/O | `f32` | 2 blocks |
+//! | spectrum, one per analyser slot | lead | control | `f32` | [`SPECTRUM_RING`] |
 //!
 //! The I/O rings move whole blocks only. Shared block counters tell
 //! each side how many whole blocks wait, so that all channels stay in step
@@ -46,7 +47,7 @@ use std::time::Duration;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::exec::{Pool, PoolConfig, StartError, Telemetry, WorkerHooks};
-use crate::plan::{ParamRecord, Plan, PlanConfig, PlanId};
+use crate::plan::{ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS};
 
 pub use io::{IoBlock, IoSide};
 pub use lead::{Lead, Step};
@@ -56,6 +57,10 @@ pub const PLAN_RING: usize = 8;
 
 /// Parameter records that may wait in the parameter ring.
 pub const PARAM_RING: usize = 4096;
+
+/// Samples that each spectrum ring holds: 0.17 s at 96 kHz. The control
+/// thread drains the rings at every tick; a full ring drops a block.
+pub const SPECTRUM_RING: usize = 16_384;
 
 /// Blocks that each I/O ring holds. The I/O side keeps one block of
 /// latency; the second block absorbs a late lead.
@@ -121,6 +126,8 @@ pub struct RuntimeLink {
     plans: Producer<Arc<Plan>>,
     returns: Consumer<Arc<Plan>>,
     params: Producer<ParamRecord>,
+    /// The mono blocks of each analyser slot, in order.
+    spectrum: Vec<Consumer<f32>>,
     shared: Arc<Shared>,
     telemetry: Arc<Telemetry>,
 }
@@ -210,6 +217,12 @@ impl RuntimeLink {
         &self.telemetry
     }
 
+    /// The spectrum ring of each analyser slot, by slot: the mono blocks of
+    /// the slot's source, oldest first. Drain them at every control tick.
+    pub fn spectrum_rings(&mut self) -> &mut [Consumer<f32>] {
+        &mut self.spectrum
+    }
+
     /// Tells the lead to stop. [`Lead::run`] returns after its current
     /// block; [`Lead::step`] returns [`Step::Stopped`]. The I/O side then
     /// plays silence.
@@ -256,6 +269,9 @@ pub fn start<H: WorkerHooks>(
     let (plans_tx, plans_rx) = RingBuffer::new(PLAN_RING);
     let (returns_tx, returns_rx) = RingBuffer::new(PLAN_RING);
     let (params_tx, params_rx) = RingBuffer::new(PARAM_RING);
+    let (spectrum_tx, spectrum_rx): (Vec<_>, Vec<_>) = (0..SPECTRUM_TAPS)
+        .map(|_| RingBuffer::new(SPECTRUM_RING))
+        .unzip();
     let (input_tx, input_rx): (Vec<_>, Vec<_>) = (0..config.io.inputs)
         .map(|_| RingBuffer::new(RING_BLOCKS * frames))
         .unzip();
@@ -268,6 +284,7 @@ pub fn start<H: WorkerHooks>(
         plans: plans_tx,
         returns: returns_rx,
         params: params_tx,
+        spectrum: spectrum_rx,
         shared: Arc::clone(&shared),
         telemetry: Arc::clone(pool.telemetry()),
     };
@@ -281,6 +298,7 @@ pub fn start<H: WorkerHooks>(
             params: params_rx,
             input: input_rx,
             output: output_tx,
+            spectrum: spectrum_tx,
         },
         shared,
         config.period(),
