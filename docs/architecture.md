@@ -282,12 +282,40 @@ code.
   unchanged. A change that an
   older document cannot express gets a new format version and a migration
   in `migrate.rs`.
+- A channel template fills a new channel's inserts. Each position holds an
+  FX kind, its values and a bypass flag (`TemplateFx` key 2, left out
+  while false, so older templates load unchanged).
+- A new show starts from a `Starter` (`Starter::edits`): Empty, Main only,
+  Front of house or Monitors. Every starter holds the Standard template:
+  HP/LP, gate, 4-band EQ and compressor, all at catalogue defaults, with
+  only the EQ in. Front of house adds a stereo main on outputs 1 and 2, one
+  mono channel per input (at most 16; 8 when the count is 0 or not known),
+  each on its input with a post-fader send to main, four mono monitor
+  auxes, and a reverb and a delay return into main. Monitors has the same
+  channels with no main and no sends, and one mono aux per output (at most
+  8; 4 when the count is 0 or not known), each on its output. Every object
+  gets a new ID. A starter patches only I/O channels that exist, so it
+  validates for any counts. Faders stay at the model default, 0 dB.
 - The engine owns the running show and autosaves it atomically (temp file,
   fsync, rename, fsync of the directory) on its storage thread, 1 s
   (`AUTOSAVE_DELAY`) after the first commit that is not yet saved. Stopping
   an engine flushes the show.
+- The show library (`ShowStore`) holds stored shows by ID. Show requests
+  list, save, load, upload and download them, and:
+  - `New` makes a show with a new ID from a starter, sized from the
+    engine's I/O channels, with the running show's rate and clock. It
+    replaces the running show as a load does (admission, a restart for
+    another rate, `Change::Show`). It is not stored.
+  - `SaveAs` gives the running show a new ID and name, stores it, and
+    commits it as `Change::Show`. The plan does not change. The entry with
+    the old ID stays.
+  - `Delete` removes a stored show. The running show stays, also when it
+    has that ID.
+  - `Rename` renames a stored show. When the running show has that ID, a
+    `RenameShow` edit renames it too, so clients get the delta.
 - Every other file in the data directory (section 8.6) is also written
-  atomically.
+  atomically. A library delete is one file removal, then a sync of the
+  directory.
 
 ## 7. Tests
 
@@ -417,6 +445,10 @@ lead thread and then gives the engine's `IoSide` to the clock.
 - A clock at another rate than the show is refused with
   `ClockError::RateMismatch`. The host never changes a device or Tunnel
   rate. An empty show (no channel and no bus) takes the clock's rate instead.
+  The first show of a new data directory has strips (section 8.6), so the
+  host gives it a rate that the default device supports: 48 kHz when the
+  device supports it or does not say, else the first Lambda rate that it
+  supports.
 - The AES67 clock has no rate of its own: it runs at the show's rate, with
   1 ms blocks (48 or 96 frames) and 128 inputs and outputs.
 - If the clock does not open, the session runs **clockless** at the show's
@@ -615,6 +647,11 @@ subscribes to a show snapshot and follows deltas. They stop before the
 engine stops.
 
 ### 8.6 Data directory
+
+On the first start of a data directory there is no running show. The host
+makes the Front of house starter (section 6) on the default output device,
+sized from that device's input and output counts (0 when no device is
+found), with the rate of section 8.3.
 
 `DataDir::Default` is `LAMBDA_DATA_DIR` if it is set, else the platform data
 directory for Quanta Systems / Lambda (from the `directories` crate:
@@ -824,9 +861,10 @@ to select the other side (`ProtectSelect`, Tunnel ROUTE-92) and answers
 another master client) is a forced switch and follows the same rules.
 
 **Edits.** While the engine follows, the control loop answers each
-transaction, parameter set, scene request and show load with
-`Failure::NotInControl`. Subscriptions and the other show requests work, so
-a client can watch it. The MIDI and OSC inputs are hub clients, so they get
+transaction, parameter set, scene request, show load, new show, save as and
+library rename (a rename renames the running show when it has the ID) with
+`Failure::NotInControl`. Subscriptions and the other show requests (list,
+save, upload, download, delete) work, so a client can watch it. The MIDI and OSC inputs are hub clients, so they get
 the same refusal.
 
 **Tunnel adapter.** `tunnel::protect` implements the three hooks of the
@@ -1167,9 +1205,9 @@ a unit file and a README; it needs the glibc version that the README names.
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. A plug-in state blob is at most 256 KiB; a show snapshot is one
   WebSocket message of at most 1 MiB, so a show with large states needs a
-  chunked snapshot later. The host does not run racks yet: it passes
-  `racks: None` until the plug-in supervisor exists (P2 host work).
+  chunked snapshot later. On Linux the host runs racks through the plug-in
+  supervisor (section 8.9) and gives them to each session.
 - Protocol 1.0 is not released yet, so until the first release it changes
-  in place (direct outputs, the host report and MIDI learn messages were
-  added this way). After the first release, the version rules in
-  `spec/protocol.cddl` apply.
+  in place (direct outputs, the host report, MIDI learn messages, and the
+  show requests New, SaveAs, Delete and Rename were added this way). After
+  the first release, the version rules in `spec/protocol.cddl` apply.

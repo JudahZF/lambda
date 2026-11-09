@@ -109,7 +109,23 @@ same transaction, so the other layers stay as they showed.
 The layer's columns share the width between the rail and the main section,
 so a layer never scrolls. Columns past a layer's strips are empty and
 dashed. The main buses and the cue column stay at the right, after a
-divider; a layer may also hold a main bus.
+divider; a layer may also hold a main bus. Over them, "+ Add bus" is always
+there.
+
+When the show has no main bus, or no bus is patched to an output, a state
+line over the strips says so: a warn dot and `No main bus` or `No output`,
+one sentence, and the one action that fixes it ("Add main bus…" opens the
+add-bus form on Main; "Open Patch" opens the Patch screen).
+
+The add-channels form selects the template named Standard when the show
+has one ("None" stays a choice). "Patch inputs" (on) patches source A of
+each new channel to the next input that no channel uses, in order; a
+stereo channel takes the next free pair. Channels past the last free input
+stay unpatched. The add-bus form starts on Main when the show has no main
+bus, else on Aux. For a main bus, "Send strips to it" adds a post-fader
+send from every channel, group and FX return that sends to no main bus,
+and "Patch outputs" patches it to the first free outputs. Both are on, and
+everything goes in one transaction.
 
 A column is a card, 112 px in the main section. Top to bottom: the colour rail; the input chip
 (`In 3`, or `No input` in warn; a click opens the input picker) and the
@@ -150,7 +166,16 @@ At the right: the sends card (on, pre fader, remove, level and pan of each
 send, and Add send) and the output card (pan, fader and meter, Mute, PFL,
 AFL).
 
-## 6. Not done
+## 6. Setup
+
+The Show card has the running show's name, Rename, Save, "Save as…" and
+"New show…". New show asks for a name and one of the four starters, each
+with one line of what it holds, and Create needs a second click: the new
+show replaces the running show. The library lists the stored shows; for
+the selected one it has Load and Delete (each needs a second click),
+Rename, and Refresh.
+
+## 7. Not done
 
 - Response curves for EQ and dynamics in the blocks and the popout.
 - One shared token crate for Lambda and Superposition. Until then, a change

@@ -410,9 +410,10 @@ set).
 An engine that follows the other engine of its protected group is not in
 control (architecture section 8.8). It answers each request that changes
 the running show with `Response::Failed(Failure::NotInControl)`: a
-transaction, parameter sets, a scene request and a show load, and also
-`HandOver`. Nothing changes. Subscriptions, show lists, saves, uploads and
-downloads work, so a client can watch the engine. The host report's
+transaction, parameter sets, a scene request, a show load, a new show, a
+save as and a library rename, and also `HandOver`. Nothing changes.
+Subscriptions, show lists, saves, uploads, downloads and library deletes
+work, so a client can watch the engine. The host report's
 `redundancy` field tells the state. A client edits the engine in control.
 After a takeover, a client of the old main reconnects to the backup from
 its saved engines; the backup accepts edits once it has the main's last

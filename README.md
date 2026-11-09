@@ -23,8 +23,11 @@ through the control protocol. The repository was spelled `lamda` until
 - [AES67 plan](plans/2026-11-05-lambda-aes67-plan.html): AES67 as a third
   audio path and clock source of the PC engine, with PTP follow and master
   modes and SAP discovery. Status: the show model and the protocol (phase
-  A3) and the host's AES67 I/O on Linux (phase A4) are done; the UI (A5)
-  and the checks with real devices (A6) are not.
+  A3), the host's AES67 I/O on Linux (phase A4) and the UI (A5: receives,
+  sends and the receive delay on the Patch screen, the AES67 clock and PTP
+  state on Setup) are done. The AES67 interface and the PTP master settings
+  are command-line options only. The checks with real devices (A6) are not
+  done.
 - [Quanta product split](../plans/2026-10-02-quanta-product-split.html)
  : Lambda owns all mixing
   and effects, including later effects racks and bus placement across
@@ -169,8 +172,8 @@ PTP binds UDP ports 319 and 320. Give the binary `CAP_NET_BIND_SERVICE`
 (`setcap cap_net_bind_service=ep`), or run it where these ports are free to
 bind. PTP uses software timestamps.
 
-Streams are part of the show (`Aes67Receive`, `Aes67Send`; the UI for them
-is plan phase A5):
+Streams are part of the show (`Aes67Receive`, `Aes67Send`). The Patch
+screen adds, edits and removes them, and sets the receive delay:
 
 - A receive names an SDP session that SAP announces, and its first AES67
   input. The host subscribes it when SAP finds it. It must be L16 or L24 at
@@ -272,8 +275,14 @@ prefix, `<data directory>/plugins/wine`:
 the engine's user. Then restart the engine, which scans at start. Licence
 managers such as iLok may not run under Wine.
 
-On first start, the engine makes an empty show on the default output
-device. Use the desktop UI, or a remote UI, to build the show. To use the
+On first start, the engine makes a Front of house show on the default
+output device: a stereo main on outputs 1 and 2, one mono channel per
+input (at most 16), each on its input with a send to main and the Standard
+template (HP/LP, gate, 4-band EQ and compressor; only the EQ is in, flat),
+four monitor auxes, and a reverb and a delay return. Input 1 plays on
+outputs 1 and 2 with no other action. Use the desktop UI, or a remote UI,
+to build the show. Setup → New show makes a new show from one of four
+starters (Empty, Main only, Front of house, Monitors). To use the
 Tunnel clock, set the Tunnel interfaces, select Tunnel as the show's clock
 source, and adopt the engine into a Tunnel system.
 
@@ -435,7 +444,16 @@ Verified by tests on Linux (x86_64):
   rate and domain checks, and stable groups that avoid groups in use. The
   block thread follows the media clock (fake clock), and its block path
   does not allocate or free.
-- The UI draws every screen and overlay without a window.
+- A new Front of house show plays input 1 on outputs 1 and 2 at the
+  declared latency, 3 dB down from the centre pan (`engine_starter`,
+  offline). Every starter validates for 0 to 64 inputs and outputs.
+- The show library requests (list, save, save as, load, new, rename,
+  delete) on the engine's store, and the refusals of the engine that
+  follows.
+- The UI draws every screen and overlay without a window. On an empty show
+  the mixer says "No main bus" and opens the add-bus form on Main. A new
+  main bus gets the sends and the output patch, and new channels the next
+  free inputs, each in one transaction.
 
 Checked by hand on Linux on 11 October 2026, with a private PipeWire 1.6.9
 daemon and virtual devices (no audio hardware):
@@ -484,8 +502,8 @@ Not done:
 - AES67 with real devices (plan phase A6): a third-party AES67 device and
   a Dante device in AES67 mode, on a real switch, with an 8-hour run. Not
   on macOS. Hardware timestamps for PTP.
-- The AES67 UI (plan phase A5): the Patch screen for streams and the AES67
-  settings.
+- AES67 settings in the UI: the AES67 interface and the PTP master mode
+  and priority1 are command-line options only.
 - A Reset pairing control outside the pairing prompt.
 - Redundancy on a real Tunnel system (plan phase P5): two appliances on a
   real switch, a real kill -9 and power loss, Phonon and Observer firmware
