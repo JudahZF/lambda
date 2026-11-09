@@ -47,6 +47,8 @@ frame, before either channel is processed.
 | 10 | `key_hp_enabled` | Key high-pass | none | 0 | 1 | 0 | linear | toggle | Ramp the key blend from 0 to 1 |
 | 11 | `key_hp_freq_hz` | Key high-pass frequency | Hz | 20 | 2000 | 80 | log | continuous | Ramp the filter coefficient b, not Hz |
 
+IDs 10–11 are in group `Key filter`, index 1. The other IDs have no group.
+
 The kernel stores the raw values of `ratio`, `attack_ms`, `release_ms` and
 `auto_release`. It applies the current model's rules to them when they
 change and when the model changes, so the parameter order does not matter.

@@ -77,6 +77,8 @@ listed explicitly.
 | 9 | `key_hp_freq_hz` | Key high-pass frequency | Hz | 20 | 2000 | 80 | Log | Continuous | Ramp filter coefficient b; not Hz |
 | 10 | `type` | Type | None | 0 | 3 | 0 | Linear | Choice: Peak, RMS, Slow opto, Punch | None; immediate (added 7 November 2026) |
 
+IDs 8–9 are in group `Key filter`, index 1. The other IDs have no group.
+
 The high-pass always runs, including while disabled. Enabling it crossfades the
 key from raw input to filtered input over 20 ms. Changing its frequency computes
 a new coefficient immediately and ramps that coefficient over 20 ms. Neither
@@ -108,6 +110,8 @@ not step the gain. The attack and release parameters apply in every type:
 
 | 7 | `key_filter` | Key filter | None | 0 | 3 | 0 | Linear | Choice: Off, High-pass, Low-pass, Band-pass | None; immediate (added 7 November 2026) |
 | 8 | `key_freq_hz` | Key filter frequency | Hz | 20 | 20000 | 1000 | Log | Continuous | Ramp the warped frequency g; not Hz (added 7 November 2026) |
+
+IDs 7–8 are in group `Key filter`, index 1. The other IDs have no group.
 
 `threshold_db` is the opening threshold. The closing threshold is
 `threshold_db - hysteresis_db`. A hold change does not rescale a timer that is
@@ -154,6 +158,8 @@ it. The same convention applies to the gate.
 | 10 | `key_hp_freq_hz` | Key high-pass frequency | Hz | 20 | 4000 | 100 | Log | Continuous | Ramp the warped frequency g; not Hz |
 | 11 | `key_lp_enabled` | Key low-pass | None | 0 | 1 | 0 | Linear | Toggle | None; immediate |
 | 12 | `key_lp_freq_hz` | Key low-pass frequency | Hz | 200 | 20000 | 8000 | Log | Continuous | Ramp the warped frequency g; not Hz |
+
+IDs 9–12 are in group `Key filter`, index 1. The other IDs have no group.
 
 Both ratios are output dB slopes, as for the expander. The upper ratio sets
 the gentle slope between the thresholds. The lower ratio sets the steep slope

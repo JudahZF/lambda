@@ -30,8 +30,9 @@ delayed.
 
 Descriptor tapers describe the control mapping, not the smoothing domain.
 A choice uses a whole-number index. Unknown IDs MUST have no effect. Values
-inside the descriptor range are a caller precondition. `Unit` has no degree
-variant, so `stereo_phase_deg` uses `Unit::None`; the key states degrees.
+inside the descriptor range are a caller precondition. `stereo_phase_deg` uses
+`Unit::Degrees` (changed from `Unit::None` on 9 November 2026; the key
+and IDs are the same).
 
 "Ramp" means the 20 ms linear ramp of [README.md](README.md): `R =
 round(Fs * 20 / 1000)` frames (960 at 48 kHz, 1920 at 96 kHz), per frame,
@@ -63,7 +64,7 @@ rates. It is an off value, not a 20 kHz response.
 | 3 | `depth_percent` | Depth | % | 0 | 100 | 70 | Linear | continuous | Divide by 100, ramp the fraction |
 | 4 | `delay_ms` | Manual | ms | 0.1 | 10 | 1 | Log | continuous | Multiply by `Fs/1000`, ramp in frames |
 | 5 | `feedback_percent` | Feedback | % | -95 | 95 | 50 | Linear | continuous | Divide by 100, ramp the signed gain |
-| 6 | `stereo_phase_deg` | Stereo phase | none (degrees) | 0 | 180 | 90 | Linear | continuous | Ramp in degrees; no effect in mono |
+| 6 | `stereo_phase_deg` | Stereo phase | degrees | 0 | 180 | 90 | Linear | continuous | Ramp in degrees; no effect in mono |
 | 7 | `mix_percent` | Mix | % | 0 | 100 | 50 | Linear | continuous | Divide by 100, ramp the wet fraction |
 | 8 | `shape` | LFO shape | none | 0 | 1 | 1 | Linear | choice: `Sine`, `Triangle` | Immediate |
 
@@ -76,7 +77,7 @@ rates. It is an off value, not a 20 kHz response.
 | 3 | `depth_percent` | Depth | % | 0 | 100 | 70 | Linear | continuous | Divide by 100, ramp the fraction |
 | 4 | `centre_hz` | Centre | Hz | 100 | 5000 | 800 | Log | continuous | Ramp in Hz |
 | 5 | `feedback_percent` | Feedback | % | -95 | 95 | 30 | Linear | continuous | Divide by 100, ramp the signed gain |
-| 6 | `stereo_phase_deg` | Stereo phase | none (degrees) | 0 | 180 | 90 | Linear | continuous | Ramp in degrees; no effect in mono |
+| 6 | `stereo_phase_deg` | Stereo phase | degrees | 0 | 180 | 90 | Linear | continuous | Ramp in degrees; no effect in mono |
 | 7 | `mix_percent` | Mix | % | 0 | 100 | 50 | Linear | continuous | Divide by 100, ramp the wet fraction |
 | 8 | `shape` | LFO shape | none | 0 | 1 | 0 | Linear | choice: `Sine`, `Triangle` | Immediate |
 

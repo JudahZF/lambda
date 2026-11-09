@@ -33,6 +33,10 @@ values MUST be whole numbers. Unknown IDs have no effect.
 | 8 | `drive_db` | Drive | dB | 0 | 24 | 0 | linear | continuous | 20 ms, linear dB; engage weight W_D linear |
 | 9 | `output_db` | Output | dB | −12 | +12 | 0 | linear | continuous | 20 ms, linear dB |
 
+The descriptors group the bands: `High-pass` (index 1) holds ID 1, `Low`
+(index 2) IDs 2–3, `Mid` (index 3) IDs 4–6 and `High` (index 4) ID 7.
+Drive and output (IDs 8–9) have no group.
+
 All ramps use the shared `Smoother` and the exact ramp rule of
 [eq.md](eq.md): `N = round(0.020 Fs)` frames, linear, the last step lands
 exactly on the target, and a new target restarts a full ramp from the
