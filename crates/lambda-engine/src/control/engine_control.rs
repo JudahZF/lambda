@@ -1365,6 +1365,7 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
                 }
             }
             Edit::PatchInput(patch) => objects.push(ObjectRef::Channel(patch.channel)),
+            Edit::SetWidth { strip, .. } => objects.push((*strip).into()),
             Edit::UnpatchInput { channel, .. }
             | Edit::MoveChannel { channel, .. }
             | Edit::RemoveChannel(channel) => objects.push(ObjectRef::Channel(*channel)),

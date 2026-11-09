@@ -95,7 +95,9 @@
 //! Carry-over: [`Plan::build`] pairs the state of surviving objects with
 //! the previous plan; `Plan::install` swaps it in, so effects, delay
 //! lines (also output and cue compensation) and ramps continue. A new strip
-//! or send fades in.
+//! or send fades in. A strip whose width changed is new in this sense: its
+//! strip state, sends, FX kernels and rack start again at the new width,
+//! and it fades in.
 
 mod analyser;
 mod buffer;

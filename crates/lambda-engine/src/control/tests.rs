@@ -1600,3 +1600,77 @@ fn unadmitted_budget_start_recovers_after_removing_the_costly_strip() {
     ));
     assert!(engine.control.unadmitted().is_none());
 }
+
+/// A width change that does not fit the DSP budget is refused and names
+/// the strip. The show, the revision and the running plan stay, and the
+/// audio goes on as before.
+#[test]
+fn a_width_change_over_the_budget_keeps_the_running_plan_and_the_audio() {
+    let mut show = show_with_channel(channel("Grows"));
+    let id = show.channels[0].id;
+    show.patch.inputs.push(lambda_model::InputPatch {
+        channel: id,
+        side: SourceSide::A,
+        input: lambda_model::IoChannel(0),
+    });
+    show.patch.outputs.push(lambda_model::OutputPatch {
+        source: OutputSource::Direct {
+            channel: id,
+            tap: lambda_model::DirectTap::PostFader,
+        },
+        output: lambda_model::IoChannel(0),
+    });
+    let mut config = config(8, None);
+    // Every op of the show is free, but a stereo strip needs more than the
+    // budget of a block.
+    let ops = HashMap::from([
+        (Op::Strip(Width::Mono), 0),
+        (Op::Strip(Width::Stereo), 1_000_000_000),
+        (Op::Source(Width::Mono), 0),
+        (Op::Source(Width::Stereo), 0),
+        (Op::IoChannel, 0),
+    ]);
+    config.costs = CostModel::measured(config.plan.rate, config.plan.block, ops, vec![0]);
+    let mut engine = start(config, show.clone(), ()).unwrap();
+    assert_eq!(engine.control.unadmitted(), None);
+    let input = [0.5; 128];
+    let (mut left, mut right) = ([0.0; 128], [0.0; 128]);
+    let mut play = |engine: &mut Engine| {
+        for _ in 0..4 {
+            engine
+                .io
+                .process_planar(&[&input, &input], &mut [&mut left, &mut right]);
+            assert_eq!(engine.lead.step(), Step::Ran);
+        }
+        (left, right)
+    };
+    let before = play(&mut engine);
+    assert_eq!(before.0, [0.5; 128], "the mono channel plays at unity");
+    let plan = engine.control.plans.back().unwrap().id();
+
+    let response = request(
+        &mut engine.control,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::SetWidth {
+                strip: StripRef::Channel(id),
+                width: Width::Stereo,
+            }],
+        }),
+        Instant::now(),
+    );
+    let Response::Rejected(rejected) = response else {
+        panic!("expected a budget rejection, got {response:?}");
+    };
+    let budget = rejected
+        .reasons
+        .iter()
+        .find(|reason| reason.limit == Limit::DspBudget)
+        .unwrap();
+    assert_eq!(budget.objects, vec![ObjectRef::Channel(id)]);
+    assert_eq!(engine.control.show(), &show);
+    assert_eq!(engine.control.revision(), Revision(0));
+    assert_eq!(engine.control.plans.len(), 1);
+    assert_eq!(engine.control.plans.back().unwrap().id(), plan);
+    assert_eq!(play(&mut engine), before, "the audio goes on as before");
+}

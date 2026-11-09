@@ -122,7 +122,7 @@ struct Carry {
 
 impl Carry {
     /// Pairs every strip by ID and width, every FX instance by ID, kind and
-    /// width, every bus source by (sending strip, bus), every output by
+    /// width, every bus source by (sending strip, its width, bus), every output by
     /// (origin including direct tap, first channel), the cue delays by
     /// strip, and every rack by strip, width and plug-in IDs. Delays pair
     /// only when their stages match.
@@ -135,7 +135,10 @@ impl Carry {
             .map(|(i, fx)| (fx.id, i))
             .collect();
         let by_source: HashMap<_, _> = (before.sources.iter().enumerate())
-            .map(|(i, source)| ((before.strips[source.from].strip, source.bus), i))
+            .map(|(i, source)| {
+                let from = &before.strips[source.from];
+                ((from.strip, from.width, source.bus), i)
+            })
             .collect();
         let by_rack: HashMap<_, _> = (before.racks.iter().enumerate())
             .map(|(i, rack)| {
@@ -187,7 +190,8 @@ impl Carry {
                 .collect(),
             sources: (new.sources.iter().enumerate())
                 .filter_map(|(n, source)| {
-                    let o = *by_source.get(&(new.strips[source.from].strip, source.bus))?;
+                    let from = &new.strips[source.from];
+                    let o = *by_source.get(&(from.strip, from.width, source.bus))?;
                     same_stages(before.sources[o].delay, source.delay).then_some((o, n))
                 })
                 .collect(),
@@ -223,9 +227,10 @@ impl Plan {
     /// not yet installed). The compiler builds the carry-over map against
     /// it: an FX instance carries over if its ID, kind and width are
     /// unchanged (also after `MoveFx`); strip state carries over by strip
-    /// ID; send and compensation state by (sending strip, bus); a rack by
-    /// strip, width and plug-in IDs. With a `previous` plan, a new strip or
-    /// send fades in from off.
+    /// ID and width; send and compensation state by (sending strip, its
+    /// width, bus); a rack by strip, width and plug-in IDs. With a
+    /// `previous` plan, a new strip or send fades in from off, and so does
+    /// a strip whose width changed, with its sends.
     ///
     /// `racks` opens the lane of each new rack ([`RackHost::open`]); a
     /// carried rack keeps its lane. Without it, a new rack has no lane and
