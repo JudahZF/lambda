@@ -23,15 +23,15 @@ pub mod matrix;
 use egui::{Ui, Vec2};
 use lambda_model::{
     Bus, Channel, ChannelId, ChannelParam, ClockSource, DirectTap, Edit, IoChannel, OutputPatch,
-    OutputSource, PacketTime, ParamRef, ParamValue, ReceiveDelay, Show, SourceSide, StreamId,
-    Width, channel_count,
+    OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, ReceiveDelay, Show, SourceSide,
+    StreamId, Width, channel_count,
 };
 use lambda_protocol::{
     Aes67Report, Backend, BackendKind, Capabilities, ClockIdentity, FoundStream, PtpState,
-    RefClock, StreamEncoding, StreamState,
+    RefClock, Request, StreamEncoding, StreamState,
 };
 
-use crate::app::{Armed, Cx, Overlay};
+use crate::app::{Armed, Command, Cx, Overlay};
 use crate::edits::SendForm;
 use crate::screens::strip::width_name;
 use crate::theme::widgets::{
@@ -347,6 +347,7 @@ fn inputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         text(ui, "No channels yet.", Role::Body, Token::Dim);
         return;
     }
+    all_sources(ui, cx, show);
     let (names, _) = port_names(show, cx.mirror.capabilities());
     let patch = if names.is_empty() { PATCH } else { NAMED_PATCH };
     table_row(ui, |ui| {
@@ -363,6 +364,32 @@ fn inputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     for channel in &show.channels {
         input_row(ui, cx, show, channel, (names, patch));
     }
+}
+
+/// Every channel to source A or to source B in one batch of parameter
+/// sets: a virtual soundcheck plays the recording on source B.
+fn all_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S4;
+        text(ui, "All channels", Role::Label, Token::Dim);
+        for (label, side) in [("All to A", SourceSide::A), ("All to B", SourceSide::B)] {
+            let on = show.channels.iter().all(|channel| channel.source == side);
+            if toggle(ui, label, cx.online, on, Token::Text, None).clicked() && !on {
+                let sets = show
+                    .channels
+                    .iter()
+                    .filter(|channel| channel.source != side)
+                    .map(|channel| ParamSet {
+                        target: ParamRef::Channel(channel.id, ChannelParam::Source),
+                        value: ParamValue::Source(side),
+                        ramp: None,
+                    })
+                    .collect();
+                cx.commands.push(Command::Request(Request::Set(sets)));
+            }
+        }
+    });
+    ui.add_space(space::S4);
 }
 
 fn input_row(

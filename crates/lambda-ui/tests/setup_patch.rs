@@ -1,123 +1,23 @@
 //! The Setup and Patch screens against the fake engine, on an
 //! `egui::Context` without a window: host settings, the rate, port names
 //! and the patch matrix.
-//!
-//! The harness is a copy of the minimum of `tests/ui.rs`.
 
-use egui::{Event, Pos2, RawInput, Rect, Shape, Vec2};
+mod support;
+
+use egui::Pos2;
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, Channel, ChannelId, ClockSource, Edit, InputPatch,
     InsertCount, IoChannel, SampleRate, Show, ShowId, SourceSide, Width,
 };
 use lambda_protocol::{HostChange, HostRequest};
 use lambda_ui::fake::LOCAL_DEVICE;
-use lambda_ui::{FakeLink, LambdaApp, Screen};
+use lambda_ui::{FakeLink, Screen};
+use support::harness::{Harness, contains, find};
 use uuid::Uuid;
 
 const KICK: ChannelId = ChannelId(Uuid::from_u128(0x11));
 const KEYS: ChannelId = ChannelId(Uuid::from_u128(0x12));
 const MAIN: BusId = BusId(Uuid::from_u128(0x21));
-
-/// A headless UI on a fake engine.
-struct Harness {
-    ctx: egui::Context,
-    app: LambdaApp,
-    time: f64,
-}
-
-/// One painted line of text and where it is.
-struct Painted {
-    text: String,
-    rect: Rect,
-}
-
-impl Harness {
-    fn new(fake: &FakeLink) -> Self {
-        let ctx = egui::Context::default();
-        let app = LambdaApp::new(&ctx, Box::new(fake.clone()), None);
-        Self {
-            ctx,
-            app,
-            time: 0.0,
-        }
-    }
-
-    fn open(&mut self, screen: Screen) -> Vec<Painted> {
-        self.app.view_mut().screen = screen;
-        self.frames(3)
-    }
-
-    fn frame(&mut self, events: Vec<Event>) -> Vec<Painted> {
-        self.time += 1.0 / 60.0;
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 920.0))),
-            time: Some(self.time),
-            events,
-            ..RawInput::default()
-        };
-        let output = self.ctx.run_ui(input, |ui| self.app.frame(ui));
-        let mut painted = Vec::new();
-        for clipped in output.shapes {
-            collect(&clipped.shape, &mut painted);
-        }
-        painted
-    }
-
-    fn frames(&mut self, count: usize) -> Vec<Painted> {
-        (0..count)
-            .map(|_| self.frame(Vec::new()))
-            .last()
-            .unwrap_or_default()
-    }
-
-    fn click(&mut self, pos: Pos2) {
-        let button = |pressed| Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        self.frame(vec![Event::PointerMoved(pos)]);
-        self.frame(vec![button(true)]);
-        self.frame(vec![button(false)]);
-    }
-
-    fn click_text(&mut self, text: &str) -> Vec<Painted> {
-        let painted = self.frames(1);
-        self.click(find(&painted, text).center());
-        self.frames(2)
-    }
-}
-
-fn collect(shape: &Shape, out: &mut Vec<Painted>) {
-    match shape {
-        Shape::Text(text) => out.push(Painted {
-            text: text.galley.job.text.clone(),
-            rect: text.galley.rect.translate(text.pos.to_vec2()),
-        }),
-        Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
-        _ => {}
-    }
-}
-
-fn contains(painted: &[Painted], needle: &str) -> bool {
-    painted.iter().any(|line| line.text.contains(needle))
-}
-
-/// The first painted line that is exactly `text`, top to bottom, left to
-/// right.
-fn find(painted: &[Painted], text: &str) -> Rect {
-    painted
-        .iter()
-        .filter(|line| line.text == text)
-        .map(|line| line.rect)
-        .min_by(|a, b| {
-            (a.top(), a.left())
-                .partial_cmp(&(b.top(), b.left()))
-                .expect("finite")
-        })
-        .unwrap_or_else(|| panic!("nothing painted {text:?}"))
-}
 
 /// A show on the fake's local device: Kick (mono) on input 1, Keys
 /// (stereo), and a stereo Main.
@@ -235,5 +135,29 @@ fn the_patch_screen_shows_port_names_and_the_matrix_patches() {
             (patch.channel, patch.side, patch.input) == (KICK, SourceSide::A, IoChannel(2))
         }),
         "a click on Kick and input 3 patches it"
+    );
+}
+
+/// "All to B" puts every channel on source B in one request, and "All to
+/// A" puts them back: the switch of a virtual soundcheck.
+#[test]
+fn all_channels_switch_to_one_source() {
+    let fake = FakeLink::new(local_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.open(Screen::Patch);
+    ui.click_text("All to B");
+    assert!(
+        fake.show()
+            .channels
+            .iter()
+            .all(|channel| channel.source == SourceSide::B)
+    );
+    ui.click_text("All to A");
+    assert!(
+        fake.show()
+            .channels
+            .iter()
+            .all(|channel| channel.source == SourceSide::A)
     );
 }

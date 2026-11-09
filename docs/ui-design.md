@@ -367,6 +367,10 @@ A switch at the top shows the patch as a list or a matrix. Where the
 backend names its channels, every label of an I/O channel has the name
 after the number, `In 3 · capture_3`, cut at its start when long.
 
+Over the input list, "All to A" and "All to B" put every channel on one
+source in one request: a virtual soundcheck plays the recording on source
+B.
+
 The matrix has two grids in scroll areas: channels against backend inputs
 (Source A or B, chosen over the grid), and output sources (buses, the cue
 bus, the direct outputs in use) against backend outputs. The row names and
