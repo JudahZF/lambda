@@ -197,6 +197,21 @@ After every frame, assign `max(block_reduction_db, r[n])`. The reported value
 is positive dB and is the largest attenuation actually applied in that call.
 It is not the requested attenuation or a running maximum across calls.
 
+## Meters
+
+*Added 9 November 2026* (PC only until Qubit adopts it). This value adds to
+`gain_reduction_db()`; it does not change it or the audio.
+
+| ID | key | name | unit | read | group |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `detector_db` | Detector level | dB | max | none |
+
+`detector_db` is `max(L[n])` over the frames of the last block: the RMS band
+level in dBFS that the static curve reads, `10 log10(max(E[n]))`. E = 0
+reads -inf. A view places this level on the static transfer curve. After
+creation and after reset it reads -inf until the next block. The reference vectors do not hold meter values; the `lambda-dsp` tests
+check them.
+
 ## Latency
 
 | Rate | Added audio latency |

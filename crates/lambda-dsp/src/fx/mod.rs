@@ -19,7 +19,7 @@ pub mod reverb;
 pub mod rotary;
 pub mod saturation;
 
-use crate::{FxKind, Kernel, KernelConfig, ParamDesc, ParamId, SampleRate};
+use crate::{FxKind, Kernel, KernelConfig, MeterDesc, ParamDesc, ParamId, SampleRate};
 
 /// One FX instance of any kind.
 ///
@@ -52,6 +52,16 @@ macro_rules! kernels {
             pub fn params(self) -> &'static [ParamDesc] {
                 match self {
                     $(Self::$kind => <$ty as Kernel>::PARAMS,)+
+                    Self::Plugin => &[],
+                }
+            }
+
+            /// The meter values of this kind beyond the gain reduction, in
+            /// the order that [`Fx::meters`] writes them. Empty for most
+            /// kinds and for [`FxKind::Plugin`].
+            pub fn meters(self) -> &'static [MeterDesc] {
+                match self {
+                    $(Self::$kind => <$ty as Kernel>::METERS,)+
                     Self::Plugin => &[],
                 }
             }
@@ -118,6 +128,14 @@ macro_rules! kernels {
             pub fn gain_reduction_db(&self) -> f32 {
                 match &self.state {
                     $(State::$kind(k) => k.gain_reduction_db()),+
+                }
+            }
+
+            /// Writes the meter values of the last block, one per entry of
+            /// [`FxKind::meters`]. See [`Kernel::meters`].
+            pub fn meters(&self, values: &mut [f32]) {
+                match &self.state {
+                    $(State::$kind(k) => k.meters(values)),+
                 }
             }
         }
@@ -224,6 +242,45 @@ mod tests {
             );
         }
         assert!(!FxKind::Plugin.reports_gain_reduction());
+    }
+
+    /// Meter lists follow the spec rules: at most `MAX_METERS` values,
+    /// unique IDs and keys, and each group is a group of the kind's
+    /// parameters. A dynamics kind with a transfer curve has a detector
+    /// level, so a view can place it on the curve.
+    #[test]
+    fn meter_lists_follow_the_catalogue_rules() {
+        for kind in FxKind::ALL {
+            let meters = kind.meters();
+            assert!(meters.len() <= crate::MAX_METERS, "{}", kind.name());
+            for (index, meter) in meters.iter().enumerate() {
+                assert!(
+                    meters[index + 1..]
+                        .iter()
+                        .all(|other| other.id != meter.id && other.key != meter.key),
+                    "{}: {} is not unique",
+                    kind.name(),
+                    meter.key
+                );
+                if let Some(group) = meter.group {
+                    assert!(
+                        kind.params().iter().any(|param| param.group == Some(group)),
+                        "{}: {} has no parameter group {}",
+                        kind.name(),
+                        meter.key,
+                        group.name
+                    );
+                }
+            }
+            let has_detector = meters.contains(&MeterDesc::DETECTOR);
+            let curve = crate::Transfer::new(kind, [], SampleRate::Hz48000).is_some();
+            assert_eq!(
+                has_detector,
+                curve && kind != FxKind::Multiband,
+                "{}",
+                kind.name()
+            );
+        }
     }
 
     /// The `Kernel` contract: a kernel ignores a parameter ID it does not

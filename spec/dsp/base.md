@@ -375,6 +375,32 @@ signal, mono to both sides) or silence. Each cue source passes through its
 own cue compensation delay first. The cue level (a stereo-linked
 `GainStage`) applies last. A solo never changes a bus or a bus output.
 
+## Engine meters
+
+These are the meter points of the PC engine. A Qubit engine that has a meter
+MUST measure it at the same point. Every meter is a `PeakMeter` per side
+(section Peak meter). The engine keeps the largest peak of the blocks between
+two reads, and a meter frame gives it in dBFS, `20 log10(P)`; a zero peak is
+`-inf`.
+
+| Meter | Point | Width |
+| --- | --- | --- |
+| Strip input | Channel: after source selection, before trim. Bus: the summed sources, before the inserts | Strip width |
+| Strip pre-fader | After the inserts, before mute: the pre-fader tap | Strip width |
+| Strip post-fader | After mute and fader: before pan on a mono strip, after balance on a stereo strip | Strip width |
+| Insert input and output | Before and after one insert. A bypassed insert's output is its delayed dry signal. A plug-in insert reads the input and output of its rack | Strip width |
+| Cue | The cue bus, after the cue level | Stereo |
+| Output | Each I/O output channel, as the engine writes it (after the output patch) | One per channel |
+
+The engine computes the cue bus only while an output plays it; otherwise the
+cue meter reads silence. An output channel that no patch entry writes reads
+silence.
+
+The analyser reads the strip taps and the cue bus at the same points. It
+analyses a stereo tap as the mean of its sides, `round_f32(0.5 * round_f32(L
++ R))` per frame. `docs/architecture.md` section 5.2 and `spec/protocol.cddl`
+(`spectrum`) give its bands.
+
 ## Reset and warm-up
 
 Construction selects the default parameters, settles every ramp, zeroes all

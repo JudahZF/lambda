@@ -1,8 +1,8 @@
 //! Linked, feed-forward dynamics. The contract is `spec/dsp/dynamics.md`.
 
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
-    db_to_gain, flush_subnormal, gain_to_db,
+    Kernel, KernelConfig, MeterDesc, MeterId, MeterRead, PARAM_RAMP_MS, ParamDesc, ParamId,
+    SampleRate, Smoother, Unit, db_to_gain, flush_subnormal, gain_to_db,
 };
 
 pub(crate) const LEVEL_FLOOR: f32 = 1e-20;
@@ -24,6 +24,8 @@ pub struct Compressor {
     mean_square: MeanSquare,
     memory: ReleaseMemory,
     reduction: f32,
+    /// The largest detector level of the last block, in dB.
+    detector_db: f32,
 }
 
 /// The detector type of a [`Compressor`].
@@ -162,6 +164,8 @@ impl Kernel for Compressor {
         ),
     ];
 
+    const METERS: &'static [MeterDesc] = &[MeterDesc::DETECTOR];
+
     fn latency(_rate: SampleRate) -> u32 {
         0
     }
@@ -185,6 +189,7 @@ impl Kernel for Compressor {
             mean_square: MeanSquare::new(rate),
             memory: ReleaseMemory::default(),
             reduction: 0.0,
+            detector_db: f32::NEG_INFINITY,
         };
         kernel.retime();
         kernel
@@ -214,6 +219,7 @@ impl Kernel for Compressor {
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         self.reduction = 0.0;
+        self.detector_db = f32::NEG_INFINITY;
         for frame in 0..channels[0].len() {
             let peak_db = self.key.level_db(channels, frame);
             let mean_square = self.mean_square.tick(&self.key.keys[..channels.len()]);
@@ -223,6 +229,7 @@ impl Kernel for Compressor {
                     10.0 * mean_square.max(LEVEL_FLOOR).log10()
                 }
             };
+            self.detector_db = self.detector_db.max(level);
             let threshold = self.threshold.tick();
             let ratio = self.ratio.tick();
             let knee = self.knee.tick();
@@ -265,10 +272,17 @@ impl Kernel for Compressor {
         self.mean_square.reset();
         self.memory.reset();
         self.reduction = 0.0;
+        self.detector_db = f32::NEG_INFINITY;
     }
 
     fn gain_reduction_db(&self) -> f32 {
         self.reduction
+    }
+
+    fn meters(&self, values: &mut [f32]) {
+        if let Some(value) = values.first_mut() {
+            *value = self.detector_db;
+        }
     }
 }
 
@@ -287,6 +301,8 @@ pub struct Gate {
     open: bool,
     hold_remaining: u32,
     reduction: f32,
+    /// The largest key level of the last block, in dB.
+    detector_db: f32,
 }
 
 /// The key filter of a [`Gate`].
@@ -308,6 +324,17 @@ impl KeyFilter {
         }
     }
 }
+
+/// The meter of a [`Gate`]'s state: 1 while open (also during hold), 0
+/// while closed, at the last frame of the block.
+const GATE_OPEN: MeterDesc = MeterDesc {
+    id: MeterId(2),
+    key: "open",
+    name: "Open",
+    unit: Unit::None,
+    read: MeterRead::Last,
+    group: None,
+};
 
 impl Gate {
     /// The settled static curve of a closed gate.
@@ -366,6 +393,8 @@ impl Kernel for Gate {
         .in_group("Key filter", 1),
     ];
 
+    const METERS: &'static [MeterDesc] = &[MeterDesc::DETECTOR, GATE_OPEN];
+
     fn latency(_rate: SampleRate) -> u32 {
         0
     }
@@ -385,6 +414,7 @@ impl Kernel for Gate {
             open: false,
             hold_remaining: 0,
             reduction: 0.0,
+            detector_db: f32::NEG_INFINITY,
         }
     }
 
@@ -404,6 +434,7 @@ impl Kernel for Gate {
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         self.reduction = 0.0;
+        self.detector_db = f32::NEG_INFINITY;
         for frame in 0..channels[0].len() {
             // The filter runs in every mode, so a mode change starts from warm state.
             let damping = if self.key_mode == KeyFilter::BandPass {
@@ -424,6 +455,7 @@ impl Kernel for Gate {
                 peak = peak.max(key.abs());
             }
             let level = gain_to_db(peak.max(LEVEL_FLOOR));
+            self.detector_db = self.detector_db.max(level);
             let threshold = self.threshold.tick();
             let range = self.range.tick();
             let hold = self.hold.tick();
@@ -466,10 +498,18 @@ impl Kernel for Gate {
         self.open = false;
         self.hold_remaining = 0;
         self.reduction = 0.0;
+        self.detector_db = f32::NEG_INFINITY;
     }
 
     fn gain_reduction_db(&self) -> f32 {
         self.reduction
+    }
+
+    fn meters(&self, values: &mut [f32]) {
+        let open = if self.open { 1.0 } else { 0.0 };
+        for (value, meter) in values.iter_mut().zip([self.detector_db, open]) {
+            *value = meter;
+        }
     }
 }
 
@@ -481,6 +521,8 @@ pub struct Expander {
     range: Smoother,
     detector: PeakDetector,
     reduction: f32,
+    /// The largest input level of the last block, in dB.
+    detector_db: f32,
 }
 
 impl Expander {
@@ -521,6 +563,8 @@ impl Kernel for Expander {
         ParamDesc::log(5, "release_ms", "Release", Unit::Ms, 5.0, 4_000.0, 150.0),
     ];
 
+    const METERS: &'static [MeterDesc] = &[MeterDesc::DETECTOR];
+
     fn latency(_rate: SampleRate) -> u32 {
         0
     }
@@ -534,6 +578,7 @@ impl Kernel for Expander {
             range: Smoother::new(params[2].default, rate, PARAM_RAMP_MS),
             detector: PeakDetector::new(rate, params[3].default, params[4].default),
             reduction: 0.0,
+            detector_db: f32::NEG_INFINITY,
         }
     }
 
@@ -550,8 +595,10 @@ impl Kernel for Expander {
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         self.reduction = 0.0;
+        self.detector_db = f32::NEG_INFINITY;
         for frame in 0..channels[0].len() {
             let level = linked_level_db(channels, frame);
+            self.detector_db = self.detector_db.max(level);
             let range = self.range.tick();
             let curve = GainComputer {
                 threshold: self.threshold.tick(),
@@ -576,10 +623,17 @@ impl Kernel for Expander {
         }
         self.detector.reset();
         self.reduction = 0.0;
+        self.detector_db = f32::NEG_INFINITY;
     }
 
     fn gain_reduction_db(&self) -> f32 {
         self.reduction
+    }
+
+    fn meters(&self, values: &mut [f32]) {
+        if let Some(value) = values.first_mut() {
+            *value = self.detector_db;
+        }
     }
 }
 
@@ -603,6 +657,8 @@ pub struct DualExpander {
     open: bool,
     hold_remaining: u32,
     reduction: f32,
+    /// The largest key level of the last block, in dB.
+    detector_db: f32,
 }
 
 impl DualExpander {
@@ -720,6 +776,8 @@ impl Kernel for DualExpander {
         .in_group("Key filter", 1),
     ];
 
+    const METERS: &'static [MeterDesc] = &[MeterDesc::DETECTOR];
+
     fn latency(_rate: SampleRate) -> u32 {
         0
     }
@@ -744,6 +802,7 @@ impl Kernel for DualExpander {
             open: false,
             hold_remaining: 0,
             reduction: 0.0,
+            detector_db: f32::NEG_INFINITY,
         }
     }
 
@@ -767,6 +826,7 @@ impl Kernel for DualExpander {
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         self.reduction = 0.0;
+        self.detector_db = f32::NEG_INFINITY;
         for frame in 0..channels[0].len() {
             // Both filters run while off, so switching one on starts from warm state.
             let high_pass = self.key_high_pass.coefficients(SVF_BUTTERWORTH_DAMPING);
@@ -781,6 +841,7 @@ impl Kernel for DualExpander {
                 peak = peak.max(key.abs());
             }
             let level = gain_to_db(peak.max(LEVEL_FLOOR));
+            self.detector_db = self.detector_db.max(level);
             let curve = DualCurve::new(
                 self.upper_threshold.tick(),
                 self.upper_ratio.tick(),
@@ -832,10 +893,17 @@ impl Kernel for DualExpander {
         self.open = false;
         self.hold_remaining = 0;
         self.reduction = 0.0;
+        self.detector_db = f32::NEG_INFINITY;
     }
 
     fn gain_reduction_db(&self) -> f32 {
         self.reduction
+    }
+
+    fn meters(&self, values: &mut [f32]) {
+        if let Some(value) = values.first_mut() {
+            *value = self.detector_db;
+        }
     }
 }
 
@@ -1194,7 +1262,7 @@ fn svf_warp(frequency: f32, rate: SampleRate) -> f32 {
 )]
 mod tests {
     use super::*;
-    use crate::{MAX_BLOCK_FRAMES, Width};
+    use crate::{MAX_BLOCK_FRAMES, MAX_METERS, Width};
 
     fn config(rate: SampleRate, width: Width) -> KernelConfig {
         KernelConfig::new(rate, width, MAX_BLOCK_FRAMES).expect("valid block size")
@@ -1225,6 +1293,64 @@ mod tests {
         let mut sample = [input];
         kernel.process(&mut [&mut sample]);
         kernel.gain_reduction_db()
+    }
+
+    /// Runs `input` through `kernel` in blocks of 256 frames and returns
+    /// the meter values of the last block.
+    fn block_meters<K: Kernel>(kernel: &mut K, input: &[f32]) -> [f32; MAX_METERS] {
+        let mut audio = input.to_vec();
+        for block in audio.chunks_mut(256) {
+            kernel.process(&mut [block]);
+        }
+        let mut values = [f32::NAN; MAX_METERS];
+        kernel.meters(&mut values);
+        values
+    }
+
+    /// Spec "Meters": a 1 kHz sine at -10 dBFS peak, over every threshold,
+    /// reads its peak level as the detector level of each kind (the RMS
+    /// compressor type 3.01 dB lower). The gate reads open while the sine
+    /// plays and closed after its hold, and silence reads the level floor.
+    #[test]
+    fn detector_meters_read_the_key_level_and_the_gate_state() {
+        for rate in SampleRate::ALL {
+            let config = config(rate, Width::Mono);
+            let hz = f64::from(rate.hz());
+            let sine: Vec<f32> = (0..rate.hz() / 5)
+                .map(|n| {
+                    (f64::from(db_to_gain(-10.0))
+                        * (std::f64::consts::TAU * 1_000.0 * f64::from(n) / hz).sin())
+                        as f32
+                })
+                .collect();
+            let near = |value: f32, expected: f32, what: &str| {
+                assert!(
+                    (value - expected).abs() < 0.05,
+                    "{rate:?} {what}: {value} dB, expected {expected} dB"
+                );
+            };
+            let mut peak = Compressor::new(&config);
+            set(&mut peak, &[(1, -20.0)]);
+            near(block_meters(&mut peak, &sine)[0], -10.0, "compressor");
+            let mut rms = Compressor::new(&config);
+            set(&mut rms, &[(1, -20.0), (10, 1.0)]);
+            near(block_meters(&mut rms, &sine)[0], -13.0103, "RMS compressor");
+            let mut expander = Expander::new(&config);
+            near(block_meters(&mut expander, &sine)[0], -10.0, "expander");
+            let mut dual = DualExpander::new(&config);
+            near(block_meters(&mut dual, &sine)[0], -10.0, "dual expander");
+
+            let mut gate = Gate::new(&config);
+            let [level, open, ..] = block_meters(&mut gate, &sine);
+            near(level, -10.0, "gate");
+            assert_eq!(open, 1.0, "{rate:?}: the gate is open");
+            let silence = vec![0.0; sine.len()];
+            let [level, open, ..] = block_meters(&mut gate, &silence);
+            assert_eq!(level, gain_to_db(LEVEL_FLOOR));
+            assert_eq!(open, 0.0, "{rate:?}: the gate closed after its hold");
+            gate.reset();
+            assert_eq!(block_meters(&mut gate, &[])[..2], [f32::NEG_INFINITY, 0.0]);
+        }
     }
 
     #[test]

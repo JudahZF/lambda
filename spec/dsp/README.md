@@ -42,10 +42,11 @@ Each document has these sections, in this order. A document that covers several 
 2. **Parameters.** One table with the columns: ID, key, name, unit, min, max, default, taper, kind (continuous, toggle, or choice with its labels), smoothing. It MUST match the `PARAMS` list of the kernel type in `lambda-dsp`. Say how each parameter is smoothed (ramp time and domain) or that it is not. The units are dB, Hz, ms, ratio, %, semitones, cents, BPM, degrees and none. A kind with parts (bands, voices, stages, a key filter) names the group of each part below the table: a name and an index from 1, unique within the kind; band `n` is group `Band n`, index `n`. A parameter that moves in steps states its step; a parameter without a step takes any value in its range.
 3. **Signal flow.** The order of operations from input to output, as a list or a diagram. Name the detector path and the gain path of dynamics kernels.
 4. **Equations.** The filter designs, static curves, ballistics and gain laws, with enough detail to implement them again: coefficient formulas, the domain of each value (linear or dB), and where state is flushed.
-5. **Latency.** The latency in frames at 48 kHz and 96 kHz. It MUST be fixed for the kind and rate and MUST NOT depend on parameter values. `Plugin` has no kernel and no spec: an engine hosts it in a rack (`docs/architecture.md` section 5.1) and declares the rack's latency itself, one block plus the sum of the plug-ins' latency reserves. That latency is fixed while a show runs; a plug-in that reports more than its reserve falls back to dry audio.
-6. **Stereo behaviour.** For a stereo instance: independent channels or linked, and how they are linked (for example, the detector uses the larger of the two channel levels).
-7. **Reset and warm-up.** The state after `reset` and after creation, and how many frames the kernel needs before its output meets the tolerances.
-8. **Vector tolerances.** The checks that compare an implementation with the vectors: stimuli, parameter points, measured values (magnitude response at named frequencies, static curve points, time constants, residual error) and the tolerance of each.
+5. **Meters.** Only for a kind with meter values beyond the gain reduction. One table with the columns: ID, key, name, unit, read, group. It MUST match the `METERS` list of the kernel type in `lambda-dsp`. Then what each value measures, in the terms of the equations.
+6. **Latency.** The latency in frames at 48 kHz and 96 kHz. It MUST be fixed for the kind and rate and MUST NOT depend on parameter values. `Plugin` has no kernel and no spec: an engine hosts it in a rack (`docs/architecture.md` section 5.1) and declares the rack's latency itself, one block plus the sum of the plug-ins' latency reserves. That latency is fixed while a show runs; a plug-in that reports more than its reserve falls back to dry audio.
+7. **Stereo behaviour.** For a stereo instance: independent channels or linked, and how they are linked (for example, the detector uses the larger of the two channel levels).
+8. **Reset and warm-up.** The state after `reset` and after creation, and how many frames the kernel needs before its output meets the tolerances.
+9. **Vector tolerances.** The checks that compare an implementation with the vectors: stimuli, parameter points, measured values (magnitude response at named frequencies, static curve points, time constants, residual error) and the tolerance of each.
 
 ## Conventions
 
@@ -59,6 +60,7 @@ These follow `docs/architecture.md` section 3.
 - Kernels keep their state free of subnormal numbers. `flush_subnormal` sets values below 1e-20 in magnitude to zero.
 - Parameter IDs and keys are stable. A new parameter gets a new ID; a removed ID is never reused. Keys are `snake_case` and end in the unit where there is one (`freq_hz`, `threshold_db`, `attack_ms`).
 - Gain reduction for meters is a positive number of dB: the largest reduction in the last block.
+- Meter values (`Kernel::METERS`, `FxKind::meters`) describe what a kernel does, for views. Each has an ID and a key, stable as parameter IDs and keys are, a unit from the parameter units, and a read mode. After each block the kernel gives one value per entry (`Kernel::meters`). The engine combines the blocks between two reads: `max` keeps the largest value, `last` keeps the value of the last block. A meter value MUST NOT change the audio: a kernel computes it from state that the audio path already has, at most one comparison or copy per frame. A kind has at most `MAX_METERS` (4) values. A kind with none has no Meters section.
 - Unless the spec says otherwise, a continuous parameter change ramps linearly over 20 ms (`PARAM_RAMP_MS`), per sample, and the ramp ends exactly on the target.
 
 ## Real-time rules

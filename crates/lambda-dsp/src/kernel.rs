@@ -2,8 +2,7 @@
 
 use std::fmt;
 
-use crate::ParamDesc;
-use crate::ParamId;
+use crate::{MeterDesc, ParamDesc, ParamId};
 
 /// The largest block that the engine gives to a kernel, in frames.
 pub const MAX_BLOCK_FRAMES: usize = 1024;
@@ -127,13 +126,18 @@ impl KernelConfig {
 ///
 /// # Real-time rules
 ///
-/// `new` may allocate. `set_param`, `process`, `reset` and
-/// `gain_reduction_db` run on a DSP worker: they must not allocate, free,
+/// `new` may allocate. `set_param`, `process`, `reset`,
+/// `gain_reduction_db` and `meters` run on a DSP worker: they must not allocate, free,
 /// lock, do I/O or block, and must not panic on valid input. Keep all state
 /// free of subnormal numbers (see [`crate::flush_subnormal`]).
 pub trait Kernel: Send + fmt::Debug {
     /// The parameter descriptors. IDs are unique and stable within the kind.
     const PARAMS: &'static [ParamDesc];
+
+    /// The meter values that [`Kernel::meters`] gives, in that order. IDs
+    /// are unique and stable within the kind. At most
+    /// [`MAX_METERS`](crate::MAX_METERS).
+    const METERS: &'static [MeterDesc] = &[];
 
     /// The latency that the kernel adds, in frames. It is fixed for the kind
     /// and rate and does not depend on parameter values.
@@ -165,6 +169,11 @@ pub trait Kernel: Send + fmt::Debug {
     fn gain_reduction_db(&self) -> f32 {
         0.0
     }
+
+    /// Writes the meter values of the last block into `values`, one per
+    /// entry of [`Kernel::METERS`], in that order and in its units. Leaves
+    /// other entries unchanged. It does not change the kernel state.
+    fn meters(&self, _values: &mut [f32]) {}
 }
 
 /// Test helpers for kernel modules.

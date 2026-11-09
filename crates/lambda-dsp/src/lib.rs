@@ -5,6 +5,8 @@
 //!   any FX kind; [`base::Base`] is the base strip kernel.
 //! - [`Response`] and [`Transfer`] are the settled frequency response and
 //!   static transfer curve of a filter or dynamics kind, for views.
+//!   [`FxKind::meters`] describes the meter values that a kernel publishes
+//!   for views ([`Fx::meters`]).
 //! - Shared helpers: [`SampleRate`], [`Width`], [`KernelConfig`],
 //!   [`Smoother`], [`db_to_gain`], [`gain_to_db`], [`flush_subnormal`].
 //!
@@ -17,6 +19,7 @@ mod curve;
 pub mod fx;
 mod kernel;
 mod math;
+mod meter;
 mod param;
 mod smooth;
 
@@ -25,5 +28,6 @@ pub use curve::{Response, Transfer};
 pub use fx::Fx;
 pub use kernel::{Kernel, KernelConfig, MAX_BLOCK_FRAMES, SampleRate, UnsupportedRate, Width};
 pub use math::{SUBNORMAL_FLOOR, db_to_gain, flush_subnormal, gain_to_db};
+pub use meter::{MAX_METERS, MeterDesc, MeterId, MeterRead};
 pub use param::{ParamDesc, ParamGroup, ParamId, ParamKind, Taper, Unit};
 pub use smooth::{PARAM_RAMP_MS, Smoother};

@@ -589,6 +589,34 @@ the clamped reduction actually applied. A block maximum need not be the final
 sample's reduction. Audio and recursive state MUST be invariant to block
 partition; a meter maximum is necessarily scoped to the requested block.
 
+## Meters
+
+*Added 9 November 2026* (PC only until Qubit adopts it). These values add to
+`gain_reduction_db()`; they do not change it or the audio.
+
+| Kind | ID | key | name | unit | read | group |
+| --- | --- | --- | --- | --- | --- | --- |
+| Compressor, Gate, Expander, DualExpander | 1 | `detector_db` | Detector level | dB | max | none |
+| Gate | 2 | `open` | Open | none | last | none |
+
+- `detector_db` is `max(L[n])` over the frames of the last block, in dBFS:
+  the level that the gain computer, the gate state or the dual-slope curve
+  reads. For the compressor it is the peak key level (types Peak and Punch)
+  or the mean-square key level (types RMS and Slow opto), after the key
+  high-pass blend. For the gate and the dual expander it is the level of the
+  selected key. For the expander it is the linked input peak. Silence reads
+  the level floor (`20 * log10(F)`, -400 dB, or `10 * log10(F)`, -200 dB,
+  for the mean-square types). A view places this level on the static
+  transfer curve. For a sine of peak amplitude A, the peak level is
+  `20 * log10(A)` within the sample-peak error, and the mean-square level is
+  3.0103 dB lower.
+- `open` is 1 if `open` is true after the last frame of the block, else 0.
+  The hold time counts as open.
+
+After creation and after reset, `detector_db` reads -inf and `open` reads 0
+until the next block. The reference vectors do not hold meter values; the `lambda-dsp` tests
+check them.
+
 ## Latency
 
 | Kind | 48 kHz | 96 kHz |
