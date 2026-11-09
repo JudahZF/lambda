@@ -1,6 +1,7 @@
 //! Lambda DSP kernels and the FX catalogue.
 //!
-//! - [`FxKind`] lists the FX kinds, with wire codes, parameters and latency.
+//! - [`FxKind`] lists the FX kinds, with wire codes, parameters and latency;
+//!   [`FxFamily`] groups them for views and pickers.
 //! - [`Kernel`] is the contract for one kernel. [`Fx`] holds an instance of
 //!   any FX kind; [`base::Base`] is the base strip kernel.
 //! - [`Response`] and [`Transfer`] are the settled frequency response and
@@ -23,7 +24,7 @@ mod meter;
 mod param;
 mod smooth;
 
-pub use catalog::{FxKind, UnknownFxKind};
+pub use catalog::{FxFamily, FxKind, UnknownFxKind};
 pub use curve::{Response, Transfer};
 pub use fx::Fx;
 pub use kernel::{Kernel, KernelConfig, MAX_BLOCK_FRAMES, SampleRate, UnsupportedRate, Width};
