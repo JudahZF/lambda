@@ -1646,7 +1646,7 @@ fn a_width_change_over_the_budget_keeps_the_running_plan_and_the_audio() {
     };
     let before = play(&mut engine);
     assert_eq!(before.0, [0.5; 128], "the mono channel plays at unity");
-    let plan = engine.control.plans.back().unwrap().id();
+    let running = engine.control.plans.back().unwrap().id();
 
     let response = request(
         &mut engine.control,
@@ -1671,6 +1671,6 @@ fn a_width_change_over_the_budget_keeps_the_running_plan_and_the_audio() {
     assert_eq!(engine.control.show(), &show);
     assert_eq!(engine.control.revision(), Revision(0));
     assert_eq!(engine.control.plans.len(), 1);
-    assert_eq!(engine.control.plans.back().unwrap().id(), plan);
+    assert_eq!(engine.control.plans.back().unwrap().id(), running);
     assert_eq!(play(&mut engine), before, "the audio goes on as before");
 }
