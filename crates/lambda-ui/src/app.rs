@@ -170,6 +170,9 @@ pub enum Armed {
     RemoveTemplate(TemplateId),
     /// Set the latency reserve of a plug-in, which recompiles the show.
     SetReserve(FxId),
+    /// Change a strip between mono and stereo, which starts its processing
+    /// again.
+    SetWidth(StripRef),
 }
 
 /// UI state that is not engine state.

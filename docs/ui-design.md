@@ -281,8 +281,17 @@ The header: the colour, the number, the name, chips for width, input and
 insert count (and `Rejected`), then at the right previous, next and
 "Strip settings…". A click on the name edits it in place: Enter renames
 the strip, Esc or a click elsewhere cancels. The settings popover holds the
-name, the colour, Move left and right, "Save inserts as template…" (a
-channel), "Name strips…" and Remove.
+name, the colour, Move left and right, Width, "Save inserts as template…"
+(a channel), "Name strips…" and Remove.
+
+- Width has Mono and Stereo, the current one marked. A click on the other
+  asks first: one line says that the strip's processing starts again and
+  how each patch changes (`Its processing starts again. In 1 becomes In
+  1–2, Out 3 becomes Out 3–4.`), then "Confirm stereo" (or "Confirm mono")
+  sends `SetWidth` and Cancel or Esc disarms. The strip keeps its ID, its
+  values, its sends and its places in scenes and layers. A refusal (the
+  patch, bus inputs, the DSP budget) shows as usual, with its reason. The
+  width chip in the header follows.
 
 - "Save inserts as template…" asks for a name (the strip's at first) and
   saves each insert's kind, values and bypass by position as a new

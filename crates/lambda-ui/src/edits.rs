@@ -2,8 +2,8 @@
 //! template and their inputs), new buses (a main bus with its sends and
 //! outputs, an FX return with its effect), new FX instances, MIDI bindings,
 //! AES67 sends and layers. Also the facts that mix mode needs: which strips
-//! can send to a bus, and which strips feed it. Pure: the engine admits and
-//! commits the edits.
+//! can send to a bus, and which strips feed it; and what a width change does
+//! to the patch. Pure: the engine admits and commits the edits.
 
 use std::net::Ipv4Addr;
 use std::num::NonZeroU8;
@@ -19,7 +19,7 @@ use lambda_model::{
 };
 
 use crate::screens::mixer::automatic_layers;
-use crate::screens::patch::{covers, source_width, starts};
+use crate::screens::patch::{covers, io_label, source_width, starts};
 use crate::screens::strip::{Base, base_param};
 
 /// What the add-channels form asks for.
@@ -361,6 +361,38 @@ pub fn create_plugin(show: &Show, slot: InsertSlot, plugin: PluginRef) -> Result
         fx: FxInstance::plugin(FxId::generate(), width, plugin),
         slot,
     })
+}
+
+/// One line on what a change of `strip` to `width` does: its processing
+/// starts again, and each patch keeps its first I/O channel and takes or
+/// frees the next one.
+pub fn width_note(show: &Show, strip: StripRef, width: Width) -> String {
+    let (from, to) = match width {
+        Width::Mono => (2, 1),
+        Width::Stereo => (1, 2),
+    };
+    let inputs = (show.patch.inputs.iter())
+        .filter(|input| StripRef::Channel(input.channel) == strip)
+        .map(|input| ("In", input.input));
+    let outputs = (show.patch.outputs.iter())
+        .filter(|output| match output.source {
+            OutputSource::Bus(bus) => StripRef::Bus(bus) == strip,
+            OutputSource::Direct { channel, .. } => StripRef::Channel(channel) == strip,
+            OutputSource::Cue => false,
+        })
+        .map(|output| ("Out", output.output));
+    let changes: Vec<String> = inputs
+        .chain(outputs)
+        .map(|(prefix, first)| {
+            let (old, new) = (io_label(prefix, first, from), io_label(prefix, first, to));
+            format!("{old} becomes {new}")
+        })
+        .collect();
+    if changes.is_empty() {
+        "Its processing starts again. It has no patch.".to_owned()
+    } else {
+        format!("Its processing starts again. {}.", changes.join(", "))
+    }
 }
 
 /// The edit that removes `strip`.
