@@ -365,6 +365,7 @@ loop and its inputs. Both applications use it (section 9).
 | `lambda-ptp`, `lambda-aes67-sap` | `SCHED_FIFO` 81 if allowed; normal | With the AES67 clock: the Tunnel PTP driver, and SAP (section 8.5). |
 | `lambda-storage` | normal | Autosave writes. |
 | `lambda-calibrate` | at the helpers' level | Measures a cost table, then ends. |
+| `lambda-devices` | normal | Lists the audio devices for a `HostRequest::Devices` (section 8.2), then ends. |
 | `lambda-plugins` | normal | The plug-in supervisor (Linux, section 8.9): scans, starts and replaces worker processes, sends values and states. |
 | `lambda-midi`, `lambda-osc` | normal | The input workers. Each is a hub client. |
 | `lambda-websocket` | normal | The server's single-thread Tokio runtime (section 8.7). |
@@ -422,6 +423,31 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
   engine (`Peer`). While the engine follows the other engine of its group
   (section 8.8), a request that changes the running show gets
   `Failed(NotInControl)`. Each pass also runs the redundancy role.
+- The loop answers `Request::Host` itself, before the role and the engine,
+  also while no engine runs and while the role follows: the host settings
+  belong to one host. `Read` answers `HostSettings` with the settings, the
+  MIDI inputs that exist now and the block sizes that the show's local
+  device reports. `Change` checks every value with the checks of the
+  command line (`options::change`), all or none, saves the settings
+  atomically and applies them; `HostRefused` gives the reason of a bad
+  value, and nothing is saved. The answer has one `HostEffect` per change
+  (`HostChange::effect`): MIDI inputs open again at once; the block size,
+  the Tunnel interfaces and the AES67 settings start a new session when the
+  running clock uses them, and the worker count and the budget always do;
+  the engine name shows in DNS-SD and Tunnel from the next start of the
+  program. A new session takes the path of `Host::restart`, after the
+  answer. A new Tunnel interface stops the Tunnel device, and a new AES67
+  setting stops PTP and SAP; the next clock of that kind starts them again.
+  The control link stays up: the server listens on every interface
+  (section 8.7).
+- `Devices` lists the devices on a `lambda-devices` thread, so the loop and
+  the service watchdog do not wait for the device layer; on Linux each
+  listing opens a JACK client, so nothing lists on a timer. The engine
+  gets the new backends (`EngineControl::set_backends`) and sends new
+  capabilities when they changed; then the loop answers `Done`.
+  `ScanPlugins` asks the plug-in supervisor (section 8.9) for a scan and
+  answers `Done` when it ended, or `Failed(Unsupported)` without a
+  supervisor. `Restart` is `Host::restart` from a client.
 - While no engine runs, the loop checks hellos at once. An accepted hello
   gets the current host report, without an engine hello or capabilities;
   the next session sends those in the normal order. Requests from accepted
@@ -438,10 +464,13 @@ Tunnel, or AES67 in a PTP domain (section 8.5). The host opens the clock, reads 
 channels), loads or measures the cost model, starts the engine, starts the
 lead thread and then gives the engine's `IoSide` to the clock.
 
-- A device clock asks for the show's rate and 64 frames, with all device
-  channels up to 64 in each direction, connected to the physical ports.
-  JACK owns its rate and buffer size; if the device runs at another
-  supported rate, the clock opens at that rate.
+- A device clock asks for the show's rate and the block size of the
+  settings (64 frames by default), with all device channels up to 64 in
+  each direction, connected to the physical ports. JACK owns its rate and
+  buffer size; if the device runs at another supported rate, the clock
+  opens at that rate.
+- The capabilities name the channels of the open device: for JACK, the
+  engine's own ports (`ClockInfo::ports`). Other backends have no names.
 - A clock at another rate than the show is refused with
   `ClockError::RateMismatch`. The host never changes a device or Tunnel
   rate. An empty show (no channel and no bus) takes the clock's rate instead.
@@ -473,7 +502,9 @@ The host stops the session and starts a new one with the current show when:
   a clock at the new rate; until one exists, it runs clockless and reports
   `RateMismatch`. The host does not restart again for the same mismatch;
 - a clockless session finds that its clock opens;
-- the operator calls `Host::restart`.
+- the operator calls `Host::restart`, or a client sends
+  `HostRequest::Restart` or a settings change that needs a new session
+  (section 8.2).
 
 Every session has a new run ID. The host sends each client with an accepted
 hello a new `EngineHello`, `Capabilities` and the current host report
@@ -661,7 +692,7 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 
 | Path | Contents | Writer |
 | --- | --- | --- |
-| `settings` | Host settings, CBOR, version 6 | `Settings` |
+| `settings` | Host settings, CBOR, version 7 | `Settings`, `HostRequest::Change` |
 | `shows/running.show` | The running show | autosave |
 | `shows/shows/<show-id>.show` | The show library | `ShowStore` |
 | `calibration/<rate>-<block>-<workers>.cbor` | Measured cost tables. A table from another machine is ignored. | host |
@@ -679,9 +710,11 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 The settings hold the stable engine ID (made at first start), the engine
 name, the control port (default 5190), the MIDI input names and the Tunnel
 interfaces, the optional worker pool size and admission budget, the AES67
-interface, the AES67 master priority1 (default 250; none: follow only) and
-the redundancy role (section 8.8). Version 1 to 5 settings migrate without
-a change of engine ID. Versions 1 to 4 get the standalone role. A version 5
+interface, the AES67 master priority1 (default 250; none: follow only), the
+redundancy role (section 8.8) and the block size to ask a local device for
+(default 64). Version 1 to 6 settings migrate without a change of engine
+ID. Versions 1 to 6 get the default block size. Versions 1 to 4 get the
+standalone role. A version 5
 main keeps its side with no peer address: it cannot follow until `serve
 --peer` gives one. A version 5 backup's main address becomes its peer
 address. A `main-client/` directory becomes `peer-client/`, and a
@@ -1000,8 +1033,13 @@ Windows scans get a private Xvfb display (`SUPERPOSITION_XVFB` or `Xvfb` on
 `PATH`). The catalogue holds the classes with a main audio input and output
 of one or two channels. A bundle that does not load is a note
 (`Plugins::notes`, which `serve` prints). Plug-ins are installed on the
-appliance from the console or over SSH, then the service is restarted.
-There is no remote installer in v1.
+appliance from the console or over SSH; then a client asks for a new scan
+(`HostRequest::ScanPlugins`, "Scan again" on Setup), with no engine
+restart. The scan runs on the supervisor thread. Running workers keep
+playing; a rack that needs a new worker, a value or a state waits until
+the scan ends. The scan keeps the private display, which running Windows
+workers use. After it, `PluginRequest::Catalog` answers the new
+catalogue. There is no remote installer in v1.
 
 **Workers.** A rack's plug-ins split into segments, runs of one platform.
 Each segment has one worker process (native, or the Windows worker under
@@ -1109,7 +1147,9 @@ in a modal, with the code and a Reset pairing action. The UI shows the host
 report of the engine that it is linked to as notices ("Engine", "Audio",
 "Show", "MIDI input", "OSC input"), only while the link is connected. On
 the in-process link (`EngineLink::is_local`), an engine fault has a
-"Restart engine" action; a remote link has no restart action. The desktop
+"Restart engine" action; the fault notice of a remote link has none, but
+the Setup screen has "Restart the engine" (`HostRequest::Restart`) on
+every link. The desktop
 always shows a stopped server. While the UI is linked to a remote engine,
 or its local link has no host report yet (`LambdaApp::shows_local_report`),
 it also shows the state of its own host as "Local engine", "Local audio",
@@ -1149,6 +1189,14 @@ interfaces are set, it attaches the Network screen once
 - `calibrate` starts the host with `Calibration::Always` and stores a new
   table for the show's clock format.
 - `devices` lists audio devices; `midi` lists MIDI input names.
+- The engine name, the MIDI inputs, the Tunnel and AES67 interfaces, AES67
+  master mode, the worker count, the budget and the block size of a local
+  device can also change from a paired client (`HostRequest::Change`,
+  section 8.2), so a headless engine needs SSH only for the control port,
+  the data directory, the redundancy role and the plug-in cores. Those
+  stay command-line options: a wrong value can cut the operator off, or
+  needs a qualified setup. `serve` saves its options as before; a later
+  client change overwrites the same settings.
 - `render` runs a show file through the offline engine (`lambda_engine::offline`)
   from an input WAV to a 32-bit float WAV, with 64-frame blocks.
 

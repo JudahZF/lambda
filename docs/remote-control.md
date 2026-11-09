@@ -320,8 +320,9 @@ A reconnect does not touch audio: the engine runs on without the client.
 ### Engine restarts
 
 The host restarts its engine when the clock fails or changes, when the show
-selects another clock or rate, after a DSP fault, and on an operator restart
-(architecture section 8.3). The WebSocket stays open. The client receives a new
+selects another clock or rate, after a DSP fault, on an operator restart,
+and after a `HostRequest::Restart` or a settings change that needs a new
+session (architecture section 8.3). The WebSocket stays open. The client receives a new
 `EngineMessage::Hello` with a new run ID, then `Capabilities`, then the current
 `EngineMessage::Host` report. Its subscriptions are gone, MIDI learn included:
 subscribe again with a snapshot. Requests sent while no engine runs wait and go
@@ -370,8 +371,58 @@ client with an accepted hello whenever it changes, also while the engine is
 down. A client hello received while the engine is down is checked at once:
 an accepted hello gets the current host report without an engine hello or
 capabilities. The next session sends the full greeting in the normal order.
-A refused hello clears waiting requests and MIDI learn. A remote client cannot
-restart the engine.
+A refused hello clears waiting requests and MIDI learn. A remote client
+restarts the engine with `HostRequest::Restart` (see "Host settings").
+
+### Host settings
+
+`Request::Host(HostRequest)` goes to the engine's host, not to the engine.
+The host answers it in its control loop (architecture section 8.2), also
+while the engine is down and while the engine follows the other engine of
+its protected group: the settings belong to one host. Every paired client
+may send it.
+
+- `Read` answers `Response::HostSettings` with no effects. The settings:
+  the engine name, the block size that the host asks a local device for,
+  the MIDI inputs to open, the Tunnel interfaces of paths A and B, the
+  AES67 interface, the AES67 master priority1 (absent: only follows), the
+  worker count (absent: the machine default) and the budget in percent
+  (absent: 70). The choices that the host knows: the MIDI inputs that
+  exist now (absent when it cannot list them), and the smallest and largest
+  block size of the show's local device, when the device reports them.
+- `Change(changes)` checks every value as the command line does, all or
+  none. A bad value answers `Response::HostRefused` with the reason, and
+  nothing is saved. Else the host saves the settings and answers
+  `HostSettings` with one `HostEffect` per change, in order: `Now` (MIDI
+  inputs, or a setting of a clock that does not run now), `NewSession`
+  (the worker count and the budget; the block size, the Tunnel interfaces
+  and the AES67 settings while the running clock uses them) or `NextStart`
+  (the engine name, which DNS-SD and Tunnel show from the next start of the
+  engine program). After a `NewSession` answer the engine restarts, as in
+  "Engine restarts". Interfaces are `IPv4[/PREFIX]` text, prefix 0 to 32,
+  24 by default; an empty Tunnel list turns Tunnel off. A new interface
+  does not cut the control link: the server listens on every interface.
+  `HostChange::effect` gives the effect for a clock, so a client can ask
+  the operator first.
+- `Devices` lists the audio devices again. When the backends changed,
+  every client gets new `Capabilities` before the answer, `Done`. The host
+  lists devices only when a client asks.
+- `ScanPlugins` scans the plug-in folders again; running racks keep
+  playing. The answer, `Done`, comes when the scan ended; then
+  `PluginRequest::Catalog` answers the new catalogue. A host that does not
+  run plug-ins answers `Failed(Unsupported)`.
+- `Restart` answers `Done` and starts a new session.
+- `Failed(Storage)`: the settings file could not be written; nothing
+  changed.
+
+The control port, the data directory, the redundancy role and the plug-in
+cores are not in `HostChange`: a wrong value can cut the operator off, or
+needs a qualified setup. They stay command-line options of
+`lambda-engine serve`.
+
+`Capabilities::backends` names the channels of the open local device
+(`input_names`, `output_names`, in channel order; for JACK the engine's
+own ports). Empty lists: no names, as for Tunnel and AES67.
 
 ### Plug-ins
 
@@ -412,8 +463,8 @@ control (architecture section 8.8). It answers each request that changes
 the running show with `Response::Failed(Failure::NotInControl)`: a
 transaction, parameter sets, a scene request, a show load, a new show, a
 save as and a library rename, and also `HandOver`. Nothing changes.
-Subscriptions, show lists, saves, uploads, downloads and library deletes
-work, so a client can watch the engine. The host report's
+Subscriptions, show lists, saves, uploads, downloads, library deletes and
+host requests work, so a client can watch the engine and set up its host. The host report's
 `redundancy` field tells the state. A client edits the engine in control.
 After a takeover, a client of the old main reconnects to the backup from
 its saved engines; the backup accepts edits once it has the main's last
