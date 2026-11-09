@@ -12,7 +12,9 @@
 //!   Wine prefix's VST3 folder, each bundle in an isolated scanner process,
 //!   with the persistent quarantine. Windows scans get a private Xvfb
 //!   display. Install plug-ins on the appliance from the console or over
-//!   SSH, then restart the service.
+//!   SSH, then ask for a new scan ([`Plugins::rescan`]). The scan runs on
+//!   the supervisor thread: running workers keep playing, and a rack that
+//!   needs a new worker, a value or a state waits until the scan ends.
 //! - **Workers**: one process per segment, pinned to the plug-in cores.
 //! - **Replacement**: on the lane's second bank, after a miss or a fault.
 //! - **Values and states**: `set_value`, `set_state` and `save_state` reach
@@ -122,6 +124,21 @@ impl Plugins {
     /// True once the first scan ended.
     pub fn scanned(&self) -> bool {
         lock(&self.shared).scanned
+    }
+
+    /// Asks the supervisor to scan the plug-in folders again. Returns the
+    /// count that [`Plugins::scans`] reaches when that scan ended.
+    pub fn rescan(&self) -> u64 {
+        let mut shared = lock(&self.shared);
+        shared.requested += 1;
+        // A stopped supervisor never ends the scan; its count stays.
+        let _ = self.commands.send(Command::Scan);
+        shared.requested
+    }
+
+    /// The scans that ended, the first at start included.
+    pub fn scans(&self) -> u64 {
+        lock(&self.shared).completed
     }
 
     /// Makes the first segment's bank pair and the lane that maps it.

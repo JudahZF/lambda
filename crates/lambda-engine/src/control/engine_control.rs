@@ -177,6 +177,16 @@ impl EngineControl {
         }
     }
 
+    /// Sets the I/O backends of the capabilities, when the host lists its
+    /// devices again. Sends new capabilities to every client if they
+    /// changed.
+    pub fn set_backends(&mut self, backends: Vec<Backend>, out: &mut Vec<Outgoing>) {
+        if self.backends != backends {
+            self.backends = backends;
+            self.publish_capabilities(out);
+        }
+    }
+
     /// Current PC engine limits, admitted use and declared latency.
     pub fn capabilities(&self) -> Capabilities {
         Capabilities {
@@ -287,6 +297,8 @@ impl EngineControl {
             // The host's redundancy role answers these; an engine alone has
             // no role.
             Request::HandOver | Request::Peer(_) => Response::Failed(Failure::NotProtected),
+            // The host answers these; an engine alone has no host.
+            Request::Host(_) => Response::Failed(Failure::Unsupported),
         }
     }
 

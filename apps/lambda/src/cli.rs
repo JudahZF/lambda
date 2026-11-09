@@ -103,15 +103,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options,
             let name = value
                 .into_string()
                 .map_err(|_| "--midi-input must be text")?;
-            if name.chars().any(char::is_control) {
-                return Err("--midi-input must not contain control characters".into());
-            }
+            lambda_host::options::midi_input(&name)?;
             if !options.midi_inputs.contains(&name) {
                 options.midi_inputs.push(name);
             }
         } else if flag == "--tunnel-interface" {
             if options.tunnel_interfaces.len() == 2 {
-                return Err("Tunnel has at most two interfaces (A and B)".into());
+                return Err(lambda_host::options::TUNNEL_PATHS.into());
             }
             options
                 .tunnel_interfaces

@@ -102,6 +102,8 @@ pub(super) enum Command {
     State(FxId, Vec<u8>),
     /// The current state of a plug-in, or `None`.
     Save(FxId, SyncSender<Option<Vec<u8>>>),
+    /// Scan the plug-in folders again. Running workers keep playing.
+    Scan,
     /// The host stops: stop every worker and end the thread.
     Stop,
 }
@@ -131,13 +133,29 @@ pub struct SupervisorConfig {
 }
 
 /// What the control thread reads: the catalogue and the notes.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Shared {
     pub(super) entries: Vec<Entry>,
     /// True once the first scan ended.
     pub(super) scanned: bool,
+    /// Scans asked for, the first at start included.
+    pub(super) requested: u64,
+    /// Scans that ended.
+    pub(super) completed: u64,
     /// Messages for the operator, oldest first.
     pub(super) notes: Vec<String>,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            scanned: false,
+            requested: 1,
+            completed: 0,
+            notes: Vec::new(),
+        }
+    }
 }
 
 /// The shared view, locked.
@@ -296,15 +314,18 @@ impl Supervisor {
         lock(&self.shared).notes.push(note);
     }
 
-    /// Prepares Wine (with the private display for Windows scans), then
-    /// scans the native and Windows VST3 folders, with quarantine.
+    /// Prepares Wine (with the private display for Windows scans) once,
+    /// then scans the native and Windows VST3 folders, with quarantine. A
+    /// later scan keeps the display: running Windows workers use it.
     fn scan(&mut self) {
         let Some(scanner) = self.scanner.as_mut() else {
-            lock(&self.shared).scanned = true;
+            let mut shared = lock(&self.shared);
+            shared.scanned = true;
+            shared.completed += 1;
             return;
         };
         let mut notes = Vec::new();
-        if let Some(wine) = self.wine.as_mut() {
+        if let Some(wine) = self.wine.as_mut().filter(|_| self.display.is_none()) {
             match PrivateDisplay::start() {
                 Ok(display) => {
                     let environment = display.environment();
@@ -369,6 +390,7 @@ impl Supervisor {
         ));
         shared.entries = entries;
         shared.scanned = true;
+        shared.completed += 1;
     }
 
     fn handle(&mut self, command: Command) {
@@ -385,6 +407,7 @@ impl Supervisor {
             Command::Save(fx, reply) => {
                 let _ = reply.send(self.save_state(fx));
             }
+            Command::Scan => self.scan(),
             Command::Stop => {}
         }
     }

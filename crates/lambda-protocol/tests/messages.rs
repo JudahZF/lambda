@@ -27,13 +27,13 @@ use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
     Capabilities, Chunk, ClientHello, ClientMessage, ClientToken, ClockIdentity, ClockReport,
     Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure,
-    FoundStream, FxReduction, FxSupport, HostFault, HostReport, InputReport, Limit, MeterFrame,
-    NotReady, PROTOCOL_VERSION, PeerRequest, PeerStatus, PluginParam, PluginRequest, ProtectSide,
-    ProtocolVersion, PtpState, RackFault, RackReport, RackState, Reason, RedundancyReport,
-    RedundancyState, RefClock, Refusal, RefusalReason, Rejected, Request, RequestId, Response,
-    Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StreamCounters,
-    StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed, Telemetry,
-    Transaction, TunnelCounters,
+    FoundStream, FxReduction, FxSupport, HostChange, HostEffect, HostFault, HostReport,
+    HostRequest, HostSettings, InputReport, Limit, MeterFrame, NotReady, PROTOCOL_VERSION,
+    PeerRequest, PeerStatus, PluginParam, PluginRequest, ProtectSide, ProtocolVersion, PtpState,
+    RackFault, RackReport, RackState, Reason, RedundancyReport, RedundancyState, RefClock, Refusal,
+    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
+    ShowEntry, ShowRequest, StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState,
+    StripMeters, Subscribe, Subscribed, Telemetry, Transaction, TunnelCounters,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
@@ -202,6 +202,26 @@ fn client_messages() -> Vec<ClientMessage> {
             })),
         ),
         request(23, Request::Peer(PeerRequest::Claim)),
+        request(24, Request::Host(HostRequest::Read)),
+        request(
+            25,
+            Request::Host(HostRequest::Change(vec![
+                HostChange::Block(128),
+                HostChange::MidiInputs(vec!["X-Touch".into(), "Keys".into()]),
+                HostChange::TunnelInterfaces(vec!["10.0.0.2/24".into(), "10.1.0.2".into()]),
+                HostChange::TunnelInterfaces(vec![]),
+                HostChange::Aes67Interface(Some("192.168.10.2/24".into())),
+                HostChange::Aes67Interface(None),
+                HostChange::Aes67Master(Some(250)),
+                HostChange::Aes67Master(None),
+                HostChange::Workers(NonZeroU16::new(4).unwrap()),
+                HostChange::Budget(60),
+                HostChange::Name("FOH rack".into()),
+            ])),
+        ),
+        request(26, Request::Host(HostRequest::Devices)),
+        request(27, Request::Host(HostRequest::ScanPlugins)),
+        request(28, Request::Host(HostRequest::Restart)),
     ]
 }
 
@@ -236,14 +256,18 @@ fn engine_messages() -> Vec<EngineMessage> {
                 Backend {
                     kind: BackendKind::Jack,
                     name: "default".into(),
-                    inputs: 64,
-                    outputs: 64,
+                    inputs: 2,
+                    outputs: 2,
+                    input_names: vec!["lambda:input_1".into(), "lambda:input_2".into()],
+                    output_names: vec!["lambda:output_1".into(), "lambda:output_2".into()],
                 },
                 Backend {
                     kind: BackendKind::Aes67,
                     name: "AES67".into(),
                     inputs: 128,
                     outputs: 128,
+                    input_names: vec![],
+                    output_names: vec![],
                 },
             ],
             fx: FxKind::ALL
@@ -378,6 +402,50 @@ fn engine_messages() -> Vec<EngineMessage> {
         response(20, Response::Released(Revision(48))),
         response(21, Response::PeerNotReady(vec![NotReady::Inputs])),
         response(22, Response::PeerNotReady(vec![])),
+        response(
+            23,
+            Response::HostSettings {
+                settings: Box::new(HostSettings {
+                    name: "FOH rack".into(),
+                    block: 64,
+                    blocks: Some((16, 1024)),
+                    midi_inputs: vec!["X-Touch".into()],
+                    midi_available: Some(vec!["X-Touch".into(), "Keys".into()]),
+                    tunnel_interfaces: vec!["10.0.0.2/24".into(), "10.1.0.2/24".into()],
+                    aes67_interface: Some("192.168.10.2/24".into()),
+                    aes67_master: Some(250),
+                    workers: NonZeroU16::new(4),
+                    budget: Some(60),
+                }),
+                effects: vec![
+                    HostEffect::Now,
+                    HostEffect::NewSession,
+                    HostEffect::NextStart,
+                ],
+            },
+        ),
+        response(
+            24,
+            Response::HostSettings {
+                settings: Box::new(HostSettings {
+                    name: "Lambda".into(),
+                    block: 64,
+                    blocks: None,
+                    midi_inputs: vec![],
+                    midi_available: None,
+                    tunnel_interfaces: vec![],
+                    aes67_interface: None,
+                    aes67_master: None,
+                    workers: None,
+                    budget: None,
+                }),
+                effects: vec![],
+            },
+        ),
+        response(
+            25,
+            Response::HostRefused("the interface prefix must be 0 to 32".into()),
+        ),
         EngineMessage::Delta(Delta {
             revision: Revision(45),
             change: Change::Edits(edits),

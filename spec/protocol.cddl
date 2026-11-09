@@ -73,6 +73,8 @@ backend = {
   1 => tstr,                                  ; device name
   2 => u16,                                   ; most input channels
   3 => u16,                                   ; most output channels
+  4 => [* tstr],                              ; input channel names, in order; empty: none
+  5 => [* tstr],                              ; output channel names, in order; empty: none
 }
 
 fx-support = {
@@ -131,6 +133,7 @@ request = [0, subscribe]
         / [6]                                 ; HandOver: ask the Tunnel master to switch the
                                               ; protected group to the other engine (ProtectSelect)
         / [7, peer-request]                   ; between the two engines of a protected group
+        / [8, host-request]                   ; Host: the host answers it, also while following
 
 state-mode = [0]                              ; Off
            / [1]                              ; Snapshot
@@ -183,6 +186,31 @@ peer-status = {
   1 => [* not-ready],                         ; empty: ready
 }
 
+; The engine's host answers these, not the engine. Change is all or none:
+; answer host-settings with one host-effect per change, or host-refused.
+host-request = [0]                            ; Read: answer HostSettings, no effects
+             / [1, [* host-change]]           ; Change
+             / [2]                            ; Devices: list again; Done after the list
+             / [3]                            ; ScanPlugins: Done when the scan ended;
+                                              ; failed unsupported without plug-ins
+             / [4]                            ; Restart: Done, then a new session
+
+; Interfaces are IPv4[/PREFIX] text, prefix 0 to 32, 24 by default.
+host-change = [0, 1..1024]                    ; Block: frames to ask a local device for
+            / [1, [* tstr]]                   ; MidiInputs: port names
+            / [2, [* tstr]]                   ; TunnelInterfaces: paths A and B; none: off
+            / [3, ? tstr]                     ; Aes67Interface; absent: none
+            / [4, ? priority1]                ; Aes67Master; absent: only follows
+            / [5, 1..65535]                   ; Workers: DSP pool size, with the lead
+            / [6, 1..100]                     ; Budget: percent of a block period
+            / [7, tstr]                       ; Name: the engine name that clients see
+
+; now: at once. new-session: the host starts one after the answer.
+; next-start: when the engine program starts again.
+host-effect = &( now: 0, new-session: 1, next-start: 2 )
+
+priority1 = 0..254                            ; PTP priority1 of an AES67 master
+
 scene-request = [0, scene-id, u16, tstr, ramp, recall-scope]   ; Store
               / [1, scene-id]                                  ; Update
               / [2, scene-id]                                  ; Recall
@@ -206,6 +234,8 @@ response = [0]                                ; Done
          / [12, bstr .size (0..262144)]       ; PluginState
          / [13, revision]                     ; Released: control released after this revision
          / [14, [* not-ready]]                ; PeerNotReady: the other engine; empty: no status
+         / [15, host-settings, [* host-effect]]  ; HostSettings: effects per change, in order
+         / [16, tstr]                         ; HostRefused: why; nothing changed
 
 accepted = {
   0 => revision,
@@ -378,6 +408,19 @@ clock-report = [0]                            ; Running
 host-fault = [0, u32]                         ; Dsp: restart in ms from sending
            / [1]                              ; DspHalted: down until an operator restarts it
            / [2, tstr]                        ; Start: why the engine did not start
+
+host-settings = {
+  0 => tstr,                                  ; engine name
+  1 => 1..1024,                               ; block size asked of a local device, frames
+  ? 2 => [u16, u16],                          ; block sizes the show's local device reports
+  3 => [* tstr],                              ; MIDI inputs to open
+  ? 4 => [* tstr],                            ; MIDI inputs that exist now; absent: unknown
+  5 => [* tstr],                              ; Tunnel interfaces, IPv4/PREFIX; empty: off
+  ? 6 => tstr,                                ; AES67 interface, IPv4/PREFIX
+  ? 7 => priority1,                           ; AES67 master; absent: only follows
+  ? 8 => 1..65535,                            ; DSP pool size; absent: machine default
+  ? 9 => 1..100,                              ; budget percent; absent: 70
+}
 
 input-report = [0]                            ; Off
              / [1]                            ; Running

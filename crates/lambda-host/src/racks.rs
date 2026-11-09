@@ -73,6 +73,25 @@ impl PluginSide {
         Arc::clone(&self.cores)
     }
 
+    /// Asks for a new plug-in scan. Returns the scan count at which it
+    /// ended, or `None` when the host runs no plug-ins.
+    pub(crate) fn rescan(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        if let Some((supervisor, _)) = &self.supervisor {
+            return Some(supervisor.handle().rescan());
+        }
+        None
+    }
+
+    /// The plug-in scans that ended. 0 when the host runs no plug-ins.
+    pub(crate) fn scans(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        if let Some((supervisor, _)) = &self.supervisor {
+            return supervisor.handle().scans();
+        }
+        0
+    }
+
     /// The supervisor's handle, for its notes (Linux).
     #[cfg(target_os = "linux")]
     pub(crate) fn handle(&self) -> Option<crate::plugins::Plugins> {

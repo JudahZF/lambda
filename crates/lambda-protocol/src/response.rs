@@ -262,4 +262,19 @@ pub enum Response {
     /// engine.
     #[n(14)]
     PeerNotReady(#[n(0)] Vec<crate::NotReady>),
+    /// The host settings, after a read or a change. For a change, `effects`
+    /// has one entry per change, in order; for a read it is empty.
+    #[n(15)]
+    HostSettings {
+        /// The settings.
+        #[n(0)]
+        settings: Box<crate::HostSettings>,
+        /// When each change takes effect.
+        #[n(1)]
+        effects: Vec<crate::HostEffect>,
+    },
+    /// The host refused a settings change, for this reason. Nothing
+    /// changed.
+    #[n(16)]
+    HostRefused(#[n(0)] String),
 }
