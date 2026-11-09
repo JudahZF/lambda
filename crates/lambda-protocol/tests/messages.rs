@@ -1107,3 +1107,26 @@ fn spectrum_band_centres_follow_the_formula() {
         assert!((ratio - 10.0_f32.powf(0.05)).abs() < 1e-5, "band {band}");
     }
 }
+
+/// `SetWidth` (edit 39) round-trips for a channel and a bus at both widths
+/// and matches the schema; a width other than 1 or 2 does not decode.
+#[test]
+fn set_width_round_trips_and_matches_the_schema() {
+    use lambda_model::Width;
+    let edits: Vec<Edit> = [StripRef::Channel(KICK), StripRef::Bus(MAIN)]
+        .into_iter()
+        .flat_map(|strip| [Width::Mono, Width::Stereo].map(|width| Edit::SetWidth { strip, width }))
+        .collect();
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "SetWidth edits");
+    let mut bytes = cbor::encode(&edits[1]);
+    // array(3), then the index 39 as a one-byte uint.
+    assert_eq!(bytes[..3], [0x83, 0x18, 39]);
+    assert_eq!(bytes.last(), Some(&2), "stereo is 2");
+    if let Some(width) = bytes.last_mut() {
+        *width = 3;
+    }
+    assert!(cbor::decode::<Edit>(&bytes).is_err());
+}
