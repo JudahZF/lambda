@@ -195,6 +195,8 @@ pub struct View {
     pub scenes: ScenesView,
     /// The state of the Setup screen.
     pub setup: SetupView,
+    /// The state of the Patch screen.
+    pub patch: crate::screens::patch::PatchView,
     /// The state of the Network screen.
     pub network: NetworkView,
     /// The state of the Connect screen.
@@ -516,6 +518,7 @@ impl Default for View {
             armed: None,
             scenes: ScenesView::default(),
             setup: SetupView::default(),
+            patch: crate::screens::patch::PatchView::default(),
             network: NetworkView::default(),
             connect: ConnectView::default(),
             direct_tap: None,

@@ -262,16 +262,14 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
                 let name = value
                     .into_string()
                     .map_err(|_| "--midi-input must be text")?;
-                if name.chars().any(char::is_control) {
-                    return Err("--midi-input must not contain control characters".into());
-                }
+                lambda_host::options::midi_input(&name)?;
                 if !options.midi_inputs.contains(&name) {
                     options.midi_inputs.push(name);
                 }
             }
             Some("--tunnel-interface") => {
                 if options.tunnel_interfaces.len() == 2 {
-                    return Err("Tunnel has at most two interfaces (A and B)".into());
+                    return Err(lambda_host::options::TUNNEL_PATHS.into());
                 }
                 let text = value
                     .to_str()
@@ -310,9 +308,7 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
             Some("--web") => unique(&mut options.web, PathBuf::from(value), "--web")?,
             Some("--name") => {
                 let name = value.into_string().map_err(|_| "--name must be text")?;
-                if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
-                    return Err("--name must be 1 to 128 bytes without control characters".into());
-                }
+                lambda_host::options::name(&name)?;
                 unique(&mut options.name, name, "--name")?;
             }
             _ => return Err(format!("unknown serve option {}", flag.to_string_lossy())),

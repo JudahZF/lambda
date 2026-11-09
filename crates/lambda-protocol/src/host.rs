@@ -191,3 +191,48 @@ pub enum InputReport {
     #[n(2)]
     Failed(#[n(0)] String),
 }
+
+/// The host settings that a client can change, and what the host knows of
+/// the choices. The answer to `HostRequest::Read` and
+/// `HostRequest::Change`. CDDL `host-settings`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct HostSettings {
+    /// Key 0: the engine name that clients see.
+    #[n(0)]
+    pub name: String,
+    /// Key 1: the block size that the host asks a local device for, in
+    /// frames.
+    #[n(1)]
+    pub block: u16,
+    /// Key 2: the block sizes, smallest and largest, that the show's local
+    /// device reports. Absent when it reports none, or the clock is not a
+    /// local device.
+    #[n(2)]
+    pub blocks: Option<(u16, u16)>,
+    /// Key 3: the MIDI inputs to open, by port name.
+    #[n(3)]
+    pub midi_inputs: Vec<String>,
+    /// Key 4: the MIDI inputs that exist now. Absent when the host cannot
+    /// list them.
+    #[n(4)]
+    pub midi_available: Option<Vec<String>>,
+    /// Key 5: the Tunnel interfaces of paths A and B, `IPv4/PREFIX`. Empty:
+    /// Tunnel is off.
+    #[n(5)]
+    pub tunnel_interfaces: Vec<String>,
+    /// Key 6: the AES67 interface, `IPv4/PREFIX`.
+    #[n(6)]
+    pub aes67_interface: Option<String>,
+    /// Key 7: the PTP priority1 with which the host may be the AES67
+    /// grandmaster. Absent: it only follows.
+    #[n(7)]
+    pub aes67_master: Option<u8>,
+    /// Key 8: the DSP pool size, with the lead. Absent: the machine
+    /// default.
+    #[n(8)]
+    pub workers: Option<NonZeroU16>,
+    /// Key 9: the admission budget in percent. Absent: 70.
+    #[n(9)]
+    pub budget: Option<u8>,
+}

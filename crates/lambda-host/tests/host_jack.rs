@@ -9,14 +9,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use lambda_client::{FileStore, RemoteError, RemoteLink};
 use lambda_host::audio::{ClockError, ClockInfo};
 use lambda_host::host::{CHECK_INTERVAL, ClockStatus, CostSource};
+use lambda_host::server::{Server, ServerConfig};
 use lambda_host::{Calibration, Host};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, Edit, InputPatch, InsertCount,
     IoChannel, OutputPatch, OutputSource, SampleRate, SourceSide, StripRef, Tap, Width,
 };
-use lambda_protocol::{EngineMessage, Request, Response, StateMode, Subscribe, Transaction};
+use lambda_protocol::{
+    ClientHello, ClientMessage, EngineMessage, HostChange, HostEffect, HostRequest,
+    PROTOCOL_VERSION, Request, Response, StateMode, Subscribe, Transaction,
+};
 use quanta_audio_io::{AudioBlock, Callback, Stream, StreamConfig};
 use support::{DataRoot, Jackd, PERIOD, TestClient, in_private_jack, wait_for, wait_for_clock};
 
@@ -350,6 +355,122 @@ fn calibration_is_stored_and_reused() {
             let host = Host::start(data.config(Calibration::IfMissing)).unwrap();
             wait_for_clock(&host);
             assert_eq!(host.status().costs, CostSource::Stored);
+            host.shutdown();
+        },
+    );
+}
+
+/// The capabilities name the channels of the open device: its JACK ports,
+/// as the clock has them.
+#[test]
+#[ignore = "requires jackd; starts a private dummy server, never the user's server"]
+fn capabilities_name_the_ports_of_the_open_device() {
+    in_private_jack(
+        "capabilities_name_the_ports_of_the_open_device",
+        "names",
+        |server| {
+            let (_jack, device) = Jackd::start(server, SampleRate::Hz96000);
+            let data = DataRoot::new();
+            let host = Host::start(data.config(Calibration::Never)).unwrap();
+            let info = wait_for_clock(&host);
+            assert!(!info.ports.inputs.is_empty() && !info.ports.outputs.is_empty());
+            let client = host.attach();
+            client
+                .send(ClientMessage::Hello(ClientHello {
+                    version: PROTOCOL_VERSION,
+                    token: None,
+                }))
+                .unwrap();
+            let capabilities = wait_for("the capabilities", || {
+                match client.recv_timeout(Duration::from_millis(100)).unwrap() {
+                    Some(EngineMessage::Capabilities(capabilities)) => Some(capabilities),
+                    _ => None,
+                }
+            });
+            let backend = capabilities
+                .backends
+                .iter()
+                .find(|backend| backend.name == device)
+                .expect("the JACK device is a backend");
+            assert_eq!(backend.input_names, info.ports.inputs);
+            assert_eq!(backend.output_names, info.ports.outputs);
+            host.shutdown();
+        },
+    );
+}
+
+/// A remote client reads the host settings over the real server on
+/// loopback, and changes them: the name is saved for the next start, and
+/// a new block size of the local device starts a new session.
+#[test]
+#[ignore = "requires jackd; starts a private dummy server, never the user's server"]
+fn a_remote_client_reads_and_changes_the_host_settings() {
+    in_private_jack(
+        "a_remote_client_reads_and_changes_the_host_settings",
+        "settings",
+        |server| {
+            let (_jack, _) = Jackd::start(server, SampleRate::Hz96000);
+            let data = DataRoot::new();
+            let host = Host::start(data.config(Calibration::Never)).unwrap();
+            wait_for_clock(&host);
+            let mut server = Server::start(
+                host.hub(),
+                ServerConfig {
+                    bind: std::net::Ipv4Addr::LOCALHOST,
+                    advertise: false,
+                    pairing: true,
+                    data_dir: host.paths().root().to_owned(),
+                    port: 0,
+                    engine_name: host.settings().name.clone(),
+                    engine_id: host.settings().engine,
+                    web: None,
+                },
+            )
+            .unwrap();
+            let address = std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                server.local_addr().port(),
+            ));
+            let store = FileStore::new(data.0.join("client"));
+            let first = RemoteLink::connect(address, None, "Settings", &store);
+            assert!(matches!(first, Err(RemoteError::PairingRequired)));
+            let prompt = server
+                .recv_pairing_timeout(support::TIMEOUT)
+                .expect("the server shows a pairing code");
+            let link = RemoteLink::connect(address, Some(prompt.code), "Settings", &store).unwrap();
+            let (mut client, run) = TestClient::hello(link);
+
+            let Response::HostSettings { settings, effects } =
+                client.request(Request::Host(HostRequest::Read))
+            else {
+                panic!("a read answers the settings");
+            };
+            assert!(effects.is_empty());
+            assert_eq!(settings.name, "Lambda");
+            assert_eq!(settings.block, lambda_host::audio::DEFAULT_FRAMES);
+
+            let response = client.request(Request::Host(HostRequest::Change(vec![
+                HostChange::Name("Remote rack".into()),
+                HostChange::Block(128),
+            ])));
+            let Response::HostSettings { settings, effects } = response else {
+                panic!("the change was not saved: {response:?}");
+            };
+            assert_eq!(effects, [HostEffect::NextStart, HostEffect::NewSession]);
+            assert_eq!(
+                (settings.name.as_str(), settings.block),
+                ("Remote rack", 128)
+            );
+            let saved = lambda_host::Settings::load(host.paths()).unwrap();
+            assert_eq!(
+                (saved.name.as_str(), saved.block.get()),
+                ("Remote rack", 128)
+            );
+            client.expect(|message| match message {
+                EngineMessage::Hello(hello) if hello.run != run => Some(()),
+                _ => None,
+            });
+            server.stop().unwrap();
             host.shutdown();
         },
     );

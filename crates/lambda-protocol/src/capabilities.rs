@@ -49,6 +49,13 @@ pub struct Backend {
     /// Key 3: the most output channels.
     #[n(3)]
     pub outputs: u16,
+    /// Key 4: the names of the input channels, in channel order. Empty:
+    /// no names. The host names the channels of the open local device.
+    #[n(4)]
+    pub input_names: Vec<String>,
+    /// Key 5: the names of the output channels, as `input_names`.
+    #[n(5)]
+    pub output_names: Vec<String>,
 }
 
 /// An FX kind that the engine runs. CDDL `fx-support`.

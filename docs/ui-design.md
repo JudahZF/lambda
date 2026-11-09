@@ -329,12 +329,53 @@ AFL).
 
 ## 6. Setup
 
+Four columns. The first: the engine status, with the engine settings
+(name, workers, budget, and Apply), DSP time and the backends. The second:
+the show, the show library, "Audio and I/O" and OSC. The third: the MIDI
+map, the new binding and the MIDI inputs. The fourth: network audio,
+plug-ins and the session.
+
 The Show card has the running show's name, Rename, Save, "Save as…" and
 "New show…". New show asks for a name and one of the four starters, each
 with one line of what it holds, and Create needs a second click: the new
 show replaces the running show. The library lists the stored shows; for
 the selected one it has Load and Delete (each needs a second click),
 Rename, and Refresh.
+
+"Audio and I/O" lists the devices as clock sources, with Tunnel and (where
+the engine runs it) AES67; a pick asks before it switches. Refresh lists
+the devices and the MIDI inputs again. Then the show rate ("Use 96 kHz"
+needs a second click), the block size, and the channel counts with the
+names of the open device. The block size is a control only for a local
+device that takes one; for JACK, Tunnel and AES67 it is read-only and says
+who sets it.
+
+The host settings are host requests, the same on the in-process and a
+remote link. MIDI inputs are switches, one per input that the host lists;
+a set input that is missing says so. Network audio has text fields for
+Tunnel paths A and B and the AES67 interface (`IPv4[/PREFIX]`, checked
+before Apply) and the PTP master switch with priority1. Plug-ins has "Scan
+again" and a Scanning state. The session has "Restart the engine". A
+change that starts a new session (workers, budget, a new rate, the block
+size or an interface of the running clock, a restart) needs a second
+click and says that audio stops for a moment; Esc cancels. Under each
+group, the host's answer: "Saved.", or "Not saved" with the reason.
+
+## 6a. Patch
+
+A switch at the top shows the patch as a list or a matrix. Where the
+backend names its channels, every label of an I/O channel has the name
+after the number, `In 3 · capture_3`, cut at its start when long.
+
+The matrix has two grids in scroll areas: channels against backend inputs
+(Source A or B, chosen over the grid), and output sources (buses, the cue
+bus, the direct outputs in use) against backend outputs. The row names and
+the column numbers stay in view. A cross point is a 22 px cell: accent when
+patched, dim when patched on the side the channel does not play, a dim dot
+when the I/O channel feeds or is fed by another row. A stereo row has one
+cell per pair. A click patches or removes; a press and a drag down the grid
+patches the rows one to one to the next channels, in one transaction. An
+output patch that replaces another source names it and waits for Replace.
 
 ## 7. Not done
 

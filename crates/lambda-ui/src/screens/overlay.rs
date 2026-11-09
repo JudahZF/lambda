@@ -1040,7 +1040,12 @@ fn input_picker(
                         overlaps.then(|| format!("{} {side}", user.name))
                     })
                     .collect();
-                let label = io_label("In", first, channel_count(target.width));
+                let label = crate::screens::patch::port_label(
+                    "In",
+                    first,
+                    channel_count(target.width),
+                    crate::screens::patch::port_names(show, cx.mirror.capabilities()).0,
+                );
                 let picked = current == Some(first);
                 if list_row(ui, &label, &users.join(", "), picked, cx.online).clicked() {
                     outcome = Outcome::Commit(vec![Edit::PatchInput(InputPatch {
@@ -1128,7 +1133,12 @@ fn output_picker(
                 } else {
                     format!("replaces {}", users.join(", "))
                 };
-                let label = io_label("Out", first, channel_count(width));
+                let label = crate::screens::patch::port_label(
+                    "Out",
+                    first,
+                    channel_count(width),
+                    crate::screens::patch::port_names(show, cx.mirror.capabilities()).1,
+                );
                 if list_row(ui, &label, &detail, feeds_here, cx.online && !feeds_here).clicked() {
                     let patch = Edit::PatchOutput(OutputPatch {
                         source,

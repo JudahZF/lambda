@@ -1,4 +1,12 @@
-//! Shared command-line values for host settings.
+//! Shared checks of host settings: the command-line options and the
+//! settings changes of `HostRequest::Change` use the same code.
+
+use lambda_engine::cost::BudgetPercent;
+use lambda_engine::plan::BlockFrames;
+use lambda_protocol::HostChange;
+
+/// The error when more than two Tunnel interfaces are given.
+pub const TUNNEL_PATHS: &str = "Tunnel has at most two interfaces (A and B)";
 
 /// Parses the network interface `IPv4[/PREFIX]` of `flag`. The default
 /// prefix is 24.
@@ -25,8 +33,103 @@ pub fn interface(flag: &str, text: &str) -> Result<tunnel_types::Interface, Stri
 pub fn budget(text: &str) -> Result<u8, String> {
     text.parse::<u8>()
         .ok()
-        .filter(|percent| (1..=100).contains(percent))
+        .and_then(BudgetPercent::new)
+        .map(BudgetPercent::get)
         .ok_or_else(|| "--budget must be between 1 and 100".into())
+}
+
+/// Checks an engine name: 1 to 128 bytes, no control characters.
+///
+/// # Errors
+/// The name is empty, too long or has a control character.
+pub fn name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        Err("the engine name must be 1 to 128 bytes without control characters".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Checks a MIDI input name: not empty, no control characters.
+///
+/// # Errors
+/// The name is empty or has a control character.
+pub fn midi_input(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.chars().any(char::is_control) {
+        Err("a MIDI input name must be text without control characters".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Checks a PTP priority1 for AES67 master mode: 0 to 254. 255 means
+/// "never master", which is master mode off.
+///
+/// # Errors
+/// The value is 255.
+pub fn priority1(priority1: u8) -> Result<u8, String> {
+    if priority1 < 255 {
+        Ok(priority1)
+    } else {
+        Err("the AES67 priority1 must be 0 to 254; turn master off to only follow".into())
+    }
+}
+
+/// Applies one settings change of `HostRequest::Change` to `settings`,
+/// with the checks of the command line. A block size must be 1 to 1024.
+///
+/// # Errors
+/// The value is not valid; `settings` may hold earlier changes of the
+/// same request, so the caller drops them.
+pub fn change(settings: &mut crate::Settings, change: &HostChange) -> Result<(), String> {
+    match change {
+        HostChange::Block(frames) => {
+            settings.block =
+                BlockFrames::new(*frames).ok_or("the block size must be 1 to 1024 frames")?;
+        }
+        HostChange::MidiInputs(names) => {
+            let mut inputs: Vec<String> = Vec::new();
+            for input in names {
+                midi_input(input)?;
+                if !inputs.contains(input) {
+                    inputs.push(input.clone());
+                }
+            }
+            settings.midi_inputs = inputs;
+        }
+        HostChange::TunnelInterfaces(texts) => {
+            if texts.len() > 2 {
+                return Err(TUNNEL_PATHS.into());
+            }
+            let paths = texts
+                .iter()
+                .map(|text| interface("the Tunnel interface", text))
+                .collect::<Result<Vec<_>, _>>()?;
+            settings.tunnel_interfaces = paths.first().map(|a| crate::tunnel::Interfaces {
+                a: *a,
+                b: paths.get(1).copied(),
+            });
+        }
+        HostChange::Aes67Interface(text) => {
+            settings.aes67_interface = text
+                .as_deref()
+                .map(|text| interface("the AES67 interface", text))
+                .transpose()?;
+        }
+        HostChange::Aes67Master(master) => {
+            settings.aes67_master = master.map(priority1).transpose()?;
+        }
+        HostChange::Workers(workers) => settings.workers = Some(*workers),
+        HostChange::Budget(percent) => {
+            settings.budget_percent =
+                Some(BudgetPercent::new(*percent).ok_or("the budget must be between 1 and 100")?);
+        }
+        HostChange::Name(text) => {
+            name(text)?;
+            settings.name.clone_from(text);
+        }
+    }
+    Ok(())
 }
 
 /// The AES67 host settings from the command line. Both applications
@@ -71,7 +174,7 @@ impl Aes67Options {
                 let priority1 = value
                     .parse::<u8>()
                     .ok()
-                    .filter(|&priority1| priority1 < 255)
+                    .and_then(|value| priority1(value).ok())
                     .ok_or(
                         "--aes67-priority1 must be 0 to 254; use --aes67-master off to only follow",
                     )?;

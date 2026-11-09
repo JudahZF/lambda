@@ -19,9 +19,9 @@ use quanta_audio_io::{
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
-/// The buffer size that the host asks a device for, in frames. JACK ignores
-/// it: the server owns its buffer size.
-pub const REQUESTED_FRAMES: u16 = 64;
+/// The default buffer size that the host asks a device for, in frames. The
+/// settings change it. JACK ignores it: the server owns its buffer size.
+pub const DEFAULT_FRAMES: u16 = 64;
 
 /// The `SCHED_FIFO` level of the DSP workers when the device gives no I/O
 /// priority to stay below (macOS, where the workgroup does the job).
@@ -251,7 +251,8 @@ pub struct DeviceClock {
 impl DeviceClock {
     /// Opens the device whose stable name (UID, or JACK server name) is
     /// `name`, with all its channels up to [`MAX_CHANNELS`], connected to
-    /// its physical ports. It asks for `rate`; if the device runs at
+    /// its physical ports, and asks for `block` frames per buffer (JACK
+    /// keeps its own). It asks for `rate`; if the device runs at
     /// another rate that Lambda supports (JACK owns its rate), it opens at
     /// that rate. The stream stays stopped until [`Clock::start`].
     ///
@@ -260,7 +261,7 @@ impl DeviceClock {
     /// # Errors
     ///
     /// The device is missing, has an unsupported format, or did not open.
-    pub fn open(name: &str, rate: SampleRate) -> Result<Self, ClockError> {
+    pub fn open(name: &str, rate: SampleRate, block: BlockFrames) -> Result<Self, ClockError> {
         let device = quanta_audio_io::enumerate_devices()?
             .into_iter()
             .find(|device| device.uid == name)
@@ -268,7 +269,7 @@ impl DeviceClock {
         let config = StreamConfig {
             device: Some(device.id),
             sample_rate: rate.hz(),
-            frames_per_buffer: u32::from(REQUESTED_FRAMES),
+            frames_per_buffer: u32::from(block.get()),
             input_channels: capped(device.input_channels),
             output_channels: capped(device.output_channels),
             auto_connect: true,
@@ -473,17 +474,26 @@ impl std::fmt::Debug for DeviceClock {
     }
 }
 
-/// The local devices as engine backends, for the capabilities. An error
-/// from the device layer gives an empty list.
-pub fn backends() -> Vec<Backend> {
-    quanta_audio_io::enumerate_devices()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|device| Backend {
-            kind: backend_kind(device.id),
-            inputs: capped(device.input_channels),
-            outputs: capped(device.output_channels),
-            name: device.uid,
+/// The local devices as engine backends, for the capabilities. The
+/// backend of the device that `open` runs has its port names.
+pub fn backends(devices: &[DeviceInfo], open: Option<&ClockInfo>) -> Vec<Backend> {
+    devices
+        .iter()
+        .map(|device| {
+            let ports = open
+                .filter(
+                    |info| matches!(&info.source, ClockSource::Local(uid) if *uid == device.uid),
+                )
+                .map(|info| info.ports.clone())
+                .unwrap_or_default();
+            Backend {
+                kind: backend_kind(device.id),
+                inputs: capped(device.input_channels),
+                outputs: capped(device.output_channels),
+                name: device.uid.clone(),
+                input_names: ports.inputs,
+                output_names: ports.outputs,
+            }
         })
         .collect()
 }

@@ -16,6 +16,13 @@
 //! ([`fake_plugins`]), each with three parameters; a state request returns
 //! the state that the show holds.
 //!
+//! Host requests read and change host settings in memory, with the
+//! effects of [`HostChange::effect`]. A change refuses a block size of 0,
+//! an empty name and an interface without an IPv4 address. A device
+//! listing sends the capabilities again; a restart is a new run with a new
+//! hello. Tests can name the channels of the local device and count the
+//! host requests.
+//!
 //! It runs AES67 as a PC engine declares it. With the AES67 clock, its
 //! host report carries an AES67 part that it makes itself, as a host does:
 //! the PTP state, three streams that SAP finds, and the state of each show
@@ -38,11 +45,11 @@ use lambda_model::{
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
     ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EngineHello, EngineId,
-    EngineKind, EngineMessage, Failure, FoundStream, FxSupport, HostReport, InputReport, Limit,
-    MeterFrame, PROTOCOL_VERSION, PluginParam, PluginRequest, PtpState, Reason, RefClock, Refusal,
-    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
-    ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport, StreamState, Subscribe,
-    Subscribed, Transaction,
+    EngineKind, EngineMessage, Failure, FoundStream, FxSupport, HostChange, HostReport,
+    HostRequest, HostSettings, InputReport, Limit, MeterFrame, PROTOCOL_VERSION, PluginParam,
+    PluginRequest, PtpState, Reason, RefClock, Refusal, RefusalReason, Rejected, Request,
+    RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
+    StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
 };
 use uuid::Uuid;
 
@@ -89,6 +96,9 @@ struct FakeEngine {
     found: Vec<FoundStream>,
     hand_overs: usize,
     held: bool,
+    settings: HostSettings,
+    host_requests: Vec<HostRequest>,
+    port_names: (Vec<String>, Vec<String>),
 }
 
 impl FakeLink {
@@ -125,7 +135,37 @@ impl FakeLink {
             found: found_streams(),
             hand_overs: 0,
             held: false,
+            settings: HostSettings {
+                name: "Fake engine".to_owned(),
+                block: BLOCK_FRAMES,
+                blocks: None,
+                midi_inputs: Vec::new(),
+                midi_available: Some(vec!["X-Touch".to_owned(), "Keys".to_owned()]),
+                tunnel_interfaces: vec!["10.0.0.2/24".to_owned()],
+                aes67_interface: Some("192.168.10.2/24".to_owned()),
+                aes67_master: Some(250),
+                workers: None,
+                budget: None,
+            },
+            host_requests: Vec::new(),
+            port_names: (Vec::new(), Vec::new()),
         })))
+    }
+
+    /// The host requests that the fake answered, in order.
+    pub fn host_requests(&self) -> Vec<HostRequest> {
+        self.0.borrow().host_requests.clone()
+    }
+
+    /// The host settings of the fake.
+    pub fn host_settings(&self) -> HostSettings {
+        self.0.borrow().settings.clone()
+    }
+
+    /// Names the input and output channels of the local device, from the
+    /// next hello.
+    pub fn set_port_names(&self, inputs: Vec<String>, outputs: Vec<String>) {
+        self.0.borrow_mut().port_names = (inputs, outputs);
     }
 
     /// The `HandOver` requests that the fake answered.
@@ -276,27 +316,20 @@ impl FakeLink {
     /// out each. With `aes67`, it runs AES67 as a PC engine does, and has
     /// the AES67 backend.
     pub fn capabilities(show: &Show, fx: &[FxKind], aes67: bool) -> Capabilities {
+        let backend = |kind, name: &str, channels| Backend {
+            kind,
+            name: name.to_owned(),
+            inputs: channels,
+            outputs: channels,
+            input_names: Vec::new(),
+            output_names: Vec::new(),
+        };
         let mut backends = vec![
-            Backend {
-                kind: BackendKind::Jack,
-                name: LOCAL_DEVICE.to_owned(),
-                inputs: IO_CHANNELS,
-                outputs: IO_CHANNELS,
-            },
-            Backend {
-                kind: BackendKind::Tunnel,
-                name: "Tunnel".to_owned(),
-                inputs: IO_CHANNELS,
-                outputs: IO_CHANNELS,
-            },
+            backend(BackendKind::Jack, LOCAL_DEVICE, IO_CHANNELS),
+            backend(BackendKind::Tunnel, "Tunnel", IO_CHANNELS),
         ];
         if aes67 {
-            backends.push(Backend {
-                kind: BackendKind::Aes67,
-                name: "AES67".to_owned(),
-                inputs: AES67_CHANNELS,
-                outputs: AES67_CHANNELS,
-            });
+            backends.push(backend(BackendKind::Aes67, "AES67", AES67_CHANNELS));
         }
         let load = DspLoad {
             used_ns: 0,
@@ -405,12 +438,56 @@ impl FakeEngine {
             engine: self.engine,
             run: self.run,
         }));
-        let capabilities = FakeLink::capabilities(&self.show, &self.fx, self.aes67);
-        self.outbox
-            .push_back(EngineMessage::Capabilities(Box::new(capabilities)));
+        let capabilities = self.capabilities_message();
+        self.outbox.push_back(capabilities);
         self.host.aes67 = self.aes67_report();
         self.outbox
             .push_back(EngineMessage::Host(Box::new(self.host.clone())));
+    }
+
+    /// The capabilities now, with the names of the local device.
+    fn capabilities_message(&self) -> EngineMessage {
+        let mut capabilities = FakeLink::capabilities(&self.show, &self.fx, self.aes67);
+        if let Some(local) = capabilities
+            .backends
+            .iter_mut()
+            .find(|backend| backend.name == LOCAL_DEVICE)
+        {
+            (local.input_names, local.output_names) = self.port_names.clone();
+        }
+        EngineMessage::Capabilities(Box::new(capabilities))
+    }
+
+    /// Answers a host request as a host does, on settings in memory.
+    fn host_request(&mut self, request: HostRequest, then: &mut Vec<EngineMessage>) -> Response {
+        self.host_requests.push(request.clone());
+        match request {
+            HostRequest::Read => Response::HostSettings {
+                settings: Box::new(self.settings.clone()),
+                effects: Vec::new(),
+            },
+            HostRequest::Change(changes) => {
+                let mut settings = self.settings.clone();
+                for change in &changes {
+                    if let Err(reason) = fake_change(&mut settings, change) {
+                        return Response::HostRefused(reason.to_owned());
+                    }
+                }
+                self.settings = settings;
+                Response::HostSettings {
+                    settings: Box::new(self.settings.clone()),
+                    effects: changes
+                        .iter()
+                        .map(|change| change.effect(&self.show.clock))
+                        .collect(),
+                }
+            }
+            HostRequest::Devices => {
+                then.push(self.capabilities_message());
+                Response::Done
+            }
+            HostRequest::ScanPlugins | HostRequest::Restart => Response::Done,
+        }
     }
 
     fn request(&mut self, id: RequestId, request: Request) {
@@ -436,6 +513,23 @@ impl FakeEngine {
                 Response::Done
             }
             Request::Peer(_) => Response::Failed(Failure::NotProtected),
+            Request::Host(HostRequest::Restart) => {
+                self.host_request(HostRequest::Restart, &mut then);
+                // A new run: the answer, then a new greeting.
+                self.run = RunId::generate();
+                self.revision = Revision(0);
+                self.structural = Revision(0);
+                self.history.clear();
+                self.subscription = None;
+                self.outbox
+                    .push_back(EngineMessage::Response(id, Box::new(Response::Done)));
+                self.hello(ClientHello {
+                    version: PROTOCOL_VERSION,
+                    token: None,
+                });
+                return;
+            }
+            Request::Host(host) => self.host_request(host, &mut then),
         };
         // The response goes before the deltas that the request committed.
         self.outbox
@@ -757,6 +851,46 @@ impl FakeEngine {
             self.staged.push(delta);
         }
     }
+}
+
+/// Applies one settings change as the fake host checks it.
+fn fake_change(settings: &mut HostSettings, change: &HostChange) -> Result<(), &'static str> {
+    let ipv4 = |text: &str| {
+        text.split('/')
+            .next()
+            .is_some_and(|address| address.parse::<Ipv4Addr>().is_ok())
+    };
+    match change {
+        HostChange::Block(frames) => {
+            if !(1..=1024).contains(frames) {
+                return Err("the block size must be 1 to 1024 frames");
+            }
+            settings.block = *frames;
+        }
+        HostChange::MidiInputs(names) => settings.midi_inputs.clone_from(names),
+        HostChange::TunnelInterfaces(texts) => {
+            if texts.len() > 2 || !texts.iter().all(|text| ipv4(text)) {
+                return Err("the Tunnel interface needs an IPv4 address");
+            }
+            settings.tunnel_interfaces.clone_from(texts);
+        }
+        HostChange::Aes67Interface(text) => {
+            if text.as_deref().is_some_and(|text| !ipv4(text)) {
+                return Err("the AES67 interface needs an IPv4 address");
+            }
+            settings.aes67_interface.clone_from(text);
+        }
+        HostChange::Aes67Master(master) => settings.aes67_master = *master,
+        HostChange::Workers(workers) => settings.workers = Some(*workers),
+        HostChange::Budget(percent) => settings.budget = Some(*percent),
+        HostChange::Name(name) => {
+            if name.is_empty() {
+                return Err("the engine name must be 1 to 128 bytes");
+            }
+            settings.name.clone_from(name);
+        }
+    }
+    Ok(())
 }
 
 /// The fake DSP cost of a show, in nanoseconds per block.

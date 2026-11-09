@@ -1,6 +1,8 @@
 //! Client requests.
 
-use lambda_model::{Edit, FxId, ParamSet, Ramp, RecallScope, SceneId, ShowId, Starter, StripRef};
+use lambda_model::{
+    ClockSource, Edit, FxId, ParamSet, Ramp, RecallScope, SceneId, ShowId, Starter, StripRef,
+};
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::{Decode, Encode};
 
@@ -268,6 +270,105 @@ pub enum Request {
     /// A request between the two engines of a protected group.
     #[n(7)]
     Peer(#[n(0)] PeerRequest),
+    /// A request about the engine's host: its settings, its devices, its
+    /// plug-ins or a new session. The host answers it, not the engine. An
+    /// engine that follows in a protected group accepts it.
+    #[n(8)]
+    Host(#[n(0)] HostRequest),
+}
+
+/// A request that the engine's host answers. CDDL `host-request`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(flat)]
+pub enum HostRequest {
+    /// Reads the settings. Answer: `HostSettings` with no effects.
+    #[n(0)]
+    Read,
+    /// Changes the settings, all or none. The host checks each value,
+    /// saves the settings and applies them. Answer: `HostSettings` with one
+    /// effect per change, in order, or `HostRefused` with the reason.
+    /// When an effect is [`HostEffect::NewSession`], a new session starts
+    /// after the answer.
+    #[n(1)]
+    Change(#[n(0)] Vec<HostChange>),
+    /// Lists the audio devices again. Answer: `Done` after the list. When
+    /// the backends changed, every client gets new capabilities first.
+    #[n(2)]
+    Devices,
+    /// Scans the plug-in folders again. Running racks keep playing. Answer:
+    /// `Done` when the scan ended; then the catalogue is the new one.
+    /// `Failed(Unsupported)` on a host that does not run plug-ins.
+    #[n(3)]
+    ScanPlugins,
+    /// Starts a new session, as the restart on the engine's machine does.
+    /// Answer: `Done`, then a new hello.
+    #[n(4)]
+    Restart,
+}
+
+/// One change of the host settings. CDDL `host-change`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(flat)]
+pub enum HostChange {
+    /// The block size, in frames, to ask a local device for: 1 to 1024.
+    /// A JACK server keeps its own.
+    #[n(0)]
+    Block(#[n(0)] u16),
+    /// The MIDI inputs to open, by port name.
+    #[n(1)]
+    MidiInputs(#[n(0)] Vec<String>),
+    /// The Tunnel interfaces of paths A and B, each `IPv4[/PREFIX]`: none
+    /// (Tunnel off), one or two.
+    #[n(2)]
+    TunnelInterfaces(#[n(0)] Vec<String>),
+    /// The AES67 interface, `IPv4[/PREFIX]`, or none.
+    #[n(3)]
+    Aes67Interface(#[n(0)] Option<String>),
+    /// The PTP priority1 (0 to 254) with which the host may be the AES67
+    /// grandmaster, or none: it only follows.
+    #[n(4)]
+    Aes67Master(#[n(0)] Option<u8>),
+    /// The DSP pool size, with the lead.
+    #[n(5)]
+    Workers(#[n(0)] std::num::NonZeroU16),
+    /// The admission budget, in percent of a block period: 1 to 100.
+    #[n(6)]
+    Budget(#[n(0)] u8),
+    /// The engine name that clients see.
+    #[n(7)]
+    Name(#[n(0)] String),
+}
+
+impl HostChange {
+    /// When this change takes effect while the show runs on `clock`.
+    #[must_use]
+    pub const fn effect(&self, clock: &ClockSource) -> HostEffect {
+        match (self, clock) {
+            (Self::Block(_), ClockSource::Local(_))
+            | (Self::TunnelInterfaces(_), ClockSource::Tunnel)
+            | (Self::Aes67Interface(_) | Self::Aes67Master(_), ClockSource::Aes67 { .. })
+            | (Self::Workers(_) | Self::Budget(_), _) => HostEffect::NewSession,
+            (Self::Name(_), _) => HostEffect::NextStart,
+            _ => HostEffect::Now,
+        }
+    }
+}
+
+/// When a settings change takes effect. CDDL `host-effect`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum HostEffect {
+    /// At once, with no new session. A setting for a clock that does not
+    /// run now applies when it opens.
+    #[n(0)]
+    Now,
+    /// The host starts a new session for it. Audio stops for a moment.
+    #[n(1)]
+    NewSession,
+    /// When the engine program starts again (the engine name in DNS-SD and
+    /// Tunnel).
+    #[n(2)]
+    NextStart,
 }
 
 /// A request from the engine that follows to the engine in control of a

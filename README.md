@@ -26,8 +26,8 @@ through the control protocol. The repository was spelled `lamda` until
   A3), the host's AES67 I/O on Linux (phase A4) and the UI (A5: receives,
   sends and the receive delay on the Patch screen, the AES67 clock and PTP
   state on Setup) are done. The AES67 interface and the PTP master settings
-  are command-line options only. The checks with real devices (A6) are not
-  done.
+  are on Setup → Network audio and on the command line. The checks with
+  real devices (A6) are not done.
 - [Quanta product split](../plans/2026-10-02-quanta-product-split.html)
  : Lambda owns all mixing
   and effects, including later effects racks and bus placement across
@@ -242,6 +242,15 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   The host saves these options in
   the data directory settings. The desktop accepts the same MIDI, Tunnel,
   AES67, worker and budget options (but not `--name`).
+- A paired client changes most of these settings without SSH, on the
+  Setup screen or with `HostRequest::Change`
+  ([remote-control.md](docs/remote-control.md#host-settings)): the engine
+  name, the MIDI inputs, the Tunnel and AES67 interfaces, AES67 master
+  mode, the worker count, the budget and the block size of a local device
+  (a JACK server keeps its own). Only `--data-dir`, `--port`, the
+  redundancy role and the plug-in options need the command line. A change
+  that the running clock uses starts a new session; the name shows on the
+  network from the next start.
 - `serve --web DIR` serves the web client from `DIR` on the control port
   (not saved). Build `DIR` with `nix build .#lambda-web`; see "Web client".
 - Under systemd, `serve` reports readiness and sends watchdog keep-alives
@@ -272,8 +281,9 @@ SSH; there is no remote installer in v1. Put native VST3 bundles in
 or in a folder of `VST3_PATH`. Run Windows installers in the engine's Wine
 prefix, `<data directory>/plugins/wine`:
 `WINEPREFIX=/var/lib/lambda/plugins/wine $SUPERPOSITION_WINE setup.exe` as
-the engine's user. Then restart the engine, which scans at start. Licence
-managers such as iLok may not run under Wine.
+the engine's user. Then press Setup → Plug-ins → Scan again (or restart
+the engine, which scans at start). Running racks keep playing during the
+scan. Licence managers such as iLok may not run under Wine.
 
 On first start, the engine makes a Front of house show on the default
 output device: a stereo main on outputs 1 and 2, one mono channel per

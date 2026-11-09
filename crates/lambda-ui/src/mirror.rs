@@ -9,7 +9,8 @@
 //!
 //! It also keeps the latest host report of the engine, for as long as the
 //! session lasts: a link that drops for a moment keeps it until the host
-//! sends a new one.
+//! sends a new one. So too the latest host settings, and what became of
+//! the last settings change.
 //!
 //! The mirror never changes the show on its own: an edit shows only after
 //! the engine commits it and the delta comes back.
@@ -18,9 +19,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lambda_model::{Edit, FxId, FxKind, InsertSlot, ModelError, ObjectRef, Show, StripRef};
 use lambda_protocol::{
-    Aes67Report, Capabilities, Delta, DspLoad, EngineHello, EngineMessage, Failure, HostReport,
-    MeterFrame, NotReady, Reason, RefusalReason, Rejected, Request, RequestId, Response, Revision,
-    RunId, StateMode, Telemetry,
+    Aes67Report, Capabilities, Delta, DspLoad, EngineHello, EngineMessage, Failure, HostEffect,
+    HostReport, HostRequest, HostSettings, MeterFrame, NotReady, Reason, RefusalReason, Rejected,
+    Request, RequestId, Response, Revision, RunId, StateMode, Telemetry,
 };
 
 use crate::meters::{Peak, StripLevels};
@@ -45,6 +46,18 @@ pub enum Pending {
     /// A hand-over or another redundancy request. Its result comes in the
     /// host report; a refusal becomes the notice.
     Redundancy,
+    /// A host request. Settings go to [`Mirror::host_settings`]; a change
+    /// also sets [`Mirror::host_outcome`]; a failure becomes the notice.
+    Host(HostRequest),
+}
+
+/// What became of the last settings change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostOutcome {
+    /// The host saved it. When each change takes effect, in order.
+    Applied(Vec<HostEffect>),
+    /// The host refused it, for this reason. Nothing changed.
+    Refused(String),
 }
 
 impl Pending {
@@ -58,6 +71,7 @@ impl Pending {
             Request::Scene(_) => Self::Scene,
             Request::Plugin(_) => Self::Plugin,
             Request::HandOver | Request::Peer(_) => Self::Redundancy,
+            Request::Host(request) => Self::Host(request.clone()),
         }
     }
 }
@@ -182,6 +196,8 @@ pub struct Mirror {
     reduction: HashMap<FxId, Peak>,
     telemetry: Option<Telemetry>,
     host: Option<(HostReport, f64)>,
+    host_settings: Option<HostSettings>,
+    host_outcome: Option<HostOutcome>,
 }
 
 impl Mirror {
@@ -207,6 +223,23 @@ impl Mirror {
     /// The latest host report and the UI time when it came.
     pub fn host(&self) -> Option<(&HostReport, f64)> {
         self.host.as_ref().map(|(report, at)| (report, *at))
+    }
+
+    /// The latest host settings, from a read or a change.
+    pub fn host_settings(&self) -> Option<&HostSettings> {
+        self.host_settings.as_ref()
+    }
+
+    /// What became of the last settings change.
+    pub fn host_outcome(&self) -> Option<&HostOutcome> {
+        self.host_outcome.as_ref()
+    }
+
+    /// True while a host request like `matches` waits for its answer.
+    pub fn waits_for_host(&self, matches: impl Fn(&HostRequest) -> bool) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::Host(request) if matches(request)))
     }
 
     /// The AES67 state of the latest host report: PTP, the streams that
@@ -398,6 +431,15 @@ impl Mirror {
             Response::Failed(failure) => self.notice = Some(Notice::Failed(*failure)),
             Response::PeerNotReady(reasons) => {
                 self.notice = Some(Notice::PeerNotReady(reasons.clone()));
+            }
+            Response::HostSettings { settings, effects } => {
+                self.host_settings = Some(HostSettings::clone(settings));
+                if matches!(pending, Some(Pending::Host(HostRequest::Change(_)))) {
+                    self.host_outcome = Some(HostOutcome::Applied(effects.clone()));
+                }
+            }
+            Response::HostRefused(reason) => {
+                self.host_outcome = Some(HostOutcome::Refused(reason.clone()));
             }
             Response::Done
             | Response::Released(_)
