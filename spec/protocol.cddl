@@ -586,7 +586,13 @@ bus = {
   9 => f32,                                   ; pan or balance, -100..100
   10 => [* send],
   11 => solo,
+  ? 12 => pre-fader-point,                    ; absent: after-inserts (encoders leave it out)
+  ? 13 => bool,                               ; follow pan, stereo bus only; absent: true
+                                              ; (encoders leave out true)
 }
+
+; Where a bus takes its pre-fader sources on the sending strip.
+pre-fader-point = &( after-inserts: 0, before-inserts: 1 )
 
 ; Keys are param-id values in ascending order. The key type is written as
 ; uint because the cddl 0.10 validator mishandles a named or constrained
@@ -713,7 +719,8 @@ template = {
 
 channel-param = &( source: 0, trim: 1, invert-left: 2, invert-right: 3,
                    align: 4, mute: 5, fader: 6, pan: 7 )
-bus-param     = &( mute: 0, fader: 1, pan: 2 )
+bus-param     = &( mute: 0, fader: 1, pan: 2,
+                   follow-pan: 7 )            ; follow-pan: stereo bus only
 send-param    = &( level: 0, pan: 1, tap: 2, on: 3 )
 
 param-ref = [0, channel-id, channel-param]
@@ -823,6 +830,7 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [36, layer-id]                         ; RemoveLayer
      / [37, layer-id, u32]                    ; MoveLayer: layer, to
      / [38, layer-size]                       ; SetLayerSize
+     / [40, bus-id, pre-fader-point]          ; SetPreFaderPoint
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets

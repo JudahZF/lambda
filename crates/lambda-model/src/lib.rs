@@ -64,8 +64,8 @@ pub use scene::{GroupSet, RecallPlan, RecallScope, Scene, ScopeRule, Setting, St
 pub use show::{ClockSource, CueBus, CueSource, FORMAT_VERSION, Format, Show};
 pub use starter::{STANDARD_TEMPLATE, Starter, standard_template};
 pub use strip::{
-    BUS_INSERTS, Bus, BusPreset, BusProfile, BusSend, Channel, Colour, InsertCount, Solo,
-    SourceSide, Strip, Tap, channel_count,
+    BUS_INSERTS, Bus, BusPreset, BusProfile, BusSend, Channel, Colour, InsertCount, PreFaderPoint,
+    Solo, SourceSide, Strip, Tap, channel_count,
 };
 pub use template::{ChannelTemplate, MAX_TEMPLATE_INSERTS, TemplateFx};
 

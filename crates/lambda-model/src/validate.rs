@@ -11,7 +11,7 @@ use crate::error::ModelError;
 use crate::fx::{MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES};
 use crate::id::{BusId, FxId, ObjectRef, StripRef};
 use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
-use crate::param::{ChannelParam, ParamRef, ParamValue, ValueSpec};
+use crate::param::{BusParam, ChannelParam, ParamRef, ParamValue, ValueSpec};
 use crate::scene::{RecallScope, StripSet};
 use crate::show::{CueSource, Show};
 use crate::strip::{BUS_INSERTS, Bus, InsertCount, channel_count};
@@ -141,6 +141,16 @@ impl Show {
             return Err(ModelError::NoSuchParam(ParamRef::Channel(
                 ch.id,
                 ChannelParam::InvertRight,
+            )));
+        }
+        if let Some(bus) = self
+            .buses
+            .iter()
+            .find(|bus| bus.width == Width::Mono && !bus.follow_pan)
+        {
+            return Err(ModelError::NoSuchParam(ParamRef::Bus(
+                bus.id,
+                BusParam::FollowPan,
             )));
         }
         let (value, spec) = self.param(&ParamRef::CueLevel)?;

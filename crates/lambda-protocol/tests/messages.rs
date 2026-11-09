@@ -1107,3 +1107,54 @@ fn spectrum_band_centres_follow_the_formula() {
         assert!((ratio - 10.0_f32.powf(0.05)).abs() < 1e-5, "band {band}");
     }
 }
+
+// ------------------------------------------- strip inputs and send rules
+
+/// Every edit, parameter and document key of the strip input and send
+/// rules round-trips and matches the schema.
+#[test]
+fn strip_input_and_send_rules_round_trip_and_match_the_schema() {
+    use lambda_model::{BusParam, PreFaderPoint};
+
+    let show = example_show();
+    let mut bus = show.buses[0].clone();
+    bus.pre_point = PreFaderPoint::BeforeInserts;
+    bus.follow_pan = false;
+    let edits = vec![
+        Edit::SetPreFaderPoint {
+            bus: MAIN,
+            point: PreFaderPoint::BeforeInserts,
+        },
+        Edit::SetPreFaderPoint {
+            bus: MAIN,
+            point: PreFaderPoint::AfterInserts,
+        },
+        Edit::AddBus { bus, at: 0 },
+    ];
+    let sets = vec![ParamSet {
+        target: ParamRef::Bus(MAIN, BusParam::FollowPan),
+        value: ParamValue::Switch(false),
+        ramp: None,
+    }];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    let changes = vec![Change::Edits(edits), Change::Sets(sets)];
+    for change in &changes {
+        round_trip(change);
+    }
+    assert_matches_schema("[* change]", &cbor::encode(&changes), "strip changes");
+}
+
+/// A strip that holds the defaults of the new keys encodes as before, so
+/// a document written before them loads with the defaults.
+#[test]
+fn strip_defaults_leave_the_new_keys_out() {
+    let show = example_show();
+    let map_len = |bytes: &[u8]| bytes[0] - 0xa0;
+    for bus in &show.buses {
+        let bytes = cbor::encode(bus);
+        assert_eq!(map_len(&bytes), 12, "bus keys 0 to 11 only");
+        round_trip(bus);
+    }
+}

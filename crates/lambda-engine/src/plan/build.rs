@@ -188,7 +188,7 @@ impl Carry {
             sources: (new.sources.iter().enumerate())
                 .filter_map(|(n, source)| {
                     let o = *by_source.get(&(new.strips[source.from].strip, source.bus))?;
-                    same_stages(before.sources[o].delay, source.delay).then_some((o, n))
+                    same_stages(before.sources[o].capacity(), source.capacity()).then_some((o, n))
                 })
                 .collect(),
             racks: (new.racks.iter().enumerate())
@@ -290,7 +290,7 @@ impl Plan {
                 let send = (show.strip(from).ok())
                     .and_then(|strip| strip.sends().iter().find(|s| s.bus == plan.bus).copied())
                     .unwrap_or_else(|| BusSend::new(plan.bus, Tap::PostFader));
-                AtomicRefCell::new(Source::new(rate, &send, plan.delay, fade))
+                AtomicRefCell::new(Source::new(rate, &send, plan, fade))
             })
             .collect();
         let scratch = (layout.channels..layout.strips.len())
@@ -456,7 +456,7 @@ impl Plan {
                 swap(&self.sources[n], &old.sources[o]);
                 self.sources[n]
                     .borrow_mut()
-                    .set_delay(self.layout.sources[n].delay);
+                    .set_plan(&self.layout.sources[n]);
             }
             for &(o, n) in &self.carry.outputs {
                 swap(&self.outputs[n], &old.outputs[o]);
@@ -489,9 +489,10 @@ impl Plan {
     /// slot out of range or a value of the wrong kind is ignored. No
     /// allocation.
     ///
-    /// Source side, polarity, send tap, bypass and solo change at the next
-    /// frame; send on/off, levels, pan and FX parameters are smoothed by their
-    /// primitive or kernel. A new solo clears its cue delay.
+    /// Source side, polarity, send tap, follow pan, bypass and solo change
+    /// at the next frame; send on/off, levels, pan and FX parameters are
+    /// smoothed by their primitive or kernel. A send tap with other
+    /// compensation crossfades its delay. A new solo clears its cue delay.
     pub(crate) fn apply(&self, slot: ParamSlot, value: ParamValue) {
         let Some(&target) = (usize::try_from(slot.0).ok()).and_then(|i| self.layout.targets.get(i))
         else {
@@ -528,6 +529,9 @@ impl Plan {
             }
             (Target::Pan(strip), ParamValue::Number(pan)) => {
                 (self.strips[strip].state.borrow_mut().pan).set_position(pan / 100.0);
+            }
+            (Target::FollowPan(strip), ParamValue::Switch(follow)) => {
+                self.strips[strip].state.borrow_mut().follow_pan = follow;
             }
             (Target::SendLevel(source), ParamValue::Number(db)) => {
                 self.sources[source].borrow_mut().send.gain.set_gain_db(db);
@@ -632,11 +636,7 @@ impl Plan {
                 delay.process(channel);
             }
         }
-        if let Some(pre_insert) = &mut taps.pre_insert {
-            for (destination, source) in pre_insert.iter_mut().zip(&taps.pre) {
-                destination.copy_from_slice(source);
-            }
-        }
+        taps.keep_pre_insert();
         self.finish(index, taps, state, analysing);
     }
 
@@ -653,9 +653,10 @@ impl Plan {
             .zip(&self.layout.sources[range])
         {
             let from = self.strips[plan.from].taps.borrow();
-            source.borrow_mut().mix(&from, &mut scratch, &mut taps.pre);
+            (source.borrow_mut()).mix(&from, state.follow_pan, &mut scratch, &mut taps.pre);
         }
         self.tap(index, MeterTap::Input, &taps.pre, analysing);
+        taps.keep_pre_insert();
         self.finish(index, &mut taps, &mut state, analysing);
     }
 

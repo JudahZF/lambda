@@ -334,15 +334,26 @@ A strip (channel or bus) is mono or stereo. A stereo input patch reads two
 consecutive I/O inputs; a stereo output patch writes two consecutive I/O
 outputs.
 
-Each strip has three taps:
+Each strip has these taps:
 
 | Tap | Position | Width |
 | --- | --- | --- |
+| Pre-insert | Before the inserts: after trim, polarity and alignment of a channel; after the sum of a bus | Strip width |
 | Pre-fader (PFL) | After the inserts, before mute | Strip width |
 | Post-fader | After mute and fader, before pan | Strip width |
 | Panned (AFL) | After mono pan or stereo balance | Always stereo |
 
-A send reads its tap. A tap before the mute (pre-fader) then passes the
+Each bus has a **pre-fader point**, for every pre-fader send to it: after
+the inserts (the default) or before the inserts. A pre-fader send to a bus
+with the point before the inserts reads the sending strip's pre-insert tap;
+otherwise it reads the pre-fader tap. Each stereo bus has a **follow pan**
+switch, for every post-fader send to it: on (the default), the send reads
+the panned tap; off, it reads the post-fader tap before pan and the rule of
+a pre-fader tap applies (only the send's own pan or balance). A mono bus
+keeps follow pan on; it reads the tap before pan anyway. A change of the
+send tap or of follow pan takes effect on the next frame.
+
+A send reads its tap. A tap before the mute (pre-insert or pre-fader) then passes the
 sending strip's mute gain: the same 5 ms ramp value `M[n]` that the strip's
 post-fader signal uses on that frame, stereo-linked, `y = F(x*M)`. So the
 mute of a strip stops every send of the strip, pre-fader and post-fader,
@@ -356,13 +367,25 @@ destination width applies:
 | --- | --- | --- | --- |
 | Stereo bus | Pre-fader | Mono | `Send::add_mono`: send gain, then send pan with the mono pan law |
 | Stereo bus | Pre-fader | Stereo | `Send::add_stereo`: send gain, then send pan as balance |
-| Stereo bus | Post-fader | Mono or stereo | The panned tap, then `Send::add_stereo`: send gain, then send pan as balance. A mono strip's send follows the strip pan |
+| Stereo bus | Post-fader, follow pan on | Mono or stereo | The panned tap, then `Send::add_stereo`: send gain, then send pan as balance. A mono strip's send follows the strip pan |
+| Stereo bus | Post-fader, follow pan off | Mono or stereo | The post-fader tap before pan, then the pre-fader rule of its width above |
 | Mono bus | Pre-fader or post-fader | Mono | The tap before pan. `s = F(x*G)`, then `sum_into(s, 1, bus)` |
 | Mono bus | Pre-fader or post-fader | Stereo | The tap before pan. `m = round_f32(L + R)`, `s = F(m*G)`, then `sum_into(s, 0.5, bus)`: the bus receives `(L + R) / 2` |
 
 `G` is the send gain. Into a mono bus, the send pan has no effect. A bus sums
 its sources in the compiled source order: the show order of the sending
 strips, channels first, then buses.
+
+The compensation delay of a source aligns the sources of a bus. The
+arrival latency of a bus is the largest fixed FX latency up to the
+post-fader tap of any of its sources (a send may change its tap without a
+recompile). A source's delay is the arrival latency minus the latency of
+the tap that it reads. The pre-fader and post-fader taps have the strip's
+latency; the pre-insert tap has the strip's input latency (0 for a channel,
+the arrival latency of its own sources for a bus). So a pre-insert source
+gets a longer delay. A source keeps the delay of both taps; a change of
+its send tap between taps of different latency changes the delay with the
+5 ms tap crossfade of [Alignment delay](#alignment-delay).
 
 The mute does not change three readers of the pre-fader tap: PFL on the
 cue bus, the strip's pre-fader meter, and a channel direct output (at its

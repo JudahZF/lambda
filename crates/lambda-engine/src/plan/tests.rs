@@ -279,6 +279,64 @@ fn compensation_aligns_bus_sources() {
     }
 }
 
+/// A bus that takes its pre-fader sources before the inserts gets the
+/// signal before an EQ boost, and it is aligned with a post-fader source
+/// that has 32 frames of insert latency. The sending strips keep the
+/// pre-insert tap buffer that direct outputs use. A tap change to the
+/// post-fader tap crossfades to the shorter delay and stays aligned.
+#[test]
+fn a_pre_insert_point_takes_sources_before_the_inserts_aligned() {
+    let mut show = new_show();
+    let boosted = add_channel(&mut show, Width::Mono, 0);
+    let saturated = add_channel(&mut show, Width::Mono, 1);
+    let bus = add_bus(&mut show, Width::Mono, Some(0));
+    show.buses[0].pre_point = lambda_model::PreFaderPoint::BeforeInserts;
+    add_fx(&mut show, boosted, FxKind::EqBand, &[(3, 6.0)]);
+    // Mix 0%: the kernel output is the input delayed by its latency.
+    add_fx(&mut show, saturated, FxKind::ToneSaturation, &[(5, 0.0)]);
+    add_send(&mut show, boosted, bus, Tap::PreFader, 0.0, 0.0);
+    add_send(&mut show, saturated, bus, Tap::PostFader, 0.0, 0.0);
+
+    let layout = Layout::new(&show, plan_config(2, 1), crate::FxKinds::ALL);
+    // Every source keeps the buffer: a send may change its tap.
+    assert!(layout.strips[0].pre_insert && layout.strips[1].pre_insert);
+    let delays: Vec<_> = (layout.sources.iter())
+        .map(|source| (source.delay, source.pre_delay))
+        .collect();
+    assert_eq!(delays, [(32, 32), (0, 32)]);
+    assert_eq!(layout.latency(), 32);
+    let mut rig = Rig::new(Plan::build(PlanId(1), layout, &show, 1, None, None), 1);
+    let frames = usize::from(FRAMES);
+    let mut input = Planar::new(2, frames);
+    input.channel_mut(0)[3] = 0.5;
+    input.channel_mut(1)[3] = 0.25;
+    let output = rig.block(&input);
+    for (frame, sample) in output.channel(0).iter().enumerate() {
+        let expected = if frame == 35 { 0.75 } else { 0.0 };
+        assert!((sample - expected).abs() < 1e-6, "frame {frame}: {sample}");
+    }
+
+    // The post-fader tap has the EQ: its first sample differs from the
+    // pre-insert impulse, at the same aligned frame.
+    let slot = rig
+        .plan
+        .param_slot(&lambda_model::ParamRef::Send {
+            from: boosted,
+            to: bus,
+            param: lambda_model::SendParam::Tap,
+        })
+        .expect("a tap slot");
+    rig.plan
+        .apply(slot, lambda_model::ParamValue::Tap(Tap::PostFader));
+    for _ in 0..8 {
+        rig.block(&Planar::new(2, frames));
+    }
+    let output = rig.block(&input);
+    let first = output.channel(0).iter().position(|s| s.abs() > 1e-6);
+    assert_eq!(first, Some(35));
+    assert!((output.channel(0)[35] - 0.75).abs() > 1e-3, "the EQ acts");
+}
+
 /// A stereo channel into a mono bus adds (left + right) / 2. A mono channel
 /// into a stereo bus: post-fader follows the channel pan; pre-fader uses
 /// the send pan.

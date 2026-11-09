@@ -151,6 +151,22 @@ pub enum Tap {
     PostFader,
 }
 
+/// Where a bus takes its pre-fader sources on the sending strip. It holds
+/// for every pre-fader send to the bus; a post-fader send is after the
+/// fader. CDDL `pre-fader-point`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum PreFaderPoint {
+    /// After the inserts (and the delay of a bus), before the mute.
+    #[default]
+    #[n(0)]
+    AfterInserts,
+    /// Before the inserts: the pre-insert tap of the sending strip. It has
+    /// no insert latency; the compiler still aligns every source.
+    #[n(1)]
+    BeforeInserts,
+}
+
 /// The solo state of a strip. A soloed strip feeds the cue bus; solo never
 /// changes the main mix. CDDL `solo`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
@@ -327,7 +343,9 @@ impl Channel {
 ///
 /// A bus sums the sends that target it, then runs its inserts, mute, fader
 /// and pan or balance. Its own sends may feed other buses if the bus graph
-/// has no cycle.
+/// has no cycle. The bus decides where its pre-fader sources are taken
+/// ([`PreFaderPoint`]) and, if stereo, whether its post-fader sources
+/// follow the sending strip's pan.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
 pub struct Bus {
@@ -367,6 +385,16 @@ pub struct Bus {
     /// Key 11: the solo state.
     #[n(11)]
     pub solo: Solo,
+    /// Key 12: where the pre-fader sources of this bus are taken. Absent
+    /// in the document while after the inserts.
+    #[cbor(n(12), skip_if = "crate::cbor::is_default")]
+    pub pre_point: PreFaderPoint,
+    /// Key 13: true if a post-fader source arrives through the sending
+    /// strip's pan or balance; false if it arrives from before that pan,
+    /// with only the send's pan. Stereo buses only; a mono bus keeps true.
+    /// Absent in the document while true.
+    #[cbor(n(13), with = "crate::cbor::default_true", has_nil)]
+    pub follow_pan: bool,
 }
 
 impl Bus {
@@ -385,6 +413,8 @@ impl Bus {
             pan: 0.0,
             sends: Vec::new(),
             solo: Solo::Off,
+            pre_point: PreFaderPoint::AfterInserts,
+            follow_pan: true,
         }
     }
 }

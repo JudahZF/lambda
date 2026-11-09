@@ -123,9 +123,21 @@ call. They match Tunnel `docs/architecture.md` section 10.
 
   A pre-insert tap has no insert latency; the other taps have the channel's
   insert latency. The output task delays each direct output to the declared
-  latency, as it does for a bus output. Only a channel with a patched
-  pre-insert output keeps an extra tap buffer. Removing a channel removes
-  its direct outputs. The PC engine runs all three taps
+  latency, as it does for a bus output. Only a strip with a patched
+  pre-insert output, or with a send to a bus that takes its pre-fader
+  sources before the inserts, keeps an extra tap buffer. Removing a channel
+  removes its direct outputs.
+- Each bus sets its **pre-fader point** (`Bus::pre_point`,
+  `Edit::SetPreFaderPoint`): its pre-fader sources come from after the
+  inserts (the default) or from the sending strip's pre-insert tap. The
+  edit makes a new plan: it changes tap buffers and compensation. The bus
+  arrival latency stays that of its latest post-fader source, so a send may
+  change its tap without a new plan; each source keeps the delay of both
+  of its taps and crossfades between them. Each stereo bus has **follow
+  pan** (`BusParam::FollowPan`, a parameter in the Sends scene group): off,
+  its post-fader sources arrive from before the sending strip's pan, with
+  only the send's pan. `spec/dsp/base.md` ("Engine signal widths") has the
+  rules. The PC engine runs all three taps
   (`Capabilities::direct_taps`).
 - A strip's **mute stops every send** of the strip, pre-fader and
   post-fader, with the 5 ms mute ramp (`spec/dsp/base.md`, "Engine signal

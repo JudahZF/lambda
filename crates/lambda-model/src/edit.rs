@@ -19,7 +19,9 @@ use crate::param::{ParamRef, ParamSet};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
 use crate::scene::{RecallScope, Scene, StripSet};
 use crate::show::{ClockSource, CueSource, Show};
-use crate::strip::{Bus, BusProfile, BusSend, Channel, Colour, SourceSide, Strip, channel_count};
+use crate::strip::{
+    Bus, BusProfile, BusSend, Channel, Colour, PreFaderPoint, SourceSide, Strip, channel_count,
+};
 use crate::template::ChannelTemplate;
 
 /// One insert position of a strip. CDDL `insert-slot`: `[strip, index]`.
@@ -269,6 +271,17 @@ pub enum Edit {
     /// Sets the number of columns that a surface shows of a layer.
     #[n(38)]
     SetLayerSize(#[n(0)] LayerSize),
+    /// Sets where a bus takes its pre-fader sources. It changes the
+    /// buffers and the compensation of the bus's sources.
+    #[n(40)]
+    SetPreFaderPoint {
+        /// The bus.
+        #[n(0)]
+        bus: BusId,
+        /// The new point.
+        #[n(1)]
+        point: PreFaderPoint,
+    },
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -571,6 +584,11 @@ impl Show {
             }
             Edit::SetLatencyReserve { fx, frames } => {
                 self.plugin_mut(*fx)?.reserve = *frames;
+                Ok(())
+            }
+            Edit::SetPreFaderPoint { bus, point } => {
+                let index = self.bus_index(*bus)?;
+                self.buses[index].pre_point = *point;
                 Ok(())
             }
         }

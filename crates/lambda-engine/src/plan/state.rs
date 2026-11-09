@@ -10,12 +10,15 @@ use lambda_dsp::{Fx, KernelConfig, ParamId, SampleRate, Width, flush_subnormal};
 use lambda_model::{Bus, BusSend, Channel, FxInstance, Solo, SourceSide, Tap};
 
 use super::Planar;
+use super::layout::SourcePlan;
 
 /// The tap buffers of one strip. The strip's task writes them; tasks of
 /// later layers read them.
 #[derive(Debug)]
 pub(super) struct Taps {
-    /// After trim, polarity and alignment, before inserts; direct outputs only.
+    /// Before the inserts: after trim, polarity and alignment of a channel,
+    /// after the sum of a bus. Only for a direct output or a bus with the
+    /// pre-insert point.
     pub(super) pre_insert: Option<Planar>,
     /// After the inserts, before mute: the pre-fader (PFL) tap, at the strip
     /// width. The strip task processes in place here up to this tap.
@@ -43,6 +46,16 @@ impl Taps {
                 settled: Some(1.0),
                 frames: vec![0.0; if sends { frames } else { 0 }].into_boxed_slice(),
             },
+        }
+    }
+
+    /// Copies the signal before the inserts into the pre-insert tap, if
+    /// the strip keeps one.
+    pub(super) fn keep_pre_insert(&mut self) {
+        if let Some(pre_insert) = &mut self.pre_insert {
+            for (destination, source) in pre_insert.iter_mut().zip(&self.pre) {
+                destination.copy_from_slice(source);
+            }
         }
     }
 
@@ -128,6 +141,9 @@ pub(super) struct StripState {
     pub(super) mute: Mute,
     pub(super) fader: GainStage,
     pub(super) pan: Pan,
+    /// True if the post-fader sources of a stereo bus follow the sending
+    /// strip's pan. A channel and a mono bus keep true.
+    pub(super) follow_pan: bool,
 }
 
 impl StripState {
@@ -156,7 +172,9 @@ impl StripState {
     /// The state of `bus`, settled at its show values. With `fade`, the
     /// fader ramps up from off.
     pub(super) fn bus(rate: SampleRate, bus: &Bus, fade: bool) -> Self {
-        Self::base(rate, bus.mute, bus.fader_db, bus.pan, fade)
+        let mut state = Self::base(rate, bus.mute, bus.fader_db, bus.pan, fade);
+        state.follow_pan = bus.follow_pan;
+        state
     }
 
     fn base(rate: SampleRate, muted: bool, fader_db: f32, pan: f32, fade: bool) -> Self {
@@ -171,6 +189,7 @@ impl StripState {
             mute,
             fader: faded_gain(rate, fader_db, fade),
             pan: panner,
+            follow_pan: true,
         }
     }
 }
@@ -285,6 +304,10 @@ pub(super) struct Source {
     pub(super) send: Send,
     tap: Tap,
     mute: Mute,
+    /// True if a pre-fader tap is the pre-insert tap.
+    pre_insert: bool,
+    /// The compensation of a post-fader and of a pre-fader tap, in frames.
+    delays: [u32; 2],
     /// Width of the previous tapped signal, for its right-side history.
     channels: Option<usize>,
     /// One per side of the tapped signal.
@@ -292,9 +315,9 @@ pub(super) struct Source {
 }
 
 impl Source {
-    /// The state of `send`, settled at its show values, with `delay` frames
-    /// of compensation. With `fade`, the level ramps up from off.
-    pub(super) fn new(rate: SampleRate, send: &BusSend, delay: u32, fade: bool) -> Self {
+    /// The state of `send` from `plan`, settled at its show values. With
+    /// `fade`, the level ramps up from off.
+    pub(super) fn new(rate: SampleRate, send: &BusSend, plan: &SourcePlan, fade: bool) -> Self {
         let mut state = Send::new(rate);
         state.gain = faded_gain(rate, send.level_db, fade);
         state.pan.set_position(send.pan / 100.0);
@@ -302,28 +325,43 @@ impl Source {
         let mut mute = Mute::new(rate);
         mute.set_muted(!send.on);
         mute.reset();
-        Self {
+        let mut source = Self {
             send: state,
             tap: send.tap,
             mute,
+            pre_insert: plan.pre_insert,
+            delays: [plan.delay, plan.pre_delay],
             channels: None,
             delay: [
-                Compensation::new(rate, delay),
-                Compensation::new(rate, delay),
+                Compensation::new(rate, plan.capacity()),
+                Compensation::new(rate, plan.capacity()),
             ],
-        }
+        };
+        source.select_delay();
+        source.delay.iter_mut().for_each(Compensation::reset);
+        source
     }
 
-    /// Sets the compensation delay. A change crossfades.
-    pub(super) fn set_delay(&mut self, frames: u32) {
+    /// Takes the tap point and compensation of `plan`, for a carried
+    /// source. A change of delay crossfades.
+    pub(super) fn set_plan(&mut self, plan: &SourcePlan) {
+        self.pre_insert = plan.pre_insert;
+        self.delays = [plan.delay, plan.pre_delay];
+        self.select_delay();
+    }
+
+    /// Sets the tap without clearing the common delay history. If the two
+    /// taps have different compensation, the delay crossfades.
+    pub(super) fn set_tap(&mut self, tap: Tap) {
+        self.tap = tap;
+        self.select_delay();
+    }
+
+    fn select_delay(&mut self) {
+        let frames = self.delays[usize::from(self.tap == Tap::PreFader)];
         for delay in &mut self.delay {
             delay.set(frames);
         }
-    }
-
-    /// Sets the tap without clearing the common delay history.
-    pub(super) fn set_tap(&mut self, tap: Tap) {
-        self.tap = tap;
     }
 
     /// Turns the send on or off with a 5 ms mute ramp.
@@ -332,20 +370,31 @@ impl Source {
     }
 
     /// Adds the source to `bus` (the bus width), through `scratch` (two
-    /// channels). Off sends add nothing. A pre-fader tap takes the strip's
-    /// mute gain before the compensation delay.
+    /// channels). Off sends add nothing. A pre-fader tap (after or before
+    /// the inserts) takes the strip's mute gain before the compensation
+    /// delay.
     ///
     /// - Into a stereo bus: the pre-fader tap with the send pan (mono) or
-    ///   balance (stereo); or the post-fader tap after the strip's pan, with
-    ///   the send pan as balance.
+    ///   balance (stereo); or, with `follow_pan`, the post-fader tap after
+    ///   the strip's pan, with the send pan as balance; or, without it, the
+    ///   post-fader tap before pan, as a pre-fader tap.
     /// - Into a mono bus: the tap before pan. A stereo source adds
     ///   `(left + right) / 2`; the send pan has no effect.
-    pub(super) fn mix(&mut self, from: &Taps, scratch: &mut Planar, bus: &mut Planar) {
+    pub(super) fn mix(
+        &mut self,
+        from: &Taps,
+        follow_pan: bool,
+        scratch: &mut Planar,
+        bus: &mut Planar,
+    ) {
         let stereo_bus = bus.channels() == 2;
         let signal = match (self.tap, stereo_bus) {
-            (Tap::PreFader, _) => &from.pre,
-            (Tap::PostFader, true) => &from.panned,
-            (Tap::PostFader, false) => &from.post,
+            (Tap::PreFader, _) => match &from.pre_insert {
+                Some(pre_insert) if self.pre_insert => pre_insert,
+                _ => &from.pre,
+            },
+            (Tap::PostFader, true) if follow_pan => &from.panned,
+            (Tap::PostFader, _) => &from.post,
         };
         let channels = signal.channels();
         if self.channels.is_some_and(|previous| previous != channels) {
@@ -576,6 +625,17 @@ mod tests {
     use super::*;
     use lambda_model::BusId;
 
+    /// A source with `delay` frames of compensation for either tap.
+    fn plan(delay: u32) -> SourcePlan {
+        SourcePlan {
+            from: 0,
+            bus: BusId::generate(),
+            delay,
+            pre_delay: delay,
+            pre_insert: false,
+        }
+    }
+
     /// A tap change retains the common delay; on/off follows the 5 ms mute ramp.
     #[test]
     fn send_switches_keep_delay_history_and_ramp_on_off() {
@@ -583,7 +643,7 @@ mod tests {
         let mut send = Source::new(
             rate,
             &BusSend::new(BusId::generate(), Tap::PreFader),
-            32,
+            &plan(32),
             false,
         );
         let mut taps = Taps::new(Width::Mono, 64, false, true);
@@ -591,11 +651,11 @@ mod tests {
         taps.post.fill(1.0);
         let mut scratch = Planar::new(2, 64);
         let mut bus = Planar::new(1, 64);
-        send.mix(&taps, &mut scratch, &mut bus);
+        send.mix(&taps, true, &mut scratch, &mut bus);
         assert_eq!(bus.channel(0)[0].to_bits(), 0.0_f32.to_bits());
         send.set_tap(Tap::PostFader);
         bus.fill(0.0);
-        send.mix(&taps, &mut scratch, &mut bus);
+        send.mix(&taps, true, &mut scratch, &mut bus);
         assert!(
             bus.channel(0)
                 .iter()
@@ -605,7 +665,7 @@ mod tests {
         let mut fade = Vec::new();
         for _ in 0..4 {
             bus.fill(0.0);
-            send.mix(&taps, &mut scratch, &mut bus);
+            send.mix(&taps, true, &mut scratch, &mut bus);
             fade.extend_from_slice(bus.channel(0));
         }
         assert!(fade[0] > 0.99 && fade[0] < 1.0);
@@ -614,7 +674,7 @@ mod tests {
         // Inputs remain in the delay while off. Turning on must not add 32 frames of silence.
         send.set_on(true);
         bus.fill(0.0);
-        send.mix(&taps, &mut scratch, &mut bus);
+        send.mix(&taps, true, &mut scratch, &mut bus);
         assert!(bus.channel(0)[0] > 0.0 && bus.channel(0)[0] < 0.01);
         assert!(bus.channel(0).windows(2).all(|pair| pair[0] < pair[1]));
     }
@@ -626,7 +686,7 @@ mod tests {
         let mut send = Source::new(
             rate,
             &BusSend::new(BusId::generate(), Tap::PreFader),
-            32,
+            &plan(32),
             false,
         );
         let mut taps = Taps::new(Width::Mono, 64, false, true);
@@ -634,10 +694,10 @@ mod tests {
         taps.panned.fill(1.0);
         let mut scratch = Planar::new(2, 64);
         let mut bus = Planar::new(2, 64);
-        send.mix(&taps, &mut scratch, &mut bus);
+        send.mix(&taps, true, &mut scratch, &mut bus);
         send.set_tap(Tap::PostFader);
         bus.fill(0.0);
-        send.mix(&taps, &mut scratch, &mut bus);
+        send.mix(&taps, true, &mut scratch, &mut bus);
         assert_eq!(bus.channel(0)[0].to_bits(), 1.0_f32.to_bits());
         assert_eq!(bus.channel(1)[0].to_bits(), 0.0_f32.to_bits());
         assert_eq!(bus.channel(1)[32].to_bits(), 1.0_f32.to_bits());

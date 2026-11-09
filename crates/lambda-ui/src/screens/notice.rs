@@ -132,6 +132,7 @@ fn param_name(show: Option<&Show>, target: ParamRef) -> String {
                 BusParam::Mute => "mute",
                 BusParam::Fader => "fader",
                 BusParam::Pan => "pan",
+                BusParam::FollowPan => "follow pan",
             };
             format!("{} {what}", name(ObjectRef::Bus(id)))
         }

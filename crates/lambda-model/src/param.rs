@@ -81,6 +81,10 @@ pub enum BusParam {
     /// Pan or balance.
     #[n(2)]
     Pan,
+    /// True if a post-fader source arrives through the sending strip's
+    /// pan. Stereo only.
+    #[n(7)]
+    FollowPan,
 }
 
 /// A parameter of a send. CDDL `send-param`.
@@ -160,7 +164,7 @@ pub enum ParamGroup {
     /// Fader and mute.
     #[n(2)]
     FaderMute,
-    /// Send level, pan, tap and on.
+    /// Send level, pan, tap and on, and the follow pan of a stereo bus.
     #[n(3)]
     Sends,
     /// Pan or balance.
@@ -195,7 +199,7 @@ impl ParamRef {
             Self::Channel(_, ChannelParam::Mute | ChannelParam::Fader)
             | Self::Bus(_, BusParam::Mute | BusParam::Fader) => ParamGroup::FaderMute,
             Self::Channel(_, ChannelParam::Pan) | Self::Bus(_, BusParam::Pan) => ParamGroup::Pan,
-            Self::Send { .. } => ParamGroup::Sends,
+            Self::Send { .. } | Self::Bus(_, BusParam::FollowPan) => ParamGroup::Sends,
             Self::Fx(..) | Self::FxBypass(_) | Self::Plugin(..) => ParamGroup::Inserts,
             Self::Solo(_) | Self::CueLevel => return None,
         })
@@ -406,6 +410,10 @@ impl Show {
                     BusParam::Mute => (Switch(bus.mute), ValueSpec::Switch),
                     BusParam::Fader => (Number(bus.fader_db), ValueSpec::number(range::FADER_DB)),
                     BusParam::Pan => (Number(bus.pan), ValueSpec::number(range::PAN)),
+                    BusParam::FollowPan if bus.width == Width::Stereo => {
+                        (Switch(bus.follow_pan), ValueSpec::Switch)
+                    }
+                    BusParam::FollowPan => return Err(no_param()),
                 }
             }
             ParamRef::Send { from, to, param } => {
@@ -507,9 +515,13 @@ impl Show {
                 ]);
                 params.extend(base.into_iter().map(|p| ParamRef::Channel(id, p)));
             }
-            StripRef::Bus(id) => params.extend(
-                [BusParam::Mute, BusParam::Fader, BusParam::Pan].map(|p| ParamRef::Bus(id, p)),
-            ),
+            StripRef::Bus(id) => {
+                let mut base = vec![BusParam::Mute, BusParam::Fader, BusParam::Pan];
+                if view.width() == Width::Stereo {
+                    base.push(BusParam::FollowPan);
+                }
+                params.extend(base.into_iter().map(|p| ParamRef::Bus(id, p)));
+            }
         }
         for send in view.sends() {
             params.extend(
@@ -594,6 +606,7 @@ impl Show {
                     BusParam::Mute => Slot::Switch(&mut bus.mute),
                     BusParam::Fader => Slot::Number(&mut bus.fader_db),
                     BusParam::Pan => Slot::Number(&mut bus.pan),
+                    BusParam::FollowPan => Slot::Switch(&mut bus.follow_pan),
                 }
             }
             ParamRef::Send { from, to, param } => {

@@ -116,3 +116,32 @@ fn a_mute_silences_a_pre_fader_send_but_not_its_pfl() {
         assert!(side[1024..].iter().all(|s| *s == 0.5), "PFL still plays");
     }
 }
+
+/// Follow pan off: a hard-left mono channel arrives centred on a stereo bus
+/// through a centred post-fader send, with the mono pan law. On (the
+/// default), it arrives through its own pan, left only.
+#[test]
+fn follow_pan_off_takes_the_post_fader_signal_before_the_pan() {
+    let mut show = new_show();
+    add_channel(&mut show, Width::Mono, 0);
+    let bus = add_bus(&mut show, Width::Stereo, 0);
+    show.channels[0].pan = -100.0;
+    show.channels[0]
+        .sends
+        .push(BusSend::new(bus, Tap::PostFader));
+    let input = constant(1, 512, 0.5);
+    let block = usize::from(BLOCK);
+    let follow = offline(&show, 1, 2, 1).render(&input);
+    assert!(follow.channel(0)[block..].iter().all(|s| *s == 0.5));
+    assert!(follow.channel(1).iter().all(|s| *s == 0.0));
+    show.buses[0].follow_pan = false;
+    let centre = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+    let own = offline(&show, 1, 2, 1).render(&input);
+    for side in [own.channel(0), own.channel(1)] {
+        assert!(
+            side[block..].iter().all(|s| *s == centre),
+            "{}",
+            side[block]
+        );
+    }
+}

@@ -7,7 +7,7 @@ use std::time::Duration;
 use lambda_dsp::{FxKind, ParamId, Width};
 use lambda_model::{
     BusId, BusParam, ChannelParam, CueSource, DirectTap, FxId, OutputSource, ParamRef, ParamValue,
-    PluginPlatform, SendParam, Show, SourceSide, StripRef,
+    PluginPlatform, PreFaderPoint, SendParam, Show, SourceSide, StripRef,
 };
 
 use crate::cost::{Op, OpCount, TaskCost};
@@ -66,10 +66,14 @@ pub(super) struct StripPlan {
     pub(super) inputs: [Option<usize>; 2],
     /// The latency from the I/O input to the taps of the strip, in frames.
     pub(super) latency: u32,
+    /// The latency from the I/O input to the pre-insert tap, in frames: 0
+    /// for a channel, the arrival latency of its sources for a bus.
+    pub(super) input_latency: u32,
     /// The compensation delay of the strip's path into the cue bus (solo,
     /// or idle source), in frames. Zero when no output plays the cue bus.
     pub(super) cue_delay: u32,
-    /// Keep the pre-insert signal only when an output needs it.
+    /// Keep the pre-insert signal only when a direct output or a bus with
+    /// the pre-insert point needs it.
     pub(super) pre_insert: bool,
     /// True if the strip has a send: it keeps the mute gain of each frame.
     pub(super) sends: bool,
@@ -128,6 +132,19 @@ pub(super) struct SourcePlan {
     /// The compensation delay, in frames, so that all sources of the bus
     /// arrive aligned.
     pub(super) delay: u32,
+    /// The compensation delay of a pre-fader tap, in frames. It is longer
+    /// than `delay` when the bus takes pre-fader sources before the
+    /// inserts: that tap has no insert latency.
+    pub(super) pre_delay: u32,
+    /// True if a pre-fader tap is the pre-insert tap.
+    pub(super) pre_insert: bool,
+}
+
+impl SourcePlan {
+    /// The frames that the source's delay must hold.
+    pub(super) fn capacity(&self) -> u32 {
+        self.delay.max(self.pre_delay)
+    }
 }
 
 /// One output patch entry, clipped to the I/O outputs.
@@ -157,11 +174,11 @@ pub(super) enum OutputSignal {
 impl OutputSignal {
     fn latency(self, strips: &[StripPlan]) -> u32 {
         match self {
-            Self::Cue
-            | Self::Direct {
+            Self::Cue => 0,
+            Self::Direct {
+                channel,
                 tap: DirectTap::PreInsert,
-                ..
-            } => 0,
+            } => strips[channel].input_latency,
             Self::Bus(strip) | Self::Direct { channel: strip, .. } => strips[strip].latency,
         }
     }
@@ -192,6 +209,7 @@ pub(super) enum Target {
     Mute(usize),
     Fader(usize),
     Pan(usize),
+    FollowPan(usize),
     SendLevel(usize),
     SendPan(usize),
     SendTap(usize),
@@ -243,16 +261,28 @@ impl Layout {
             visit(bus, &feeds, channels, &mut strips, &mut depth, &mut arrival);
         }
 
+        // The arrival latency of a bus is that of its latest post-fader
+        // tap: a send may change its tap without a new plan. A pre-insert
+        // tap has the strip's input latency, so it gets a longer delay.
         let mut sources = Vec::new();
         let mut source_index = HashMap::new();
         for (bus, plan) in show.buses.iter().zip(channels..) {
             let start = sources.len();
+            let pre_insert = bus.pre_point == PreFaderPoint::BeforeInserts;
             for &from in &feeds[plan] {
                 source_index.insert((strips[from].strip, bus.id), sources.len());
+                let pre_latency = if pre_insert {
+                    strips[from].pre_insert = true;
+                    strips[from].input_latency
+                } else {
+                    strips[from].latency
+                };
                 sources.push(SourcePlan {
                     from,
                     bus: bus.id,
                     delay: arrival[plan] - strips[from].latency,
+                    pre_delay: arrival[plan] - pre_latency,
+                    pre_insert,
                 });
             }
             strips[plan].sources = start..sources.len();
@@ -404,6 +434,7 @@ fn strip_plans(
             sources: 0..0,
             inputs: [None; 2],
             latency,
+            input_latency: 0,
             cue_delay: 0,
             pre_insert: false,
             sends: !view.sends().is_empty(),
@@ -449,6 +480,7 @@ fn visit(
     depth[bus] = level;
     arrival[bus] = latest;
     strips[bus].latency += latest;
+    strips[bus].input_latency = latest;
 }
 
 /// Sets the patched inputs of each channel and returns the output patch.
@@ -601,6 +633,7 @@ fn slot_table(
                     BusParam::Mute => Target::Mute(i),
                     BusParam::Fader => Target::Fader(i),
                     BusParam::Pan => Target::Pan(i),
+                    BusParam::FollowPan => Target::FollowPan(i),
                 }
             }
             ParamRef::Send { from, to, param } => {

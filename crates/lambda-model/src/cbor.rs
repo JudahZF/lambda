@@ -134,6 +134,52 @@ pub mod floats {
     }
 }
 
+/// True if `value` is its type's default. Use it with `skip_if`: a key that
+/// holds its default is left out, so a document written before the key
+/// existed loads unchanged.
+pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+/// Codec for a `bool` key whose default is true. Use it with `has_nil`: the
+/// key is left out while true, and a missing key decodes as true.
+pub mod default_true {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+
+    /// Encodes `value`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &bool,
+        e: &mut Encoder<W>,
+        _: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        e.bool(*value)?.ok()
+    }
+
+    /// Decodes a value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<bool, DecodeError> {
+        d.bool()
+    }
+
+    /// The value of a missing key.
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<bool> {
+        Some(true)
+    }
+
+    /// True if the key is left out.
+    pub const fn is_nil(value: &bool) -> bool {
+        *value
+    }
+}
+
 /// Codec for [`lambda_dsp::SampleRate`]: the rate in hertz, 48 000 or
 /// 96 000. CDDL `rate`.
 pub mod rate {
