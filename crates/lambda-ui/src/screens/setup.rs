@@ -6,15 +6,17 @@
 //! domain of the AES67 clock, restarts the engine, so it needs a
 //! confirmation. With the AES67 clock, the clock source shows the PTP
 //! state, the grandmaster and the offset from it. The show library uses show
-//! requests: list, save and load. MIDI learn binds the next MIDI message
-//! that the engine's inputs receive; the host report says if they run.
+//! requests: list, save, save as, load, rename and delete. New show makes a
+//! show from a starter in place of the running show; like Load and Delete,
+//! it needs a confirmation. MIDI learn binds the next MIDI message that the
+//! engine's inputs receive; the host report says if they run.
 
 use std::num::NonZeroU16;
 
 use egui::{Rect, Sense, Ui, Vec2};
 use lambda_model::{
     BusParam, ChannelParam, ClockSource, Edit, MidiAction, MidiMessage, MidiPattern, OscSettings,
-    ParamRef, PtpDomain, Show, ShowId, Strip, StripRef,
+    ParamRef, PtpDomain, Show, ShowId, Starter, Strip, StripRef,
 };
 use lambda_protocol::{
     BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, InputReport, RequestId, Response,
@@ -53,8 +55,46 @@ pub struct SetupView {
     pub clock: Option<ClockSource>,
     /// The name draft while the operator renames the show.
     pub show_name: Option<String>,
+    /// The name draft while the operator saves the show under a new name.
+    pub save_as: Option<String>,
+    /// The new-show form while it is open.
+    pub new_show: Option<NewShow>,
     /// The engine's show library.
     pub library: ShowLibrary,
+}
+
+/// What the new-show form asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewShow {
+    /// The name.
+    pub name: String,
+    /// The content.
+    pub starter: Starter,
+}
+
+impl Default for NewShow {
+    fn default() -> Self {
+        Self {
+            name: "New show".to_owned(),
+            starter: Starter::FrontOfHouse,
+        }
+    }
+}
+
+/// The name of a starter, and one line of what it holds.
+pub const fn starter_text(starter: Starter) -> (&'static str, &'static str) {
+    match starter {
+        Starter::Empty => ("Empty", "No strips. The Standard channel template only."),
+        Starter::MainOnly => ("Main only", "A stereo main bus on outputs 1–2."),
+        Starter::FrontOfHouse => (
+            "Front of house",
+            "Main, a channel per input (up to 16), 4 monitor mixes, reverb and delay.",
+        ),
+        Starter::Monitors => (
+            "Monitors",
+            "A channel per input (up to 16), a monitor mix per output (up to 8).",
+        ),
+    }
 }
 
 impl SetupView {
@@ -65,16 +105,18 @@ impl SetupView {
         self.learning = false;
         self.clock = None;
         self.show_name = None;
+        self.save_as = None;
+        self.new_show = None;
         self.library = ShowLibrary::default();
     }
 }
 
-/// What a show request of the library asked.
+/// What a show request of the library asked: the list, or a change after
+/// which the screen asks for the list again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asked {
     List,
-    Save,
-    Load,
+    Change,
 }
 
 /// The engine's stored shows, as the last list gave them.
@@ -87,6 +129,8 @@ pub struct ShowLibrary {
     waiting: Option<(RequestId, Asked)>,
     /// The selected stored show.
     selected: Option<ShowId>,
+    /// The name draft while the operator renames the selected stored show.
+    name: Option<String>,
 }
 
 impl ShowLibrary {
@@ -99,8 +143,12 @@ impl ShowLibrary {
     pub fn sent(&mut self, id: RequestId, request: &ShowRequest) {
         let asked = match request {
             ShowRequest::List => Asked::List,
-            ShowRequest::Save => Asked::Save,
-            ShowRequest::Load(_) => Asked::Load,
+            ShowRequest::Save
+            | ShowRequest::Load(_)
+            | ShowRequest::New { .. }
+            | ShowRequest::SaveAs { .. }
+            | ShowRequest::Delete(_)
+            | ShowRequest::Rename { .. } => Asked::Change,
             ShowRequest::Upload(_) | ShowRequest::Download { .. } => return,
         };
         self.waiting = Some((id, asked));
@@ -329,28 +377,39 @@ fn telemetry(ui: &mut Ui, cx: &Cx<'_>, caps: &Capabilities, block_ms: f64) {
     }
 }
 
-/// The running show: its name, Rename and Save to the library.
+/// The running show: its name, Rename, Save and Save as to the library,
+/// and New show.
 fn running_show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Show");
     let online = cx.online;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S8;
-        if let Some(draft) = &mut cx.view.setup.show_name {
-            let field = text_field(ui, draft, "Show name", COLUMN - 120.0);
-            let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            if action(ui, "Done", online, false).clicked() || enter {
-                let name = draft.trim().to_owned();
-                cx.view.setup.show_name = None;
-                if !name.is_empty() && name != show.name {
+    let setup = &mut cx.view.setup;
+    if let Some(draft) = &mut setup.show_name {
+        match name_draft(ui, draft, "Show name", "Done", online) {
+            Draft::Typing => {}
+            Draft::Cancel => setup.show_name = None,
+            Draft::Done(name) => {
+                setup.show_name = None;
+                if name != show.name {
                     cx.transact(vec![Edit::RenameShow(name)]);
                 }
-            } else if action(ui, "Cancel", true, false).clicked() {
-                cx.view.setup.show_name = None;
             }
-        } else {
-            cell(ui, &show.name, COLUMN - 136.0, Role::Title, Token::Text);
+        }
+    } else if let Some(draft) = &mut setup.save_as {
+        match name_draft(ui, draft, "New name", "Save", online) {
+            Draft::Typing => {}
+            Draft::Cancel => setup.save_as = None,
+            Draft::Done(name) => {
+                setup.save_as = None;
+                cx.commands
+                    .push(Command::Show(ShowRequest::SaveAs { name }));
+            }
+        }
+    } else {
+        cell(ui, &show.name, COLUMN, Role::Title, Token::Text);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
             if action(ui, "Rename", online, false).clicked() {
-                cx.view.setup.show_name = Some(show.name.clone());
+                setup.show_name = Some(show.name.clone());
             }
             if action(ui, "Save", online, false)
                 .on_hover_text("Store the running show in the engine's show library")
@@ -358,18 +417,121 @@ fn running_show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             {
                 cx.commands.push(Command::Show(ShowRequest::Save));
             }
-        }
-    });
+            if action(ui, "Save as…", online, false)
+                .on_hover_text("Store the running show as a new show, under a new name")
+                .clicked()
+            {
+                setup.save_as = Some(format!("{} copy", show.name));
+            }
+            if action(ui, "New show…", online, setup.new_show.is_some()).clicked() {
+                setup.new_show = match setup.new_show {
+                    Some(_) => None,
+                    None => Some(NewShow::default()),
+                };
+            }
+        });
+    }
     ui.add_space(space::S4);
     note(
         ui,
         "The engine keeps the running show on its own. Save stores a copy in the library.",
         Token::Dim,
     );
+    new_show(ui, cx);
 }
 
-/// The show library: the stored shows, Load with a confirmation, and
-/// Refresh. Asks for the list when it has none.
+/// What the operator did with a name draft this frame.
+enum Draft {
+    /// Still typing.
+    Typing,
+    /// Cancel, or confirm with no name.
+    Cancel,
+    /// Confirm, or Enter, with this name.
+    Done(String),
+}
+
+/// A name field with `confirm` and Cancel.
+fn name_draft(ui: &mut Ui, draft: &mut String, hint: &str, confirm: &str, online: bool) -> Draft {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        let field = text_field(ui, draft, hint, COLUMN - 120.0);
+        let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if action(ui, confirm, online, false).clicked() || (enter && online) {
+            let name = draft.trim().to_owned();
+            if name.is_empty() {
+                Draft::Cancel
+            } else {
+                Draft::Done(name)
+            }
+        } else if action(ui, "Cancel", true, false).clicked() {
+            Draft::Cancel
+        } else {
+            Draft::Typing
+        }
+    })
+    .inner
+}
+
+/// The new-show form: the name, the starters, and Create, which replaces
+/// the running show after a confirmation.
+fn new_show(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let online = cx.online;
+    let Some(form) = &mut cx.view.setup.new_show else {
+        return;
+    };
+    ui.add_space(space::S8);
+    text(ui, "New show", Role::Label, Token::Dim);
+    text_field(ui, &mut form.name, "Show name", COLUMN);
+    ui.add_space(space::S4);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for starter in Starter::ALL {
+        let (name, line) = starter_text(starter);
+        if list_row(ui, name, "", form.starter == starter, true).clicked() {
+            form.starter = starter;
+        }
+        text(ui, line, Role::Label, Token::Dim);
+    }
+    ui.spacing_mut().item_spacing.y = space::S4;
+    ui.add_space(space::S8);
+    let name = form.name.trim().to_owned();
+    let starter = form.starter;
+    let armed = &mut cx.view.armed;
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        let enabled = online && !name.is_empty();
+        if two_step(
+            ui,
+            armed,
+            Armed::NewShow,
+            "Create",
+            "Confirm new show",
+            enabled,
+        ) {
+            cx.commands
+                .push(Command::Show(ShowRequest::New { name, starter }));
+            close = true;
+        }
+        if action(ui, "Cancel", true, false).clicked() {
+            close = true;
+        }
+    });
+    if close {
+        cx.view.setup.new_show = None;
+        cx.view.armed = None;
+    } else if cx.view.armed == Some(Armed::NewShow) {
+        note(
+            ui,
+            "A new show replaces the running show, with its scenes and patch. \
+             Save first to keep it. Esc cancels.",
+            Token::Warn,
+        );
+    }
+}
+
+/// The show library: the stored shows; Load and Delete with a
+/// confirmation, Rename and Refresh for the selected show. Asks for the
+/// list when it has none.
 fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Show library");
     let online = cx.online;
@@ -403,6 +565,21 @@ fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         .filter(|id| entries.iter().any(|entry| entry.id == *id));
     ui.add_space(space::S8);
     ui.spacing_mut().item_spacing.y = space::S4;
+    if let (Some(id), Some(draft)) = (selected, &mut library.name) {
+        match name_draft(ui, draft, "Show name", "Done", online) {
+            Draft::Typing => {}
+            Draft::Cancel => library.name = None,
+            Draft::Done(name) => {
+                library.name = None;
+                cx.commands
+                    .push(Command::Show(ShowRequest::Rename { show: id, name }));
+            }
+        }
+        return;
+    }
+    let selected_name = selected
+        .and_then(|id| entries.iter().find(|entry| entry.id == id))
+        .map(|entry| entry.name.clone());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         if let Some(id) = selected {
@@ -410,18 +587,42 @@ fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             if two_step(ui, &mut cx.view.armed, load, "Load", "Confirm load", online) {
                 cx.commands.push(Command::Show(ShowRequest::Load(id)));
             }
+            if action(ui, "Rename", online, false).clicked() {
+                cx.view.setup.library.name = selected_name;
+            }
+            let delete = Armed::DeleteShow(id);
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                delete,
+                "Delete",
+                "Confirm delete",
+                online,
+            ) {
+                cx.commands.push(Command::Show(ShowRequest::Delete(id)));
+            }
         } else {
             action(ui, "Load", false, false);
+            action(ui, "Rename", false, false);
+            action(ui, "Delete", false, false);
         }
         if action(ui, "Refresh", online, false).clicked() {
             cx.view.setup.library.entries = None;
         }
     });
-    if selected.is_some_and(|id| cx.view.armed == Some(Armed::LoadShow(id))) {
+    let armed =
+        |this: fn(ShowId) -> Armed| selected.is_some_and(|id| cx.view.armed == Some(this(id)));
+    if armed(Armed::LoadShow) {
         note(
             ui,
             "Load replaces the running show, with its scenes and patch. \
              Save first to keep it. Esc cancels.",
+            Token::Warn,
+        );
+    } else if armed(Armed::DeleteShow) {
+        note(
+            ui,
+            "Delete removes the stored show. The running show stays. Esc cancels.",
             Token::Warn,
         );
     }

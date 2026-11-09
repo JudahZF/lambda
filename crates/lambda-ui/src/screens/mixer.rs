@@ -1,5 +1,7 @@
 //! The mixer: one layer of strips, chosen on the layer rail at the left,
-//! and the main section (main buses and the cue bus) at the right.
+//! and the main section (Add bus, the main buses and the cue bus) at the
+//! right. When no main bus exists, or no bus feeds an output, a state over
+//! the strips says so and offers the one action that fixes it.
 //!
 //! As on a console, the operator makes layers and puts any strip on any of
 //! their columns. The show keeps them ([`lambda_model::Layers`]). A
@@ -15,16 +17,17 @@
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    Bus, BusPreset, CueSource, LayerId, LayerSize, MAX_LAYERS, ParamRef, ParamSet, ParamValue,
-    Show, Solo, Strip, StripRef,
+    Bus, BusPreset, CueSource, LayerId, LayerSize, MAX_LAYERS, OutputSource, ParamRef, ParamSet,
+    ParamValue, Show, Solo, Strip, StripRef,
 };
 use lambda_protocol::Request;
 
-use crate::app::{Command, Cx, Overlay, View};
+use crate::app::{Command, Cx, Overlay, Screen, View};
 use crate::edits::{NewBus, NewChannels, new_layer};
 use crate::screens::strip::{STRIP_WIDTH, StripView, column, fader};
 use crate::theme::widgets::{
-    ChipTone, card, chip_at, chip_width, dashed_rect, paint_text, picker, toggle_at,
+    ChipTone, card, chip_at, chip_width, dashed_rect, galley, paint_state, paint_text, picker,
+    toggle_at,
 };
 use crate::theme::{CHIP, HAIRLINE, LINE, ROW, Role, Token, radius, space};
 
@@ -260,6 +263,8 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         Token::Hairline.hairline(),
     );
     rail(ui, cx, show, rail_rect);
+    let strips_rect = no_sound(ui, cx, show, strips_rect);
+    let main_rect = add_bus_row(ui, cx, show, main_rect);
     let size = show.layers.size;
     let slots = current(show, cx.view)
         .map(|layer| layer_slots(show, &layer))
@@ -274,7 +279,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                     column(&mut child, cx, show, view, rect.width());
                 }
             }
-            Slot::Add(group) => add_column(ui, cx, rect, group),
+            Slot::Add(group) => add_column(ui, cx, show, rect, group),
             Slot::Empty => empty_column(ui, cx, rect, index),
         }
     }
@@ -291,6 +296,124 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         }
     }
     cue_column(&mut main, cx, show);
+}
+
+/// Why the show plays nothing at an output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoSound {
+    /// The show has no main bus.
+    NoMain,
+    /// No bus feeds an output.
+    NoOutput,
+}
+
+impl NoSound {
+    /// The reason of `show`, if it has one.
+    pub fn of(show: &Show) -> Option<Self> {
+        if !show.buses.iter().any(|bus| bus.preset == BusPreset::Main) {
+            Some(Self::NoMain)
+        } else if !show
+            .patch
+            .outputs
+            .iter()
+            .any(|patch| matches!(patch.source, OutputSource::Bus(_)))
+        {
+            Some(Self::NoOutput)
+        } else {
+            None
+        }
+    }
+}
+
+/// The empty state over the strips in `strips`: the state, what it means,
+/// and the one action that fixes it. Returns the rectangle left for the
+/// strips.
+fn no_sound(ui: &Ui, cx: &mut Cx<'_>, show: &Show, strips: Rect) -> Rect {
+    let Some(reason) = NoSound::of(show) else {
+        return strips;
+    };
+    let (word, line, fix) = match reason {
+        NoSound::NoMain => (
+            "No main bus",
+            "The channels have no main mix to go to.",
+            "Add main bus…",
+        ),
+        NoSound::NoOutput => ("No output", "No bus is patched to an output.", "Open Patch"),
+    };
+    let row = Rect::from_min_size(strips.min, Vec2::new(strips.width(), ROW));
+    let y = row.center().y;
+    let state = paint_state(
+        ui,
+        row.left(),
+        y,
+        Token::Warn,
+        word,
+        Token::Text,
+        row.width(),
+    );
+    let text = paint_text(
+        ui,
+        Pos2::new(state.right() + space::S12, y),
+        Align2::LEFT_CENTER,
+        line,
+        Role::Body,
+        Token::Dim,
+        row.width() / 2.0,
+    );
+    let width = galley(ui, fix, Role::Body, Token::Text, f32::INFINITY)
+        .size()
+        .x
+        + space::S8 * 2.0;
+    let button = Rect::from_min_size(
+        Pos2::new(text.right() + space::S12, row.top()),
+        Vec2::new(width, ROW),
+    );
+    let response = toggle_at(
+        ui,
+        button,
+        Id::new("no-sound-fix"),
+        fix,
+        cx.online,
+        false,
+        Token::Text,
+    );
+    if response.clicked() {
+        match reason {
+            NoSound::NoMain => {
+                cx.view.overlay = Some((
+                    Overlay::AddBus(NewBus::for_show(show)),
+                    button.left_bottom() + Vec2::new(0.0, space::S6),
+                ));
+            }
+            NoSound::NoOutput => cx.view.screen = Screen::Patch,
+        }
+    }
+    Rect::from_min_max(
+        Pos2::new(strips.left(), row.bottom() + space::S8),
+        strips.max,
+    )
+}
+
+/// The "+ Add bus" row at the top of the main section in `main`. Returns
+/// the rectangle left for the main buses and the cue column.
+fn add_bus_row(ui: &Ui, cx: &mut Cx<'_>, show: &Show, main: Rect) -> Rect {
+    let row = Rect::from_min_size(main.min, Vec2::new(main.width(), ROW));
+    let response = toggle_at(
+        ui,
+        row,
+        Id::new("main-add-bus"),
+        "+ Add bus",
+        cx.online,
+        false,
+        Token::Text,
+    );
+    if response.clicked() {
+        cx.view.overlay = Some((
+            Overlay::AddBus(NewBus::for_show(show)),
+            row.left_bottom() + Vec2::new(0.0, space::S6),
+        ));
+    }
+    Rect::from_min_max(Pos2::new(main.left(), row.bottom() + space::S6), main.max)
 }
 
 /// What a strip column shows of `strip`.
@@ -532,10 +655,13 @@ fn layer_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
 
 /// A dashed column in `rect` that opens the form of `kind`: `+`, then
 /// "Add" over "channels" or "bus".
-fn add_column(ui: &Ui, cx: &mut Cx<'_>, rect: Rect, kind: StripGroup) {
+fn add_column(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, kind: StripGroup) {
     let (what, form) = match kind {
-        StripGroup::Channels => ("channels", Overlay::AddChannels(NewChannels::default())),
-        StripGroup::Buses => ("bus", Overlay::AddBus(NewBus::default())),
+        StripGroup::Channels => (
+            "channels",
+            Overlay::AddChannels(NewChannels::for_show(show)),
+        ),
+        StripGroup::Buses => ("bus", Overlay::AddBus(NewBus::for_show(show))),
     };
     let sense = if cx.online {
         Sense::click()

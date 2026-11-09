@@ -249,9 +249,23 @@ fn channels_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewChannels) 
     if !has_main {
         form.send_to_main = false;
     }
+    let inputs = active_backend(show, cx.mirror.capabilities()).map_or(0, |backend| backend.inputs);
+    if toggle(
+        ui,
+        "Patch inputs",
+        true,
+        form.patch_inputs,
+        Token::Text,
+        None,
+    )
+    .on_hover_text("Patch each channel to the next input that no channel uses")
+    .clicked()
+    {
+        form.patch_inputs = !form.patch_inputs;
+    }
     ui.add_space(space::S8);
     // A template can fill more positions than the channel has.
-    let built = add_channels(show, form);
+    let built = add_channels(show, form, inputs);
     if let Err(error) = &built {
         note(ui, &error.to_string(), Token::Fault);
     }
@@ -287,7 +301,35 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
             }
         }
     });
-    buttons(ui, "Add", cx.online, || Some(vec![add_bus(show, *form)]))
+    if form.preset == BusPreset::Main {
+        let switch = |ui: &mut Ui, label: &str, hint: &str, on: &mut bool| {
+            if toggle(ui, label, true, *on, Token::Text, None)
+                .on_hover_text(hint)
+                .clicked()
+            {
+                *on = !*on;
+            }
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(space::S4, space::S4);
+            switch(
+                ui,
+                "Send strips to it",
+                "A send from every channel, group and FX return that sends to no main bus",
+                &mut form.feed_main,
+            );
+            switch(
+                ui,
+                "Patch outputs",
+                "Patch the bus to the first free outputs",
+                &mut form.patch_output,
+            );
+        });
+        ui.add_space(space::S8);
+    }
+    let outputs =
+        active_backend(show, cx.mirror.capabilities()).map_or(0, |backend| backend.outputs);
+    buttons(ui, "Add", cx.online, || Some(add_bus(show, *form, outputs)))
 }
 
 fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome {
@@ -457,10 +499,10 @@ fn assign_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, column: usize) -> Ou
             outcome = pick(None);
         }
         if action(ui, "Add channels…", cx.online, false).clicked() {
-            outcome = Outcome::Next(Overlay::AddChannels(NewChannels::default()));
+            outcome = Outcome::Next(Overlay::AddChannels(NewChannels::for_show(show)));
         }
         if action(ui, "Add bus…", cx.online, false).clicked() {
-            outcome = Outcome::Next(Overlay::AddBus(NewBus::default()));
+            outcome = Outcome::Next(Overlay::AddBus(NewBus::for_show(show)));
         }
     });
     cancel(ui, outcome)

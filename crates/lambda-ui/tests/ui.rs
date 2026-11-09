@@ -7,11 +7,11 @@ use std::num::NonZeroU8;
 
 use egui::{Event, Pos2, RawInput, Rect, Shape, Vec2};
 use lambda_model::{
-    Aes67Receive, Aes67Send, Change, Channel, ChannelId, ChannelParam, ClockSource, CueSource,
-    DirectTap, Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, Layer, LayerId,
-    MidiAction, MidiChannel, MidiMessage, MidiPattern, ObjectRef, OutputPatch, OutputSource,
-    PacketTime, ParamGroup, ParamRef, ParamSet, ParamValue, PtpDomain, SendParam, Show, SourceSide,
-    StreamId, StripRef, U7, Width,
+    Aes67Receive, Aes67Send, BusPreset, Change, Channel, ChannelId, ChannelParam, ClockSource,
+    CueSource, DirectTap, Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, Layer,
+    LayerId, MidiAction, MidiChannel, MidiMessage, MidiPattern, ObjectRef, OutputPatch,
+    OutputSource, PacketTime, ParamGroup, ParamRef, ParamSet, ParamValue, PtpDomain, SendParam,
+    Show, SourceSide, StreamId, StripRef, U7, Width,
 };
 use lambda_protocol::{
     Aes67Telemetry, ClockReport, DspTime, EngineMessage, HostFault, HostReport, InputReport, Limit,
@@ -1037,7 +1037,8 @@ fn the_cue_column_sets_the_idle_source() {
 }
 
 /// The Setup screen saves the running show to the engine's library and
-/// loads a stored show after a confirmation.
+/// loads a stored show after a confirmation. Delete and New show also need
+/// a confirmation.
 #[test]
 fn the_show_library_saves_and_loads() {
     let fake = FakeLink::new(demo_show());
@@ -1058,6 +1059,24 @@ fn the_show_library_saves_and_loads() {
     assert_eq!(fake.show().name, "Late", "one click loads");
     ui.click_text("Confirm load");
     assert_eq!(fake.show().name, "Demo");
+
+    // Delete, as Load, needs a second click; the running show stays.
+    ui.click_in_row("running", "Demo");
+    ui.click_text("Delete");
+    ui.click_text("Confirm delete");
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "No stored shows."));
+    assert_eq!(fake.show().name, "Demo");
+
+    // New show replaces the running show only after the confirmation.
+    ui.click_text("New show…");
+    ui.click_text("Monitors");
+    ui.click_text("Create");
+    assert_eq!(fake.show().name, "Demo", "one click makes no show");
+    ui.click_text("Confirm new show");
+    let show = fake.show();
+    assert_eq!(show.name, "New show");
+    assert!(show.buses.iter().all(|bus| bus.preset == BusPreset::Aux));
 }
 
 /// Host notices draw as banners, and a pairing request shows its code
@@ -1544,5 +1563,142 @@ fn custom_layers_live_in_the_show() {
         rail_letters(&painted),
         ["A", "B", "C"],
         "the new layer is C"
+    );
+}
+
+/// The last committed transaction of the fake.
+fn last_edits(fake: &FakeLink) -> Vec<Edit> {
+    match fake.history().last().map(|delta| &delta.change) {
+        Some(Change::Edits(edits)) => edits.clone(),
+        other => panic!("the last change is not a transaction: {other:?}"),
+    }
+}
+
+/// An empty show says in words that it has no main bus, and its one
+/// action opens the add-bus form on a main bus.
+#[test]
+fn an_empty_show_says_it_has_no_main_bus() {
+    let empty = Show::new(
+        lambda_model::ShowId::generate(),
+        "Empty",
+        lambda_model::SampleRate::Hz48000,
+        ClockSource::Tunnel,
+    );
+    let fake = FakeLink::new(empty);
+    let mut ui = Harness::new(&fake);
+    let painted = ui.frames(4);
+    assert!(contains(&painted, "No main bus"));
+    assert!(
+        contains(&painted, "+ Add bus"),
+        "the main section offers it"
+    );
+    ui.click_text("Add main bus…");
+    match &ui.app.view_mut().overlay {
+        Some((Overlay::AddBus(form), _)) => assert_eq!(form.preset, BusPreset::Main),
+        other => panic!("the add-bus form is not open: {other:?}"),
+    }
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "Send strips to it") && contains(&painted, "Patch outputs"));
+}
+
+/// Add bus on a show with channels and no main bus: one transaction adds
+/// the main bus, a send from every channel and FX return, and the patch to
+/// outputs 1 and 2.
+#[test]
+fn a_new_main_bus_gets_the_sends_and_the_outputs_in_one_transaction() {
+    let mut show = demo_show();
+    show.apply(&[Edit::RemoveBus(MAIN)]).unwrap();
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    let before = fake.history().len();
+    ui.click_text("+ Add bus");
+    let painted = ui.frames(1);
+    assert!(
+        contains(&painted, "Send strips to it"),
+        "the form is on Main"
+    );
+    ui.click_in_row("Cancel  Esc", "Add");
+    assert_eq!(fake.history().len(), before + 1, "one transaction");
+    let edits = last_edits(&fake);
+    let show = fake.show();
+    let main = show
+        .buses
+        .iter()
+        .find(|bus| bus.preset == BusPreset::Main)
+        .expect("the main bus is there");
+    assert!(matches!(&edits[0], Edit::AddBus { bus, .. } if bus.id == main.id));
+    for strip in [
+        StripRef::Channel(KICK),
+        StripRef::Channel(VOX),
+        StripRef::Channel(KEYS),
+    ]
+    .into_iter()
+    .chain([StripRef::Bus(support::VERB)])
+    {
+        let sends = show.strip(strip).unwrap().sends();
+        assert!(
+            sends.iter().any(|send| send.bus == main.id),
+            "{strip:?} sends to main"
+        );
+    }
+    let mon = show.bus(support::MON).unwrap();
+    assert!(mon.sends.is_empty(), "an aux does not send to main");
+    assert!(show.patch.outputs.contains(&OutputPatch {
+        source: OutputSource::Bus(main.id),
+        output: IoChannel(0),
+    }));
+}
+
+/// Add channels with Patch inputs takes the next inputs that no channel
+/// uses, in order, in the same transaction as the channels.
+#[test]
+fn new_channels_patch_the_next_free_inputs() {
+    let mut show = demo_show();
+    show.apply(&[
+        Edit::PatchInput(InputPatch {
+            channel: KICK,
+            side: SourceSide::A,
+            input: IoChannel(0),
+        }),
+        // Keys is stereo: inputs 3 and 4.
+        Edit::PatchInput(InputPatch {
+            channel: KEYS,
+            side: SourceSide::A,
+            input: IoChannel(2),
+        }),
+    ])
+    .unwrap();
+    let fake = FakeLink::new(show.clone());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    let form = NewChannels {
+        count: 2,
+        ..NewChannels::for_show(&show)
+    };
+    assert!(form.patch_inputs, "on by default");
+    ui.app.view_mut().overlay = Some((Overlay::AddChannels(form), Pos2::new(400.0, 200.0)));
+    ui.frames(2);
+    ui.click_in_row("Cancel  Esc", "Add");
+    let edits = last_edits(&fake);
+    let show = fake.show();
+    let added: Vec<ChannelId> = show.channels[3..].iter().map(|ch| ch.id).collect();
+    let patched = |id: ChannelId| {
+        show.patch
+            .inputs
+            .iter()
+            .find(|patch| patch.channel == id && patch.side == SourceSide::A)
+            .map(|patch| patch.input)
+    };
+    assert_eq!(
+        added.iter().map(|id| patched(*id)).collect::<Vec<_>>(),
+        [Some(IoChannel(1)), Some(IoChannel(4))]
+    );
+    assert!(
+        edits
+            .iter()
+            .any(|edit| matches!(edit, Edit::AddChannel { .. }))
+            && edits.iter().any(|edit| matches!(edit, Edit::PatchInput(_))),
+        "the channels and their patch are one transaction"
     );
 }

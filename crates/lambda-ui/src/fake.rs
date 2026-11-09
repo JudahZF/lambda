@@ -5,7 +5,8 @@
 //! checks, transactions with a simple admission rule, parameter sets, and
 //! deltas to the subscriber. Scene requests store, update, scope and
 //! recall scenes in the show (a recall applies its values at once, with no
-//! ramp). Show requests list, save and load shows in a library in memory;
+//! ramp). Show requests list, save, load, make, save as, rename and delete
+//! shows in a library in memory; a new show has [`IO_CHANNELS`] each way;
 //! uploads and downloads fail with [`Failure::Unsupported`]. After each
 //! hello it sends its host report. Tests can send other host reports, MIDI
 //! messages (to a subscriber that asks for MIDI), and connection failures,
@@ -32,7 +33,7 @@ use std::rc::Rc;
 use lambda_model::{
     AES67_CHANNELS, BusProfile, Change, ClockSource, DirectTap, Edit, FxKind, InsertCount,
     MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiPattern, ModelError, ObjectRef, PacketTime,
-    PluginParamId, PluginPlatform, PluginRef, PtpDomain, Scene, Show,
+    PluginParamId, PluginPlatform, PluginRef, PtpDomain, Scene, Show, ShowId,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
@@ -640,6 +641,54 @@ impl FakeEngine {
                 };
                 self.show = stored.clone();
                 self.commit(Change::Show(Box::new(stored.clone())));
+                Response::Committed(self.revision)
+            }
+            ShowRequest::New { name, starter } => {
+                let mut show = Show::new(
+                    ShowId::generate(),
+                    name.clone(),
+                    self.show.rate,
+                    self.show.clock.clone(),
+                );
+                if let Err(error) = starter
+                    .edits(IO_CHANNELS, IO_CHANNELS)
+                    .and_then(|edits| show.apply(&edits))
+                {
+                    return self.invalid(error);
+                }
+                self.show = show;
+                self.commit(Change::Show(Box::new(self.show.clone())));
+                Response::Committed(self.revision)
+            }
+            ShowRequest::SaveAs { name } => {
+                self.show.id = ShowId::generate();
+                self.show.name.clone_from(name);
+                self.library.push(self.show.clone());
+                self.commit(Change::Show(Box::new(self.show.clone())));
+                Response::Committed(self.revision)
+            }
+            ShowRequest::Delete(id) => {
+                let before = self.library.len();
+                self.library.retain(|stored| stored.id != *id);
+                if self.library.len() == before {
+                    Response::Failed(Failure::ShowNotFound)
+                } else {
+                    Response::Done
+                }
+            }
+            ShowRequest::Rename { show, name } => {
+                let Some(stored) = self.library.iter_mut().find(|stored| stored.id == *show) else {
+                    return Response::Failed(Failure::ShowNotFound);
+                };
+                stored.name.clone_from(name);
+                if self.show.id != *show {
+                    return Response::Done;
+                }
+                let edits = vec![Edit::RenameShow(name.clone())];
+                if let Err(error) = self.show.apply(&edits) {
+                    return self.invalid(error);
+                }
+                self.commit(Change::Edits(edits));
                 Response::Committed(self.revision)
             }
             ShowRequest::Upload(_) | ShowRequest::Download { .. } => {

@@ -138,6 +138,10 @@ pub enum Armed {
     RemoveSend(StripRef, BusId),
     /// Load a stored show in place of the running show.
     LoadShow(ShowId),
+    /// Make a new show in place of the running show.
+    NewShow,
+    /// Remove a stored show from the library.
+    DeleteShow(ShowId),
     /// Remove an AES67 receive or send.
     RemoveStream(StreamId),
     /// Remove the layer at this index and its columns.

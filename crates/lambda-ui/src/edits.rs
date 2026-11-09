@@ -1,6 +1,6 @@
 //! Builds the transactions of the screens: new channels (with a
-//! template), new buses, new FX instances, MIDI bindings, AES67 sends and
-//! layers.
+//! template and their inputs), new buses (a main bus with its sends and
+//! outputs), new FX instances, MIDI bindings, AES67 sends and layers.
 //! Pure: the engine admits and commits them.
 
 use std::net::Ipv4Addr;
@@ -8,13 +8,14 @@ use std::num::NonZeroU8;
 
 use lambda_model::{
     AES67_CHANNELS, Aes67Send, Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId,
-    Edit, FxId, FxInstance, FxKind, InsertCount, InsertSlot, IoChannel, Layer, LayerId, MidiAction,
-    MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup,
-    PacketTime, ParamRef, PluginRef, SceneId, Show, StreamId, StripRef, TemplateId, U7, Width,
-    range,
+    Edit, FxId, FxInstance, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, Layer, LayerId,
+    MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError,
+    MulticastGroup, OutputPatch, OutputSource, PacketTime, ParamRef, PluginRef, STANDARD_TEMPLATE,
+    SceneId, Show, SourceSide, StreamId, StripRef, TemplateId, U7, Width, channel_count, range,
 };
 
 use crate::screens::mixer::automatic_layers;
+use crate::screens::patch::{covers, source_width, starts};
 use crate::screens::strip::{Base, base_param};
 
 /// What the add-channels form asks for.
@@ -30,6 +31,8 @@ pub struct NewChannels {
     pub template: Option<TemplateId>,
     /// True to add a send to every main bus.
     pub send_to_main: bool,
+    /// True to patch source A of each channel to the next free inputs.
+    pub patch_inputs: bool,
 }
 
 impl Default for NewChannels {
@@ -40,6 +43,22 @@ impl Default for NewChannels {
             inserts: InsertCount::Four,
             template: None,
             send_to_main: true,
+            patch_inputs: true,
+        }
+    }
+}
+
+impl NewChannels {
+    /// The form as it opens on `show`: with the Standard template when the
+    /// show has one.
+    pub fn for_show(show: &Show) -> Self {
+        Self {
+            template: show
+                .templates
+                .iter()
+                .find(|template| template.name == STANDARD_TEMPLATE)
+                .map(|template| template.id),
+            ..Self::default()
         }
     }
 }
@@ -53,6 +72,11 @@ pub struct NewBus {
     pub width: Width,
     /// The input profile.
     pub profile: BusProfile,
+    /// For a main bus: true to add a send to it from every channel, group
+    /// and FX return that sends to no main bus.
+    pub feed_main: bool,
+    /// For a main bus: true to patch it to the first free outputs.
+    pub patch_output: bool,
 }
 
 impl Default for NewBus {
@@ -61,6 +85,24 @@ impl Default for NewBus {
             preset: BusPreset::Aux,
             width: Width::Stereo,
             profile: BusProfile::In64,
+            feed_main: true,
+            patch_output: true,
+        }
+    }
+}
+
+impl NewBus {
+    /// The form as it opens on `show`: a main bus when the show has none,
+    /// else an aux.
+    pub fn for_show(show: &Show) -> Self {
+        let has_main = show.buses.iter().any(|bus| bus.preset == BusPreset::Main);
+        Self {
+            preset: if has_main {
+                BusPreset::Aux
+            } else {
+                BusPreset::Main
+            },
+            ..Self::default()
         }
     }
 }
@@ -73,15 +115,34 @@ fn main_sends(show: &Show) -> impl Iterator<Item = BusSend> + '_ {
         .map(|bus| BusSend::new(bus.id, bus.preset.default_tap()))
 }
 
+/// The first I/O channels of each free range of `width`, in order, among
+/// `count` channels. A range is free when no range of `used` covers one
+/// of its channels.
+fn free_starts(
+    count: u16,
+    width: Width,
+    used: Vec<(IoChannel, Width)>,
+) -> impl Iterator<Item = IoChannel> {
+    starts(count, width).filter(move |first| {
+        (first.0..first.0 + channel_count(width)).all(|channel| {
+            !used
+                .iter()
+                .any(|(start, used)| covers(*start, *used, IoChannel(channel)))
+        })
+    })
+}
+
 /// The edits that add channels at the end of the channel order, named
-/// `Ch n` after the last channel.
+/// `Ch n` after the last channel. With [`NewChannels::patch_inputs`], each
+/// channel's source A takes the next of the `inputs` backend inputs that no
+/// channel side uses; channels past the last free input stay unpatched.
 ///
 /// # Errors
 ///
 /// [`ModelError::NotFound`] for an unknown template, and
 /// [`ModelError::TemplateTooLong`] when the template fills more positions
 /// than the channel has.
-pub fn add_channels(show: &Show, form: &NewChannels) -> Result<Vec<Edit>, ModelError> {
+pub fn add_channels(show: &Show, form: &NewChannels, inputs: u16) -> Result<Vec<Edit>, ModelError> {
     let template = form
         .template
         .map(|id| {
@@ -92,7 +153,15 @@ pub fn add_channels(show: &Show, form: &NewChannels) -> Result<Vec<Edit>, ModelE
         })
         .transpose()
         .map_err(ModelError::NotFound)?;
+    let used = show
+        .patch
+        .inputs
+        .iter()
+        .filter_map(|patch| Some((patch.input, show.channel(patch.channel).ok()?.width)))
+        .collect();
+    let mut free = free_starts(inputs, form.width, used).filter(|_| form.patch_inputs);
     let mut edits = Vec::new();
+    let mut patches = Vec::new();
     for offset in 0..u32::from(form.count) {
         let at = u32::try_from(show.channels.len()).unwrap_or(u32::MAX) + offset;
         let mut channel = Channel::new(
@@ -104,17 +173,28 @@ pub fn add_channels(show: &Show, form: &NewChannels) -> Result<Vec<Edit>, ModelE
         if form.send_to_main {
             channel.sends.extend(main_sends(show));
         }
+        if let Some(input) = free.next() {
+            patches.push(Edit::PatchInput(InputPatch {
+                channel: channel.id,
+                side: SourceSide::A,
+                input,
+            }));
+        }
         match template {
             Some(template) => edits.extend(template.edits(channel, at, FxId::generate)?),
             None => edits.push(Edit::AddChannel { channel, at }),
         }
     }
+    edits.extend(patches);
     Ok(edits)
 }
 
-/// The edit that adds a bus at the end of the bus order. A group or FX
+/// The edits that add a bus at the end of the bus order. A group or FX
 /// return sends to every main bus; its name counts the buses of its preset.
-pub fn add_bus(show: &Show, form: NewBus) -> Edit {
+/// A main bus, as the form asks, gets a send from every channel, group and
+/// FX return that sends to no main bus, and the first free outputs of the
+/// `outputs` backend outputs.
+pub fn add_bus(show: &Show, form: NewBus, outputs: u16) -> Vec<Edit> {
     let mut bus = Bus::new(BusId::generate(), form.preset, form.width, form.profile);
     let same = show
         .buses
@@ -127,10 +207,46 @@ pub fn add_bus(show: &Show, form: NewBus) -> Edit {
     if matches!(form.preset, BusPreset::Group | BusPreset::FxReturn) {
         bus.sends.extend(main_sends(show));
     }
-    Edit::AddBus {
+    let id = bus.id;
+    let mut edits = vec![Edit::AddBus {
         at: u32::try_from(show.buses.len()).unwrap_or(u32::MAX),
         bus,
+    }];
+    if form.preset != BusPreset::Main {
+        return edits;
     }
+    if form.feed_main {
+        let feeds = show.strips().filter(|strip| match strip.strip_ref() {
+            StripRef::Channel(_) => true,
+            StripRef::Bus(bus) => show
+                .bus(bus)
+                .is_ok_and(|bus| matches!(bus.preset, BusPreset::Group | BusPreset::FxReturn)),
+        });
+        let unfed = feeds.filter(|strip| {
+            !strip.sends().iter().any(|send| {
+                show.bus(send.bus)
+                    .is_ok_and(|bus| bus.preset == BusPreset::Main)
+            })
+        });
+        edits.extend(unfed.map(|strip| Edit::AddSend {
+            from: strip.strip_ref(),
+            send: BusSend::new(id, BusPreset::Main.default_tap()),
+        }));
+    }
+    let used = show
+        .patch
+        .outputs
+        .iter()
+        .map(|patch| (patch.output, source_width(show, patch.source)))
+        .collect();
+    let output = free_starts(outputs, form.width, used).next();
+    if let Some(output) = output.filter(|_| form.patch_output) {
+        edits.push(Edit::PatchOutput(OutputPatch {
+            source: OutputSource::Bus(id),
+            output,
+        }));
+    }
+    edits
 }
 
 /// The edit that creates an FX instance of `kind` in an empty insert
@@ -494,8 +610,9 @@ mod tests {
                 preset: BusPreset::Main,
                 ..NewBus::default()
             },
+            0,
         );
-        show.apply(&[main]).expect("a main bus applies");
+        show.apply(&main).expect("a main bus applies");
         let template = ChannelTemplate {
             id: TemplateId::generate(),
             name: "Vocal".into(),
@@ -503,11 +620,13 @@ mod tests {
                 Some(TemplateFx {
                     kind: FxKind::HpLp,
                     params: ParamValues::default(),
+                    bypass: false,
                 }),
                 None,
                 Some(TemplateFx {
                     kind: FxKind::Compressor,
                     params: ParamValues::default(),
+                    bypass: false,
                 }),
             ],
         };
@@ -518,7 +637,7 @@ mod tests {
             template: Some(template.id),
             ..NewChannels::default()
         };
-        let edits = add_channels(&show, &form).expect("the edits build");
+        let edits = add_channels(&show, &form, 0).expect("the edits build");
         show.apply(&edits).expect("the transaction applies");
         assert_eq!(show.channels.len(), 2);
         assert_eq!(show.fx.len(), 4);
