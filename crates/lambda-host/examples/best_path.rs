@@ -209,6 +209,7 @@ fn add_rack(
             meters: Vec::new(),
             telemetry: false,
             midi: false,
+            ..Subscribe::default()
         }),
     )?
     else {
@@ -344,6 +345,7 @@ fn run() -> Result<(), String> {
             meters: Vec::new(),
             telemetry: true,
             midi: false,
+            ..Subscribe::default()
         }),
     ))?;
 

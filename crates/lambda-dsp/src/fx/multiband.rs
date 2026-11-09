@@ -5,8 +5,9 @@ use std::f64::consts::SQRT_2;
 use super::dynamics::{CurveMode, GainComputer, LEVEL_FLOOR, PeakDetector};
 use super::eq::{Coefficients, DEFAULT_Q, Design, FilterState, SHAPES, Shape, tangent};
 use crate::curve::{Band as ResponseBand, Biquad, Response};
+use crate::meter::BAND_CHANGES;
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
+    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
     db_to_gain, flush_subnormal, gain_to_db,
 };
 
@@ -176,6 +177,8 @@ struct DynamicBand {
     key: Coefficients,
     eq_state: [FilterState; 2],
     key_state: [FilterState; 2],
+    /// The signed dynamic gain of the last frame, `E * Delta`, in dB.
+    change_db: f32,
 }
 
 impl DynamicBand {
@@ -205,6 +208,7 @@ impl DynamicBand {
             key: unset.into(),
             eq_state: [FilterState::default(); 2],
             key_state: [FilterState::default(); 2],
+            change_db: 0.0,
         };
         band.update_filter();
         band.update_eq(band.gain.value());
@@ -335,6 +339,8 @@ impl DynamicBand {
                 samples[frame] = flush_subnormal((dry + f64::from(enabled) * (wet - dry)) as f32);
             }
         }
+        // Adding 0 turns a -0 into 0, so no change reads 0.
+        self.change_db = enabled * dynamic + 0.0;
         enabled * (-dynamic).max(0.0)
     }
 
@@ -353,6 +359,7 @@ impl DynamicBand {
         self.detector.reset();
         self.eq_state = [FilterState::default(); 2];
         self.key_state = [FilterState::default(); 2];
+        self.change_db = 0.0;
         self.update_filter();
         self.update_eq(self.gain.value());
     }
@@ -387,6 +394,7 @@ impl DynamicEq {
 impl Kernel for DynamicEq {
     const PARAMS: &'static [ParamDesc] =
         dynamic_eq_params![(1, 120.0), (2, 480.0), (3, 2_000.0), (4, 8_500.0),];
+    const METERS: &'static [MeterDesc] = BAND_CHANGES;
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -434,6 +442,12 @@ impl Kernel for DynamicEq {
 
     fn gain_reduction_db(&self) -> f32 {
         self.reduction
+    }
+
+    fn meters(&self, values: &mut [f32]) {
+        for (value, band) in values.iter_mut().zip(&self.bands) {
+            *value = band.change_db;
+        }
     }
 }
 
@@ -511,6 +525,8 @@ struct CompressorBand {
     gain: Smoother,
     bypass: Smoother,
     detector: PeakDetector,
+    /// The gain change of the last frame, `-(1 - beta) * B`, in dB.
+    change_db: f32,
 }
 
 impl CompressorBand {
@@ -521,6 +537,7 @@ impl CompressorBand {
             gain: Smoother::new(params[4].default, rate, PARAM_RAMP_MS),
             bypass: Smoother::new(params[5].default, rate, PARAM_RAMP_MS),
             detector: PeakDetector::new(rate, params[2].default, params[3].default),
+            change_db: 0.0,
         }
     }
 
@@ -547,10 +564,9 @@ impl CompressorBand {
         let reduction = self.detector.tick(curve.reduction_db(level), f64::INFINITY);
         let gain = self.gain.tick();
         let bypass = self.bypass.tick().clamp(0.0, 1.0);
-        (
-            band_gain(gain, reduction, bypass),
-            (1.0 - bypass) * reduction,
-        )
+        let meter = (1.0 - bypass) * reduction;
+        self.change_db = 0.0 - meter;
+        (band_gain(gain, reduction, bypass), meter)
     }
 
     /// The settled static law of the band, for a knee of `knee` dB.
@@ -577,6 +593,7 @@ impl CompressorBand {
             smoother.jump(smoother.target());
         }
         self.detector.reset();
+        self.change_db = 0.0;
     }
 }
 
@@ -650,6 +667,7 @@ impl Multiband {
 
 impl Kernel for Multiband {
     const PARAMS: &'static [ParamDesc] = multiband_params![1, 2, 3, 4];
+    const METERS: &'static [MeterDesc] = BAND_CHANGES;
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -755,6 +773,12 @@ impl Kernel for Multiband {
 
     fn gain_reduction_db(&self) -> f32 {
         self.reduction
+    }
+
+    fn meters(&self, values: &mut [f32]) {
+        for (value, band) in values.iter_mut().zip(&self.bands) {
+            *value = band.change_db;
+        }
     }
 }
 
@@ -1346,6 +1370,63 @@ mod tests {
                 "a bypassed band is unity: {gain}"
             );
             assert_eq!(meter, 0.0, "a bypassed band is not metered");
+        }
+    }
+
+    /// Spec "Meters": each band reads its own signed dynamic gain. A dynamic
+    /// EQ boost reads positive and a cut negative; a multiband band that
+    /// compresses reads minus its reduction; the other bands read 0.
+    #[test]
+    fn band_meters_show_each_band_signed_dynamic_gain() {
+        for rate in SampleRate::ALL {
+            for range in [6.0, -12.0] {
+                let values = [
+                    (FREQ, 1_000.0),
+                    (Q, 2.0),
+                    (THRESHOLD, -20.0),
+                    (RATIO, 20.0),
+                    (RANGE, range),
+                    (ATTACK, 1.0),
+                ];
+                let mut dynamic = make::<DynamicEq>(rate, Width::Mono, &values);
+                render(
+                    &mut dynamic,
+                    &sine(rate, 1_000.0, 0.5, rate.hz() as usize),
+                    256,
+                );
+                let mut meters = [f32::NAN; 4];
+                dynamic.meters(&mut meters);
+                assert!(
+                    (meters[0] - range).abs() < 0.05,
+                    "{rate:?} range {range}: {meters:?}"
+                );
+                assert_eq!(meters[1..], [0.0; 3], "{rate:?}: the other bands");
+            }
+
+            // Band 1 compresses a 50 Hz sine; bands 2 to 4 have their
+            // thresholds at 0 dBFS.
+            let mut multiband = make::<Multiband>(
+                rate,
+                Width::Mono,
+                &[(17, -40.0), (18, 4.0), (33, 0.0), (49, 0.0), (65, 0.0)],
+            );
+            render(
+                &mut multiband,
+                &sine(rate, 50.0, 0.5, rate.hz() as usize),
+                256,
+            );
+            let mut meters = [f32::NAN; 4];
+            multiband.meters(&mut meters);
+            let reduction = multiband.gain_reduction_db();
+            assert!(reduction > 20.0, "{rate:?}: {reduction} dB");
+            assert!(
+                (meters[0] + reduction).abs() < 0.05,
+                "{rate:?}: {meters:?}, reduction {reduction} dB"
+            );
+            assert_eq!(meters[1..], [0.0; 3], "{rate:?}: the other bands");
+            multiband.reset();
+            multiband.meters(&mut meters);
+            assert_eq!(meters, [0.0; 4]);
         }
     }
 }

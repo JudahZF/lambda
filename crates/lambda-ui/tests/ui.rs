@@ -51,6 +51,7 @@ fn every_screen_and_overlay_draws() {
                     db: 6.0,
                 }],
             }],
+            ..MeterFrame::default()
         });
         ui.frame(Vec::new());
     }

@@ -325,6 +325,7 @@ impl FakeLink {
                 max_payload: MAX_PAYLOAD_BYTES,
                 max_channels: MAX_STREAM_CHANNELS,
             }),
+            meters: None,
         }
     }
 }

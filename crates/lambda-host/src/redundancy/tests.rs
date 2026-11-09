@@ -596,6 +596,7 @@ fn edits_wait_for_the_switch_and_link_loss_is_not_one() {
         meters: Vec::new(),
         telemetry: false,
         midi: false,
+        ..Subscribe::default()
     });
     {
         let backup = pair.backup();

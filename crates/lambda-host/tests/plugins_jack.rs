@@ -174,6 +174,7 @@ fn commit(client: &mut TestClient<lambda_host::clients::ClientHandle>, edits: Ve
         meters: Vec::new(),
         telemetry: false,
         midi: false,
+        ..Subscribe::default()
     })) else {
         panic!("subscribe failed");
     };

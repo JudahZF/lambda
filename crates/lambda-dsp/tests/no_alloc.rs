@@ -1,5 +1,5 @@
-//! Real-time rule: FX and base controls, processing and reset do not allocate
-//! or free. Instances and buffers are made outside the allocation guard.
+//! Real-time rule: FX and base controls, processing, meters and reset do not
+//! allocate or free. Instances and buffers are made outside the allocation guard.
 
 use std::hint::black_box;
 
@@ -9,8 +9,8 @@ use lambda_dsp::base::{
     balance_gains, pan_gains, sum_into,
 };
 use lambda_dsp::{
-    Fx, FxKind, Kernel, KernelConfig, MAX_BLOCK_FRAMES, ParamDesc, ParamId, Response, SampleRate,
-    Transfer, Width,
+    Fx, FxKind, Kernel, KernelConfig, MAX_BLOCK_FRAMES, MAX_METERS, ParamDesc, ParamId, Response,
+    SampleRate, Transfer, Width,
 };
 
 #[global_allocator]
@@ -76,6 +76,7 @@ fn every_fx_control_process_and_reset_is_allocation_free() {
                 let mut fx = Fx::new(kind, &config).unwrap();
                 let mut left = [0.0; MAX_BLOCK_FRAMES];
                 let mut right = [0.0; MAX_BLOCK_FRAMES];
+                let mut meters = [0.0; MAX_METERS];
                 check_parameters(kind.params(), |id, value, frames| {
                     fx.set_param(id, value);
                     left[..frames].fill(0.25);
@@ -83,6 +84,8 @@ fn every_fx_control_process_and_reset_is_allocation_free() {
                     let mut channels = [&mut left[..frames], &mut right[..frames]];
                     fx.process(&mut channels[..width.channels()]);
                     black_box(fx.gain_reduction_db());
+                    fx.meters(&mut meters);
+                    black_box(&meters);
                     black_box(&channels);
                 });
                 assert_no_alloc(|| {

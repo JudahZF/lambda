@@ -26,7 +26,7 @@ pub use aes67::{
 };
 pub use capabilities::{
     Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities, DspLoad, EngineKind,
-    FxSupport,
+    FxSupport, MeterSupport,
 };
 pub use hello::{
     ClientHello, ClientToken, EngineHello, EngineId, PROTOCOL_VERSION, ProtocolVersion, Refusal,
@@ -45,4 +45,7 @@ pub use request::{
 pub use response::{
     Accepted, Failure, Limit, Reason, Rejected, Response, Revision, ShowEntry, Subscribed,
 };
-pub use stream::{Delta, DspTime, FxReduction, MeterFrame, StripMeters, Telemetry, TunnelCounters};
+pub use stream::{
+    Delta, DspTime, FxMeter, FxMeters, FxReduction, MeterFrame, MeterTap, SPECTRUM_BANDS, Spectrum,
+    SpectrumTap, StripMeters, TapLimit, Telemetry, TunnelCounters, spectrum_band_hz,
+};

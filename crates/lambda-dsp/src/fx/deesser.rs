@@ -1,7 +1,7 @@
 //! The wideband de-esser kernel. See `spec/dsp/deesser.md`.
 
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
+    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
     db_to_gain, flush_subnormal,
 };
 
@@ -94,6 +94,8 @@ pub struct DeEsser {
     band_power: f32,
     reduction_db: f32,
     block_reduction_db: f32,
+    /// The largest band power of the last block, linear.
+    block_power: f32,
 }
 
 impl DeEsser {
@@ -115,6 +117,7 @@ impl DeEsser {
             (desired_db + coefficient * (self.reduction_db - desired_db)).clamp(0.0, amount_db),
         );
         self.block_reduction_db = self.block_reduction_db.max(self.reduction_db);
+        self.block_power = self.block_power.max(self.band_power);
         db_to_gain(-self.reduction_db)
     }
 }
@@ -147,6 +150,8 @@ impl Kernel for DeEsser {
         ParamDesc::log(6, "release_ms", "Release", Unit::Ms, 5.0, 1_000.0, 80.0),
     ];
 
+    const METERS: &'static [MeterDesc] = &[MeterDesc::DETECTOR];
+
     fn latency(_rate: SampleRate) -> u32 {
         0
     }
@@ -175,6 +180,7 @@ impl Kernel for DeEsser {
             band_power: 0.0,
             reduction_db: 0.0,
             block_reduction_db: 0.0,
+            block_power: 0.0,
         }
     }
 
@@ -192,6 +198,7 @@ impl Kernel for DeEsser {
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         self.block_reduction_db = 0.0;
+        self.block_power = 0.0;
         for frame in 0..channels[0].len() {
             let update_band = !self.frequency.is_settled() || !self.q.is_settled();
             let update_attack = !self.attack.is_settled();
@@ -239,10 +246,17 @@ impl Kernel for DeEsser {
         self.band_power = 0.0;
         self.reduction_db = 0.0;
         self.block_reduction_db = 0.0;
+        self.block_power = 0.0;
     }
 
     fn gain_reduction_db(&self) -> f32 {
         self.block_reduction_db
+    }
+
+    fn meters(&self, values: &mut [f32]) {
+        if let Some(value) = values.first_mut() {
+            *value = 10.0 * self.block_power.log10();
+        }
     }
 }
 
@@ -580,6 +594,28 @@ mod tests {
             assert_eq!(impulse, [0.5, 0.0, 0.0]);
             assert_eq!(other, impulse);
             assert_eq!(DeEsser::latency(rate), 0);
+        }
+    }
+
+    /// Spec "Meters": a centre sine reads its RMS band level, A / sqrt(2),
+    /// as the detector level, within the detector ripple.
+    #[test]
+    fn detector_meter_reads_the_rms_band_level() {
+        for rate in SampleRate::ALL {
+            let mut kernel = configured(rate, Width::Mono, &[(2, -30.0)]);
+            let mut audio = vec![sine(rate, 6_500.0, 0.5, rate.hz() / 5)];
+            process_blocks(&mut kernel, &mut audio, &[256]);
+            let mut values = [f32::NAN];
+            kernel.meters(&mut values);
+            let expected = gain_to_db(0.5 / std::f32::consts::SQRT_2);
+            assert!(
+                (values[0] - expected).abs() < 0.5,
+                "{rate:?}: {} dB, expected {expected} dB",
+                values[0]
+            );
+            kernel.reset();
+            kernel.meters(&mut values);
+            assert_eq!(values[0], f32::NEG_INFINITY);
         }
     }
 }

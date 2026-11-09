@@ -55,14 +55,158 @@ pub struct StripMeters {
     pub reduction: Vec<FxReduction>,
 }
 
-/// One meter frame, about 30 per second, for the subscribed strips. CDDL
-/// `meter-frame`.
+/// A meter tap of a strip (`spec/dsp/base.md`, "Engine meters"). CDDL
+/// `meter-tap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[cbor(index_only)]
+pub enum MeterTap {
+    /// Channel: after source selection, before trim. Bus: the summed
+    /// sources, before the inserts.
+    #[n(0)]
+    Input,
+    /// After the inserts, before mute.
+    #[n(1)]
+    PreFader,
+    /// After mute and fader: before pan on a mono strip, after balance on a
+    /// stereo strip.
+    #[n(2)]
+    PostFader,
+}
+
+/// One meter value of an FX kind (`lambda_dsp::MeterDesc`). CDDL
+/// `fx-meter`: `[id, value]`.
+#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+pub struct FxMeter {
+    /// The meter ID within the kind.
+    #[n(0)]
+    pub id: u16,
+    /// The value, in the meter's unit.
+    #[cbor(n(1), with = "lambda_model::cbor::float")]
+    pub value: f32,
+}
+
+/// The detail meters of one FX instance since the last frame. CDDL
+/// `fx-meters`.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct FxMeters {
+    /// Key 0: the FX instance.
+    #[n(0)]
+    pub fx: FxId,
+    /// Key 1: the sample peaks before the insert, in dBFS, one per channel.
+    #[cbor(n(1), with = "lambda_model::cbor::floats")]
+    pub input: Vec<f32>,
+    /// Key 2: the sample peaks after the insert, in dBFS, one per channel.
+    #[cbor(n(2), with = "lambda_model::cbor::floats")]
+    pub output: Vec<f32>,
+    /// Key 3: the meter values of the kind, in the order of its list. Empty
+    /// for a kind without them and for a placeholder. A value with no block
+    /// since the last frame is left out.
+    #[n(3)]
+    pub values: Vec<FxMeter>,
+}
+
+/// The signal that a spectrum analyses. CDDL `spectrum-tap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[cbor(flat)]
+pub enum SpectrumTap {
+    /// A strip at a meter tap. A stereo tap is the mean of its sides.
+    #[n(0)]
+    Strip(#[n(0)] StripRef, #[n(1)] MeterTap),
+    /// The cue bus, after the cue level.
+    #[n(1)]
+    Cue,
+}
+
+/// The number of spectrum bands.
+pub const SPECTRUM_BANDS: usize = 61;
+
+/// The centre of spectrum band `band` (0 to 60), in Hz:
+/// `1000 * 10^((band - 34) / 20)`, from 19.95 Hz to 19 953 Hz, 1/6 octave
+/// apart (IEC 61260-1 base 10). Band 34 is 1 kHz. A band holds the
+/// frequencies within a factor `10^(1/40)` of its centre.
+#[must_use]
+pub fn spectrum_band_hz(band: u8) -> f32 {
+    let offset = f64::from(band) - 34.0;
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "band centres are well inside the f32 range"
+    )]
+    let hz = (1_000.0 * 10.0_f64.powf(offset / 20.0)) as f32;
+    hz
+}
+
+/// Why the engine does not analyse a tap: as many different taps as it
+/// analyses at a time are in use. CDDL `tap-limit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct TapLimit {
+    /// Key 0: the different spectrum taps that clients ask for.
+    #[n(0)]
+    pub needed: u16,
+    /// Key 1: the most taps that the engine analyses at a time
+    /// ([`crate::MeterSupport::spectrum_taps`]).
+    #[n(1)]
+    pub available: u16,
+}
+
+/// The spectrum of one tap since the last frame. CDDL `spectrum`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct Spectrum {
+    /// Key 0: the tap.
+    #[n(0)]
+    pub tap: SpectrumTap,
+    /// Key 1: the level of each of the [`SPECTRUM_BANDS`] bands
+    /// ([`spectrum_band_hz`]), in dB: a sine of peak amplitude A in a band
+    /// reads `20 * log10(A)` there, so a full-scale sine reads 0. `-inf` is
+    /// silence. Empty while refused.
+    #[cbor(
+        n(1),
+        with = "lambda_model::cbor::floats",
+        default,
+        skip_if = "Vec::is_empty"
+    )]
+    pub bands: Vec<f32>,
+    /// Key 2: why the engine does not analyse the tap. Absent while it
+    /// does. A refused tap gets analysed when a slot frees, with no new
+    /// subscription.
+    #[n(2)]
+    pub refused: Option<TapLimit>,
+}
+
+/// One meter frame, about 30 per second, for what the client subscribes
+/// to. CDDL `meter-frame`.
+#[derive(Clone, Debug, Default, PartialEq, Encode, Decode)]
 #[cbor(map)]
 pub struct MeterFrame {
     /// Key 0: the strips.
     #[n(0)]
     pub strips: Vec<StripMeters>,
+    /// Key 1: the cue bus sample peaks after the cue level, in dBFS, left
+    /// and right. Empty unless subscribed.
+    #[cbor(
+        n(1),
+        with = "lambda_model::cbor::floats",
+        default,
+        skip_if = "Vec::is_empty"
+    )]
+    pub cue: Vec<f32>,
+    /// Key 2: the sample peak of each I/O output channel as it leaves the
+    /// engine, in dBFS, in channel order. Empty unless subscribed.
+    #[cbor(
+        n(2),
+        with = "lambda_model::cbor::floats",
+        default,
+        skip_if = "Vec::is_empty"
+    )]
+    pub outputs: Vec<f32>,
+    /// Key 3: the detail meters of the subscribed FX instances that run.
+    #[cbor(n(3), default, skip_if = "Vec::is_empty")]
+    pub fx: Vec<FxMeters>,
+    /// Key 4: the spectrum of the subscribed tap.
+    #[n(4)]
+    pub spectrum: Option<Spectrum>,
 }
 
 /// DSP time over a report interval. CDDL `dsp-time`: `[mean, max]`.

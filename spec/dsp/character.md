@@ -330,6 +330,22 @@ M is the ramped mix / 100 and G is `10^(makeup/20)` from the ramped make-up
 100%, the output is exactly `x[n-32]`, apart from the flush and the sign of
 zero.
 
+## Meters
+
+*Added 9 November 2026.* This value adds to `gain_reduction_db()`; it does
+not change it or the audio.
+
+| ID | key | name | unit | read | group |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `detector_db` | Detector level | dB | max | none |
+
+`detector_db` is `max(L[n])` over the frames of the last block: the level of
+the model's detector in dBFS (step 3 of the signal flow), before a feedback
+model subtracts `R[n-1]`. Silence reads the detector floor. A view places
+this level on the static transfer curve. After creation and after reset it
+reads -inf until the next block. The reference vectors do not hold meter values; the `lambda-dsp` tests
+check them.
+
 ## Latency
 
 | System rate | Latency |

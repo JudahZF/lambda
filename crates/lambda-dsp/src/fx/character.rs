@@ -10,7 +10,7 @@
 use super::dynamics::{high_pass_coefficient, parallel_gain, time_step};
 use super::saturation::{HALF_BAND_ODD, PHASE_TAPS};
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
+    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
     db_to_gain, flush_subnormal, gain_to_db,
 };
 
@@ -533,6 +533,8 @@ pub struct CharacterCompressor {
     channels: [ChannelState; 2],
     cursor: usize,
     meter: f32,
+    /// The largest detector level of the last block, in dB.
+    detector_db: f32,
 }
 
 impl CharacterCompressor {
@@ -639,6 +641,8 @@ impl Kernel for CharacterCompressor {
         .in_group("Key filter", 1),
     ];
 
+    const METERS: &'static [MeterDesc] = &[MeterDesc::DETECTOR];
+
     #[allow(
         clippy::cast_possible_truncation,
         reason = "the latency is the 32-frame half-band delay"
@@ -683,6 +687,7 @@ impl Kernel for CharacterCompressor {
             channels: std::array::from_fn(|_| ChannelState::default()),
             cursor: 0,
             meter: 0.0,
+            detector_db: f32::NEG_INFINITY,
         };
         kernel.apply_model();
         kernel.reset();
@@ -733,6 +738,7 @@ impl Kernel for CharacterCompressor {
         let feedback = model.topology == Topology::Feedback;
         let channel_count = self.channel_count.min(channels.len());
         self.meter = 0.0;
+        self.detector_db = f32::NEG_INFINITY;
         for frame in 0..channels[0].len() {
             let threshold = self.threshold.tick();
             let ratio = self.ratio.tick();
@@ -759,6 +765,7 @@ impl Kernel for CharacterCompressor {
             }
             self.detectors.tick(peak, self.rms_step, self.vu_step);
             let level = self.detectors.level_db(model.detector, peak);
+            self.detector_db = self.detector_db.max(level);
 
             #[allow(
                 clippy::cast_possible_truncation,
@@ -830,10 +837,17 @@ impl Kernel for CharacterCompressor {
         }
         self.cursor = 0;
         self.meter = 0.0;
+        self.detector_db = f32::NEG_INFINITY;
     }
 
     fn gain_reduction_db(&self) -> f32 {
         self.meter
+    }
+
+    fn meters(&self, values: &mut [f32]) {
+        if let Some(value) = values.first_mut() {
+            *value = self.detector_db;
+        }
     }
 }
 
@@ -1418,6 +1432,29 @@ mod tests {
                 kernel.process(&mut [&mut left, &mut right]);
             }
             assert!(left.iter().chain(&right).all(|&x| x == 0.0));
+        }
+    }
+
+    /// Spec "Meters": all three detectors read a constant level, so every
+    /// model's detector meter reads it, feedback models included. Reset
+    /// clears it.
+    #[test]
+    fn detector_meter_reads_the_model_detector_level() {
+        for rate in SampleRate::ALL {
+            for model in 0..MODELS.len() {
+                let mut kernel = kernel(rate, Width::Mono, &[(1, model as f32), (2, -30.0)]);
+                settle(&mut kernel, -12.0, rate.hz() as usize * 3 / 10);
+                let mut values = [f32::NAN];
+                kernel.meters(&mut values);
+                assert!(
+                    (values[0] + 12.0).abs() < 0.05,
+                    "{rate:?} model {model}: {} dB",
+                    values[0]
+                );
+                kernel.reset();
+                kernel.meters(&mut values);
+                assert_eq!(values[0], f32::NEG_INFINITY);
+            }
         }
     }
 }

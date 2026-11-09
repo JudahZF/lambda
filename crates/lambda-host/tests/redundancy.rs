@@ -93,6 +93,7 @@ fn snapshot() -> Request {
         meters: Vec::new(),
         telemetry: false,
         midi: false,
+        ..Subscribe::default()
     })
 }
 

@@ -320,6 +320,28 @@ The sum is binary64, in band order, each gain promoted to binary64.
 `gain_reduction_db()` is the largest `meter_i` over the four bands and the
 frames of the last block.
 
+## Meters
+
+*Added 9 November 2026.* These values add to `gain_reduction_db()`; they do
+not change it or the audio. Both kinds have one value per band.
+
+| ID | key | name | unit | read | group |
+| --- | --- | --- | --- | --- | --- |
+| N | `bandN_change_db` | Band N gain change | dB | last | Band N |
+
+Replace `N` with the band number, 1 to 4.
+
+- DynamicEq: `E * Delta` of band N at the last frame of the block, with its
+  sign: positive for a dynamic boost, negative for a dynamic cut. It
+  excludes the static gain G.
+- Multiband: `-(1 - beta_N) * B_N` of band N at the last frame of the block:
+  zero or negative. It excludes the band gain M and the output trim. A
+  bypassed band reads 0.
+
+After creation and after reset every value reads 0 until the next block.
+The reference vectors do not hold meter values; the `lambda-dsp` tests
+check them.
+
 ## Latency
 
 | Kind | 48 kHz | 96 kHz |

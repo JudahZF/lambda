@@ -264,6 +264,65 @@ code.
   run inside the wake, so offline renders with racks are deterministic for
   any worker count. It can crash, hang and change its latency.
 
+### 5.2 Meters and the analyser
+
+`spec/dsp/base.md` ("Engine meters") gives every meter point. Meter cells
+are atomics in the plan; the control thread reads them about every 33 ms
+(`METER_INTERVAL`) and sends each client one `MeterFrame` with what its
+`Subscribe` asks for. A plan swap starts new cells.
+
+- **Always on**: the strip meters, the gain reduction of each insert and
+  the cue meter (in the cue task, after the cue level).
+- **FX detail meters** (`Subscribe::fx`, `FxMeters`): the sample peaks
+  before and after an insert, and the kernel's meter values
+  (`Kernel::METERS`, `Kernel::meters`; the Meters section of each kind's
+  spec). A plug-in insert reads the input and output of its rack. A
+  bypassed insert's kernel runs on, so its values describe the kernel, not
+  the audio; its gain reduction reads 0. Off, an
+  insert costs one relaxed load per block. On, it adds two peak scans of
+  the block and a few atomic writes. Kernels track their values in every
+  block (at most one comparison or copy per frame), so the calibration
+  measures them and admission stays honest. The engine side of the detail
+  is not in admission: a view meters one or a few effects.
+- **Output meters** (`Subscribe::outputs`): the lead measures each I/O
+  output channel after it builds the output block. Off: one relaxed load
+  per block.
+- **Analyser** (`Subscribe::spectrum`): at most `SPECTRUM_TAPS` (4)
+  different taps at a time, a strip at a meter tap or the cue bus. Slots go
+  to taps in client order; a tap past the limit gets `Spectrum::refused`
+  (`TapLimit`: needed, available) until a slot frees. Clients that ask for
+  the same tap share its slot.
+  - Real-time side. The control thread asks each plan for a source per
+    slot. The lead latches the requests before each block, so a slot has
+    one writer per block. The task that owns the source copies its block
+    (a stereo tap as the mean of its sides) into the slot's staging
+    buffer; after the block the lead pushes it into the slot's `rtrb` ring
+    (`SPECTRUM_RING`, 16 384 samples). A task does not push itself: an
+    `rtrb` producer is not `Sync`, and the owner task runs on any worker.
+    The rings live in the lead, so a plan swap needs no allocation. No
+    FFT, lock or allocation runs on a DSP thread. With no tap, the cost is
+    one relaxed load per task and one on the lead per block.
+  - Control side. At every tick the control thread drains the rings into
+    a history of the latest 16 384 samples at 48 kHz (32 768 at 96 kHz,
+    0.34 s). At the meter rate it applies a Hann window `w`, a real FFT
+    (`realfft`) and sums the power of the bins in each band:
+    `L = 10 log10(4 * sum(|X|^2) / (N * sum(w^2)))` dB, so a sine of peak
+    amplitude A whose main lobe lies in the band reads `20 log10(A)`: a
+    full-scale sine reads 0 dB. 61 bands, 1/6 octave apart (IEC 61260-1
+    base 10): band k (0 to 60) has the centre `1000 * 10^((k - 34) / 20)`
+    Hz, 19.95 Hz to 19 953 Hz, and holds the bins within a factor
+    `10^(1/40)` of it. From about 90 Hz up a sine reads its level within
+    0.05 dB. Lower, a band holds only part of the window's main lobe, so a
+    sine reads up to 1.5 dB low, and up to 3 dB low below 30 Hz, where a
+    band narrower than a bin reads the nearest bin. A tap that the running
+    plan does not have (a removed strip, or no output plays the cue bus)
+    reads silence.
+- **Determinism**: meters only read audio. The render is bit-identical
+  with every meter and the analyser on or off, for any worker count
+  (`engine_golden`).
+- `Capabilities::meters` (`MeterSupport`) says which of these an engine
+  sends. The Qubit role sends none of them, so the field is absent.
+
 ## 6. Identity and persistence
 
 - Every model object has a stable 128-bit ID (UUIDv7). Names and order are

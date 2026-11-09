@@ -381,6 +381,7 @@ impl Watch {
                     meters: Vec::new(),
                     telemetry: true,
                     midi: false,
+                    ..Subscribe::default()
                 }),
             ))
             .unwrap();

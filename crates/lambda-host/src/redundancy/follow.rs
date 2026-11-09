@@ -383,6 +383,7 @@ impl Follower {
             meters: Vec::new(),
             telemetry: false,
             midi: false,
+            ..Subscribe::default()
         }));
         self.phase = match request {
             Some(request) => Phase::Subscribing {

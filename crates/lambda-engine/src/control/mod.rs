@@ -41,12 +41,19 @@
 //! - Meters: about every [`METER_INTERVAL`], read the meters of the
 //!   installed plan ([`RuntimeLink::installed`](crate::runtime::RuntimeLink::installed))
 //!   once for the union of subscribed strips, and send each client its
-//!   strips.
+//!   strips, and its FX detail, cue, output and spectrum meters
+//!   (architecture section 5.2). A subscription change turns the FX detail
+//!   and output meters and the analyser slots on and off in every plan
+//!   that the lead may run; a new plan gets them before it is sent.
+//!   Spectrum taps get slots in client order; a tap past
+//!   [`SPECTRUM_TAPS`](crate::plan::SPECTRUM_TAPS) is refused
+//!   ([`TapLimit`](lambda_protocol::TapLimit)) until a slot frees.
 //! - Telemetry: about every [`TELEMETRY_INTERVAL`], from the pool telemetry
 //!   and the runtime counters.
 
 mod history;
 mod ramp;
+mod spectrum;
 
 mod engine_control;
 
