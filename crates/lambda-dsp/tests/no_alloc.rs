@@ -5,8 +5,8 @@ use std::hint::black_box;
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use lambda_dsp::base::{
-    AlignmentDelay, Base, GainStage, Mute, Pan, PeakMeter, Polarity, Send, alignment_samples,
-    balance_gains, pan_gains, sum_into,
+    AlignmentDelay, Base, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, PeakMeter,
+    Polarity, Send, balance_gains, delay_samples, pan_gains, sum_into,
 };
 use lambda_dsp::{
     Fx, FxKind, Kernel, KernelConfig, MAX_BLOCK_FRAMES, MAX_METERS, ParamDesc, ParamId, Response,
@@ -132,7 +132,11 @@ fn direct_base_primitives_are_allocation_free_at_control_endpoints() {
     for rate in SampleRate::ALL {
         for width in Width::ALL {
             let mut gains = [GainStage::new(rate, 0.0), GainStage::new(rate, 0.0)];
-            let mut delays = [AlignmentDelay::new(rate), AlignmentDelay::new(rate)];
+            // A channel alignment ring and a bus delay ring.
+            let mut delays = [
+                AlignmentDelay::new(rate, MAX_ALIGNMENT_MS),
+                AlignmentDelay::new(rate, MAX_BUS_DELAY_MS),
+            ];
             let mut mutes = [Mute::new(rate), Mute::new(rate)];
             let mut pan = Pan::new(rate);
             let mut send = Send::new(rate);
@@ -145,12 +149,12 @@ fn direct_base_primitives_are_allocation_free_at_control_endpoints() {
             let mut sum_right = [0.0; MAX_BLOCK_FRAMES];
             for (gain_db, delay_ms, position, polarity, muted, sum_gain) in [
                 (f32::NEG_INFINITY, 0.0, -1.0, Polarity::Normal, false, 0.0),
-                (24.0, 10.0, 1.0, Polarity::Inverted, true, 1.0),
+                (24.0, MAX_BUS_DELAY_MS, 1.0, Polarity::Inverted, true, 1.0),
                 (0.0, 0.0, 0.0, Polarity::Normal, false, 1.0),
             ] {
                 for frames in BLOCK_SIZES {
                     assert_no_alloc(|| {
-                        let delay_samples = alignment_samples(rate, delay_ms);
+                        let delay_samples = delay_samples(rate, delay_ms, MAX_BUS_DELAY_MS);
                         for side in 0..width.channels() {
                             gains[side].set_gain_db(gain_db);
                             delays[side].set_delay_samples(delay_samples);

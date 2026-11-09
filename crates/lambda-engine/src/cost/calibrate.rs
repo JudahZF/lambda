@@ -5,7 +5,10 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
-use lambda_dsp::base::{AlignmentDelay, GainStage, Mute, Pan, PeakMeter, Polarity, Send, sum_into};
+use lambda_dsp::base::{
+    AlignmentDelay, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, PeakMeter, Polarity,
+    Send, sum_into,
+};
 use lambda_dsp::{Fx, FxKind, KernelConfig, ParamKind, SampleRate, Width, flush_subnormal};
 
 use super::{CostModel, Op};
@@ -20,8 +23,8 @@ const SAMPLE_BLOCKS: usize = 1_024;
 /// FX its costliest choice setting found, so parameter changes need no new
 /// admission. Buffers are refilled outside the timed call.
 ///
-/// A source covers sends, bus inputs and cue sums. An I/O op covers patch
-/// copies. Barrier samples include pool wake and completion costs; this is
+/// A source covers sends, bus inputs and cue sums. A bus input covers the
+/// trim, polarity and delay of a bus. An I/O op covers patch copies. Barrier samples include pool wake and completion costs; this is
 /// conservative for a layer barrier. One worker needs no barrier.
 ///
 /// Run only when the live engine is stopped. This takes seconds. Use a
@@ -52,6 +55,14 @@ fn measure_table(
         ops.insert(
             Op::Strip(width),
             measure(&mut StripWorkload::new(rate, block, width), warmup, samples),
+        );
+        ops.insert(
+            Op::BusInput(width),
+            measure(
+                &mut BusInputWorkload::new(rate, block, width),
+                warmup,
+                samples,
+            ),
         );
         let send = measure(
             &mut SourceWorkload::new(rate, block, width, true),
@@ -293,7 +304,7 @@ impl StripWorkload {
             fader: GainStage::new(rate, -6.0),
             pan: Pan::new(rate),
             delays: (0..width.channels())
-                .map(|_| AlignmentDelay::new(rate))
+                .map(|_| AlignmentDelay::new(rate, MAX_ALIGNMENT_MS))
                 .collect(),
             meters: [
                 PeakMeter::new(width),
@@ -381,6 +392,64 @@ impl Workload for StripWorkload {
     }
 }
 
+/// A bus's trim, polarity and delay, with the 680 ms ring of a bus.
+struct BusInputWorkload {
+    width: Width,
+    signal: Vec<f32>,
+    audio: Audio,
+    trim: GainStage,
+    delays: Vec<AlignmentDelay>,
+}
+
+impl BusInputWorkload {
+    fn new(rate: SampleRate, block: BlockFrames, width: Width) -> Self {
+        Self {
+            width,
+            signal: signal(block),
+            audio: Audio::new(block),
+            trim: GainStage::new(rate, -6.0),
+            delays: (0..width.channels())
+                .map(|_| AlignmentDelay::new(rate, MAX_BUS_DELAY_MS))
+                .collect(),
+        }
+    }
+}
+
+impl Workload for BusInputWorkload {
+    fn prepare(&mut self, index: usize, moving: bool) {
+        self.audio.refill(&self.signal);
+        let alternate = moving && index.is_multiple_of(2);
+        self.trim.set_gain_db(if alternate { -12.0 } else { -6.0 });
+        for delay in &mut self.delays {
+            delay.set_delay_samples(if alternate {
+                1
+            } else {
+                delay.max_delay_samples()
+            });
+        }
+    }
+
+    fn run(&mut self) {
+        let stereo = self.width == Width::Stereo;
+        for (left, right) in self.audio.left.iter_mut().zip(&mut self.audio.right) {
+            let gain = self.trim.next_gain();
+            *left = flush_subnormal(*left * gain);
+            if stereo {
+                *right = flush_subnormal(*right * gain);
+            }
+        }
+        let mut sides = [
+            self.audio.left.as_mut_slice(),
+            self.audio.right.as_mut_slice(),
+        ];
+        for (delay, side) in self.delays.iter_mut().zip(&mut sides) {
+            Polarity::Inverted.process(side);
+            delay.process(side);
+        }
+        black_box((&self.audio.left, &self.audio.right));
+    }
+}
+
 struct SourceWorkload {
     width: Width,
     use_send: bool,
@@ -403,7 +472,7 @@ impl SourceWorkload {
             audio: Audio::new(block),
             output: Audio::new(block),
             delays: (0..width.channels())
-                .map(|_| AlignmentDelay::new(rate))
+                .map(|_| AlignmentDelay::new(rate, MAX_ALIGNMENT_MS))
                 .collect(),
             send: Send::new(rate),
             mute: Mute::new(rate),
@@ -536,6 +605,7 @@ mod tests {
         assert_eq!(model.basis(), BudgetBasis::Measured);
         for width in Width::ALL {
             assert!(model.op_ns(Op::Strip(width)) > 0);
+            assert!(model.op_ns(Op::BusInput(width)) > 0);
             assert!(model.op_ns(Op::Source(width)) > 0);
             for kind in FxKind::KERNELS {
                 assert!(model.op_ns(Op::Fx(kind, width)) > 0);
@@ -549,7 +619,7 @@ mod tests {
         let stored: StoredOps = minicbor::decode(&bytes).unwrap();
         assert_eq!(
             stored.ops.len(),
-            Width::ALL.len() * (FxKind::KERNELS.len() + 2) + 1
+            Width::ALL.len() * (FxKind::KERNELS.len() + 3) + 1
         );
         assert_eq!(CostModel::decode(&bytes).unwrap(), model);
     }

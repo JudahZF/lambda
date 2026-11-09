@@ -119,6 +119,8 @@ pub(crate) enum Operation {
     Sum,
     #[n(9)]
     Meter,
+    #[n(10)]
+    BusDelay,
 }
 
 #[derive(Clone, Debug, Encode, Decode)]

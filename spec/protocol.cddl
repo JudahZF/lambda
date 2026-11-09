@@ -589,6 +589,9 @@ bus = {
   ? 12 => pre-fader-point,                    ; absent: after-inserts (encoders leave it out)
   ? 13 => bool,                               ; follow pan, stereo bus only; absent: true
                                               ; (encoders leave out true)
+  ? 14 => f32,                                ; trim, dB, -24..24; absent: 0
+  ? 15 => [bool, bool],                       ; polarity invert: left, right; absent: both false
+  ? 16 => f32,                                ; delay, ms, 0..680; absent: 0
 }
 
 ; Where a bus takes its pre-fader sources on the sending strip.
@@ -719,8 +722,9 @@ template = {
 
 channel-param = &( source: 0, trim: 1, invert-left: 2, invert-right: 3,
                    align: 4, mute: 5, fader: 6, pan: 7 )
-bus-param     = &( mute: 0, fader: 1, pan: 2,
-                   follow-pan: 7 )            ; follow-pan: stereo bus only
+bus-param     = &( mute: 0, fader: 1, pan: 2, trim: 3, invert-left: 4,
+                   invert-right: 5, delay: 6,
+                   follow-pan: 7 )            ; invert-right, follow-pan: stereo bus only
 send-param    = &( level: 0, pan: 1, tap: 2, on: 3 )
 
 param-ref = [0, channel-id, channel-param]

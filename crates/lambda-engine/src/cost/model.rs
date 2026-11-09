@@ -10,8 +10,9 @@ use super::{Op, TaskCost};
 use crate::plan::BlockFrames;
 
 /// The table format. Version 2 (9 November 2026): a strip op includes the
-/// mute gain that its pre-fader sends read, and a source op applies it.
-/// A table of an older version does not decode, so the host measures again.
+/// mute gain that its pre-fader sends read, a source op applies it, and a
+/// bus input op is new. A table of an older version does not decode, so the
+/// host measures again.
 const FORMAT_VERSION: u16 = 2;
 
 /// A stored calibration could not be read.
@@ -65,6 +66,9 @@ impl CostModel {
                 Width::Stereo => stereo,
             };
             ops.insert(Op::Strip(width), FIXED_NS + frames * 70);
+            // Not measured on the reference machine: a guess from the
+            // trim, polarity and delay part of a strip.
+            ops.insert(Op::BusInput(width), FIXED_NS + frames * by_width([30, 45]));
             ops.insert(Op::Source(width), FIXED_NS + frames * 50);
             for kind in FxKind::KERNELS {
                 let ns = by_width(match kind {
@@ -308,6 +312,7 @@ impl StoredOp {
             Op::Strip(width) => (0, width, 0),
             Op::Fx(kind, width) => (1, width, u16::from(kind)),
             Op::Source(width) => (2, width, 0),
+            Op::BusInput(width) => (4, width, 0),
             Op::IoChannel => {
                 return Self {
                     tag: 3,
@@ -343,6 +348,7 @@ impl StoredOp {
                 .map(|kind| Op::Fx(kind, width))
                 .map_err(|error| CalibrationError::Format(error.to_string())),
             (2, 0) => Ok(Op::Source(width)),
+            (4, 0) => Ok(Op::BusInput(width)),
             _ => Err(CalibrationError::Format("invalid op code".into())),
         }
     }
@@ -397,6 +403,7 @@ mod tests {
         let mut ops = HashMap::new();
         for width in Width::ALL {
             ops.insert(Op::Strip(width), 123);
+            ops.insert(Op::BusInput(width), 321);
             ops.insert(Op::Source(width), 456);
             for kind in FxKind::KERNELS {
                 ops.insert(Op::Fx(kind, width), u64::from(u16::from(kind)) * 789);

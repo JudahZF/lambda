@@ -706,6 +706,44 @@ mod tests {
         );
     }
 
+    /// The input stages of a bus are costed: a show is refused when they do
+    /// not fit, with the smallest bound as the reason.
+    #[test]
+    fn strip_input_ops_count_against_the_budget() {
+        let (mut show, plan, policy) = setup();
+        show.buses.push(Bus::new(
+            BusId::generate(),
+            BusPreset::Aux,
+            Width::Stereo,
+            BusProfile::In32,
+        ));
+        let costs = Layout::new(&show, plan, crate::FxKinds::ALL)
+            .costs()
+            .to_vec();
+        let model = |input_ns| {
+            CostModel::measured(
+                plan.rate,
+                plan.block,
+                HashMap::from([
+                    (Op::Strip(Width::Stereo), 1_000),
+                    (Op::BusInput(Width::Stereo), input_ns),
+                ]),
+                vec![0, 10_000, 10_000, 10_000],
+            )
+        };
+        assert!(admit(&show, &costs, &model(1_000), &plan, &policy, true).is_ok());
+        let reasons = admit(&show, &costs, &model(800_000), &plan, &policy, true).unwrap_err();
+        assert_eq!(
+            reasons,
+            vec![Reason {
+                limit: Limit::DspBudget,
+                needed: 801_000,
+                available: 700_000,
+                objects: vec![]
+            }]
+        );
+    }
+
     #[test]
     fn wrong_calibration_dimensions_are_not_used_for_admission() {
         let (show, plan, policy) = setup();

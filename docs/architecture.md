@@ -112,8 +112,14 @@ call. They match Tunnel `docs/architecture.md` section 10.
   latency is compensated; a bypassed insert keeps its latency. Both the FX
   and delayed dry path run on every block; bypass selects the dry output
   without freezing or resetting either history. An operator's
-  alignment delay is a deliberate offset: it is not compensated, it is not
-  part of the declared latency, and changing it does not recompile.
+  alignment delay (a channel, 0 to 10 ms, before the inserts) or bus delay
+  (0 to 680 ms, after the bus inserts) is a deliberate offset: it is not
+  compensated, it is not part of the declared latency, and changing it does
+  not recompile; it crossfades its taps over 5 ms. A bus also has trim and
+  polarity on its summed sources, before its inserts. Every bus keeps the
+  memory of a full 680 ms delay per side from the plan's start: 130 564
+  bytes per side at 48 kHz and 261 124 at 96 kHz. Admission prices a bus's
+  trim, polarity and delay as one `Op::BusInput` per bus.
 - A channel **direct output** (`OutputSource::Direct`) sends one channel to
   outputs at the channel's width. It is never panned. Its tap
   (`DirectTap`) is one of:
@@ -1261,7 +1267,10 @@ a unit file and a README; it needs the glibc version that the README names.
   post-fader taps (section 5). Output sources are buses, the cue bus and
   channel direct outputs. An engine declares its taps in
   `Capabilities::direct_taps`; the PC engine runs all three.
-- Channel alignment is 0 to 10 ms. Reverb is the eight-line FDN in
+- Channel alignment is 0 to 10 ms (the Qubit role sizes its channel
+  memory from it). A bus delay is 0 to 680 ms, as on the reference
+  console (9 November 2026); it is the operator's offset, like the
+  alignment. Reverb is the eight-line FDN in
   `spec/dsp/reverb.md`; delay is the manual/tempo-sync stereo delay in
   `spec/dsp/delay.md`. Tap tempo and incoming MIDI clock are not implemented.
 - An FX kind that the engine does not run is a placeholder (section 5):

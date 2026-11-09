@@ -6,8 +6,8 @@ Status: **reference contract**, 3 October 2026. Implementation:
 ## Purpose
 
 The base operations provide trim, per-side polarity, whole-sample alignment
-delay, ramped mute, fader, mono pan, stereo balance, sends, ordered summing and
-sample peak meters. The engine calls the operations directly so it can put
+delay (and the longer bus delay), ramped mute, fader, mono pan, stereo
+balance, sends, ordered summing and sample peak meters. The engine calls the operations directly so it can put
 inserts and meter taps between them. `Base` is a convenience composition without
 inserts or sends, not a replacement for the engine's tap schedule. Both the PC
 and Qubit implementations MUST follow the sample equations and control timing
@@ -41,7 +41,7 @@ The direct operations do not have FX parameter IDs. Their controls are:
 | --- | --- | --- | --- |
 | `GainStage` | `set_gain_db(dB)` | -inf..+24 dB; creation chooses its settled initial gain | 10 ms linear gain |
 | `Polarity` | `Normal` / `Inverted` | default normal | immediate sign change |
-| `AlignmentDelay` | `set_delay_samples(n)` | 0..480 at 48 kHz, 0..960 at 96 kHz; default 0 | 5 ms linear tap crossfade |
+| `AlignmentDelay` | `set_delay_samples(n)` | Channel alignment (10 ms ring): 0..480 at 48 kHz, 0..960 at 96 kHz. Bus delay (680 ms ring): 0..32640 at 48 kHz, 0..65280 at 96 kHz. Default 0 | 5 ms linear tap crossfade |
 | `Mute` | `set_muted(bool)` | default false | 5 ms linear gain |
 | `Pan` | `set_position(p)` | -1..+1; default 0 | 20 ms linear position |
 | `Send` | `gain`, `pan` controls above | default 0 dB, centre | each control has its own ramp |
@@ -78,7 +78,22 @@ The engine's channel order is:
    tap and applying its own gain and pan/balance. The strip's mute also
    applies to a pre-fader tap ([Engine signal widths](#engine-signal-widths)).
 
-`Base::process` implements steps 2, 3, 4, 6, 7, 8 in place. Its mono case stops
+The engine's bus order is:
+
+1. The sum of the bus sources (engine-owned, [Engine signal widths](#engine-signal-widths)).
+2. Trim gain, -24 to +24 dB, default 0 dB, with the 10 ms gain ramp.
+3. Polarity, independently per side.
+4. Ordered inserts (engine-owned).
+5. Delay, independently per side, with a common delay setting: the
+   alignment delay of [Alignment delay](#alignment-delay) with a 680 ms
+   ring, 0 to 680 ms, default 0.
+6. Mute gain.
+7. Fader gain.
+8. Pan for a mono bus (it has no effect on the bus output), or balance for
+   a stereo bus.
+9. Bus contributions, as for a channel.
+
+`Base::process` implements steps 2, 3, 4, 6, 7, 8 of the channel order in place. Its mono case stops
 before applying pan because an in-place mono slice cannot become stereo.
 The pan position still advances once per mono frame. Its stereo case applies
 balance, without crossfeed. `Base::process_mono_to_stereo` implements these same
@@ -165,8 +180,9 @@ audio. They are deliberately not represented as a gain ramp or delay.
 ### Alignment delay
 
 The Base millisecond control becomes
-`D = floor(clamp(delay_ms,0,10) * Fs / 1000 + 0.5)` samples, computed in `f64`.
-Thus ties round upward. The PC helper `alignment_samples(rate, delay_ms)`
+`D = floor(clamp(delay_ms,0,Max) * Fs / 1000 + 0.5)` samples, computed in
+`f64`, with `Max` 10 ms for a channel alignment and 680 ms for a bus delay.
+Thus ties round upward. The PC helper `delay_samples(rate, delay_ms, max_ms)`
 implements this rule for both the executor and the compiler. It maps NaN to
 zero and clamps infinities to the range endpoints. The Base delay setter
 ignores nonfinite controls. The direct delay API already receives whole samples.
@@ -306,11 +322,14 @@ offset is `D` frames, 0..480 at 48 kHz and 0..960 at 96 kHz. During a crossfade
 there are two taps and no single group delay. `Base::latency` reports no fixed
 algorithmic latency.
 
-Alignment delay is the operator's deliberate offset. The engine compiler
-does not compensate it: it is not part of any path's latency, not part of
-the declared engine latency, and a change to it does not recompile the plan.
-A channel with offset `D` reaches its buses and outputs `D` frames after the
-other paths, as the operator asked. The compiler compensates only fixed FX
+Alignment delay and bus delay are the operator's deliberate offset. The
+engine compiler does not compensate them: they are not part of any path's
+latency, not part of the declared engine latency, and a change to them does
+not recompile the plan. A channel with offset `D` reaches its buses and
+outputs `D` frames after the other paths, as the operator asked; a bus with
+delay `D` plays and sends `D` frames after its sources arrive. The delay
+memory of every bus exists from the plan's start: `680 ms * Fs + 1` samples
+per side. The compiler compensates only fixed FX
 latency (`FxKind::latency`, also while an insert is bypassed), so that every
 output plays at the declared latency. These operations do not insert block
 latency. Ramp duration and crossfade duration are transition times, not
@@ -338,8 +357,8 @@ Each strip has these taps:
 
 | Tap | Position | Width |
 | --- | --- | --- |
-| Pre-insert | Before the inserts: after trim, polarity and alignment of a channel; after the sum of a bus | Strip width |
-| Pre-fader (PFL) | After the inserts, before mute | Strip width |
+| Pre-insert | Before the inserts: after trim, polarity and alignment of a channel; after the sum, trim and polarity of a bus | Strip width |
+| Pre-fader (PFL) | After the inserts (and the delay of a bus), before mute | Strip width |
 | Post-fader | After mute and fader, before pan | Strip width |
 | Panned (AFL) | After mono pan or stereo balance | Always stereo |
 
@@ -477,6 +496,7 @@ match exactly. Do not shift vectors to hide a latency difference.
 | Balance | Positions -1, -0.5, 0, +0.5, +1 | Near side and centre exactly unity; far-side gain within 2e-7 of the stated linear law |
 | Position ramp | Constant mono or stereo input; centre to both endpoints, retarget halfway | Position reaches target on frame 960/1920; rendered gains within 2e-6 per sample; no crossfeed in stereo |
 | Integer delay | Reset at delays 0, 1, 23, maximum; unit impulse followed by zeros | Exactly one unit sample at index D, zero elsewhere, including after ring wrap |
+| Bus delay | The 680 ms ring; reset at delays 0, 1, 23 and its maximum; unit impulse, then -0.5 one ring length later | Exactly one unit sample at index D and -0.5 one ring length after it, zero elsewhere |
 | Delay quantization | Millisecond targets corresponding to D+0.49 and D+0.51 samples, away from range edges | Reset impulse lands at D and D+1, respectively |
 | Delay crossfade and queue | Fill ring with -1; output one +1 at tap zero; request maximum delay, continue +1 for the fade; request zero halfway through | Constant active taps during first fade; each adjacent step <= 2/Nfade + 2e-7; first fade ends on -1 exactly at frame 240/480; next fade starts on the following frame; vector residual <=2e-6 |
 | Mute | Constant 1; mute then unmute, including a halfway retarget | Linear ramp within 2e-7; exact silence/unity at frame 240/480; linked sides |

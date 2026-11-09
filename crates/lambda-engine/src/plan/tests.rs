@@ -337,6 +337,60 @@ fn a_pre_insert_point_takes_sources_before_the_inserts_aligned() {
     assert!((output.channel(0)[35] - 0.75).abs() > 1e-3, "the EQ acts");
 }
 
+/// Bus trim and polarity act on the sum, and the bus delay moves it by
+/// whole samples, uncompensated. A new delay is a parameter set on the
+/// running plan (no recompile): after the 5 ms crossfade an impulse lands
+/// at the new delay.
+#[test]
+fn bus_trim_polarity_and_delay_give_the_specified_samples() {
+    use lambda_model::{BusParam, ParamRef, ParamValue};
+
+    let mut show = new_show();
+    let mono = add_channel(&mut show, Width::Mono, 0);
+    let stereo = add_channel(&mut show, Width::Stereo, 1);
+    let mono_bus = add_bus(&mut show, Width::Mono, Some(0));
+    let stereo_bus = add_bus(&mut show, Width::Stereo, Some(1));
+    add_send(&mut show, mono, mono_bus, Tap::PostFader, 0.0, 0.0);
+    add_send(&mut show, stereo, stereo_bus, Tap::PostFader, 0.0, 0.0);
+    let bus = &mut show.buses[0];
+    bus.trim_db = 6.0;
+    bus.invert[0] = true;
+    bus.delay_ms = 1.0;
+    show.buses[1].invert[1] = true;
+
+    let plan = compile(1, &show, plan_config(3, 3), 1, None);
+    assert_eq!(plan.latency(), 0, "the bus delay is not compensated");
+    let slot = plan
+        .param_slot(&ParamRef::Bus(mono_bus, BusParam::Delay))
+        .expect("the bus delay is a parameter");
+    let mut rig = Rig::new(plan, 1);
+    let frames = usize::from(FRAMES);
+    let mut impulse = Planar::new(3, frames);
+    impulse.channel_mut(0)[3] = 0.25;
+    impulse.channel_mut(1)[3] = 0.25;
+    impulse.channel_mut(2)[3] = 0.25;
+    let first = rig.block(&impulse);
+    let trimmed = -0.25 * lambda_dsp::db_to_gain(6.0);
+    for (frame, sample) in first.channel(0).iter().enumerate() {
+        let expected = if frame == 3 + 48 { trimmed } else { 0.0 };
+        assert!((sample - expected).abs() < 1e-6, "frame {frame}: {sample}");
+    }
+    assert_eq!(first.channel(1)[3].to_bits(), 0.25_f32.to_bits());
+    assert_eq!(first.channel(2)[3].to_bits(), (-0.25_f32).to_bits());
+
+    rig.plan.apply(slot, ParamValue::Number(0.5));
+    for _ in 0..6 {
+        rig.block(&Planar::new(3, frames));
+    }
+    let moved = rig.block(&impulse);
+    let peak = moved
+        .channel(0)
+        .iter()
+        .position(|sample| sample.abs() > 1e-6);
+    assert_eq!(peak, Some(3 + 24));
+    assert!((moved.channel(0)[27] - trimmed).abs() < 1e-6);
+}
+
 /// A stereo channel into a mono bus adds (left + right) / 2. A mono channel
 /// into a stereo bus: post-fader follows the channel pan; pre-fader uses
 /// the send pan.

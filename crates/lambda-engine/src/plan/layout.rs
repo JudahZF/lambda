@@ -205,7 +205,8 @@ pub(super) enum Target {
     Trim(usize),
     /// Strip index and side (0 left or mono, 1 right).
     Invert(usize, usize),
-    Align(usize),
+    /// The channel alignment or the bus delay.
+    Delay(usize),
     Mute(usize),
     Fader(usize),
     Pan(usize),
@@ -231,8 +232,8 @@ impl Layout {
     /// Latency compensation covers the fixed FX latency of each path
     /// (`FxKind::latency`, also when an insert is bypassed), and one block
     /// plus the reserve of each plug-in rack, so every output plays at
-    /// [`Layout::latency`]. It does not cover the alignment delay: that is
-    /// the operator's offset.
+    /// [`Layout::latency`]. It does not cover the alignment delay of a
+    /// channel or the delay of a bus: they are the operator's offset.
     /// Kinds outside `supported` are pass-through placeholders with no
     /// latency or DSP cost.
     pub fn new(show: &Show, config: PlanConfig, supported: crate::FxKinds) -> Self {
@@ -621,7 +622,7 @@ fn slot_table(
                     ChannelParam::Trim => Target::Trim(i),
                     ChannelParam::InvertLeft => Target::Invert(i, 0),
                     ChannelParam::InvertRight => Target::Invert(i, 1),
-                    ChannelParam::Align => Target::Align(i),
+                    ChannelParam::Align => Target::Delay(i),
                     ChannelParam::Mute => Target::Mute(i),
                     ChannelParam::Fader => Target::Fader(i),
                     ChannelParam::Pan => Target::Pan(i),
@@ -634,6 +635,10 @@ fn slot_table(
                     BusParam::Fader => Target::Fader(i),
                     BusParam::Pan => Target::Pan(i),
                     BusParam::FollowPan => Target::FollowPan(i),
+                    BusParam::Trim => Target::Trim(i),
+                    BusParam::InvertLeft => Target::Invert(i, 0),
+                    BusParam::InvertRight => Target::Invert(i, 1),
+                    BusParam::Delay => Target::Delay(i),
                 }
             }
             ParamRef::Send { from, to, param } => {
@@ -711,6 +716,7 @@ fn job_cost(
         }
         Job::Bus(bus) => {
             strip_ops(&mut ops, &strips[*bus]);
+            add(&mut ops, Op::BusInput(strips[*bus].width), 1);
             for source in &sources[strips[*bus].sources.clone()] {
                 add(&mut ops, Op::Source(strips[source.from].width), 1);
             }

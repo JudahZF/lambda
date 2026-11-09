@@ -10,21 +10,23 @@ pub const GAIN_RAMP_MS: f32 = 10.0;
 pub const MUTE_RAMP_MS: f32 = 5.0;
 /// The alignment tap crossfade time, in milliseconds.
 pub const DELAY_CROSSFADE_MS: f32 = 5.0;
-/// The largest alignment delay, in milliseconds.
+/// The largest alignment delay of a channel, in milliseconds.
 pub const MAX_ALIGNMENT_MS: f32 = 10.0;
+/// The largest delay of a bus, in milliseconds.
+pub const MAX_BUS_DELAY_MS: f32 = 680.0;
 
-/// Converts alignment milliseconds to whole samples. Half-sample ties round up.
-/// NaN selects zero; other values are clamped to 0..=10 ms.
+/// Converts a delay in milliseconds to whole samples. Half-sample ties round
+/// up. NaN selects zero; other values are clamped to `0..=max_ms`.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "delay is rounded and clamped to 0..=960 samples"
+    reason = "delay is rounded and clamped to 0..=max_ms of samples"
 )]
-pub fn alignment_samples(rate: SampleRate, delay_ms: f32) -> usize {
+pub fn delay_samples(rate: SampleRate, delay_ms: f32, max_ms: f32) -> usize {
     let delay_ms = if delay_ms.is_nan() {
         0.0
     } else {
-        delay_ms.clamp(0.0, MAX_ALIGNMENT_MS)
+        delay_ms.clamp(0.0, max_ms)
     };
     (f64::from(delay_ms) * f64::from(rate.hz()) / 1000.0 + 0.5).floor() as usize
 }
@@ -188,6 +190,7 @@ impl Polarity {
 
 /// A mono integer-sample delay, with a 5 ms linear tap crossfade.
 /// Changes during a crossfade queue the latest target for the next crossfade.
+/// The channel alignment delay holds up to 10 ms, the bus delay up to 680 ms.
 #[derive(Debug)]
 pub struct AlignmentDelay {
     history: Vec<f32>,
@@ -200,9 +203,9 @@ pub struct AlignmentDelay {
 }
 
 impl AlignmentDelay {
-    /// Allocates a zeroed ring for 0..=10 ms. The initial delay is zero.
-    pub fn new(rate: SampleRate) -> Self {
-        let maximum = alignment_samples(rate, MAX_ALIGNMENT_MS);
+    /// Allocates a zeroed ring for `0..=max_ms`. The initial delay is zero.
+    pub fn new(rate: SampleRate, max_ms: f32) -> Self {
+        let maximum = delay_samples(rate, max_ms, max_ms);
         let fade_frames = ramp_frames(rate, DELAY_CROSSFADE_MS);
         Self {
             history: vec![0.0; maximum + 1],
@@ -604,7 +607,7 @@ impl Kernel for Base {
             trim: GainStage::new(config.rate(), 0.0),
             polarity: [Polarity::Normal; 2],
             delay: (0..config.width().channels())
-                .map(|_| AlignmentDelay::new(config.rate()))
+                .map(|_| AlignmentDelay::new(config.rate(), MAX_ALIGNMENT_MS))
                 .collect(),
             mute: Mute::new(config.rate()),
             fader: GainStage::new(config.rate(), 0.0),
@@ -625,7 +628,7 @@ impl Kernel for Base {
                 };
             }
             3 if value.is_finite() => {
-                let samples = alignment_samples(self.config.rate(), value);
+                let samples = delay_samples(self.config.rate(), value, MAX_ALIGNMENT_MS);
                 for delay in &mut self.delay {
                     delay.set_delay_samples(samples);
                 }
@@ -824,16 +827,19 @@ mod tests {
                 SampleRate::Hz96000 => (96_000.0, 0.015_625, 960),
             };
             assert_eq!(base.delay[0].max_delay_samples(), maximum);
-            assert_eq!(alignment_samples(rate, half_sample_tie_ms), 2);
+            assert_eq!(delay_samples(rate, half_sample_tie_ms, MAX_ALIGNMENT_MS), 2);
             for delay_ms in [f32::NEG_INFINITY, -1.0, 0.0, f32::NAN] {
-                assert_eq!(alignment_samples(rate, delay_ms), 0);
+                assert_eq!(delay_samples(rate, delay_ms, MAX_ALIGNMENT_MS), 0);
             }
             for delay_ms in [MAX_ALIGNMENT_MS, 11.0, f32::INFINITY] {
-                assert_eq!(alignment_samples(rate, delay_ms), maximum);
+                assert_eq!(delay_samples(rate, delay_ms, MAX_ALIGNMENT_MS), maximum);
             }
             for (sample_time, expected_index) in [(23.49_f32, 23), (23.51, 24)] {
                 let delay_ms = sample_time * 1000.0 / hz;
-                assert_eq!(alignment_samples(rate, delay_ms), expected_index);
+                assert_eq!(
+                    delay_samples(rate, delay_ms, MAX_ALIGNMENT_MS),
+                    expected_index
+                );
                 base.set_param(ParamId(3), delay_ms);
                 base.reset();
                 let mut impulse = [0.0; 32];
@@ -853,7 +859,7 @@ mod tests {
         let mut samples = [1e-25, -1e-25];
         gain.process(&mut samples);
         assert_eq!(samples, [0.0; 2]);
-        let mut delay = AlignmentDelay::new(rate);
+        let mut delay = AlignmentDelay::new(rate, MAX_ALIGNMENT_MS);
         delay.process_sample(f32::MIN_POSITIVE / 2.0);
         assert!(delay.history.iter().all(|sample| *sample == 0.0));
         let mut meter = PeakMeter::new(Width::Mono);
@@ -868,8 +874,15 @@ mod tests {
 
     #[test]
     fn integer_delay_moves_an_impulse_by_exactly_the_requested_samples() {
-        for rate in SampleRate::ALL {
-            let mut delay = AlignmentDelay::new(rate);
+        // The channel alignment ring and the bus delay ring.
+        for (rate, max_ms, maximum) in [
+            (SampleRate::Hz48000, MAX_ALIGNMENT_MS, 480),
+            (SampleRate::Hz96000, MAX_ALIGNMENT_MS, 960),
+            (SampleRate::Hz48000, MAX_BUS_DELAY_MS, 32_640),
+            (SampleRate::Hz96000, MAX_BUS_DELAY_MS, 65_280),
+        ] {
+            let mut delay = AlignmentDelay::new(rate, max_ms);
+            assert_eq!(delay.max_delay_samples(), maximum);
             for samples in [0, 1, 23, delay.max_delay_samples()] {
                 delay.set_delay_samples(samples);
                 delay.reset();
@@ -888,7 +901,7 @@ mod tests {
         // Keep tap 0 at +1 and tap maximum at -1 for a full fade.
         // Both tap signals are constant, so only the crossfade creates a step.
         for rate in SampleRate::ALL {
-            let mut delay = AlignmentDelay::new(rate);
+            let mut delay = AlignmentDelay::new(rate, MAX_ALIGNMENT_MS);
             let maximum = delay.max_delay_samples();
             let frames = delay.fade_frames;
             for _ in 0..=maximum {

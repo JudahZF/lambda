@@ -2,7 +2,10 @@
 
 use lambda_dsp::{
     Kernel, KernelConfig, MAX_BLOCK_FRAMES, ParamId, SampleRate, Width,
-    base::{AlignmentDelay, Base, GainStage, Mute, Pan, PeakMeter, Polarity, Send, sum_into},
+    base::{
+        AlignmentDelay, Base, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, PeakMeter,
+        Polarity, Send, delay_samples, sum_into,
+    },
 };
 
 use crate::{
@@ -21,6 +24,7 @@ pub(crate) fn render() -> Result<(String, Bundle), Error> {
             gain(rate, width, &mut cases)?;
             polarity(rate, width, &mut cases)?;
             alignment(rate, width, &mut cases)?;
+            bus_delay(rate, width, &mut cases)?;
             mute(rate, width, &mut cases)?;
             pan_send(rate, width, &mut cases)?;
             meter(rate, width, &mut cases)?;
@@ -253,7 +257,7 @@ fn alignment(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<()
         }
         let mut output = input.clone();
         for channel in &mut output {
-            let mut align = AlignmentDelay::new(rate);
+            let mut align = AlignmentDelay::new(rate, MAX_ALIGNMENT_MS);
             align.set_delay_samples(delay as usize);
             align.reset();
             align.process(channel);
@@ -284,7 +288,7 @@ fn alignment(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<()
     }
     let mut output = input.clone();
     for channel in &mut output {
-        let mut align = AlignmentDelay::new(rate);
+        let mut align = AlignmentDelay::new(rate, MAX_ALIGNMENT_MS);
         for (n, sample) in channel.iter_mut().enumerate() {
             if n == (maximum + 1) as usize {
                 align.set_delay_samples(maximum as usize);
@@ -318,6 +322,51 @@ fn alignment(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<()
     ];
     "Fill -1 for maximum frames, one +1, request maximum, request zero halfway through the fade. The first fade completes before the queued return begins. Final fade samples and queue timing are exact.".clone_into(&mut case.note);
     cases.push(case);
+    Ok(())
+}
+
+/// The delay of a bus: the alignment delay with a 680 ms ring. An impulse
+/// lands at exactly the requested sample, also after the ring wraps.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "bus delay frame counts are at most 65 280 and are exact in f32"
+)]
+fn bus_delay(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<(), Error> {
+    let maximum = u32::try_from(delay_samples(rate, MAX_BUS_DELAY_MS, MAX_BUS_DELAY_MS))
+        .map_err(|_| Error::InvalidConfig)?;
+    for delay in [0, 1, 23, maximum] {
+        let frames = maximum + delay + 2;
+        let mut input = vec![vec![0.0; frames as usize]; width.channels()];
+        for channel in &mut input {
+            channel[0] = 1.0;
+            channel[(maximum + 1) as usize] = -0.5;
+        }
+        let mut output = input.clone();
+        for channel in &mut output {
+            let mut delay_line = AlignmentDelay::new(rate, MAX_BUS_DELAY_MS);
+            delay_line.set_delay_samples(delay as usize);
+            delay_line.reset();
+            delay_line.process(channel);
+        }
+        let mut case = make_case(
+            &format!("bus-delay-integer-{delay}"),
+            rate,
+            &input,
+            &output,
+            Operation::BusDelay,
+        )?;
+        case.parameters
+            .push(direct_parameter(1, "delay_samples", delay as f32));
+        case.checks = vec![
+            Check::ExactSamples,
+            Check::PeakFrame {
+                channel: 0,
+                frame: delay,
+            },
+        ];
+        "A unit impulse at frame 0 and -0.5 after one ring length. Both land exactly at the delay; every other sample is zero.".clone_into(&mut case.note);
+        cases.push(case);
+    }
     Ok(())
 }
 

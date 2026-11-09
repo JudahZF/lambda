@@ -45,6 +45,8 @@ pub enum Op {
     /// fader, pan or balance, and the three meter taps (a bus skips the
     /// input stages).
     Strip(Width),
+    /// The trim, polarity and delay (a 680 ms ring) of one bus.
+    BusInput(Width),
     /// One FX instance, not bypassed.
     Fx(FxKind, Width),
     /// One source summed into a bus or the cue bus: the strip's mute gain

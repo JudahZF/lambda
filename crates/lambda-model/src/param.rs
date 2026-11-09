@@ -22,10 +22,12 @@ use crate::strip::{Solo, SourceSide, Tap};
 pub mod range {
     use std::ops::RangeInclusive;
 
-    /// Channel trim, dB.
+    /// Channel and bus trim, dB.
     pub const TRIM_DB: RangeInclusive<f32> = -24.0..=24.0;
     /// Alignment delay, ms.
     pub const ALIGN_MS: RangeInclusive<f32> = 0.0..=10.0;
+    /// Bus delay, ms.
+    pub const BUS_DELAY_MS: RangeInclusive<f32> = 0.0..=680.0;
     /// Channel and bus fader, dB. `-inf` is off.
     pub const FADER_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
     /// Pan or balance, -100 (left) to 100 (right).
@@ -81,6 +83,18 @@ pub enum BusParam {
     /// Pan or balance.
     #[n(2)]
     Pan,
+    /// Trim of the summed sources.
+    #[n(3)]
+    Trim,
+    /// Polarity invert of the left (or mono) side.
+    #[n(4)]
+    InvertLeft,
+    /// Polarity invert of the right side. Stereo only.
+    #[n(5)]
+    InvertRight,
+    /// Delay, after the inserts.
+    #[n(6)]
+    Delay,
     /// True if a post-fader source arrives through the sending strip's
     /// pan. Stereo only.
     #[n(7)]
@@ -155,7 +169,8 @@ pub enum ParamRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(index_only)]
 pub enum ParamGroup {
-    /// Active source, trim, polarity and alignment delay.
+    /// Active source, trim, polarity and alignment delay of a channel; trim,
+    /// polarity and delay of a bus.
     #[n(0)]
     Input,
     /// FX parameters and FX bypass.
@@ -195,6 +210,10 @@ impl ParamRef {
                 | ChannelParam::InvertLeft
                 | ChannelParam::InvertRight
                 | ChannelParam::Align,
+            )
+            | Self::Bus(
+                _,
+                BusParam::Trim | BusParam::InvertLeft | BusParam::InvertRight | BusParam::Delay,
             ) => ParamGroup::Input,
             Self::Channel(_, ChannelParam::Mute | ChannelParam::Fader)
             | Self::Bus(_, BusParam::Mute | BusParam::Fader) => ParamGroup::FaderMute,
@@ -410,10 +429,18 @@ impl Show {
                     BusParam::Mute => (Switch(bus.mute), ValueSpec::Switch),
                     BusParam::Fader => (Number(bus.fader_db), ValueSpec::number(range::FADER_DB)),
                     BusParam::Pan => (Number(bus.pan), ValueSpec::number(range::PAN)),
+                    BusParam::Trim => (Number(bus.trim_db), ValueSpec::number(range::TRIM_DB)),
+                    BusParam::InvertLeft => (Switch(bus.invert[0]), ValueSpec::Switch),
+                    BusParam::InvertRight if bus.width == Width::Stereo => {
+                        (Switch(bus.invert[1]), ValueSpec::Switch)
+                    }
+                    BusParam::Delay => {
+                        (Number(bus.delay_ms), ValueSpec::number(range::BUS_DELAY_MS))
+                    }
                     BusParam::FollowPan if bus.width == Width::Stereo => {
                         (Switch(bus.follow_pan), ValueSpec::Switch)
                     }
-                    BusParam::FollowPan => return Err(no_param()),
+                    BusParam::InvertRight | BusParam::FollowPan => return Err(no_param()),
                 }
             }
             ParamRef::Send { from, to, param } => {
@@ -516,8 +543,18 @@ impl Show {
                 params.extend(base.into_iter().map(|p| ParamRef::Channel(id, p)));
             }
             StripRef::Bus(id) => {
-                let mut base = vec![BusParam::Mute, BusParam::Fader, BusParam::Pan];
-                if view.width() == Width::Stereo {
+                let stereo = view.width() == Width::Stereo;
+                let mut base = vec![BusParam::Trim, BusParam::InvertLeft];
+                if stereo {
+                    base.push(BusParam::InvertRight);
+                }
+                base.extend([
+                    BusParam::Delay,
+                    BusParam::Mute,
+                    BusParam::Fader,
+                    BusParam::Pan,
+                ]);
+                if stereo {
                     base.push(BusParam::FollowPan);
                 }
                 params.extend(base.into_iter().map(|p| ParamRef::Bus(id, p)));
@@ -607,6 +644,10 @@ impl Show {
                     BusParam::Fader => Slot::Number(&mut bus.fader_db),
                     BusParam::Pan => Slot::Number(&mut bus.pan),
                     BusParam::FollowPan => Slot::Switch(&mut bus.follow_pan),
+                    BusParam::Trim => Slot::Number(&mut bus.trim_db),
+                    BusParam::InvertLeft => Slot::Switch(&mut bus.invert[0]),
+                    BusParam::InvertRight => Slot::Switch(&mut bus.invert[1]),
+                    BusParam::Delay => Slot::Number(&mut bus.delay_ms),
                 }
             }
             ParamRef::Send { from, to, param } => {

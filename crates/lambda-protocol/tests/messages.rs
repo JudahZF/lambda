@@ -1120,6 +1120,9 @@ fn strip_input_and_send_rules_round_trip_and_match_the_schema() {
     let mut bus = show.buses[0].clone();
     bus.pre_point = PreFaderPoint::BeforeInserts;
     bus.follow_pan = false;
+    bus.trim_db = -12.5;
+    bus.invert = [true, true];
+    bus.delay_ms = 680.0;
     let edits = vec![
         Edit::SetPreFaderPoint {
             bus: MAIN,
@@ -1131,11 +1134,18 @@ fn strip_input_and_send_rules_round_trip_and_match_the_schema() {
         },
         Edit::AddBus { bus, at: 0 },
     ];
-    let sets = vec![ParamSet {
-        target: ParamRef::Bus(MAIN, BusParam::FollowPan),
-        value: ParamValue::Switch(false),
-        ramp: None,
-    }];
+    let set = |param, value, ramp| ParamSet {
+        target: ParamRef::Bus(MAIN, param),
+        value,
+        ramp,
+    };
+    let sets = vec![
+        set(BusParam::FollowPan, ParamValue::Switch(false), None),
+        set(BusParam::Trim, ParamValue::Number(6.0), Ramp::from_ms(50)),
+        set(BusParam::InvertLeft, ParamValue::Switch(true), None),
+        set(BusParam::InvertRight, ParamValue::Switch(true), None),
+        set(BusParam::Delay, ParamValue::Number(340.5), None),
+    ];
     for edit in &edits {
         round_trip(edit);
     }

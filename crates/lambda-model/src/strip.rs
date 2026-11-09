@@ -341,8 +341,8 @@ impl Channel {
 /// A mix bus. Every bus has the same features; the preset sets defaults
 /// only. CDDL `bus`.
 ///
-/// A bus sums the sends that target it, then runs its inserts, mute, fader
-/// and pan or balance. Its own sends may feed other buses if the bus graph
+/// A bus sums the sends that target it, then runs trim, polarity, its
+/// inserts, delay, mute, fader and pan or balance. Its own sends may feed other buses if the bus graph
 /// has no cycle. The bus decides where its pre-fader sources are taken
 /// ([`PreFaderPoint`]) and, if stereo, whether its post-fader sources
 /// follow the sending strip's pan.
@@ -395,6 +395,28 @@ pub struct Bus {
     /// Absent in the document while true.
     #[cbor(n(13), with = "crate::cbor::default_true", has_nil)]
     pub follow_pan: bool,
+    /// Key 14: trim of the summed sources in dB, before the inserts.
+    /// Absent in the document while 0.
+    #[cbor(
+        n(14),
+        with = "crate::cbor::float",
+        skip_if = "crate::cbor::is_default"
+    )]
+    pub trim_db: f32,
+    /// Key 15: polarity invert of the summed sources. Index 0 is the left
+    /// (or mono) side, index 1 the right; a mono bus keeps index 1 false.
+    /// Absent in the document while both are false.
+    #[cbor(n(15), skip_if = "crate::cbor::is_default")]
+    pub invert: [bool; 2],
+    /// Key 16: delay in milliseconds, after the inserts and before the
+    /// pre-fader tap: the operator's offset, not compensated. Absent in the
+    /// document while 0.
+    #[cbor(
+        n(16),
+        with = "crate::cbor::float",
+        skip_if = "crate::cbor::is_default"
+    )]
+    pub delay_ms: f32,
 }
 
 impl Bus {
@@ -415,6 +437,9 @@ impl Bus {
             solo: Solo::Off,
             pre_point: PreFaderPoint::AfterInserts,
             follow_pan: true,
+            trim_db: 0.0,
+            invert: [false; 2],
+            delay_ms: 0.0,
         }
     }
 }

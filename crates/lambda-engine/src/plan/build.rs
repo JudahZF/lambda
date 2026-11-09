@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
-use lambda_dsp::base::{GainStage, PeakMeter, alignment_samples, sum_into};
+use lambda_dsp::base::{GainStage, MAX_BUS_DELAY_MS, PeakMeter, delay_samples, sum_into};
 use lambda_dsp::{MAX_METERS, SampleRate, Width};
 use lambda_model::{BusSend, DirectTap, FxId, FxInstance, ParamRef, ParamValue, Show, Solo, Tap};
 use lambda_protocol::{MeterTap, RackReport, SpectrumTap};
@@ -21,8 +21,7 @@ use super::layout::{Job, OutputPlan, OutputSignal, Target, side_index};
 use super::meters::MeteredFx;
 use super::rack::{Rack, RackStats};
 use super::state::{
-    Compensation, Cue, CueDelay, InputStage, Insert, Source, StripState, Taps, linked_gain,
-    pan_into, polarity,
+    Compensation, Cue, CueDelay, Insert, Source, StripState, Taps, linked_gain, pan_into, polarity,
 };
 use super::{FxCells, Layout, Meters, ParamSlot, PlanConfig, PlanId, Planar};
 
@@ -501,25 +500,24 @@ impl Plan {
         let rate = self.config.rate;
         match (target, value) {
             (Target::Source(strip), ParamValue::Source(side)) => {
-                self.with_input(strip, |input| input.source = side);
+                self.strips[strip].state.borrow_mut().source = side;
             }
             (Target::Trim(strip), ParamValue::Number(db)) => {
-                self.with_input(strip, |input| input.trim.set_gain_db(db));
+                (self.strips[strip].state.borrow_mut().input.trim).set_gain_db(db);
             }
             (Target::Invert(strip, side), ParamValue::Switch(invert)) => {
-                self.with_input(strip, |input| {
-                    if let Some(slot) = input.polarity.get_mut(side) {
-                        *slot = polarity(invert);
-                    }
-                });
+                let mut state = self.strips[strip].state.borrow_mut();
+                if let Some(slot) = state.input.polarity.get_mut(side) {
+                    *slot = polarity(invert);
+                }
             }
-            (Target::Align(strip), ParamValue::Number(ms)) => {
-                let samples = alignment_samples(rate, ms);
-                self.with_input(strip, |input| {
-                    for delay in &mut input.align {
-                        delay.set_delay_samples(samples);
-                    }
-                });
+            (Target::Delay(strip), ParamValue::Number(ms)) => {
+                // The model keeps a channel within 10 ms; each ring clamps
+                // to its own maximum.
+                let samples = delay_samples(rate, ms, MAX_BUS_DELAY_MS);
+                for delay in &mut self.strips[strip].state.borrow_mut().input.delay {
+                    delay.set_delay_samples(samples);
+                }
             }
             (Target::Mute(strip), ParamValue::Switch(muted)) => {
                 self.strips[strip].state.borrow_mut().mute.set_muted(muted);
@@ -600,13 +598,6 @@ impl Plan {
         self.output.borrow()
     }
 
-    /// Runs `change` on the input stage of a channel. A bus has none.
-    fn with_input(&self, strip: usize, change: impl FnOnce(&mut InputStage)) {
-        if let Some(input) = &mut self.strips[strip].state.borrow_mut().input {
-            change(input);
-        }
-    }
-
     /// One channel: patch input, trim, polarity, alignment, then
     /// [`Plan::finish`]. `analysing` is the analyser mask of the block.
     fn run_channel(&self, index: usize, analysing: u32) {
@@ -614,33 +605,24 @@ impl Plan {
         let mut taps = cell.taps.borrow_mut();
         let mut state = cell.state.borrow_mut();
         let (taps, state) = (&mut *taps, &mut *state);
-        if let Some(input) = &mut state.input {
-            let first = self.layout.strips[index].inputs[side_index(input.source)];
-            let io = self.input.borrow();
-            for (side, channel) in taps.pre.iter_mut().enumerate() {
-                match first {
-                    Some(first) => channel.copy_from_slice(io.channel(first + side)),
-                    None => channel.fill(0.0),
-                }
-            }
-            drop(io);
-            self.tap(index, MeterTap::Input, &taps.pre, analysing);
-            linked_gain(&mut taps.pre, || input.trim.next_gain());
-            let stages = taps
-                .pre
-                .iter_mut()
-                .zip(input.polarity)
-                .zip(&mut input.align);
-            for ((channel, polarity), delay) in stages {
-                polarity.process(channel);
-                delay.process(channel);
+        let first = self.layout.strips[index].inputs[side_index(state.source)];
+        let io = self.input.borrow();
+        for (side, channel) in taps.pre.iter_mut().enumerate() {
+            match first {
+                Some(first) => channel.copy_from_slice(io.channel(first + side)),
+                None => channel.fill(0.0),
             }
         }
+        drop(io);
+        self.tap(index, MeterTap::Input, &taps.pre, analysing);
+        state.input.trim(&mut taps.pre);
+        state.input.delay(&mut taps.pre);
         taps.keep_pre_insert();
         self.finish(index, taps, state, analysing);
     }
 
-    /// One bus: gathers its sources in order, then [`Plan::finish`].
+    /// One bus: gathers its sources in order, trim and polarity, then
+    /// [`Plan::finish`] (with the bus delay after the inserts).
     fn run_bus(&self, index: usize, analysing: u32) {
         let cell = &self.strips[index];
         let mut taps = cell.taps.borrow_mut();
@@ -656,12 +638,13 @@ impl Plan {
             (source.borrow_mut()).mix(&from, state.follow_pan, &mut scratch, &mut taps.pre);
         }
         self.tap(index, MeterTap::Input, &taps.pre, analysing);
+        state.input.trim(&mut taps.pre);
         taps.keep_pre_insert();
         self.finish(index, &mut taps, &mut state, analysing);
     }
 
-    /// The common strip end: inserts, pre-fader tap, mute, fader,
-    /// post-fader tap, pan, meters. The post-fader meter reads before pan on a
+    /// The common strip end: inserts, the delay of a bus, pre-fader tap,
+    /// mute, fader, post-fader tap, pan, meters. The post-fader meter reads before pan on a
     /// mono strip and after balance on a stereo strip.
     ///
     /// An insert's detail meters cost one relaxed load while off. While on,
@@ -716,6 +699,9 @@ impl Plan {
                     cells.values(&values);
                 }
             }
+        }
+        if index >= self.layout.channels {
+            state.input.delay(&mut taps.pre);
         }
         self.tap(index, MeterTap::PreFader, &taps.pre, analysing);
         for (post, pre) in taps.post.iter_mut().zip(&taps.pre) {

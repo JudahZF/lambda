@@ -143,15 +143,14 @@ impl Show {
                 ChannelParam::InvertRight,
             )));
         }
-        if let Some(bus) = self
-            .buses
-            .iter()
-            .find(|bus| bus.width == Width::Mono && !bus.follow_pan)
-        {
-            return Err(ModelError::NoSuchParam(ParamRef::Bus(
-                bus.id,
-                BusParam::FollowPan,
-            )));
+        for bus in self.buses.iter().filter(|bus| bus.width == Width::Mono) {
+            let stereo_only = [
+                (bus.invert[1], BusParam::InvertRight),
+                (!bus.follow_pan, BusParam::FollowPan),
+            ];
+            if let Some((_, param)) = stereo_only.into_iter().find(|(set, _)| *set) {
+                return Err(ModelError::NoSuchParam(ParamRef::Bus(bus.id, param)));
+            }
         }
         let (value, spec) = self.param(&ParamRef::CueLevel)?;
         spec.check(ParamRef::CueLevel, value)

@@ -3,8 +3,8 @@
 //! real-time safe.
 
 use lambda_dsp::base::{
-    AlignmentDelay, GainStage, MAX_ALIGNMENT_MS, Mute, Pan, Polarity, Send, alignment_samples,
-    sum_into,
+    AlignmentDelay, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, Polarity, Send,
+    delay_samples, sum_into,
 };
 use lambda_dsp::{Fx, KernelConfig, ParamId, SampleRate, Width, flush_subnormal};
 use lambda_model::{Bus, BusSend, Channel, FxInstance, Solo, SourceSide, Tap};
@@ -121,23 +121,67 @@ impl MuteGains {
     }
 }
 
-/// The input stage of a channel: source selection, trim, polarity and
-/// alignment delay.
+/// The input stage of a strip: trim, polarity, and a delay per side. A
+/// channel's delay is its alignment, before the inserts (up to 10 ms); a
+/// bus's delay is after the inserts (up to 680 ms). Both are the
+/// operator's offset, not compensated.
 #[derive(Debug)]
 pub(super) struct InputStage {
-    pub(super) source: SourceSide,
     pub(super) trim: GainStage,
     pub(super) polarity: [Polarity; 2],
     /// One delay per side.
-    pub(super) align: Box<[AlignmentDelay]>,
+    pub(super) delay: Box<[AlignmentDelay]>,
+}
+
+impl InputStage {
+    /// The stage at `width`, settled. The delay memory for `max_ms` exists
+    /// from now on, so a change of delay needs no new plan.
+    fn new(
+        rate: SampleRate,
+        width: Width,
+        trim_db: f32,
+        invert: [bool; 2],
+        delay_ms: f32,
+        max_ms: f32,
+    ) -> Self {
+        let samples = delay_samples(rate, delay_ms, max_ms);
+        Self {
+            trim: GainStage::new(rate, trim_db),
+            polarity: invert.map(polarity),
+            delay: (0..width.channels())
+                .map(|_| {
+                    let mut delay = AlignmentDelay::new(rate, max_ms);
+                    delay.set_delay_samples(samples);
+                    delay.reset();
+                    delay
+                })
+                .collect(),
+        }
+    }
+
+    /// Applies the linked trim, then the polarity of each side, in place.
+    pub(super) fn trim(&mut self, signal: &mut Planar) {
+        linked_gain(signal, || self.trim.next_gain());
+        for (channel, polarity) in signal.iter_mut().zip(self.polarity) {
+            polarity.process(channel);
+        }
+    }
+
+    /// Applies the delay of each side, in place.
+    pub(super) fn delay(&mut self, signal: &mut Planar) {
+        for (channel, delay) in signal.iter_mut().zip(&mut self.delay) {
+            delay.process(channel);
+        }
+    }
 }
 
 /// The state of one channel or bus strip. It carries over to the next plan
 /// by strip ID.
 #[derive(Debug)]
 pub(super) struct StripState {
-    /// `Some` for a channel.
-    pub(super) input: Option<InputStage>,
+    /// The active source of a channel. A bus keeps A.
+    pub(super) source: SourceSide,
+    pub(super) input: InputStage,
     pub(super) mute: Mute,
     pub(super) fader: GainStage,
     pub(super) pan: Pan,
@@ -150,34 +194,50 @@ impl StripState {
     /// The state of `channel`, settled at its show values. With `fade`, the
     /// fader ramps up from off.
     pub(super) fn channel(rate: SampleRate, channel: &Channel, fade: bool) -> Self {
-        let samples = alignment_samples(rate, channel.align_ms);
-        let input = InputStage {
-            source: channel.source,
-            trim: GainStage::new(rate, channel.trim_db),
-            polarity: channel.invert.map(polarity),
-            align: (0..channel.width.channels())
-                .map(|_| {
-                    let mut delay = AlignmentDelay::new(rate);
-                    delay.set_delay_samples(samples);
-                    delay.reset();
-                    delay
-                })
-                .collect(),
-        };
-        let mut state = Self::base(rate, channel.mute, channel.fader_db, channel.pan, fade);
-        state.input = Some(input);
+        let input = InputStage::new(
+            rate,
+            channel.width,
+            channel.trim_db,
+            channel.invert,
+            channel.align_ms,
+            MAX_ALIGNMENT_MS,
+        );
+        let mut state = Self::base(
+            rate,
+            input,
+            channel.mute,
+            channel.fader_db,
+            channel.pan,
+            fade,
+        );
+        state.source = channel.source;
         state
     }
 
     /// The state of `bus`, settled at its show values. With `fade`, the
     /// fader ramps up from off.
     pub(super) fn bus(rate: SampleRate, bus: &Bus, fade: bool) -> Self {
-        let mut state = Self::base(rate, bus.mute, bus.fader_db, bus.pan, fade);
+        let input = InputStage::new(
+            rate,
+            bus.width,
+            bus.trim_db,
+            bus.invert,
+            bus.delay_ms,
+            MAX_BUS_DELAY_MS,
+        );
+        let mut state = Self::base(rate, input, bus.mute, bus.fader_db, bus.pan, fade);
         state.follow_pan = bus.follow_pan;
         state
     }
 
-    fn base(rate: SampleRate, muted: bool, fader_db: f32, pan: f32, fade: bool) -> Self {
+    fn base(
+        rate: SampleRate,
+        input: InputStage,
+        muted: bool,
+        fader_db: f32,
+        pan: f32,
+        fade: bool,
+    ) -> Self {
         let mut mute = Mute::new(rate);
         mute.set_muted(muted);
         mute.reset();
@@ -185,7 +245,8 @@ impl StripState {
         panner.set_position(pan / 100.0);
         panner.reset();
         Self {
-            input: None,
+            source: SourceSide::A,
+            input,
             mute,
             fader: faded_gain(rate, fader_db, fade),
             pan: panner,
@@ -517,7 +578,7 @@ impl Compensation {
     pub(super) fn new(rate: SampleRate, frames: u32) -> Self {
         let mut delay = Self {
             stages: (0..Self::stages(rate, frames))
-                .map(|_| AlignmentDelay::new(rate))
+                .map(|_| AlignmentDelay::new(rate, MAX_ALIGNMENT_MS))
                 .collect(),
         };
         delay.set(frames);
@@ -529,7 +590,7 @@ impl Compensation {
     pub(super) fn stages(rate: SampleRate, frames: u32) -> usize {
         let frames = usize::try_from(frames).unwrap_or(usize::MAX);
         frames
-            .div_ceil(alignment_samples(rate, MAX_ALIGNMENT_MS))
+            .div_ceil(delay_samples(rate, MAX_ALIGNMENT_MS, MAX_ALIGNMENT_MS))
             .max(1)
     }
 
