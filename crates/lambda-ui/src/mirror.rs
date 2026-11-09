@@ -150,6 +150,16 @@ pub enum Notice {
     /// A hand-over was refused: the other engine is not ready, for these
     /// reasons (none: it does not follow).
     PeerNotReady(Vec<NotReady>),
+    /// A line from the UI itself, such as what a paste did or why it did
+    /// not. It stays until it is dismissed or another notice comes.
+    Note {
+        /// The title, such as `Paste`.
+        title: &'static str,
+        /// The line.
+        line: String,
+        /// True when the UI refused the action.
+        refused: bool,
+    },
 }
 
 /// The UI's copy of the engine state.
@@ -300,6 +310,11 @@ impl Mirror {
         self.notice = None;
     }
 
+    /// Shows a note of the UI as the notice.
+    pub fn note(&mut self, note: Notice) {
+        self.notice = Some(note);
+    }
+
     /// The link closed: no response will come, and deltas stop. The show
     /// and the host report stay for display.
     pub fn disconnected(&mut self) {
@@ -364,7 +379,7 @@ impl Mirror {
                 {
                     self.accepted.insert(accepted.revision, edits.clone());
                 }
-                if !matches!(self.notice, Some(Notice::Refused(_))) {
+                if !matches!(self.notice, Some(Notice::Refused(_) | Notice::Note { .. })) {
                     self.notice = None;
                 }
             }

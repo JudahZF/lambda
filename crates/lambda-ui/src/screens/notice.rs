@@ -427,6 +427,7 @@ impl NoticeText {
     pub fn of(notice: &Notice, show: Option<&Show>) -> Self {
         let (title, message) = match notice {
             Notice::Rejected(rejection) => return Self::rejection(rejection, show),
+            Notice::Note { title, line, .. } => (*title, line.clone()),
             Notice::Invalid(error) => ("Not valid", model_error_text(error, show)),
             Notice::Stale => (
                 "Not applied",
@@ -764,7 +765,8 @@ fn line(
     }
 }
 
-/// The notice banner: the title in the fault colour, the first reason,
+/// The notice banner: the title in the fault colour (a note of the UI in
+/// the info colour, or the warn colour when it refused), the first reason,
 /// and at the right Dismiss and, when the line does not show everything,
 /// an action that opens [`Overlay::Reasons`]. Returns true when the
 /// operator dismisses the notice.
@@ -773,9 +775,14 @@ pub fn fault_line(ui: &mut Ui, cx: &mut Cx<'_>) -> bool {
         return false;
     };
     let text = NoticeText::of(notice, cx.mirror.show());
+    let token = match notice {
+        Notice::Note { refused: false, .. } => Token::Info,
+        Notice::Note { refused: true, .. } => Token::Warn,
+        _ => Token::Fault,
+    };
     let mut dismissed = false;
     let mut open = None;
-    line(ui, text.title, Token::Fault, &text.line, |actions| {
+    line(ui, text.title, token, &text.line, |actions| {
         dismissed = action(actions, "Dismiss  Esc", true, false).clicked();
         if text.has_more() {
             let label = match text.details.len() - 1 {

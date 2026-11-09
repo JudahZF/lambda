@@ -22,7 +22,7 @@ use lambda_model::{
     channel_count,
 };
 
-use crate::app::{Armed, Cx, Overlay, Screen, SendDraft};
+use crate::app::{Armed, Cx, Overlay, Screen, SendDraft, Target, act};
 use crate::edits::can_send;
 use crate::meters::{Peak, fraction};
 use crate::mirror::Mirror;
@@ -385,7 +385,7 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
     input_meter(&mut body, cx, &input);
     slots(&mut body, cx, show, &view);
     toggles(&mut body, cx, &view);
-    mix_toggle(&mut body, cx, &view);
+    mix_toggle(&mut body, cx, show, &view);
     let lower = Lower {
         inner,
         id,
@@ -498,8 +498,9 @@ fn footer(
     );
 }
 
-/// Mix: makes this strip the active mix, or ends it.
-fn mix_toggle(ui: &mut Ui, cx: &mut Cx<'_>, view: &StripView<'_>) {
+/// Mix: makes this strip the active mix, or ends it. With Copy or Paste
+/// armed, it is the target of the strip's sends.
+fn mix_toggle(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
     let id = ui.id().with(("strip-mix", view.strip));
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::hover());
     let on = cx.view.mix == Some(view.strip);
@@ -507,12 +508,52 @@ fn mix_toggle(ui: &mut Ui, cx: &mut Cx<'_>, view: &StripView<'_>) {
         StripRef::Channel(_) => "Put the sends of this channel on the bus faders",
         StripRef::Bus(_) => "Put the sends to this bus on the faders",
     };
-    if toggle_at(ui, rect, id, "Mix", true, on, Token::Accent)
-        .on_hover_text(hint)
-        .clicked()
-    {
+    let response = toggle_at(ui, rect, id, "Mix", true, on, Token::Accent);
+    if verb_target(
+        ui,
+        cx,
+        show,
+        Target::Sends(view.strip),
+        &response,
+        radius::CONTROL,
+    ) {
+        return;
+    }
+    if response.on_hover_text(hint).clicked() {
         cx.view.toggle_mix(view.strip);
     }
+}
+
+/// While the armed verb acts on `target`, marks `response`'s rectangle (an
+/// accent ring, a wash on hover) and does the verb on a click. Returns
+/// true while the verb has the target, so the caller skips its usual
+/// action.
+pub fn verb_target(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    target: Target,
+    response: &egui::Response,
+    corner: egui::CornerRadius,
+) -> bool {
+    let (Some(verb), true) = (cx.view.verb, target.armed(cx, show)) else {
+        return false;
+    };
+    let rect = response.rect;
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, corner, Token::Accent.color().gamma_multiply(0.18));
+    }
+    painter.rect_stroke(
+        rect,
+        corner,
+        egui::Stroke::new(HAIRLINE, Token::Accent.color()),
+        egui::StrokeKind::Inside,
+    );
+    if response.clone().on_hover_text(Target::hint(verb)).clicked() {
+        act(cx, show, target);
+    }
+    true
 }
 
 /// The colour of the active mix: its strip's colour.
@@ -813,11 +854,16 @@ fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
         ui.spacing_mut().item_spacing.y = space::S2;
         for index in 0..SLOTS {
             let (state, instance) = SlotState::of(cx, show, view.strip, view.inserts, index);
+            let slot = InsertSlot {
+                strip: view.strip,
+                index,
+            };
+            let target = Target::Insert(slot);
             let interactive = match state {
                 SlotState::Absent => false,
                 SlotState::Empty => cx.online,
                 _ => true,
-            };
+            } || target.armed(cx, show);
             let sense = if interactive {
                 Sense::click()
             } else {
@@ -826,6 +872,9 @@ fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
             let (rect, response) = ui.allocate_exact_size(Vec2::new(width, SLOT), sense);
             let add = first_empty == Some(usize::from(index));
             paint_slot(ui, cx, rect, &response, index, state, instance, add);
+            if verb_target(ui, cx, show, target, &response, radius::CONTROL) {
+                continue;
+            }
             let response = match (state, instance) {
                 (SlotState::NotRunning, Some(fx)) => {
                     response.on_hover_text(placeholder_text(fx.kind))
@@ -843,10 +892,6 @@ fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
                 cx.view.insert = Some(index);
                 cx.view.screen = Screen::Strip;
             } else {
-                let slot = InsertSlot {
-                    strip: view.strip,
-                    index,
-                };
                 cx.view.overlay = Some((Overlay::FxPicker(slot), response.rect.left_bottom()));
             }
         }

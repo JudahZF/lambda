@@ -16,7 +16,7 @@ use lambda_protocol::{
 
 use crate::connect::ConnectError;
 use crate::link::{EngineLink, LinkClosed, LinkState};
-use crate::mirror::{Mirror, Pending};
+use crate::mirror::{Mirror, Notice, Pending};
 
 /// One engine link and its mirror.
 pub struct Session {
@@ -74,6 +74,11 @@ impl Session {
     /// Clears the notice.
     pub fn dismiss_notice(&mut self) {
         self.mirror.dismiss();
+    }
+
+    /// Shows a note of the UI as the notice.
+    pub fn note(&mut self, note: Notice) {
+        self.mirror.note(note);
     }
 
     /// Takes the response to a show request, once it came.

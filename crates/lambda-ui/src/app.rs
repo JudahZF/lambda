@@ -9,19 +9,24 @@ use std::time::Duration;
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    BusId, ChannelId, DirectTap, Edit, FxId, InsertSlot, IoChannel, MidiPattern, OutputSource,
-    ParamRef, ParamSet, ParamValue, SceneId, SendParam, ShowId, SourceSide, StreamId, StripRef,
+    BusId, ChannelId, DirectTap, Edit, FxId, FxKind, InsertSlot, IoChannel, MidiPattern,
+    ModelError, OutputSource, ParamRef, ParamSet, ParamValue, SceneId, SendParam, Show, ShowId,
+    SourceSide, StreamId, StripRef,
 };
 use lambda_protocol::{ClientToken, EngineKind, PluginRequest, Request, RequestId, ShowRequest};
 
 use crate::connect::Connector;
-use crate::edits::{NewBus, NewChannels, SendForm};
+use crate::edits::{
+    Changes, Clipboard, Copied, InsertCopy, NewBus, NewChannels, SendForm, copy_strip,
+    paste_insert, paste_sends, paste_strip, reset_insert, reset_strip,
+};
 use crate::link::{EngineLink, LinkState};
-use crate::mirror::Mirror;
+use crate::mirror::{Mirror, Notice};
 use crate::network::NetworkLink;
 use crate::screens;
 use crate::screens::connect::ConnectView;
 use crate::screens::network::NetworkView;
+use crate::screens::notice::{model_error_text, object_name};
 use crate::screens::plugin::PluginView;
 use crate::screens::scenes::ScenesView;
 use crate::screens::setup::SetupView;
@@ -195,6 +200,279 @@ pub struct View {
     pub mix: Option<StripRef>,
     /// The send that a fader move adds in mix mode, until the show holds it.
     pub send_draft: Option<SendDraft>,
+    /// The armed verb of the top bar: the next click on a target acts.
+    pub verb: Option<Verb>,
+    /// What Copy copied, for Paste.
+    pub clipboard: Option<Clipboard>,
+}
+
+/// A verb of the top bar, as the Copy, Paste and Reset keys of a console.
+/// Once armed, a click on a target does the verb in place of the target's
+/// usual action. Copy disarms after one target; Paste and Reset stay armed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verb {
+    /// Copies an insert, a strip's processing or a strip's sends.
+    Copy,
+    /// Pastes the clipboard onto targets of its kind.
+    Paste,
+    /// Sets an insert or a strip's processing to its defaults.
+    Reset,
+}
+
+impl Verb {
+    /// Every verb, in top bar order.
+    pub const ALL: [Self; 3] = [Self::Copy, Self::Paste, Self::Reset];
+
+    /// The label of the verb's button and the title of its notes.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "Copy",
+            Self::Paste => "Paste",
+            Self::Reset => "Reset",
+        }
+    }
+}
+
+/// What a verb acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// One insert position: an insert slot of a mixer column, or an insert
+    /// block of the strip page.
+    Insert(InsertSlot),
+    /// The processing of a strip: its name tile, or its header on the
+    /// strip page.
+    Strip(StripRef),
+    /// The sends of a strip: its Mix button.
+    Sends(StripRef),
+}
+
+impl Target {
+    /// True if the armed verb acts on this target of `show`. Copy needs an
+    /// FX in an insert position; Paste needs a target of the clipboard's
+    /// kind (an insert position that the strip has); Reset needs an FX or
+    /// a strip. Paste and Reset need the link.
+    pub fn armed(self, cx: &Cx<'_>, show: &Show) -> bool {
+        let Some(verb) = cx.view.verb else {
+            return false;
+        };
+        let position = |slot: InsertSlot| {
+            show.strip(slot.strip)
+                .ok()
+                .and_then(|strip| strip.inserts().get(usize::from(slot.index)).copied())
+        };
+        let filled = |slot| matches!(position(slot), Some(Some(_)));
+        let copied = cx.view.clipboard.as_ref().map(|clip| &clip.copied);
+        match (verb, self) {
+            (Verb::Copy, Self::Insert(slot)) => filled(slot),
+            (Verb::Copy, _) => true,
+            (Verb::Paste, target) => {
+                cx.online
+                    && match (copied, target) {
+                        (Some(Copied::Insert(_)), Self::Insert(slot)) => position(slot).is_some(),
+                        (Some(Copied::Strip { .. }), Self::Strip(_))
+                        | (Some(Copied::Sends(_)), Self::Sends(_)) => true,
+                        _ => false,
+                    }
+            }
+            (Verb::Reset, Self::Insert(slot)) => cx.online && filled(slot),
+            (Verb::Reset, Self::Strip(_)) => cx.online,
+            (Verb::Reset, Self::Sends(_)) => false,
+        }
+    }
+
+    /// What a click on this target does while `verb` is armed, for its
+    /// hover.
+    pub const fn hint(verb: Verb) -> &'static str {
+        match verb {
+            Verb::Copy => "Copy this",
+            Verb::Paste => "Paste here",
+            Verb::Reset => "Reset to defaults",
+        }
+    }
+}
+
+/// Does the armed verb on `target` and shows one line of what it did, or
+/// why it did not, as the notice.
+pub fn act(cx: &mut Cx<'_>, show: &Show, target: Target) {
+    let Some(verb) = cx.view.verb else {
+        return;
+    };
+    let done = match verb {
+        Verb::Copy => {
+            cx.view.verb = None;
+            copy(cx.view, show, target)
+        }
+        Verb::Paste => paste(cx, show, target),
+        Verb::Reset => reset(cx, show, target),
+    };
+    let (line, refused) = match done {
+        Ok(line) => (line, false),
+        Err(line) => (line, true),
+    };
+    cx.commands.push(Command::Note(Notice::Note {
+        title: verb.label(),
+        line,
+        refused,
+    }));
+}
+
+/// The name of an insert position: `Vox insert 2`.
+fn slot_name(show: &Show, slot: InsertSlot) -> String {
+    format!(
+        "{} insert {}",
+        object_name(Some(show), &[], slot.strip.into()),
+        u16::from(slot.index) + 1
+    )
+}
+
+/// The name of an FX: its plug-in's name, or its kind's.
+fn fx_name(kind: FxKind, copy: &InsertCopy) -> String {
+    copy.plugin
+        .as_ref()
+        .map_or_else(|| kind.name().to_owned(), |data| data.plugin.name.clone())
+}
+
+/// The FX in `slot`, if any.
+fn fx_in(show: &Show, slot: InsertSlot) -> Option<FxId> {
+    show.strip(slot.strip)
+        .ok()?
+        .inserts()
+        .get(usize::from(slot.index))
+        .copied()
+        .flatten()
+}
+
+/// Copies `target` into the clipboard. Returns the line to show.
+fn copy(view: &mut View, show: &Show, target: Target) -> Result<String, String> {
+    let error = |error: ModelError| model_error_text(&error, Some(show));
+    let name = |strip: StripRef| object_name(Some(show), &[], strip.into());
+    let (copied, label) = match target {
+        Target::Insert(slot) => {
+            let fx =
+                fx_in(show, slot).ok_or_else(|| format!("{} is empty", slot_name(show, slot)))?;
+            let copy = InsertCopy::of(show.fx(fx).map_err(error)?);
+            let label = format!(
+                "{} from {}",
+                fx_name(copy.kind, &copy),
+                slot_name(show, slot)
+            );
+            (Copied::Insert(copy), label)
+        }
+        Target::Strip(strip) => (
+            copy_strip(show, strip).map_err(error)?,
+            format!("the processing of {}", name(strip)),
+        ),
+        Target::Sends(strip) => {
+            let sends = show.strip(strip).map_err(error)?.sends().to_vec();
+            let count = match sends.len() {
+                1 => "1 send".to_owned(),
+                count => format!("{count} sends"),
+            };
+            (
+                Copied::Sends(sends),
+                format!("{count} from {}", name(strip)),
+            )
+        }
+    };
+    let line = format!("Copied {label}");
+    view.clipboard = Some(Clipboard { copied, label });
+    Ok(line)
+}
+
+/// Sends `changes`: the transaction, then the parameter sets.
+fn send_changes(cx: &mut Cx<'_>, changes: Changes) {
+    if !changes.edits.is_empty() {
+        cx.transact(changes.edits);
+    }
+    if !changes.sets.is_empty() {
+        cx.commands
+            .push(Command::Request(Request::Set(changes.sets)));
+    }
+}
+
+/// Pastes the clipboard onto `target`. Returns the line to show.
+fn paste(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String> {
+    let Some(clipboard) = cx.view.clipboard.clone() else {
+        return Err("The clipboard is empty. Copy something first".to_owned());
+    };
+    let name = |strip: StripRef| object_name(Some(show), &[], strip.into());
+    let label = &clipboard.label;
+    let (changes, line) = match (&clipboard.copied, target) {
+        (Copied::Insert(copy), Target::Insert(slot)) => (
+            paste_insert(show, slot, copy),
+            format!("Pasted {label} to {}", slot_name(show, slot)),
+        ),
+        (Copied::Strip { inserts, input }, Target::Strip(strip)) => {
+            let changes =
+                paste_strip(show, strip, inserts, *input).map_err(|error| match error {
+                    ModelError::NoSuchSlot(slot) => format!(
+                        "{} has no insert {}, which the copy fills. Nothing is pasted",
+                        name(strip),
+                        u16::from(slot.index) + 1
+                    ),
+                    error => model_error_text(&error, Some(show)),
+                })?;
+            (Ok(changes), format!("Pasted {label} to {}", name(strip)))
+        }
+        (Copied::Sends(sends), Target::Sends(strip)) => {
+            let (changes, left_out) =
+                paste_sends(show, strip, sends).map_err(|e| model_error_text(&e, Some(show)))?;
+            let mut line = format!("Pasted {label} to {}", name(strip));
+            let names: Vec<&str> = left_out
+                .iter()
+                .filter_map(|bus| show.bus(*bus).ok().map(|bus| bus.name.as_str()))
+                .collect();
+            if !names.is_empty() {
+                line.push_str(". Left out the send to ");
+                line.push_str(&names.join(", "));
+                line.push_str(": it would make a loop");
+            }
+            if names.len() < left_out.len() {
+                line += ". Left out sends to buses that are gone";
+            }
+            (Ok(changes), line)
+        }
+        _ => return Err(format!("{label} does not paste there")),
+    };
+    send_changes(cx, changes.map_err(|e| model_error_text(&e, Some(show)))?);
+    Ok(line)
+}
+
+/// Resets `target` to its defaults. Returns the line to show.
+fn reset(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String> {
+    let error = |error: ModelError| model_error_text(&error, Some(show));
+    let (sets, line) = match target {
+        Target::Insert(slot) => {
+            let fx =
+                fx_in(show, slot).ok_or_else(|| format!("{} is empty", slot_name(show, slot)))?;
+            let plugin = show.fx(fx).is_ok_and(|fx| fx.kind == FxKind::Plugin);
+            let line = if plugin {
+                format!(
+                    "Turned bypass off on {}. A plug-in keeps its own values",
+                    slot_name(show, slot)
+                )
+            } else {
+                format!("Reset {} to its defaults", slot_name(show, slot))
+            };
+            (reset_insert(show, fx).map_err(error)?, line)
+        }
+        Target::Strip(strip) => (
+            reset_strip(show, strip).map_err(error)?,
+            format!(
+                "Reset the processing of {}",
+                object_name(Some(show), &[], strip.into())
+            ),
+        ),
+        Target::Sends(_) => return Err("Reset does not act on sends".to_owned()),
+    };
+    send_changes(
+        cx,
+        Changes {
+            edits: Vec::new(),
+            sets,
+        },
+    );
+    Ok(line)
 }
 
 /// A send that a fader move adds in mix mode. It lives from the first move
@@ -231,6 +509,8 @@ impl Default for View {
             layer_edit: false,
             mix: None,
             send_draft: None,
+            verb: None,
+            clipboard: None,
         }
     }
 }
@@ -269,6 +549,8 @@ pub enum Command {
     Show(ShowRequest),
     /// A plug-in request. Its answer goes to [`View::plugins`].
     Plugin(PluginRequest),
+    /// A note of the UI, shown as the notice.
+    Note(Notice),
 }
 
 /// What a screen draws with.
@@ -438,6 +720,8 @@ impl LambdaApp {
         self.view.armed = None;
         self.view.mix = None;
         self.view.send_draft = None;
+        self.view.verb = None;
+        self.view.clipboard = None;
         self.view.scenes = ScenesView::default();
         self.view.receive_delay = None;
         self.view.setup.forget_engine();
@@ -502,12 +786,13 @@ impl LambdaApp {
         let midi = self.session.take_midi();
         let engine_notices = self.report_notices(link, now);
         // While the pairing modal shows, Esc is for it alone. Else it
-        // closes the overlay, disarms, ends the mix, or dismisses the
-        // notice: the first that applies.
+        // closes the overlay, disarms a change, disarms the verb, ends the
+        // mix, or dismisses the notice: the first that applies.
         if host.pairing.is_none()
             && ui.input(|input| input.key_pressed(egui::Key::Escape))
             && self.view.overlay.take().is_none()
             && self.view.armed.take().is_none()
+            && self.view.verb.take().is_none()
             && self.view.mix.take().is_none()
         {
             self.session.dismiss_notice();
@@ -641,6 +926,10 @@ impl LambdaApp {
     fn send(&mut self, commands: Vec<Command>) {
         for command in commands {
             let _ = match command {
+                Command::Note(note) => {
+                    self.session.note(note);
+                    continue;
+                }
                 Command::Request(request) => self.session.request(request),
                 Command::Transact(edits) => self.session.transact(edits),
                 Command::Show(request) => {
@@ -769,6 +1058,8 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
         cx.view.screen = *screen;
         cx.view.overlay = None;
     }
+    left.add_space(space::S12);
+    verbs(&mut left, cx);
     let mix = cx
         .view
         .mix
@@ -853,6 +1144,57 @@ fn mix_state(ui: &mut Ui, mix: StripRef, name: &str, colour: Color32) -> bool {
     toggle(ui, "End mix", true, false, Token::Text, None)
         .on_hover_text("Esc also ends it")
         .clicked()
+}
+
+/// Copy, Paste and Reset, then the armed verb and the clipboard in words.
+/// A click arms a verb; a second click, or Esc, disarms it. Paste needs a
+/// clipboard.
+fn verbs(ui: &mut Ui, cx: &mut Cx<'_>) {
+    ui.spacing_mut().item_spacing.x = space::S4;
+    for verb in Verb::ALL {
+        let enabled = verb != Verb::Paste || cx.view.clipboard.is_some();
+        let on = cx.view.verb == Some(verb);
+        let hint = match verb {
+            Verb::Copy => "Copy an insert, a strip's processing (its name) or its sends (Mix)",
+            Verb::Paste => "Paste onto as many targets as you click. Esc ends",
+            Verb::Reset => "Set inserts or a strip's processing to the defaults. Esc ends",
+        };
+        if toggle(ui, verb.label(), enabled, on, Token::Accent, None)
+            .on_hover_text(hint)
+            .clicked()
+        {
+            cx.view.verb = if on { None } else { Some(verb) };
+        }
+    }
+    let clipboard = cx.view.clipboard.as_ref();
+    let targets = match clipboard.map(|clip| &clip.copied) {
+        Some(Copied::Insert(_)) => "insert positions",
+        Some(Copied::Strip { .. }) => "strip names",
+        Some(Copied::Sends(_)) => "Mix buttons",
+        None => "targets",
+    };
+    let (words, token) = match (cx.view.verb, clipboard) {
+        (Some(Verb::Copy), _) => (
+            "Copy: click an insert, a strip name or Mix".to_owned(),
+            Token::Text,
+        ),
+        (Some(Verb::Paste), Some(clip)) => (
+            format!("Paste {}: click {targets}", clip.label),
+            Token::Text,
+        ),
+        (Some(Verb::Reset), _) => (
+            "Reset: click inserts or strip names".to_owned(),
+            Token::Text,
+        ),
+        (_, Some(clip)) => (format!("Clipboard: {}", clip.label), Token::Dim),
+        (_, None) => return,
+    };
+    ui.add_space(space::S4);
+    let words = galley(ui, &words, Role::Body, token, 300.0);
+    let (rect, response) = ui.allocate_exact_size(words.size(), Sense::hover());
+    let full = words.job.text.clone();
+    ui.painter().galley(rect.min, words, token.color());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &full));
 }
 
 /// The engine pill: a dot and the engine's kind and state.

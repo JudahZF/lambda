@@ -352,6 +352,8 @@ mod tests {
             (Token::Fault, Token::Base),
             (Token::Fault, Token::FaultTint),
             (Token::Text, Token::FaultTint),
+            (Token::Text, Token::WarnTint),
+            (Token::Text, Token::InfoTint),
             (Token::Info, Token::Base),
             (Token::Info, Token::InfoTint),
             (Token::AccentText, Token::Accent),

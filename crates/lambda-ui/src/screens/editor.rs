@@ -16,7 +16,7 @@ use lambda_model::{
     ParamValue, SendParam, Show, Solo, SourceSide, Strip, StripRef, Tap, Width,
 };
 
-use crate::app::{Armed, Cx, Overlay};
+use crate::app::{Armed, Cx, Overlay, Target};
 use crate::edits::{can_send, sources};
 use crate::scale::{Scale, fader_label};
 use crate::screens::fx;
@@ -24,7 +24,7 @@ use crate::screens::mixer::{self, strip_label};
 use crate::screens::notice::reason_text;
 use crate::screens::strip::{
     Base, FaderLook, SLOTS, SlotState, base_param, fader, find_send, input_label, paint_rail,
-    peaks, placeholder_text, rail_colour, reduction, rejected, width_name,
+    peaks, placeholder_text, rail_colour, reduction, rejected, verb_target, width_name,
 };
 use crate::theme::widgets::{
     ButtonKind, ChipTone, button, card, chip, dashed_rect, galley, hatched_rect, inline_slider,
@@ -197,7 +197,7 @@ fn header_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: 
     row.painter()
         .rect_filled(bar, radius::SMALL, rail_colour(view.colour()));
     text(&mut row, strip_label(show, strip), Role::Mono, Token::Dim);
-    text(&mut row, view.name(), Role::Wordmark, Token::Text);
+    header_name(&mut row, cx, show, strip, view.name());
     row.add_space(space::S4);
     chip(&mut row, width_name(view.width()), ChipTone::Quiet, false);
     if let StripRef::Channel(id) = strip
@@ -254,6 +254,31 @@ fn header_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: 
     {
         cx.view.select(previous);
     }
+}
+
+/// The strip's name in the header. With a verb armed, it is the target of
+/// the strip's processing.
+fn header_name(row: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, name: &str) {
+    let words = galley(row, name, Role::Wordmark, Token::Text, 360.0);
+    let size = words.size() + Vec2::new(space::S4 * 2.0, 0.0);
+    let (rect, response) = row.allocate_exact_size(Vec2::new(size.x, CONTROL), Sense::click());
+    row.painter().galley(
+        Pos2::new(
+            rect.left() + space::S4,
+            rect.center().y - words.size().y / 2.0,
+        ),
+        words,
+        Token::Text.color(),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    verb_target(
+        row,
+        cx,
+        show,
+        Target::Strip(strip),
+        &response,
+        radius::CONTROL,
+    );
 }
 
 /// The reasons of the latest rejection that name this strip or its FX,
@@ -332,7 +357,8 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
         }
         let add = first_empty == Some(usize::from(index));
         let response = insert_block(ui, cx, strip, rect, index, state, instance, selected, add);
-        if !response.clicked() {
+        let target = Target::Insert(InsertSlot { strip, index });
+        if verb_target(ui, cx, show, target, &response, radius::CARD) || !response.clicked() {
             continue;
         }
         cx.view.insert = Some(index);
@@ -760,9 +786,11 @@ fn bus_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
         ui.spacing_mut().item_spacing.x = space::S6;
         let mix = StripRef::Bus(bus);
         let on = cx.view.mix == Some(mix);
-        if toggle(ui, "Mix", true, on, Token::Accent, None)
-            .on_hover_text("Put the sends to this bus on the mixer's faders")
-            .clicked()
+        let response = toggle(ui, "Mix", true, on, Token::Accent, None);
+        if !verb_target(ui, cx, show, Target::Sends(mix), &response, radius::CONTROL)
+            && response
+                .on_hover_text("Put the sends to this bus on the mixer's faders")
+                .clicked()
         {
             cx.view.toggle_mix(mix);
         }

@@ -16,11 +16,11 @@
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{Show, Solo, StripRef, Tap};
 
-use crate::app::{Cx, Overlay, Screen};
+use crate::app::{Cx, Overlay, Screen, Target};
 use crate::scale::fader_label;
 use crate::screens::mixer::{self, Slot, solo_of};
 use crate::screens::strip::{
-    MixRole, NARROW, STRIP_WIDTH, find_send, peaks, rail_colour, rejected,
+    MixRole, NARROW, STRIP_WIDTH, find_send, peaks, rail_colour, rejected, verb_target,
 };
 use crate::theme::widgets::{
     ChipTone, chip_at, chip_width, dashed_rect, dot, horizontal_meter, paint_text,
@@ -250,7 +250,7 @@ fn tile(
     index: usize,
 ) {
     tile_at(ui, cx, show, strip, label, rect, Some(index));
-    if cx.view.layer_edit {
+    if cx.view.layer_edit && !Target::Strip(strip).armed(cx, show) {
         dashed_rect(ui, rect.expand(space::S2), Token::Accent, radius::TILE);
         assign_target(ui, cx, rect, index);
     }
@@ -305,9 +305,11 @@ fn tile_at(
         } else {
             ChipTone::Quiet
         };
-        if chip_at(ui, chip, id.with("mix"), "Mix", tone, true)
-            .on_hover_text("Make this strip the active mix")
-            .clicked()
+        let response = chip_at(ui, chip, id.with("mix"), "Mix", tone, true);
+        if !verb_target(ui, cx, show, Target::Sends(strip), &response, radius::SMALL)
+            && response
+                .on_hover_text("Make this strip the active mix")
+                .clicked()
         {
             cx.view.toggle_mix(strip);
         }
@@ -353,6 +355,9 @@ fn tile_at(
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &name)
     });
+    if verb_target(ui, cx, show, Target::Strip(strip), &response, radius::TILE) {
+        return;
+    }
     if response.clicked() {
         cx.view.select(strip);
     }
