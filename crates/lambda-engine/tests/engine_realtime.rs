@@ -424,6 +424,7 @@ fn template() -> ChannelTemplate {
         Some(TemplateFx {
             kind,
             params: ParamValues::defaults(kind),
+            bypass: false,
         })
     };
     ChannelTemplate {

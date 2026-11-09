@@ -159,6 +159,14 @@ show-request = [0]                            ; List
              / [2]                            ; Save
              / [3, chunk]                     ; Upload
              / [4, show-id, u64]              ; Download: show, offset
+             / [5, tstr, starter]             ; New: name, content; replaces the running show
+             / [6, tstr]                      ; SaveAs: new ID and name, then stored
+             / [7, show-id]                   ; Delete a stored show; the running show stays
+             / [8, show-id, tstr]             ; Rename a stored show, and the running show
+                                              ; when it has this ID
+
+; The content of a new show. Each has the Standard channel template.
+starter = &( empty: 0, main-only: 1, front-of-house: 2, monitors: 3 )
 
 plugin-request = [0]                          ; Catalog: answer Plugins
                / [1, fx-id]                   ; Params of a plug-in instance: answer PluginParams
@@ -597,6 +605,7 @@ patch = {
 template-fx = {
   0 => fx-kind,
   1 => param-values,
+  ? 2 => bool,                                ; bypass; absent: false (encoders leave out false)
 }
 
 ; AES67 streams run only with the AES67 clock. The engine has 128 AES67

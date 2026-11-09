@@ -310,6 +310,7 @@ fn desk_session(link: &mut Link, vocal: ChannelId, main: BusId) {
                 Some(TemplateFx {
                     kind,
                     params: ParamValues::defaults(kind),
+                    bypass: false,
                 })
             })
             .collect(),

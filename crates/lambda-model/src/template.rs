@@ -24,6 +24,10 @@ pub struct TemplateFx {
     /// default.
     #[n(1)]
     pub params: ParamValues,
+    /// Key 2: true if the new FX instance is bypassed. Absent in the
+    /// document while false, so older templates load unchanged.
+    #[cbor(n(2), default, skip_if = "std::ops::Not::not")]
+    pub bypass: bool,
 }
 
 /// A named list of insert contents, for example HPF, gate, 4-band EQ and
@@ -45,7 +49,8 @@ pub struct ChannelTemplate {
 
 impl ChannelTemplate {
     /// The edits that add `channel` at position `at` and fill its inserts
-    /// from this template. `new_id` makes the ID of each new FX instance.
+    /// from this template, each FX instance bypassed as its template
+    /// position says. `new_id` makes the ID of each new FX instance.
     /// The channel's own inserts must be empty.
     ///
     /// # Errors
@@ -72,6 +77,7 @@ impl ChannelTemplate {
             let Some(content) = content else { continue };
             let mut fx = FxInstance::new(new_id(), content.kind, width);
             fx.params.0.extend(&content.params.0);
+            fx.bypass = content.bypass;
             edits.push(Edit::CreateFx {
                 fx,
                 slot: InsertSlot { strip, index },

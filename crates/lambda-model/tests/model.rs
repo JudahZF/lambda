@@ -17,9 +17,9 @@ use lambda_model::{
     InsertSlot, IoChannel, Layer, LayerId, LayerSize, Layers, LoadError, MAX_LATENCY_RESERVE,
     MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MidiAction, ModelError, ObjectRef,
     OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind, ParamRef, ParamSet,
-    ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay, SampleRate, SceneId,
-    ScopeRule, SendParam, Setting, Show, ShowId, Solo, SourceSide, StreamId, StripRef, StripSet,
-    Tap, TemplateFx, Width, load_show,
+    ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay, STANDARD_TEMPLATE,
+    SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo, SourceSide, Starter,
+    StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
 };
 use uuid::Uuid;
 
@@ -549,6 +549,7 @@ fn validation_names_each_fault() {
                 s.templates[0].inserts[1] = Some(TemplateFx {
                     kind: FxKind::Plugin,
                     params: lambda_model::ParamValues::default(),
+                    bypass: false,
                 });
             }),
             ModelError::TemplatePlugin {
@@ -1116,6 +1117,18 @@ fn recall_plan_respects_scope_safes_and_mute_timing() {
     assert!(plan.end.is_empty());
 }
 
+/// Templates saved before the bypass key load as not bypassed, and a
+/// template that bypasses nothing still encodes without the key.
+#[test]
+fn template_fx_without_bypass_key_is_not_bypassed() {
+    // {0: 6 (gate), 1: {}}
+    let old = [0xa2, 0x00, 0x06, 0x01, 0xa0];
+    let fx: TemplateFx = cbor::decode(&old).unwrap();
+    assert_eq!(fx.kind, FxKind::Gate);
+    assert!(!fx.bypass);
+    assert_eq!(cbor::encode(&fx), old);
+}
+
 #[test]
 fn template_fills_inserts_on_creation() {
     let mut show = example_show();
@@ -1138,12 +1151,16 @@ fn template_fills_inserts_on_creation() {
     let ids = [FxId(Uuid::from_u128(0x61)), FxId(Uuid::from_u128(0x62))];
     assert_eq!(ch.inserts, [Some(ids[0]), None, Some(ids[1]), None]);
     assert_eq!(show.fx(ids[1]).unwrap().kind, FxKind::Compressor);
+    // The example template bypasses its compressor position only.
+    assert!(!show.fx(ids[0]).unwrap().bypass);
+    assert!(show.fx(ids[1]).unwrap().bypass);
 
     let mut long = template;
     long.inserts.resize(5, None);
     long.inserts.push(Some(TemplateFx {
         kind: FxKind::Gate,
         params: lambda_model::ParamValues::default(),
+        bypass: false,
     }));
     assert_eq!(
         long.edits(
@@ -1156,4 +1173,85 @@ fn template_fills_inserts_on_creation() {
             positions: 6,
         })
     );
+}
+
+/// Every starter gives a valid show for any backend, and patches only I/O
+/// channels that the backend has.
+#[test]
+fn every_starter_validates_for_any_io_counts() {
+    for starter in Starter::ALL {
+        for (inputs, outputs) in [(0, 0), (2, 2), (8, 8), (64, 64)] {
+            let mut show = Show::new(
+                ShowId::generate(),
+                "New",
+                SampleRate::Hz48000,
+                ClockSource::Tunnel,
+            );
+            let edits = starter.edits(inputs, outputs).unwrap();
+            show.apply(&edits)
+                .unwrap_or_else(|error| panic!("{starter:?} at {inputs}x{outputs}: {error}"));
+            assert_eq!(show.templates.len(), 1);
+            assert_eq!(show.templates[0].name, STANDARD_TEMPLATE);
+            assert!(show.layers.layers.is_empty());
+            assert!(show.patch.inputs.iter().all(|p| p.input.0 < inputs));
+            for patch in &show.patch.outputs {
+                assert!(patch.output.0 + show_output_width(&show, patch.source) <= outputs);
+            }
+            let channels = match starter {
+                Starter::Empty | Starter::MainOnly => 0,
+                Starter::FrontOfHouse | Starter::Monitors if inputs == 0 => 8,
+                Starter::FrontOfHouse | Starter::Monitors => inputs.min(16),
+            };
+            assert_eq!(show.channels.len(), usize::from(channels), "{starter:?}");
+        }
+    }
+}
+
+fn show_output_width(show: &Show, source: OutputSource) -> u16 {
+    match source {
+        OutputSource::Bus(id) => lambda_model::channel_count(show.bus(id).unwrap().width),
+        OutputSource::Cue => 2,
+        OutputSource::Direct { channel, .. } => {
+            lambda_model::channel_count(show.channel(channel).unwrap().width)
+        }
+    }
+}
+
+/// The Standard template keeps audio flat: only the EQ is in, and every
+/// value is the catalogue default, so the EQ gains are 0 dB.
+#[test]
+fn standard_template_is_flat() {
+    let mut show = Show::new(
+        ShowId::generate(),
+        "New",
+        SampleRate::Hz48000,
+        ClockSource::Tunnel,
+    );
+    show.apply(&Starter::FrontOfHouse.edits(2, 2).unwrap())
+        .unwrap();
+    let channel = &show.channels[0];
+    let fx: Vec<&FxInstance> = channel
+        .inserts
+        .iter()
+        .map(|id| show.fx(id.unwrap()).unwrap())
+        .collect();
+    let kinds: Vec<(FxKind, bool)> = fx.iter().map(|fx| (fx.kind, fx.bypass)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (FxKind::HpLp, true),
+            (FxKind::Gate, true),
+            (FxKind::Eq4, false),
+            (FxKind::Compressor, true),
+        ]
+    );
+    let eq = fx[2];
+    for desc in eq
+        .kind
+        .params()
+        .iter()
+        .filter(|d| d.key.ends_with("gain_db"))
+    {
+        assert_eq!(eq.params.value(desc), 0.0, "{}", desc.key);
+    }
 }

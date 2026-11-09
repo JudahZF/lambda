@@ -72,10 +72,12 @@ pub fn demo_show() -> Show {
             Some(TemplateFx {
                 kind: FxKind::HpLp,
                 params: ParamValues::default(),
+                bypass: false,
             }),
             Some(TemplateFx {
                 kind: FxKind::Compressor,
                 params: ParamValues::default(),
+                bypass: false,
             }),
         ],
     }];

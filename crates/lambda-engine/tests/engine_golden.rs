@@ -53,7 +53,11 @@ fn template() -> ChannelTemplate {
         params
             .0
             .extend(values.iter().map(|&(id, value)| (ParamId(id), value)));
-        Some(TemplateFx { kind, params })
+        Some(TemplateFx {
+            kind,
+            params,
+            bypass: false,
+        })
     };
     ChannelTemplate {
         id: TemplateId::generate(),

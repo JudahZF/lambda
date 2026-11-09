@@ -10,6 +10,8 @@
 //! - [`Show::validate`] checks every model rule and returns a typed
 //!   [`ModelError`] that names the objects at fault.
 //! - [`Show::capture`] and [`Show::plan_recall`] store and recall scenes.
+//! - [`Starter::edits`] fills a new show: the Standard channel template,
+//!   and for most starters a main bus, channels and monitor buses.
 //!
 //! FX kinds and their parameter descriptors come from the `lambda-dsp`
 //! catalogue. A [`FxKind::Plugin`] instance carries its own plug-in data
@@ -29,6 +31,7 @@ mod param;
 mod patch;
 mod scene;
 mod show;
+mod starter;
 mod strip;
 mod template;
 mod validate;
@@ -59,6 +62,7 @@ pub use param::{
 pub use patch::{DirectTap, InputPatch, IoChannel, OutputPatch, OutputSource, Patch};
 pub use scene::{GroupSet, RecallPlan, RecallScope, Scene, ScopeRule, Setting, StripSet};
 pub use show::{ClockSource, CueBus, CueSource, FORMAT_VERSION, Format, Show};
+pub use starter::{STANDARD_TEMPLATE, Starter, standard_template};
 pub use strip::{
     BUS_INSERTS, Bus, BusPreset, BusProfile, BusSend, Channel, Colour, InsertCount, Solo,
     SourceSide, Strip, Tap, channel_count,
