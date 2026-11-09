@@ -18,8 +18,27 @@ pub enum Unit {
     Ratio,
     /// Percent, usually 0 to 100.
     Percent,
+    /// Semitones of pitch: 12 is one octave.
+    Semitones,
+    /// Cents of pitch: 100 is one semitone.
+    Cents,
+    /// Beats per minute.
+    Bpm,
+    /// Degrees of phase: 360 is one turn.
+    Degrees,
     /// No unit: a Q factor, a toggle or a choice index.
     None,
+}
+
+/// A part of an FX kind that owns some of its parameters, for example
+/// band 2 of an EQ or voice A of the pitch shifter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ParamGroup {
+    /// The name shown to operators, for example `Band 2` or `Voice A`.
+    pub name: &'static str,
+    /// The position of the part in the kind, from 1. It is unique within
+    /// the kind. Band `n` has index `n`, as in its keys (`band{n}_…`).
+    pub index: u8,
 }
 
 /// How a UI maps a control position to a value.
@@ -64,6 +83,13 @@ pub struct ParamDesc {
     pub taper: Taper,
     /// The value domain.
     pub kind: ParamKind,
+    /// The part of the kind that owns the parameter, or `None` for a
+    /// parameter of the whole kind.
+    pub group: Option<ParamGroup>,
+    /// The distance between allowed values, in the parameter unit, counted
+    /// from `min`. `None` means any value in range. Toggles and choices
+    /// have `None`: their kind already makes them whole numbers.
+    pub step: Option<f32>,
 }
 
 impl ParamDesc {
@@ -87,6 +113,8 @@ impl ParamDesc {
             default,
             taper: Taper::Linear,
             kind: ParamKind::Continuous,
+            group: None,
+            step: None,
         }
     }
 
@@ -111,6 +139,8 @@ impl ParamDesc {
             default,
             taper: Taper::Log,
             kind: ParamKind::Continuous,
+            group: None,
+            step: None,
         }
     }
 
@@ -126,6 +156,8 @@ impl ParamDesc {
             default: if default_on { 1.0 } else { 0.0 },
             taper: Taper::Linear,
             kind: ParamKind::Toggle,
+            group: None,
+            step: None,
         }
     }
 
@@ -151,6 +183,15 @@ impl ParamDesc {
             default: default as f32,
             taper: Taper::Linear,
             kind: ParamKind::Choice(labels),
+            group: None,
+            step: None,
         }
+    }
+
+    /// The same parameter in the group `name`, at `index` from 1.
+    #[must_use]
+    pub const fn in_group(mut self, name: &'static str, index: u8) -> Self {
+        self.group = Some(ParamGroup { name, index });
+        self
     }
 }

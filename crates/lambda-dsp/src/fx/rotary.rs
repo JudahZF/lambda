@@ -185,7 +185,8 @@ impl Kernel for Rotary {
             10.0,
             10_000.0,
             160.0,
-        ),
+        )
+        .in_group("Horn", 1),
         ParamDesc::log(
             4,
             "horn_brake_ms",
@@ -194,7 +195,8 @@ impl Kernel for Rotary {
             10.0,
             10_000.0,
             320.0,
-        ),
+        )
+        .in_group("Horn", 1),
         ParamDesc::log(
             5,
             "drum_accel_ms",
@@ -203,7 +205,8 @@ impl Kernel for Rotary {
             10.0,
             10_000.0,
             4_000.0,
-        ),
+        )
+        .in_group("Drum", 2),
         ParamDesc::log(
             6,
             "drum_brake_ms",
@@ -212,7 +215,8 @@ impl Kernel for Rotary {
             10.0,
             10_000.0,
             1_400.0,
-        ),
+        )
+        .in_group("Drum", 2),
         ParamDesc::linear(
             7,
             "balance_percent",

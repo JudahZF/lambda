@@ -20,7 +20,8 @@ look-ahead.
 The caller MUST pass finite values in the descriptor range. Unknown IDs have
 no effect. Band `n` has ID `n`. The "Centre" column is the exact centre
 frequency `f_n` in Hz (see Equations), rounded for display; the key and name
-use the nominal ISO label.
+use the nominal ISO label. The descriptors put band `n` in group `Band n`,
+index `n`. The output trim (ID 32) has no group.
 
 | ID | Key | Name | Unit | Min | Max | Default | Taper | Kind | Smoothing | Centre (Hz) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

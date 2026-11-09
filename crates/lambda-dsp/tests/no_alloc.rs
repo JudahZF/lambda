@@ -9,7 +9,8 @@ use lambda_dsp::base::{
     balance_gains, pan_gains, sum_into,
 };
 use lambda_dsp::{
-    Fx, FxKind, Kernel, KernelConfig, MAX_BLOCK_FRAMES, ParamDesc, ParamId, SampleRate, Width,
+    Fx, FxKind, Kernel, KernelConfig, MAX_BLOCK_FRAMES, ParamDesc, ParamId, Response, SampleRate,
+    Transfer, Width,
 };
 
 #[global_allocator]
@@ -23,6 +24,45 @@ fn check_parameters(params: &[ParamDesc], mut run: impl FnMut(ParamId, f32, usiz
             for frames in BLOCK_SIZES {
                 assert_no_alloc(|| run(param.id, value, frames));
             }
+        }
+    }
+}
+
+/// A view builds the curves of each visible effect and draws about 200
+/// points of each per frame: building and evaluating do not allocate.
+#[test]
+fn curves_build_and_evaluate_without_allocation() {
+    let params = [
+        (ParamId(18), 2_000.0),
+        (ParamId(19), 6.0),
+        (ParamId(2), 4.0),
+    ];
+    let points = || (0..200_u16).map(|n| 20.0 * 1_000.0_f32.powf(f32::from(n) / 199.0));
+    for kind in FxKind::ALL {
+        for rate in SampleRate::ALL {
+            assert_no_alloc(|| {
+                let responses = [
+                    Response::new(kind, params, rate),
+                    Response::full_range(kind, params, rate),
+                ];
+                for response in responses.iter().flatten() {
+                    for freq_hz in points() {
+                        black_box(response.db(freq_hz));
+                        for band in 0..response.band_count() {
+                            black_box(response.band_db(band, freq_hz));
+                            black_box(response.band_hz(band));
+                        }
+                    }
+                }
+                if let Some(transfer) = Transfer::new(kind, params, rate) {
+                    for level in points() {
+                        for band in 0..transfer.band_count() {
+                            black_box(transfer.output_db(band, -100.0 + level / 200.0));
+                        }
+                    }
+                    black_box(transfer.crossovers_hz());
+                }
+            });
         }
     }
 }

@@ -37,7 +37,8 @@ This table expands to the full parameter list: `n = 1..4` for `Eq4` and
 `n = 1..8` for `Eq8`. Bands are numbered from one, not zero. An ID such as
 `16n + 2` means integer multiplication and addition, not concatenation.
 The first band's IDs are 17–21; the last band's IDs are 65–69 or 129–133.
-Each band's settings and state are independent.
+Each band's settings and state are independent. The descriptors put band
+`n` in group `Band n`, index `n`.
 
 | ID | Key | Name | Unit | Min | Max | Default | Taper | Kind | Smoothing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

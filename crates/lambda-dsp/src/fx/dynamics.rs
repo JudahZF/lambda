@@ -57,6 +57,21 @@ impl CompressorType {
         }
     }
 
+    /// The gain computer of this type. Slow opto widens the knee to at
+    /// least [`OPTO_MIN_KNEE_DB`].
+    fn computer(self, threshold: f32, ratio: f32, knee: f32) -> GainComputer {
+        GainComputer {
+            threshold,
+            ratio,
+            knee: if self == Self::SlowOpto {
+                knee.max(OPTO_MIN_KNEE_DB)
+            } else {
+                knee
+            },
+            mode: CurveMode::Compress,
+        }
+    }
+
     /// The charge and discharge times of the release memory.
     fn memory_ms(self, release_ms: f32) -> (f32, f32) {
         match self {
@@ -80,6 +95,42 @@ impl Compressor {
         let (charge, discharge) = self.kind.memory_ms(self.release_ms);
         self.memory.set_times(charge, discharge, self.rate);
     }
+
+    /// The settled static curve.
+    pub(crate) fn transfer(&self) -> CompressorCurve {
+        CompressorCurve {
+            computer: self.kind.computer(
+                self.threshold.value(),
+                self.ratio.value(),
+                self.knee.value(),
+            ),
+            makeup_db: self.makeup.value(),
+            mix: self.mix.value() * 0.01,
+        }
+    }
+}
+
+/// The linear gain of a parallel mix: the dry path, mixed with a wet path
+/// of linear gain `wet_gain` by the wet fraction `mix` (0 to 1).
+pub(crate) fn parallel_gain(mix: f32, wet_gain: f32) -> f32 {
+    (1.0 - mix) + mix * wet_gain
+}
+
+/// The settled static curve of a [`Compressor`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CompressorCurve {
+    computer: GainComputer,
+    makeup_db: f32,
+    mix: f32,
+}
+
+impl CompressorCurve {
+    /// The output level for a key level of `input_db`, both in dBFS. At a
+    /// settled level every type's reduction is the gain-computer target.
+    pub(crate) fn output_db(&self, input_db: f32) -> f32 {
+        let wet = db_to_gain(self.makeup_db - self.computer.reduction_db(input_db));
+        input_db + gain_to_db(parallel_gain(self.mix, wet))
+    }
 }
 
 impl Kernel for Compressor {
@@ -91,7 +142,7 @@ impl Kernel for Compressor {
         ParamDesc::linear(5, "knee_db", "Knee", Unit::Db, 0.0, 24.0, 3.0),
         ParamDesc::linear(6, "makeup_db", "Make-up gain", Unit::Db, 0.0, 24.0, 0.0),
         ParamDesc::linear(7, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
-        ParamDesc::toggle(8, "key_hp_enabled", "Key high-pass", false),
+        ParamDesc::toggle(8, "key_hp_enabled", "Key high-pass", false).in_group("Key filter", 1),
         ParamDesc::log(
             9,
             "key_hp_freq_hz",
@@ -100,7 +151,8 @@ impl Kernel for Compressor {
             20.0,
             2_000.0,
             80.0,
-        ),
+        )
+        .in_group("Key filter", 1),
         ParamDesc::choice(
             10,
             "type",
@@ -174,16 +226,7 @@ impl Kernel for Compressor {
             let threshold = self.threshold.tick();
             let ratio = self.ratio.tick();
             let knee = self.knee.tick();
-            let curve = GainComputer {
-                threshold,
-                ratio,
-                knee: if self.kind == CompressorType::SlowOpto {
-                    knee.max(OPTO_MIN_KNEE_DB)
-                } else {
-                    knee
-                },
-                mode: CurveMode::Compress,
-            };
+            let curve = self.kind.computer(threshold, ratio, knee);
             let target = curve.reduction_db(level);
             let fast = self.detector.tick(target, f64::INFINITY);
             let reduction = match self.kind {
@@ -199,7 +242,7 @@ impl Kernel for Compressor {
             let mix = self.mix.tick() * 0.01;
             // Keep a fully dry path bit-identical, including very small samples.
             if mix > 0.0 {
-                let gain = (1.0 - mix) + mix * wet_gain;
+                let gain = parallel_gain(mix, wet_gain);
                 for channel in channels.iter_mut() {
                     channel[frame] = flush_subnormal(channel[frame] * gain);
                 }
@@ -266,6 +309,35 @@ impl KeyFilter {
     }
 }
 
+impl Gate {
+    /// The settled static curve of a closed gate.
+    pub(crate) fn transfer(&self) -> GateCurve {
+        GateCurve {
+            threshold: self.threshold.value(),
+            range: self.range.value(),
+        }
+    }
+}
+
+/// The settled static curve of a closed [`Gate`]: it opens at the threshold
+/// and attenuates by the range below it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GateCurve {
+    threshold: f32,
+    range: f32,
+}
+
+impl GateCurve {
+    /// The output level for a key level of `input_db`, both in dBFS.
+    pub(crate) fn output_db(self, input_db: f32) -> f32 {
+        if input_db >= self.threshold {
+            input_db
+        } else {
+            input_db - self.range
+        }
+    }
+}
+
 impl Kernel for Gate {
     const PARAMS: &'static [ParamDesc] = &[
         ParamDesc::linear(1, "threshold_db", "Threshold", Unit::Db, -80.0, 0.0, -36.0),
@@ -280,7 +352,8 @@ impl Kernel for Gate {
             "Key filter",
             &["Off", "High-pass", "Low-pass", "Band-pass"],
             0,
-        ),
+        )
+        .in_group("Key filter", 1),
         ParamDesc::log(
             8,
             "key_freq_hz",
@@ -289,7 +362,8 @@ impl Kernel for Gate {
             20.0,
             20_000.0,
             1_000.0,
-        ),
+        )
+        .in_group("Key filter", 1),
     ];
 
     fn latency(_rate: SampleRate) -> u32 {
@@ -409,6 +483,35 @@ pub struct Expander {
     reduction: f32,
 }
 
+impl Expander {
+    /// The settled static curve.
+    pub(crate) fn transfer(&self) -> ExpanderCurve {
+        ExpanderCurve {
+            computer: GainComputer {
+                threshold: self.threshold.value(),
+                ratio: self.ratio.value(),
+                knee: 0.0,
+                mode: CurveMode::Expand,
+            },
+            range: self.range.value(),
+        }
+    }
+}
+
+/// The settled static curve of an [`Expander`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExpanderCurve {
+    computer: GainComputer,
+    range: f32,
+}
+
+impl ExpanderCurve {
+    /// The output level for an input level of `input_db`, both in dBFS.
+    pub(crate) fn output_db(&self, input_db: f32) -> f32 {
+        input_db - self.computer.reduction_db(input_db).min(self.range)
+    }
+}
+
 impl Kernel for Expander {
     const PARAMS: &'static [ParamDesc] = &[
         ParamDesc::linear(1, "threshold_db", "Threshold", Unit::Db, -80.0, 0.0, -40.0),
@@ -502,6 +605,71 @@ pub struct DualExpander {
     reduction: f32,
 }
 
+impl DualExpander {
+    /// The settled static curve.
+    pub(crate) fn transfer(&self) -> DualCurve {
+        DualCurve::new(
+            self.upper_threshold.value(),
+            self.upper_ratio.value(),
+            self.lower_threshold.value(),
+            self.lower_ratio.value(),
+            self.range.value(),
+        )
+    }
+}
+
+/// The static law of a [`DualExpander`]: a gentle slope between the two
+/// thresholds and a steep slope below the lower one, limited to the range.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DualCurve {
+    upper: f32,
+    upper_ratio: f32,
+    /// The lower threshold, at most the upper one.
+    lower: f32,
+    lower_ratio: f32,
+    range: f32,
+}
+
+impl DualCurve {
+    fn new(upper: f32, upper_ratio: f32, lower: f32, lower_ratio: f32, range: f32) -> Self {
+        Self {
+            upper,
+            upper_ratio,
+            lower: lower.min(upper),
+            lower_ratio,
+            range,
+        }
+    }
+
+    /// The reduction target of a closed expander at a key level of `level`
+    /// dB, in dB.
+    fn closed_db(&self, level: f32) -> f32 {
+        let gentle = GainComputer {
+            threshold: self.upper,
+            ratio: self.upper_ratio,
+            knee: 0.0,
+            mode: CurveMode::Expand,
+        };
+        let steep = GainComputer {
+            threshold: self.lower,
+            ratio: self.lower_ratio,
+            knee: 0.0,
+            mode: CurveMode::Expand,
+        };
+        (gentle.reduction_db(level.max(self.lower)) + steep.reduction_db(level)).min(self.range)
+    }
+
+    /// The settled output level for a key level of `input_db`, both in
+    /// dBFS. Below the upper threshold the expander closes after its hold.
+    pub(crate) fn output_db(&self, input_db: f32) -> f32 {
+        if input_db >= self.upper {
+            input_db
+        } else {
+            input_db - self.closed_db(input_db)
+        }
+    }
+}
+
 impl Kernel for DualExpander {
     const PARAMS: &'static [ParamDesc] = &[
         ParamDesc::linear(
@@ -528,7 +696,7 @@ impl Kernel for DualExpander {
         ParamDesc::log(6, "attack_ms", "Attack", Unit::Ms, 0.05, 50.0, 1.0),
         ParamDesc::linear(7, "hold_ms", "Hold", Unit::Ms, 0.0, 2_000.0, 50.0),
         ParamDesc::log(8, "release_ms", "Release", Unit::Ms, 5.0, 4_000.0, 200.0),
-        ParamDesc::toggle(9, "key_hp_enabled", "Key high-pass", false),
+        ParamDesc::toggle(9, "key_hp_enabled", "Key high-pass", false).in_group("Key filter", 1),
         ParamDesc::log(
             10,
             "key_hp_freq_hz",
@@ -537,8 +705,9 @@ impl Kernel for DualExpander {
             20.0,
             4_000.0,
             100.0,
-        ),
-        ParamDesc::toggle(11, "key_lp_enabled", "Key low-pass", false),
+        )
+        .in_group("Key filter", 1),
+        ParamDesc::toggle(11, "key_lp_enabled", "Key low-pass", false).in_group("Key filter", 1),
         ParamDesc::log(
             12,
             "key_lp_freq_hz",
@@ -547,7 +716,8 @@ impl Kernel for DualExpander {
             200.0,
             20_000.0,
             8_000.0,
-        ),
+        )
+        .in_group("Key filter", 1),
     ];
 
     fn latency(_rate: SampleRate) -> u32 {
@@ -611,13 +781,16 @@ impl Kernel for DualExpander {
                 peak = peak.max(key.abs());
             }
             let level = gain_to_db(peak.max(LEVEL_FLOOR));
-            let upper = self.upper_threshold.tick();
-            let upper_ratio = self.upper_ratio.tick();
-            let lower = self.lower_threshold.tick().min(upper);
-            let lower_ratio = self.lower_ratio.tick();
-            let range = self.range.tick();
+            let curve = DualCurve::new(
+                self.upper_threshold.tick(),
+                self.upper_ratio.tick(),
+                self.lower_threshold.tick(),
+                self.lower_ratio.tick(),
+                self.range.tick(),
+            );
+            let range = curve.range;
             let hold = self.hold.tick();
-            if level >= upper {
+            if level >= curve.upper {
                 self.open = true;
                 self.hold_remaining = hold_frames(hold, self.rate);
             } else if self.open {
@@ -630,19 +803,7 @@ impl Kernel for DualExpander {
             let target = if self.open {
                 0.0
             } else {
-                let gentle = GainComputer {
-                    threshold: upper,
-                    ratio: upper_ratio,
-                    knee: 0.0,
-                    mode: CurveMode::Expand,
-                };
-                let steep = GainComputer {
-                    threshold: lower,
-                    ratio: lower_ratio,
-                    knee: 0.0,
-                    mode: CurveMode::Expand,
-                };
-                (gentle.reduction_db(level.max(lower)) + steep.reduction_db(level)).min(range)
+                curve.closed_db(level)
             };
             let lift = self.detector.tick(range - target, f64::from(range));
             let reduction = (range - lift).max(0.0);
@@ -684,7 +845,7 @@ pub(crate) enum CurveMode {
     Expand,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct GainComputer {
     pub(crate) threshold: f32,
     pub(crate) ratio: f32,

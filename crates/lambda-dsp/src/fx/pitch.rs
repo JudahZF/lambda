@@ -33,32 +33,32 @@ macro_rules! voice_params {
                     $base + 1,
                     concat!("voice_", $key, "_semitones"),
                     concat!("Voice ", $name, " pitch"),
-                    Unit::None, -12.0, 12.0, 0.0,
-                ),
+                    Unit::Semitones, -12.0, 12.0, 0.0,
+                ).in_group(concat!("Voice ", $name), $base / 16),
                 ParamDesc::linear(
                     $base + 2,
                     concat!("voice_", $key, "_fine_cents"),
                     concat!("Voice ", $name, " fine"),
-                    Unit::None, -50.0, 50.0, $cents,
-                ),
+                    Unit::Cents, -50.0, 50.0, $cents,
+                ).in_group(concat!("Voice ", $name), $base / 16),
                 ParamDesc::linear(
                     $base + 3,
                     concat!("voice_", $key, "_delay_ms"),
                     concat!("Voice ", $name, " delay"),
                     Unit::Ms, 0.0, MAX_DELAY_MS, $delay_ms,
-                ),
+                ).in_group(concat!("Voice ", $name), $base / 16),
                 ParamDesc::linear(
                     $base + 4,
                     concat!("voice_", $key, "_level_db"),
                     concat!("Voice ", $name, " level"),
                     Unit::Db, f32::NEG_INFINITY, 0.0, 0.0,
-                ),
+                ).in_group(concat!("Voice ", $name), $base / 16),
                 ParamDesc::linear(
                     $base + 5,
                     concat!("voice_", $key, "_pan_percent"),
                     concat!("Voice ", $name, " pan"),
                     Unit::Percent, -100.0, 100.0, $pan,
-                ),
+                ).in_group(concat!("Voice ", $name), $base / 16),
             )+
         ]
     };

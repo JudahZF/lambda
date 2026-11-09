@@ -39,6 +39,10 @@ extension.
 | 6 | `stages` | Stages | none | 0 | 1 | 0 | linear | choice: `Single`, `Dual` | 20 ms crossfade: the stage-two blend ramps linearly from 0 to 1 or back |
 | 7 | `stage_two_drive_db` | Stage two drive | dB | 0 | 24 | 6 | linear | continuous | 20 ms, linear in dB |
 
+The descriptors group the stages: `Stage 1` (index 1) holds ID 1, `Tone`
+(index 2) IDs 2–3 and `Stage 2` (index 3) IDs 6–7. Output and mix have no
+group.
+
 Why a choice and a drive, not a drive alone: `Single` is an exact bypass, so
 old shows stay bit-identical, and the drive keeps its full range in `Dual`.
 At 0 dB stage-two drive the second stage still colours loud signals with

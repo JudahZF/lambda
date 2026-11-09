@@ -63,6 +63,7 @@ Each band has these ten parameters. Replace `N` with the band number.
 
 Default frequencies: band 1 120 Hz, band 2 480 Hz, band 3 2000 Hz, band 4
 8500 Hz, as `Eq4`. The IDs are 17 to 26, 33 to 42, 49 to 58 and 65 to 74.
+The descriptors put band `N` in group `Band N`, index `N`.
 
 `bandN_gain_db` is the static gain. `bandN_range_db` is the largest dynamic
 move from the static gain. Its sign selects the direction: negative cuts and
@@ -83,7 +84,8 @@ bit-exact pass-through.
 | 5 | `output_db` | Output | dB | -24 | 24 | 0 | Linear | Continuous | Ramp in dB |
 
 Each band has these six parameters. Replace `N` with the band number. The
-IDs are 17 to 22, 33 to 38, 49 to 54 and 65 to 70.
+IDs are 17 to 22, 33 to 38, 49 to 54 and 65 to 70. The descriptors put
+band `N` in group `Band N`, index `N`. IDs 1 to 5 have no group.
 
 | ID | Key | Name | Unit | Min | Max | Default | Taper | Kind | Smoothing |
 | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |

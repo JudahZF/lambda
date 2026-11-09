@@ -56,6 +56,26 @@ fn time_coefficient(rate: SampleRate, time_ms: f32) -> f32 {
     (-1000.0 / (f64::from(time_ms) * f64::from(rate.hz()))).exp() as f32
 }
 
+/// The reduction in dB that a band level of `level_db` asks for: the excess
+/// over the threshold, at most the amount (a hard knee of ratio infinity).
+fn wanted_reduction_db(level_db: f32, threshold_db: f32, amount_db: f32) -> f32 {
+    (level_db - threshold_db).clamp(0.0, amount_db)
+}
+
+/// The settled static curve of a [`DeEsser`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeEsserCurve {
+    threshold: f32,
+    amount: f32,
+}
+
+impl DeEsserCurve {
+    /// The output level for a band RMS level of `input_db`, both in dBFS.
+    pub(crate) fn output_db(self, input_db: f32) -> f32 {
+        input_db - wanted_reduction_db(input_db, self.threshold, self.amount)
+    }
+}
+
 /// A linked wideband de-esser with a band-pass RMS detector.
 #[derive(Debug)]
 pub struct DeEsser {
@@ -82,7 +102,7 @@ impl DeEsser {
             self.power_coefficient * self.band_power + (1.0 - self.power_coefficient) * power,
         );
         let desired_db = if self.band_power > 0.0 {
-            (10.0 * self.band_power.log10() - threshold_db).clamp(0.0, amount_db)
+            wanted_reduction_db(10.0 * self.band_power.log10(), threshold_db, amount_db)
         } else {
             0.0
         };
@@ -96,6 +116,16 @@ impl DeEsser {
         );
         self.block_reduction_db = self.block_reduction_db.max(self.reduction_db);
         db_to_gain(-self.reduction_db)
+    }
+}
+
+impl DeEsser {
+    /// The settled static curve.
+    pub(crate) fn transfer(&self) -> DeEsserCurve {
+        DeEsserCurve {
+            threshold: self.threshold.value(),
+            amount: self.amount.value(),
+        }
     }
 }
 
