@@ -4,7 +4,7 @@
 //! model applies them deterministically: the engine broadcasts committed
 //! changes, and every client replays them on its own copy of the show.
 
-use lambda_dsp::SampleRate;
+use lambda_dsp::{SampleRate, Width};
 use minicbor::{Decode, Encode};
 
 use crate::aes67::{Aes67Receive, Aes67Send, ReceiveDelay};
@@ -15,7 +15,7 @@ use crate::id::{
     BusId, ChannelId, FxId, LayerId, ObjectRef, SceneId, StreamId, StripRef, TemplateId,
 };
 use crate::layer::{Layer, LayerSize};
-use crate::param::{ParamRef, ParamSet};
+use crate::param::{ChannelParam, ParamRef, ParamSet};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
 use crate::scene::{RecallScope, Scene, StripSet};
 use crate::show::{ClockSource, CueSource, Show};
@@ -269,6 +269,22 @@ pub enum Edit {
     /// Sets the number of columns that a surface shows of a layer.
     #[n(38)]
     SetLayerSize(#[n(0)] LayerSize),
+    /// Makes a channel or a bus mono or stereo. The strip keeps its ID, its
+    /// values, its sends and its place in scenes, safes, the MIDI map and
+    /// the layers. Each of its FX instances gets the new width and keeps
+    /// its ID, values and bypass. To mono, a channel's stereo-only values
+    /// go back to their defaults, and every reference to them goes. The
+    /// patch does not move: the show must validate at the new width. The
+    /// same width changes nothing.
+    #[n(39)]
+    SetWidth {
+        /// The strip.
+        #[n(0)]
+        strip: StripRef,
+        /// The new width.
+        #[cbor(n(1), with = "crate::cbor::width")]
+        width: Width,
+    },
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -286,19 +302,29 @@ pub enum Change {
     Show(#[n(0)] Box<Show>),
 }
 
-/// An object or a send that an edit removed.
+/// An object, a send or a group of parameters that an edit removed.
 #[derive(Clone, Copy)]
 enum Gone {
     Strip(StripRef),
     Fx(FxId),
     Send(StripRef, BusId),
     Scene(SceneId),
+    /// The stereo-only parameters of a channel that became mono.
+    StereoParams(ChannelId),
+}
+
+/// True for a parameter that only a stereo channel has.
+const fn stereo_only(param: ChannelParam) -> bool {
+    matches!(param, ChannelParam::InvertRight)
 }
 
 impl Gone {
     /// True if `target` refers to the removed object.
     fn hits(self, target: &ParamRef) -> bool {
         match (self, *target) {
+            (Self::StereoParams(gone), ParamRef::Channel(id, param)) => {
+                gone == id && stereo_only(param)
+            }
             (
                 Self::Strip(StripRef::Channel(gone)),
                 ParamRef::Channel(id, _)
@@ -573,7 +599,39 @@ impl Show {
                 self.plugin_mut(*fx)?.reserve = *frames;
                 Ok(())
             }
+            Edit::SetWidth { strip, width } => self.set_width(*strip, *width),
         }
+    }
+
+    /// Sets the width of a strip and of its FX instances. Validation checks
+    /// the patch and the bus inputs at the new width.
+    fn set_width(&mut self, strip: StripRef, width: Width) -> Result<(), ModelError> {
+        let inserts = match strip {
+            StripRef::Channel(id) => {
+                let index = self.channel_index(id)?;
+                let channel = &mut self.channels[index];
+                channel.width = width;
+                if width == Width::Mono {
+                    channel.clear_stereo_values();
+                }
+                &channel.inserts
+            }
+            StripRef::Bus(id) => {
+                let index = self.bus_index(id)?;
+                let bus = &mut self.buses[index];
+                bus.width = width;
+                &bus.inserts
+            }
+        };
+        for fx in &mut self.fx {
+            if inserts.contains(&Some(fx.id)) {
+                fx.width = width;
+            }
+        }
+        if let (StripRef::Channel(id), Width::Mono) = (strip, width) {
+            self.purge_all(&[Gone::StereoParams(id)]);
+        }
+        Ok(())
     }
 
     /// The plug-in data of `fx`.

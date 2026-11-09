@@ -114,6 +114,16 @@ call. They match Tunnel `docs/architecture.md` section 10.
   without freezing or resetting either history. An operator's
   alignment delay is a deliberate offset: it is not compensated, it is not
   part of the declared latency, and changing it does not recompile.
+- **Recompile.** A new plan takes over the state of what survives: a strip
+  by its ID and width, an FX instance by its ID, kind and width (also after
+  `MoveFx`), a bus source by its sending strip, that strip's width and the
+  bus, a rack by its strip, width and plug-in IDs. So effects, delay lines
+  and ramps continue. A new strip or send fades in from off (the 10 ms
+  gain ramp). A width change (`Edit::SetWidth`) keeps the strip's ID in
+  the model but rebuilds its path: its strip state, sends, kernels (with
+  the show's values) and rack start again at the new width and fade in.
+  The old path stops at the swap, as a removed strip's path does, and a
+  direct output, which has no fade, changes at once.
 - A channel **direct output** (`OutputSource::Direct`) sends one channel to
   outputs at the channel's width. It is never panned. Its tap
   (`DirectTap`) is one of:
@@ -326,7 +336,12 @@ are atomics in the plan; the control thread reads them about every 33 ms
 ## 6. Identity and persistence
 
 - Every model object has a stable 128-bit ID (UUIDv7). Names and order are
-  separate from IDs.
+  separate from IDs, and so is the width of a strip: `Edit::SetWidth`
+  changes a channel or a bus between mono and stereo, and the strip and
+  its FX instances keep their IDs, values and places in scenes, safes, the
+  MIDI map and the layers. To mono, a channel's stereo-only values go back
+  to their defaults and every reference to them goes. The patch does not
+  move: the show must validate at the new width.
 - Layers (`Layers`, key 16) are the operator's pages of strips for
   surfaces, as on a console: each layer is a row of columns that hold a
   strip or nothing, and the layer size (8, 12 or 16) says how many a

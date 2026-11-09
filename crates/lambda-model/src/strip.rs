@@ -320,6 +320,12 @@ impl Channel {
             solo: Solo::Off,
         }
     }
+
+    /// Sets every value that only a stereo channel uses back to its
+    /// default. A change to mono calls it.
+    pub fn clear_stereo_values(&mut self) {
+        self.invert[1] = false;
+    }
 }
 
 /// A mix bus. Every bus has the same features; the preset sets defaults

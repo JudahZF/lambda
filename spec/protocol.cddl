@@ -866,6 +866,7 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [36, layer-id]                         ; RemoveLayer
      / [37, layer-id, u32]                    ; MoveLayer: layer, to
      / [38, layer-size]                       ; SetLayerSize
+     / [39, strip-ref, width]                 ; SetWidth: the strip keeps its ID
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets

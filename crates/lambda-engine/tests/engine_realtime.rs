@@ -6,7 +6,8 @@
 //!   every pool helper run under `assert_no_alloc`. An allocation or a free
 //!   there aborts the test binary. Each added channel runs with the FX
 //!   detail meters of its inserts, the output meters and an analyser tap
-//!   on, through every plan swap.
+//!   on, through every plan swap. Each added channel also changes to
+//!   stereo, so a width change swaps the plan too.
 //! - One block of latency (section 5): the simulated device waits for the
 //!   lead after each block, so no block is late. A unity-gain path (input 0
 //!   to the main bus to output 0) must then play every input block exactly
@@ -373,6 +374,23 @@ impl Driver {
         inserts
     }
 
+    /// Makes the added channel stereo on inputs 0 and 1: a plan swap with
+    /// new kernels at the new width.
+    fn make_stereo(&mut self, id: ChannelId) {
+        self.accept(vec![
+            Edit::SetWidth {
+                strip: StripRef::Channel(id),
+                width: Width::Stereo,
+            },
+            Edit::PatchInput(InputPatch {
+                channel: id,
+                side: SourceSide::A,
+                input: IoChannel(0),
+            }),
+        ]);
+        self.run_blocks(10);
+    }
+
     /// Moves the aux path: ramps, switches and FX parameters.
     fn move_aux_path(&mut self, added: ChannelId, inserts: &[FxId], mute: bool) {
         let fx = self.fixture.fx;
@@ -595,6 +613,7 @@ fn live_engine_takes_transactions_and_sets_during_audio_without_allocation_or_gl
         driver.subscribe_views(&added, id, &inserts);
         driver.move_aux_path(id, &inserts, cycle % 2 == 1);
         driver.wait_for_meter(id, inserts[0]);
+        driver.make_stereo(id);
         driver.toggle_aux_delay();
         if cycle == OVERSIZED_CYCLE {
             driver.reject_oversized();

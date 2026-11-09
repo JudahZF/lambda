@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use atomic_refcell::AtomicRefCell;
+use lambda_dsp::Width;
 use lambda_model::{FxId, PluginParamId, PluginPlatform, PluginRef};
 use lambda_protocol::PluginParam;
 
@@ -139,6 +140,7 @@ impl RackHost for FakeRacks {
             .collect();
         let control = Arc::new(FakeRack {
             ids: rack.plugins.iter().map(|fx| fx.id).collect(),
+            width: rack.width,
             gains,
             states: Mutex::new(states),
             latency: AtomicU32::new(0),
@@ -196,6 +198,8 @@ impl RackHost for FakeRacks {
 #[derive(Debug)]
 pub struct FakeRack {
     ids: Vec<FxId>,
+    /// The width that the engine opened the rack at.
+    width: Width,
     /// The linear gain of each plug-in, as `f32` bits.
     gains: Box<[AtomicU32]>,
     /// The state of each plug-in, as the worker holds it.
@@ -213,6 +217,11 @@ impl FakeRack {
     /// The plug-in instances of the rack, in signal order.
     pub fn ids(&self) -> &[FxId] {
         &self.ids
+    }
+
+    /// The width that the engine opened the rack at.
+    pub fn width(&self) -> Width {
+        self.width
     }
 
     /// The worker crashes: the next read or publish faults.

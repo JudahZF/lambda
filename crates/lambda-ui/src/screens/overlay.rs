@@ -685,9 +685,9 @@ fn layer_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> Outcome {
     cancel(ui, outcome)
 }
 
-/// A strip's settings: its name, colour and place; for a channel, Save
-/// inserts as template; Name strips; and Remove, which asks first. A
-/// change goes at once; the popover stays.
+/// A strip's settings: its name, colour, place and width; for a channel,
+/// Save inserts as template; Name strips; and Remove. A width change and
+/// Remove ask first; every other change goes at once. The popover stays.
 fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) -> Outcome {
     let Ok(view) = show.strip(strip) else {
         return Outcome::Close;
@@ -744,6 +744,7 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
         }
     });
     place_row(ui, cx, show, strip);
+    width_row(ui, cx, show, strip, view.width());
     if let StripRef::Channel(channel) = strip
         && action(ui, "Save inserts as template…", online, false)
             .on_hover_text("A template that new channels can start from")
@@ -767,6 +768,42 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
         }
     });
     outcome
+}
+
+/// Mono and Stereo, the current one marked. A click on the other one asks
+/// first: a line says what the change does, then Confirm sends it.
+fn width_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, width: Width) {
+    let online = cx.online;
+    choice_row(ui, "Width", |ui| {
+        for (label, choice) in [("Mono", Width::Mono), ("Stereo", Width::Stereo)] {
+            let current = width == choice;
+            if toggle(ui, label, online, current, Token::Text, None).clicked() && !current {
+                cx.view.armed = Some(Armed::SetWidth(strip));
+            }
+        }
+    });
+    if cx.view.armed != Some(Armed::SetWidth(strip)) {
+        return;
+    }
+    let other = match width {
+        Width::Mono => Width::Stereo,
+        Width::Stereo => Width::Mono,
+    };
+    note(ui, &edits::width_note(show, strip, other), Token::Dim);
+    ui.horizontal(|ui| {
+        let confirm = format!("Confirm {}", width_name(other));
+        if action(ui, &confirm, online, true).clicked() {
+            cx.view.armed = None;
+            cx.commands.push(Command::Transact(vec![Edit::SetWidth {
+                strip,
+                width: other,
+            }]));
+        }
+        if action(ui, "Cancel", true, false).clicked() {
+            cx.view.armed = None;
+        }
+    });
+    ui.add_space(space::S8);
 }
 
 /// Names a strip and the next strips of its kind: a prefix, the first
