@@ -295,6 +295,49 @@ mod tests {
         }
     }
 
+    /// Groups name one part each: one index has one name and one name has
+    /// one index. A `band{n}_…` key is in group `Band n`, index `n`. A
+    /// default lies on its step grid.
+    #[test]
+    fn param_groups_and_steps_are_consistent() {
+        let lists = FxKind::KERNELS
+            .into_iter()
+            .map(|kind| (kind.name(), kind.params()))
+            .chain([("base", Base::PARAMS)]);
+        for (owner, params) in lists {
+            let groups: HashSet<(u8, &str)> = params
+                .iter()
+                .filter_map(|p| p.group.map(|group| (group.index, group.name)))
+                .collect();
+            let indices: HashSet<u8> = groups.iter().map(|(index, _)| *index).collect();
+            let names: HashSet<&str> = groups.iter().map(|(_, name)| *name).collect();
+            assert_eq!(
+                indices.len(),
+                groups.len(),
+                "{owner}: an index has two names"
+            );
+            assert_eq!(names.len(), groups.len(), "{owner}: a name has two indices");
+            assert!(!indices.contains(&0), "{owner}: group indices start at 1");
+            for p in params {
+                if let Some(band) = p
+                    .key
+                    .strip_prefix("band")
+                    .and_then(|rest| rest.split_once('_'))
+                    .and_then(|(number, _)| number.parse::<u8>().ok())
+                {
+                    let group = p.group.expect("a band key has a group");
+                    assert_eq!(group.index, band, "{owner}.{}", p.key);
+                    assert_eq!(group.name, format!("Band {band}"), "{owner}.{}", p.key);
+                }
+                if let Some(step) = p.step {
+                    assert!(step > 0.0 && step.is_finite(), "{owner}.{}: step", p.key);
+                    let steps = (p.default - p.min) / step;
+                    assert!(steps.fract() == 0.0, "{owner}.{}: default off grid", p.key);
+                }
+            }
+        }
+    }
+
     fn is_snake_case(key: &str) -> bool {
         key.starts_with(|c: char| c.is_ascii_lowercase())
             && !key.ends_with('_')

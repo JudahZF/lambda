@@ -35,7 +35,7 @@ macro_rules! graphic_params {
                 -12.0,
                 12.0,
                 0.0,
-            ),)+
+            ).in_group(concat!("Band ", $id), $id),)+
             ParamDesc::linear(OUTPUT_ID, "output_db", "Output", Unit::Db, -12.0, 12.0, 0.0),
         ]
     };

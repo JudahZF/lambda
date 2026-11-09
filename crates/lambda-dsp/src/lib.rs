@@ -21,5 +21,5 @@ pub use catalog::{FxKind, UnknownFxKind};
 pub use fx::Fx;
 pub use kernel::{Kernel, KernelConfig, MAX_BLOCK_FRAMES, SampleRate, UnsupportedRate, Width};
 pub use math::{SUBNORMAL_FLOOR, db_to_gain, flush_subnormal, gain_to_db};
-pub use param::{ParamDesc, ParamId, ParamKind, Taper, Unit};
+pub use param::{ParamDesc, ParamGroup, ParamId, ParamKind, Taper, Unit};
 pub use smooth::{PARAM_RAMP_MS, Smoother};

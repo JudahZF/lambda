@@ -91,7 +91,7 @@ impl Kernel for Compressor {
         ParamDesc::linear(5, "knee_db", "Knee", Unit::Db, 0.0, 24.0, 3.0),
         ParamDesc::linear(6, "makeup_db", "Make-up gain", Unit::Db, 0.0, 24.0, 0.0),
         ParamDesc::linear(7, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
-        ParamDesc::toggle(8, "key_hp_enabled", "Key high-pass", false),
+        ParamDesc::toggle(8, "key_hp_enabled", "Key high-pass", false).in_group("Key filter", 1),
         ParamDesc::log(
             9,
             "key_hp_freq_hz",
@@ -100,7 +100,8 @@ impl Kernel for Compressor {
             20.0,
             2_000.0,
             80.0,
-        ),
+        )
+        .in_group("Key filter", 1),
         ParamDesc::choice(
             10,
             "type",
@@ -280,7 +281,8 @@ impl Kernel for Gate {
             "Key filter",
             &["Off", "High-pass", "Low-pass", "Band-pass"],
             0,
-        ),
+        )
+        .in_group("Key filter", 1),
         ParamDesc::log(
             8,
             "key_freq_hz",
@@ -289,7 +291,8 @@ impl Kernel for Gate {
             20.0,
             20_000.0,
             1_000.0,
-        ),
+        )
+        .in_group("Key filter", 1),
     ];
 
     fn latency(_rate: SampleRate) -> u32 {
@@ -528,7 +531,7 @@ impl Kernel for DualExpander {
         ParamDesc::log(6, "attack_ms", "Attack", Unit::Ms, 0.05, 50.0, 1.0),
         ParamDesc::linear(7, "hold_ms", "Hold", Unit::Ms, 0.0, 2_000.0, 50.0),
         ParamDesc::log(8, "release_ms", "Release", Unit::Ms, 5.0, 4_000.0, 200.0),
-        ParamDesc::toggle(9, "key_hp_enabled", "Key high-pass", false),
+        ParamDesc::toggle(9, "key_hp_enabled", "Key high-pass", false).in_group("Key filter", 1),
         ParamDesc::log(
             10,
             "key_hp_freq_hz",
@@ -537,8 +540,9 @@ impl Kernel for DualExpander {
             20.0,
             4_000.0,
             100.0,
-        ),
-        ParamDesc::toggle(11, "key_lp_enabled", "Key low-pass", false),
+        )
+        .in_group("Key filter", 1),
+        ParamDesc::toggle(11, "key_lp_enabled", "Key low-pass", false).in_group("Key filter", 1),
         ParamDesc::log(
             12,
             "key_lp_freq_hz",
@@ -547,7 +551,8 @@ impl Kernel for DualExpander {
             200.0,
             20_000.0,
             8_000.0,
-        ),
+        )
+        .in_group("Key filter", 1),
     ];
 
     fn latency(_rate: SampleRate) -> u32 {

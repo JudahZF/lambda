@@ -558,7 +558,7 @@ impl Kernel for CharacterCompressor {
             25.0,
         ),
         ParamDesc::linear(9, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
-        ParamDesc::toggle(10, "key_hp_enabled", "Key high-pass", false),
+        ParamDesc::toggle(10, "key_hp_enabled", "Key high-pass", false).in_group("Key filter", 1),
         ParamDesc::log(
             11,
             "key_hp_freq_hz",
@@ -567,7 +567,8 @@ impl Kernel for CharacterCompressor {
             20.0,
             2_000.0,
             80.0,
-        ),
+        )
+        .in_group("Key filter", 1),
     ];
 
     #[allow(

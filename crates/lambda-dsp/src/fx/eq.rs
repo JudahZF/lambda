@@ -19,31 +19,31 @@ macro_rules! band_params {
                 concat!("Band ", $band, " shape"),
                 SHAPES,
                 0,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::log(
                 $band * 16 + 2,
                 concat!("band", $band, "_freq_hz"),
                 concat!("Band ", $band, " frequency"),
                 Unit::Hz, 20.0, 20_000.0, $freq_hz,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::linear(
                 $band * 16 + 3,
                 concat!("band", $band, "_gain_db"),
                 concat!("Band ", $band, " gain"),
                 Unit::Db, -18.0, 18.0, 0.0,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::log(
                 $band * 16 + 4,
                 concat!("band", $band, "_q"),
                 concat!("Band ", $band, " Q"),
                 Unit::None, 0.1, 10.0, DEFAULT_Q,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::toggle(
                 $band * 16 + 5,
                 concat!("band", $band, "_enabled"),
                 concat!("Band ", $band, " enabled"),
                 true,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
         )+]
     };
 }
