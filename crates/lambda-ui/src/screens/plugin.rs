@@ -6,16 +6,25 @@
 //! asks for the catalogue each time it opens (`PluginRequest::Catalog`).
 //! There are no plug-in editor GUIs: the page has one slider per
 //! parameter, with normalized values (0 to 1).
+//!
+//! The show keeps a plug-in's state only when a client asks: "Store state
+//! in show" sends `PluginRequest::State`, and the engine commits the saved
+//! state as `Edit::SetPluginState` when it changed. The latency reserve is a
+//! number field; a new reserve recompiles the show, so it needs a second
+//! click.
 
 use std::collections::HashMap;
 
 use egui::{Id, Ui};
-use lambda_model::{FxId, FxInstance, ParamRef, ParamValue, PluginFx, PluginPlatform, PluginRef};
+use lambda_model::{
+    Edit, FxId, FxInstance, MAX_LATENCY_RESERVE, ParamRef, ParamValue, PluginFx, PluginPlatform,
+    PluginRef,
+};
 use lambda_protocol::{PluginParam, PluginRequest, RequestId, Response};
 
-use crate::app::{Command, Cx};
+use crate::app::{Armed, Command, Cx};
 use crate::scale::{Curve, Format, Scale};
-use crate::theme::widgets::{note, slider, text};
+use crate::theme::widgets::{action, note, number, slider, text, two_step};
 use crate::theme::{Role, Token, space};
 
 /// The scale of a normalized plug-in value.
@@ -35,6 +44,9 @@ pub struct PluginView {
     /// The parameter list of each plug-in instance, once it came. `None`
     /// if the engine has no list for it.
     pub params: HashMap<FxId, Option<Vec<PluginParam>>>,
+    /// The latency reserve draft of a plug-in instance in frames, while it
+    /// differs from the show.
+    pub reserve: Option<(FxId, u32)>,
     /// Requests that are asked for and not answered yet. `None` until the
     /// request has an ID.
     asked: Vec<(PluginRequest, Option<RequestId>)>,
@@ -47,6 +59,11 @@ impl PluginView {
             self.asked.push((request, None));
             commands.push(Command::Plugin(request));
         }
+    }
+
+    /// True while `request` waits for its answer.
+    pub fn asking(&self, request: PluginRequest) -> bool {
+        self.asked.iter().any(|(asked, _)| *asked == request)
     }
 
     /// Notes the ID of a request that went out.
@@ -87,6 +104,45 @@ impl PluginView {
     }
 }
 
+/// The latency reserve of plug-in `fx`, `frames` in the show: a number
+/// field, then Apply and Confirm, as a new reserve recompiles the show.
+fn reserve(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, frames: u32, editable: bool) {
+    let mut draft = cx
+        .view
+        .plugins
+        .reserve
+        .filter(|(id, _)| *id == fx)
+        .map_or(frames, |(_, draft)| draft);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S6;
+        text(ui, "Latency reserve", Role::Body, Token::Dim);
+        ui.add_enabled_ui(editable, |ui| {
+            number(ui, &mut draft, 0..=MAX_LATENCY_RESERVE, 72.0);
+        });
+        text(ui, "frames", Role::Body, Token::Dim);
+        let changed = draft != frames;
+        cx.view.plugins.reserve = changed.then_some((fx, draft));
+        if two_step(
+            ui,
+            &mut cx.view.armed,
+            Armed::SetReserve(fx),
+            "Apply",
+            "Confirm: recompiles",
+            editable && cx.online && changed,
+        ) {
+            cx.view.plugins.reserve = None;
+            cx.commands
+                .push(Command::Transact(vec![Edit::SetLatencyReserve {
+                    fx,
+                    frames: draft,
+                }]));
+        }
+    })
+    .response
+    .on_hover_text("A new reserve recompiles the show; the plug-in's rack starts again");
+    ui.add_space(space::S8);
+}
+
 /// The platform as an operator reads it.
 pub const fn platform_name(platform: PluginPlatform) -> &'static str {
     match platform {
@@ -106,18 +162,30 @@ pub fn plugin_detail(plugin: &PluginRef) -> String {
 }
 
 /// The generic parameter page of a plug-in instance: the plug-in, its
-/// latency reserve, and one slider per parameter that the engine lists.
-/// A stepped parameter snaps to its steps. Read-only parameters and a
-/// placeholder (not `editable`) do not change.
+/// latency reserve, Store state in show, and one slider per parameter that
+/// the engine lists. A stepped parameter snaps to its steps. Read-only
+/// parameters and a placeholder (not `editable`) do not change.
 pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, editable: bool) {
     text(ui, data.plugin.name.clone(), Role::Body, Token::Text);
     text(ui, plugin_detail(&data.plugin), Role::Body, Token::Dim);
-    text(
-        ui,
-        format!("Latency reserve: {} frames", data.reserve),
-        Role::Body,
-        Token::Dim,
-    );
+    ui.add_space(space::S8);
+    reserve(ui, cx, fx.id, data.reserve, editable);
+    let request = PluginRequest::State(fx.id);
+    let storing = cx.view.plugins.asking(request);
+    let label = if storing {
+        "Storing state…"
+    } else {
+        "Store state in show"
+    };
+    if action(ui, label, editable && cx.online && !storing, false)
+        .on_hover_text(
+            "Ask the plug-in for its current state and keep it in the show, \
+             so a show save and a new worker have it",
+        )
+        .clicked()
+    {
+        cx.view.plugins.ask(request, &mut cx.commands);
+    }
     ui.add_space(space::S8);
     let params = match cx.view.plugins.params.get(&fx.id) {
         None => {

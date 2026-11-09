@@ -11,7 +11,7 @@ use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     BusId, ChannelId, DirectTap, Edit, FxId, FxKind, InsertSlot, IoChannel, MidiPattern,
     ModelError, OutputSource, ParamRef, ParamSet, ParamValue, SceneId, SendParam, Show, ShowId,
-    SourceSide, StreamId, StripRef,
+    SourceSide, StreamId, StripRef, TemplateId,
 };
 use lambda_protocol::{ClientToken, EngineKind, PluginRequest, Request, RequestId, ShowRequest};
 
@@ -130,6 +130,8 @@ pub enum Overlay {
     StripSettings(StripRef),
     /// Names a run of strips of one kind with a prefix and a number.
     NameStrips(NameStrips),
+    /// Saves a channel's inserts as a new template, under this name.
+    SaveTemplate(ChannelId, String),
     /// The strip picker for a column of the shown layer.
     AssignColumn {
         /// The column.
@@ -164,6 +166,10 @@ pub enum Armed {
     RemoveStream(StreamId),
     /// Remove the layer at this index and its columns.
     RemoveLayer(usize),
+    /// Remove a channel template.
+    RemoveTemplate(TemplateId),
+    /// Set the latency reserve of a plug-in, which recompiles the show.
+    SetReserve(FxId),
 }
 
 /// UI state that is not engine state.

@@ -10,11 +10,12 @@ use std::num::NonZeroU8;
 
 use lambda_model::{
     AES67_CHANNELS, Aes67Send, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel,
-    ChannelId, ChannelParam, Edit, FxId, FxInstance, FxKind, InputPatch, InsertCount, InsertSlot,
-    IoChannel, Layer, LayerId, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage,
-    MidiPattern, ModelError, MulticastGroup, OutputPatch, OutputSource, PacketTime, ParamRef,
-    ParamSet, ParamValue, ParamValues, PluginFx, PluginRef, STANDARD_TEMPLATE, SceneId, SendParam,
-    Show, SourceSide, StreamId, StripRef, TemplateId, U7, Width, channel_count, range,
+    ChannelId, ChannelParam, ChannelTemplate, Edit, FxId, FxInstance, FxKind, InputPatch,
+    InsertCount, InsertSlot, IoChannel, Layer, LayerId, MidiAction, MidiBinding, MidiChannel,
+    MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup, OutputPatch, OutputSource,
+    PacketTime, ParamRef, ParamSet, ParamValue, ParamValues, PluginFx, PluginRef,
+    STANDARD_TEMPLATE, SceneId, SendParam, Show, SourceSide, StreamId, StripRef, TemplateFx,
+    TemplateId, U7, Width, channel_count, range,
 };
 
 use crate::screens::mixer::automatic_layers;
@@ -776,6 +777,49 @@ pub fn name_strips(show: &Show, form: &NameStrips) -> Vec<Edit> {
         .collect()
 }
 
+/// A new template of the inserts of `channel`, named `name`: each FX's
+/// kind, values and bypass, position by position. A template holds
+/// built-in effects only, so plug-ins are left out; also returns how many.
+///
+/// # Errors
+///
+/// [`ModelError::NotFound`] when the channel or one of its FX does not
+/// exist.
+pub fn template_of(
+    show: &Show,
+    channel: ChannelId,
+    name: &str,
+) -> Result<(ChannelTemplate, usize), ModelError> {
+    let mut plugins = 0;
+    let mut inserts = show
+        .channel(channel)?
+        .inserts
+        .iter()
+        .map(|fx| {
+            let Some(fx) = fx else { return Ok(None) };
+            let fx = show.fx(*fx)?;
+            if fx.kind == FxKind::Plugin {
+                plugins += 1;
+                return Ok(None);
+            }
+            Ok(Some(TemplateFx {
+                kind: fx.kind,
+                params: fx.params.clone(),
+                bypass: fx.bypass,
+            }))
+        })
+        .collect::<Result<Vec<_>, ModelError>>()?;
+    while inserts.last() == Some(&None) {
+        inserts.pop();
+    }
+    let template = ChannelTemplate {
+        id: TemplateId::generate(),
+        name: name.trim().to_owned(),
+        inserts,
+    };
+    Ok((template, plugins))
+}
+
 /// What a copied insert holds: the FX kind, every parameter value and the
 /// bypass state, and for a plug-in its plug-in data (reference, values,
 /// state and latency reserve). It holds no ID, so it outlives its source.
@@ -1325,6 +1369,45 @@ mod tests {
         assert_eq!(columns.len(), 8, "to the end of the layer size");
         assert_eq!(columns[5..], order[1..4], "Vox, Keys, then the first bus");
         assert_eq!(columns[2], order[2], "the columns before stay");
+    }
+
+    /// A template of a channel's inserts keeps each FX's kind, values and
+    /// bypass by position, leaves plug-ins out (a template holds built-in
+    /// effects only) and counts them, and applies as a valid template.
+    #[test]
+    fn a_template_keeps_bypass_and_leaves_plugins_out() {
+        let mut show = mix_show();
+        let vox = show.channels[1].id;
+        let eq = shaped_eq(Width::Mono);
+        let plugin = FxInstance::plugin(
+            FxId::generate(),
+            Width::Mono,
+            PluginRef {
+                class_id: "0123".to_owned(),
+                name: "Tape".to_owned(),
+                ..PluginRef::default()
+            },
+        );
+        show.channels[1].inserts[1] = Some(eq.id);
+        show.channels[1].inserts[3] = Some(plugin.id);
+        show.fx = vec![eq.clone(), plugin];
+        let (template, plugins) = template_of(&show, vox, " Lead vox ").expect("it builds");
+        assert_eq!(plugins, 1);
+        assert_eq!(template.name, "Lead vox");
+        assert_eq!(
+            template.inserts,
+            [
+                None,
+                Some(TemplateFx {
+                    kind: FxKind::Eq4,
+                    params: eq.params,
+                    bypass: true,
+                })
+            ],
+            "the plug-in's position and the empty ones after it go"
+        );
+        show.apply(&[Edit::PutTemplate(template)])
+            .expect("the template is valid");
     }
 
     /// Applies `changes` as the engine does: the transaction, then the sets.

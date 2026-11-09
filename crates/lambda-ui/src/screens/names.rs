@@ -29,7 +29,7 @@ use crate::screens::strip::{
     MixRole, NARROW, STRIP_WIDTH, find_send, peaks, rail_colour, rejected, verb_target,
 };
 use crate::theme::widgets::{
-    ChipTone, chip_at, chip_width, dashed_rect, dot, galley, horizontal_meter, paint_text,
+    ChipTone, chip_at, chip_width, dashed_rect, dot, drop_target, horizontal_meter, paint_text,
 };
 use crate::theme::{CHIP, DOT, HAIRLINE, Role, Token, radius, space};
 
@@ -276,7 +276,7 @@ fn assign_target(
                 cx.transact(edits);
             }
         } else if let Some(to) = to {
-            drop_target(ui, mixer::column_rect(strips, size, to));
+            drop_target(ui, mixer::column_rect(strips, size, to), radius::TILE);
         }
         return;
     }
@@ -294,34 +294,6 @@ fn assign_target(
             Pos2::new(rect.left(), rect.top() - 420.0),
         ));
     }
-}
-
-/// The column under a dragged tile: an accent wash and ring over every
-/// tile, and the word for what a drop does.
-fn drop_target(ui: &Ui, rect: Rect) {
-    let painter = ui.ctx().layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        Id::new("drop-target"),
-    ));
-    painter.rect_filled(
-        rect,
-        radius::TILE,
-        Token::Accent.color().gamma_multiply(0.18),
-    );
-    painter.rect_stroke(
-        rect,
-        radius::TILE,
-        egui::Stroke::new(space::S2, Token::Accent.color()),
-        egui::StrokeKind::Inside,
-    );
-    let words = galley(ui, "Move here", Role::Label, Token::Text, rect.width());
-    painter.galley(
-        Align2::CENTER_CENTER
-            .anchor_size(rect.center(), words.size())
-            .min,
-        words,
-        Token::Text.color(),
-    );
 }
 
 /// One strip's tile in `rect`: in layer column `column`, or in the main

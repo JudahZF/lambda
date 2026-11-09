@@ -5,11 +5,12 @@
 mod support;
 
 use egui::{Event, Pos2};
-use lambda_model::{Change, Edit, FxKind, StripRef};
+use lambda_model::{BusProfile, Change, Edit, FxKind, InsertSlot, StripRef};
 use lambda_ui::app::Verb;
+use lambda_ui::edits::NewChannels;
 use lambda_ui::{FakeLink, Overlay, Screen};
-use support::harness::{Harness, Painted, find, last_edits, shows};
-use support::{KEYS, KICK, MON, VOX, demo_show};
+use support::harness::{Harness, Painted, find, in_row, last_edits, shows};
+use support::{COMP, KEYS, KICK, MON, VOCAL, VOX, demo_show};
 
 fn press(ui: &mut Harness, key: egui::Key) {
     ui.frame(vec![Event::Key {
@@ -257,4 +258,93 @@ fn a_name_tile_drags_onto_another_column() {
         ui.app.view_mut().overlay.is_none(),
         "a drag opens no picker"
     );
+}
+
+/// An insert block drags onto an empty position of its strip as one
+/// `MoveFx`; the moved FX stays selected.
+#[test]
+fn an_insert_block_drag_sends_move_fx() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.app.view_mut().select(StripRef::Channel(KICK));
+    let painted = ui.open(Screen::Strip);
+    let from = find(&painted, "Compressor").center();
+    let to = find(&painted, "Insert 4").center();
+    ui.drag(from, to, 8, false);
+    ui.frames(2);
+    assert_eq!(
+        last_edits(&fake),
+        [Edit::MoveFx {
+            fx: COMP,
+            slot: InsertSlot {
+                strip: StripRef::Channel(KICK),
+                index: 3
+            }
+        }]
+    );
+    assert_eq!(ui.app.view_mut().insert, Some(3));
+}
+
+/// The bus page's input profile picker sends `SetBusProfile`.
+#[test]
+fn the_bus_profile_picker_sends_set_bus_profile() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.app.view_mut().select(StripRef::Bus(MON));
+    ui.open(Screen::Strip);
+    ui.click_in_row("Input connections", "64");
+    assert_eq!(
+        last_edits(&fake),
+        [Edit::SetBusProfile {
+            bus: MON,
+            profile: BusProfile::In64
+        }]
+    );
+}
+
+/// "Save inserts as template…" sends `PutTemplate` with each insert's kind
+/// and bypass by position; the Add channels form removes a template in two
+/// steps.
+#[test]
+fn templates_save_with_bypass_and_remove_in_two_steps() {
+    let mut show = demo_show();
+    show.fx[0].bypass = true;
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.app.view_mut().select(StripRef::Channel(KICK));
+    ui.open(Screen::Strip);
+    ui.click_text("Strip settings…");
+    ui.click_text("Save inserts as template…");
+    ui.click_text("Save");
+    let [Edit::PutTemplate(template)] = &last_edits(&fake)[..] else {
+        panic!("one PutTemplate");
+    };
+    assert_eq!(template.name, "Kick");
+    let kinds: Vec<Option<(FxKind, bool)>> = template
+        .inserts
+        .iter()
+        .map(|fx| fx.as_ref().map(|fx| (fx.kind, fx.bypass)))
+        .collect();
+    assert_eq!(kinds, [None, Some((FxKind::Compressor, true))]);
+
+    ui.open(Screen::Mixer);
+    ui.app.view_mut().overlay = Some((
+        Overlay::AddChannels(NewChannels::default()),
+        Pos2::new(400.0, 200.0),
+    ));
+    // The popover sizes itself in its first frame.
+    let painted = ui.frames(3);
+    ui.click(in_row(&painted, "Vocal", "Remove"));
+    let painted = ui.frames(2);
+    assert!(
+        fake.show().templates.iter().any(|t| t.id == VOCAL),
+        "one click asks"
+    );
+    ui.click(in_row(&painted, "Vocal", "Confirm"));
+    ui.frames(2);
+    assert_eq!(last_edits(&fake), [Edit::RemoveTemplate(VOCAL)]);
+    assert!(ui.app.view_mut().overlay.is_some(), "the form stays open");
 }

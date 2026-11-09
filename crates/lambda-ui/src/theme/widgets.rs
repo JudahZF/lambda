@@ -955,6 +955,30 @@ fn horizontal_target(
     Some((position + delta).clamp(0.0, 1.0))
 }
 
+/// Where a drag drops, under the pointer: an accent wash and ring over
+/// everything else, and the words "Move here".
+pub fn drop_target(ui: &Ui, rect: Rect, corner: egui::CornerRadius) {
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        Id::new("drop-target"),
+    ));
+    painter.rect_filled(rect, corner, Token::Accent.color().gamma_multiply(0.18));
+    painter.rect_stroke(
+        rect,
+        corner,
+        Stroke::new(space::S2, Token::Accent.color()),
+        StrokeKind::Inside,
+    );
+    let words = galley(ui, "Move here", Role::Label, Token::Text, rect.width());
+    painter.galley(
+        Align2::CENTER_CENTER
+            .anchor_size(rect.center(), words.size())
+            .min,
+        words,
+        Token::Text.color(),
+    );
+}
+
 /// An action for a change that cannot be undone, such as a removal. The
 /// first click arms it: `armed` holds `this`, and the action shows
 /// `confirm`, selected. The second click returns true and disarms it.

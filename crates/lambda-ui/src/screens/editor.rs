@@ -1,19 +1,21 @@
 //! The strip page: one strip in full, after the processing view of a
 //! console such as the A&H Avantis.
 //!
-//! The header names the strip and opens its settings popover (name,
-//! colour, place, removal). A row of blocks follows the signal: the input,
-//! then the eight insert positions, the same eight that a mixer column
-//! shows. The selected block opens in a popout under the row: the input
-//! settings, or the FX of an insert. The sends and the output stay at the
-//! right. A bus's input popout lists its sources: the strips that send to
-//! it, each with its send. [`View::insert`](crate::app::View::insert) selects the block:
-//! `None` is the input.
+//! The header names the strip (a click on the name edits it in place) and
+//! opens its settings popover (name, colour, place, removal). A row of
+//! blocks follows the signal: the input, then the eight insert positions,
+//! the same eight that a mixer column shows. An insert block drags onto an
+//! empty position of the strip. The selected block opens in a popout under
+//! the row: the input settings, or the FX of an insert. The sends and the
+//! output stay at the right. A bus's input popout has its input profile and
+//! lists its sources: the strips that send to it, each with its send.
+//! [`View::insert`](crate::app::View::insert) selects the block: `None` is
+//! the input.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    BusId, BusSend, ChannelParam, Colour, Edit, FxInstance, InsertSlot, ObjectRef, ParamRef,
-    ParamValue, SendParam, Show, Solo, SourceSide, Strip, StripRef, Tap, Width,
+    BusId, BusProfile, BusSend, ChannelParam, Colour, Edit, FxInstance, InsertSlot, ObjectRef,
+    ParamRef, ParamValue, SendParam, Show, Solo, SourceSide, Strip, StripRef, Tap, Width,
 };
 
 use crate::app::{Armed, Cx, Overlay, Target};
@@ -27,8 +29,9 @@ use crate::screens::strip::{
     peaks, placeholder_text, rail_colour, reduction, rejected, verb_target, width_name,
 };
 use crate::theme::widgets::{
-    ButtonKind, ChipTone, button, card, chip, dashed_rect, galley, hatched_rect, inline_slider,
-    note, paint_state, paint_text, slider, text, text_field, toggle, toggle_at, two_step,
+    ButtonKind, ChipTone, button, card, chip, dashed_rect, drop_target, galley, hatched_rect,
+    inline_slider, note, paint_state, paint_text, slider, text, text_field, toggle, toggle_at,
+    two_step,
 };
 use crate::theme::{CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, radius, shadow, space};
 
@@ -388,7 +391,33 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
         let add = first_empty == Some(usize::from(index));
         let response = insert_block(ui, cx, strip, rect, index, state, instance, selected, add);
         let target = Target::Insert(InsertSlot { strip, index });
-        if verb_target(ui, cx, show, target, &response, radius::CARD) || !response.clicked() {
+        if verb_target(ui, cx, show, target, &response, radius::CARD) {
+            continue;
+        }
+        if let Some(fx) = instance
+            && (response.dragged() || response.drag_stopped())
+        {
+            // A move goes to an empty position only: `MoveFx` needs one, so
+            // two moves cannot swap two FX.
+            let to = ui.ctx().pointer_latest_pos().and_then(|pos| {
+                (0..SLOTS).find(|to| {
+                    *to != index
+                        && tile(f32::from(*to) + 1.0).contains(pos)
+                        && matches!(view.inserts().get(usize::from(*to)), Some(None))
+                })
+            });
+            match to {
+                Some(to) if response.drag_stopped() => {
+                    let slot = InsertSlot { strip, index: to };
+                    cx.transact(vec![Edit::MoveFx { fx: fx.id, slot }]);
+                    cx.view.insert = Some(to);
+                }
+                Some(to) => drop_target(ui, tile(f32::from(to) + 1.0), radius::CARD),
+                None => {}
+            }
+            continue;
+        }
+        if !response.clicked() {
             continue;
         }
         cx.view.insert = Some(index);
@@ -468,7 +497,8 @@ fn input_block(ui: &Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, rect: Rect) -
 }
 
 /// One insert block: the position, the state dot, the FX name, and the
-/// gain reduction or the state in words.
+/// gain reduction or the state in words. A block with an FX also drags,
+/// onto an empty position of the strip.
 #[allow(clippy::too_many_arguments, reason = "one block's facts")]
 fn insert_block(
     ui: &Ui,
@@ -481,10 +511,10 @@ fn insert_block(
     selected: bool,
     add: bool,
 ) -> egui::Response {
-    let sense = if state == SlotState::Absent {
-        Sense::hover()
-    } else {
-        Sense::click()
+    let sense = match (state, instance) {
+        (SlotState::Absent, _) => Sense::hover(),
+        (_, Some(_)) if cx.online && cx.view.verb.is_none() => Sense::click_and_drag(),
+        _ => Sense::click(),
     };
     let response = ui.interact(rect, Id::new(("block-insert", strip, index)), sense);
     let hovered = response.hovered() && state != SlotState::Absent;
@@ -723,6 +753,7 @@ fn input_page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
     let channel_id = match strip {
         StripRef::Channel(id) => id,
         StripRef::Bus(id) => {
+            bus_profile(ui, cx, show, id);
             bus_sources(ui, cx, show, id);
             return;
         }
@@ -798,6 +829,31 @@ fn input_page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
     ) {
         cx.set(param(ChannelParam::Align), ParamValue::Number(value));
     }
+}
+
+/// The input profile of a bus: how many sends it can take. A pick sends
+/// `SetBusProfile`; the engine admits it or says why not.
+fn bus_profile(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
+    let Ok(current) = show.bus(bus).map(|bus| bus.profile) else {
+        return;
+    };
+    let profiles = cx.mirror.capabilities().map_or_else(
+        || BusProfile::ALL.to_vec(),
+        |caps| caps.bus_profiles.clone(),
+    );
+    row(ui, "Input connections", |ui| {
+        for profile in profiles {
+            let on = profile == current;
+            let label = profile.get().to_string();
+            if toggle(ui, &label, cx.online, on, Token::Text, Some(44.0))
+                .on_hover_text("The most sends that this bus can take")
+                .clicked()
+                && !on
+            {
+                cx.transact(vec![Edit::SetBusProfile { bus, profile }]);
+            }
+        }
+    });
 }
 
 /// The sources of a bus: Mix, which puts the sends to the bus on the

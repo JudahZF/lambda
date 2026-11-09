@@ -1,8 +1,8 @@
-//! Popovers: the add-channels, add-bus, add-direct-output and AES67 send
-//! forms, the FX, send, source, input, output, cue source and AES67 receive
-//! input pickers, the strip settings, the remove confirmation, the notice
-//! reasons and the pairing request. A transparent scrim under an overlay closes it on an outside
-//! click.
+//! Popovers: the add-channels, add-bus, add-direct-output, AES67 send,
+//! name-strips and save-template forms, the FX, send, source, input,
+//! output, cue source and AES67 receive input pickers, the strip settings,
+//! the remove confirmation, the notice reasons and the pairing request. A
+//! transparent scrim under an overlay closes it on an outside click.
 
 use egui::{Align2, Id, Pos2, Sense, Ui};
 use lambda_model::{
@@ -32,7 +32,7 @@ use crate::theme::widgets::{
     action, list_row, modal, note, number, popover, popover_title, text, text_field, toggle,
     two_step,
 };
-use crate::theme::{LINE, Role, Token, radius, space};
+use crate::theme::{LINE, ROW, Role, Token, radius, space};
 
 /// The width of a form popover.
 const WIDTH: f32 = 320.0;
@@ -97,6 +97,9 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             (Overlay::SendForm(form), Some(show)) => send_form(ui, cx, show, form),
             (Overlay::StripSettings(strip), Some(show)) => strip_settings(ui, cx, show, *strip),
             (Overlay::NameStrips(form), Some(show)) => name_strips_form(ui, cx, show, form),
+            (Overlay::SaveTemplate(channel, name), Some(show)) => {
+                save_template(ui, cx, show, *channel, name)
+            }
             (Overlay::AssignColumn { column, fill }, Some(show)) => {
                 assign_column(ui, cx, show, *column, fill)
             }
@@ -185,7 +188,7 @@ fn width_choice(ui: &mut Ui, width: &mut Width) {
     });
 }
 
-fn channels_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewChannels) -> Outcome {
+fn channels_form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, form: &mut NewChannels) -> Outcome {
     popover_title(
         ui,
         "Add channels",
@@ -222,30 +225,7 @@ fn channels_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewChannels) 
             }
         }
     });
-    text(ui, "Template", Role::Label, Token::Dim);
-    ui.spacing_mut().item_spacing.y = 0.0;
-    if list_row(ui, "None", "empty inserts", form.template.is_none(), true).clicked() {
-        form.template = None;
-    }
-    for template in &show.templates {
-        let filled = template.inserts.iter().flatten().count();
-        // A template applies as it is; the engine keeps kinds it does not
-        // run as placeholders.
-        let idle = template
-            .inserts
-            .iter()
-            .flatten()
-            .filter(|fx| !cx.mirror.runs_fx(fx.kind))
-            .count();
-        let detail = match idle {
-            0 => format!("{filled} FX"),
-            idle => format!("{filled} FX, {idle} not running"),
-        };
-        let current = form.template == Some(template.id);
-        if list_row(ui, &template.name, &detail, current, true).clicked() {
-            form.template = Some(template.id);
-        }
-    }
+    templates(ui, cx, show, form);
     ui.add_space(space::S8);
     let has_main = show.buses.iter().any(|bus| bus.preset == BusPreset::Main);
     if has_main
@@ -285,6 +265,54 @@ fn channels_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewChannels) 
         note(ui, &error.to_string(), Token::Fault);
     }
     buttons(ui, "Add", cx.online && built.is_ok(), || built.ok())
+}
+
+/// The template choice of the add-channels form: None, then each template
+/// of the show with its FX count, and Remove, which asks first.
+fn templates(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, form: &mut NewChannels) {
+    text(ui, "Template", Role::Label, Token::Dim);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if list_row(ui, "None", "empty inserts", form.template.is_none(), true).clicked() {
+        form.template = None;
+    }
+    for template in &show.templates {
+        let filled = template.inserts.iter().flatten().count();
+        // A template applies as it is; the engine keeps kinds it does not
+        // run as placeholders.
+        let idle = template
+            .inserts
+            .iter()
+            .flatten()
+            .filter(|fx| !cx.mirror.runs_fx(fx.kind))
+            .count();
+        let detail = match idle {
+            0 => format!("{filled} FX"),
+            idle => format!("{filled} FX, {idle} not running"),
+        };
+        let current = form.template == Some(template.id);
+        let size = egui::vec2(ui.available_width(), ROW);
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        ui.allocate_ui_with_layout(size, layout, |ui| {
+            ui.spacing_mut().item_spacing.x = space::S4;
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                Armed::RemoveTemplate(template.id),
+                "Remove",
+                "Confirm",
+                cx.online,
+            ) {
+                cx.commands
+                    .push(Command::Transact(vec![Edit::RemoveTemplate(template.id)]));
+                if current {
+                    form.template = None;
+                }
+            }
+            if list_row(ui, &template.name, &detail, current, true).clicked() {
+                form.template = Some(template.id);
+            }
+        });
+    }
 }
 
 fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome {
@@ -657,8 +685,9 @@ fn layer_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> Outcome {
     cancel(ui, outcome)
 }
 
-/// A strip's settings: its name, colour and place, and Remove, which asks
-/// first. A change goes at once; the popover stays.
+/// A strip's settings: its name, colour and place; for a channel, Save
+/// inserts as template; Name strips; and Remove, which asks first. A
+/// change goes at once; the popover stays.
 fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) -> Outcome {
     let Ok(view) = show.strip(strip) else {
         return Outcome::Close;
@@ -714,32 +743,15 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
             }
         }
     });
-    choice_row(ui, "Place", |ui| {
-        let (index, count) = match strip {
-            StripRef::Channel(id) => (
-                show.channels.iter().position(|ch| ch.id == id),
-                show.channels.len(),
-            ),
-            StripRef::Bus(id) => (
-                show.buses.iter().position(|bus| bus.id == id),
-                show.buses.len(),
-            ),
-        };
-        let Some(index) = index else { return };
-        let left = action(ui, "Move left", online && index > 0, false).clicked();
-        let right = action(ui, "Move right", online && index + 1 < count, false).clicked();
-        let to = match (left, right) {
-            (true, _) => index - 1,
-            (_, true) => index + 1,
-            _ => return,
-        };
-        let Ok(to) = u32::try_from(to) else { return };
-        let edit = match strip {
-            StripRef::Channel(channel) => Edit::MoveChannel { channel, to },
-            StripRef::Bus(bus) => Edit::MoveBus { bus, to },
-        };
-        cx.commands.push(Command::Transact(vec![edit]));
-    });
+    place_row(ui, cx, show, strip);
+    if let StripRef::Channel(channel) = strip
+        && action(ui, "Save inserts as template…", online, false)
+            .on_hover_text("A template that new channels can start from")
+            .clicked()
+    {
+        outcome = Outcome::Next(Overlay::SaveTemplate(channel, view.name().to_owned()));
+    }
+    ui.add_space(space::S8);
     ui.horizontal(|ui| {
         if action(ui, "Name strips…", online, false)
             .on_hover_text("Name this strip and the next ones with a prefix and a number")
@@ -801,6 +813,71 @@ fn name_strips_form(
         ui.add_space(space::S8);
     }
     buttons(ui, "Name", cx.online && ready, || Some(edits.clone()))
+}
+
+/// Saves the inserts of `channel` as a new template named `name`: each
+/// FX's kind, values and bypass. Plug-ins are left out, and the form says
+/// so.
+fn save_template(
+    ui: &mut Ui,
+    cx: &Cx<'_>,
+    show: &Show,
+    channel: ChannelId,
+    name: &mut String,
+) -> Outcome {
+    let Ok((template, plugins)) = edits::template_of(show, channel, name) else {
+        return Outcome::Close;
+    };
+    let filled = template.inserts.iter().flatten().count();
+    popover_title(ui, "Save inserts as template", &format!("{filled} FX"));
+    let field = ui.available_width() - space::S12;
+    text(ui, "Name", Role::Label, Token::Dim);
+    text_field(ui, name, "Template name", field);
+    ui.add_space(space::S8);
+    let words = match plugins {
+        0 => None,
+        1 => Some("1 plug-in insert is left out: a template holds built-in effects only."),
+        _ => Some("The plug-in inserts are left out: a template holds built-in effects only."),
+    };
+    if let Some(words) = words {
+        note(ui, words, Token::Warn);
+        ui.add_space(space::S8);
+    }
+    let ready = !template.name.is_empty();
+    buttons(ui, "Save", cx.online && ready, || {
+        Some(vec![Edit::PutTemplate(template)])
+    })
+}
+
+/// Move left and Move right of a strip in its kind's order.
+fn place_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
+    let online = cx.online;
+    choice_row(ui, "Place", |ui| {
+        let (index, count) = match strip {
+            StripRef::Channel(id) => (
+                show.channels.iter().position(|ch| ch.id == id),
+                show.channels.len(),
+            ),
+            StripRef::Bus(id) => (
+                show.buses.iter().position(|bus| bus.id == id),
+                show.buses.len(),
+            ),
+        };
+        let Some(index) = index else { return };
+        let left = action(ui, "Move left", online && index > 0, false).clicked();
+        let right = action(ui, "Move right", online && index + 1 < count, false).clicked();
+        let to = match (left, right) {
+            (true, _) => index - 1,
+            (_, true) => index + 1,
+            _ => return,
+        };
+        let Ok(to) = u32::try_from(to) else { return };
+        let edit = match strip {
+            StripRef::Channel(channel) => Edit::MoveChannel { channel, to },
+            StripRef::Bus(bus) => Edit::MoveBus { bus, to },
+        };
+        cx.commands.push(Command::Transact(vec![edit]));
+    });
 }
 
 fn remove(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {

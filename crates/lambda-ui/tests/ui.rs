@@ -1248,7 +1248,7 @@ fn the_plugin_browser_lists_the_catalogue_and_creates_a_plugin() {
 }
 
 /// A plug-in insert shows the generic parameter page: the plug-in, its
-/// reserve and one slider per parameter that the engine lists, at the
+/// reserve, Store state in show, and one slider per parameter that the engine lists, at the
 /// show's normalized value or the default. A slider sets the value.
 #[test]
 fn the_plugin_page_shows_the_parameters_and_sets_values() {
@@ -1274,7 +1274,9 @@ fn the_plugin_page_shows_the_parameters_and_sets_values() {
     let page = ui.frames(3);
     for text in [
         "Glue Compressor",
-        "Latency reserve: 32 frames",
+        "Latency reserve",
+        "frames",
+        "Store state in show",
         "Threshold",
         "Mix",
         "Mode",
