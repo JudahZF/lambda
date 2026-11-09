@@ -474,7 +474,10 @@ fn empty_column(ui: &Ui, cx: &mut Cx<'_>, rect: Rect, index: usize) {
     }
     if response.clicked() {
         cx.view.overlay = Some((
-            Overlay::AssignColumn(index),
+            Overlay::AssignColumn {
+                column: index,
+                fill: false,
+            },
             Pos2::new(rect.left(), rect.top() + 80.0),
         ));
     }

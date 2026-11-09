@@ -628,6 +628,48 @@ pub fn assign_column(
     Some(edits)
 }
 
+/// The edits that move the strip in column `from` of layer `index` to
+/// column `to`: the two columns swap, so an empty `to` leaves `from` empty.
+/// `None` when there is no such layer.
+pub fn move_column(show: &Show, index: usize, from: usize, to: usize) -> Option<Vec<Edit>> {
+    let (mut layers, mut edits) = own_layers(show);
+    let layer = layers.get_mut(index)?;
+    let len = from.max(to) + 1;
+    if layer.columns.len() < len {
+        layer.columns.resize(len, None);
+    }
+    layer.columns.swap(from, to);
+    trim(&mut layer.columns);
+    edits.push(Edit::PutLayer(layer.clone()));
+    Some(edits)
+}
+
+/// The edits that put `strip` in column `column` of layer `index`, and the
+/// strips after it in show order (channels, then buses) in the columns
+/// after it, to the end of the layer size. Columns past the last strip
+/// stay. `None` when there is no such layer or strip.
+pub fn fill_columns(
+    show: &Show,
+    index: usize,
+    column: usize,
+    strip: StripRef,
+) -> Option<Vec<Edit>> {
+    let order: Vec<StripRef> = show.strips().map(lambda_model::Strip::strip_ref).collect();
+    let first = order.iter().position(|found| *found == strip)?;
+    let (mut layers, mut edits) = own_layers(show);
+    let layer = layers.get_mut(index)?;
+    let end = show.layers.size.columns();
+    if layer.columns.len() < end {
+        layer.columns.resize(end, None);
+    }
+    for (at, strip) in (column..end).zip(&order[first..]) {
+        layer.columns[at] = Some(*strip);
+    }
+    trim(&mut layer.columns);
+    edits.push(Edit::PutLayer(layer.clone()));
+    Some(edits)
+}
+
 /// The edits that add a layer at the end, with the next
 /// strips that are on no layer: channels, then buses that are not main
 /// buses, as many as the layer size.
@@ -1078,7 +1120,7 @@ pub fn reset_strip(show: &Show, strip: StripRef) -> Result<Vec<ParamSet>, ModelE
 #[cfg(test)]
 mod tests {
     use lambda_model::{
-        ChannelTemplate, ClockSource, ParamValues, SampleRate, ShowId, Tap, TemplateFx,
+        ChannelTemplate, ClockSource, LayerSize, ParamValues, SampleRate, ShowId, Tap, TemplateFx,
     };
 
     use super::*;
@@ -1241,6 +1283,48 @@ mod tests {
             show.buses.iter().all(|bus| bus.name == group),
             "the buses stay"
         );
+    }
+
+    /// A drag on a layer swaps two columns, or moves a strip to an empty
+    /// column and leaves its own empty. The first drag on automatic layers
+    /// makes them the show's own in the same transaction.
+    #[test]
+    fn a_column_drag_swaps_or_moves() {
+        let mut show = mix_show();
+        show.layers.size = LayerSize::Eight;
+        let [kick, vox, keys] = [0, 1, 2].map(|index| Some(strip(&show, index)));
+        let edits = move_column(&show, 0, 0, 2).expect("layer A");
+        show.apply(&edits).expect("the swap applies");
+        assert_eq!(
+            show.layers.layers.len(),
+            2,
+            "both automatic layers are kept"
+        );
+        assert_eq!(show.layers.layers[0].columns[..3], [keys, vox, kick]);
+        show.apply(&move_column(&show, 0, 1, 6).expect("layer A"))
+            .expect("the move applies");
+        let columns = &show.layers.layers[0].columns;
+        assert_eq!(columns[1], None, "the source column empties");
+        assert_eq!(columns[6], vox);
+        assert_eq!(columns.len(), 7);
+    }
+
+    /// "Fill from here" puts the picked strip and the strips after it in
+    /// show order on the columns from here to the end of the layer.
+    #[test]
+    fn fill_from_here_runs_to_the_end_of_the_layer() {
+        let mut show = mix_show();
+        show.layers.size = LayerSize::Eight;
+        show.apply(&assign_column(&show, 0, 0, None).expect("layer A"))
+            .expect("the layers become the show's");
+        let vox = strip(&show, 1);
+        let edits = fill_columns(&show, 0, 5, vox).expect("it builds");
+        show.apply(&edits).expect("the fill applies");
+        let order: Vec<Option<StripRef>> = show.strips().map(|s| Some(s.strip_ref())).collect();
+        let columns = &show.layers.layers[0].columns;
+        assert_eq!(columns.len(), 8, "to the end of the layer size");
+        assert_eq!(columns[5..], order[1..4], "Vox, Keys, then the first bus");
+        assert_eq!(columns[2], order[2], "the columns before stay");
     }
 
     /// Applies `changes` as the engine does: the transaction, then the sets.

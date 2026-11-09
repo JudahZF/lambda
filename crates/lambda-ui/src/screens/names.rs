@@ -12,18 +12,24 @@
 //! active, its tile has a ring in its colour, and the other tiles show
 //! their send in the mix (the tap and the level, or `No send`) in place of
 //! the level meter.
+//!
+//! In layer edit mode, a click on a column picks its strip, and a strip's
+//! tile drags onto another column of the layer. While a verb of the top bar
+//! is armed, a tile is the target of its strip's processing and the Mix
+//! chip of its sends.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{Show, Solo, StripRef, Tap};
 
 use crate::app::{Cx, Overlay, Screen, Target};
+use crate::edits::move_column;
 use crate::scale::fader_label;
 use crate::screens::mixer::{self, Slot, solo_of};
 use crate::screens::strip::{
     MixRole, NARROW, STRIP_WIDTH, find_send, peaks, rail_colour, rejected, verb_target,
 };
 use crate::theme::widgets::{
-    ChipTone, chip_at, chip_width, dashed_rect, dot, horizontal_meter, paint_text,
+    ChipTone, chip_at, chip_width, dashed_rect, dot, galley, horizontal_meter, paint_text,
 };
 use crate::theme::{CHIP, DOT, HAIRLINE, Role, Token, radius, space};
 
@@ -56,7 +62,13 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     for (index, slot) in slots.into_iter().enumerate() {
         let rect = mixer::column_rect(strips, size, index);
         match slot {
-            Slot::Strip(strip, label) => tile(ui, cx, show, strip, &label, rect, index),
+            Slot::Strip(strip, label) => {
+                tile_at(ui, cx, show, strip, &label, rect, Some(index));
+                if cx.view.layer_edit && !Target::Strip(strip).armed(cx, show) {
+                    dashed_rect(ui, rect.expand(space::S2), Token::Accent, radius::TILE);
+                    assign_target(ui, cx, show, strips, rect, index, true);
+                }
+            }
             Slot::Add(_) | Slot::Empty => {
                 let border = if cx.view.layer_edit {
                     Token::Accent
@@ -64,7 +76,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                     Token::HoverFill
                 };
                 dashed_rect(ui, rect, border, radius::TILE);
-                assign_target(ui, cx, rect, index);
+                assign_target(ui, cx, show, strips, rect, index, false);
             }
         }
     }
@@ -221,39 +233,95 @@ fn title(ui: &Ui, rect: Rect, label: &str, name: &str) {
 }
 
 /// In layer edit mode, `rect` picks the strip of column `index`: a click
-/// opens the strip picker.
-fn assign_target(ui: &Ui, cx: &mut Cx<'_>, rect: Rect, index: usize) {
+/// opens the strip picker. A strip's tile (`movable`) also drags onto
+/// another column of the layer, whose tiles are in `strips`: the two
+/// columns swap, so an empty column takes the strip and leaves this one
+/// empty.
+#[allow(clippy::too_many_arguments, reason = "one column's place")]
+fn assign_target(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    strips: Rect,
+    rect: Rect,
+    index: usize,
+    movable: bool,
+) {
     if !cx.view.layer_edit {
         return;
     }
-    let response = ui
-        .interact(rect, Id::new(("name-assign", index)), Sense::click())
-        .on_hover_text("Pick the strip of this column");
-    if response.clicked() {
+    let movable = movable && cx.online;
+    let sense = if movable {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let response = ui.interact(rect, Id::new(("name-assign", index)), sense);
+    if movable && (response.dragged() || response.drag_stopped()) {
+        let size = show.layers.size;
+        let to = ui
+            .ctx()
+            .pointer_latest_pos()
+            .and_then(|pos| {
+                (0..size.columns()).find(|column| {
+                    mixer::column_rect(strips, size, *column)
+                        .x_range()
+                        .contains(pos.x)
+                })
+            })
+            .filter(|to| *to != index);
+        if response.drag_stopped() {
+            let layer = mixer::current_index(show, cx.view);
+            if let Some(edits) = to.and_then(|to| move_column(show, layer, index, to)) {
+                cx.transact(edits);
+            }
+        } else if let Some(to) = to {
+            drop_target(ui, mixer::column_rect(strips, size, to));
+        }
+        return;
+    }
+    let hint = if movable {
+        "Pick the strip of this column, or drag it onto another column"
+    } else {
+        "Pick the strip of this column"
+    };
+    if response.on_hover_text(hint).clicked() {
         cx.view.overlay = Some((
-            Overlay::AssignColumn(index),
+            Overlay::AssignColumn {
+                column: index,
+                fill: false,
+            },
             Pos2::new(rect.left(), rect.top() - 420.0),
         ));
     }
 }
 
-/// The tile of the strip in column `index` of the shown layer. In layer
-/// edit mode it has the accent outline and a click picks its strip.
-#[allow(clippy::too_many_arguments, reason = "one tile's place")]
-fn tile(
-    ui: &Ui,
-    cx: &mut Cx<'_>,
-    show: &Show,
-    strip: StripRef,
-    label: &str,
-    rect: Rect,
-    index: usize,
-) {
-    tile_at(ui, cx, show, strip, label, rect, Some(index));
-    if cx.view.layer_edit && !Target::Strip(strip).armed(cx, show) {
-        dashed_rect(ui, rect.expand(space::S2), Token::Accent, radius::TILE);
-        assign_target(ui, cx, rect, index);
-    }
+/// The column under a dragged tile: an accent wash and ring over every
+/// tile, and the word for what a drop does.
+fn drop_target(ui: &Ui, rect: Rect) {
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        Id::new("drop-target"),
+    ));
+    painter.rect_filled(
+        rect,
+        radius::TILE,
+        Token::Accent.color().gamma_multiply(0.18),
+    );
+    painter.rect_stroke(
+        rect,
+        radius::TILE,
+        egui::Stroke::new(space::S2, Token::Accent.color()),
+        egui::StrokeKind::Inside,
+    );
+    let words = galley(ui, "Move here", Role::Label, Token::Text, rect.width());
+    painter.galley(
+        Align2::CENTER_CENTER
+            .anchor_size(rect.center(), words.size())
+            .min,
+        words,
+        Token::Text.color(),
+    );
 }
 
 /// One strip's tile in `rect`: in layer column `column`, or in the main

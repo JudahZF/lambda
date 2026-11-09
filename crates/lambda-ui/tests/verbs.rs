@@ -8,8 +8,8 @@ use egui::{Event, Pos2};
 use lambda_model::{Change, Edit, FxKind, StripRef};
 use lambda_ui::app::Verb;
 use lambda_ui::{FakeLink, Overlay, Screen};
-use support::harness::{Harness, Painted, last_edits, shows};
-use support::{KICK, MON, demo_show};
+use support::harness::{Harness, Painted, find, last_edits, shows};
+use support::{KEYS, KICK, MON, VOX, demo_show};
 
 fn press(ui: &mut Harness, key: egui::Key) {
     ui.frame(vec![Event::Key {
@@ -229,4 +229,32 @@ fn name_strips_names_the_run_in_one_transaction() {
         .collect();
     assert_eq!(names, ["Tom 1", "Tom 2", "Tom 3"]);
     assert_eq!(last_edits(&fake).len(), 3);
+}
+
+/// In layer edit mode, a name tile dragged onto another column swaps the
+/// two columns in one `PutLayer`; the automatic layers become the show's
+/// own in the same transaction.
+#[test]
+fn a_name_tile_drags_onto_another_column() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.app.view_mut().layer_edit = true;
+    let painted = ui.frames(2);
+    let kick = find(&painted, "Kick").center();
+    let keys = find(&painted, "Keys").center();
+    ui.drag(kick, keys, 8, false);
+    ui.frames(2);
+    let edits = last_edits(&fake);
+    assert!(edits.iter().all(|edit| matches!(edit, Edit::PutLayer(_))));
+    let layers = fake.show().layers.layers;
+    let channel = |id| Some(StripRef::Channel(id));
+    assert_eq!(
+        layers[0].columns[..3],
+        [channel(KEYS), channel(VOX), channel(KICK)]
+    );
+    assert!(
+        ui.app.view_mut().overlay.is_none(),
+        "a drag opens no picker"
+    );
 }

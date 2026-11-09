@@ -97,7 +97,9 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             (Overlay::SendForm(form), Some(show)) => send_form(ui, cx, show, form),
             (Overlay::StripSettings(strip), Some(show)) => strip_settings(ui, cx, show, *strip),
             (Overlay::NameStrips(form), Some(show)) => name_strips_form(ui, cx, show, form),
-            (Overlay::AssignColumn(column), Some(show)) => assign_column(ui, cx, show, *column),
+            (Overlay::AssignColumn { column, fill }, Some(show)) => {
+                assign_column(ui, cx, show, *column, fill)
+            }
             (Overlay::LayerSettings, Some(show)) => layer_settings(ui, cx, show),
         },
     )
@@ -508,9 +510,16 @@ fn source_picker(ui: &mut Ui, show: &Show, bus: BusId) -> Outcome {
 }
 
 /// The strip picker for column `column` of the shown layer: every channel
-/// and bus, the current one marked; Clear column; and Add channels and Add
-/// bus, for a strip that is not there yet.
-fn assign_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, column: usize) -> Outcome {
+/// and bus, the current one marked; Fill from here, which makes a pick
+/// fill the columns to the end of the layer; Clear column; and Add
+/// channels and Add bus, for a strip that is not there yet.
+fn assign_column(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    column: usize,
+    fill: &mut bool,
+) -> Outcome {
     let Some(layer) = mixer::current(show, cx.view) else {
         return Outcome::Close;
     };
@@ -522,8 +531,23 @@ fn assign_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, column: usize) -> Ou
         &format!("Layer {}", mixer::letter(index)),
     );
     let mut outcome = Outcome::Open;
+    if toggle(ui, "Fill from here", true, *fill, Token::Accent, None)
+        .on_hover_text(
+            "A pick puts that strip here and the strips after it, in show order, \
+             on the columns to the end of the layer",
+        )
+        .clicked()
+    {
+        *fill = !*fill;
+    }
+    ui.add_space(space::S6);
+    let filling = *fill;
     let pick = |strip: Option<StripRef>| {
-        edits::assign_column(show, index, column, strip).map_or(Outcome::Close, Outcome::Commit)
+        let edits = match strip {
+            Some(strip) if filling => edits::fill_columns(show, index, column, strip),
+            strip => edits::assign_column(show, index, column, strip),
+        };
+        edits.map_or(Outcome::Close, Outcome::Commit)
     };
     egui::ScrollArea::vertical()
         .max_height(LIST_HEIGHT)

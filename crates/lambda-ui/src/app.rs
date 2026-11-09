@@ -131,7 +131,13 @@ pub enum Overlay {
     /// Names a run of strips of one kind with a prefix and a number.
     NameStrips(NameStrips),
     /// The strip picker for a column of the shown layer.
-    AssignColumn(usize),
+    AssignColumn {
+        /// The column.
+        column: usize,
+        /// True when a pick fills this column and the columns after it
+        /// with the picked strip and the strips after it.
+        fill: bool,
+    },
     /// The shown layer's place and removal.
     LayerSettings,
 }
