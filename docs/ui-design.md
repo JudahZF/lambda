@@ -1,7 +1,7 @@
 # Lambda UI design
 
 Status: implemented 6 November 2026; mix mode (§4.1), the verbs (§3.1),
-names and the layer drag 9 November 2026. It
+names, the layer drag and the effect views (§5.1) 9 November 2026. It
 replaces the Quanta Bench style (one monospace face, hairline columns,
 inverted selection). The style is
 Superposition's (`../superposition/docs/ui-design.md`), after T3 Code's
@@ -200,8 +200,9 @@ bus, else on Aux. For a main bus, "Send strips to it" adds a post-fader
 send from every channel, group and FX return that sends to no main bus,
 and "Patch outputs" patches it to the first free outputs. Both are on, and
 everything goes in one transaction. For an FX return, "Effect" offers None
-or each FX kind that the engine runs and that has a mix parameter
-(`mix_percent` in the catalogue). With an effect, the one transaction adds
+or each FX kind of the reverb and delay and the modulation and pitch
+families (`FxKind::family`) that the engine runs. Each has a mix
+parameter (`mix_percent` in the catalogue). With an effect, the one transaction adds
 the bus, named after the effect (`Reverb`, then `Reverb 2`), the effect in
 its first insert at 100 % mix, and the send to each main bus. Then the new
 bus is the active mix, so the next move raises a send to it.
@@ -217,9 +218,16 @@ and AFL on a row each, leaves out the fader and meter scales and the pan
 reading, and shortens "No input" to "None" and "+ Add FX" to "+ FX".
 
 An insert slot shows its number, the FX name, and at the right the gain
-reduction or a state dot. The first empty slot says "+ Add FX". A click on
+reduction or a state dot. A slot 120 px wide or more with an EQ, graphic
+EQ or dynamics FX (not the transient shaper) also draws the FX's small
+curve, 28 px wide, before the reading: the response, or the transfer
+curve (§5.1). It is dim, and faint when the FX is not ready. The first empty slot says "+ Add FX". A click on
 a filled slot opens it on the strip page; a click on an empty one opens the
 FX picker. A placeholder's name is faint and its words show on hover.
+The FX picker lists the kinds that the engine runs by family, in two
+columns, each family under its name: EQ, Graphic EQ, Dynamics,
+Multiband, Reverb and delay, Modulation and pitch, Tone and colour,
+Plug-in.
 
 ### 4.1 Mix mode
 
@@ -298,7 +306,10 @@ The block row follows the signal: the input block (trim, polarity and
 alignment of a channel; preset, inputs and the count of sources of a bus),
 then the
 eight insert blocks. An insert block shows the FX name and its gain
-reduction or state. Empty positions are dashed; missing ones are hatched.
+reduction or state. A block 72 px wide inside or more with an EQ, graphic
+EQ or dynamics FX draws its small curve between the position and a last
+row of the name and the reading (`GR 3.2`, or the state); the curve is in
+the text colour, faint when the FX is not ready. Empty positions are dashed; missing ones are hatched.
 An insert block with an FX drags onto an empty position of the same strip
 (`MoveFx`); the position under the pointer says "Move here". A filled
 position is not a target: `MoveFx` needs an empty one, so two moves in one
@@ -315,7 +326,7 @@ bus and do not; a click adds the send at the bus's preset tap), and its
 sources: each strip that sends to it, with On, Pre fader, Remove (two
 steps), the level, and the pan when the bus is stereo. A click on a
 source's name selects that strip. An insert
-popout has the FX state, Bypass and Remove, and the FX parameters. An
+popout has the FX state and the effect view of the FX (§5.1). An
 empty insert's popout offers Add FX. A plug-in's page has its latency
 reserve as a number field with Apply, then "Confirm: recompiles" (a new
 reserve recompiles the show), and "Store state in show": the engine keeps a
@@ -326,6 +337,102 @@ changed).
 At the right: the sends card (on, pre fader, remove, level and pan of each
 send, and Add send) and the output card (pan, fader and meter, Mute, PFL,
 AFL).
+
+### 5.1 Effect views
+
+The code is in `screens/fx.rs` and `screens/fx/`. The insert popout shows
+one view for each family of FX kinds. `FxKind::family` in `lambda-dsp` is
+the one source of the families; the FX picker and the add-bus form use it
+too.
+
+| Family | Kinds | View |
+| --- | --- | --- |
+| EQ | EQ band, HP/LP filter, 4-band EQ, 8-band EQ, console EQ, dynamic EQ | Response with band handles, analyser |
+| Graphic EQ | Graphic EQ | Fader bank under the response, analyser |
+| Dynamics | Compressor, gate, expander, dual-threshold expander, de-esser, character compressor, transient shaper | Transfer curve and meters; the transient shaper has meters only |
+| Multiband | Multiband compressor | Band map, the selected band's transfer curve |
+| Reverb and delay | Reverb, gated reverb, delay | Grouped controls |
+| Modulation and pitch | Chorus, flanger, phaser, pitch shifter, rotary speaker | Grouped controls |
+| Tone and colour | Tone + saturation, bass enhancer | Grouped controls |
+| Plug-in | Plug-in | The plug-in page (§5) |
+
+Every view starts with one row: Bypass, Mix (for a kind with a
+`mix_percent` parameter, a one-row slider, so the mix is in the same place
+in every view) and Remove (two steps). A Library button for presets goes
+at the right of this row, before Remove. Then the meter rows, 480 px at
+most: Input and Output (the peaks before and after the insert, one bar per
+channel) when the engine sends detail meters, and Gain reduction for a
+kind that reports it.
+
+What a graph does not drag is a labelled control under it: the whole
+kind's controls first, then each parameter group under its title (`Key
+filter`, `Voice A`, `Horn`), choices first. Under a title a name leaves
+out the group's name: `Band 2 frequency` reads `Frequency`. Controls act
+as the sliders do: drag (Shift: finely), Ctrl-click or Cmd-click resets.
+A handle or a fader sends the same parameter set as its control. A drag in
+progress, of a handle or a control, shows over the show's value and the
+curve follows it; else the view follows the show, so a change from another
+client shows. A placeholder shows the grouped controls read-only.
+
+Graphs have the base fill, a hairline border and grid, and labels in mono
+10 px in the dim colour. The frequency axis is logarithmic, 20 Hz to
+20 kHz, with lines at 50, 100, 200, 500, 1k, 2k, 5k and 10k. The main curve
+is 2 px in the text colour, dim when bypassed. A handle is a 7 px circle
+with its number or letter: a text ring, the accent fill when its band is
+selected, faint when its band is out (off, or its frequency choice is Off)
+or the view is read-only. The curves come from the kernels (`Response`,
+`Transfer`) and are computed only when a value changes; only the meters,
+the detector dot and the analyser move.
+
+- **EQ.** Gain axis ±24 dB, lines every 6 dB, the graph as wide as the
+  popout and 160 to 260 px tall. Each band's own curve is faint under the
+  whole response; the selected band's is accent. A band's handle sits at
+  its frequency and gain (a band with no gain sits on its curve). Drag:
+  across is the frequency, up and down the gain; a high-pass moves across
+  only. A choice of frequencies (the console EQ) takes the choice nearest
+  the drag. The wheel over a handle, or an Alt drag up and down, sets the
+  Q. Ctrl-click or Cmd-click on a handle resets its frequency and gain. A
+  click selects the band. Tabs name the bands (`Band 1`, or the console
+  EQ's `High-pass`, `Low`, `Mid`, `High`); under them the selected band's
+  controls, then `All bands` (drive, output). The dynamic EQ adds its
+  full-range response as a dim line and each band's gain change as a warn
+  bar from its handle.
+- **Analyser.** Behind the EQ and graphic EQ curves: the spectrum of the
+  FX's strip at the pre-fader tap (after the inserts), 61 bars from -90 dB
+  in the segment-off grey. A refused tap shows `Analyser busy` at the top
+  right, in the dim colour.
+- **Dynamics.** The transfer graph is 240 px square, -90 to +10 dBFS on
+  both axes, lines every 20 dB and a dashed unity line. Beside it (under it
+  when the popout is narrower than 544 px): the meter rows, Detector (the
+  detector level in dBFS), and for the gate `Gate` with `Open` (success
+  dot) or `Closed` (faint dot). Handles: `T` on the threshold drags across
+  (the dual-threshold expander has `U` and `L`). A kind with one threshold
+  has a depth handle between the threshold and the end that the curve
+  moves: `R` for the ratio or range, `A` for the de-esser's amount; drag
+  down is deeper. The detector level is a dot on the curve.
+- **Graphic EQ.** `Flat`, then `Confirm flat: all bands to 0 dB`, sets
+  the 31 bands in one request; Esc disarms. The bank fills the popout
+  width with 18 to 36 px per band and scrolls across when 18 px do not fit
+  (a popout under 558 px). Its gain axis is ±15 dB. A fader drags up and
+  down; Ctrl-click or Cmd-click resets it; its thumb is accent while
+  hovered or dragged. The band frequencies are under the bank on two
+  staggered lines (`20`, `25`, `31.5` … `1k`, `1.25k` … `20k`).
+- **Multiband.** A band map 120 px tall: the bands as regions of the
+  frequency axis, split at the crossovers, the selected one with an accent
+  wash. Each region has its name, and its gain change as a warn bar from
+  the top with the reading. A crossover is a line with a numbered handle
+  that drags across. A click on a region or a tab selects the band; under
+  the map, its 220 px transfer graph and its controls, then `All bands`
+  (crossovers, knee, output).
+
+While a view shows, it asks the mirror for its meters in each frame
+(`Mirror::watch`): the detail meters of its FX, and for the EQ and graphic
+EQ views the spectrum. The session subscribes again when that changes, and
+after a frame with no view it subscribes without them. A subscription
+replaces the last one, so each one also holds the strips, telemetry and
+MIDI. It asks only for what `Capabilities::meters` offers; without it, the
+views have no Input, Output, Detector or analyser. A detail value that is
+older than 0.5 s shows as none.
 
 ## 6. Setup
 
@@ -338,7 +445,8 @@ Rename, and Refresh.
 
 ## 7. Not done
 
-- Response curves for EQ and dynamics in the blocks and the popout.
+- A Library button (presets) on each effect view, and views for
+  plug-ins.
 - One shared token crate for Lambda and Superposition. Until then, a change
   to Superposition's tokens is copied here.
 - Undo, and Copy and Paste through the system clipboard.
