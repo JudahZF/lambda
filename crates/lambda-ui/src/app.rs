@@ -344,10 +344,11 @@ fn slot_name(show: &Show, slot: InsertSlot) -> String {
 }
 
 /// The name of an FX: its plug-in's name, or its kind's.
-fn fx_name(kind: FxKind, copy: &InsertCopy) -> String {
-    copy.plugin
-        .as_ref()
-        .map_or_else(|| kind.name().to_owned(), |data| data.plugin.name.clone())
+fn fx_name(copy: &InsertCopy) -> String {
+    copy.plugin.as_ref().map_or_else(
+        || copy.kind.name().to_owned(),
+        |data| data.plugin.name.clone(),
+    )
 }
 
 /// The FX in `slot`, if any.
@@ -369,11 +370,7 @@ fn copy(view: &mut View, show: &Show, target: Target) -> Result<String, String> 
             let fx =
                 fx_in(show, slot).ok_or_else(|| format!("{} is empty", slot_name(show, slot)))?;
             let copy = InsertCopy::of(show.fx(fx).map_err(error)?);
-            let label = format!(
-                "{} from {}",
-                fx_name(copy.kind, &copy),
-                slot_name(show, slot)
-            );
+            let label = format!("{} from {}", fx_name(&copy), slot_name(show, slot));
             (Copied::Insert(copy), label)
         }
         Target::Strip(strip) => (
