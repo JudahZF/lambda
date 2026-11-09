@@ -5,20 +5,35 @@
 mod support;
 
 use egui::{Event, Pos2};
-use lambda_model::{Change, FxKind, StripRef};
+use lambda_model::{Change, Edit, FxKind, StripRef};
 use lambda_ui::app::Verb;
-use lambda_ui::{FakeLink, Screen};
-use support::harness::{Harness, Painted, shows};
-use support::{MON, demo_show};
+use lambda_ui::{FakeLink, Overlay, Screen};
+use support::harness::{Harness, Painted, last_edits, shows};
+use support::{KICK, MON, demo_show};
 
-fn escape(ui: &mut Harness) {
+fn press(ui: &mut Harness, key: egui::Key) {
     ui.frame(vec![Event::Key {
-        key: egui::Key::Escape,
+        key,
         physical_key: None,
         pressed: true,
         repeat: false,
         modifiers: egui::Modifiers::NONE,
     }]);
+}
+
+fn escape(ui: &mut Harness) {
+    press(ui, egui::Key::Escape);
+}
+
+/// The centre of the first painted `text` in the strip page header.
+fn in_header(painted: &[Painted], text: &str) -> Pos2 {
+    painted
+        .iter()
+        .find(|line| line.text == text && line.rect.top() < 140.0)
+        .map_or_else(
+            || panic!("no {text:?} in the header"),
+            |line| line.rect.center(),
+        )
 }
 
 /// The number of transactions that the fake committed.
@@ -147,4 +162,71 @@ fn esc_disarms_the_verb_before_it_ends_the_mix() {
     ui.click_text("Paste");
     ui.click_text("Paste");
     assert_eq!(verb(&mut ui), None);
+}
+
+/// A click on the strip page's name edits it in place: Enter renames the
+/// strip, Esc cancels and renames nothing.
+#[test]
+fn the_name_edits_in_place() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.app.view_mut().select(StripRef::Channel(KICK));
+    let painted = ui.open(Screen::Strip);
+    ui.click(in_header(&painted, "Kick"));
+    ui.frames(2);
+    assert_eq!(ui.app.view_mut().title_edit.as_deref(), Some("Kick"));
+    for _ in 0.."Kick".len() {
+        press(&mut ui, egui::Key::Backspace);
+    }
+    ui.frame(vec![Event::Text("Snare".to_owned())]);
+    press(&mut ui, egui::Key::Enter);
+    ui.frames(2);
+    assert_eq!(
+        last_edits(&fake),
+        [Edit::RenameStrip {
+            strip: StripRef::Channel(KICK),
+            name: "Snare".to_owned()
+        }]
+    );
+    assert!(ui.app.view_mut().title_edit.is_none());
+
+    let before = fake.history().len();
+    let painted = ui.frames(1);
+    ui.click(in_header(&painted, "Snare"));
+    ui.frames(2);
+    ui.frame(vec![Event::Text(" 2".to_owned())]);
+    escape(&mut ui);
+    ui.frames(2);
+    assert!(ui.app.view_mut().title_edit.is_none());
+    assert_eq!(fake.history().len(), before, "Esc renames nothing");
+    assert_eq!(ui.app.view_mut().screen, Screen::Strip);
+}
+
+/// "Name strips…" in Strip settings names the run of channels in one
+/// transaction, as its form shows them.
+#[test]
+fn name_strips_names_the_run_in_one_transaction() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.app.view_mut().select(StripRef::Channel(KICK));
+    ui.open(Screen::Strip);
+    ui.click_text("Strip settings…");
+    ui.click_text("Name strips…");
+    let Some((Overlay::NameStrips(form), _)) = &mut ui.app.view_mut().overlay else {
+        panic!("the form opens");
+    };
+    "Tom".clone_into(&mut form.prefix);
+    let painted = ui.frames(2);
+    assert!(shows(&painted, "Names them Tom 1 to Tom 3."));
+    ui.click_text("Name");
+    let names: Vec<String> = fake
+        .show()
+        .channels
+        .iter()
+        .map(|ch| ch.name.clone())
+        .collect();
+    assert_eq!(names, ["Tom 1", "Tom 2", "Tom 3"]);
+    assert_eq!(last_edits(&fake).len(), 3);
 }

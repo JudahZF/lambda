@@ -672,6 +672,68 @@ pub fn remove_layer(show: &Show, index: usize) -> Option<Vec<Edit>> {
     Some(edits)
 }
 
+/// What the "Name strips" form asks for: a prefix and a start number for
+/// a strip and the strips of its kind after it, in show order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameStrips {
+    /// The first strip to name.
+    pub strip: StripRef,
+    /// The words before the number, such as `Tom`.
+    pub prefix: String,
+    /// The number of the first strip.
+    pub start: u16,
+    /// How many strips to name, the first one included.
+    pub count: u16,
+}
+
+impl NameStrips {
+    /// The form as it opens on `strip`: for it and the strips after it,
+    /// eight at most, from 1.
+    pub fn new(show: &Show, strip: StripRef) -> Self {
+        let count = same_kind_from(show, strip).len().clamp(1, 8);
+        Self {
+            strip,
+            prefix: String::new(),
+            start: 1,
+            count: u16::try_from(count).unwrap_or(1),
+        }
+    }
+}
+
+/// `strip` and the strips of its kind (channels or buses) after it, in
+/// show order.
+pub fn same_kind_from(show: &Show, strip: StripRef) -> Vec<StripRef> {
+    let strips: Vec<StripRef> = match strip {
+        StripRef::Channel(_) => show
+            .channels
+            .iter()
+            .map(|ch| StripRef::Channel(ch.id))
+            .collect(),
+        StripRef::Bus(_) => show.buses.iter().map(|bus| StripRef::Bus(bus.id)).collect(),
+    };
+    let from = strips
+        .iter()
+        .position(|found| *found == strip)
+        .unwrap_or(strips.len());
+    strips[from..].to_vec()
+}
+
+/// The edits that name the form's strips `prefix start`, `prefix start+1`
+/// and on, as one transaction. Fewer when the kind has fewer strips after
+/// the first.
+pub fn name_strips(show: &Show, form: &NameStrips) -> Vec<Edit> {
+    let prefix = form.prefix.trim();
+    same_kind_from(show, form.strip)
+        .into_iter()
+        .take(usize::from(form.count))
+        .zip(u32::from(form.start)..)
+        .map(|(strip, number)| Edit::RenameStrip {
+            strip,
+            name: format!("{prefix} {number}"),
+        })
+        .collect()
+}
+
 /// What a copied insert holds: the FX kind, every parameter value and the
 /// bypass state, and for a plug-in its plug-in data (reference, values,
 /// state and latency reserve). It holds no ID, so it outlives its source.
@@ -1154,6 +1216,30 @@ mod tests {
             add_bus(&show, aux, 0).len(),
             1,
             "only a return takes an effect"
+        );
+    }
+
+    /// "Name strips" names this strip and the next ones of its kind in show
+    /// order, in one transaction, and stops at the last strip of the kind.
+    #[test]
+    fn name_strips_counts_up_through_one_kind() {
+        let mut show = mix_show();
+        let vox = strip(&show, 1);
+        let form = NameStrips {
+            prefix: " Tom ".to_owned(),
+            start: 3,
+            count: 5,
+            ..NameStrips::new(&show, vox)
+        };
+        let edits = name_strips(&show, &form);
+        assert_eq!(edits.len(), 2, "Vox and Keys, then the channels end");
+        show.apply(&edits).expect("the names apply");
+        let names: Vec<&str> = show.channels.iter().map(|ch| ch.name.as_str()).collect();
+        assert_eq!(names, ["Kick", "Tom 3", "Tom 4"]);
+        let group = BusPreset::Group.default_name();
+        assert!(
+            show.buses.iter().all(|bus| bus.name == group),
+            "the buses stay"
         );
     }
 

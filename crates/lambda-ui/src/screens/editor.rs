@@ -28,7 +28,7 @@ use crate::screens::strip::{
 };
 use crate::theme::widgets::{
     ButtonKind, ChipTone, button, card, chip, dashed_rect, galley, hatched_rect, inline_slider,
-    note, paint_state, paint_text, slider, text, toggle, toggle_at, two_step,
+    note, paint_state, paint_text, slider, text, text_field, toggle, toggle_at, two_step,
 };
 use crate::theme::{CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, radius, shadow, space};
 
@@ -256,12 +256,37 @@ fn header_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: 
     }
 }
 
-/// The strip's name in the header. With a verb armed, it is the target of
-/// the strip's processing.
+/// The strip's name in the header. A click edits it in place: Enter
+/// renames the strip, Esc or a click elsewhere cancels. With a verb armed,
+/// the name is the target of the strip's processing.
 fn header_name(row: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, name: &str) {
+    if let Some(draft) = &mut cx.view.title_edit {
+        let response = text_field(row, draft, "Strip name", 240.0);
+        if !response.lost_focus() {
+            if !response.has_focus() {
+                response.request_focus();
+            }
+            return;
+        }
+        let draft = draft.trim().to_owned();
+        cx.view.title_edit = None;
+        let enter = row.input(|input| input.key_pressed(egui::Key::Enter));
+        if enter && cx.online && !draft.is_empty() && draft != name {
+            cx.transact(vec![Edit::RenameStrip { strip, name: draft }]);
+        }
+        return;
+    }
     let words = galley(row, name, Role::Wordmark, Token::Text, 360.0);
     let size = words.size() + Vec2::new(space::S4 * 2.0, 0.0);
     let (rect, response) = row.allocate_exact_size(Vec2::new(size.x, CONTROL), Sense::click());
+    if response.hovered() && cx.view.verb.is_none() {
+        row.painter().rect_stroke(
+            rect,
+            radius::CONTROL,
+            Token::Dim.hairline(),
+            egui::StrokeKind::Inside,
+        );
+    }
     row.painter().galley(
         Pos2::new(
             rect.left() + space::S4,
@@ -271,14 +296,19 @@ fn header_name(row: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, name
         Token::Text.color(),
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
-    verb_target(
+    if verb_target(
         row,
         cx,
         show,
         Target::Strip(strip),
         &response,
         radius::CONTROL,
-    );
+    ) {
+        return;
+    }
+    if response.on_hover_text("Rename").clicked() && cx.online {
+        cx.view.title_edit = Some(name.to_owned());
+    }
 }
 
 /// The reasons of the latest rejection that name this strip or its FX,

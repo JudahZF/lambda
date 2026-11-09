@@ -96,6 +96,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             }
             (Overlay::SendForm(form), Some(show)) => send_form(ui, cx, show, form),
             (Overlay::StripSettings(strip), Some(show)) => strip_settings(ui, cx, show, *strip),
+            (Overlay::NameStrips(form), Some(show)) => name_strips_form(ui, cx, show, form),
             (Overlay::AssignColumn(column), Some(show)) => assign_column(ui, cx, show, *column),
             (Overlay::LayerSettings, Some(show)) => layer_settings(ui, cx, show),
         },
@@ -716,6 +717,12 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
         cx.commands.push(Command::Transact(vec![edit]));
     });
     ui.horizontal(|ui| {
+        if action(ui, "Name strips…", online, false)
+            .on_hover_text("Name this strip and the next ones with a prefix and a number")
+            .clicked()
+        {
+            outcome = Outcome::Next(Overlay::NameStrips(edits::NameStrips::new(show, strip)));
+        }
         if action(ui, "Remove…", online, false).clicked() {
             outcome = Outcome::Next(Overlay::RemoveStrip(strip));
         }
@@ -724,6 +731,52 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
         }
     });
     outcome
+}
+
+/// Names a strip and the next strips of its kind: a prefix, the first
+/// number and the count, then the names that it gives.
+fn name_strips_form(
+    ui: &mut Ui,
+    cx: &Cx<'_>,
+    show: &Show,
+    form: &mut edits::NameStrips,
+) -> Outcome {
+    let kind = match form.strip {
+        StripRef::Channel(_) => "channels",
+        StripRef::Bus(_) => "buses",
+    };
+    popover_title(ui, "Name strips", &format!("{kind} in show order"));
+    let field = ui.available_width() - space::S12;
+    text(ui, "Prefix", Role::Label, Token::Dim);
+    text_field(ui, &mut form.prefix, "Such as Tom", field);
+    ui.add_space(space::S8);
+    let room = u16::try_from(edits::same_kind_from(show, form.strip).len()).unwrap_or(u16::MAX);
+    choice_row(ui, "First number", |ui| {
+        number(ui, &mut form.start, 0..=9999, 56.0);
+    });
+    choice_row(ui, "Strips", |ui| {
+        number(ui, &mut form.count, 1..=room.max(1), 56.0);
+        text(ui, format!("at most {room}"), Role::Body, Token::Dim);
+    });
+    let edits = edits::name_strips(show, form);
+    let names: Vec<&str> = edits
+        .iter()
+        .filter_map(|edit| match edit {
+            Edit::RenameStrip { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let ready = !form.prefix.trim().is_empty() && !names.is_empty();
+    if let ([first, ..], [.., last]) = (&names[..], &names[..]) {
+        let words = if names.len() == 1 {
+            format!("Names it {first}.")
+        } else {
+            format!("Names them {first} to {last}.")
+        };
+        note(ui, &words, Token::Dim);
+        ui.add_space(space::S8);
+    }
+    buttons(ui, "Name", cx.online && ready, || Some(edits.clone()))
 }
 
 fn remove(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {

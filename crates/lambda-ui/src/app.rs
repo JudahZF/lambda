@@ -17,7 +17,7 @@ use lambda_protocol::{ClientToken, EngineKind, PluginRequest, Request, RequestId
 
 use crate::connect::Connector;
 use crate::edits::{
-    Changes, Clipboard, Copied, InsertCopy, NewBus, NewChannels, SendForm, copy_strip,
+    Changes, Clipboard, Copied, InsertCopy, NameStrips, NewBus, NewChannels, SendForm, copy_strip,
     paste_insert, paste_sends, paste_strip, reset_insert, reset_strip,
 };
 use crate::link::{EngineLink, LinkState};
@@ -128,6 +128,8 @@ pub enum Overlay {
     Reasons,
     /// A strip's name, colour, place and removal.
     StripSettings(StripRef),
+    /// Names a run of strips of one kind with a prefix and a number.
+    NameStrips(NameStrips),
     /// The strip picker for a column of the shown layer.
     AssignColumn(usize),
     /// The shown layer's place and removal.
@@ -169,8 +171,12 @@ pub struct View {
     pub insert: Option<u8>,
     /// The open overlay and where it opens.
     pub overlay: Option<(Overlay, Pos2)>,
-    /// The name draft while the operator renames the selected strip.
+    /// The name draft while the operator renames the selected strip in
+    /// its settings.
     pub rename: Option<String>,
+    /// The name draft while the operator renames the selected strip in
+    /// place, in the strip page header.
+    pub title_edit: Option<String>,
     /// The armed change, if any. Esc disarms it.
     pub armed: Option<Armed>,
     /// The state of the Scenes screen.
@@ -497,6 +503,7 @@ impl Default for View {
             insert: None,
             overlay: None,
             rename: None,
+            title_edit: None,
             armed: None,
             scenes: ScenesView::default(),
             setup: SetupView::default(),
@@ -522,6 +529,7 @@ impl View {
             self.selected = Some(strip);
             self.insert = None;
             self.rename = None;
+            self.title_edit = None;
         }
     }
 
@@ -717,6 +725,7 @@ impl LambdaApp {
         self.view.insert = None;
         self.view.overlay = None;
         self.view.rename = None;
+        self.view.title_edit = None;
         self.view.armed = None;
         self.view.mix = None;
         self.view.send_draft = None;
@@ -786,11 +795,13 @@ impl LambdaApp {
         let midi = self.session.take_midi();
         let engine_notices = self.report_notices(link, now);
         // While the pairing modal shows, Esc is for it alone. Else it
-        // closes the overlay, disarms a change, disarms the verb, ends the
-        // mix, or dismisses the notice: the first that applies.
+        // closes the overlay, cancels a rename in place, disarms a change,
+        // disarms the verb, ends the mix, or dismisses the notice: the
+        // first that applies.
         if host.pairing.is_none()
             && ui.input(|input| input.key_pressed(egui::Key::Escape))
             && self.view.overlay.take().is_none()
+            && self.view.title_edit.take().is_none()
             && self.view.armed.take().is_none()
             && self.view.verb.take().is_none()
             && self.view.mix.take().is_none()
