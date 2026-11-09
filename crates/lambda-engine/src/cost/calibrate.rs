@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use lambda_dsp::base::{
     AlignmentDelay, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, PeakMeter, Polarity,
-    Send, sum_into,
+    Send, StereoImage, StereoMode, sum_into,
 };
 use lambda_dsp::{Fx, FxKind, KernelConfig, ParamKind, SampleRate, Width, flush_subnormal};
 
@@ -24,7 +24,8 @@ const SAMPLE_BLOCKS: usize = 1_024;
 /// admission. Buffers are refilled outside the timed call.
 ///
 /// A source covers sends, bus inputs and cue sums. A bus input covers the
-/// trim, polarity and delay of a bus. An I/O op covers patch copies. Barrier samples include pool wake and completion costs; this is
+/// trim, polarity and delay of a bus; a stereo image the mode and width of
+/// a stereo channel. An I/O op covers patch copies. Barrier samples include pool wake and completion costs; this is
 /// conservative for a layer barrier. One worker needs no barrier.
 ///
 /// Run only when the live engine is stopped. This takes seconds. Use a
@@ -95,6 +96,10 @@ fn measure_table(
             );
         }
     }
+    ops.insert(
+        Op::StereoImage,
+        measure(&mut StereoImageWorkload::new(rate, block), warmup, samples),
+    );
     ops.insert(
         Op::IoChannel,
         measure(
@@ -450,6 +455,50 @@ impl Workload for BusInputWorkload {
     }
 }
 
+/// The stereo mode and width of a stereo channel. Moving controls change
+/// the mode (a crossfade between two pairs) and ramp the width every block;
+/// settled controls run M/S at half width.
+struct StereoImageWorkload {
+    signal: Vec<f32>,
+    audio: Audio,
+    image: StereoImage,
+}
+
+impl StereoImageWorkload {
+    fn new(rate: SampleRate, block: BlockFrames) -> Self {
+        let mut image = StereoImage::new(rate);
+        image.set_mode(StereoMode::MidSide);
+        image.set_width(0.5);
+        image.reset();
+        Self {
+            signal: signal(block),
+            audio: Audio::new(block),
+            image,
+        }
+    }
+}
+
+impl Workload for StereoImageWorkload {
+    fn prepare(&mut self, index: usize, moving: bool) {
+        self.audio.refill(&self.signal);
+        if moving {
+            let alternate = index.is_multiple_of(2);
+            self.image.set_mode(if alternate {
+                StereoMode::Mono
+            } else {
+                StereoMode::MidSide
+            });
+            self.image.set_width(if alternate { 0.0 } else { 0.5 });
+        }
+    }
+
+    fn run(&mut self) {
+        self.image
+            .process(&mut self.audio.left, &mut self.audio.right);
+        black_box((&self.audio.left, &self.audio.right));
+    }
+}
+
 struct SourceWorkload {
     width: Width,
     use_send: bool,
@@ -611,6 +660,7 @@ mod tests {
                 assert!(model.op_ns(Op::Fx(kind, width)) > 0);
             }
         }
+        assert!(model.op_ns(Op::StereoImage) > 0);
         assert!(model.op_ns(Op::IoChannel) > 0);
         assert_eq!(model.barrier_ns(1), 0);
         assert!(model.barrier_ns(2) > 0);
@@ -619,7 +669,7 @@ mod tests {
         let stored: StoredOps = minicbor::decode(&bytes).unwrap();
         assert_eq!(
             stored.ops.len(),
-            Width::ALL.len() * (FxKind::KERNELS.len() + 3) + 1
+            Width::ALL.len() * (FxKind::KERNELS.len() + 3) + 2
         );
         assert_eq!(CostModel::decode(&bytes).unwrap(), model);
     }

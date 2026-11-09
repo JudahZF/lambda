@@ -10,8 +10,8 @@ use super::{Op, TaskCost};
 use crate::plan::BlockFrames;
 
 /// The table format. Version 2 (9 November 2026): a strip op includes the
-/// mute gain that its pre-fader sends read, a source op applies it, and a
-/// bus input op is new. A table of an older version does not decode, so the
+/// mute gain that its pre-fader sends read, a source op applies it, and the
+/// bus input and stereo image ops are new. A table of an older version does not decode, so the
 /// host measures again.
 const FORMAT_VERSION: u16 = 2;
 
@@ -103,6 +103,9 @@ impl CostModel {
                 ops.insert(Op::Fx(kind, width), FIXED_NS + frames * ns);
             }
         }
+        // Not measured on the reference machine: a guess from the cost of a
+        // stereo strip's per-frame arithmetic.
+        ops.insert(Op::StereoImage, FIXED_NS + frames * 40);
         ops.insert(Op::IoChannel, 50 + frames / 8);
         Self {
             basis: BudgetBasis::Estimate,
@@ -321,6 +324,7 @@ impl StoredOp {
                     ns,
                 };
             }
+            Op::StereoImage => (5, Width::Stereo, 0),
         };
         Self {
             tag,
@@ -349,6 +353,7 @@ impl StoredOp {
                 .map_err(|error| CalibrationError::Format(error.to_string())),
             (2, 0) => Ok(Op::Source(width)),
             (4, 0) => Ok(Op::BusInput(width)),
+            (5, 0) if width == Width::Stereo => Ok(Op::StereoImage),
             _ => Err(CalibrationError::Format("invalid op code".into())),
         }
     }
@@ -409,6 +414,7 @@ mod tests {
                 ops.insert(Op::Fx(kind, width), u64::from(u16::from(kind)) * 789);
             }
         }
+        ops.insert(Op::StereoImage, 654);
         ops.insert(Op::IoChannel, 12);
         let measured = CostModel::measured(SampleRate::Hz96000, block, ops, vec![0, 890, 1_234]);
         for model in [

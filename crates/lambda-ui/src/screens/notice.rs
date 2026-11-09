@@ -124,6 +124,8 @@ fn param_name(show: Option<&Show>, target: ParamRef) -> String {
                 ChannelParam::Mute => "mute",
                 ChannelParam::Fader => "fader",
                 ChannelParam::Pan => "pan",
+                ChannelParam::StereoMode => "stereo mode",
+                ChannelParam::StereoWidth => "stereo width",
             };
             format!("{} {what}", name(ObjectRef::Channel(id)))
         }

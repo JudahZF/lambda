@@ -207,6 +207,8 @@ pub(super) enum Target {
     Invert(usize, usize),
     /// The channel alignment or the bus delay.
     Delay(usize),
+    StereoMode(usize),
+    StereoWidth(usize),
     Mute(usize),
     Fader(usize),
     Pan(usize),
@@ -626,6 +628,8 @@ fn slot_table(
                     ChannelParam::Mute => Target::Mute(i),
                     ChannelParam::Fader => Target::Fader(i),
                     ChannelParam::Pan => Target::Pan(i),
+                    ChannelParam::StereoMode => Target::StereoMode(i),
+                    ChannelParam::StereoWidth => Target::StereoWidth(i),
                 }
             }
             ParamRef::Bus(id, param) => {
@@ -712,6 +716,9 @@ fn job_cost(
             for strip in &strips[range.clone()] {
                 strip_ops(&mut ops, strip);
                 add(&mut ops, Op::IoChannel, strip.width.channels());
+                if strip.width == Width::Stereo {
+                    add(&mut ops, Op::StereoImage, 1);
+                }
             }
         }
         Job::Bus(bus) => {

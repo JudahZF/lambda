@@ -145,3 +145,114 @@ fn follow_pan_off_takes_the_post_fader_signal_before_the_pan() {
         );
     }
 }
+
+/// A stereo channel's mode and width act at its input: in M/S mode the
+/// left input is mid and the right is side. A width change ramps, with no
+/// step, to both sides at the mean.
+#[test]
+fn stereo_mode_and_width_act_at_the_channel_input() {
+    let mut show = new_show();
+    let channel = add_channel(&mut show, Width::Stereo, 0);
+    add_bus(&mut show, Width::Stereo, 0);
+    let bus = show.buses[0].id;
+    show.channels[0].stereo_mode = lambda_model::StereoMode::MidSide;
+    show.channels[0]
+        .sends
+        .push(BusSend::new(bus, Tap::PostFader));
+    let mut input = Planar::new(2, 2048);
+    input.channel_mut(0).fill(0.5);
+    input.channel_mut(1).fill(-0.25);
+    let mut engine = offline(&show, 2, 2, 1);
+    let decoded = engine.render(&input);
+    assert!(decoded.channel(0)[1024..].iter().all(|s| *s == 0.25));
+    assert!(decoded.channel(1)[1024..].iter().all(|s| *s == 0.75));
+    set(
+        &mut engine,
+        ParamRef::Channel(channel, ChannelParam::StereoWidth),
+        ParamValue::Number(0.0),
+    );
+    let narrowed = engine.render(&input);
+    let left = narrowed.channel(0);
+    assert!(
+        left.windows(2).all(|w| (w[1] - w[0]).abs() < 1e-3),
+        "no step"
+    );
+    assert!(narrowed.channel(0)[1500..].iter().all(|s| *s == 0.5));
+    assert!(narrowed.channel(1)[1500..].iter().all(|s| *s == 0.5));
+}
+
+/// A show that uses every strip input and send rule renders bit-identically
+/// with 1, 2 and 8 workers, also while its controls move.
+#[test]
+fn every_strip_rule_is_bit_identical_for_any_worker_count() {
+    use lambda_dsp::{FxKind, ParamId};
+    use lambda_model::{BusParam, FxId, FxInstance, PreFaderPoint, StereoMode};
+
+    let mut show = new_show();
+    let mono = add_channel(&mut show, Width::Mono, 0);
+    let stereo = add_channel(&mut show, Width::Stereo, 1);
+    let aux = add_bus(&mut show, Width::Mono, 0);
+    let main = add_bus(&mut show, Width::Stereo, 1);
+    for (index, kind) in [(0, FxKind::EqBand), (1, FxKind::ToneSaturation)] {
+        let id = FxId::generate();
+        let width = show.channels[index].width;
+        let mut fx = FxInstance::new(id, kind, width);
+        fx.params.0.insert(ParamId(3), 6.0);
+        show.fx.push(fx);
+        show.channels[index].inserts[0] = Some(id);
+    }
+    show.buses[0].pre_point = PreFaderPoint::BeforeInserts;
+    show.buses[0].trim_db = -3.0;
+    show.buses[0].delay_ms = 2.5;
+    show.buses[1].follow_pan = false;
+    show.buses[1].invert = [false, true];
+    show.buses[1].delay_ms = 0.5;
+    show.channels[0].pan = -60.0;
+    show.channels[1].stereo_mode = StereoMode::RightLeft;
+    show.channels[1].stereo_width = 60.0;
+    for channel in &mut show.channels {
+        channel.sends.push(BusSend::new(aux, Tap::PreFader));
+        channel.sends.push(BusSend::new(main, Tap::PostFader));
+    }
+    let mut input = Planar::new(3, 4096);
+    let mut state = 0x2545_f491_u32;
+    for sample in input.iter_mut().flatten() {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        *sample = f32::from(u16::try_from(state >> 16).unwrap_or(0)) / 65_536.0 - 0.5;
+    }
+    let render = |workers: u16| {
+        let mut engine = offline(&show, 3, 3, workers);
+        let before = engine.render(&input);
+        set(
+            &mut engine,
+            ParamRef::Channel(mono, ChannelParam::Mute),
+            ParamValue::Switch(true),
+        );
+        set(
+            &mut engine,
+            ParamRef::Channel(stereo, ChannelParam::StereoMode),
+            ParamValue::Number(f32::from(StereoMode::MidSide.code())),
+        );
+        set(
+            &mut engine,
+            ParamRef::Bus(aux, BusParam::Delay),
+            ParamValue::Number(100.0),
+        );
+        set(
+            &mut engine,
+            ParamRef::Bus(main, BusParam::FollowPan),
+            ParamValue::Switch(true),
+        );
+        let after = engine.render(&input);
+        [before, after]
+            .iter()
+            .flat_map(|block| block.iter().flatten().map(|sample| sample.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    let one = render(1);
+    assert!(one.iter().any(|bits| f32::from_bits(*bits) != 0.0));
+    assert_eq!(render(2), one);
+    assert_eq!(render(8), one);
+}

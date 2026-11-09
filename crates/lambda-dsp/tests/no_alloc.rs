@@ -6,7 +6,7 @@ use std::hint::black_box;
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use lambda_dsp::base::{
     AlignmentDelay, Base, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, PeakMeter,
-    Polarity, Send, balance_gains, delay_samples, pan_gains, sum_into,
+    Polarity, Send, StereoImage, StereoMode, balance_gains, delay_samples, pan_gains, sum_into,
 };
 use lambda_dsp::{
     Fx, FxKind, Kernel, KernelConfig, MAX_BLOCK_FRAMES, MAX_METERS, ParamDesc, ParamId, Response,
@@ -222,5 +222,27 @@ fn direct_base_primitives_are_allocation_free_at_control_endpoints() {
                 meter.reset();
             });
         }
+    }
+}
+
+/// The stereo image of a channel: mode changes, width ramps and reset do
+/// not allocate.
+#[test]
+fn stereo_image_is_allocation_free() {
+    for rate in SampleRate::ALL {
+        let mut image = StereoImage::new(rate);
+        let mut left = [0.25; MAX_BLOCK_FRAMES];
+        let mut right = [-0.125; MAX_BLOCK_FRAMES];
+        for (index, mode) in StereoMode::ALL.into_iter().enumerate() {
+            for frames in BLOCK_SIZES {
+                assert_no_alloc(|| {
+                    image.set_mode(mode);
+                    image.set_width(if index % 2 == 0 { 0.0 } else { 1.0 });
+                    image.process(&mut left[..frames], &mut right[..frames]);
+                    black_box((&left, &right));
+                });
+            }
+        }
+        assert_no_alloc(|| image.reset());
     }
 }

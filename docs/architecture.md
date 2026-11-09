@@ -120,6 +120,13 @@ call. They match Tunnel `docs/architecture.md` section 10.
   memory of a full 680 ms delay per side from the plan's start: 130 564
   bytes per side at 48 kHz and 261 124 at 96 kHz. Admission prices a bus's
   trim, polarity and delay as one `Op::BusInput` per bus.
+- A stereo channel has a **stereo mode** (L/R, R/L, mono, L/L, R/R, M/S)
+  and a **width** (0 to 100 %), after trim and polarity and before the
+  alignment delay (`spec/dsp/base.md`, "Stereo mode and width"). Both are
+  parameters in the Input scene group; a mode change crossfades over 5 ms
+  and the width ramps, so neither recompiles or clicks. A mono channel has
+  neither. Admission prices them as one `Op::StereoImage` per stereo
+  channel, whatever the values, so a change needs no admission.
 - A channel **direct output** (`OutputSource::Direct`) sends one channel to
   outputs at the channel's width. It is never panned. Its tap
   (`DirectTap`) is one of:
@@ -1270,7 +1277,8 @@ a unit file and a README; it needs the glibc version that the README names.
 - Channel alignment is 0 to 10 ms (the Qubit role sizes its channel
   memory from it). A bus delay is 0 to 680 ms, as on the reference
   console (9 November 2026); it is the operator's offset, like the
-  alignment. Reverb is the eight-line FDN in
+  alignment. A stereo channel has a stereo mode and width (9 November
+  2026). Reverb is the eight-line FDN in
   `spec/dsp/reverb.md`; delay is the manual/tempo-sync stereo delay in
   `spec/dsp/delay.md`. Tap tempo and incoming MIDI clock are not implemented.
 - An FX kind that the engine does not run is a placeholder (section 5):

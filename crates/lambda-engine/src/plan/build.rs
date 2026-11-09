@@ -7,7 +7,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
-use lambda_dsp::base::{GainStage, MAX_BUS_DELAY_MS, PeakMeter, delay_samples, sum_into};
+use lambda_dsp::base::{
+    GainStage, MAX_BUS_DELAY_MS, PeakMeter, StereoMode, delay_samples, sum_into,
+};
 use lambda_dsp::{MAX_METERS, SampleRate, Width};
 use lambda_model::{BusSend, DirectTap, FxId, FxInstance, ParamRef, ParamValue, Show, Solo, Tap};
 use lambda_protocol::{MeterTap, RackReport, SpectrumTap};
@@ -519,6 +521,18 @@ impl Plan {
                     delay.set_delay_samples(samples);
                 }
             }
+            (Target::StereoMode(strip), ParamValue::Number(code)) => {
+                let mode = StereoMode::from_number(code);
+                let mut state = self.strips[strip].state.borrow_mut();
+                if let (Some(image), Some(mode)) = (&mut state.input.image, mode) {
+                    image.set_mode(mode);
+                }
+            }
+            (Target::StereoWidth(strip), ParamValue::Number(percent)) => {
+                if let Some(image) = &mut self.strips[strip].state.borrow_mut().input.image {
+                    image.set_width(percent / 100.0);
+                }
+            }
             (Target::Mute(strip), ParamValue::Switch(muted)) => {
                 self.strips[strip].state.borrow_mut().mute.set_muted(muted);
             }
@@ -598,7 +612,7 @@ impl Plan {
         self.output.borrow()
     }
 
-    /// One channel: patch input, trim, polarity, alignment, then
+    /// One channel: patch input, trim, polarity, stereo image, alignment, then
     /// [`Plan::finish`]. `analysing` is the analyser mask of the block.
     fn run_channel(&self, index: usize, analysing: u32) {
         let cell = &self.strips[index];
@@ -616,6 +630,7 @@ impl Plan {
         drop(io);
         self.tap(index, MeterTap::Input, &taps.pre, analysing);
         state.input.trim(&mut taps.pre);
+        state.input.image(&mut taps.pre);
         state.input.delay(&mut taps.pre);
         taps.keep_pre_insert();
         self.finish(index, taps, state, analysing);

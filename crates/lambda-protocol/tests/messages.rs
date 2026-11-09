@@ -1114,9 +1114,13 @@ fn spectrum_band_centres_follow_the_formula() {
 /// rules round-trips and matches the schema.
 #[test]
 fn strip_input_and_send_rules_round_trip_and_match_the_schema() {
-    use lambda_model::{BusParam, PreFaderPoint};
+    use lambda_model::{BusParam, PreFaderPoint, StereoMode};
 
     let show = example_show();
+    let mut channel = show.channels[0].clone();
+    channel.width = lambda_model::Width::Stereo;
+    channel.stereo_mode = StereoMode::MidSide;
+    channel.stereo_width = 37.5;
     let mut bus = show.buses[0].clone();
     bus.pre_point = PreFaderPoint::BeforeInserts;
     bus.follow_pan = false;
@@ -1133,6 +1137,7 @@ fn strip_input_and_send_rules_round_trip_and_match_the_schema() {
             point: PreFaderPoint::AfterInserts,
         },
         Edit::AddBus { bus, at: 0 },
+        Edit::AddChannel { channel, at: 0 },
     ];
     let set = |param, value, ramp| ParamSet {
         target: ParamRef::Bus(MAIN, param),
@@ -1145,6 +1150,16 @@ fn strip_input_and_send_rules_round_trip_and_match_the_schema() {
         set(BusParam::InvertLeft, ParamValue::Switch(true), None),
         set(BusParam::InvertRight, ParamValue::Switch(true), None),
         set(BusParam::Delay, ParamValue::Number(340.5), None),
+        ParamSet {
+            target: ParamRef::Channel(KICK, ChannelParam::StereoMode),
+            value: ParamValue::Number(f32::from(StereoMode::RightRight.code())),
+            ramp: None,
+        },
+        ParamSet {
+            target: ParamRef::Channel(KICK, ChannelParam::StereoWidth),
+            value: ParamValue::Number(50.0),
+            ramp: Ramp::from_ms(200),
+        },
     ];
     for edit in &edits {
         round_trip(edit);
@@ -1166,5 +1181,10 @@ fn strip_defaults_leave_the_new_keys_out() {
         let bytes = cbor::encode(bus);
         assert_eq!(map_len(&bytes), 12, "bus keys 0 to 11 only");
         round_trip(bus);
+    }
+    for channel in &show.channels {
+        let bytes = cbor::encode(channel);
+        assert_eq!(map_len(&bytes), 14, "channel keys 0 to 13 only");
+        round_trip(channel);
     }
 }

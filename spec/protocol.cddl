@@ -571,7 +571,15 @@ channel = {
   11 => f32,                                  ; pan or balance, -100..100
   12 => [* send],
   13 => solo,
+  ? 14 => stereo-mode,                        ; stereo channel only; absent: left-right
+                                              ; (encoders leave it out)
+  ? 15 => f32,                                ; stereo width, %, 0..100, stereo channel only;
+                                              ; absent: 100 (encoders leave out 100)
 }
+
+; How a stereo channel reads its input sides. mid-side: left is mid, right is side.
+stereo-mode = &( left-right: 0, right-left: 1, mono: 2, left-left: 3, right-right: 4,
+                 mid-side: 5 )
 
 bus = {
   0 => bus-id,
@@ -721,7 +729,9 @@ template = {
 ; ---------------------------------------------------------------- parameters
 
 channel-param = &( source: 0, trim: 1, invert-left: 2, invert-right: 3,
-                   align: 4, mute: 5, fader: 6, pan: 7 )
+                   align: 4, mute: 5, fader: 6, pan: 7,
+                   stereo-mode: 8,            ; a Number: the stereo-mode code
+                   stereo-width: 9 )          ; invert-right and both stereo-*: stereo only
 bus-param     = &( mute: 0, fader: 1, pan: 2, trim: 3, invert-left: 4,
                    invert-right: 5, delay: 6,
                    follow-pan: 7 )            ; invert-right, follow-pan: stereo bus only

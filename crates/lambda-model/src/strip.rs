@@ -1,6 +1,7 @@
 //! Channels, buses, sends and the small enums that they use.
 
 use lambda_dsp::Width;
+use lambda_dsp::base::StereoMode;
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
@@ -265,7 +266,8 @@ impl BusSend {
 /// A mono or stereo input strip. CDDL `channel`.
 ///
 /// The base operations run in a fixed order: source A or B, trim, polarity,
-/// alignment delay, inserts, mute, fader, pan or balance, sends. Pan places
+/// stereo mode and width (stereo only), alignment delay, inserts, mute,
+/// fader, pan or balance, sends. Pan places
 /// a mono channel; on a stereo channel the same value is the balance.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
@@ -314,9 +316,31 @@ pub struct Channel {
     /// Key 13: the solo state.
     #[n(13)]
     pub solo: Solo,
+    /// Key 14: how a stereo channel reads its two input sides. A mono
+    /// channel keeps L/R. Absent in the document while L/R.
+    #[cbor(
+        n(14),
+        with = "crate::cbor::stereo_mode",
+        skip_if = "crate::cbor::is_default"
+    )]
+    pub stereo_mode: StereoMode,
+    /// Key 15: the stereo width in percent, 0 (mono) to 100: it scales the
+    /// side signal. A mono channel keeps 100. Absent in the document while
+    /// 100.
+    #[cbor(n(15), with = "crate::cbor::full_width", has_nil)]
+    pub stereo_width: f32,
 }
 
 impl Channel {
+    /// Resets the values that only a stereo channel uses: right polarity,
+    /// stereo mode and stereo width. An edit that makes a channel mono
+    /// calls it, so the channel stays valid.
+    pub fn reset_stereo_values(&mut self) {
+        self.invert[1] = false;
+        self.stereo_mode = StereoMode::LeftRight;
+        self.stereo_width = 100.0;
+    }
+
     /// A new channel with empty inserts, no sends and default values.
     pub fn new(id: ChannelId, name: impl Into<String>, width: Width, inserts: InsertCount) -> Self {
         Self {
@@ -334,6 +358,8 @@ impl Channel {
             pan: 0.0,
             sends: Vec::new(),
             solo: Solo::Off,
+            stereo_mode: StereoMode::LeftRight,
+            stereo_width: 100.0,
         }
     }
 }

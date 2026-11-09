@@ -180,6 +180,79 @@ pub mod default_true {
     }
 }
 
+/// Codec for a stereo width in percent whose default is 100. Use it with
+/// `has_nil`: the key is left out while 100, and a missing key decodes as
+/// 100. Values encode as [`float`] does.
+pub mod full_width {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
+
+    /// Encodes `value`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &f32,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        float::encode(value, e, ctx)
+    }
+
+    /// Decodes a value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
+        float::decode(d, ctx)
+    }
+
+    /// The value of a missing key.
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<f32> {
+        Some(100.0)
+    }
+
+    /// True if the key is left out.
+    pub fn is_nil(value: &f32) -> bool {
+        value.to_bits() == 100.0_f32.to_bits()
+    }
+}
+
+/// Codec for [`lambda_dsp::base::StereoMode`]: its code, 0 to 5. CDDL
+/// `stereo-mode`.
+pub mod stereo_mode {
+    use lambda_dsp::base::StereoMode;
+
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+
+    /// Encodes `mode`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        mode: &StereoMode,
+        e: &mut Encoder<W>,
+        _: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        e.u8(mode.code())?.ok()
+    }
+
+    /// Decodes a mode.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error, or an unknown-variant error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<StereoMode, DecodeError> {
+        let position = d.position();
+        let code = d.u8()?;
+        StereoMode::from_code(code)
+            .ok_or_else(|| DecodeError::unknown_variant(i64::from(code)).at(position))
+    }
+}
+
 /// Codec for [`lambda_dsp::SampleRate`]: the rate in hertz, 48 000 or
 /// 96 000. CDDL `rate`.
 pub mod rate {

@@ -4,7 +4,7 @@ use lambda_dsp::{
     Kernel, KernelConfig, MAX_BLOCK_FRAMES, ParamId, SampleRate, Width,
     base::{
         AlignmentDelay, Base, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, PeakMeter,
-        Polarity, Send, delay_samples, sum_into,
+        Polarity, Send, StereoImage, StereoMode, delay_samples, sum_into,
     },
 };
 
@@ -30,6 +30,7 @@ pub(crate) fn render() -> Result<(String, Bundle), Error> {
             meter(rate, width, &mut cases)?;
         }
         ordered_sum(rate, &mut cases)?;
+        stereo_image(rate, &mut cases)?;
     }
     Ok((
         "base".to_owned(),
@@ -367,6 +368,133 @@ fn bus_delay(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<()
         "A unit impulse at frame 0 and -0.5 after one ring length. Both land exactly at the delay; every other sample is zero.".clone_into(&mut case.note);
         cases.push(case);
     }
+    Ok(())
+}
+
+/// Renders a stereo image from `mode` and `width` after reset, with events
+/// `(frame, id, value)`: 1 = mode code, 2 = width 0..1.
+fn render_image(
+    rate: SampleRate,
+    mode: StereoMode,
+    width: f32,
+    events: &[Event],
+    input: &[Vec<f32>],
+) -> Vec<Vec<f32>> {
+    let mut image = StereoImage::new(rate);
+    image.set_mode(mode);
+    image.set_width(width);
+    image.reset();
+    let (mut left, mut right) = (input[0].clone(), input[1].clone());
+    let mut start = 0;
+    for end in events
+        .iter()
+        .map(|event| event.frame as usize)
+        .chain([left.len()])
+    {
+        image.process(&mut left[start..end], &mut right[start..end]);
+        for event in events.iter().filter(|event| event.frame as usize == end) {
+            match event.id {
+                1 => {
+                    if let Some(mode) = StereoMode::from_number(event.value) {
+                        image.set_mode(mode);
+                    }
+                }
+                _ => image.set_width(event.value),
+            }
+        }
+        start = end;
+    }
+    vec![left, right]
+}
+
+/// The stereo mode and width of a stereo channel: each mode, three widths,
+/// a width ramp, and a mode crossfade with a queued request.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "mode codes and frame counts are small whole numbers"
+)]
+fn stereo_image(rate: SampleRate, cases: &mut Vec<Case>) -> Result<(), Error> {
+    let fade = rate.hz() / 200;
+    let ramp = rate.hz() / 50;
+    let input = |frames: u32| vec![vec![0.5; frames as usize], vec![-0.25; frames as usize]];
+    let mut add = |name: String,
+                   mode: StereoMode,
+                   width: f32,
+                   events: Vec<Event>,
+                   frames: u32,
+                   tolerance: f32|
+     -> Result<(), Error> {
+        let input = input(frames);
+        let output = render_image(rate, mode, width, &events, &input);
+        let mut case = make_case(&name, rate, &input, &output, Operation::StereoImage)?;
+        case.parameters = vec![
+            direct_parameter(1, "mode", f32::from(mode.code())),
+            direct_parameter(2, "width", width),
+        ];
+        case.events = events;
+        case.checks = vec![Check::SampleError {
+            absolute: tolerance,
+            relative: 0.0,
+        }];
+        "Left 0.5, right -0.25. Mode codes: 0 L/R, 1 R/L, 2 mono, 3 L/L, 4 R/R, 5 M/S."
+            .clone_into(&mut case.note);
+        cases.push(case);
+        Ok(())
+    };
+    for mode in StereoMode::ALL {
+        add(
+            format!("stereo-mode-{}", mode.code()),
+            mode,
+            1.0,
+            Vec::new(),
+            16,
+            2e-7,
+        )?;
+    }
+    for width in [0.0, 0.5, 1.0] {
+        let percent = (width * 100.0) as u32;
+        add(
+            format!("stereo-width-{percent}"),
+            StereoMode::LeftRight,
+            width,
+            Vec::new(),
+            16,
+            2e-6,
+        )?;
+    }
+    add(
+        "stereo-width-change".to_owned(),
+        StereoMode::LeftRight,
+        1.0,
+        vec![Event {
+            frame: 1,
+            id: 2,
+            value: 0.0,
+        }],
+        ramp + 4,
+        2e-6,
+    )?;
+    add(
+        "stereo-mode-change-queued".to_owned(),
+        StereoMode::LeftRight,
+        1.0,
+        vec![
+            Event {
+                frame: 1,
+                id: 1,
+                value: f32::from(StereoMode::RightLeft.code()),
+            },
+            Event {
+                frame: 1 + fade / 2,
+                id: 1,
+                value: f32::from(StereoMode::Mono.code()),
+            },
+        ],
+        3 * fade,
+        2e-6,
+    )?;
     Ok(())
 }
 

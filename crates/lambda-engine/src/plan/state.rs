@@ -4,7 +4,7 @@
 
 use lambda_dsp::base::{
     AlignmentDelay, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, Polarity, Send,
-    delay_samples, sum_into,
+    StereoImage, delay_samples, sum_into,
 };
 use lambda_dsp::{Fx, KernelConfig, ParamId, SampleRate, Width, flush_subnormal};
 use lambda_model::{Bus, BusSend, Channel, FxInstance, Solo, SourceSide, Tap};
@@ -129,6 +129,9 @@ impl MuteGains {
 pub(super) struct InputStage {
     pub(super) trim: GainStage,
     pub(super) polarity: [Polarity; 2],
+    /// The stereo mode and width of a stereo channel, after polarity and
+    /// before the delay. `None` for a mono channel and a bus.
+    pub(super) image: Option<StereoImage>,
     /// One delay per side.
     pub(super) delay: Box<[AlignmentDelay]>,
 }
@@ -148,6 +151,7 @@ impl InputStage {
         Self {
             trim: GainStage::new(rate, trim_db),
             polarity: invert.map(polarity),
+            image: None,
             delay: (0..width.channels())
                 .map(|_| {
                     let mut delay = AlignmentDelay::new(rate, max_ms);
@@ -164,6 +168,15 @@ impl InputStage {
         linked_gain(signal, || self.trim.next_gain());
         for (channel, polarity) in signal.iter_mut().zip(self.polarity) {
             polarity.process(channel);
+        }
+    }
+
+    /// Applies the stereo mode and width of a stereo channel, in place.
+    pub(super) fn image(&mut self, signal: &mut Planar) {
+        let Some(image) = &mut self.image else { return };
+        let mut sides = signal.iter_mut();
+        if let (Some(left), Some(right)) = (sides.next(), sides.next()) {
+            image.process(left, right);
         }
     }
 
@@ -194,7 +207,7 @@ impl StripState {
     /// The state of `channel`, settled at its show values. With `fade`, the
     /// fader ramps up from off.
     pub(super) fn channel(rate: SampleRate, channel: &Channel, fade: bool) -> Self {
-        let input = InputStage::new(
+        let mut input = InputStage::new(
             rate,
             channel.width,
             channel.trim_db,
@@ -202,6 +215,13 @@ impl StripState {
             channel.align_ms,
             MAX_ALIGNMENT_MS,
         );
+        if channel.width == Width::Stereo {
+            let mut image = StereoImage::new(rate);
+            image.set_mode(channel.stereo_mode);
+            image.set_width(channel.stereo_width / 100.0);
+            image.reset();
+            input.image = Some(image);
+        }
         let mut state = Self::base(
             rate,
             input,

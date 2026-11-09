@@ -279,6 +279,185 @@ impl AlignmentDelay {
     }
 }
 
+/// How a stereo channel reads its two input sides. The code is the wire
+/// value of the model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StereoMode {
+    /// Left to left, right to right.
+    #[default]
+    LeftRight,
+    /// The sides swapped.
+    RightLeft,
+    /// Both sides get the mean of the two.
+    Mono,
+    /// Both sides get the left side.
+    LeftLeft,
+    /// Both sides get the right side.
+    RightRight,
+    /// The left input is mid, the right input is side; the output is
+    /// left and right.
+    MidSide,
+}
+
+impl StereoMode {
+    /// Every mode, by code.
+    pub const ALL: [Self; 6] = [
+        Self::LeftRight,
+        Self::RightLeft,
+        Self::Mono,
+        Self::LeftLeft,
+        Self::RightRight,
+        Self::MidSide,
+    ];
+
+    /// The code: 0 to 5.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::LeftRight => 0,
+            Self::RightLeft => 1,
+            Self::Mono => 2,
+            Self::LeftLeft => 3,
+            Self::RightRight => 4,
+            Self::MidSide => 5,
+        }
+    }
+
+    /// The mode with `code`, or `None` above 5.
+    pub fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(code)).copied()
+    }
+
+    /// The mode whose code is the number `value` (a parameter value), or
+    /// `None` if no code is exactly equal.
+    pub fn from_number(value: f32) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| f32::from(mode.code()).to_bits() == value.to_bits())
+    }
+
+    /// The pair that this mode makes of `left` and `right`.
+    fn pair(self, left: f32, right: f32) -> [f32; 2] {
+        match self {
+            Self::LeftRight => [left, right],
+            Self::RightLeft => [right, left],
+            Self::Mono => {
+                let mean = 0.5 * (left + right);
+                [mean, mean]
+            }
+            Self::LeftLeft => [left, left],
+            Self::RightRight => [right, right],
+            Self::MidSide => [left + right, left - right],
+        }
+    }
+}
+
+/// The stereo mode and width of a stereo channel. A mode change crossfades
+/// over 5 ms and queues as [`AlignmentDelay`] does; the width ramps over
+/// 20 ms. In L/R mode at full width it leaves the samples unchanged.
+#[derive(Debug)]
+pub struct StereoImage {
+    current: StereoMode,
+    destination: StereoMode,
+    requested: StereoMode,
+    elapsed: u32,
+    fade_frames: u32,
+    width: Ramp,
+}
+
+impl StereoImage {
+    /// L/R at full width, settled.
+    pub fn new(rate: SampleRate) -> Self {
+        let fade_frames = ramp_frames(rate, DELAY_CROSSFADE_MS);
+        Self {
+            current: StereoMode::LeftRight,
+            destination: StereoMode::LeftRight,
+            requested: StereoMode::LeftRight,
+            elapsed: fade_frames,
+            fade_frames,
+            width: Ramp::new(1.0, ramp_frames(rate, PARAM_RAMP_MS)),
+        }
+    }
+
+    /// Requests a mode. It starts after any fade in progress.
+    pub fn set_mode(&mut self, mode: StereoMode) {
+        self.requested = mode;
+    }
+
+    /// Sets the width, 0 (mono) to 1 (full). Values are clamped; NaN is
+    /// ignored.
+    pub fn set_width(&mut self, width: f32) {
+        if !width.is_nan() {
+            self.width.set_target(width.clamp(0.0, 1.0));
+        }
+    }
+
+    /// True if the next frame passes unchanged: L/R, full width, settled.
+    fn is_identity(&self) -> bool {
+        self.current == StereoMode::LeftRight
+            && self.requested == StereoMode::LeftRight
+            && self.elapsed == self.fade_frames
+            && self.width.elapsed == self.width.frames
+            && self.width.value.to_bits() == 1.0_f32.to_bits()
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "audio samples and gains use f32 precision"
+    )]
+    fn process_frame(&mut self, left: f32, right: f32) -> [f32; 2] {
+        if self.elapsed == self.fade_frames && self.requested != self.current {
+            self.destination = self.requested;
+            self.elapsed = 0;
+        }
+        let [a, b] = if self.elapsed < self.fade_frames {
+            self.elapsed += 1;
+            if self.elapsed == self.fade_frames {
+                self.current = self.destination;
+                self.current.pair(left, right)
+            } else {
+                let [old_a, old_b] = self.current.pair(left, right);
+                let [new_a, new_b] = self.destination.pair(left, right);
+                let alpha = f64::from(self.elapsed) / f64::from(self.fade_frames);
+                let fade =
+                    |u: f32, v: f32| (f64::from(u) + (f64::from(v) - f64::from(u)) * alpha) as f32;
+                [fade(old_a, new_a), fade(old_b, new_b)]
+            }
+        } else {
+            self.current.pair(left, right)
+        };
+        let width = f64::from(self.width.tick());
+        let near = f64::midpoint(1.0, width) as f32;
+        let far = f64::midpoint(1.0, -width) as f32;
+        [
+            flush_subnormal(a * near + b * far),
+            flush_subnormal(b * near + a * far),
+        ]
+    }
+
+    /// Processes a stereo block in place. A frame in L/R at a settled full
+    /// width passes unchanged, so the result does not depend on block
+    /// splits.
+    pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        debug_assert_eq!(left.len(), right.len());
+        if self.is_identity() {
+            return;
+        }
+        for (left, right) in left.iter_mut().zip(right) {
+            if !self.is_identity() {
+                [*left, *right] = self.process_frame(*left, *right);
+            }
+        }
+    }
+
+    /// Jumps to the requested mode and width without a fade.
+    pub fn reset(&mut self) {
+        self.current = self.requested;
+        self.destination = self.requested;
+        self.elapsed = self.fade_frames;
+        self.width.reset();
+    }
+}
+
 /// A 5 ms linear-amplitude mute ramp, shared by both stereo sides.
 #[derive(Debug)]
 pub struct Mute {
@@ -924,6 +1103,104 @@ mod tests {
             delay.process_sample(1.0);
             assert_eq!(delay.destination, 0);
             assert_eq!(delay.elapsed, 1);
+        }
+    }
+
+    /// Each stereo mode on a known left and right, at full width.
+    #[test]
+    fn stereo_modes_map_left_and_right() {
+        let (left, right) = (0.5, -0.25);
+        let expected = [
+            [0.5, -0.25],
+            [-0.25, 0.5],
+            [0.125, 0.125],
+            [0.5, 0.5],
+            [-0.25, -0.25],
+            [0.25, 0.75],
+        ];
+        for (mode, expected) in StereoMode::ALL.into_iter().zip(expected) {
+            assert_eq!(StereoMode::from_code(mode.code()), Some(mode));
+            let mut image = StereoImage::new(SampleRate::Hz48000);
+            image.set_mode(mode);
+            image.reset();
+            let (mut l, mut r) = ([left; 4], [right; 4]);
+            image.process(&mut l, &mut r);
+            for frame in 0..4 {
+                assert!((l[frame] - expected[0]).abs() <= 2e-7, "{mode:?}");
+                assert!((r[frame] - expected[1]).abs() <= 2e-7, "{mode:?}");
+            }
+        }
+        assert_eq!(StereoMode::from_code(6), None);
+    }
+
+    /// Width 1 keeps the sides bit for bit, 0.5 halves the side signal, 0
+    /// gives both sides the mean. A width change reaches its target on the
+    /// last ramp frame.
+    #[test]
+    fn stereo_width_scales_the_side_signal() {
+        for rate in SampleRate::ALL {
+            for (width, expected) in [
+                (1.0, [0.5, -0.25]),
+                (0.5, [0.3125, -0.0625]),
+                (0.0, [0.125, 0.125]),
+            ] {
+                let mut image = StereoImage::new(rate);
+                image.set_width(width);
+                image.reset();
+                let (mut l, mut r) = ([0.5; 4], [-0.25; 4]);
+                image.process(&mut l, &mut r);
+                assert!(l.iter().all(|s| (s - expected[0]).abs() <= 2e-6), "{width}");
+                assert!(r.iter().all(|s| (s - expected[1]).abs() <= 2e-6), "{width}");
+            }
+            let mut image = StereoImage::new(rate);
+            image.set_width(0.0);
+            let frames = ramp_frames(rate, PARAM_RAMP_MS) as usize;
+            let (mut l, mut r) = (vec![0.5; frames + 1], vec![-0.25; frames + 1]);
+            image.process(&mut l, &mut r);
+            assert!(l[frames - 2] > 0.125 && l[frames - 1] == 0.125 && l[frames] == 0.125);
+            assert!(l.windows(2).all(|pair| pair[1] <= pair[0]));
+        }
+    }
+
+    /// A mode change crossfades for 5 ms and a request during the fade
+    /// waits for it; the result does not depend on block splits.
+    #[test]
+    fn stereo_mode_changes_crossfade_and_queue() {
+        for rate in SampleRate::ALL {
+            let fade = ramp_frames(rate, DELAY_CROSSFADE_MS) as usize;
+            let render = |blocks: usize| {
+                let mut image = StereoImage::new(rate);
+                let (mut l, mut r) = (vec![0.5; 3 * fade], vec![-0.25; 3 * fade]);
+                image.set_mode(StereoMode::RightLeft);
+                let mut start = 0;
+                while start < l.len() {
+                    if start == fade / 2 {
+                        image.set_mode(StereoMode::Mono);
+                    }
+                    let end = (start + blocks).min(l.len());
+                    let end = if start < fade / 2 {
+                        end.min(fade / 2)
+                    } else {
+                        end
+                    };
+                    image.process(&mut l[start..end], &mut r[start..end]);
+                    start = end;
+                }
+                (l, r)
+            };
+            let (l, r) = render(MAX_BLOCK_FRAMES);
+            assert_eq!(render(1), (l.clone(), r.clone()));
+            assert!(l[fade - 2] > -0.25 && l[fade - 1] == -0.25 && r[fade - 1] == 0.5);
+            let step = 1.5 / f32::from(u16::try_from(fade).unwrap()) + 2e-7;
+            assert!(
+                l[..fade]
+                    .windows(2)
+                    .all(|pair| (pair[1] - pair[0]).abs() <= step)
+            );
+            // The queued fade to mono starts on the next frame and ends exactly.
+            assert!(l[fade] > -0.25 && l[fade] < 0.125);
+            assert_eq!(l[2 * fade - 1], 0.125);
+            assert_eq!(r[2 * fade - 1], 0.125);
         }
     }
 

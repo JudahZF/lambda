@@ -43,6 +43,7 @@ The direct operations do not have FX parameter IDs. Their controls are:
 | `Polarity` | `Normal` / `Inverted` | default normal | immediate sign change |
 | `AlignmentDelay` | `set_delay_samples(n)` | Channel alignment (10 ms ring): 0..480 at 48 kHz, 0..960 at 96 kHz. Bus delay (680 ms ring): 0..32640 at 48 kHz, 0..65280 at 96 kHz. Default 0 | 5 ms linear tap crossfade |
 | `Mute` | `set_muted(bool)` | default false | 5 ms linear gain |
+| `StereoImage` | `set_mode(mode)`, `set_width(w)` | mode L/R, R/L, mono, L/L, R/R or M/S, default L/R; `w` 0..1, default 1 | mode: 5 ms linear crossfade, queued as the alignment delay; width: 20 ms linear |
 | `Pan` | `set_position(p)` | -1..+1; default 0 | 20 ms linear position |
 | `Send` | `gain`, `pan` controls above | default 0 dB, centre | each control has its own ramp |
 | `sum_into` | linear gain argument | finite, not a dB value; no stored default | none |
@@ -69,12 +70,14 @@ The engine's channel order is:
 1. Source selection (engine-owned, not part of this kernel).
 2. Trim gain.
 3. Polarity, independently per side.
-4. Alignment delay, independently per side, with a common delay setting.
-5. Ordered inserts (engine-owned).
-6. Mute gain.
-7. Fader gain.
-8. Pan for mono to stereo, or balance for stereo to stereo.
-9. Bus contributions, with each send reading its engine-selected pre/post-fader
+4. Stereo mode and width, a stereo channel only
+   ([Stereo mode and width](#stereo-mode-and-width)).
+5. Alignment delay, independently per side, with a common delay setting.
+6. Ordered inserts (engine-owned).
+7. Mute gain.
+8. Fader gain.
+9. Pan for mono to stereo, or balance for stereo to stereo.
+10. Bus contributions, with each send reading its engine-selected pre/post-fader
    tap and applying its own gain and pan/balance. The strip's mute also
    applies to a pre-fader tap ([Engine signal widths](#engine-signal-widths)).
 
@@ -93,7 +96,8 @@ The engine's bus order is:
    a stereo bus.
 9. Bus contributions, as for a channel.
 
-`Base::process` implements steps 2, 3, 4, 6, 7, 8 of the channel order in place. Its mono case stops
+`Base::process` implements steps 2, 3, 5, 7, 8, 9 of the channel order in
+place; it has no stereo mode or width. Its mono case stops
 before applying pan because an in-place mono slice cannot become stereo.
 The pan position still advances once per mono frame. Its stereo case applies
 balance, without crossfeed. `Base::process_mono_to_stereo` implements these same
@@ -229,6 +233,51 @@ bounded by `L + 2*A/Nfade`, plus rounding. No small total-step guarantee is
 possible for discontinuous input. The constant-tap vector below tests the
 control-only bound of `2/Nfade + 2e-7` for `A=1`.
 
+### Stereo mode and width
+
+A stereo channel has a mode and a width. They act on the two sides `l, r`
+after trim and polarity. First the mode gives the pair `a, b`:
+
+| Mode | Code | `a` | `b` |
+| --- | --- | --- | --- |
+| L/R | 0 | `l` | `r` |
+| R/L | 1 | `r` | `l` |
+| Mono | 2 | `m` | `m`, with `m = round_f32(0.5 * round_f32(l + r))` |
+| L/L | 3 | `l` | `l` |
+| R/R | 4 | `r` | `r` |
+| M/S | 5 | `round_f32(l + r)` | `round_f32(l - r)`: `l` is mid and `r` is side |
+
+Then the width `w` (0 to 1; the model's 0 to 100 % divided by 100) scales
+the side signal `(a - b) / 2` and keeps the mid `(a + b) / 2`. With
+`n = round_f32((1 + w) / 2)` and `f = round_f32((1 - w) / 2)`, computed in
+`f64` from the `f32` value of `w`:
+
+```text
+yL = F(round_f32(round_f32(a * n) + round_f32(b * f)))
+yR = F(round_f32(round_f32(b * n) + round_f32(a * f)))
+```
+
+So `w = 1` keeps `a, b`, and `w = 0` gives both sides the mean `(a + b) / 2`.
+In L/R mode with a settled width of 1, the stage does nothing: the samples
+pass unchanged, with no flush. A mono channel has no mode or width.
+
+The width ramps in linear value over 20 ms with the common ramp rule. A mode
+change crossfades, with the queue rule of the alignment delay: the next frame
+begins a fade from the old pair `u` (old mode) to the new pair `v` (new
+mode), for `k = 1..Nfade` with `Nfade` the 5 ms crossfade length:
+
+```text
+alpha = k / Nfade
+p = round_f32(u + (v-u) * alpha), k < Nfade     (each side, f64 arithmetic)
+p = v, k = Nfade
+```
+
+The width then applies to `p`. A request during a fade is stored and starts
+the next fade after the current one ends, as for the alignment delay. For
+input bounded by `abs(x) <= A`, a mode change alone moves a sample by at
+most `3*A/Nfade` per frame (an M/S side can reach `2*A`), plus `f32`
+rounding.
+
 ### Mute
 
 The target is `M=0` when muted and `M=1` when unmuted. Ramp `M` in linear
@@ -337,8 +386,8 @@ audio latency.
 
 ## Stereo behaviour
 
-Trim, mute, fader and position are linked: one control advance per frame is
-shared by both sides. Polarity and alignment histories are independent.
+Trim, mute, fader, position, stereo mode and width are linked: one control
+advance per frame is shared by both sides. Polarity and alignment histories are independent.
 `Base` applies the same whole-sample delay to both sides and starts their
 crossfades on the same frame. Independent `AlignmentDelay` primitives allow
 the engine to align separate source paths. Mono pan expands one input to two
@@ -357,7 +406,7 @@ Each strip has these taps:
 
 | Tap | Position | Width |
 | --- | --- | --- |
-| Pre-insert | Before the inserts: after trim, polarity and alignment of a channel; after the sum, trim and polarity of a bus | Strip width |
+| Pre-insert | Before the inserts: after trim, polarity, stereo mode and width, and alignment of a channel; after the sum, trim and polarity of a bus | Strip width |
 | Pre-fader (PFL) | After the inserts (and the delay of a bus), before mute | Strip width |
 | Post-fader | After mute and fader, before pan | Strip width |
 | Panned (AFL) | After mono pan or stereo balance | Always stereo |
@@ -466,7 +515,8 @@ startup fade. Default in-place `Base` audio passes through bit-identically for
 samples at or above the flush floor; default mono-to-stereo output has the
 centre pan attenuation.
 
-Reset preserves every requested parameter and polarity. It jumps gain, mute
+Reset preserves every requested parameter and polarity. A stereo image
+jumps to the requested mode and width. It jumps gain, mute
 and position ramps to their targets. Delay reset zeroes the ring, chooses the
 latest requested tap immediately, cancels any fade and resets the write index.
 Meter reset clears peaks. No memory is reallocated. A reset with delay `D`
@@ -501,6 +551,9 @@ match exactly. Do not shift vectors to hide a latency difference.
 | Delay crossfade and queue | Fill ring with -1; output one +1 at tap zero; request maximum delay, continue +1 for the fade; request zero halfway through | Constant active taps during first fade; each adjacent step <= 2/Nfade + 2e-7; first fade ends on -1 exactly at frame 240/480; next fade starts on the following frame; vector residual <=2e-6 |
 | Mute | Constant 1; mute then unmute, including a halfway retarget | Linear ramp within 2e-7; exact silence/unity at frame 240/480; linked sides |
 | Polarity | Different signed left/right samples; invert either side independently | Exact sign reversal only on the selected side, no latency |
+| Stereo mode | Constant left 0.5 and right -0.25 after reset in each mode, width 1 | Within 2e-7 of the mode table; no latency |
+| Stereo width | The same input, L/R mode, widths 0, 0.5 and 1 after reset; then a width change from 1 to 0 | Within 2e-6 of the width rule; width 0 gives both sides the mean; the change reaches its target on frame 960/1920 |
+| Stereo mode change | The same input; a change from L/R to R/L, and a second request (mono) halfway through the fade | Within 2e-6; the first fade ends exactly at frame 240/480; the queued fade starts on the next frame |
 | Send | Nonzero destination; mono and stereo source; gain -6 dB; centre and hard positions after reset | Addition, not overwrite; stated gain-before-pan order; residual <=2e-6 per sample; unaffected side unchanged at hard pan |
 | Ordered sum | Sources [2^24, 1, -2^24] in that order, then [2^24, -2^24, 1], unit gain | CPU results exactly 0 then 1; FPGA arithmetic may differ but each vector MUST use one declared fixed source order and meet its separately declared fixed-point precision budget |
 | Meter | Left peaks -0.75 then 0.5; right 0.2 then -0.9; mono -1.25; read twice and reset | Peak magnitude within 2e-7; second read and reset read exactly [0,0]; mono right exactly zero |

@@ -47,6 +47,8 @@ pub enum Op {
     Strip(Width),
     /// The trim, polarity and delay (a 680 ms ring) of one bus.
     BusInput(Width),
+    /// The stereo mode and width of one stereo channel.
+    StereoImage,
     /// One FX instance, not bypassed.
     Fx(FxKind, Width),
     /// One source summed into a bus or the cue bus: the strip's mute gain

@@ -70,4 +70,5 @@ pub use strip::{
 pub use template::{ChannelTemplate, MAX_TEMPLATE_INSERTS, TemplateFx};
 
 /// The `lambda-dsp` types that the model uses in its public API.
+pub use lambda_dsp::base::StereoMode;
 pub use lambda_dsp::{FxKind, ParamDesc, ParamId, ParamKind, SampleRate, Taper, Unit, Width};

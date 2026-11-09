@@ -3,7 +3,8 @@
 //! transactions and parameter sets.
 //!
 //! - Real-time rules (architecture section 4): the I/O side, the lead and
-//!   every pool helper run under `assert_no_alloc`. An allocation or a free
+//!   every pool helper run under `assert_no_alloc`. The show also uses
+//!   every strip input and send rule, and moves them during audio. An allocation or a free
 //!   there aborts the test binary. Each added channel runs with the FX
 //!   detail meters of its inserts, the output meters and an analyser tap
 //!   on, through every plan swap.
@@ -33,7 +34,8 @@ use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
     ChannelTemplate, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertCount,
     InsertSlot, IoChannel, ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue,
-    ParamValues, Ramp, SendParam, Show, ShowId, SourceSide, StripRef, Tap, TemplateFx, TemplateId,
+    ParamValues, PreFaderPoint, Ramp, SendParam, Show, ShowId, SourceSide, StereoMode, StripRef,
+    Tap, TemplateFx, TemplateId,
 };
 use lambda_protocol::{
     EngineId, EngineMessage, Limit, MeterTap, Request, Response, SpectrumTap, StateMode, Subscribe,
@@ -184,10 +186,18 @@ fn lead_thread(mut lead: Lead, probe: &Probe) {
 
 /// The fixture show: input 0 → `sig` → main → output 0 at unity gain, and
 /// input 1 → `fx` → aux → output 1.
+///
+/// The strip input and send rules run beside them: a stereo channel `wide`
+/// (inputs 0 and 1, M/S at 60 % width) sends pre-fader, and `fx` sends
+/// post-fader, to a stereo bus `stage` that takes its pre-fader sources
+/// before the inserts, does not follow pan, and has trim, polarity and a
+/// delay.
 struct Fixture {
     show: Show,
     fx: ChannelId,
     aux: BusId,
+    wide: ChannelId,
+    stage: BusId,
 }
 
 impl Fixture {
@@ -229,14 +239,42 @@ impl Fixture {
             },
             output: IoChannel(2),
         });
-        let (fx_id, aux_id) = (fx.id, aux.id);
-        show.channels.extend([sig, fx]);
-        show.buses.extend([main, aux]);
+        let mut stage = Bus::new(
+            BusId::generate(),
+            BusPreset::Aux,
+            Width::Stereo,
+            BusProfile::In32,
+        );
+        stage.pre_point = PreFaderPoint::BeforeInserts;
+        stage.follow_pan = false;
+        stage.trim_db = -3.0;
+        stage.invert = [false, true];
+        stage.delay_ms = 120.0;
+        let mut wide = Channel::new(
+            ChannelId::generate(),
+            "wide",
+            Width::Stereo,
+            InsertCount::Four,
+        );
+        wide.stereo_mode = StereoMode::MidSide;
+        wide.stereo_width = 60.0;
+        wide.sends.push(BusSend::new(stage.id, Tap::PreFader));
+        fx.sends.push(BusSend::new(stage.id, Tap::PostFader));
+        show.patch.inputs.push(InputPatch {
+            channel: wide.id,
+            side: SourceSide::A,
+            input: IoChannel(0),
+        });
+        let (fx_id, aux_id, wide_id, stage_id) = (fx.id, aux.id, wide.id, stage.id);
+        show.channels.extend([sig, fx, wide]);
+        show.buses.extend([main, aux, stage]);
         show.validate().expect("the fixture show is valid");
         Self {
             show,
             fx: fx_id,
             aux: aux_id,
+            wide: wide_id,
+            stage: stage_id,
         }
     }
 }
@@ -406,6 +444,63 @@ impl Driver {
                 0,
             ),
         ]);
+        self.move_strip_inputs(mute);
+    }
+
+    /// Moves the strip input and send rules: stereo mode and width, bus
+    /// trim, polarity, delay and follow pan, a mute with pre-fader sends,
+    /// and the pre-fader point of the stage bus (a new plan).
+    fn move_strip_inputs(&mut self, flip: bool) {
+        let wide = self.fixture.wide;
+        let stage = self.fixture.stage;
+        let mode = if flip {
+            StereoMode::RightLeft
+        } else {
+            StereoMode::MidSide
+        };
+        self.commit_sets(vec![
+            set(
+                ParamRef::Channel(wide, ChannelParam::StereoMode),
+                ParamValue::Number(f32::from(mode.code())),
+                0,
+            ),
+            set(
+                ParamRef::Channel(wide, ChannelParam::StereoWidth),
+                ParamValue::Number(if flip { 0.0 } else { 100.0 }),
+                30,
+            ),
+            set(
+                ParamRef::Channel(wide, ChannelParam::Mute),
+                ParamValue::Switch(flip),
+                0,
+            ),
+            set(
+                ParamRef::Bus(stage, BusParam::Trim),
+                ParamValue::Number(if flip { 6.0 } else { -6.0 }),
+                20,
+            ),
+            set(
+                ParamRef::Bus(stage, BusParam::InvertLeft),
+                ParamValue::Switch(flip),
+                0,
+            ),
+            set(
+                ParamRef::Bus(stage, BusParam::Delay),
+                ParamValue::Number(if flip { 680.0 } else { 3.0 }),
+                0,
+            ),
+            set(
+                ParamRef::Bus(stage, BusParam::FollowPan),
+                ParamValue::Switch(flip),
+                0,
+            ),
+        ]);
+        let point = if flip {
+            PreFaderPoint::AfterInserts
+        } else {
+            PreFaderPoint::BeforeInserts
+        };
+        self.accept(vec![Edit::SetPreFaderPoint { bus: stage, point }]);
     }
 
     /// Creates a delay on the aux bus, or removes it.
