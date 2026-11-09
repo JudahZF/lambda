@@ -173,6 +173,8 @@ pub enum Armed {
     /// Change a strip between mono and stereo, which starts its processing
     /// again.
     SetWidth(StripRef),
+    /// Set every band of a graphic EQ to 0 dB.
+    FlatGraphicEq(FxId),
 }
 
 /// UI state that is not engine state.

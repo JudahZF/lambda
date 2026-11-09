@@ -1,8 +1,8 @@
 //! The FX catalogue: every FX kind and its fixed facts.
 //!
 //! [`FxKind::params`] and [`FxKind::latency`] come from the kernel modules
-//! (see `fx/mod.rs`). This module owns the wire codes, names and the Qubit
-//! baseline.
+//! (see `fx/mod.rs`). This module owns the wire codes, names, families
+//! and the Qubit baseline.
 //!
 //! [`FxKind::Plugin`] has no kernel here: an engine hosts it (a VST3 rack).
 //! Its parameters belong to each instance, not to this catalogue, so its
@@ -68,6 +68,59 @@ pub enum FxKind {
     Rotary = 25,
     /// Sub-harmonic and harmonic bass enhancer.
     BassEnhancer = 26,
+}
+
+/// A family of FX kinds: kinds that an operator finds together and that a
+/// UI shows with the same kind of view. [`FxKind::family`] is the one
+/// source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FxFamily {
+    /// Parametric and filter EQs, with a frequency response.
+    Eq,
+    /// The graphic EQ: a fader for each band.
+    GraphicEq,
+    /// Single-band dynamics: compressors, gates, expanders, the de-esser
+    /// and the transient shaper.
+    Dynamics,
+    /// The multiband compressor.
+    Multiband,
+    /// Reverbs and delays.
+    Time,
+    /// Modulation and pitch: chorus, flanger, phaser, pitch shifter and
+    /// rotary speaker.
+    Modulation,
+    /// Tone and colour: saturation and bass enhancement.
+    Colour,
+    /// A hosted plug-in.
+    Plugin,
+}
+
+impl FxFamily {
+    /// Every family, in the order that a UI lists them.
+    pub const ALL: [Self; 8] = [
+        Self::Eq,
+        Self::GraphicEq,
+        Self::Dynamics,
+        Self::Multiband,
+        Self::Time,
+        Self::Modulation,
+        Self::Colour,
+        Self::Plugin,
+    ];
+
+    /// The name shown to operators.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Eq => "EQ",
+            Self::GraphicEq => "Graphic EQ",
+            Self::Dynamics => "Dynamics",
+            Self::Multiband => "Multiband",
+            Self::Time => "Reverb and delay",
+            Self::Modulation => "Modulation and pitch",
+            Self::Colour => "Tone and colour",
+            Self::Plugin => "Plug-in",
+        }
+    }
 }
 
 impl FxKind {
@@ -163,6 +216,33 @@ impl FxKind {
         }
     }
 
+    /// The family of the kind.
+    pub const fn family(self) -> FxFamily {
+        match self {
+            Self::EqBand
+            | Self::HpLp
+            | Self::Eq4
+            | Self::Eq8
+            | Self::ConsoleEq
+            | Self::DynamicEq => FxFamily::Eq,
+            Self::GraphicEq => FxFamily::GraphicEq,
+            Self::Compressor
+            | Self::Gate
+            | Self::Expander
+            | Self::DualExpander
+            | Self::DeEsser
+            | Self::CharacterCompressor
+            | Self::TransientShaper => FxFamily::Dynamics,
+            Self::Multiband => FxFamily::Multiband,
+            Self::Reverb | Self::GatedReverb | Self::Delay => FxFamily::Time,
+            Self::Chorus | Self::Flanger | Self::Phaser | Self::PitchShift | Self::Rotary => {
+                FxFamily::Modulation
+            }
+            Self::ToneSaturation | Self::BassEnhancer => FxFamily::Colour,
+            Self::Plugin => FxFamily::Plugin,
+        }
+    }
+
     /// True if this crate has a kernel for the kind.
     pub const fn has_kernel(self) -> bool {
         !matches!(self, Self::Plugin)
@@ -249,6 +329,38 @@ mod tests {
             assert_eq!(FxKind::try_from(u16::from(kind)), Ok(kind));
         }
         assert_eq!(FxKind::try_from(0), Err(UnknownFxKind(0)));
+    }
+
+    /// Every family has a kind and every kind one family; the families of
+    /// the curve views hold exactly the kinds that have their curve, and
+    /// only the plug-in kind is in the plug-in family.
+    #[test]
+    fn families_cover_every_kind() {
+        use crate::{Response, SampleRate, Transfer};
+        for family in FxFamily::ALL {
+            assert!(
+                FxKind::ALL.iter().any(|kind| kind.family() == family),
+                "{family:?} has no kind"
+            );
+        }
+        let rate = SampleRate::Hz48000;
+        for kind in FxKind::ALL {
+            let response = Response::new(kind, [], rate).is_some();
+            let bands = Transfer::new(kind, [], rate).map(|transfer| transfer.band_count());
+            let transfer = bands.is_some();
+            match kind.family() {
+                FxFamily::Eq | FxFamily::GraphicEq => assert!(response, "{kind:?}"),
+                FxFamily::Dynamics => {
+                    assert!(transfer || kind == FxKind::TransientShaper, "{kind:?}");
+                    assert!(kind.reports_gain_reduction(), "{kind:?}");
+                }
+                FxFamily::Multiband => assert!(bands > Some(1), "{kind:?}"),
+                FxFamily::Time | FxFamily::Modulation | FxFamily::Colour => {
+                    assert!(!response && !transfer, "{kind:?}");
+                }
+                FxFamily::Plugin => assert_eq!(kind, FxKind::Plugin),
+            }
+        }
     }
 
     #[test]

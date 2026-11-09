@@ -43,6 +43,8 @@ const OUTPUT: f32 = 136.0;
 const BLOCK: f32 = 80.0;
 /// The gap between the popout and its block row, where the caret is.
 const CARET: f32 = 8.0;
+/// The narrowest inside of an insert block that draws the small curve.
+const BLOCK_CURVE_MIN: f32 = 72.0;
 
 /// Strip colours: muted tones that read on graphite. The first is "none".
 pub const PALETTE: [Colour; 9] = [
@@ -626,6 +628,17 @@ fn block_content(
                 3.0,
                 dot.color(),
             );
+            let (reading, token) = match reduction(cx, fx).filter(|_| state == SlotState::Ready) {
+                Some(db) => (format!("GR {db:.1} dB"), Token::Warn),
+                None => (word.to_owned(), Token::Dim),
+            };
+            if let Some(show) = cx.mirror.show()
+                && inner.width() >= BLOCK_CURVE_MIN
+                && fx::small::has_curve(fx.kind)
+            {
+                curve_content(ui, inner, fx, show, state, (&reading, token));
+                return;
+            }
             paint_text(
                 ui,
                 Pos2::new(inner.left(), inner.center().y + space::S4),
@@ -635,10 +648,6 @@ fn block_content(
                 state.name_token(),
                 inner.width(),
             );
-            let (reading, token) = match reduction(cx, fx).filter(|_| state == SlotState::Ready) {
-                Some(db) => (format!("GR {db:.1} dB"), Token::Warn),
-                None => (word.to_owned(), Token::Dim),
-            };
             paint_text(
                 ui,
                 Pos2::new(inner.left(), inner.bottom() - LINE / 2.0),
@@ -650,6 +659,46 @@ fn block_content(
             );
         }
     }
+}
+
+/// The lower part of a wide insert block with an EQ or dynamics FX: its
+/// small curve, then a last row of the name and the reading.
+fn curve_content(
+    ui: &Ui,
+    inner: Rect,
+    fx: &FxInstance,
+    show: &Show,
+    state: SlotState,
+    (reading, token): (&str, Token),
+) {
+    let curve = Rect::from_min_max(
+        Pos2::new(inner.left(), inner.top() + LINE + space::S2),
+        Pos2::new(inner.right(), inner.bottom() - LINE - space::S2),
+    );
+    let line = if state == SlotState::Ready {
+        Token::Text
+    } else {
+        Token::Faint
+    };
+    fx::small::paint(ui, curve, fx, show.rate, line);
+    let reading = paint_text(
+        ui,
+        Pos2::new(inner.right(), inner.bottom() - LINE / 2.0),
+        Align2::RIGHT_CENTER,
+        reading.trim_end_matches(" dB"),
+        Role::Mono,
+        token,
+        inner.width() / 2.0,
+    );
+    paint_text(
+        ui,
+        Pos2::new(inner.left(), inner.bottom() - LINE / 2.0),
+        Align2::LEFT_CENTER,
+        fx.kind.name(),
+        Role::Strong,
+        state.name_token(),
+        (reading.left() - inner.left() - space::S4).max(0.0),
+    );
 }
 
 /// The popout of the selected block in `rect`, with its caret at `caret`

@@ -4,8 +4,10 @@
 //! The engine sends the peak since its last frame, about 30 times per
 //! second. A [`Peak`] keeps an anchor (value and time) and computes the
 //! falling reading when the UI draws, so the UI needs no per-frame update.
+//! [`FxLevels`] holds the detail meters of one FX instance: peaks before
+//! and after it, and the latest meter values of its kind.
 
-use lambda_protocol::StripMeters;
+use lambda_protocol::{FxMeters, StripMeters};
 
 /// How fast a reading falls, in dB per second.
 pub const FALL_DB_PER_S: f32 = 20.0;
@@ -13,6 +15,9 @@ pub const FALL_DB_PER_S: f32 = 20.0;
 pub const HOLD_S: f64 = 1.5;
 /// The lowest level that a meter shows, in dBFS.
 pub const FLOOR_DB: f32 = -60.0;
+/// How long a meter value of an FX kind stays valid with no new frame, in
+/// seconds: past it, a view shows no value.
+pub const STALE_S: f64 = 0.5;
 
 /// One falling reading with a held peak. Times are UI seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,6 +97,50 @@ impl StripLevels {
                 peak.update(*value, now);
             }
         }
+    }
+}
+
+/// The detail meters of one FX instance.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FxLevels {
+    /// One reading per channel before the insert.
+    pub input: Vec<Peak>,
+    /// One reading per channel after the insert.
+    pub output: Vec<Peak>,
+    /// The latest value of each meter of the kind: its ID, the value and
+    /// the UI time when it came.
+    values: Vec<(u16, f32, f64)>,
+}
+
+impl FxLevels {
+    /// Takes one frame of this instance at time `now`. A value that the
+    /// frame leaves out keeps its last reading.
+    pub fn update(&mut self, meters: &FxMeters, now: f64) {
+        for (peaks, values) in [
+            (&mut self.input, &meters.input),
+            (&mut self.output, &meters.output),
+        ] {
+            peaks.resize(values.len(), Peak::default());
+            for (peak, value) in peaks.iter_mut().zip(values) {
+                peak.update(*value, now);
+            }
+        }
+        for meter in &meters.values {
+            match self.values.iter_mut().find(|(id, ..)| *id == meter.id) {
+                Some(slot) => *slot = (meter.id, meter.value, now),
+                None => self.values.push((meter.id, meter.value, now)),
+            }
+        }
+    }
+
+    /// The latest value of meter `id`, unless it is older than
+    /// [`STALE_S`] at `now`.
+    pub fn value(&self, id: u16, now: f64) -> Option<f32> {
+        self.values
+            .iter()
+            .find(|(meter, ..)| *meter == id)
+            .filter(|(.., at)| now - at <= STALE_S)
+            .map(|(_, value, _)| *value)
     }
 }
 

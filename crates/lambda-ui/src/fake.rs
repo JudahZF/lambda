@@ -46,9 +46,9 @@ use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
     ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EngineHello, EngineId,
     EngineKind, EngineMessage, Failure, FoundStream, FxSupport, HostChange, HostReport,
-    HostRequest, HostSettings, InputReport, Limit, MeterFrame, PROTOCOL_VERSION, PluginParam,
-    PluginRequest, PtpState, Reason, RefClock, Refusal, RefusalReason, Rejected, Request,
-    RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
+    HostRequest, HostSettings, InputReport, Limit, MeterFrame, MeterSupport, PROTOCOL_VERSION,
+    PluginParam, PluginRequest, PtpState, Reason, RefClock, Refusal, RefusalReason, Rejected,
+    Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
     StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
 };
 use uuid::Uuid;
@@ -99,6 +99,7 @@ struct FakeEngine {
     settings: HostSettings,
     host_requests: Vec<HostRequest>,
     port_names: (Vec<String>, Vec<String>),
+    meters: Option<MeterSupport>,
 }
 
 impl FakeLink {
@@ -149,6 +150,7 @@ impl FakeLink {
             },
             host_requests: Vec::new(),
             port_names: (Vec::new(), Vec::new()),
+            meters: None,
         })))
     }
 
@@ -258,6 +260,17 @@ impl FakeLink {
     /// Runs only the FX kinds in `kinds`, from the next hello.
     pub fn set_fx(&self, kinds: &[FxKind]) {
         self.0.borrow_mut().fx = kinds.to_vec();
+    }
+
+    /// Declares FX detail meters and the analyser in the capabilities, from
+    /// the next hello. `None` (the default): strip meters only.
+    pub fn set_meters(&self, meters: Option<MeterSupport>) {
+        self.0.borrow_mut().meters = meters;
+    }
+
+    /// The latest subscription, while the link is open.
+    pub fn subscription(&self) -> Option<Subscribe> {
+        self.0.borrow().subscription.clone()
     }
 
     /// Declares AES67 in the capabilities, or not, from the next hello.
@@ -448,6 +461,7 @@ impl FakeEngine {
     /// The capabilities now, with the names of the local device.
     fn capabilities_message(&self) -> EngineMessage {
         let mut capabilities = FakeLink::capabilities(&self.show, &self.fx, self.aes67);
+        capabilities.meters = self.meters;
         if let Some(local) = capabilities
             .backends
             .iter_mut()

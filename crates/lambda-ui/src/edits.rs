@@ -8,6 +8,7 @@
 use std::net::Ipv4Addr;
 use std::num::NonZeroU8;
 
+use lambda_dsp::FxFamily;
 use lambda_model::{
     AES67_CHANNELS, Aes67Send, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel,
     ChannelId, ChannelParam, ChannelTemplate, Edit, FxId, FxInstance, FxKind, InputPatch,
@@ -201,11 +202,15 @@ pub fn add_channels(show: &Show, form: &NewChannels, inputs: u16) -> Result<Vec<
 const MIX_KEY: &str = "mix_percent";
 
 /// The effects that the add-bus form offers for an FX return: the kernel
-/// kinds that `runs` says the engine runs and that have a mix parameter.
+/// kinds of the families that suit a send and return (reverb and delay,
+/// modulation and pitch) that `runs` says the engine runs. Each has a mix
+/// parameter, which the return sets fully wet.
 pub fn return_effects(runs: impl Fn(FxKind) -> bool) -> Vec<FxKind> {
     FxKind::KERNELS
         .into_iter()
-        .filter(|kind| runs(*kind) && kind.params().iter().any(|param| param.key == MIX_KEY))
+        .filter(|kind| {
+            matches!(kind.family(), FxFamily::Time | FxFamily::Modulation) && runs(*kind)
+        })
         .collect()
 }
 
@@ -1301,7 +1306,15 @@ mod tests {
         show.apply(&add_bus(&show, main, 0)).expect("main applies");
         let effects = return_effects(|_| true);
         assert!(effects.contains(&FxKind::Reverb) && effects.contains(&FxKind::Delay));
-        assert!(!effects.contains(&FxKind::Eq4), "no mix parameter");
+        for kind in [FxKind::Compressor, FxKind::ToneSaturation, FxKind::Eq4] {
+            assert!(!effects.contains(&kind), "{kind:?} is not a return effect");
+        }
+        assert!(
+            effects
+                .iter()
+                .all(|kind| kind.params().iter().any(|param| param.key == MIX_KEY)),
+            "a return sets its effect fully wet"
+        );
         assert!(!return_effects(|kind| kind != FxKind::Reverb).contains(&FxKind::Reverb));
 
         let form = NewBus {
