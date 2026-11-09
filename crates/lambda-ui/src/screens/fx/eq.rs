@@ -1,0 +1,487 @@
+//! The EQ view, for the EQ family: the whole response over each band's own
+//! response, a handle for each band, and the analyser behind them.
+//!
+//! A band is the parameter group with the band's index (`Band 2`, or the
+//! console EQ's `Low`); a kind with one band has its parameters in the
+//! whole kind. In a band, the frequency is its continuous Hz parameter or
+//! its choice of frequencies (labels in Hz), the gain its `gain_db`
+//! parameter (or its only dB parameter), the Q its `q` parameter, and
+//! in/out its `enabled` parameter.
+//!
+//! A handle drags: across is the frequency, up and down the gain (a band
+//! with no gain, such as a high-pass, moves across only). The wheel over a
+//! handle, or an Alt drag up and down, sets the Q. Shift drags finely;
+//! Ctrl or Cmd and a click resets the frequency and the gain. A click
+//! selects the band, and its controls show under the graph.
+
+use std::sync::Arc;
+
+use egui::{Align2, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use lambda_dsp::{ParamGroup, Response};
+use lambda_model::{
+    FxId, FxInstance, FxKind, ParamDesc, ParamId, ParamKind, ParamRef, ParamValue, SampleRate, Unit,
+};
+use lambda_protocol::{MeterTap, SpectrumTap, spectrum_band_hz};
+
+use super::{
+    controls, curve_key, drag_by, drag_set, find, grouped, in_group, keep_graph, meter_rows,
+    modifiers, part_group, part_tabs, rate, select_part, selected_part, value_of, values,
+};
+use crate::app::Cx;
+use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE, HandleLook, paint_handle};
+use crate::theme::widgets::{paint_text, section};
+use crate::theme::{Role, Token, space};
+
+/// The number of points of a cached curve, evenly spaced on the frequency
+/// axis.
+pub const POINTS: usize = 161;
+/// The gain axis of the graph, in dB.
+const GAIN: Axis = Axis::linear(-24.0, 24.0);
+/// The grid lines of the gain axis.
+const GAIN_MARKS: [(f32, &str); 7] = [
+    (-18.0, "-18"),
+    (-12.0, "-12"),
+    (-6.0, "-6"),
+    (0.0, "0"),
+    (6.0, "+6"),
+    (12.0, "+12"),
+    (18.0, "+18"),
+];
+/// The level axis of the analyser, in dB: a full-scale sine reads 0.
+pub(super) const ANALYSER: Axis = Axis::linear(-90.0, 0.0);
+/// The half width of an analyser band, as a frequency ratio.
+const ANALYSER_HALF_BAND: f32 = 1.059_253_7;
+
+/// The place of point `index` of a cached curve on the frequency axis.
+#[allow(clippy::cast_precision_loss, reason = "a few hundred points")]
+pub fn point_place(index: usize) -> f32 {
+    index as f32 / (POINTS - 1) as f32
+}
+
+/// The frequency of point `index` of a cached curve, in Hz.
+pub fn point_hz(index: usize) -> f32 {
+    Axis::FREQ.value(point_place(index))
+}
+
+/// The curves of one EQ instance at one set of values. A view computes
+/// them when a value changes, not in every frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Curves {
+    key: u64,
+    /// The whole response at each point, in dB.
+    pub whole: Vec<f32>,
+    /// The response of each band alone at each point, in dB.
+    pub bands: Vec<Vec<f32>>,
+    /// The frequency of each band as the kernel uses it, in Hz.
+    pub band_hz: Vec<f32>,
+    /// A dynamic EQ's response with every band at its full dynamic range.
+    pub full_range: Option<Vec<f32>>,
+}
+
+fn curves_id(fx: FxId) -> Id {
+    Id::new(("fx-eq-curves", fx))
+}
+
+/// The curves that the view of `fx` drew last.
+pub fn drawn_curves(ctx: &egui::Context, fx: FxId) -> Option<Arc<Curves>> {
+    ctx.data(|data| data.get_temp(curves_id(fx)))
+}
+
+/// The curves of `kind` at `values`: the cached ones while the values
+/// stay, else new ones. `None` for a kind without a response.
+pub(super) fn cached(
+    ui: &Ui,
+    fx: FxId,
+    kind: FxKind,
+    values: &[(ParamId, f32)],
+    rate: SampleRate,
+) -> Option<Arc<Curves>> {
+    let key = curve_key(kind, rate, values.iter().copied());
+    if let Some(curves) = ui
+        .data(|data| data.get_temp::<Arc<Curves>>(curves_id(fx)))
+        .filter(|curves| curves.key == key)
+    {
+        return Some(curves);
+    }
+    let response = Response::new(kind, values.iter().copied(), rate)?;
+    let sample = |response: &Response| (0..POINTS).map(|i| response.db(point_hz(i))).collect();
+    let curves = Arc::new(Curves {
+        key,
+        whole: sample(&response),
+        bands: (0..response.band_count())
+            .map(|band| {
+                (0..POINTS)
+                    .map(|i| response.band_db(band, point_hz(i)).unwrap_or(0.0))
+                    .collect()
+            })
+            .collect(),
+        band_hz: (0..response.band_count())
+            .filter_map(|band| response.band_hz(band))
+            .collect(),
+        full_range: Response::full_range(kind, values.iter().copied(), rate)
+            .map(|full| sample(&full)),
+    });
+    ui.data_mut(|data| data.insert_temp(curves_id(fx), Arc::clone(&curves)));
+    Some(curves)
+}
+
+/// The parameters of one band, found by its group and their keys.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Band {
+    pub(super) group: Option<ParamGroup>,
+    freq: Option<&'static ParamDesc>,
+    pub(super) gain: Option<&'static ParamDesc>,
+    q: Option<&'static ParamDesc>,
+    enabled: Option<&'static ParamDesc>,
+    /// The detail meter of the band's gain change.
+    change: Option<u16>,
+}
+
+impl Band {
+    /// Band `band` (from 0) of `kind`, which has `count` bands.
+    pub(super) fn of(kind: FxKind, band: usize, count: usize) -> Self {
+        let group = part_group(kind, band, count);
+        let continuous = |desc: &&ParamDesc| desc.kind == ParamKind::Continuous;
+        let freq = in_group(kind, group).find(|desc| {
+            (desc.unit == Unit::Hz && continuous(desc)) || frequency_choices(desc).is_some()
+        });
+        let gain = find(kind, group, "gain_db").or_else(|| {
+            let mut levels =
+                in_group(kind, group).filter(|desc| desc.unit == Unit::Db && continuous(desc));
+            levels.next().filter(|_| levels.next().is_none())
+        });
+        let q = in_group(kind, group)
+            .filter(continuous)
+            .find(|desc| desc.key == "q" || desc.key.ends_with("_q"));
+        let change = kind
+            .meters()
+            .iter()
+            .find(|meter| {
+                group.is_some() && meter.group == group && meter.key.ends_with("change_db")
+            })
+            .map(|meter| meter.id.0);
+        Self {
+            group,
+            freq,
+            gain,
+            q,
+            enabled: find(kind, group, "enabled"),
+            change,
+        }
+    }
+
+    /// True if the band is out: switched off, or its frequency is "Off".
+    fn out(&self, values: &[(ParamId, f32)]) -> bool {
+        let off = self
+            .enabled
+            .is_some_and(|enabled| value_of(values, enabled) < 0.5);
+        let no_frequency = self.freq.is_some_and(|freq| {
+            let ParamKind::Choice(labels) = freq.kind else {
+                return false;
+            };
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a choice index"
+            )]
+            let index = value_of(values, freq).round().max(0.0) as usize;
+            labels.get(index) == Some(&"Off")
+        });
+        off || no_frequency
+    }
+}
+
+/// The labels of a choice of frequencies: a choice whose labels, but
+/// "Off", are in Hz or kHz.
+fn frequency_choices(desc: &ParamDesc) -> Option<&'static [&'static str]> {
+    let ParamKind::Choice(labels) = desc.kind else {
+        return None;
+    };
+    labels
+        .iter()
+        .filter(|label| **label != "Off")
+        .all(|label| label.ends_with("Hz"))
+        .then_some(labels)
+}
+
+/// The EQ view of a running instance.
+pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
+    meter_rows(ui, cx, fx, None);
+    let rate = rate(cx);
+    let values = values(ui, fx);
+    let Some(curves) = cached(ui, fx.id, fx.kind, &values, rate) else {
+        grouped(ui, cx, fx, editable, |_| true);
+        return;
+    };
+    let count = curves.band_hz.len();
+    let bands: Vec<Band> = (0..count)
+        .map(|band| Band::of(fx.kind, band, count))
+        .collect();
+    let mut selected = selected_part(ui, fx.id, count);
+    let width = ui.available_width();
+    let height = (width * 0.32).clamp(160.0, 260.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let graph = Graph {
+        rect,
+        x: Axis::FREQ,
+        y: GAIN,
+    };
+    keep_graph(ui, fx.id, 0, graph);
+    graph.paint_frame(ui, &FREQ_MARKS, &GAIN_MARKS, Some(0.0));
+    analyser(ui, cx, fx, &graph);
+    let curve = |points: &[f32]| {
+        points
+            .iter()
+            .enumerate()
+            .map(|(index, db)| (point_place(index), GAIN.fraction(*db)))
+            .collect::<Vec<_>>()
+    };
+    for (band, points) in curves.bands.iter().enumerate() {
+        let token = if band == selected && count > 1 {
+            Token::Accent
+        } else {
+            Token::Faint
+        };
+        graph.paint_curve(
+            ui,
+            curve(points).into_iter(),
+            Stroke::new(1.0, token.color()),
+        );
+    }
+    if let Some(full) = &curves.full_range {
+        graph.paint_curve(ui, curve(full).into_iter(), Token::Dim.hairline());
+    }
+    let main = if fx.bypass { Token::Dim } else { Token::Text };
+    graph.paint_curve(
+        ui,
+        curve(&curves.whole).into_iter(),
+        Stroke::new(2.0, main.color()),
+    );
+    for (index, band) in bands.iter().enumerate() {
+        let handle = BandHandle {
+            fx,
+            graph: &graph,
+            curves: &curves,
+            values: &values,
+            index,
+            band,
+            selected: index == selected && count > 1,
+            editable,
+            rate,
+        };
+        if handle.show(ui, cx) {
+            selected = index;
+            select_part(ui, fx.id, index);
+        }
+    }
+    let groups: Vec<Option<ParamGroup>> = bands.iter().map(|band| band.group).collect();
+    part_tabs(ui, fx.id, &groups, selected);
+    if count < 2 {
+        ui.add_space(space::S8);
+        grouped(ui, cx, fx, editable, |_| true);
+        return;
+    }
+    ui.add_space(space::S12);
+    let members: Vec<&ParamDesc> = in_group(fx.kind, bands[selected].group).collect();
+    controls(ui, cx, fx, &members, editable);
+    if in_group(fx.kind, None).next().is_some() {
+        section(ui, "All bands");
+        grouped(ui, cx, fx, editable, |desc| desc.group.is_none());
+    }
+}
+
+/// The analyser behind a frequency graph: the spectrum of the strip that
+/// holds `fx`, after its inserts, when the engine sends it. A refused tap
+/// shows as a quiet word.
+pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph) {
+    let Some(strip) = cx.mirror.show().and_then(|show| show.fx_owner(fx.id)) else {
+        return;
+    };
+    let Some(spectrum) = cx
+        .mirror
+        .spectrum(SpectrumTap::Strip(strip, MeterTap::PreFader))
+    else {
+        return;
+    };
+    if spectrum.refused.is_some() {
+        paint_text(
+            ui,
+            graph.rect.right_top() + Vec2::new(-space::S6, space::S4),
+            Align2::RIGHT_TOP,
+            "Analyser busy",
+            Role::Label,
+            Token::Dim,
+            graph.rect.width(),
+        );
+        return;
+    }
+    for (band, peak) in (0u8..).zip(&spectrum.bands) {
+        let centre = spectrum_band_hz(band);
+        let left = graph.x.fraction(centre / ANALYSER_HALF_BAND);
+        let right = graph.x.fraction(centre * ANALYSER_HALF_BAND);
+        let top = ANALYSER.fraction(peak.level(cx.now));
+        graph.paint_bar(ui, left, right, top, Token::SegmentOff);
+    }
+}
+
+/// The level of `points` (a cached curve) at `hz`, between points.
+fn level_at(points: &[f32], hz: f32) -> f32 {
+    #[allow(clippy::cast_precision_loss, reason = "a few hundred points")]
+    let place = Axis::FREQ.fraction(hz).clamp(0.0, 1.0) * (POINTS - 1) as f32;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a point index"
+    )]
+    let index = (place.floor() as usize).min(POINTS - 2);
+    let (low, high) = (points[index], points[index + 1]);
+    #[allow(clippy::cast_precision_loss, reason = "a few hundred points")]
+    let weight = place - index as f32;
+    low + (high - low) * weight
+}
+
+/// One band's handle on the graph, and what it drags.
+struct BandHandle<'a> {
+    fx: &'a FxInstance,
+    graph: &'a Graph,
+    curves: &'a Curves,
+    values: &'a [(ParamId, f32)],
+    index: usize,
+    band: &'a Band,
+    selected: bool,
+    editable: bool,
+    rate: SampleRate,
+}
+
+impl BandHandle<'_> {
+    /// Draws the handle and acts on its drag. Returns true when the
+    /// operator selects the band.
+    fn show(&self, ui: &Ui, cx: &mut Cx<'_>) -> bool {
+        let Self {
+            fx,
+            graph,
+            band,
+            values,
+            ..
+        } = self;
+        let hz = self.curves.band_hz[self.index];
+        let db = band.gain.map_or_else(
+            || level_at(&self.curves.bands[self.index], hz),
+            |gain| value_of(values, gain),
+        );
+        let center = graph.point(hz, db);
+        let center = Pos2::new(
+            center.x.clamp(graph.rect.left(), graph.rect.right()),
+            center.y.clamp(graph.rect.top(), graph.rect.bottom()),
+        );
+        if let Some(change) = band
+            .change
+            .and_then(|id| cx.mirror.fx_levels(fx.id)?.value(id, cx.now))
+            .filter(|change| change.abs() >= 0.05)
+        {
+            let to = graph.point(hz, db + change);
+            ui.painter().with_clip_rect(graph.rect).line_segment(
+                [center, Pos2::new(center.x, to.y)],
+                Stroke::new(3.0, Token::Warn.color()),
+            );
+        }
+        let sense = if self.editable {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let response = ui.interact(
+            Rect::from_center_size(center, Vec2::splat(HANDLE * 2.0 + 4.0)),
+            Id::new(("fx-eq-handle", fx.id, self.index)),
+            sense,
+        );
+        if response.drag_started() {
+            ui.data_mut(|data| data.remove::<f32>(self.choice_id()));
+        }
+        let look = if self.selected {
+            HandleLook::Selected
+        } else if band.out(values) || !self.editable {
+            HandleLook::Out
+        } else {
+            HandleLook::On
+        };
+        let label = (self.index + 1).to_string();
+        paint_handle(ui, center, &label, look, response.hovered());
+        if !self.editable {
+            return response.clicked();
+        }
+        let (command, fine, alt) = modifiers(ui);
+        if command && response.clicked() {
+            for desc in [band.freq, band.gain].into_iter().flatten() {
+                cx.set(
+                    ParamRef::Fx(fx.id, desc.id),
+                    ParamValue::Number(desc.default),
+                );
+            }
+        } else if response.dragged() {
+            let (across, up) = graph.travel(response.drag_delta() * fine);
+            match (alt, band.q) {
+                (true, Some(q)) => drag_by(ui, cx, fx.id, values, q, up),
+                (true, None) => {}
+                (false, _) => {
+                    self.drag_frequency(ui, cx, hz, across);
+                    if let Some(gain) = band.gain {
+                        let place = graph.y.fraction(value_of(values, gain)) + up;
+                        drag_set(ui, cx, fx.id, gain, graph.y.value(place));
+                    }
+                }
+            }
+        }
+        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+        if let Some(q) = band.q.filter(|_| response.hovered() && scroll != 0.0) {
+            // The wheel sets the Q here; the popout must not scroll.
+            ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+            drag_by(ui, cx, fx.id, values, q, scroll / 400.0);
+        }
+        response.clicked() || response.drag_started()
+    }
+
+    /// Moves the band's frequency by `across` of the graph width. A choice
+    /// of frequencies takes the choice nearest to where the drag is.
+    fn drag_frequency(&self, ui: &Ui, cx: &mut Cx<'_>, hz: f32, across: f32) {
+        let Some(freq) = self.band.freq else {
+            return;
+        };
+        let (fx, graph, values) = (self.fx, self.graph, self.values);
+        let Some(labels) = frequency_choices(freq) else {
+            let place = graph.x.fraction(value_of(values, freq)) + across;
+            drag_set(ui, cx, fx.id, freq, graph.x.value(place));
+            return;
+        };
+        // The drag keeps its own place, as the choices are steps apart.
+        let id = self.choice_id();
+        let place = ui
+            .data(|data| data.get_temp::<f32>(id))
+            .unwrap_or_else(|| graph.x.fraction(hz))
+            + across;
+        ui.data_mut(|data| data.insert_temp(id, place));
+        let target = graph.x.value(place);
+        let nearest = (0u8..)
+            .zip(labels)
+            .filter(|(_, label)| **label != "Off")
+            .filter_map(|(index, _)| {
+                let choice = f32::from(index);
+                let tried = values
+                    .iter()
+                    .map(|&(id, value)| (id, if id == freq.id { choice } else { value }));
+                let hz = Response::new(fx.kind, tried, self.rate)?.band_hz(self.index)?;
+                Some((choice, (hz / target).ln().abs()))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((choice, _)) = nearest
+            && (choice - value_of(values, freq)).abs() >= 0.5
+        {
+            drag_set(ui, cx, fx.id, freq, choice);
+        }
+    }
+
+    /// Where a drag of a choice of frequencies keeps its place.
+    fn choice_id(&self) -> Id {
+        Id::new(("fx-eq-choice", self.fx.id, self.index))
+    }
+}

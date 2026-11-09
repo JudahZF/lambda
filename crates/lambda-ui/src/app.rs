@@ -170,6 +170,8 @@ pub enum Armed {
     RemoveTemplate(TemplateId),
     /// Set the latency reserve of a plug-in, which recompiles the show.
     SetReserve(FxId),
+    /// Set every band of a graphic EQ to 0 dB.
+    FlatGraphicEq(FxId),
 }
 
 /// UI state that is not engine state.
