@@ -127,6 +127,14 @@ call. They match Tunnel `docs/architecture.md` section 10.
   pre-insert output keeps an extra tap buffer. Removing a channel removes
   its direct outputs. The PC engine runs all three taps
   (`Capabilities::direct_taps`).
+- A strip's **mute stops every send** of the strip, pre-fader and
+  post-fader, with the 5 ms mute ramp (`spec/dsp/base.md`, "Engine signal
+  widths"). The strip task keeps the mute gain of each frame of a ramp
+  (only a strip with a send keeps it); a bus task applies it to a tap
+  before the mute, before the source's compensation delay. While the mute
+  is settled at unity, a send does no extra work. PFL, the pre-fader meter
+  and the direct outputs read the tap before the mute, so they do not
+  follow it.
 - An FX instance whose kind the engine does not run is a **placeholder**.
   `EngineConfig::fx` (and `OfflineConfig::fx`) selects the kinds that run;
   the default (`FxKinds::ALL`) runs the whole catalogue, and the host uses
@@ -1261,6 +1269,16 @@ a unit file and a README; it needs the glibc version that the README names.
   Compressor and Gate additions change the Qubit baseline contract.
   Avantis features that are not FX (the automatic mic mixer, duckers) are
   not in this set.
+- A mute stops every send (9 November 2026). Before, a pre-fader send was
+  taken before the mute, so a muted channel still played in every monitor
+  mix. Now the mute applies to pre-fader sends too, as on the reference
+  console; PFL, the pre-fader meter and direct outputs still read before
+  the mute. The show format stays 1 and a document does not change, but an
+  existing show with a muted strip and pre-fader sends sounds different.
+  This changes the base contract (`spec/dsp/base.md`): the Qubit role must
+  follow it. A stored calibration table of format 1 does not load (the
+  strip and source ops now include the mute of a pre-fader send); the host
+  measures again.
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. A plug-in state blob is at most 256 KiB; a show snapshot is one
   WebSocket message of at most 1 MiB, so a show with large states needs a

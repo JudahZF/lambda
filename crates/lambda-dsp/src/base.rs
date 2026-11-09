@@ -301,6 +301,12 @@ impl Mute {
         flush_subnormal(gain)
     }
 
+    /// The gain of every next frame while no new target comes: 1 or 0. `None`
+    /// during a ramp.
+    pub fn settled(&self) -> Option<f32> {
+        (self.gain.elapsed >= self.gain.frames).then_some(self.gain.value)
+    }
+
     /// Applies the mute to a mono block in place.
     pub fn process(&mut self, samples: &mut [f32]) {
         for sample in samples {
@@ -919,11 +925,14 @@ mod tests {
                 mute.set_muted(muted);
                 let mut previous = start;
                 for frame in 1..=frames {
+                    assert_eq!(mute.settled(), None);
                     let value = mute.next_gain();
                     assert!((value - previous) * (target - start) > 0.0);
                     assert_linear_ramp_frame(value, start, target, frame, frames, 2e-7);
                     previous = value;
                 }
+                // The engine skips the mute of a pre-fader send by this value.
+                assert_eq!(mute.settled(), Some(target));
                 assert_eq!(mute.next_gain(), target);
             }
             mute.set_muted(true);

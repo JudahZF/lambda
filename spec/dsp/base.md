@@ -75,7 +75,8 @@ The engine's channel order is:
 7. Fader gain.
 8. Pan for mono to stereo, or balance for stereo to stereo.
 9. Bus contributions, with each send reading its engine-selected pre/post-fader
-   tap and applying its own gain and pan/balance.
+   tap and applying its own gain and pan/balance. The strip's mute also
+   applies to a pre-fader tap ([Engine signal widths](#engine-signal-widths)).
 
 `Base::process` implements steps 2, 3, 4, 6, 7, 8 in place. Its mono case stops
 before applying pan because an in-place mono slice cannot become stereo.
@@ -341,9 +342,15 @@ Each strip has three taps:
 | Post-fader | After mute and fader, before pan | Strip width |
 | Panned (AFL) | After mono pan or stereo balance | Always stereo |
 
-A send reads its tap, then the bus source's compensation delay (one delay
-per side), then its on/off gate (the 5 ms mute ramp, stereo-linked,
-`y = F(x*M)`). Then the rule for its destination width applies:
+A send reads its tap. A tap before the mute (pre-fader) then passes the
+sending strip's mute gain: the same 5 ms ramp value `M[n]` that the strip's
+post-fader signal uses on that frame, stereo-linked, `y = F(x*M)`. So the
+mute of a strip stops every send of the strip, pre-fader and post-fader,
+with the 5 ms mute ramp. While the strip's mute is settled at unity, this
+step does nothing (the tap passes unchanged). Then the bus source's
+compensation delay (one delay per side), then the send's on/off gate (the
+5 ms mute ramp, stereo-linked, `y = F(x*M)`). Then the rule for its
+destination width applies:
 
 | Destination | Tap | Source | Rule |
 | --- | --- | --- | --- |
@@ -356,6 +363,13 @@ per side), then its on/off gate (the 5 ms mute ramp, stereo-linked,
 `G` is the send gain. Into a mono bus, the send pan has no effect. A bus sums
 its sources in the compiled source order: the show order of the sending
 strips, channels first, then buses.
+
+The mute does not change three readers of the pre-fader tap: PFL on the
+cue bus, the strip's pre-fader meter, and a channel direct output (at its
+pre-insert, pre-fader or post-fader tap; a post-fader direct output is
+after the mute as before). So an operator can listen to and meter a muted
+strip, and a direct output (for example to a recorder) does not follow the
+mute.
 
 A bus output plays the bus's output signal: the post-fader tap before pan
 for a mono bus (its pan has no effect on its output), the panned tap for a

@@ -743,14 +743,21 @@ fn channel_direct_taps_have_their_signal_and_the_declared_latency() {
         let mut impulse = Planar::new(3, usize::from(FRAMES));
         impulse.channel_mut(0)[0] = 0.5;
         let output = rig.block(&impulse);
-        for side in output.iter().take(3) {
+        for side in output.iter().take(3).skip(usize::from(muted)) {
             assert_eq!(side.iter().position(|sample| sample.abs() > 1e-6), Some(44));
         }
-        assert_eq!(
-            output.channel(0),
-            output.channel(2),
-            "bus and pre-fader see the inserts"
-        );
+        if muted {
+            assert!(
+                output.channel(0).iter().all(|sample| *sample == 0.0),
+                "the mute stops the pre-fader send, not the direct outputs"
+            );
+        } else {
+            assert_eq!(
+                output.channel(0),
+                output.channel(2),
+                "bus and pre-fader see the inserts"
+            );
+        }
         let pre_insert = output.channel(1);
         let expected = -0.5 * lambda_dsp::db_to_gain(6.0);
         assert!((pre_insert[44] - expected).abs() < 1e-6);

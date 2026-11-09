@@ -269,6 +269,8 @@ struct StripWorkload {
     audio: Audio,
     pre: Audio,
     post: Audio,
+    /// The mute gain of each frame, for the sends before the mute.
+    mute_gains: Vec<f32>,
     trim: GainStage,
     mute: Mute,
     fader: GainStage,
@@ -285,6 +287,7 @@ impl StripWorkload {
             audio: Audio::new(block),
             pre: Audio::new(block),
             post: Audio::new(block),
+            mute_gains: vec![0.0; block.frames()],
             trim: GainStage::new(rate, -6.0),
             mute: Mute::new(rate),
             fader: GainStage::new(rate, -6.0),
@@ -344,15 +347,17 @@ impl Workload for StripWorkload {
         self.meters[1].accumulate(
             &[self.pre.left.as_slice(), self.pre.right.as_slice()][..self.width.channels()],
         );
-        for (((&left, &right), post_left), post_right) in self
+        for ((((&left, &right), post_left), post_right), mute_gain) in self
             .audio
             .left
             .iter()
             .zip(&self.audio.right)
             .zip(&mut self.post.left)
             .zip(&mut self.post.right)
+            .zip(&mut self.mute_gains)
         {
-            let gain = self.mute.next_gain() * self.fader.next_gain();
+            *mute_gain = self.mute.next_gain();
+            let gain = *mute_gain * self.fader.next_gain();
             let [left_gain, right_gain] = self.pan.next_gains(self.width);
             *post_left = left * gain * left_gain;
             *post_right = if self.width == Width::Mono {
@@ -371,6 +376,7 @@ impl Workload for StripWorkload {
             &self.pre.right,
             &self.post.left,
             &self.post.right,
+            &self.mute_gains,
         ));
     }
 }
@@ -384,6 +390,8 @@ struct SourceWorkload {
     delays: Vec<AlignmentDelay>,
     send: Send,
     mute: Mute,
+    /// The sending strip's mute gain of each frame: a pre-fader tap takes it.
+    strip_mute: Vec<f32>,
 }
 
 impl SourceWorkload {
@@ -399,6 +407,9 @@ impl SourceWorkload {
                 .collect(),
             send: Send::new(rate),
             mute: Mute::new(rate),
+            strip_mute: (0..block.frames())
+                .map(|frame| 1.0 / (1.0 + f32::from(u16::try_from(frame).unwrap_or(u16::MAX))))
+                .collect(),
         }
     }
 }
@@ -431,6 +442,10 @@ impl Workload for SourceWorkload {
             self.audio.right.as_mut_slice(),
         ];
         for (delay, side) in self.delays.iter_mut().zip(&mut sides) {
+            // The worst case: a pre-fader tap during a strip mute ramp.
+            for (sample, gain) in side.iter_mut().zip(&self.strip_mute) {
+                *sample = flush_subnormal(*sample * gain);
+            }
             delay.process(side);
         }
         // The send gate is stereo-linked, also when scratch holds mono.

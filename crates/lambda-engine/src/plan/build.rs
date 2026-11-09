@@ -258,7 +258,12 @@ impl Plan {
             );
         let strips = (layout.strips.iter().zip(states))
             .map(|(plan, state)| StripCell {
-                taps: AtomicRefCell::new(Taps::new(plan.width, frames, plan.pre_insert)),
+                taps: AtomicRefCell::new(Taps::new(
+                    plan.width,
+                    frames,
+                    plan.pre_insert,
+                    plan.sends,
+                )),
                 state: AtomicRefCell::new(state),
             })
             .collect();
@@ -715,7 +720,7 @@ impl Plan {
         for (post, pre) in taps.post.iter_mut().zip(&taps.pre) {
             post.copy_from_slice(pre);
         }
-        linked_gain(&mut taps.post, || state.mute.next_gain());
+        taps.mute.record(&mut state.mute, &mut taps.post);
         linked_gain(&mut taps.post, || state.fader.next_gain());
         pan_into(&mut state.pan, &taps.post, &mut taps.panned);
         self.tap(index, MeterTap::PostFader, taps.output(), analysing);

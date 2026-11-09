@@ -25,15 +25,24 @@ pub(super) struct Taps {
     /// After pan (mono) or balance (stereo): the post-fader (AFL) tap.
     /// Always stereo.
     pub(super) panned: Planar,
+    /// The mute gain of the block, for the sends that read a tap before
+    /// the mute.
+    pub(super) mute: MuteGains,
 }
 
 impl Taps {
-    pub(super) fn new(width: Width, frames: usize, pre_insert: bool) -> Self {
+    /// The taps of a strip. Only a strip with a send keeps the mute gain of
+    /// each frame.
+    pub(super) fn new(width: Width, frames: usize, pre_insert: bool, sends: bool) -> Self {
         Self {
             pre_insert: pre_insert.then(|| Planar::new(width.channels(), frames)),
             pre: Planar::new(width.channels(), frames),
             post: Planar::new(width.channels(), frames),
             panned: Planar::new(2, frames),
+            mute: MuteGains {
+                settled: Some(1.0),
+                frames: vec![0.0; if sends { frames } else { 0 }].into_boxed_slice(),
+            },
         }
     }
 
@@ -45,6 +54,56 @@ impl Taps {
             &self.post
         } else {
             &self.panned
+        }
+    }
+}
+
+/// The mute gain of a strip in one block (`spec/dsp/base.md`, "Engine
+/// signal widths"): a send that reads a tap before the mute applies it, so
+/// the mute stops every send.
+#[derive(Debug)]
+pub(super) struct MuteGains {
+    /// The gain of every frame of the block while the mute is settled.
+    /// `None` during a ramp.
+    settled: Option<f32>,
+    /// The gain of each frame during a ramp. Empty for a strip with no send:
+    /// no source reads it.
+    frames: Box<[f32]>,
+}
+
+impl MuteGains {
+    /// Applies `mute` to `post` for one block, and keeps its gains.
+    pub(super) fn record(&mut self, mute: &mut Mute, post: &mut Planar) {
+        self.settled = mute.settled();
+        if self.settled.is_some() || self.frames.is_empty() {
+            linked_gain(post, || mute.next_gain());
+            return;
+        }
+        let mut frames = self.frames.iter_mut();
+        linked_gain(post, || {
+            let gain = mute.next_gain();
+            if let Some(frame) = frames.next() {
+                *frame = gain;
+            }
+            gain
+        });
+    }
+
+    /// Applies the block's gains to one side of a tap: nothing while the
+    /// mute is settled at unity.
+    fn apply(&self, side: &mut [f32]) {
+        match self.settled {
+            Some(gain) if gain.to_bits() == 1.0_f32.to_bits() => {}
+            Some(gain) => {
+                for sample in side {
+                    *sample = flush_subnormal(*sample * gain);
+                }
+            }
+            None => {
+                for (sample, gain) in side.iter_mut().zip(&self.frames) {
+                    *sample = flush_subnormal(*sample * gain);
+                }
+            }
         }
     }
 }
@@ -273,7 +332,8 @@ impl Source {
     }
 
     /// Adds the source to `bus` (the bus width), through `scratch` (two
-    /// channels). Off sends add nothing.
+    /// channels). Off sends add nothing. A pre-fader tap takes the strip's
+    /// mute gain before the compensation delay.
     ///
     /// - Into a stereo bus: the pre-fader tap with the send pan (mono) or
     ///   balance (stereo); or the post-fader tap after the strip's pan, with
@@ -293,9 +353,13 @@ impl Source {
         }
         self.channels = Some(channels);
         let mono_signal = channels == 1;
+        let before_mute = self.tap == Tap::PreFader;
         scratch.fill(0.0);
         for ((side, source), delay) in scratch.iter_mut().zip(signal).zip(&mut self.delay) {
             side.copy_from_slice(source);
+            if before_mute {
+                from.mute.apply(side);
+            }
             delay.process(side);
         }
         // Keep the delay filled while off, and mix the complete fade-out.
@@ -522,7 +586,7 @@ mod tests {
             32,
             false,
         );
-        let mut taps = Taps::new(Width::Mono, 64, false);
+        let mut taps = Taps::new(Width::Mono, 64, false, true);
         taps.pre.fill(1.0);
         taps.post.fill(1.0);
         let mut scratch = Planar::new(2, 64);
@@ -565,7 +629,7 @@ mod tests {
             32,
             false,
         );
-        let mut taps = Taps::new(Width::Mono, 64, false);
+        let mut taps = Taps::new(Width::Mono, 64, false, true);
         taps.pre.fill(1.0);
         taps.panned.fill(1.0);
         let mut scratch = Planar::new(2, 64);

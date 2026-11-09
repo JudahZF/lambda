@@ -71,6 +71,8 @@ pub(super) struct StripPlan {
     pub(super) cue_delay: u32,
     /// Keep the pre-insert signal only when an output needs it.
     pub(super) pre_insert: bool,
+    /// True if the strip has a send: it keeps the mute gain of each frame.
+    pub(super) sends: bool,
 }
 
 /// One FX instance of a layout.
@@ -404,6 +406,7 @@ fn strip_plans(
             latency,
             cue_delay: 0,
             pre_insert: false,
+            sends: !view.sends().is_empty(),
         });
     }
 

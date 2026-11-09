@@ -9,7 +9,10 @@ use minicbor::{Decode, Encode};
 use super::{Op, TaskCost};
 use crate::plan::BlockFrames;
 
-const FORMAT_VERSION: u16 = 1;
+/// The table format. Version 2 (9 November 2026): a strip op includes the
+/// mute gain that its pre-fader sends read, and a source op applies it.
+/// A table of an older version does not decode, so the host measures again.
+const FORMAT_VERSION: u16 = 2;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]
