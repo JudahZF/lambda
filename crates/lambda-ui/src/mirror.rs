@@ -11,19 +11,23 @@
 //! session lasts: a link that drops for a moment keeps it until the host
 //! sends a new one.
 //!
+//! An open effect view asks for its detail meters and spectrum with
+//! [`Mirror::watch`] in each frame; the session subscribes to them.
+//!
 //! The mirror never changes the show on its own: an edit shows only after
 //! the engine commits it and the delta comes back.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lambda_model::{Edit, FxId, FxKind, InsertSlot, ModelError, ObjectRef, Show, StripRef};
 use lambda_protocol::{
     Aes67Report, Capabilities, Delta, DspLoad, EngineHello, EngineMessage, Failure, HostReport,
     MeterFrame, NotReady, Reason, RefusalReason, Rejected, Request, RequestId, Response, Revision,
-    RunId, StateMode, Telemetry,
+    RunId, Spectrum, SpectrumTap, StateMode, TapLimit, Telemetry,
 };
 
-use crate::meters::{Peak, StripLevels};
+use crate::meters::{FxLevels, Peak, StripLevels};
 
 /// What a request that waits for its response was.
 #[derive(Clone, Debug, PartialEq)]
@@ -182,6 +186,32 @@ pub struct Mirror {
     reduction: HashMap<FxId, Peak>,
     telemetry: Option<Telemetry>,
     host: Option<(HostReport, f64)>,
+    fx_levels: HashMap<FxId, FxLevels>,
+    spectrum: Option<SpectrumLevels>,
+    /// What an effect view asked to meter in the frame since the session
+    /// last took it.
+    watch: Cell<Option<Watch>>,
+}
+
+/// What an open effect view asks to meter: the detail meters of one FX
+/// instance, and the spectrum of a tap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watch {
+    /// The FX instance.
+    pub fx: FxId,
+    /// The tap to analyse, if the view shows an analyser.
+    pub spectrum: Option<SpectrumTap>,
+}
+
+/// The latest spectrum of one tap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpectrumLevels {
+    /// The tap.
+    pub tap: SpectrumTap,
+    /// One falling reading per band, in dB. Empty while refused.
+    pub bands: Vec<Peak>,
+    /// Why the engine does not analyse the tap, while it does not.
+    pub refused: Option<TapLimit>,
 }
 
 impl Mirror {
@@ -293,6 +323,30 @@ impl Mirror {
     /// The gain reduction of `fx`, in positive dB.
     pub fn reduction(&self, fx: FxId) -> Option<&Peak> {
         self.reduction.get(&fx)
+    }
+
+    /// The detail meters of `fx`, while an effect view meters it.
+    pub fn fx_levels(&self, fx: FxId) -> Option<&FxLevels> {
+        self.fx_levels.get(&fx)
+    }
+
+    /// The latest spectrum of `tap`.
+    pub fn spectrum(&self, tap: SpectrumTap) -> Option<&SpectrumLevels> {
+        self.spectrum
+            .as_ref()
+            .filter(|spectrum| spectrum.tap == tap)
+    }
+
+    /// Asks to meter an open effect view. A view calls it in every frame
+    /// that it shows; the session subscribes at its next pump and stops
+    /// after a frame with no call. The last call of a frame wins.
+    pub fn watch(&self, watch: Watch) {
+        self.watch.set(Some(watch));
+    }
+
+    /// Takes what a view asked to meter since the last call.
+    pub(crate) fn take_watch(&self) -> Option<Watch> {
+        self.watch.take()
     }
 
     /// The latest telemetry.
@@ -445,6 +499,31 @@ impl Mirror {
                     .or_default()
                     .update(reduction.db, now);
             }
+        }
+        for meters in &frame.fx {
+            self.fx_levels
+                .entry(meters.fx)
+                .or_default()
+                .update(meters, now);
+        }
+        if let Some(spectrum) = &frame.spectrum {
+            self.spectrum_frame(spectrum, now);
+        }
+    }
+
+    fn spectrum_frame(&mut self, spectrum: &Spectrum, now: f64) {
+        let levels = match &mut self.spectrum {
+            Some(levels) if levels.tap == spectrum.tap => levels,
+            slot => slot.insert(SpectrumLevels {
+                tap: spectrum.tap,
+                bands: Vec::new(),
+                refused: None,
+            }),
+        };
+        levels.refused = spectrum.refused;
+        levels.bands.resize(spectrum.bands.len(), Peak::default());
+        for (peak, db) in levels.bands.iter_mut().zip(&spectrum.bands) {
+            peak.update(*db, now);
         }
     }
 }

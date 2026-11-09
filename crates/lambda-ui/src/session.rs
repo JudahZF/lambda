@@ -4,19 +4,22 @@
 //! link opens, feeds every waiting engine message to the [`Mirror`],
 //! subscribes again when the mirror asks, and keeps the meter subscription
 //! equal to the strips of the show. It also subscribes to the MIDI
-//! messages that the engine's inputs receive, for MIDI learn. Screens read
+//! messages that the engine's inputs receive, for MIDI learn, and to the
+//! detail meters and spectrum that an open effect view asks for
+//! ([`Mirror::watch`]), as far as the engine's `Capabilities::meters`
+//! offers them. Each subscription replaces the last one. Screens read
 //! [`Session::mirror`] and send requests with [`Session::request`] and
 //! [`Session::transact`].
 
-use lambda_model::{Edit, MidiPattern, Strip, StripRef};
+use lambda_model::{Edit, FxId, MidiPattern, Strip, StripRef};
 use lambda_protocol::{
     ClientHello, ClientMessage, ClientToken, EngineMessage, PROTOCOL_VERSION, Request, RequestId,
-    Response, StateMode, Subscribe, Transaction,
+    Response, SpectrumTap, StateMode, Subscribe, Transaction,
 };
 
 use crate::connect::ConnectError;
 use crate::link::{EngineLink, LinkClosed, LinkState};
-use crate::mirror::{Mirror, Notice, Pending};
+use crate::mirror::{Mirror, Notice, Pending, Watch};
 
 /// One engine link and its mirror.
 pub struct Session {
@@ -25,9 +28,20 @@ pub struct Session {
     mirror: Mirror,
     next_id: u32,
     greeted: bool,
-    metered: Option<Vec<StripRef>>,
+    /// The meters of the last subscription.
+    metered: Option<Metered>,
+    /// What an effect view asked to meter in the last frame.
+    watch: Option<Watch>,
     /// The first MIDI message since the last [`Session::take_midi`].
     midi: Option<MidiPattern>,
+}
+
+/// The meters that a subscription asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Metered {
+    strips: Vec<StripRef>,
+    fx: Option<FxId>,
+    spectrum: Option<SpectrumTap>,
 }
 
 impl Session {
@@ -41,6 +55,7 @@ impl Session {
             next_id: 1,
             greeted: false,
             metered: None,
+            watch: None,
             midi: None,
         }
     }
@@ -89,6 +104,7 @@ impl Session {
     /// Talks to the engine. Call once per frame with the UI time in
     /// seconds.
     pub fn pump(&mut self, now: f64) {
+        self.watch = self.mirror.take_watch();
         let connected = self.link.state() == LinkState::Connected;
         if connected && !self.greeted {
             let hello = ClientHello {
@@ -109,7 +125,7 @@ impl Session {
             }
         }
         if let (true, Some(run)) = (self.mirror.is_live(), self.mirror.run())
-            && self.metered.as_ref() != Some(&self.strips())
+            && self.metered.as_ref() != Some(&self.wanted())
         {
             self.subscribe(StateMode::Since {
                 run,
@@ -144,29 +160,45 @@ impl Session {
         }))
     }
 
-    /// Every strip of the show, sorted: the meter subscription.
-    fn strips(&self) -> Vec<StripRef> {
+    /// The meters to subscribe to: every strip of the show, sorted, and
+    /// what the open effect view asks for that the engine sends.
+    fn wanted(&self) -> Metered {
         let mut strips: Vec<StripRef> = self
             .mirror
             .show()
             .map(|show| show.strips().map(Strip::strip_ref).collect())
             .unwrap_or_default();
         strips.sort_unstable();
-        strips
+        let support = self
+            .mirror
+            .capabilities()
+            .and_then(|capabilities| capabilities.meters);
+        let watch = self.watch.as_ref();
+        Metered {
+            strips,
+            fx: watch
+                .filter(|_| support.is_some_and(|support| support.fx))
+                .map(|watch| watch.fx),
+            spectrum: watch
+                .filter(|_| support.is_some_and(|support| support.spectrum_taps > 0))
+                .and_then(|watch| watch.spectrum),
+        }
     }
 
     fn subscribe(&mut self, state: StateMode) {
-        let meters = self.strips();
+        let metered = self.wanted();
         let subscribe = Subscribe {
             state,
-            meters: meters.clone(),
+            meters: metered.strips.clone(),
             telemetry: true,
             // The host limits the rate, so learn can listen all the time.
             midi: true,
+            fx: metered.fx.into_iter().collect(),
+            spectrum: metered.spectrum,
             ..Subscribe::default()
         };
         if self.request(Request::Subscribe(subscribe)).is_ok() {
-            self.metered = Some(meters);
+            self.metered = Some(metered);
         }
     }
 }

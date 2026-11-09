@@ -39,10 +39,10 @@ use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
     ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EngineHello, EngineId,
     EngineKind, EngineMessage, Failure, FoundStream, FxSupport, HostReport, InputReport, Limit,
-    MeterFrame, PROTOCOL_VERSION, PluginParam, PluginRequest, PtpState, Reason, RefClock, Refusal,
-    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
-    ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport, StreamState, Subscribe,
-    Subscribed, Transaction,
+    MeterFrame, MeterSupport, PROTOCOL_VERSION, PluginParam, PluginRequest, PtpState, Reason,
+    RefClock, Refusal, RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId,
+    SceneRequest, ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport, StreamState,
+    Subscribe, Subscribed, Transaction,
 };
 use uuid::Uuid;
 
@@ -89,6 +89,7 @@ struct FakeEngine {
     found: Vec<FoundStream>,
     hand_overs: usize,
     held: bool,
+    meters: Option<MeterSupport>,
 }
 
 impl FakeLink {
@@ -125,6 +126,7 @@ impl FakeLink {
             found: found_streams(),
             hand_overs: 0,
             held: false,
+            meters: None,
         })))
     }
 
@@ -218,6 +220,17 @@ impl FakeLink {
     /// Runs only the FX kinds in `kinds`, from the next hello.
     pub fn set_fx(&self, kinds: &[FxKind]) {
         self.0.borrow_mut().fx = kinds.to_vec();
+    }
+
+    /// Declares FX detail meters and the analyser in the capabilities, from
+    /// the next hello. `None` (the default): strip meters only.
+    pub fn set_meters(&self, meters: Option<MeterSupport>) {
+        self.0.borrow_mut().meters = meters;
+    }
+
+    /// The latest subscription, while the link is open.
+    pub fn subscription(&self) -> Option<Subscribe> {
+        self.0.borrow().subscription.clone()
     }
 
     /// Declares AES67 in the capabilities, or not, from the next hello.
@@ -405,7 +418,8 @@ impl FakeEngine {
             engine: self.engine,
             run: self.run,
         }));
-        let capabilities = FakeLink::capabilities(&self.show, &self.fx, self.aes67);
+        let mut capabilities = FakeLink::capabilities(&self.show, &self.fx, self.aes67);
+        capabilities.meters = self.meters;
         self.outbox
             .push_back(EngineMessage::Capabilities(Box::new(capabilities)));
         self.host.aes67 = self.aes67_report();
