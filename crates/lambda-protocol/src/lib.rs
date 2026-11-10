@@ -27,7 +27,7 @@ pub use aes67::{
 };
 pub use capabilities::{
     Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities, DspLoad, EngineKind,
-    FxSupport, MeterSupport,
+    FxSupport, KeyLag, MeterSupport,
 };
 pub use hello::{
     ClientHello, ClientToken, EngineHello, EngineId, PROTOCOL_VERSION, ProtocolVersion, Refusal,

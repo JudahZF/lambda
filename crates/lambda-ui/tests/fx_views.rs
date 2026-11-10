@@ -451,3 +451,80 @@ fn a_view_subscribes_to_its_meters_while_it_shows() {
     assert!(subscription.fx.is_empty() && subscription.spectrum.is_none());
     assert!(fx::drawn_graph(&ui.ctx, FX, 0).is_some(), "the view works");
 }
+
+/// The centre of the painted `text` below the key picker's title.
+fn in_key_card(painted: &[support::harness::Painted], text: &str) -> Pos2 {
+    let title = support::harness::find(painted, "Key from");
+    painted
+        .iter()
+        .filter(|line| line.text == text && line.rect.top() > title.bottom())
+        .map(|line| line.rect.center())
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap_or_else(|| panic!("no {text:?} in the key picker"))
+}
+
+/// The Key row of a compressor: the source in words, the picker (a strip,
+/// then a tap) sends `SetKey`, a key that makes a loop shows the reason
+/// of the refusal, and Listen asks the engine while the view shows.
+#[test]
+fn the_key_row_picks_a_source_shows_refusals_and_listens() {
+    use lambda_model::{DirectTap, Edit, KeySource};
+    use support::KICK;
+    use support::harness::{last_edits, shows};
+
+    let (fake, mut ui) = open(FxKind::Compressor, Some(METERS));
+    let painted = ui.frames(2);
+    assert!(shows(&painted, "Key") && shows(&painted, "Self"));
+
+    // The own strip offers only its pre-insert tap: the others come after
+    // the instance.
+    let painted = ui.click_text("Self");
+    ui.click(in_key_card(&painted, "Vox"));
+    let painted = ui.frames(2);
+    in_key_card(&painted, "Pre-insert");
+    let title = support::harness::find(&painted, "Key from");
+    assert!(
+        !(painted.iter()).any(|line| line.text == "Pre-fader" && line.rect.top() > title.bottom()),
+        "no pre-fader tap of the own strip"
+    );
+    ui.click(in_key_card(&painted, "Back"));
+    let painted = ui.frames(2);
+    ui.click(in_key_card(&painted, "Kick"));
+    let painted = ui.frames(2);
+    for tap in ["Pre-insert", "Post-fader"] {
+        in_key_card(&painted, tap);
+    }
+    ui.click(in_key_card(&painted, "Pre-fader"));
+    let painted = ui.frames(4);
+    let kick = Some(KeySource {
+        strip: StripRef::Channel(KICK),
+        tap: DirectTap::PreFader,
+    });
+    assert_eq!(last_edits(&fake), [Edit::SetKey { fx: FX, key: kick }]);
+    assert_eq!(fake.show().fx(FX).expect("the FX").key, kick);
+    assert!(shows(&painted, "Kick · Pre-fader"), "the source in words");
+
+    // Vox sends to Main, so its compressor cannot key from Main.
+    let painted = ui.click_text("Kick · Pre-fader");
+    ui.click(in_key_card(&painted, "Main"));
+    let painted = ui.frames(2);
+    ui.click(in_key_card(&painted, "Pre-fader"));
+    let painted = ui.frames(4);
+    assert!(
+        contains(&painted, "makes a loop"),
+        "the refusal shows its reason"
+    );
+    assert_eq!(fake.show().fx(FX).expect("the FX").key, kick);
+
+    let before = fake.subscription().expect("subscribed");
+    assert_eq!(before.listen, None);
+    ui.click_text("Listen");
+    ui.frames(2);
+    assert_eq!(fake.subscription().expect("subscribed").listen, Some(FX));
+    ui.open(Screen::Mixer);
+    assert_eq!(
+        fake.subscription().expect("subscribed").listen,
+        None,
+        "listen ends with the view"
+    );
+}

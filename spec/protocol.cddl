@@ -118,6 +118,14 @@ capabilities = {
   10 => [* direct-tap],                       ; empty: no channel direct outputs
   ? 11 => aes67-support,                      ; absent: the engine does not run AES67
   ? 12 => meter-support,                      ; absent: strip meters only (the Qubit role)
+  ? 13 => [* key-lag],                        ; keys used late; absent: none
+}
+
+; A side-chain key whose tap has more latency than the audio at its
+; instance: the key is used late by `frames` (architecture section 5).
+key-lag = {
+  0 => fx-id,
+  1 => u32,                                   ; frames
 }
 
 ; Meters and analysis beyond the strip meters.
@@ -158,6 +166,8 @@ subscribe = {
   ? 5 => bool,                                ; cue meter; absent: false
   ? 6 => bool,                                ; output meters; absent: false
   ? 7 => spectrum-tap,                        ; spectrum of one tap; absent: none
+  ? 8 => fx-id,                               ; key listen: this instance's filtered key on
+                                              ; the cue bus; absent: none
 }
 
 transaction = {
@@ -737,6 +747,17 @@ fx = {
   3 => param-values,                          ; empty for a plug-in
   4 => bool,                                  ; bypass
   ? 5 => plugin-fx,                           ; present exactly when fx-kind is 12
+  ? 6 => key-source,                          ; side-chain key; absent: the instance's own input
+}
+
+; A side-chain key: a strip at one of its taps. Only the kinds that take a
+; key (FxKind::takes_key: 5, 6, 7, 17, 18) may hold one. A key from the
+; instance's own strip is at the pre-insert tap only. Sends and keys make no
+; cycle. Removing the strip clears the key. Scenes, templates and presets
+; do not hold it.
+key-source = {
+  0 => strip-ref,
+  1 => direct-tap,                            ; pre-insert, pre-fader or post-fader
 }
 
 plugin-platform = &( native: 0, windows: 1 )  ; windows: hosted under Wine
@@ -1086,6 +1107,8 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [53, group-ref, tstr]                  ; RenameGroup
      / [54, dca-id, colour]                   ; SetDcaColour
      / [55, solo-mode]                        ; SetSoloMode
+     / [56, fx-id, ? key-source]              ; SetKey: sets the key; without it, clears it;
+                                              ; new plan
      / [58, soft-key, u32]                    ; PutSoftKey: key, at; a key with the same
                                               ; ID leaves its old place; no plan
      / [59, soft-key-id]                      ; RemoveSoftKey; no plan
@@ -1140,5 +1163,7 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [46, u32]                               ; TooManyDcas: count
             / [47, u32]                               ; TooManyMuteGroups: count
             / [48, group-ref, strip-ref]              ; DuplicateMember
+            / [49, fx-id]                             ; KeyKind: the kind takes no key
+            / [50, fx-id]                             ; KeyCycle: the key makes a cycle
             / [51, u32]                               ; TooManySoftKeys: count
             / [52, soft-key-id]                       ; SoftKeyAction: does not fit its target

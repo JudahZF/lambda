@@ -18,7 +18,12 @@
 //!   pre-fader tap, mute, fader, post-fader tap, pan or balance, meters.
 //! - Layers 1 to D: one layer per bus depth. Depth 1 holds the buses fed
 //!   only by channels (and buses with no source), depth 2 the buses fed by
-//!   depth-1 buses, and so on. A bus task gathers its own sources in a fixed
+//!   depth-1 buses, and so on. A strip with a side-chain key runs at least
+//!   one layer after its key strip: each strip has a level (a channel 0, a
+//!   bus 1 or more, one more than each strip that sends to it and each key
+//!   strip), and layer L holds the channels and buses of level L. A keyed
+//!   instance reads its key tap with a compensation delay of its own (see
+//!   Latency). A bus task gathers its own sources in a fixed
 //!   order: each channel or bus send at its tap, with its level and pan,
 //!   through a compensation delay so that all sources arrive aligned. Then
 //!   inserts, mute, fader, pan, taps and meters.
@@ -90,6 +95,12 @@
 //!   change to it does not compile.
 //! - A cue solo delay runs only while its strip is soloed; a new solo starts
 //!   with a clear delay, so it plays silence for its delay length first.
+//! - A side-chain key is delayed by the latency of the audio at its
+//!   instance less the latency of its tap. A tap with more latency than
+//!   the audio is used late; the plan reports it ([`Plan::key_lags`]). The
+//!   audio is never delayed for a key.
+//! - Key listen: the cue task plays the filtered key of one instance in
+//!   place of the solos ([`Plan::request_listen`]).
 //!
 //! Meters (architecture section 5.2): each plan has its meter cells
 //! ([`Meters`]) and its analyser slots. FX detail meters, output meters and

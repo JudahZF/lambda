@@ -569,6 +569,29 @@ the value type of its target (`ModelError::MidiTarget`). The host report's
 kind fails it, with the port name. Feedback to MIDI outputs is in
 architecture section 8.5.
 
+### Side-chain keys and key listen
+
+`Edit::SetKey { fx, key }` (index 56) sets the side-chain key of a
+compressor, gate, expander, dual-threshold expander or character
+compressor (`FxKind::takes_key`): a strip and one of its taps
+(`KeySource`), or none. The model refuses a kind that takes no key
+(`ModelError::KeyKind`, 49) and a key that makes a loop through sends and
+keys, also from the instance's own strip after its inserts
+(`ModelError::KeyCycle`, 50). The edit needs a new plan, as other
+structural edits do. `Capabilities::key_lags` (key 13) lists each key that
+the engine uses late, with its lag in frames; it is absent while every key
+is aligned.
+
+Key listen is part of the subscription: `Subscribe::listen` (key 8) names
+the instance whose key, after its key filter, the client hears on the cue
+bus in place of the solos. Set it while the effect view of that instance is
+open and subscribe again without it when the view closes. The engine takes
+the listen of the first client in client order that asks; a new
+subscription without it, or the client's disconnect, ends it, so a client
+that goes away cannot leave key listen on. It changes no other output. An
+engine without a cue output, or an instance that the engine does not run,
+plays nothing for it.
+
 ### Not in version 1
 
 - Per-client permissions. Every paired client has full control.

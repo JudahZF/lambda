@@ -11,13 +11,21 @@
 //! (`ratio`, `band2_ratio`), else the `range_db` or `amount_db`
 //! parameter. It drags up and down: down is deeper. Ctrl or Cmd and a
 //! click resets a handle's parameter.
+//!
+//! A kind that takes a side-chain key ([`FxKind::takes_key`]) has a Key
+//! row: the source in words (`Self`, or `Kick · Pre-fader`), a picker (a
+//! strip, then one of its taps) and Listen. Listen stays on while the view
+//! is open and goes off when the view closes; while it is on, the cue bus
+//! plays the key after the key filter. A key that the engine uses late
+//! shows by how much.
 
 use std::sync::Arc;
 
-use egui::{Id, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
+use egui::{Align2, Id, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use lambda_dsp::{ParamGroup, Transfer};
 use lambda_model::{
-    FxId, FxInstance, FxKind, ParamDesc, ParamId, ParamRef, ParamValue, SampleRate,
+    DirectTap, Edit, FxId, FxInstance, FxKind, KeySource, ParamDesc, ParamId, ParamRef, ParamValue,
+    SampleRate, Show, StripRef,
 };
 
 use super::{
@@ -25,8 +33,11 @@ use super::{
     state_row, value_of, values,
 };
 use crate::app::Cx;
+use crate::screens::notice::object_name;
+use crate::screens::patch::tap_name;
 use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, paint_handle};
-use crate::theme::{Token, space};
+use crate::theme::widgets::{list_row, note, paint_text, picker, popover, popover_title, toggle};
+use crate::theme::{ROW, Role, Token, space};
 
 /// The number of points of a cached curve, 1 dB apart.
 pub const POINTS: usize = 101;
@@ -129,6 +140,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     let open = meter("open");
     let Some(curve) = cached(ui, (fx.id, 0), fx.kind, 0, &values, rate(cx)) else {
         meter_rows(ui, cx, fx, detector);
+        key_row(ui, cx, fx, editable);
         grouped(ui, cx, fx, editable, |_| true);
         return;
     };
@@ -168,7 +180,114 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         beside(ui, cx);
     }
     ui.add_space(space::S8);
+    key_row(ui, cx, fx, editable);
     grouped(ui, cx, fx, editable, |_| true);
+}
+
+/// The width of the key picker.
+const KEY_PICKER: f32 = 200.0;
+
+/// The step of an open key picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyPick {
+    /// The strips, and Self.
+    Strips,
+    /// The taps of this strip.
+    Taps(StripRef),
+}
+
+/// The source of a key in words: `Self`, or the strip and its tap.
+pub fn key_words(show: &Show, key: Option<KeySource>) -> String {
+    key.map_or_else(
+        || "Self".to_owned(),
+        |key| {
+            format!(
+                "{} · {}",
+                object_name(Some(show), &[], key.strip.into()),
+                tap_name(key.tap)
+            )
+        },
+    )
+}
+
+/// The Key row of a kind that takes a side-chain key: the source, its
+/// picker and Listen, then the lag of a late key.
+fn key_row(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
+    let mirror = cx.mirror;
+    let Some(show) = mirror.show().filter(|_| fx.kind.takes_key()) else {
+        return;
+    };
+    let pick_id = Id::new(("fx-key-pick", fx.id));
+    let listen_id = Id::new(("fx-key-listen", fx.id));
+    // Listen holds while the view shows in every pass; a closed view
+    // turns it off.
+    let pass = ui.ctx().cumulative_pass_nr();
+    let mut listening = ui
+        .data(|data| data.get_temp::<u64>(listen_id))
+        .is_some_and(|last| last + 1 >= pass);
+    let mut anchor = Pos2::ZERO;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        let (label, _) = ui.allocate_exact_size(Vec2::new(32.0, ROW), Sense::hover());
+        paint_text(
+            ui,
+            label.left_center(),
+            Align2::LEFT_CENTER,
+            "Key",
+            Role::Body,
+            Token::Dim,
+            label.width(),
+        );
+        let field = picker(ui, &key_words(show, fx.key), Token::Text, KEY_PICKER)
+            .on_hover_text("The signal that the detector reads");
+        anchor = field.rect.left_bottom() + Vec2::new(0.0, space::S6);
+        if editable && field.clicked() {
+            let open = ui.data(|data| data.get_temp::<KeyPick>(pick_id)).is_some();
+            ui.data_mut(|data| {
+                if open {
+                    data.remove::<KeyPick>(pick_id);
+                } else {
+                    data.insert_temp(pick_id, KeyPick::Strips);
+                }
+            });
+        }
+        let listen = toggle(ui, "Listen", editable, listening, Token::Warn, None).on_hover_text(
+            "Hear the key after its key filter on the cue bus while this view is open",
+        );
+        if listen.clicked() {
+            listening = !listening;
+        }
+    });
+    ui.data_mut(|data| {
+        if listening && editable {
+            data.insert_temp(listen_id, pass);
+        } else {
+            data.remove::<u64>(listen_id);
+        }
+    });
+    if listening && editable {
+        mirror.listen(fx.id);
+    }
+    let lag = (mirror.capabilities().into_iter())
+        .flat_map(|capabilities| capabilities.key_lags.iter())
+        .find(|lag| lag.fx == fx.id);
+    if let Some(lag) = lag {
+        #[allow(clippy::cast_precision_loss, reason = "a lag of a few blocks")]
+        let ms = lag.frames as f32 * 1_000.0 / rate(cx).hz() as f32;
+        note(
+            ui,
+            &format!("Key late by {ms:.1} ms: its tap has more latency than this insert"),
+            Token::Warn,
+        );
+    }
+    ui.add_space(space::S8);
+    let Some(step) = ui
+        .data(|data| data.get_temp::<KeyPick>(pick_id))
+        .filter(|_| editable)
+    else {
+        return;
+    };
+    key_card(ui, cx, fx, show, (pick_id, step), anchor);
 }
 
 /// A transfer graph of one band of an instance: the curve, its handles
@@ -325,5 +444,76 @@ impl TransferGraph<'_> {
         response
             .dragged()
             .then(|| graph.travel(response.drag_delta() * fine))
+    }
+}
+
+/// The open key picker card at `anchor`: the strips and Self, or the taps
+/// of one strip. A choice sends `Edit::SetKey` and closes the card.
+fn key_card(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    fx: &FxInstance,
+    show: &Show,
+    (pick_id, step): (Id, KeyPick),
+    anchor: Pos2,
+) {
+    let own = show.fx_owner(fx.id);
+    let mut chosen: Option<Option<KeyPick>> = None;
+    let mut edit = None;
+    popover(
+        ui.ctx(),
+        pick_id.with("card"),
+        anchor,
+        Align2::LEFT_TOP,
+        KEY_PICKER + 80.0,
+        |ui| {
+            popover_title(ui, "Key from", "A strip, then its tap");
+            match step {
+                KeyPick::Strips => {
+                    if list_row(ui, "Self", "Own input", fx.key.is_none(), true).clicked() {
+                        edit = Some(None);
+                    }
+                    for strip in show.strips() {
+                        let at = strip.strip_ref();
+                        let detail = if Some(at) == own { "This strip" } else { "" };
+                        let current = fx.key.is_some_and(|key| key.strip == at);
+                        if list_row(ui, strip.name(), detail, current, true).clicked() {
+                            chosen = Some(Some(KeyPick::Taps(at)));
+                        }
+                    }
+                }
+                KeyPick::Taps(strip) => {
+                    // The taps after the inserts of the own strip come after
+                    // this instance.
+                    let taps: &[DirectTap] = if Some(strip) == own {
+                        &[DirectTap::PreInsert]
+                    } else {
+                        &DirectTap::ALL
+                    };
+                    for &tap in taps {
+                        let key = KeySource { strip, tap };
+                        if list_row(ui, tap_name(tap), "", fx.key == Some(key), true).clicked() {
+                            edit = Some(Some(key));
+                        }
+                    }
+                    if list_row(ui, "Back", "", false, true).clicked() {
+                        chosen = Some(Some(KeyPick::Strips));
+                    }
+                }
+            }
+        },
+    );
+    if let Some(key) = edit {
+        if key != fx.key {
+            cx.transact(vec![Edit::SetKey { fx: fx.id, key }]);
+        }
+        chosen = Some(None);
+    }
+    match chosen {
+        Some(Some(next)) => ui.data_mut(|data| {
+            data.insert_temp(pick_id, next);
+        }),
+        Some(None) => ui.data_mut(|data| data.remove::<KeyPick>(pick_id)),
+        None => {}
     }
 }

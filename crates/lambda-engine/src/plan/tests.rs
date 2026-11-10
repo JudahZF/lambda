@@ -754,16 +754,16 @@ fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
             let mut insert = super::state::Insert::new(rate, 64, &instance);
             let mut signal = Planar::new(width.channels(), 64);
             signal.fill(0.5);
-            insert.process(&mut signal);
+            insert.process(&mut signal, None, None);
             insert.set_bypass(true);
             for _ in 0..(rate.hz() * 3 / 64) {
                 signal.fill(0.0);
-                insert.process(&mut signal);
+                insert.process(&mut signal, None, None);
             }
             insert.set_bypass(false);
             for _ in 0..(rate.hz() * 2 / 64) {
                 signal.fill(0.0);
-                insert.process(&mut signal);
+                insert.process(&mut signal, None, None);
                 assert!(signal.iter().flatten().all(|&sample| sample == 0.0));
             }
 
@@ -779,12 +779,12 @@ fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
             let mut insert = super::state::Insert::new(rate, 64, &instance);
             for _ in 0..100 {
                 signal.fill(0.5);
-                insert.process(&mut signal);
+                insert.process(&mut signal, None, None);
             }
             for bypass in [true, false, true] {
                 insert.set_bypass(bypass);
                 signal.fill(0.5);
-                insert.process(&mut signal);
+                insert.process(&mut signal, None, None);
                 assert!(
                     signal
                         .iter()

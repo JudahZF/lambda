@@ -104,6 +104,7 @@ impl PresetFx {
             params: self.params.clone(),
             bypass: self.bypass,
             plugin: self.plugin.clone(),
+            key: None,
         }
     }
 }

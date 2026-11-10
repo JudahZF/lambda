@@ -74,6 +74,13 @@ pub struct Subscribe {
     /// Key 7: the tap whose spectrum the client wants ([`crate::Spectrum`]).
     #[n(7)]
     pub spectrum: Option<SpectrumTap>,
+    /// Key 8: key listen: the FX instance whose side-chain key, after its
+    /// key filter, the client hears on the cue bus in place of the solos.
+    /// For the view of that instance. The engine takes the listen of the
+    /// first client in client order; it ends with a subscription without
+    /// it or when the client goes.
+    #[n(8)]
+    pub listen: Option<FxId>,
 }
 
 /// Structural edits that commit together or not at all. CDDL

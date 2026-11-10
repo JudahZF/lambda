@@ -358,6 +358,15 @@ pub enum ModelError {
         #[n(1)]
         strip: StripRef,
     },
+    /// An FX instance has a side-chain key, but its kind takes none.
+    #[error("{0:?} cannot take a side-chain key")]
+    #[n(49)]
+    KeyKind(#[n(0)] FxId),
+    /// A side-chain key makes a cycle through sends and keys, or comes
+    /// from the instance's own strip after its inserts.
+    #[error("the side-chain key of {0:?} makes a cycle")]
+    #[n(50)]
+    KeyCycle(#[n(0)] FxId),
     /// The show has more soft keys than a show may hold.
     #[error("the show has {0} soft keys")]
     #[n(51)]

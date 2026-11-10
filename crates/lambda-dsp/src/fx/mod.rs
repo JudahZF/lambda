@@ -118,6 +118,30 @@ macro_rules! kernels {
                 }
             }
 
+            /// Processes one block in place with a side-chain key and a
+            /// listen output. See [`Kernel::process_keyed`]. A kind that
+            /// takes no key ignores both.
+            pub fn process_keyed(
+                &mut self,
+                channels: &mut [&mut [f32]],
+                key: Option<&[&[f32]]>,
+                listen: Option<&mut [&mut [f32]]>,
+            ) {
+                debug_assert!(
+                    key.is_none_or(|key| (1..=2).contains(&key.len())
+                        && key.iter().all(|ch| ch.len() == channels[0].len())),
+                    "a key has 1 or 2 channels of the block's frames"
+                );
+                debug_assert!(
+                    listen.as_deref().is_none_or(|listen| listen.len() == 2
+                        && listen.iter().all(|ch| ch.len() == channels[0].len())),
+                    "a listen output has 2 channels of the block's frames"
+                );
+                match &mut self.state {
+                    $(State::$kind(k) => k.process_keyed(channels, key, listen)),+
+                }
+            }
+
             /// Clears signal state. See [`Kernel::reset`].
             pub fn reset(&mut self) {
                 match &mut self.state {

@@ -14,7 +14,7 @@ use lambda_dsp::{MAX_METERS, SampleRate, Width};
 use lambda_model::{
     BusSend, CueParam, DirectTap, FxId, FxInstance, ParamRef, ParamValue, Show, Solo, Tap,
 };
-use lambda_protocol::{MeterTap, RackReport, SpectrumTap};
+use lambda_protocol::{KeyLag, MeterTap, RackReport, SpectrumTap};
 use rtrb::Producer;
 
 use crate::exec::{Program, Task};
@@ -25,8 +25,8 @@ use super::layout::{Job, OutputPlan, OutputSignal, Target, side_index};
 use super::meters::MeteredFx;
 use super::rack::{Rack, RackStats};
 use super::state::{
-    Compensation, Cue, CueDelay, Insert, Monitor, Source, StripState, Taps, linked_gain, pan_into,
-    polarity,
+    Compensation, Cue, CueDelay, Insert, KeyFeed, Listen, Monitor, Source, StripState, Taps,
+    linked_gain, pan_into, polarity,
 };
 use super::{FxCells, Layout, Meters, ParamSlot, PlanConfig, PlanId, Planar};
 
@@ -65,6 +65,9 @@ pub struct Plan {
     layer_racks: Box<[Box<[usize]>]>,
     /// By source index of the layout.
     sources: Box<[AtomicRefCell<Source>]>,
+    /// By key index of the layout. The keyed strip's task owns each.
+    keys: Box<[AtomicRefCell<KeyFeed>]>,
+    listen: Listen,
     /// One work buffer (stereo) per bus, by strip index minus the channel
     /// count.
     scratch: Box<[AtomicRefCell<Planar>]>,
@@ -115,6 +118,7 @@ struct Carry {
     strips: Vec<(usize, usize)>,
     fx: Vec<(usize, usize)>,
     sources: Vec<(usize, usize)>,
+    keys: Vec<(usize, usize)>,
     outputs: Vec<(usize, usize)>,
     /// Rack pairs, and true if the delays carry too (same reserve).
     racks: Vec<(usize, usize, bool)>,
@@ -143,6 +147,13 @@ impl Carry {
                 let from = &before.strips[source.from];
                 ((from.strip, from.width, source.bus), i)
             })
+            .collect();
+        let key_identity = |layout: &Layout, key: &super::layout::KeyPlan| {
+            let from = &layout.strips[key.from];
+            (layout.fx[key.fx].id, from.strip, key.tap, key.width)
+        };
+        let by_key: HashMap<_, _> = (before.keys.iter().enumerate())
+            .map(|(i, key)| (key_identity(before, key), i))
             .collect();
         let by_rack: HashMap<_, _> = (before.racks.iter().enumerate())
             .map(|(i, rack)| {
@@ -197,6 +208,12 @@ impl Carry {
                     let from = &new.strips[source.from];
                     let o = *by_source.get(&(from.strip, from.width, source.bus))?;
                     same_stages(before.sources[o].capacity(), source.capacity()).then_some((o, n))
+                })
+                .collect(),
+            keys: (new.keys.iter().enumerate())
+                .filter_map(|(n, key)| {
+                    let o = *by_key.get(&key_identity(new, key))?;
+                    same_stages(before.keys[o].delay, key.delay).then_some((o, n))
                 })
                 .collect(),
             racks: (new.racks.iter().enumerate())
@@ -302,6 +319,9 @@ impl Plan {
                 AtomicRefCell::new(Source::new(rate, &send, plan, fade))
             })
             .collect();
+        let keys = (layout.keys.iter())
+            .map(|key| AtomicRefCell::new(KeyFeed::new(rate, frames, key.width, key.delay)))
+            .collect();
         let scratch = (layout.channels..layout.strips.len())
             .map(|_| AtomicRefCell::new(Planar::new(2, frames)))
             .collect();
@@ -326,6 +346,8 @@ impl Plan {
             rack_stats,
             layer_racks,
             sources,
+            keys,
+            listen: Listen::new(frames),
             scratch,
             cue: AtomicRefCell::new(cue),
             outputs,
@@ -385,10 +407,30 @@ impl Plan {
         self.analyser.request(slot, source);
     }
 
-    /// Latches the analyser requests for the next block. `active` is the
-    /// last result. Returns true if a slot reads a source. The lead calls it
-    /// before each block. No allocation.
+    /// Asks key listen to play the filtered key of `fx` on the cue bus in
+    /// this plan, or nothing, from the next block. An instance that does
+    /// not run a kernel that takes a key plays nothing. Control thread; no
+    /// allocation.
+    pub fn request_listen(&self, fx: Option<FxId>) {
+        let index = fx.and_then(|id| {
+            (self.layout.fx.iter()).position(|plan| plan.id == id && plan.keyable())
+        });
+        self.listen.request(index);
+    }
+
+    /// The side-chain keys that arrive late at their instance, with the lag
+    /// in frames (architecture section 5). Control thread; allocates.
+    pub fn key_lags(&self) -> Vec<KeyLag> {
+        (self.layout.key_lags())
+            .map(|(fx, frames)| KeyLag { fx, frames })
+            .collect()
+    }
+
+    /// Latches the analyser and key listen requests for the next block.
+    /// `active` is the last result. Returns true if an analyser slot reads
+    /// a source. The lead calls it before each block. No allocation.
     pub(crate) fn latch_taps(&self, active: bool) -> bool {
+        self.listen.latch();
         self.analyser.latch(active)
     }
 
@@ -451,6 +493,10 @@ impl Plan {
                 self.sources[n]
                     .borrow_mut()
                     .set_plan(&self.layout.sources[n]);
+            }
+            for &(o, n) in &self.carry.keys {
+                swap(&self.keys[n], &old.keys[o]);
+                self.keys[n].borrow_mut().set(self.layout.keys[n].delay);
             }
             for &(o, n) in &self.carry.outputs {
                 swap(&self.outputs[n], &old.outputs[o]);
@@ -703,7 +749,17 @@ impl Plan {
             let detail = cells.is_some_and(FxCells::detail);
             let input = if detail { peaks(&taps.pre) } else { [0.0; 2] };
             let mut insert = self.fx[fx].borrow_mut();
-            insert.process(&mut taps.pre);
+            let plan_fx = &self.layout.fx[fx];
+            let key = plan_fx.key.map(|key| self.feed_key(key, index, taps));
+            let mut listen = (plan_fx.keyable() && self.listen.running() == Some(fx))
+                .then(|| self.listen.key.borrow_mut());
+            insert.process(
+                &mut taps.pre,
+                key.as_deref().map(|key| &key.signal),
+                listen.as_deref_mut(),
+            );
+            drop(listen);
+            drop(key);
             let Some(cells) = cells else { continue };
             if !insert.bypass
                 && let Some(kernel) = &insert.fx
@@ -730,6 +786,25 @@ impl Plan {
         linked_gain(&mut taps.post, || state.fader.next_gain());
         pan_into(&mut state.pan, &taps.post, &mut taps.panned);
         self.tap(index, MeterTap::PostFader, taps.output(), analysing);
+    }
+
+    /// The side-chain key `key` of an instance on strip `index`, fed with
+    /// this block of its tap: the strip's own pre-insert tap (in `taps`),
+    /// or a tap of a strip of an earlier layer.
+    fn feed_key(&self, key: usize, index: usize, taps: &Taps) -> AtomicRefMut<'_, KeyFeed> {
+        let plan = &self.layout.keys[key];
+        let mut feed = self.keys[key].borrow_mut();
+        if plan.from == index {
+            feed.feed(taps.pre_insert.as_ref());
+        } else {
+            let from = self.strips[plan.from].taps.borrow();
+            feed.feed(match plan.tap {
+                DirectTap::PreInsert => from.pre_insert.as_ref(),
+                DirectTap::PreFader => Some(&from.pre),
+                DirectTap::PostFader => Some(&from.post),
+            });
+        }
+        feed
     }
 
     /// One rack on `signal`: the bypass of its plug-ins, then
@@ -791,6 +866,13 @@ impl Plan {
                 for (to, from) in bus.iter_mut().zip(scratch.iter()) {
                     sum_into(from, 1.0, to);
                 }
+            }
+        }
+        // Key listen plays in place of the solos and the idle source; the
+        // solo delays above keep running.
+        if self.listen.running().is_some() {
+            for (to, from) in bus.iter_mut().zip(self.listen.key.borrow().iter()) {
+                to.copy_from_slice(from);
             }
         }
         monitor.mono(bus);

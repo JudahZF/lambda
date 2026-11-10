@@ -411,6 +411,7 @@ impl FakeLink {
                 max_channels: MAX_STREAM_CHANNELS,
             }),
             meters: None,
+            key_lags: Vec::new(),
         }
     }
 }

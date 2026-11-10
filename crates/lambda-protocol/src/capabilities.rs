@@ -1,6 +1,6 @@
 //! Engine capabilities: what an engine runs and what it admits.
 
-use lambda_model::{BusProfile, DirectTap, FxKind, InsertCount, PacketTime, SampleRate};
+use lambda_model::{BusProfile, DirectTap, FxId, FxKind, InsertCount, PacketTime, SampleRate};
 use minicbor::{Decode, Encode};
 
 /// The kind of engine. CDDL `engine-kind`.
@@ -198,6 +198,23 @@ pub struct Capabilities {
     /// engine sends strip meters only, as the Qubit role does.
     #[n(12)]
     pub meters: Option<MeterSupport>,
+    /// Key 13: the side-chain keys that the engine uses late, because their
+    /// tap has more latency than the audio at their instance. Empty: every
+    /// key is aligned.
+    #[cbor(n(13), default, skip_if = "Vec::is_empty")]
+    pub key_lags: Vec<KeyLag>,
+}
+
+/// A side-chain key that arrives late at its instance. CDDL `key-lag`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct KeyLag {
+    /// Key 0: the keyed FX instance.
+    #[n(0)]
+    pub fx: FxId,
+    /// Key 1: how late the key is, in frames.
+    #[n(1)]
+    pub frames: u32,
 }
 
 /// Codec for a list of rates, each as `lambda_model::cbor::rate`.

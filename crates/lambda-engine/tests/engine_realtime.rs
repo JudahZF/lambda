@@ -10,7 +10,10 @@
 //!   there aborts the test binary. Each added channel runs with the FX
 //!   detail meters of its inserts, the output meters and an analyser tap
 //!   on, through every plan swap. Each added channel also changes to
-//!   stereo, so a width change swaps the plan too.
+//!   stereo, so a width change swaps the plan too. Its compressor keys
+//!   from another channel and its gate from its own pre-insert tap, with
+//!   key listen on the compressor: a plan swap that adds side-chain keys
+//!   and a later channel layer.
 //! - One block of latency (section 5): the simulated device waits for the
 //!   lead after each block, so no block is late. A unity-gain path (input 0
 //!   to the main bus to output 0) must then play every input block exactly
@@ -36,9 +39,10 @@ use lambda_engine::{EngineConfig, EngineControl, start};
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
     ChannelTemplate, ClockSource, CueParam, Dca, DcaId, DirectTap, Edit, FxId, FxInstance,
-    GroupRef, InputPatch, InsertCount, InsertSlot, IoChannel, MuteGroup, MuteGroupId, ObjectRef,
-    OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues, PreFaderPoint, Ramp,
-    SendParam, Show, ShowId, Solo, SourceSide, StereoMode, StripRef, Tap, TemplateFx, TemplateId,
+    GroupRef, InputPatch, InsertCount, InsertSlot, IoChannel, KeySource, MuteGroup, MuteGroupId,
+    ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues,
+    PreFaderPoint, Ramp, SendParam, Show, ShowId, Solo, SourceSide, StereoMode, StripRef, Tap,
+    TemplateFx, TemplateId,
 };
 use lambda_protocol::{
     EngineId, EngineMessage, Limit, MeterTap, Request, Response, SpectrumTap, StateMode, Subscribe,
@@ -364,8 +368,8 @@ impl Driver {
     }
 
     /// Asks for the strip meters of `added`, the detail meters of
-    /// `inserts`, the cue and output meters, and the spectrum of `channel`
-    /// before its fader.
+    /// `inserts`, the cue and output meters, the spectrum of `channel`
+    /// before its fader, and key listen on its compressor (the last insert).
     fn subscribe_views(&mut self, added: &[ChannelId], channel: ChannelId, inserts: &[FxId]) {
         let response = self.request(Request::Subscribe(Subscribe {
             meters: added.iter().map(|&id| StripRef::Channel(id)).collect(),
@@ -376,9 +380,35 @@ impl Driver {
                 StripRef::Channel(channel),
                 MeterTap::PreFader,
             )),
+            listen: inserts.last().copied(),
             ..Subscribe::default()
         }));
         assert!(matches!(response, Response::Subscribed(_)), "{response:?}");
+    }
+
+    /// Keys the template channel's compressor from the `fx` channel before
+    /// its fader and its gate from its own pre-insert tap: a plan swap
+    /// that adds keys, a later layer and a key delay.
+    fn key_inserts(&mut self, inserts: &[FxId]) {
+        let tap = |strip, tap| Some(KeySource { strip, tap });
+        let gate = inserts[1];
+        let compressor = inserts[3];
+        let own = self
+            .control
+            .show()
+            .fx_owner(gate)
+            .expect("the gate is placed");
+        self.accept(vec![
+            Edit::SetKey {
+                fx: compressor,
+                key: tap(StripRef::Channel(self.fixture.fx), DirectTap::PreFader),
+            },
+            Edit::SetKey {
+                fx: gate,
+                key: tap(own, DirectTap::PreInsert),
+            },
+        ]);
+        self.run_blocks(10);
     }
 
     /// Ticks until meter frames show `channel` with input signal, the
@@ -761,6 +791,7 @@ fn live_engine_takes_transactions_and_sets_during_audio_without_allocation_or_gl
     for (cycle, &id) in added.iter().enumerate() {
         let inserts = driver.add_template_channel(id);
         driver.subscribe_views(&added, id, &inserts);
+        driver.key_inserts(&inserts);
         driver.move_aux_path(id, &inserts, cycle % 2 == 1);
         driver.move_groups(cycle % 2 == 0);
         driver.wait_for_meter(id, inserts[0]);

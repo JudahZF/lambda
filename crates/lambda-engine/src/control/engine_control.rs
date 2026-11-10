@@ -46,6 +46,8 @@ struct Client {
     cue: bool,
     outputs: bool,
     spectrum: Option<SpectrumTap>,
+    /// The instance whose key the client listens to.
+    listen: Option<FxId>,
 }
 
 impl Client {
@@ -113,6 +115,8 @@ pub struct EngineControl {
     /// The different spectrum taps that clients ask for.
     spectrum_wanted: usize,
     analyser: Analyser,
+    /// The key listen of the first client in client order that asks.
+    listen: Option<FxId>,
 }
 
 impl EngineControl {
@@ -185,6 +189,7 @@ impl EngineControl {
             meter_outputs: false,
             spectrum_wanted: 0,
             analyser: Analyser::new(config.plan.rate),
+            listen: None,
         }
     }
 
@@ -264,6 +269,10 @@ impl EngineControl {
                 cue_and_outputs: true,
                 spectrum_taps: u8::try_from(SPECTRUM_TAPS).unwrap_or(u8::MAX),
             }),
+            key_lags: self
+                .plans
+                .back()
+                .map_or_else(Vec::new, |plan| plan.key_lags()),
         }
     }
 
@@ -468,6 +477,7 @@ impl EngineControl {
         entry.cue = subscribe.cue;
         entry.outputs = subscribe.outputs;
         entry.spectrum = subscribe.spectrum;
+        entry.listen = subscribe.listen;
         self.request_meters();
         let snapshot = match subscribe.state {
             StateMode::Off => None,
@@ -1048,8 +1058,8 @@ impl EngineControl {
     }
 
     /// Applies the meter subscriptions of every client: the FX detail
-    /// meters, the output meters and the analyser slots, in every plan
-    /// that the lead may run.
+    /// meters, the output meters, the analyser slots and key listen, in
+    /// every plan that the lead may run.
     fn request_meters(&mut self) {
         let ids = self.client_ids();
         let clients = || ids.iter().map(|id| &self.clients[id]);
@@ -1066,6 +1076,7 @@ impl EngineControl {
         }
         self.spectrum_wanted = wanted.len();
         self.analyser.assign(&wanted);
+        self.listen = clients().find_map(|client| client.listen);
         for plan in &self.plans {
             self.request_plan_meters(plan);
         }
@@ -1074,6 +1085,7 @@ impl EngineControl {
     /// Applies the meter subscriptions to one plan. No allocation.
     fn request_plan_meters(&self, plan: &Plan) {
         plan.meters().request(&self.meter_fx, self.meter_outputs);
+        plan.request_listen(self.listen);
         for slot in 0..SPECTRUM_TAPS {
             let source = self.analyser.tap(slot).and_then(|tap| plan.tap_source(tap));
             plan.request_tap(slot, source);
@@ -1337,7 +1349,9 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
             | Edit::SetCueSource(lambda_model::CueSource::Bus(bus)) => {
                 objects.push(ObjectRef::Bus(*bus));
             }
-            Edit::MoveFx { fx, .. } | Edit::RemoveFx(fx) => objects.push(ObjectRef::Fx(*fx)),
+            Edit::MoveFx { fx, .. } | Edit::RemoveFx(fx) | Edit::SetKey { fx, .. } => {
+                objects.push(ObjectRef::Fx(*fx));
+            }
             Edit::PatchOutput(patch) => match patch.source {
                 OutputSource::Bus(bus) => objects.push(ObjectRef::Bus(bus)),
                 OutputSource::Direct { channel, .. } => objects.push(ObjectRef::Channel(channel)),
