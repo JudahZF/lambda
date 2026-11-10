@@ -44,6 +44,19 @@
 //! `--qualify PLATFORM:BLOCK:FLOOR_US` (repeat) replaces the qualification
 //! table, and `--rate HZ` sets the show rate (96 kHz by default on Linux).
 //!
+//! `--rack-window US` measures a shorter rack window than the show has: it
+//! caps the window of each rack (`HostConfig::rack_window_cap`), and a
+//! worker that completes later than that after the publication is a rack
+//! miss, with the fallback and the replacement of a real miss. Use it to
+//! find the shortest clean window for the qualification table.
+//!
+//! `--show front-of-house` runs the front-of-house starter show instead: 8
+//! mono channels with the Standard template and their faders off, and 7
+//! buses (Main, 4 auxes, a reverb and a delay return). Main has a
+//! compressor on insert 1, and the rack goes on Main insert 2. The probe's
+//! path is channel 1, to its pre-fader direct output. No bus is patched to
+//! an output, so nothing that the channels hear comes back.
+//!
 //! # macOS
 //!
 //! The first argument is the UID of a loopback device with at least 63
@@ -79,8 +92,9 @@ use lambda_host::host::ClockStatus;
 use lambda_host::plugin_settings::{PluginSettings, QualifiedBlock, parse_cores, parse_row};
 use lambda_host::{Calibration, DataDir, Host, HostConfig, Paths};
 use lambda_model::{
-    Channel, ChannelId, ClockSource, DirectTap, FxId, FxInstance, FxKind, InputPatch, IoChannel,
-    OutputPatch, OutputSource, PluginPlatform, SampleRate, Show, ShowId, SourceSide, Width, cbor,
+    BusPreset, Channel, ChannelId, ClockSource, DirectTap, FxId, FxInstance, FxKind, InputPatch,
+    IoChannel, OutputPatch, OutputSource, PluginPlatform, SampleRate, Show, ShowId, SourceSide,
+    Starter, Width, cbor,
 };
 #[cfg(unix)]
 use lambda_model::{Edit, InsertSlot, StripRef};
@@ -183,20 +197,43 @@ impl Callback for Probe {
 }
 
 /// The best-path show at `rate` on the device `device` (a JACK server on
-/// Linux): the probe's engine input to its engine output.
-fn best_path_show(device: &str, rate: SampleRate) -> Show {
+/// Linux): the probe's engine input to its engine output. With
+/// `front_of_house`, the front-of-house starter show with a compressor on
+/// Main insert 1, and the path through channel 1.
+fn best_path_show(device: &str, rate: SampleRate, front_of_house: bool) -> Result<Show, String> {
     let mut show = Show::new(
         ShowId::generate(),
         "Best-path latency",
         rate,
         ClockSource::Local(device.to_owned()),
     );
-    let channel_id = ChannelId::generate();
-    let saturation = FxInstance::new(FxId::generate(), FxKind::ToneSaturation, Width::Mono);
-    let mut channel = Channel::new(channel_id, "Path", Width::Mono);
-    channel.inserts[0] = Some(saturation.id);
-    show.channels.push(channel);
-    show.fx.push(saturation);
+    let (channel_id, tap) = if front_of_house {
+        // No I/O counts: no channel input and no bus output is patched.
+        Starter::FrontOfHouse
+            .edits(0, 0)
+            .and_then(|edits| show.apply(&edits))
+            .map_err(|e| e.to_string())?;
+        let compressor = FxInstance::new(FxId::generate(), FxKind::Compressor, Width::Stereo);
+        let main = (show.buses.iter_mut())
+            .find(|bus| bus.preset == BusPreset::Main)
+            .ok_or("the starter show has no Main bus")?;
+        main.inserts[0] = Some(compressor.id);
+        show.fx.push(compressor);
+        let channel = show
+            .channels
+            .first()
+            .ok_or("the starter show has no channel")?;
+        // Its fader is off.
+        (channel.id, DirectTap::PreFader)
+    } else {
+        let channel_id = ChannelId::generate();
+        let saturation = FxInstance::new(FxId::generate(), FxKind::ToneSaturation, Width::Mono);
+        let mut channel = Channel::new(channel_id, "Path", Width::Mono);
+        channel.inserts[0] = Some(saturation.id);
+        show.channels.push(channel);
+        show.fx.push(saturation);
+        (channel_id, DirectTap::PostFader)
+    };
     let channel = |index: usize| IoChannel(u16::try_from(index).unwrap_or(0));
     show.patch.inputs.push(InputPatch {
         channel: channel_id,
@@ -206,11 +243,12 @@ fn best_path_show(device: &str, rate: SampleRate) -> Show {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Direct {
             channel: channel_id,
-            tap: DirectTap::PostFader,
+            tap,
         },
         output: channel(WIRING.from_engine),
     });
-    show
+    show.validate().map_err(|e| e.to_string())?;
+    Ok(show)
 }
 
 /// The options after the device and the run time.
@@ -226,6 +264,10 @@ struct Options {
     rate: SampleRate,
     /// The block size of a local device (macOS); JACK sets its own.
     block: Option<BlockFrames>,
+    /// The measurement cap on the rack window.
+    rack_window: Option<Duration>,
+    /// The front-of-house show, with the rack on Main.
+    front_of_house: bool,
 }
 
 fn options(args: &[String]) -> Result<Options, String> {
@@ -241,6 +283,8 @@ fn options(args: &[String]) -> Result<Options, String> {
             SampleRate::Hz48000
         },
         block: None,
+        rack_window: None,
+        front_of_house: false,
     };
     let mut args = args.iter();
     while let Some(flag) = args.next() {
@@ -273,6 +317,19 @@ fn options(args: &[String]) -> Result<Options, String> {
                         .ok_or("--block needs 1 to 1024 frames")?,
                 );
             }
+            "--rack-window" => {
+                options.rack_window = Some(Duration::from_micros(
+                    value
+                        .parse()
+                        .map_err(|_| "--rack-window needs microseconds")?,
+                ));
+            }
+            "--show" => {
+                if value != "front-of-house" {
+                    return Err("--show needs front-of-house".into());
+                }
+                options.front_of_house = true;
+            }
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -300,17 +357,24 @@ fn request(client: &ClientHandle, id: u32, request: Request) -> Result<Response,
 /// Adds the rack after the saturation, once the plug-in scan found the
 /// plug-in, and waits until it plays. Plug-ins run on Linux and macOS only.
 #[cfg(not(unix))]
-fn add_rack(_: &Host, _: &ClientHandle, _: &(PluginPlatform, String)) -> Result<(), String> {
+fn add_rack(
+    _: &Host,
+    _: &ClientHandle,
+    _: &(PluginPlatform, String),
+    _: bool,
+) -> Result<(), String> {
     Err("plug-in racks run on Linux and macOS only".into())
 }
 
 /// Adds the rack after the saturation, once the plug-in scan found the
-/// plug-in, and waits until it plays.
+/// plug-in, and waits until it plays. With `on_main`, the rack is a stereo
+/// rack on Main insert 2 instead.
 #[cfg(unix)]
 fn add_rack(
     host: &Host,
     client: &ClientHandle,
     (platform, name): &(PluginPlatform, String),
+    on_main: bool,
 ) -> Result<(), String> {
     let plugins = host.plugins().ok_or("the host runs no plug-ins")?;
     let started = Instant::now();
@@ -347,13 +411,18 @@ fn add_rack(
                 plugins.notes(0)
             )
         })?;
-    let channel = show.channels.first().ok_or("no channel")?.id;
+    let (strip, width) = if on_main {
+        let main = (show.buses.iter())
+            .find(|bus| bus.preset == BusPreset::Main)
+            .ok_or("no Main bus")?;
+        (StripRef::Bus(main.id), Width::Stereo)
+    } else {
+        let channel = show.channels.first().ok_or("no channel")?;
+        (StripRef::Channel(channel.id), Width::Mono)
+    };
     let edits = vec![Edit::CreateFx {
-        fx: FxInstance::plugin(FxId::generate(), Width::Mono, plugin.clone()),
-        slot: InsertSlot {
-            strip: StripRef::Channel(channel),
-            index: 1,
-        },
+        fx: FxInstance::plugin(FxId::generate(), width, plugin.clone()),
+        slot: InsertSlot { strip, index: 1 },
     }];
     let transaction = Transaction {
         base: subscribed.revision,
@@ -425,7 +494,8 @@ fn run() -> Result<(), String> {
     let [server, seconds, rest @ ..] = args.as_slice() else {
         return Err("usage: best_path <jack-server | device-uid> <seconds> \
                     [--rack native|windows:NAME] [--plugin-cores LIST] [--vst3-folder DIR] \
-                    [--qualify PLATFORM:BLOCK:FLOOR_US] [--rate HZ] [--block N]"
+                    [--qualify PLATFORM:BLOCK:FLOOR_US] [--rate HZ] [--block N] \
+                    [--rack-window US] [--show front-of-house]"
             .into());
     };
     let options = options(rest)?;
@@ -462,8 +532,9 @@ fn run() -> Result<(), String> {
         settings.block = block;
         settings.save(&paths).map_err(|e| e.to_string())?;
     }
+    let show = best_path_show(server, options.rate, options.front_of_house)?;
     ShowStore::open(paths.shows())
-        .and_then(|store| store.write_running(&cbor::encode(&best_path_show(server, options.rate))))
+        .and_then(|store| store.write_running(&cbor::encode(&show)))
         .map_err(|e| e.to_string())?;
     let host = Host::start(HostConfig {
         data: DataDir::At(data.clone()),
@@ -476,6 +547,7 @@ fn run() -> Result<(), String> {
         #[cfg(not(unix))]
         plugins: None,
         vst3_folders: (!options.folders.is_empty()).then(|| options.folders.clone()),
+        rack_window_cap: options.rack_window,
     })
     .map_err(|e| e.to_string())?;
 
@@ -498,7 +570,7 @@ fn run() -> Result<(), String> {
         token: None,
     }))?;
     if let Some(rack) = &options.rack {
-        add_rack(&host, &client, rack)?;
+        add_rack(&host, &client, rack, options.front_of_house)?;
     }
     let status = host.status();
     if let Some(reasons) = &status.unadmitted {
@@ -610,7 +682,7 @@ fn run() -> Result<(), String> {
             ",\"rack\":{{\"plugin\":\"{name}\",\"platform\":\"{platform:?}\",\
              \"state\":\"{:?}\",\"latency_frames\":{},\"misses\":{},\"faults\":{},\
              \"fallbacks\":{},\"replacements\":{},\"start_misses\":{},\"start_faults\":{},\
-             \"start_replacements\":{}}}",
+             \"start_replacements\":{},\"window_cap_us\":{}}}",
             rack.state,
             rack.latency,
             rack.misses - start.misses,
@@ -620,6 +692,9 @@ fn run() -> Result<(), String> {
             start.misses,
             start.faults,
             start.replacements,
+            options
+                .rack_window
+                .map_or_else(|| "null".to_owned(), |cap| cap.as_micros().to_string()),
         ),
         _ => String::new(),
     };

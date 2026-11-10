@@ -111,19 +111,25 @@ const TABLE: &[(QualifiedPlatform, u16, u64)] = &[
     (QualifiedPlatform::Mixed, 128, 367),
 ];
 
-/// macOS: smoke runs on 10 November 2026 on a `MacBook` Pro (M4 Pro,
-/// macOS 27.2), `best_path` with Lambda Test FX in a native rack, 48 kHz on
-/// the loopback device `BlackHole 64ch`, 60 s at each block size. No miss,
-/// fault, deadline miss or underrun; every impulse at the declared latency.
-/// The windows of those runs were 662 µs at 32 frames, 1324 µs at 64 and
-/// 2648 µs at 128, almost a whole block. Shorter windows are not measured,
-/// so each floor is that window, rounded down to 10 µs. macOS runs no
-/// Windows plug-ins, so it has no Windows or mixed rows.
+/// macOS: 60 s step-down runs on 10 November 2026 on one `MacBook` Pro
+/// (M4 Pro, macOS 27.2, mostly on battery), with one plug-in, Lambda Test FX, in a
+/// native rack: `best_path --rack-window`, 48 kHz on the loopback device
+/// `BlackHole 64ch`, while the user's own Lambda app ran. The cap counts a
+/// completion later than the capped window after the publication as a
+/// miss. At 32, 64, 128 and 256 frames, every window from 150 µs to a whole
+/// block ran with no rack miss, fault or replacement. 100 µs missed at 32,
+/// 128 and 256 frames, and at 64 frames once at a worker's start; 75 and
+/// 50 µs missed at every block size. Each floor is twice the shortest clean
+/// window: 300 µs. One more 60 s run at 300 µs was clean at 32, 64 (the
+/// front-of-house show, the rack on Main) and 128 frames, but had one miss
+/// at 256 frames, so 256 is not qualified. These are smoke values, not
+/// soaks. macOS runs no Windows plug-ins, so it has no Windows or mixed
+/// rows.
 #[cfg(target_os = "macos")]
 const TABLE: &[(QualifiedPlatform, u16, u64)] = &[
-    (QualifiedPlatform::Native, 32, 660),
-    (QualifiedPlatform::Native, 64, 1320),
-    (QualifiedPlatform::Native, 128, 2640),
+    (QualifiedPlatform::Native, 32, 300),
+    (QualifiedPlatform::Native, 64, 300),
+    (QualifiedPlatform::Native, 128, 300),
 ];
 
 /// Other systems run no plug-ins.
@@ -134,7 +140,8 @@ const TABLE: &[(QualifiedPlatform, u16, u64)] = &[];
 #[cfg(target_os = "linux")]
 const TABLE_SOURCE: &str = "P1 smoke values, 96 kHz, until the 8-hour soaks";
 #[cfg(not(target_os = "linux"))]
-const TABLE_SOURCE: &str = "macOS smoke values, 48 kHz, 10 November 2026";
+const TABLE_SOURCE: &str = "macOS smoke values: 60 s step-down runs of Lambda Test FX on one M4 Pro \
+     mostly on battery, BlackHole 64ch at 48 kHz, another Lambda app running, 10 November 2026";
 
 /// The default qualification table ([`TABLE`]).
 pub fn default_table() -> Vec<QualifiedBlock> {
@@ -472,8 +479,8 @@ mod tests {
     }
 
     /// Spec (macOS defaults, measured on 10 November 2026): native racks at
-    /// 32, 64 and 128 frames with the measured windows as floors, nothing
-    /// else. Racks need no plug-in cores.
+    /// 32, 64 and 128 frames with a 300 µs floor (twice the shortest clean
+    /// window), nothing else. Racks need no plug-in cores.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_default_macos_table_qualifies_only_the_measured_native_blocks() {
@@ -486,9 +493,9 @@ mod tests {
             [
                 None,
                 None,
-                Some(us(660)),
-                Some(us(1320)),
-                Some(us(2640)),
+                Some(us(300)),
+                Some(us(300)),
+                Some(us(300)),
                 None
             ]
         );

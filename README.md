@@ -617,16 +617,48 @@ flake for aarch64-darwin; the linker's ad-hoc signature was enough):
   | 64 | 160 frames | 160 frames | 0, 0 | 0 | 0 | 1 |
   | 128 | 288 frames | 288 frames | 0, 0 | 0 | 0 | 0 |
 
-  The rack window was almost a whole block (662, 1324 and 2648 µs); the
-  macOS qualification table comes from these runs. Each run measured its
-  own cost table first.
+  The rack window of these runs was almost a whole block (662, 1324 and
+  2648 µs). Each run measured its own cost table first.
+- Rack windows shorter than a block, with `best_path --rack-window US`:
+  the cap counts a completion later than US after the publication as a
+  miss, with the fallback and the replacement of a real miss. 60 s per
+  step, the same show and device, while Judah's own Lambda app ran. The
+  Mac was on battery from 11:51 at the latest (the power log); the
+  32-frame steps before that may have been on AC power. "Clean" is no rack miss, fault or replacement, also at the start;
+  every run had 0 deadline misses and 0 underruns.
 
-Not checked for racks on macOS: ZamComp in a rack (it scans), windows
-shorter than a block, runs longer than 60 s, a show with heavy DSP before
-the rack, a real audio interface, the desktop app with racks, whether the
-xrun at 32 and 64 frames comes from the probe stream that `best_path`
-opens on the same device, and whether a workgroup can span a worker
-process (Superposition has no workgroup code).
+  | Block | Clean windows | Not clean (misses in 60 s) |
+  | --- | --- | --- |
+  | 32 | whole block, 400, 333, 300, 200, 167, 150 µs | 100 µs (1), 75 µs (3), 50 µs (2, and 1 at start) |
+  | 64 | whole block, 667, 400, 333, 300, 200, 150, 100 µs | 75 µs (3), 50 µs (3 at start); a 20 s run at 100 µs missed once at start |
+  | 128 | whole block, 1333, 667, 400, 300, 200, 150 µs | 100 µs (1), 75 µs (3), 50 µs (3 at start) |
+  | 256 | whole block, 2667, 1333, 400, 300, 200, 150 µs | 100 µs (3), 75 µs (3), 50 µs (3 at start) |
+
+  The macOS qualification table sets each floor to twice the shortest
+  clean window: 300 µs at 32, 64 and 128 frames. One more 60 s run at
+  300 µs was clean at 32 and 128 frames; at 256 frames it had one miss, so
+  256 is not qualified. The lid of the Mac closed twice during the sweep:
+  the Mac slept during the 50 µs runs at 32 and 128 frames (and in the
+  last second of the 75 µs run at 32 frames). The 50 µs run at 32 frames
+  had 12 xruns. The other 75 and 50 µs runs show the same misses without
+  a sleep.
+- The case of the error report: the front-of-house starter show (8
+  channels, 7 buses) with a compressor on Main insert 1 and Lambda Test FX
+  on Main insert 2 at 64 frames (`best_path --show front-of-house`). The
+  old floor (1320 µs) refused it; admission gave that rack a 650 µs window
+  in one run. With the new table it is admitted, and with a 300 µs cap it
+  ran 60 s with 0 rack misses, faults and replacements, 0 deadline misses,
+  0 underruns and 1 xrun. One earlier try of this run was refused by the
+  DSP budget (1.085 ms needed, 0.933 ms available): each run measures its
+  own cost table, and that one measured higher costs.
+
+Not checked for racks on macOS: ZamComp in a rack (it scans), runs longer
+than 60 s, other plug-ins, other machines, runs on AC power for every block size, runs under
+CPU load from another process, a real audio interface, the desktop app
+with racks, block sizes 12 and 24, whether the xrun at the start of most
+runs comes from the probe stream that `best_path` opens on the same
+device, and whether a workgroup can span a worker process (Superposition
+has no workgroup code).
 
 Known problem (seen on macOS, not checked on Linux, where the worker code
 is the same): plug-in values that a new worker gets before its first

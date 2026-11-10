@@ -158,6 +158,9 @@ pub struct HostConfig {
     /// system's standard folders. Tests and measurement runs set it, so
     /// that a scan sees only their plug-ins.
     pub vst3_folders: Option<Vec<std::path::PathBuf>>,
+    /// Measurement only: the cap on each rack's window
+    /// (`plugins::SupervisorConfig::window_cap`). `None` in a product.
+    pub rack_window_cap: Option<Duration>,
 }
 
 /// Where the cost model of the running engine comes from.
@@ -361,10 +364,11 @@ impl Host {
             calibration,
             plugins,
             vst3_folders,
+            rack_window_cap,
         } = config;
         let paths = Paths::open(&data)?;
         let settings = Settings::load(&paths)?;
-        let plugins = PluginSide::start(plugins, vst3_folders, &paths)?;
+        let plugins = PluginSide::start(plugins, vst3_folders, rack_window_cap, &paths)?;
         let store = ShowStore::open(paths.shows())?;
         let show = store.load_running()?.unwrap_or_else(new_show);
         let tunnel = Arc::new(Mutex::new(None));
@@ -2005,6 +2009,7 @@ mod tests {
             plugins: PluginSide::start(
                 None,
                 None,
+                None,
                 &Paths::open(&DataDir::At(root.to_owned())).unwrap(),
             )
             .unwrap(),
@@ -3111,6 +3116,7 @@ mod tests {
         assert_eq!(stored(), before, "a refused change saves nothing");
 
         control.context.plugins = PluginSide::start(
+            None,
             None,
             None,
             &Paths::open(&DataDir::At(root.clone())).unwrap(),
