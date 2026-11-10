@@ -106,7 +106,7 @@ fn start() -> Rig {
 
     let plugin = find(&handle.catalog(), "Lambda Test FX", PluginPlatform::Native);
     let params = handle
-        .params(&plugin)
+        .params(FxId::generate(), &plugin)
         .expect("the scan lists its parameters");
     let params = ["Gain", "Crash", "Hang"].map(|name| {
         (params.iter())
@@ -139,6 +139,7 @@ fn start() -> Rig {
         Some(RackConfig {
             host: Box::new(host.handle()),
             rules,
+            editors: false,
         }),
     )
     .expect("the rack show is admitted");

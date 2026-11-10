@@ -21,9 +21,15 @@
 //! - **Replacement**: on the lane's second bank, after a miss or a fault.
 //! - **Values and states**: `set_value`, `set_state` and `save_state` reach
 //!   the worker through its control pipes, on the supervisor thread.
+//! - **Live state**: the live parameter list and display texts, window
+//!   edits and the editor windows ([`live`], and "Live state" and "Editors"
+//!   in [`supervisor`]). On Linux the workers get a private Xvfb display,
+//!   so a window can open, but nobody sees it: the host reports no editor
+//!   capability there until the window stream exists.
 
 mod catalog;
 mod lane;
+mod live;
 mod state;
 mod supervisor;
 
@@ -34,9 +40,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use lambda_engine::plan::Planar;
-use lambda_engine::rack::{Publish, RackHost, RackLane, RackSpec, Read};
+use lambda_engine::rack::{PluginNews, Publish, RackHost, RackLane, RackSpec, Read};
 use lambda_model::{FxId, PluginParamId, PluginRef};
-use lambda_protocol::PluginParam;
+use lambda_protocol::{EditorState, ParamText, PluginLive, PluginParam};
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
 
 pub use crate::plugin_settings::PluginSettings;
@@ -201,9 +207,10 @@ impl RackHost for Plugins {
             .collect()
     }
 
-    fn params(&mut self, plugin: &PluginRef) -> Option<Vec<PluginParam>> {
+    fn params(&mut self, fx: FxId, plugin: &PluginRef) -> Option<Vec<PluginParam>> {
         let shared = lock(&self.shared);
-        catalog::find(&shared.entries, plugin).map(|entry| entry.params.clone())
+        (shared.live.get(&fx).and_then(|view| view.params.clone()))
+            .or_else(|| catalog::find(&shared.entries, plugin).map(|entry| entry.params.clone()))
     }
 
     fn open(&mut self, rack: &RackSpec) -> Box<dyn RackLane> {
@@ -230,6 +237,41 @@ impl RackHost for Plugins {
         let (reply, answer) = mpsc::sync_channel(1);
         self.commands.send(Command::Save(fx, reply)).ok()?;
         answer.recv_timeout(SAVE_TIMEOUT).ok().flatten()
+    }
+
+    fn editor(&mut self, fx: FxId, open: bool) -> bool {
+        let has_editor =
+            (lock(&self.shared).live.get(&fx)).is_some_and(|view| view.editor != EditorState::None);
+        has_editor && self.commands.send(Command::Editor(fx, open)).is_ok()
+    }
+
+    fn live(&mut self, fx: FxId, since: u64) -> Option<(PluginLive, u64)> {
+        let shared = lock(&self.shared);
+        let view = shared.live.get(&fx)?;
+        let texts = (view.texts.iter())
+            .filter(|(_, (_, _, mark))| *mark > since)
+            .map(|(id, (value, text, _))| ParamText {
+                id: *id,
+                value: *value,
+                text: text.clone(),
+            })
+            .collect();
+        let live = PluginLive {
+            editor: view.editor.clone(),
+            texts,
+            params: view.params.is_some(),
+        };
+        Some((live, shared.mark))
+    }
+
+    fn take_news(&mut self) -> PluginNews {
+        let mut shared = lock(&self.shared);
+        PluginNews {
+            values: (std::mem::take(&mut shared.edits).into_iter())
+                .map(|((fx, param), value)| (fx, param, value))
+                .collect(),
+            states: std::mem::take(&mut shared.states),
+        }
     }
 }
 

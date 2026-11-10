@@ -38,7 +38,10 @@ pub use host::{
     RedundancyReport, RedundancyState,
 };
 pub use message::{ClientMessage, EngineMessage};
-pub use plugin::{PluginParam, PluginRequest, RackFault, RackReport, RackState};
+pub use plugin::{
+    EditorState, ParamText, PluginLive, PluginParam, PluginRequest, RackFault, RackReport,
+    RackState,
+};
 pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
 pub use request::{
     Chunk, HostChange, HostEffect, HostRequest, MAX_CHUNK, MAX_SHOW_BYTES, PeerRequest, PeerStatus,

@@ -186,6 +186,7 @@ fn curve_views_draw_every_kind_of_their_families() {
                                 value: if id % 2 == 0 { f32::NAN } else { -1e9 },
                             })
                             .collect(),
+                        plugin: None,
                     }],
                     spectrum: Some(Spectrum {
                         tap: SpectrumTap::Strip(strip, MeterTap::PreFader),
@@ -308,6 +309,7 @@ fn a_compressor_threshold_drags_and_the_detector_dot_follows_the_meter() {
                     id: 1,
                     value: level,
                 }],
+                plugin: None,
             }],
             ..MeterFrame::default()
         });
@@ -354,6 +356,7 @@ fn the_limiter_opens_the_dynamics_view_with_its_curve() {
             input: vec![-6.0],
             output: vec![-6.0],
             values: vec![FxMeter { id: 1, value: -6.0 }],
+            plugin: None,
         }],
         ..MeterFrame::default()
     });
