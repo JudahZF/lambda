@@ -2,8 +2,8 @@
 
 Status: implemented 6 November 2026; mix mode (§4.1), the verbs (§3.1),
 names, the layer drag and the effect views (§5.1) 9 November 2026; the
-Meters screen, the clip latch and the cue and output meters (§5a) 10
-November 2026. It
+Meters screen, the clip latch and the cue and output meters (§5a), DCA and
+mute groups (§4.2) and the cue monitor controls (§4) 10 November 2026. It
 replaces the Quanta Bench style (one monospace face, hairline columns,
 inverted selection). The style is
 Superposition's (`../superposition/docs/ui-design.md`), after T3 Code's
@@ -65,8 +65,8 @@ buttons and tabs 26 px, toggles, pickers and rows 22 px, chips 18 px.
 
 Top bar, left to right: `λ Lambda`, the show name with its channel and bus
 counts, the screen tabs, the verbs Copy, Paste and Reset with the armed
-verb and the clipboard in words (§3.1), and while a mix is active, the mix
-state (§4.1).
+verb and the clipboard in words (§3.1), and while a mix or a group mix is
+active, the mix state (§4.1, §4.2).
 At the right: the engine readouts in mono (DSP,
 misses, underruns, a waiting transaction, rate, block, latency, workers),
 then the engine pill (`PC · Online`, `Connecting`, `Offline`). Readouts
@@ -88,8 +88,9 @@ tile in the mixer's layer: the strip colour as a top bar and a faint wash,
 the number in mono, the name, the post-fader level (in its place, `Clip`
 beside a fault dot while the strip's clip latch is set; a click on it
 clears it, §5a), and flags: `M` (warn)
-when muted, `PFL` or `AFL` (info) when soloed, a fault dot when a rejection
-names it. A tile 96 px wide or more has a `Mix` chip at the right of its
+when muted, `Muted · Band` (warn, a tile 96 px wide or more) when a DCA or
+mute group mutes it, `PFL` or `AFL` (info) when soloed, a fault dot when a
+rejection names it. A tile 96 px wide or more has a `Mix` chip at the right of its
 name, which makes the strip the active mix (§4.1). The tiles line up with
 the mixer columns; empty columns are dashed. The main section's tiles and
 the cue tile stay at the right. A click selects the strip; a double-click
@@ -188,9 +189,13 @@ The layer's columns share the width between the rail and the main section,
 so a layer never scrolls. Columns past a layer's strips are empty and
 dashed. The main buses and the cue column stay at the right, after a
 divider; a layer may also hold a main bus. Over them, "+ Add bus" is always
-there. The cue column has the solo state, "When no solo" and the idle
-source, Clear solo, "Clear clips" (it clears every clip latch, §5a), then
-the cue level. When the engine sends the cue meter, the level has the cue
+there, and under it "+ DCA" and "+ Mute group", which add one group each
+with the next free name (`DCA 1`, `Mute 1`). The cue column has the solo
+state, "When no solo" and the idle source, Clear solo (one `ClearSolo`
+request), "One solo" (the exclusive solo mode: a new solo clears the
+others; off, solos add up), Dim and Mono, "Monitor…" (a popover with the
+dim level, −40 to 0 dB, and the PFL trim, −24 to 0 dB), "Clear clips" (it
+clears every clip latch, §5a), then the cue level. When the engine sends the cue meter, the level has the cue
 bus meter beside it (left and right, after the cue level), with its clip
 latch over it.
 
@@ -215,6 +220,10 @@ parameter (`mix_percent` in the catalogue). With an effect, the one transaction 
 the bus, named after the effect (`Reverb`, then `Reverb 2`), the effect in
 its first insert at 100 % mix, and the send to each main bus. Then the new
 bus is the active mix, so the next move raises a send to it.
+
+A strip that a DCA or mute group mutes says so on the line over its
+fader: `Muted · Band` beside a warn dot, with every such group's name. Its
+own Mute stays as it is: the two are apart.
 
 A column is a card, 112 px in the main section. Top to bottom: the colour
 rail; the input chip (`In 3`, or `No input` in warn; a click opens the
@@ -293,6 +302,36 @@ A narrow column (under 96 px) keeps On and Pre, on a row each, and leaves
 out Remove and the `send` word; remove a send there on the strip page or on
 the bus page. A tile under 96 px leaves out its `Mix` chip; the column's
 Mix stays.
+
+### 4.2 DCA and mute groups
+
+A DCA group and a mute group are columns of their own kind. They can sit
+on any layer column (the column picker lists them under Groups, with Add
+DCA and Add mute group, which add the group on that column in one
+transaction), and the automatic layers show them after the buses when the
+show has any, without an Add column. Their numbers are `D1` on for DCAs
+and `MG1` on for mute groups.
+
+- A DCA column: the colour rail, the name, `DCA` and the member count,
+  Mute, Mix, Settings…, and the fader with `fader` and the level. It has no
+  meter.
+- A mute group column: the warn rail, the name, `Mute group` and the
+  member count, one large On switch, Mix and Settings….
+- Settings… opens the group's settings: Rename, the colour (a DCA), and
+  Remove, then Confirm remove. The members stay.
+- The name tile of a group has its number, name and colour, a `Mix` chip,
+  and on the lower line the DCA level and `M` while muted, or `Mute group`
+  and `On`. A double-click opens its settings.
+
+Mix on a group makes it the active group mix (`View::group_mix`, UI state;
+it ends a bus or channel mix, and the other way round). The top bar shows
+`Mix · Drums` in the group's colour, then "End mix"; Esc ends it too.
+While it is active, every strip column shows one switch in place of its
+pan and fader: `Member`, lit while the strip is in the group. A click adds
+the strip or removes it, one `SetMember` edit each. There is no fader.
+
+The Scenes screen's scope grid has a Groups column. The groups belong to
+no strip, so only its "Every strip" row has a mark there.
 
 ## 5. Strip page
 
