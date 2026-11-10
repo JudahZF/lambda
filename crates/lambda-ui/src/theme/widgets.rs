@@ -1054,8 +1054,10 @@ fn segment_count(length: f32) -> usize {
 const HOT_DB: f32 = -3.0;
 
 /// A vertical segmented meter in `rect`: one column per peak, fine
-/// segments, the held peak lit, the top segments in the fault colour.
-/// `online` false draws lit segments faint.
+/// segments, the held peak lit, the top segments in the fault colour. The
+/// top segment is the peak lamp: warn while the held peak is within 3 dB
+/// of full scale ([`Peak::lamp`]). `online` false draws lit segments
+/// faint.
 pub fn vertical_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: bool) {
     let columns = peaks.len().max(1);
     #[allow(clippy::cast_precision_loss, reason = "one or two columns")]
@@ -1078,20 +1080,26 @@ pub fn vertical_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: boo
             let lit = level > base_fraction
                 || (held > base_fraction && held <= top_fraction && held > 0.0);
             let hot = top_fraction > fraction(HOT_DB);
+            let token = if online && index + 1 == count && peak.lamp(now) {
+                Token::Warn
+            } else {
+                segment_token(lit, hot, online)
+            };
             painter.rect_filled(
                 Rect::from_min_max(
                     Pos2::new(left, bottom - SEGMENT),
                     Pos2::new(left + column_width, bottom),
                 ),
                 0.0,
-                segment_token(lit, hot, online).color(),
+                token.color(),
             );
         }
     }
 }
 
 /// A horizontal segmented meter in `rect`, one row per peak, filling to
-/// the right.
+/// the right. The last segment is the peak lamp, as in
+/// [`vertical_meter`].
 pub fn horizontal_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: bool) {
     let rows = peaks.len().max(1);
     #[allow(clippy::cast_precision_loss, reason = "one or two rows")]
@@ -1111,15 +1119,32 @@ pub fn horizontal_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: b
                 (index + 1) as f32 / count as f32,
             );
             let hot = top_fraction > fraction(HOT_DB);
+            let token = if online && index + 1 == count && peak.lamp(now) {
+                Token::Warn
+            } else {
+                segment_token(level > base_fraction, hot, online)
+            };
             painter.rect_filled(
                 Rect::from_min_max(
                     Pos2::new(left, top),
                     Pos2::new(left + SEGMENT, top + row_height),
                 ),
                 0.0,
-                segment_token(level > base_fraction, hot, online).color(),
+                token.color(),
             );
         }
+    }
+}
+
+/// A vertical gain-reduction bar in `rect`: a track that fills down from
+/// the top, 0 to 24 dB, in the warn colour.
+pub fn reduction_bar(ui: &Ui, rect: Rect, db: f32) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, Token::SegmentOff.color());
+    let lit = (db / 24.0).clamp(0.0, 1.0);
+    if lit > 0.0 {
+        let fill = Rect::from_min_size(rect.min, Vec2::new(rect.width(), rect.height() * lit));
+        painter.rect_filled(fill, 0.0, Token::Warn.color());
     }
 }
 

@@ -3,11 +3,13 @@
 //! [`Session::pump`] runs once per UI frame. It sends the hello when the
 //! link opens, feeds every waiting engine message to the [`Mirror`],
 //! subscribes again when the mirror asks, and keeps the meter subscription
-//! equal to the strips of the show. It also subscribes to the MIDI
-//! messages that the engine's inputs receive, for MIDI learn, and to the
-//! detail meters and spectrum that an open effect view asks for
-//! ([`Mirror::watch`]), as far as the engine's `Capabilities::meters`
-//! offers them. Each subscription replaces the last one. Screens read
+//! equal to every strip of the show, on every screen: the clip latches see
+//! them all, and the engine meters every strip anyway. It also subscribes
+//! to the MIDI messages that the engine's inputs receive, for MIDI learn,
+//! to the cue and output meters, and to the detail meters and spectrum
+//! that an open effect view asks for ([`Mirror::watch`]), as far as the
+//! engine's `Capabilities::meters` offers them. Each subscription replaces
+//! the last one. Screens read
 //! [`Session::mirror`] and send requests with [`Session::request`] and
 //! [`Session::transact`].
 
@@ -40,6 +42,7 @@ pub struct Session {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Metered {
     strips: Vec<StripRef>,
+    cue_and_outputs: bool,
     fx: Option<FxId>,
     spectrum: Option<SpectrumTap>,
 }
@@ -160,8 +163,9 @@ impl Session {
         }))
     }
 
-    /// The meters to subscribe to: every strip of the show, sorted, and
-    /// what the open effect view asks for that the engine sends.
+    /// The meters to subscribe to: every strip of the show, sorted, the
+    /// cue and output meters, and what the open effect view asks for, as
+    /// far as the engine sends them.
     fn wanted(&self) -> Metered {
         let mut strips: Vec<StripRef> = self
             .mirror
@@ -176,6 +180,7 @@ impl Session {
         let watch = self.watch.as_ref();
         Metered {
             strips,
+            cue_and_outputs: support.is_some_and(|support| support.cue_and_outputs),
             fx: watch
                 .filter(|_| support.is_some_and(|support| support.fx))
                 .map(|watch| watch.fx),
@@ -194,8 +199,9 @@ impl Session {
             // The host limits the rate, so learn can listen all the time.
             midi: true,
             fx: metered.fx.into_iter().collect(),
+            cue: metered.cue_and_outputs,
+            outputs: metered.cue_and_outputs,
             spectrum: metered.spectrum,
-            ..Subscribe::default()
         };
         if self.request(Request::Subscribe(subscribe)).is_ok() {
             self.metered = Some(metered);

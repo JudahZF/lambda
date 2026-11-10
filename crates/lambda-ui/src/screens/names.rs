@@ -4,7 +4,8 @@
 //! main section's tiles stay at the right. At the left, under the layer
 //! rail, a cell names the layer and steps through the layers, so the
 //! operator can change layer from every screen. A tile shows the strip's
-//! number, name and colour, its post-fader level, and a flag when it is
+//! number, name and colour, its post-fader level (or `Clip` while its
+//! clip latch is set; a click on it clears it), and a flag when it is
 //! muted, soloed or named by a rejection. A click selects the strip; a
 //! double-click opens it on the strip page.
 //!
@@ -23,7 +24,9 @@ use lambda_model::{Show, Solo, StripRef, Tap};
 
 use crate::app::{Cx, Overlay, Screen, Target};
 use crate::edits::move_column;
+use crate::meters::MeterId;
 use crate::scale::fader_label;
+use crate::screens::meters;
 use crate::screens::mixer::{self, Slot, solo_of};
 use crate::screens::strip::{
     MixRole, NARROW, STRIP_WIDTH, find_send, peaks, rail_colour, rejected, verb_target,
@@ -381,13 +384,7 @@ fn tile_at(
     }
     let left = rect.left() + space::S8;
     match MixRole::of(show, cx.view.mix, strip) {
-        MixRole::Own => {
-            let [_, _, post] = peaks(cx, strip, view.width);
-            let meter = Rect::from_min_max(Pos2::new(left, y - 2.0), Pos2::new(right, y + 2.0));
-            if meter.width() > space::S8 {
-                horizontal_meter(ui, meter, &post, cx.now, cx.online);
-            }
-        }
+        MixRole::Own => level(ui, cx, strip, view.width, id, left..=right, y),
         MixRole::Send { from, to } => send_state(ui, show, from, to, id, left, right, y),
         MixRole::Out => {}
     }
@@ -404,6 +401,36 @@ fn tile_at(
     if response.double_clicked() {
         cx.view.select(strip);
         cx.view.screen = Screen::Strip;
+    }
+}
+
+/// The post-fader level of `strip` on a tile's lower line, across `span`:
+/// a meter, or `Clip` while the strip's clip latch is set.
+fn level(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    strip: StripRef,
+    width: lambda_model::Width,
+    id: Id,
+    span: std::ops::RangeInclusive<f32>,
+    y: f32,
+) {
+    let (left, right) = (*span.start(), *span.end());
+    let at = Pos2::new(left, y);
+    if meters::clip_latch(
+        ui,
+        cx,
+        MeterId::Strip(strip),
+        id.with("clip"),
+        at,
+        Align2::LEFT_CENTER,
+    ) {
+        return;
+    }
+    let [_, _, post] = peaks(cx, strip, width);
+    let meter = Rect::from_min_max(Pos2::new(left, y - 2.0), Pos2::new(right, y + 2.0));
+    if meter.width() > space::S8 {
+        horizontal_meter(ui, meter, &post, cx.now, cx.online);
     }
 }
 

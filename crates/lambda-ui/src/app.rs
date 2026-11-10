@@ -44,6 +44,8 @@ pub enum Screen {
     Mixer,
     /// One strip in full: base parameters, sends, inserts and FX.
     Strip,
+    /// Every meter at once: channels, buses, outputs and the cue bus.
+    Meters,
     /// Backend inputs to channel sources; buses, cue and channel direct
     /// outputs to outputs; AES67 streams.
     Patch,
@@ -60,9 +62,10 @@ pub enum Screen {
 
 impl Screen {
     /// Every screen, in tab order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Mixer,
         Self::Strip,
+        Self::Meters,
         Self::Patch,
         Self::Scenes,
         Self::Setup,
@@ -75,6 +78,7 @@ impl Screen {
         match self {
             Self::Mixer => "Mixer",
             Self::Strip => "Strip",
+            Self::Meters => "Meters",
             Self::Patch => "Patch",
             Self::Scenes => "Scenes",
             Self::Setup => "Setup",
@@ -202,6 +206,8 @@ pub struct View {
     pub setup: SetupView,
     /// The state of the Patch screen.
     pub patch: crate::screens::patch::PatchView,
+    /// The state of the Meters screen and the clip latches.
+    pub meters: crate::screens::meters::MetersView,
     /// The state of the Network screen.
     pub network: NetworkView,
     /// The state of the Connect screen.
@@ -524,6 +530,7 @@ impl Default for View {
             scenes: ScenesView::default(),
             setup: SetupView::default(),
             patch: crate::screens::patch::PatchView::default(),
+            meters: crate::screens::meters::MetersView::default(),
             network: NetworkView::default(),
             connect: ConnectView::default(),
             direct_tap: None,
@@ -796,6 +803,7 @@ impl LambdaApp {
     /// with the notices of the engine's host report, then the notices and
     /// pairing request of `host`. Returns what the operator asked of the
     /// host: an answer to the pairing request or the action of a notice.
+    #[allow(clippy::too_many_lines, reason = "one frame, in order")]
     pub fn frame_with_host(&mut self, ui: &mut Ui, host: &HostState) -> Option<HostAction> {
         let now = ui.input(|input| input.time);
         self.session.pump(now);
@@ -871,6 +879,7 @@ impl LambdaApp {
             .show_inside(ui, |ui| match cx.view.screen {
                 Screen::Mixer => screens::mixer::show(ui, &mut cx),
                 Screen::Strip => screens::editor::show(ui, &mut cx),
+                Screen::Meters => screens::meters::show(ui, &mut cx),
                 Screen::Patch => screens::patch::show(ui, &mut cx),
                 Screen::Scenes => screens::scenes::show(ui, &mut cx),
                 Screen::Setup => screens::setup::show(ui, &mut cx),

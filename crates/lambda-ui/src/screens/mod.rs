@@ -7,6 +7,7 @@
 pub mod connect;
 pub mod editor;
 pub mod fx;
+pub mod meters;
 pub mod mixer;
 pub mod names;
 pub mod network;
