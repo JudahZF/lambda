@@ -225,8 +225,9 @@ at unity: there is no pan law.
 ## Reset and warm-up
 
 A new generator is off and silent: sine, 1 kHz, −20 dBFS, phase 0, the
-noise at its seed, the pink filter at zero, the level settled. It has no
-reset. Every engine plan holds one generator and one talkback state, also
+noise at its seed, the pink filter at zero, the level settled. Reset
+jumps the level and on ramps to their targets and ends a waiting kind
+change; the phase, the noise and the pink filter go on. Every engine plan holds one generator and one talkback state, also
 a plan in which no bus reads them, and a new plan takes them over from the
 plan before it, so a recompile does not click a running tone and does not
 restart the noise. A plan built with no plan before it (an engine start)

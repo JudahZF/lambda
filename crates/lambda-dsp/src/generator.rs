@@ -253,6 +253,15 @@ impl Generator {
         }
     }
 
+    /// Jumps the level and on ramps to their targets and ends a waiting
+    /// kind change. The phase, the noise and the pink filter go on.
+    pub fn reset(&mut self) {
+        self.kind = self.requested;
+        self.gate.set_muted(!self.on);
+        self.gate.reset();
+        self.level.reset();
+    }
+
     /// True while the generator is off, its on ramp is at zero and no kind
     /// change waits: [`Generator::render`] then writes nothing.
     pub fn is_silent(&self) -> bool {
@@ -315,7 +324,7 @@ mod tests {
         generator.set_kind(kind);
         generator.set_frequency(hz);
         generator.set_level_db(db);
-        generator.level.reset();
+        generator.reset();
         generator.set_on(true);
         generator
     }

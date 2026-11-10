@@ -273,5 +273,6 @@ fn generator_is_allocation_free() {
             generator.render(&mut out[..frames]);
             black_box((&out, generator.is_silent()));
         });
+        assert_no_alloc(|| generator.reset());
     }
 }
