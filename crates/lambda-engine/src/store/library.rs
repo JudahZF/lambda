@@ -4,8 +4,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use lambda_model::{LoadError, ModelError, Show, ShowId, cbor, load_show};
+use lambda_model::cbor::CborError;
+use lambda_model::{LoadError, ModelError, PresetError, PresetId, Show, ShowId, cbor, load_show};
 use lambda_protocol::{Chunk, Failure, MAX_CHUNK, ShowEntry};
+
+use super::PresetStore;
 
 /// A store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -25,16 +28,35 @@ pub enum StoreError {
     /// A transfer has an invalid size, total or offset.
     #[error("chunk out of order")]
     ChunkOrder,
+    /// No preset has the ID.
+    #[error("no preset has ID {0}")]
+    PresetNotFound(PresetId),
+    /// The request would change a factory preset.
+    #[error("preset {0} is a factory preset")]
+    ReadOnly(PresetId),
+    /// A preset file is not a preset document.
+    #[error("not a preset document: {0}")]
+    PresetDocument(#[from] CborError),
+    /// A preset breaks a preset rule.
+    #[error("the preset is not valid: {0}")]
+    Preset(#[from] PresetError),
+    /// The engine has no store directory.
+    #[error("the engine has no store")]
+    NoStore,
 }
 
 impl StoreError {
     /// The protocol failure to report for this error.
     pub fn failure(&self) -> Failure {
         match self {
-            Self::Io(_) => Failure::Storage,
+            Self::Io(_) | Self::NoStore => Failure::Storage,
             Self::NotFound(_) => Failure::ShowNotFound,
-            Self::Document(_) | Self::Invalid(_) => Failure::BadDocument,
+            Self::Document(_) | Self::Invalid(_) | Self::PresetDocument(_) | Self::Preset(_) => {
+                Failure::BadDocument
+            }
             Self::ChunkOrder => Failure::ChunkOrder,
+            Self::PresetNotFound(_) => Failure::PresetNotFound,
+            Self::ReadOnly(_) => Failure::ReadOnly,
         }
     }
 }
@@ -54,7 +76,13 @@ impl ShowStore {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let dir = dir.into();
         fs::create_dir_all(dir.join("shows"))?;
+        fs::create_dir_all(dir.join("presets"))?;
         Ok(Self { dir })
+    }
+
+    /// The preset store of this directory: `presets/`.
+    pub fn presets(&self) -> PresetStore {
+        PresetStore::at(self.dir.join("presets"))
     }
 
     /// The running show of the last run, or `None` if there is none.
@@ -232,12 +260,12 @@ fn decode_show(document: &[u8]) -> Result<Show, StoreError> {
 
 // The guard cleans up a failed write. A process crash may leave a temporary
 // file; readers use only the destination name, never temporary files.
-struct TemporaryDocument {
-    path: PathBuf,
+pub(super) struct TemporaryDocument {
+    pub(super) path: PathBuf,
 }
 
 impl TemporaryDocument {
-    fn stage(directory: &Path, document: &[u8]) -> io::Result<Self> {
+    pub(super) fn stage(directory: &Path, document: &[u8]) -> io::Result<Self> {
         let path = directory.join(format!(".{}.tmp", ShowId::generate()));
         let mut file = OpenOptions::new()
             .write(true)
@@ -256,7 +284,11 @@ impl Drop for TemporaryDocument {
     }
 }
 
-fn write_atomic(directory: &Path, destination: &Path, document: &[u8]) -> io::Result<()> {
+pub(super) fn write_atomic(
+    directory: &Path,
+    destination: &Path,
+    document: &[u8],
+) -> io::Result<()> {
     let directory_file = File::open(directory)?;
     let temporary = TemporaryDocument::stage(directory, document)?;
     fs::rename(&temporary.path, destination)?;
@@ -332,7 +364,8 @@ mod tests {
         reopened.write_running(&cbor::encode(&new)).unwrap();
         assert_eq!(reopened.load_running().unwrap(), Some(new));
         drop(temporary);
-        assert_eq!(fs::read_dir(&test.directory).unwrap().count(), 2);
+        // running.show, shows/ and presets/.
+        assert_eq!(fs::read_dir(&test.directory).unwrap().count(), 3);
     }
 
     #[test]

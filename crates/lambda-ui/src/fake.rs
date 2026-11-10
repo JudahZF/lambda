@@ -513,6 +513,7 @@ impl FakeEngine {
                 Response::Done
             }
             Request::Peer(_) => Response::Failed(Failure::NotProtected),
+            Request::Preset(_) => Response::Failed(Failure::Unsupported),
             Request::Host(HostRequest::Restart) => {
                 self.host_request(HostRequest::Restart, &mut then);
                 // A new run: the answer, then a new greeting.

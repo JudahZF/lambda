@@ -1,21 +1,26 @@
-//! The show store: the running show, autosave and the show library (owner:
-//! store-offline).
+//! The show store: the running show, autosave, the show library and the
+//! user presets (owner: store-offline).
 //!
 //! Layout of the store directory:
 //!
 //! - `running.show`: the running show, written by [`Autosave`].
 //! - `shows/<show-id>.show`: the show library.
+//! - `presets/<preset-id>.preset`: the user presets ([`PresetStore`]).
 //!
-//! Each file is one show document (`lambda_model::cbor::encode`). Every
-//! write is atomic: a temp file in the same directory, fsync, rename, fsync
-//! of the directory. Control thread or storage thread; never real-time.
+//! Each show file is one show document, and each preset file one preset
+//! document (`lambda_model::cbor::encode`). Every write is atomic: a temp
+//! file in the same directory, fsync, rename, fsync of the directory.
+//! Control thread or storage thread; never real-time.
 
 mod autosave;
 
 mod library;
+
+mod presets;
 
 #[cfg(test)]
 pub(crate) mod test_support;
 
 pub use autosave::{AUTOSAVE_DELAY, Autosave};
 pub use library::{ShowStore, StoreError, Upload};
+pub use presets::PresetStore;

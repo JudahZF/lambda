@@ -1198,3 +1198,240 @@ fn set_width_round_trips_and_matches_the_schema() {
     }
     assert!(cbor::decode::<Edit>(&bytes).is_err());
 }
+
+// ---------------------------------------------------------------- presets
+
+mod presets {
+    use lambda_model::cbor;
+    use lambda_model::{
+        Colour, FxKind, MAX_PLUGIN_STATE_BYTES, MAX_PRESET_BYTES, ParamId, ParamValues, Preset,
+        PresetBody, PresetFx, PresetId, PresetInput, PresetKind, PresetLabel, StripPreset,
+        factory_presets,
+    };
+    use lambda_protocol::{
+        ClientMessage, EngineMessage, Failure, MAX_PRESET_PAGE, PresetEntry, PresetFilter,
+        PresetPage, PresetRequest, Request, RequestId, Response,
+    };
+    use uuid::Uuid;
+
+    use super::{assert_matches_schema, example, round_trip};
+
+    const MINE: PresetId = PresetId(Uuid::from_u128(0x91));
+
+    /// The 1 MiB message limit of the WebSocket transport
+    /// (`lambda_client::wire::MAX_FRAME_BYTES`).
+    const MAX_MESSAGE: usize = 1024 * 1024;
+
+    fn compressor() -> PresetFx {
+        let mut params = ParamValues::defaults(FxKind::Compressor);
+        params.0.insert(ParamId(1), -20.0);
+        PresetFx {
+            kind: FxKind::Compressor,
+            params,
+            bypass: true,
+            plugin: None,
+        }
+    }
+
+    fn plugin(state: usize) -> PresetFx {
+        let mut fx = PresetFx::of(&example::example_plugin());
+        if let Some(data) = &mut fx.plugin {
+            data.state = vec![0x5a; state];
+        }
+        fx
+    }
+
+    fn presets() -> Vec<Preset> {
+        let preset = |name: &str, body| Preset {
+            id: MINE,
+            name: name.into(),
+            factory: false,
+            body,
+        };
+        vec![
+            preset("Vocal comp", PresetBody::Fx(compressor())),
+            preset("Tone", PresetBody::Fx(plugin(4))),
+            preset(
+                "Empty strip",
+                PresetBody::Strip(StripPreset {
+                    inserts: vec![None; 4],
+                    input: None,
+                    label: None,
+                }),
+            ),
+            preset(
+                "Lead vocal",
+                PresetBody::Strip(StripPreset {
+                    inserts: vec![Some(compressor()), None, Some(plugin(4)), None],
+                    input: Some(PresetInput {
+                        trim_db: 12.0,
+                        invert: [false, true],
+                        align_ms: 0.5,
+                        pan: 25.0,
+                    }),
+                    label: Some(PresetLabel {
+                        name: "Vox".into(),
+                        colour: Colour {
+                            r: 0x20,
+                            g: 0x40,
+                            b: 0x80,
+                        },
+                    }),
+                }),
+            ),
+            factory_presets().next().expect("a factory preset"),
+        ]
+    }
+
+    /// Every preset request and answer round-trips and matches the schema,
+    /// and a preset document is a top-level `lambda` document (the export).
+    #[test]
+    fn preset_messages_round_trip_and_match_the_schema() {
+        let presets = presets();
+        for preset in &presets {
+            assert_eq!(preset.validate(), Ok(()), "{}", preset.name);
+            round_trip(preset);
+            assert_matches_schema("lambda", &cbor::encode(preset), &preset.name);
+        }
+        let filters = [
+            PresetFilter::All,
+            PresetFilter::Fx,
+            PresetFilter::Kind(FxKind::Reverb),
+            PresetFilter::Strip,
+        ];
+        let mut requests: Vec<PresetRequest> = filters
+            .into_iter()
+            .map(|filter| PresetRequest::List {
+                filter,
+                offset: 512,
+            })
+            .collect();
+        requests.extend([
+            PresetRequest::Get(MINE),
+            PresetRequest::Rename {
+                preset: MINE,
+                name: "Lead comp".into(),
+            },
+            PresetRequest::Delete(MINE),
+        ]);
+        requests.extend(
+            presets
+                .iter()
+                .map(|preset| PresetRequest::Save(Box::new(preset.clone()))),
+        );
+        let clients: Vec<ClientMessage> = (0..)
+            .zip(requests)
+            .map(|(n, request)| ClientMessage::Request(RequestId(n), Request::Preset(request)))
+            .collect();
+        for message in &clients {
+            round_trip(message);
+        }
+        assert_matches_schema(
+            "[* client-message]",
+            &cbor::encode(&clients),
+            "preset requests",
+        );
+        let page = PresetPage {
+            offset: 0,
+            total: 2,
+            entries: presets.iter().map(PresetEntry::of).collect(),
+        };
+        let mut responses = vec![
+            Response::PresetList(page),
+            Response::PresetList(PresetPage::default()),
+            Response::Failed(Failure::PresetNotFound),
+            Response::Failed(Failure::ReadOnly),
+        ];
+        responses.extend(
+            presets
+                .iter()
+                .map(|preset| Response::Preset(Box::new(preset.clone()))),
+        );
+        let engines: Vec<EngineMessage> = responses
+            .into_iter()
+            .map(|response| EngineMessage::Response(RequestId(3), Box::new(response)))
+            .collect();
+        for message in &engines {
+            round_trip(message);
+        }
+        assert_matches_schema(
+            "[* engine-message]",
+            &cbor::encode(&engines),
+            "preset answers",
+        );
+    }
+
+    /// The filters select by preset kind.
+    #[test]
+    fn preset_filters_select_by_kind() {
+        let reverb = PresetKind::Fx(FxKind::Reverb);
+        assert!(PresetFilter::All.matches(PresetKind::Strip));
+        assert!(PresetFilter::Fx.matches(reverb));
+        assert!(!PresetFilter::Fx.matches(PresetKind::Strip));
+        assert!(PresetFilter::Kind(FxKind::Reverb).matches(reverb));
+        assert!(!PresetFilter::Kind(FxKind::Delay).matches(reverb));
+        assert!(!PresetFilter::Kind(FxKind::Delay).matches(PresetKind::Strip));
+        assert!(PresetFilter::Strip.matches(PresetKind::Strip));
+        assert!(!PresetFilter::Strip.matches(reverb));
+    }
+
+    /// Every valid preset travels in one message: the largest plug-in
+    /// state, and a preset at the size limit, in a get answer and in a
+    /// save request. A full page of entries with the longest names fits
+    /// too.
+    #[test]
+    fn the_largest_presets_and_pages_fit_one_message() {
+        let mut largest = presets().remove(0);
+        largest.body = PresetBody::Strip(StripPreset {
+            inserts: vec![Some(plugin(MAX_PLUGIN_STATE_BYTES)); 3],
+            input: None,
+            label: None,
+        });
+        assert_eq!(largest.validate(), Ok(()));
+        // A fourth plug-in whose state fills the preset to the limit. Its
+        // state length head grows from 1 to 5 bytes.
+        let mut at_limit = largest.clone();
+        let state_at_limit = |preset: &mut Preset, state: usize| {
+            if let PresetBody::Strip(strip) = &mut preset.body {
+                strip.inserts.truncate(3);
+                strip.inserts.push(Some(plugin(state)));
+            }
+        };
+        state_at_limit(&mut at_limit, 0);
+        let state = MAX_PRESET_BYTES - cbor::encode(&at_limit).len() - 4;
+        state_at_limit(&mut at_limit, state);
+        assert_eq!(cbor::encode(&at_limit).len(), MAX_PRESET_BYTES);
+        assert_eq!(at_limit.validate(), Ok(()));
+        let mut past = at_limit.clone();
+        state_at_limit(&mut past, state + 1);
+        assert_eq!(
+            past.validate(),
+            Err(lambda_model::PresetError::Size(MAX_PRESET_BYTES + 1))
+        );
+        for preset in [largest, at_limit] {
+            let answer = EngineMessage::Response(
+                RequestId(u32::MAX),
+                Box::new(Response::Preset(Box::new(preset.clone()))),
+            );
+            let save = ClientMessage::Request(
+                RequestId(u32::MAX),
+                Request::Preset(PresetRequest::Save(Box::new(preset))),
+            );
+            assert!(cbor::encode(&answer).len() < MAX_MESSAGE);
+            assert!(cbor::encode(&save).len() < MAX_MESSAGE);
+        }
+        let entry = PresetEntry {
+            id: MINE,
+            name: "x".repeat(lambda_model::MAX_PRESET_NAME_BYTES),
+            kind: PresetKind::Fx(FxKind::CharacterCompressor),
+            factory: true,
+        };
+        let page = Response::PresetList(PresetPage {
+            offset: u32::MAX,
+            total: u32::MAX,
+            entries: vec![entry; MAX_PRESET_PAGE],
+        });
+        let message = EngineMessage::Response(RequestId(u32::MAX), Box::new(page));
+        assert!(cbor::encode(&message).len() < MAX_MESSAGE / 4);
+    }
+}

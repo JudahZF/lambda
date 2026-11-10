@@ -67,7 +67,8 @@ impl Pending {
             Request::Subscribe(_) => Self::Subscribe,
             Request::Transaction(transaction) => Self::Transaction(transaction.edits.clone()),
             Request::Set(_) => Self::Set,
-            Request::Show(_) => Self::Show,
+            // A preset answer waits for `take_answer`, as a show answer does.
+            Request::Show(_) | Request::Preset(_) => Self::Show,
             Request::Scene(_) => Self::Scene,
             Request::Plugin(_) => Self::Plugin,
             Request::HandOver | Request::Peer(_) => Self::Redundancy,
@@ -448,7 +449,9 @@ impl Mirror {
             | Response::ShowChunk(_)
             | Response::Plugins(_)
             | Response::PluginParams(_)
-            | Response::PluginState(_) => {}
+            | Response::PluginState(_)
+            | Response::PresetList(_)
+            | Response::Preset(_) => {}
         }
         if matches!(pending, Some(Pending::Show | Pending::Plugin)) {
             self.answers.insert(id, response);

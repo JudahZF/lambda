@@ -1674,3 +1674,97 @@ fn a_width_change_over_the_budget_keeps_the_running_plan_and_the_audio() {
     assert_eq!(engine.control.plans.back().unwrap().id(), running);
     assert_eq!(play(&mut engine), before, "the audio goes on as before");
 }
+
+/// Each preset request gets its answer, the running show and its revision
+/// do not change, and an engine with no store still lists and reads the
+/// factory presets.
+#[test]
+fn preset_requests_are_answered_with_and_without_a_store() {
+    use lambda_model::{
+        FxKind, ParamValues, Preset, PresetBody, PresetFx, PresetId, factory_presets,
+    };
+    use lambda_protocol::{PresetFilter, PresetRequest};
+
+    let path = std::env::temp_dir().join(format!("lambda-control-presets-{}", ShowId::generate()));
+    let store = ShowStore::open(&path).unwrap();
+    let show = empty_show();
+    let mut engine = start(config(8, Some(store)), show.clone(), ()).unwrap();
+    let now = Instant::now();
+    let ask =
+        |engine: &mut Engine, preset| request(&mut engine.control, Request::Preset(preset), now);
+    let mine = Preset {
+        id: PresetId::generate(),
+        name: "Vocal comp".into(),
+        factory: false,
+        body: PresetBody::Fx(PresetFx {
+            kind: FxKind::Compressor,
+            params: ParamValues::defaults(FxKind::Compressor),
+            bypass: false,
+            plugin: None,
+        }),
+    };
+    let factory = factory_presets().next().unwrap();
+    let list = PresetRequest::List {
+        filter: PresetFilter::Kind(FxKind::Compressor),
+        offset: 0,
+    };
+    assert_eq!(
+        ask(&mut engine, PresetRequest::Save(Box::new(mine.clone()))),
+        Response::Done
+    );
+    assert!(matches!(
+        ask(&mut engine, list.clone()),
+        Response::PresetList(page) if page.entries.iter().any(|entry| entry.id == mine.id)
+    ));
+    assert_eq!(
+        ask(&mut engine, PresetRequest::Get(mine.id)),
+        Response::Preset(Box::new(mine.clone()))
+    );
+    assert_eq!(
+        ask(
+            &mut engine,
+            PresetRequest::Rename {
+                preset: mine.id,
+                name: "Lead comp".into()
+            }
+        ),
+        Response::Done
+    );
+    assert_eq!(
+        ask(&mut engine, PresetRequest::Delete(mine.id)),
+        Response::Done
+    );
+    assert_eq!(
+        ask(&mut engine, PresetRequest::Get(mine.id)),
+        Response::Failed(Failure::PresetNotFound)
+    );
+    assert_eq!(
+        ask(&mut engine, PresetRequest::Delete(factory.id)),
+        Response::Failed(Failure::ReadOnly)
+    );
+    let mut nameless = mine.clone();
+    nameless.name.clear();
+    assert_eq!(
+        ask(&mut engine, PresetRequest::Save(Box::new(nameless))),
+        Response::Failed(Failure::BadDocument)
+    );
+    assert_eq!(engine.control.show(), &show);
+    assert_eq!(engine.control.revision(), Revision(0));
+    engine.control.shutdown();
+    std::fs::remove_dir_all(path).unwrap();
+
+    let mut alone = start(config(8, None), show, ()).unwrap();
+    assert!(matches!(
+        ask(&mut alone, list),
+        Response::PresetList(page) if page.entries.iter().all(|entry| entry.factory)
+            && !page.entries.is_empty()
+    ));
+    assert_eq!(
+        ask(&mut alone, PresetRequest::Get(factory.id)),
+        Response::Preset(Box::new(factory))
+    );
+    assert_eq!(
+        ask(&mut alone, PresetRequest::Save(Box::new(mine))),
+        Response::Failed(Failure::Storage)
+    );
+}

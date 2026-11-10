@@ -447,6 +447,8 @@ impl NoticeText {
                     Failure::NotProtected => "This engine has no redundancy role.",
                     Failure::NotSwitched => "The Tunnel master has not switched the group.",
                     Failure::NoMaster => "The engine could not reach the Tunnel master.",
+                    Failure::PresetNotFound => "No preset has this ID.",
+                    Failure::ReadOnly => "A factory preset cannot change.",
                 }
                 .to_owned(),
             ),

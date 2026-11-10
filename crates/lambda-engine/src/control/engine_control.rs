@@ -12,9 +12,10 @@ use lambda_model::{
 use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, ClientHello, Delta,
     DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxSupport, Limit,
-    MeterFrame, MeterSupport, PROTOCOL_VERSION, PluginRequest, RackReport, Reason, Refusal,
-    RefusalReason, Rejected, Request, Response, Revision, RunId, SPECTRUM_BANDS, SceneRequest,
-    ShowRequest, Spectrum, SpectrumTap, StateMode, Subscribe, Subscribed, TapLimit, Telemetry,
+    MeterFrame, MeterSupport, PROTOCOL_VERSION, PluginRequest, PresetRequest, RackReport, Reason,
+    Refusal, RefusalReason, Rejected, Request, Response, Revision, RunId, SPECTRUM_BANDS,
+    SceneRequest, ShowRequest, Spectrum, SpectrumTap, StateMode, Subscribe, Subscribed, TapLimit,
+    Telemetry,
 };
 
 use super::history::History;
@@ -26,7 +27,7 @@ use crate::engine::{EngineConfig, FxKinds};
 use crate::plan::{Layout, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS};
 use crate::rack::RackConfig;
 use crate::runtime::RuntimeLink;
-use crate::store::{Autosave, ShowStore, StoreError, Upload};
+use crate::store::{Autosave, PresetStore, ShowStore, StoreError, Upload};
 
 /// What one client receives.
 #[derive(Debug, Default)]
@@ -88,6 +89,8 @@ pub struct EngineControl {
     waiting: Vec<ParamRecord>,
     recall_ends: Vec<(Instant, Vec<ParamSet>)>,
     store: Option<ShowStore>,
+    /// The presets of the store, or the factory presets alone.
+    presets: PresetStore,
     autosave: Option<Autosave>,
     storage_failures: u64,
     last_storage_attempt: Option<Instant>,
@@ -154,6 +157,11 @@ impl EngineControl {
             ramps: Ramps::default(),
             waiting: Vec::new(),
             recall_ends: Vec::new(),
+            presets: config
+                .store
+                .as_ref()
+                .map(ShowStore::presets)
+                .unwrap_or_default(),
             store: config.store,
             autosave,
             storage_failures,
@@ -336,6 +344,7 @@ impl EngineControl {
             Request::HandOver | Request::Peer(_) => Response::Failed(Failure::NotProtected),
             // The host answers these; an engine alone has no host.
             Request::Host(_) => Response::Failed(Failure::Unsupported),
+            Request::Preset(request) => self.preset_request(request),
         }
     }
 
@@ -907,6 +916,27 @@ impl EngineControl {
                     }
                 }
             }
+        }
+    }
+
+    /// Answers a preset request from the preset store. It never changes the
+    /// running show. With no store, the factory presets list and read, and
+    /// a save fails as a show save does.
+    fn preset_request(&self, request: PresetRequest) -> Response {
+        let failed = |error: StoreError| Response::Failed(error.failure());
+        let done = |result: Result<(), StoreError>| result.map_or_else(failed, |()| Response::Done);
+        match request {
+            PresetRequest::List { filter, offset } => self
+                .presets
+                .list(filter, offset)
+                .map_or_else(failed, Response::PresetList),
+            PresetRequest::Get(id) => self
+                .presets
+                .get(id)
+                .map_or_else(failed, |preset| Response::Preset(Box::new(preset))),
+            PresetRequest::Save(preset) => done(self.presets.save(&preset)),
+            PresetRequest::Rename { preset, name } => done(self.presets.rename(preset, &name)),
+            PresetRequest::Delete(id) => done(self.presets.delete(id)),
         }
     }
 

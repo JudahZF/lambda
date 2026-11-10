@@ -142,6 +142,7 @@ request = [0, subscribe]
                                               ; protected group to the other engine (ProtectSelect)
         / [7, peer-request]                   ; between the two engines of a protected group
         / [8, host-request]                   ; Host: the host answers it, also while following
+        / [9, preset-request]                 ; Preset: never changes the show; also while following
 
 state-mode = [0]                              ; Off
            / [1]                              ; Snapshot
@@ -223,6 +224,22 @@ host-effect = &( now: 0, new-session: 1, next-start: 2 )
 
 priority1 = 0..254                            ; PTP priority1 of an AES67 master
 
+; The engine's presets, outside every show. Get is the export and Save the
+; import. A recall is no request: the client sends edits and sets. Answers:
+; List preset-page, Get preset, the others done; failed read-only for a
+; factory preset or a factory ID, preset-not-found, bad-document for a save
+; that is not valid, storage with no store.
+preset-request = [0, preset-filter, u32]      ; List: filter, offset in the sorted list
+               / [1, preset-id]               ; Get
+               / [2, preset]                  ; Save: new, or in place of the same ID
+               / [3, preset-id, tstr]         ; Rename
+               / [4, preset-id]               ; Delete
+
+preset-filter = [0]                           ; All
+              / [1]                           ; Fx: every FX preset
+              / [2, fx-kind]                  ; Kind: the FX presets of this kind
+              / [3]                           ; Strip: the strip presets
+
 scene-request = [0, scene-id, u16, tstr, ramp, recall-scope]   ; Store
               / [1, scene-id]                                  ; Update
               / [2, scene-id]                                  ; Recall
@@ -248,6 +265,8 @@ response = [0]                                ; Done
          / [14, [* not-ready]]                ; PeerNotReady: the other engine; empty: no status
          / [15, host-settings, [* host-effect]]  ; HostSettings: effects per change, in order
          / [16, tstr]                         ; HostRefused: why; nothing changed
+         / [17, preset-page]                  ; PresetList
+         / [18, preset]                       ; Preset: one preset, its export
 
 accepted = {
   0 => revision,
@@ -288,6 +307,21 @@ show-entry = {
   1 => tstr,
 }
 
+preset-entry = {
+  0 => preset-id,
+  1 => tstr,                                  ; name
+  2 => preset-kind,
+  ? 3 => bool,                                ; factory; absent: false
+}
+
+; Factory presets first, in program order, then user presets by name, then
+; ID. Ask again from offset + entries until total. Past the end: no entries.
+preset-page = {
+  0 => u32,                                   ; offset of the first entry
+  1 => u32,                                   ; total entries in the list
+  2 => [* preset-entry],                      ; at most MAX_PRESET_PAGE = 512
+}
+
 plugin-param = {
   0 => plugin-param-id,
   1 => tstr,                                  ; name
@@ -300,9 +334,11 @@ plugin-param = {
 ; not-in-control: the engine follows; it refuses requests that change the
 ; show, and HandOver. not-protected: no redundancy role. not-switched: the
 ; master has not switched the group to the engine that claims. no-master:
-; the request could not be sent to the Tunnel master.
+; the request could not be sent to the Tunnel master. bad-document: also a
+; preset save that is not valid. read-only: a factory preset.
 failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4,
-             not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8 )
+             not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8,
+             preset-not-found: 9, read-only: 10 )
 
 ; ---------------------------------------------------------------- pushed
 

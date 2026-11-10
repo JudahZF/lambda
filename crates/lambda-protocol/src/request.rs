@@ -6,7 +6,7 @@ use lambda_model::{
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::{Decode, Encode};
 
-use crate::{PluginRequest, Revision, RunId, SpectrumTap};
+use crate::{PluginRequest, PresetRequest, Revision, RunId, SpectrumTap};
 
 /// A request ID, chosen by the client. The response echoes it. CDDL
 /// `request-id`.
@@ -275,6 +275,10 @@ pub enum Request {
     /// engine that follows in a protected group accepts it.
     #[n(8)]
     Host(#[n(0)] HostRequest),
+    /// A request about the engine's presets. It does not change the running
+    /// show: an engine that follows in a protected group answers it.
+    #[n(9)]
+    Preset(#[n(0)] PresetRequest),
 }
 
 /// A request that the engine's host answers. CDDL `host-request`.
