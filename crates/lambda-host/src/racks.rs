@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use lambda_engine::rack::RackConfig;
 
@@ -22,8 +23,9 @@ pub(crate) struct PluginSide {
 impl PluginSide {
     /// Starts the supervisor with the helpers in `helpers` and the plug-in
     /// settings of the data directory. It scans `folders`, or the system's
-    /// standard VST3 folders when `None`. Without `helpers`, racks do not
-    /// run.
+    /// standard VST3 folders when `None`. `window_cap` is
+    /// [`crate::plugins::SupervisorConfig::window_cap`]. Without `helpers`,
+    /// racks do not run.
     ///
     /// On Linux it first takes the plug-in cores out of the calling
     /// thread's CPU mask. Every thread that the host starts later inherits
@@ -44,6 +46,7 @@ impl PluginSide {
     pub(crate) fn start(
         helpers: Option<PathBuf>,
         folders: Option<Vec<PathBuf>>,
+        window_cap: Option<Duration>,
         paths: &Paths,
     ) -> Result<Self, PathsError> {
         #[cfg(unix)]
@@ -57,6 +60,7 @@ impl PluginSide {
                 dir: paths.plugins().to_owned(),
                 #[cfg(target_os = "linux")]
                 cores: settings.cores.clone(),
+                window_cap,
             };
             let supervisor =
                 crate::plugins::PluginHost::start(config).map_err(|source| PathsError::Io {
@@ -68,7 +72,7 @@ impl PluginSide {
                 supervisor: Some((supervisor, settings)),
             });
         }
-        let _ = (helpers, folders, paths);
+        let _ = (helpers, folders, window_cap, paths);
         Ok(Self {
             #[cfg(unix)]
             supervisor: None,
