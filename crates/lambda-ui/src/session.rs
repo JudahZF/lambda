@@ -9,14 +9,17 @@
 //! to the cue and output meters, and to the detail meters and spectrum
 //! that an open effect view asks for ([`Mirror::watch`]), as far as the
 //! engine's `Capabilities::meters` offers them. Each subscription replaces
-//! the last one. Screens read
+//! the last one. While a plug-in page shows a streamed editor
+//! ([`Mirror::watch_picture`]), it keeps one picture request in flight
+//! (`PluginRequest::Picture`), and stops them (`StopPicture`) after a frame
+//! that shows none. Screens read
 //! [`Session::mirror`] and send requests with [`Session::request`] and
 //! [`Session::transact`].
 
 use lambda_model::{Edit, FxId, MidiPattern, Strip, StripRef};
 use lambda_protocol::{
-    ClientHello, ClientMessage, ClientToken, EngineMessage, PROTOCOL_VERSION, Request, RequestId,
-    Response, SpectrumTap, StateMode, Subscribe, Transaction,
+    ClientHello, ClientMessage, ClientToken, EditorMode, EngineMessage, PROTOCOL_VERSION,
+    PluginRequest, Request, RequestId, Response, SpectrumTap, StateMode, Subscribe, Transaction,
 };
 
 use crate::connect::ConnectError;
@@ -38,6 +41,9 @@ pub struct Session {
     listen: Option<FxId>,
     /// The first MIDI message since the last [`Session::take_midi`].
     midi: Option<MidiPattern>,
+    /// The plug-in whose editor picture the session asks for, and the
+    /// picture request in flight.
+    picture: Option<(FxId, Option<RequestId>)>,
 }
 
 /// The meters that a subscription asks for.
@@ -64,6 +70,7 @@ impl Session {
             watch: None,
             listen: None,
             midi: None,
+            picture: None,
         }
     }
 
@@ -121,6 +128,7 @@ impl Session {
             };
             self.greeted = self.link.send(ClientMessage::Hello(hello)).is_ok();
             self.metered = None;
+            self.picture = None;
         } else if !connected && self.greeted {
             self.greeted = false;
             self.mirror.disconnected();
@@ -139,6 +147,46 @@ impl Session {
                 run,
                 revision: self.mirror.revision(),
             });
+        }
+        self.ask_picture();
+    }
+
+    /// Keeps one picture request in flight for the editor that a page
+    /// shows, and stops the pictures when no page shows one.
+    fn ask_picture(&mut self) {
+        let streams = (self.mirror.capabilities())
+            .is_some_and(|caps| caps.plugin_editors == Some(EditorMode::Stream));
+        let wanted = self
+            .mirror
+            .take_picture_watch()
+            .filter(|_| streams && self.mirror.is_live());
+        match (wanted, self.picture) {
+            (None, None) => {}
+            (None, Some(_)) => {
+                self.picture = None;
+                self.mirror.set_picture(None);
+                let _ = self.request(Request::Plugin(PluginRequest::StopPicture));
+            }
+            (Some(fx), shown) => {
+                // A new engine run forgets the pictures that it sent.
+                let new = shown.is_none_or(|(shown, _)| shown != fx)
+                    || self.mirror.picture().is_none_or(|picture| picture.fx != fx);
+                if new {
+                    self.mirror.set_picture(Some(fx));
+                }
+                let waiting = shown
+                    .filter(|_| !new)
+                    .and_then(|(_, asked)| asked)
+                    .is_some_and(|id| self.mirror.pending().contains_key(&id));
+                if waiting {
+                    return;
+                }
+                let full = new || self.mirror.picture_broken();
+                let asked = self
+                    .request(Request::Plugin(PluginRequest::Picture { fx, full }))
+                    .ok();
+                self.picture = Some((fx, asked));
+            }
         }
     }
 

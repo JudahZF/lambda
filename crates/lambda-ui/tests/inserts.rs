@@ -10,7 +10,7 @@ use lambda_model::{
     Change, Edit, FxId, FxInstance, FxKind, GroupSet, InsertSlot, ParamGroup, ParamRef, ParamValue,
     PluginParamId, Ramp, RecallScope, Scene, SceneId, ScopeRule, Show, StripRef, StripSet, Width,
 };
-use lambda_protocol::{EditorState, FxMeters, MeterFrame, PluginLive, PluginRequest};
+use lambda_protocol::{EditorMode, EditorState, FxMeters, MeterFrame, PluginLive, PluginRequest};
 use lambda_ui::edits::{paste_settings, settings_fit};
 use lambda_ui::fake::fake_plugins;
 use lambda_ui::{FakeLink, Screen};
@@ -123,6 +123,7 @@ fn live(fake: &FakeLink, fx: FxId, editor: EditorState) {
                 editor,
                 texts: vec![],
                 params: false,
+                touched: None,
             }),
         }],
         ..MeterFrame::default()
@@ -137,7 +138,7 @@ fn live(fake: &FakeLink, fx: FxId, editor: EditorState) {
 fn the_in_button_toggles_bypass_with_one_click() {
     let (show, id) = plugin_show();
     let fake = FakeLink::new(show);
-    fake.set_editors(true);
+    fake.set_editors(Some(EditorMode::Screen));
     let (mut ui, painted) = strip_page(&fake, StripRef::Channel(VOX));
     let button = find(&painted, "IN").center();
     let before = transactions(&fake);
@@ -257,7 +258,7 @@ fn a_plugin_menu_offers_its_editor() {
         (false, EditorState::Closed, None),
     ] {
         let fake = FakeLink::new(show.clone());
-        fake.set_editors(editors);
+        fake.set_editors(editors.then_some(EditorMode::Screen));
         let (mut ui, _) = strip_page(&fake, StripRef::Channel(VOX));
         live(&fake, id, state.clone());
         let menu = menu_of(&mut ui, "Glue Compressor");

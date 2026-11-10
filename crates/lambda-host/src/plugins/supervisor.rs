@@ -8,7 +8,9 @@
 //!
 //! Wine, the Windows scanner, the private Xvfb display and the pinning to
 //! the plug-in cores are Linux only. On macOS the supervisor runs native
-//! workers only, and the system places them.
+//! workers only, and the system places them. On Linux the display comes
+//! from [`super::PluginHost`], which also runs the window stream on it
+//! ([`super::stream`]).
 //!
 //! # A rack
 //!
@@ -55,7 +57,9 @@
 //! supervisor saves the plug-in's state for the control thread
 //! ([`Shared::states`]) if the show holds one. A window dies with its
 //! worker. A request that the worker does not answer stops that worker
-//! without blame in the quarantine, so the rack gets a new one.
+//! without blame in the quarantine, so the rack gets a new one. The worker
+//! and slot of each running instance ([`Shared::owners`]) let the window
+//! stream map a window to its instance.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
@@ -81,12 +85,12 @@ use sp_shared_memory::RestartCursor;
 use sp_shared_memory_os::{
     RackRecoverySignal, RackRecoveryState, SharedMemoryRegion, reset_reaped_region,
 };
+#[cfg(target_os = "linux")]
+use sp_supervisor::{DisplayEnvironment, discover_windows_vst3_bundles};
 use sp_supervisor::{
     HelperKind, HelperLaunch, HelperStatus, PersistentQuarantine, PluginCatalog, PluginFailureKind,
     ProcessSupervisor, Scanner, WorkerControlLaunch, WorkerControlSession, discover_vst3_bundles,
 };
-#[cfg(target_os = "linux")]
-use sp_supervisor::{PrivateDisplay, discover_windows_vst3_bundles};
 #[cfg(target_os = "linux")]
 use sp_wine::WineEnvironment;
 
@@ -94,6 +98,8 @@ use super::catalog::{self, Entry};
 use super::lane::LaneShared;
 use super::live::{self, Feedback};
 use super::state;
+#[cfg(target_os = "linux")]
+use super::stream::Owner;
 
 /// One rack, for the supervisor's commands.
 pub(super) type RackId = u64;
@@ -211,6 +217,9 @@ pub(super) struct Shared {
     /// States saved when a window closed, that the control thread did not
     /// take.
     pub(super) states: Vec<(FxId, Vec<u8>)>,
+    /// The worker and slot of each running instance, for the window stream.
+    #[cfg(target_os = "linux")]
+    pub(super) owners: Vec<Owner>,
 }
 
 impl Default for Shared {
@@ -225,6 +234,8 @@ impl Default for Shared {
             mark: 0,
             edits: BTreeMap::new(),
             states: Vec::new(),
+            #[cfg(target_os = "linux")]
+            owners: Vec::new(),
         }
     }
 }
@@ -237,6 +248,8 @@ pub(super) struct LiveView {
     pub(super) params: Option<Vec<PluginParam>>,
     /// The latest display text of each parameter: value, text and mark.
     pub(super) texts: BTreeMap<PluginParamId, (f32, String, u64)>,
+    /// The parameter of the newest window edit.
+    pub(super) touched: Option<PluginParamId>,
 }
 
 /// The shared view, locked.
@@ -375,22 +388,28 @@ pub(super) struct Supervisor {
     scanner: Option<Scanner>,
     #[cfg(target_os = "linux")]
     wine: Option<WineEnvironment>,
+    /// True once Wine got its prefix ready, at the first scan.
     #[cfg(target_os = "linux")]
-    display: Option<PrivateDisplay>,
+    prepared: bool,
     racks: Vec<Rack>,
     /// Bank generations, shared with the control thread, which makes the
     /// first segment's banks.
     generations: Arc<AtomicU64>,
     next_worker: u32,
+    /// True when a worker started or stopped, so the owners change.
+    #[cfg(target_os = "linux")]
+    owners_changed: bool,
 }
 
 impl Supervisor {
     /// Opens the catalogue and the quarantine, and on Linux finds Wine and
-    /// the Windows helpers. Starts no process.
+    /// the Windows helpers and gives every child the private `display`.
+    /// Starts no process.
     pub(super) fn new(
         config: SupervisorConfig,
         shared: Arc<Mutex<Shared>>,
         generations: Arc<AtomicU64>,
+        #[cfg(target_os = "linux")] display: Option<DisplayEnvironment>,
     ) -> Self {
         let mut notes = Vec::new();
         let scanner_path = config
@@ -409,22 +428,44 @@ impl Supervisor {
         .map_err(|error| notes.push(format!("plug-ins unavailable: {error}")))
         .ok();
         #[cfg(target_os = "linux")]
-        let (scanner, wine) = windows_side(&config, scanner, &mut notes);
+        let (mut scanner, mut wine) = windows_side(&config, scanner, &mut notes);
         #[cfg(not(target_os = "linux"))]
         notes.push("Windows plug-ins do not run on this system: they are placeholders".to_owned());
         lock(&shared).notes.extend(notes);
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(unused_mut, reason = "Linux sets the display")
+        )]
+        let mut processes = ProcessSupervisor::new();
+        // Plug-in windows (native and Windows) and Windows scans use the
+        // private display; no child gets the user's display.
+        #[cfg(target_os = "linux")]
+        if let Some(environment) = display {
+            processes.set_display(Some(environment.clone()));
+            if let Some(scanner) = scanner.as_mut() {
+                scanner.set_windows_display(Some(environment.clone()));
+            }
+            if let Some(wine) = wine.as_mut() {
+                wine.set_display(Some(sp_wine::WineDisplay {
+                    display: environment.display.into(),
+                    authority: environment.authority,
+                }));
+            }
+        }
         Self {
             config,
             shared,
-            processes: ProcessSupervisor::new(),
+            processes,
             scanner,
             #[cfg(target_os = "linux")]
             wine,
             #[cfg(target_os = "linux")]
-            display: None,
+            prepared: false,
             racks: Vec::new(),
             generations,
             next_worker: 1,
+            #[cfg(target_os = "linux")]
+            owners_changed: false,
         }
     }
 
@@ -457,10 +498,8 @@ impl Supervisor {
         lock(&self.shared).notes.push(note);
     }
 
-    /// On Linux, prepares Wine (with the private display for Windows scans)
-    /// once. Then scans the native and, on Linux, the Windows VST3 folders,
-    /// with quarantine. A later scan keeps the display: running Windows
-    /// workers use it.
+    /// On Linux, prepares Wine once. Then scans the native and, on Linux,
+    /// the Windows VST3 folders, with quarantine.
     fn scan(&mut self) {
         let Some(scanner) = self.scanner.as_mut() else {
             let mut shared = lock(&self.shared);
@@ -470,33 +509,12 @@ impl Supervisor {
         };
         let mut notes = Vec::new();
         #[cfg(target_os = "linux")]
-        if self.display.is_none() {
-            // Plug-in windows (native and Windows) and Windows scans use a
-            // private display. Nobody sees it yet: the editor capability is
-            // off on Linux until the window stream exists.
-            match PrivateDisplay::start() {
-                Ok(display) => {
-                    let environment = display.environment();
-                    self.processes.set_display(Some(environment.clone()));
-                    scanner.set_windows_display(Some(environment.clone()));
-                    if let Some(wine) = self.wine.as_mut() {
-                        wine.set_display(Some(sp_wine::WineDisplay {
-                            display: environment.display.into(),
-                            authority: environment.authority,
-                        }));
-                    }
-                    self.display = Some(display);
-                }
-                Err(error) => notes.push(format!(
-                    "no private display (Xvfb) for plug-in windows and Windows scans: {error}"
-                )),
-            }
-            if let Some(wine) = self.wine.as_mut()
-                && let Err(error) = wine.prepare()
-            {
-                notes.push(format!("Windows plug-ins unavailable: {error}"));
-                self.wine = None;
-            }
+        if !std::mem::replace(&mut self.prepared, true)
+            && let Some(wine) = self.wine.as_mut()
+            && let Err(error) = wine.prepare()
+        {
+            notes.push(format!("Windows plug-ins unavailable: {error}"));
+            self.wine = None;
         }
         let native = native_bundles(self.config.folders.as_deref());
         #[cfg(target_os = "linux")]
@@ -566,6 +584,10 @@ impl Supervisor {
                     }
                     drop(shared);
                     self.stop_rack(rack);
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.owners_changed = true;
+                    }
                 }
             }
             Command::Value(fx, param, value) => self.set_value(fx, param, value),
@@ -636,6 +658,7 @@ impl Supervisor {
                     editor: EditorState::None,
                     params: None,
                     texts: BTreeMap::new(),
+                    touched: None,
                 });
             }
         }
@@ -669,6 +692,10 @@ impl Supervisor {
             read_metadata(&self.shared, rack, deadline);
         }
         self.racks = racks;
+        #[cfg(target_os = "linux")]
+        if std::mem::take(&mut self.owners_changed) {
+            lock(&self.shared).owners = owners(&self.racks);
+        }
     }
 
     fn service_rack(&mut self, rack: &mut Rack, now: Instant) {
@@ -978,6 +1005,10 @@ impl Supervisor {
             plugin.fresh();
         }
         publish(&self.shared, &rack.plugins);
+        #[cfg(target_os = "linux")]
+        {
+            self.owners_changed = true;
+        }
         Ok(())
     }
 
@@ -1023,6 +1054,10 @@ impl Supervisor {
         rack.recovery.publish_replacement(replacement, generation);
         rack.plugins[slots].iter_mut().for_each(Plugin::fresh);
         publish(&self.shared, &rack.plugins);
+        #[cfg(target_os = "linux")]
+        {
+            self.owners_changed = true;
+        }
         Ok(())
     }
 
@@ -1058,6 +1093,10 @@ impl Supervisor {
         let slots = segment.slots.clone();
         rack.plugins[slots].iter_mut().for_each(Plugin::fresh);
         publish(&self.shared, &rack.plugins);
+        #[cfg(target_os = "linux")]
+        {
+            self.owners_changed = true;
+        }
         let segment = &mut rack.segments[index];
         let (name, start) = (segment.bank_name(), segment.slots.start);
         let upstream = &mut rack.segments[index - 1];
@@ -1636,6 +1675,31 @@ fn next_editor_request(
     (None, changed)
 }
 
+/// The worker and slot of each instance of `racks` that runs, for the
+/// window stream.
+#[cfg(target_os = "linux")]
+fn owners(racks: &[Rack]) -> Vec<Owner> {
+    let mut owners = Vec::new();
+    for rack in racks {
+        for segment in &rack.segments {
+            let Some(pid) = (segment.session.as_ref())
+                .and_then(|session| u32::try_from(session.process_id()).ok())
+            else {
+                continue;
+            };
+            for (local, plugin) in rack.plugins[segment.slots.clone()].iter().enumerate() {
+                owners.push(Owner {
+                    pid,
+                    rack: u32::from(rack.wire),
+                    slot: u32::try_from(local).unwrap_or(u32::MAX),
+                    fx: plugin.fx,
+                });
+            }
+        }
+    }
+    owners
+}
+
 /// Publishes the window of each plug-in to the control thread.
 fn publish(shared: &Mutex<Shared>, plugins: &[Plugin]) {
     let mut shared = lock(shared);
@@ -1697,7 +1761,13 @@ fn follow_feedback(shared: &Mutex<Shared>, rack: &mut Rack, now: Instant) {
         }
     }
     if !edits.is_empty() {
-        lock(shared).edits.extend(edits);
+        let mut shared = lock(shared);
+        for ((fx, param), _) in &edits {
+            if let Some(view) = shared.live.get_mut(fx) {
+                view.touched = Some(*param);
+            }
+        }
+        shared.edits.extend(edits);
     }
 }
 

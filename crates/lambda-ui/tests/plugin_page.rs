@@ -6,8 +6,8 @@ mod support;
 
 use lambda_model::{FxId, FxInstance, PluginParamId, Show, StripRef, Width};
 use lambda_protocol::{
-    ClockReport, EditorState, FxMeters, HostReport, InputReport, MeterFrame, ParamText, PluginLive,
-    PluginRequest, RackReport, RackState,
+    ClockReport, EditorMode, EditorState, FxMeters, HostReport, InputReport, MeterFrame, ParamText,
+    PluginLive, PluginRequest, RackReport, RackState,
 };
 use lambda_ui::fake::fake_plugins;
 use lambda_ui::{FakeLink, Screen};
@@ -50,6 +50,7 @@ fn live(fake: &FakeLink, fx: FxId, editor: EditorState, texts: Vec<ParamText>) {
                 editor,
                 texts,
                 params: false,
+                touched: None,
             }),
         }],
         ..MeterFrame::default()
@@ -149,7 +150,7 @@ fn the_editor_buttons_need_the_capability_and_an_editor() {
     assert!(!contains(&ui.frames(2), "Open editor"), "no capability");
 
     let fake = FakeLink::new(show);
-    fake.set_editors(true);
+    fake.set_editors(Some(EditorMode::Screen));
     let (mut ui, _) = open_page(&fake);
     live(&fake, id, EditorState::None, vec![]);
     assert!(!contains(&ui.frames(2), "Open editor"), "no editor");
@@ -192,7 +193,7 @@ fn the_editor_buttons_need_the_capability_and_an_editor() {
     );
 
     let local = FakeLink::new(plugin_show(0.0).0);
-    local.set_editors(true);
+    local.set_editors(Some(EditorMode::Screen));
     local.set_local(true);
     let (mut ui, _) = open_page(&local);
     let fx = local.show().channels[1].inserts[1].unwrap();

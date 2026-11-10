@@ -245,6 +245,7 @@ impl RackHost for FakeRacks {
                 editor,
                 texts,
                 params: true,
+                touched: None,
             },
             mark,
         ))

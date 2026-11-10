@@ -42,6 +42,7 @@ sp-shared-memory-os = { git = "ssh://git@origin.cursor.com/judahzf/superposition
 sp-supervisor = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "39f6b9e7c3ee8e4abb13e98caaa742df2c449509" }
 sp-protocol = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "39f6b9e7c3ee8e4abb13e98caaa742df2c449509" }
 sp-wine = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "39f6b9e7c3ee8e4abb13e98caaa742df2c449509" }
+sp-window-stream = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "39f6b9e7c3ee8e4abb13e98caaa742df2c449509" }
 # Tunnel. Revision 473102d is on Tunnel `main`: protected flows and the cycle-size fix.
 tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
 tunnel-host = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
@@ -55,6 +56,8 @@ minicbor = { version = "2.3", default-features = false, features = ["derive", "a
 uuid = { version = "1.27", features = ["v7"] }
 thiserror = "2.0"
 rtrb = "0.4"
+# Pure-Rust DEFLATE: the streamed editor's pixels (the host encodes, every UI target decodes).
+miniz_oxide = "=0.8.9"
 eframe = "0.34.1"
 egui = "0.34.1"
 

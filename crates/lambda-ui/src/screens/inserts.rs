@@ -285,7 +285,7 @@ fn editor_rows(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance) -> bool {
     let shows = cx
         .mirror
         .capabilities()
-        .is_some_and(|caps| caps.plugin_editors);
+        .is_some_and(|caps| caps.plugin_editors.is_some());
     if !shows || fx.kind != FxKind::Plugin || fx.disabled || !cx.mirror.runs_fx(fx.kind) {
         return false;
     }

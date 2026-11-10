@@ -15,7 +15,10 @@
 //! An open effect view asks for its detail meters and spectrum with
 //! [`Mirror::watch`] in each frame; the session subscribes to them. The
 //! detail meters of a plug-in also carry its live state: its window and
-//! the display texts of its values ([`Mirror::plugin`]). The
+//! the display texts of its values ([`Mirror::plugin`]). A plug-in page
+//! that shows a streamed editor asks for its picture with
+//! [`Mirror::watch_picture`] in each frame; the session asks the engine for
+//! the pictures, and the mirror keeps the pixels ([`Mirror::picture`]). The
 //! meters of every strip, the cue bus and the outputs keep the time of
 //! their latest over, for the clip latches ([`crate::meters::Clips`]).
 //!
@@ -30,12 +33,13 @@ use lambda_model::{
 };
 use lambda_protocol::{
     Aes67Report, Capabilities, Delta, DspLoad, EditorState, EngineHello, EngineMessage, Failure,
-    HostEffect, HostReport, HostRequest, HostSettings, MeterFrame, NotReady, Reason, RefusalReason,
-    Rejected, Request, RequestId, Response, Revision, RunId, Spectrum, SpectrumTap, StateMode,
-    TapLimit, Telemetry,
+    HostEffect, HostReport, HostRequest, HostSettings, MeterFrame, NotReady, PluginRequest, Reason,
+    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, Spectrum, SpectrumTap,
+    StateMode, TapLimit, Telemetry,
 };
 
 use crate::meters::{FxLevels, Levels, MeterId, Peak, StripLevels};
+use crate::picture::EditorPicture;
 
 /// What a request that waits for its response was.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +58,12 @@ pub enum Pending {
     Scene,
     /// A plug-in request. Its response waits for [`Mirror::take_answer`].
     Plugin,
+    /// A picture of a streamed plug-in editor. It goes to
+    /// [`Mirror::picture`].
+    Picture,
+    /// Input for a streamed plug-in editor. Its answer, also a failure, is
+    /// not a notice: the picture says who holds the editor.
+    Input,
     /// A hand-over or another redundancy request. Its result comes in the
     /// host report; a refusal becomes the notice.
     Redundancy,
@@ -81,6 +91,10 @@ impl Pending {
             // A preset answer waits for `take_answer`, as a show answer does.
             Request::Show(_) | Request::Preset(_) => Self::Show,
             Request::Scene(_) => Self::Scene,
+            Request::Plugin(PluginRequest::Picture { .. } | PluginRequest::StopPicture) => {
+                Self::Picture
+            }
+            Request::Plugin(PluginRequest::Input(..)) => Self::Input,
             Request::Plugin(_) => Self::Plugin,
             Request::HandOver | Request::Peer(_) => Self::Redundancy,
             Request::Host(request) => Self::Host(request.clone()),
@@ -218,6 +232,10 @@ pub struct Mirror {
     host_outcome: Option<HostOutcome>,
     fx_levels: HashMap<FxId, FxLevels>,
     plugins: HashMap<FxId, PluginState>,
+    picture: Option<EditorPicture>,
+    /// The plug-in whose editor picture a page showed in the frame since
+    /// the session last took it.
+    picture_watch: Cell<Option<FxId>>,
     spectrum: Option<SpectrumLevels>,
     /// What an effect view asked to meter in the frame since the session
     /// last took it.
@@ -247,6 +265,9 @@ pub struct PluginState {
     pub texts: HashMap<PluginParamId, (f32, String)>,
     /// True if the engine's parameter list comes from the running plug-in.
     pub params: bool,
+    /// The parameter that the operator changed last in the plug-in's
+    /// window.
+    pub touched: Option<PluginParamId>,
 }
 
 /// The latest spectrum of one tap.
@@ -420,6 +441,35 @@ impl Mirror {
         self.plugins.get(&fx)
     }
 
+    /// The picture of the streamed editor that the session asks for.
+    pub fn picture(&self) -> Option<&EditorPicture> {
+        self.picture.as_ref()
+    }
+
+    /// Asks for the picture of the editor of `fx`. A page calls it in every
+    /// frame that shows the editor; the session asks the engine at its
+    /// next pump and stops after a frame with no call.
+    pub fn watch_picture(&self, fx: FxId) {
+        self.picture_watch.set(Some(fx));
+    }
+
+    /// Takes the plug-in whose picture a page asked for since the last call.
+    pub(crate) fn take_picture_watch(&self) -> Option<FxId> {
+        self.picture_watch.take()
+    }
+
+    /// Starts an empty picture of `fx`, or ends the picture.
+    pub(crate) fn set_picture(&mut self, fx: Option<FxId>) {
+        self.picture = fx.map(EditorPicture::new);
+    }
+
+    /// The picture of `fx` needs every pixel again: it did not decode.
+    pub(crate) fn picture_broken(&mut self) -> bool {
+        self.picture
+            .as_mut()
+            .is_some_and(|picture| std::mem::take(&mut picture.broken))
+    }
+
     /// The latest spectrum of `tap`.
     pub fn spectrum(&self, tap: SpectrumTap) -> Option<&SpectrumLevels> {
         self.spectrum
@@ -487,8 +537,10 @@ impl Mirror {
             EngineMessage::Hello(hello) => {
                 self.hello = Some(hello);
                 self.subscribed = false;
-                // The engine sends every text again after the subscription.
+                // The engine sends every text again after the subscription,
+                // and every pixel of a picture.
                 self.plugins.clear();
+                self.picture = None;
                 if matches!(self.notice, Some(Notice::Refused(_))) {
                     self.notice = None;
                 }
@@ -553,7 +605,13 @@ impl Mirror {
             }
             Response::Invalid { error, .. } => self.notice = Some(Notice::Invalid(error.clone())),
             Response::Stale(_) => self.notice = Some(Notice::Stale),
+            Response::Failed(_) if matches!(pending, Some(Pending::Input | Pending::Picture)) => {}
             Response::Failed(failure) => self.notice = Some(Notice::Failed(*failure)),
+            Response::Picture(picture) => {
+                if let Some(shown) = self.picture.as_mut().filter(|shown| shown.fx == picture.fx) {
+                    shown.apply(picture);
+                }
+            }
             Response::PeerNotReady(reasons) => {
                 self.notice = Some(Notice::PeerNotReady(reasons.clone()));
             }
@@ -638,9 +696,11 @@ impl Mirror {
                         editor: EditorState::None,
                         texts: HashMap::new(),
                         params: false,
+                        touched: None,
                     });
                 state.editor = live.editor.clone();
                 state.params = live.params;
+                state.touched = live.touched;
                 for text in &live.texts {
                     state.texts.insert(text.id, (text.value, text.text.clone()));
                 }

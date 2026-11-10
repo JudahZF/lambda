@@ -25,7 +25,10 @@
 //! plug-in instance answers `Done`, else `Failed(Unsupported)`. The fake
 //! keeps every plug-in request ([`FakeLink::plugin_requests`]). The live
 //! state of a plug-in comes in the detail meters that a test sends
-//! ([`FakeLink::send_meters`]).
+//! ([`FakeLink::send_meters`]). With streamed editors, a test gives the
+//! editor a window of one colour ([`FakeLink::set_window`]): a picture
+//! request gets the whole window first, then waits until the test paints
+//! a rectangle ([`FakeLink::paint`]). Input answers `Done`.
 //!
 //! Host requests read and change host settings in memory, with the
 //! effects of [`HostChange::effect`]. A change refuses a block size of 0,
@@ -49,20 +52,21 @@ use std::net::Ipv4Addr;
 use std::rc::Rc;
 
 use lambda_model::{
-    AES67_CHANNELS, BusProfile, Change, ClockSource, DirectTap, Edit, FxKind, MAX_PAYLOAD_BYTES,
-    MAX_STREAM_CHANNELS, MidiPattern, ModelError, ObjectRef, PacketTime, ParamSet, PluginParamId,
-    PluginPlatform, PluginRef, Preset, PtpDomain, Scene, SceneId, ScenePointers, Show, ShowId,
-    factory_preset, factory_presets,
+    AES67_CHANNELS, BusProfile, Change, ClockSource, DirectTap, Edit, FxId, FxKind,
+    MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiPattern, ModelError, ObjectRef, PacketTime,
+    ParamSet, PluginParamId, PluginPlatform, PluginRef, Preset, PtpDomain, Scene, SceneId,
+    ScenePointers, Show, ShowId, factory_preset, factory_presets,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
-    ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EngineHello, EngineId,
-    EngineKind, EngineMessage, Failure, FoundStream, FxSupport, HostChange, HostReport,
-    HostRequest, HostSettings, InputReport, Limit, MAX_PRESET_PAGE, MeterFrame, MeterSupport,
-    PROTOCOL_VERSION, PluginParam, PluginRequest, PresetEntry, PresetPage, PresetRequest, PtpState,
-    Reason, RefClock, Refusal, RefusalReason, Rejected, Request, RequestId, Response, Revision,
-    RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport,
-    StreamState, Subscribe, Subscribed, Transaction,
+    ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EditorInput,
+    EditorMode, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FoundStream, FxSupport,
+    HostChange, HostReport, HostRequest, HostSettings, InputReport, Limit, MAX_PRESET_PAGE,
+    MeterFrame, MeterSupport, PROTOCOL_VERSION, Picture, PictureRect, PictureWindow, PluginParam,
+    PluginRequest, PresetEntry, PresetPage, PresetRequest, PtpState, Reason, RefClock, Refusal,
+    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
+    ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport, StreamState, Subscribe,
+    Subscribed, Transaction,
 };
 use uuid::Uuid;
 
@@ -119,8 +123,14 @@ struct FakeEngine {
     host_requests: Vec<HostRequest>,
     port_names: (Vec<String>, Vec<String>),
     meters: Option<MeterSupport>,
-    /// True if the capabilities declare plug-in editors.
-    editors: bool,
+    /// How the capabilities declare plug-in editors.
+    editors: Option<EditorMode>,
+    /// The streamed editor's window: the instance, its size and colour.
+    window: Option<(FxId, u16, u16, [u8; 3])>,
+    /// True once the client got the whole window.
+    window_sent: bool,
+    /// The picture request that waits for a change.
+    picture: Option<RequestId>,
     /// Every plug-in request, in order.
     plugin_requests: Vec<PluginRequest>,
     /// The sets that take back the last recall, and the pointers before it.
@@ -180,7 +190,10 @@ impl FakeLink {
             host_requests: Vec::new(),
             port_names: (Vec::new(), Vec::new()),
             meters: None,
-            editors: false,
+            editors: None,
+            window: None,
+            window_sent: false,
+            picture: None,
             plugin_requests: Vec::new(),
             undo: None,
         })))
@@ -343,10 +356,42 @@ impl FakeLink {
         }
     }
 
-    /// Declares plug-in editors in the capabilities, or not, from the next
+    /// Declares how the capabilities show plug-in editors, from the next
     /// hello.
-    pub fn set_editors(&self, editors: bool) {
+    pub fn set_editors(&self, editors: Option<EditorMode>) {
         self.0.borrow_mut().editors = editors;
+    }
+
+    /// Gives the streamed editor of `fx` a `width` × `height` window of one
+    /// colour. A picture request that waits gets it at once.
+    pub fn set_window(&self, fx: FxId, width: u16, height: u16, rgb: [u8; 3]) {
+        let mut engine = self.0.borrow_mut();
+        engine.window = Some((fx, width, height, rgb));
+        engine.window_sent = false;
+        if let Some(id) = engine.picture.take() {
+            let picture = engine.window_picture(None);
+            engine.answer_picture(id, picture);
+        }
+    }
+
+    /// Paints a rectangle of the window in `rgb`. A picture request that
+    /// waits gets it; else the fake drops it.
+    pub fn paint(&self, (x, y, width, height): (u16, u16, u16, u16), rgb: [u8; 3]) {
+        let mut engine = self.0.borrow_mut();
+        if let Some(id) = engine.picture.take() {
+            let picture = engine.window_picture(Some((x, y, width, height, rgb)));
+            engine.answer_picture(id, picture);
+        }
+    }
+
+    /// The input that the streamed editors got, in order.
+    pub fn editor_inputs(&self) -> Vec<EditorInput> {
+        (self.0.borrow().plugin_requests.iter())
+            .filter_map(|request| match request {
+                PluginRequest::Input(_, input) => Some(input.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Every plug-in request so far, in order.
@@ -437,7 +482,7 @@ impl FakeLink {
             }),
             meters: None,
             key_lags: Vec::new(),
-            plugin_editors: false,
+            plugin_editors: None,
         }
     }
 }
@@ -601,7 +646,23 @@ impl FakeEngine {
             }
             Request::Scene(scene) => self.scene(scene),
             Request::Show(show) => self.show_request(&show),
-            Request::Plugin(plugin) => self.plugin_request(plugin),
+            Request::Plugin(PluginRequest::Picture { fx, full })
+                if self.editors == Some(EditorMode::Stream) =>
+            {
+                self.plugin_requests
+                    .push(PluginRequest::Picture { fx, full });
+                let shows = self.window.is_some_and(|(window, ..)| window == fx);
+                if let Some(earlier) = self.picture.take() {
+                    self.outbox
+                        .push_back(EngineMessage::Response(earlier, Box::new(Response::Done)));
+                }
+                if !shows || (self.window_sent && !full) {
+                    self.picture = Some(id);
+                    return;
+                }
+                self.window_picture(None)
+            }
+            Request::Plugin(plugin) => self.plugin_request(&plugin),
             Request::HandOver => {
                 self.hand_overs += 1;
                 Response::Done
@@ -817,17 +878,63 @@ impl FakeEngine {
         }
     }
 
+    /// The window's picture: the whole window, or one painted rectangle.
+    fn window_picture(&mut self, painted: Option<(u16, u16, u16, u16, [u8; 3])>) -> Response {
+        let Some((fx, width, height, rgb)) = self.window else {
+            return Response::Failed(Failure::Unsupported);
+        };
+        let (x, y, w, h, rgb) = painted.unwrap_or((0, 0, width, height, rgb));
+        self.window_sent = true;
+        let pixels = rgb.repeat(usize::from(w) * usize::from(h));
+        Response::Picture(Box::new(Picture {
+            fx,
+            windows: vec![PictureWindow {
+                id: 1,
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }],
+            rects: vec![PictureRect {
+                window: 1,
+                x,
+                y,
+                width: w,
+                height: h,
+                pixels: miniz_oxide::deflate::compress_to_vec(&pixels, 1),
+            }],
+            control: true,
+        }))
+    }
+
+    fn answer_picture(&mut self, id: RequestId, picture: Response) {
+        self.outbox
+            .push_back(EngineMessage::Response(id, Box::new(picture)));
+    }
+
     /// Answers a plug-in request from the fake catalogue.
-    fn plugin_request(&mut self, request: PluginRequest) -> Response {
-        self.plugin_requests.push(request);
+    fn plugin_request(&mut self, request: &PluginRequest) -> Response {
+        self.plugin_requests.push(request.clone());
         let plugin_of = |fx| {
             let instance = self.show.fx(fx).ok()?;
             instance.plugin.as_deref()
         };
-        match request {
+        match *request {
             PluginRequest::Catalog => {
                 Response::Plugins(fake_plugins().into_iter().map(|(p, _)| p).collect())
             }
+            PluginRequest::StopPicture | PluginRequest::Input(..)
+                if self.editors == Some(EditorMode::Stream) =>
+            {
+                if let Some(earlier) = self.picture.take() {
+                    self.outbox
+                        .push_back(EngineMessage::Response(earlier, Box::new(Response::Done)));
+                }
+                Response::Done
+            }
+            PluginRequest::Picture { .. }
+            | PluginRequest::StopPicture
+            | PluginRequest::Input(..) => Response::Failed(Failure::Unsupported),
             PluginRequest::Params(fx) => {
                 let params = plugin_of(fx).and_then(|data| {
                     let (_, params) = fake_plugins()
@@ -845,7 +952,7 @@ impl FakeEngine {
                     Response::PluginState(data.state.clone())
                 }),
             PluginRequest::OpenEditor(fx) | PluginRequest::CloseEditor(fx) => {
-                if self.editors && plugin_of(fx).is_some() {
+                if self.editors.is_some() && plugin_of(fx).is_some() {
                     Response::Done
                 } else {
                     Response::Failed(Failure::Unsupported)

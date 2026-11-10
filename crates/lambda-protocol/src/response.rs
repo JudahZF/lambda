@@ -292,4 +292,8 @@ pub enum Response {
     /// One preset, with its content: the export.
     #[n(18)]
     Preset(#[n(0)] Box<lambda_model::Preset>),
+    /// The picture of a plug-in's window since the client's last one
+    /// ([`crate::PluginRequest::Picture`]).
+    #[n(19)]
+    Picture(#[n(0)] Box<crate::Picture>),
 }

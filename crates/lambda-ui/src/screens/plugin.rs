@@ -15,11 +15,15 @@
 //! bypass parameter is not a row: the page's Bypass is the one bypass, and
 //! a note says when the plug-in's own bypass is on.
 //!
-//! When the engine shows editors (`Capabilities::plugin_editors`) and the
-//! plug-in has one, "Open editor" opens the plug-in's own window on the
+//! When the engine shows editors on its screen (`EditorMode::Screen`) and
+//! the plug-in has one, "Open editor" opens the plug-in's own window on the
 //! engine's screen; while it is open, "Show editor" brings it to the front
-//! and "Close editor" closes it. Values changed in the window come back as
-//! show values.
+//! and "Close editor" closes it. When the engine streams editors
+//! (`EditorMode::Stream`), the page head has "Editor | Parameters": the
+//! editor tab docks the plug-in's window in the page ([`editor`]), with
+//! the touch-and-slide fader under it; "Close editor" closes it for every
+//! client, and leaving the page only stops the picture. Values changed in
+//! the window come back as show values.
 //!
 //! The show keeps a plug-in's state only when a client asks: "Store state
 //! in show" sends `PluginRequest::State`, and the engine commits the saved
@@ -35,16 +39,20 @@ use std::collections::HashMap;
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{
     Edit, FxId, FxInstance, FxKind, MAX_LATENCY_RESERVE, ParamRef, ParamValue, PluginFx,
-    PluginPlatform, PluginRef, Show,
+    PluginParamId, PluginPlatform, PluginRef, Show,
 };
-use lambda_protocol::{EditorState, PluginParam, PluginRequest, RequestId, Response};
+use lambda_protocol::{EditorMode, EditorState, PluginParam, PluginRequest, RequestId, Response};
 
 use crate::app::{Armed, Command, Cx};
 use crate::scale::{Curve, Format, Scale};
 use crate::theme::widgets::{
-    ButtonKind, action, button, note, number, paint_text, slider, text, toggle_at, two_step,
+    ButtonKind, action, button, note, number, paint_text, slider, tabs, text, toggle_at, two_step,
 };
+
+mod editor;
+
 use crate::theme::{LINE, ROW, Role, Token, radius, space};
+pub use editor::holds_keys;
 
 /// The scale of a normalized plug-in value.
 const NORMALIZED: Scale = Scale {
@@ -71,6 +79,14 @@ pub struct PluginView {
     pub live_params: HashMap<FxId, bool>,
     /// The instance whose editor the engine refused to open last.
     pub refused: Option<FxId>,
+    /// True when a streamed editor's page shows its parameter list.
+    pub parameters: bool,
+    /// The parameter touched last of each instance: in its window or on a
+    /// slider of the page.
+    touched: HashMap<FxId, PluginParamId>,
+    /// The engine's touched parameter of each instance, as the page last
+    /// saw it.
+    engine_touched: HashMap<FxId, Option<PluginParamId>>,
     /// Requests that are asked for and not answered yet. `None` until the
     /// request has an ID.
     asked: Vec<(PluginRequest, Option<RequestId>)>,
@@ -80,23 +96,40 @@ impl PluginView {
     /// Asks for `request` unless it is asked for already.
     pub fn ask(&mut self, request: PluginRequest, commands: &mut Vec<Command>) {
         if self.asked.iter().all(|(asked, _)| *asked != request) {
-            self.asked.push((request, None));
+            self.asked.push((request.clone(), None));
             commands.push(Command::Plugin(request));
         }
     }
 
     /// True while `request` waits for its answer.
-    pub fn asking(&self, request: PluginRequest) -> bool {
-        self.asked.iter().any(|(asked, _)| *asked == request)
+    pub fn asking(&self, request: &PluginRequest) -> bool {
+        self.asked.iter().any(|(asked, _)| asked == request)
     }
 
     /// Notes the ID of a request that went out.
-    pub fn sent(&mut self, id: RequestId, request: PluginRequest) {
+    pub fn sent(&mut self, id: RequestId, request: &PluginRequest) {
         if let Some((_, slot)) =
-            (self.asked.iter_mut()).find(|(asked, slot)| *asked == request && slot.is_none())
+            (self.asked.iter_mut()).find(|(asked, slot)| asked == request && slot.is_none())
         {
             *slot = Some(id);
         }
+    }
+
+    /// The parameter of `fx` that the operator touched last: `engine`, the
+    /// engine's newest window edit, when it is new to the page, else the
+    /// last one that the page saw or moved.
+    pub fn touched(&mut self, fx: FxId, engine: Option<PluginParamId>) -> Option<PluginParamId> {
+        if self.engine_touched.insert(fx, engine) != Some(engine)
+            && let Some(param) = engine
+        {
+            self.touched.insert(fx, param);
+        }
+        self.touched.get(&fx).copied()
+    }
+
+    /// The operator moved `param` of `fx` on the page.
+    pub fn touch(&mut self, fx: FxId, param: PluginParamId) {
+        self.touched.insert(fx, param);
     }
 
     /// The IDs of the requests that wait for an answer.
@@ -128,12 +161,16 @@ impl PluginView {
                 self.refused = None;
             }
             // A lost answer is asked for again; a state answer comes as a
-            // delta too; an editor's state comes in the detail meters.
+            // delta too; an editor's state comes in the detail meters; the
+            // session asks for pictures and sends input itself.
             (_, None)
             | (
                 PluginRequest::State(_)
                 | PluginRequest::OpenEditor(_)
-                | PluginRequest::CloseEditor(_),
+                | PluginRequest::CloseEditor(_)
+                | PluginRequest::Picture { .. }
+                | PluginRequest::StopPicture
+                | PluginRequest::Input(..),
                 Some(_),
             ) => {}
         }
@@ -197,24 +234,29 @@ pub fn plugin_detail(plugin: &PluginRef) -> String {
     )
 }
 
+/// How the linked engine shows plug-in editors, if it does.
+fn mode(cx: &Cx<'_>) -> Option<EditorMode> {
+    cx.mirror
+        .capabilities()
+        .and_then(|caps| caps.plugin_editors)
+}
+
 /// Opens (or brings to the front) the window of plug-in instance `fx`,
 /// when the engine shows editors and runs the plug-in. A double-click on
 /// an insert tile does it.
 pub fn open_editor(cx: &mut Cx<'_>, fx: &FxInstance) {
-    let shows = (cx.mirror.capabilities()).is_some_and(|caps| caps.plugin_editors);
+    let shows = mode(cx).is_some();
     if shows && cx.online && fx.kind == FxKind::Plugin && cx.mirror.runs_fx(fx.kind) {
         (cx.view.plugins).ask(PluginRequest::OpenEditor(fx.id), &mut cx.commands);
     }
 }
 
-/// The plug-in's own window: "Open editor", or "Show editor" and "Close
-/// editor" while it is open. Nothing when the engine does not show editors
-/// or the plug-in has none.
+/// The plug-in's own window on the engine's screen: "Open editor", or
+/// "Show editor" and "Close editor" while it is open. Nothing when the
+/// engine does not show editors there or the plug-in has none.
 fn editor(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId) {
     let mirror = cx.mirror;
-    let shows = mirror
-        .capabilities()
-        .is_some_and(|caps| caps.plugin_editors);
+    let shows = mode(cx) == Some(EditorMode::Screen);
     let Some(state) = mirror.plugin(fx).map(|live| &live.editor).filter(|_| shows) else {
         return;
     };
@@ -316,24 +358,111 @@ fn with_unit(text: &str, unit: &str) -> String {
     }
 }
 
-/// The generic parameter page of a plug-in instance: the plug-in, its
-/// editor, its latency reserve and latency, Store state in show, and one
-/// row per visible parameter. A placeholder (not `editable`) does not
+/// The page of a plug-in instance: the plug-in, then its streamed editor
+/// or its generic parameters. A placeholder (not `editable`) does not
 /// change.
 pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, editable: bool) {
-    let mirror = cx.mirror;
     text(ui, data.plugin.name.clone(), Role::Body, Token::Text);
     text(ui, plugin_detail(&data.plugin), Role::Body, Token::Dim);
     ui.add_space(space::S8);
-    if editable {
-        editor(ui, cx, fx.id);
+    let state = (cx.mirror.plugin(fx.id))
+        .map(|live| live.editor.clone())
+        .filter(|state| *state != EditorState::None);
+    match state {
+        Some(state) if editable && mode(cx) == Some(EditorMode::Stream) => {
+            streamed(ui, cx, fx.id, data, &state);
+        }
+        _ => {
+            if editable {
+                editor(ui, cx, fx.id);
+            }
+            parameters(ui, cx, fx, data, editable);
+        }
     }
+}
+
+/// The page of a plug-in whose editor the engine streams: "Editor |
+/// Parameters", the editor buttons, then the docked editor and the
+/// touch-and-slide fader, or the parameters. A failed open shows the
+/// reason and the parameters.
+fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &EditorState) {
+    let control = (cx.mirror.picture()).is_some_and(|picture| picture.fx == fx && picture.control);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        let selected = usize::from(cx.view.plugins.parameters);
+        if let Some(tab) = tabs(ui, &["Editor", "Parameters"], selected) {
+            cx.view.plugins.parameters = tab == 1;
+        }
+        ui.add_space(space::S8);
+        let open = match state {
+            EditorState::Open if control => None,
+            EditorState::Open => Some(("Take over", true)),
+            EditorState::Opening => Some(("Opening editor…", false)),
+            _ => Some(("Open editor", true)),
+        };
+        if let Some((label, ready)) = open
+            && button(ui, label, ButtonKind::Primary, ready && cx.online)
+                .on_hover_text("The plug-in's own window, in this page")
+                .clicked()
+        {
+            (cx.view.plugins).ask(PluginRequest::OpenEditor(fx), &mut cx.commands);
+        }
+        if *state == EditorState::Open
+            && button(ui, "Close editor", ButtonKind::Outline, cx.online)
+                .on_hover_text("Closes the window for every client")
+                .clicked()
+        {
+            (cx.view.plugins).ask(PluginRequest::CloseEditor(fx), &mut cx.commands);
+        }
+    });
+    ui.add_space(space::S8);
+    if cx.view.plugins.refused == Some(fx) {
+        note(ui, "The engine did not open the window.", Token::Warn);
+    }
+    if let EditorState::Failed(reason) = state {
+        note(ui, reason, Token::Warn);
+        ui.add_space(space::S8);
+        if let Some(params) = parameter_list(ui, cx, fx) {
+            rows(ui, cx, fx, data, &params, true);
+        }
+        return;
+    }
+    if cx.view.plugins.parameters {
+        let instance = cx.mirror.show().and_then(|show| show.fx(fx).ok()).cloned();
+        if let Some(instance) = instance {
+            parameters(ui, cx, &instance, data, true);
+        }
+        return;
+    }
+    match state {
+        EditorState::Open => {
+            editor::docked(ui, cx, fx);
+            ui.add_space(space::S8);
+            let params = parameter_list(ui, cx, fx).unwrap_or_default();
+            editor::touch_fader(ui, cx, fx, data, &params, true);
+        }
+        EditorState::Opening => text(ui, "Opening the plug-in's window…", Role::Body, Token::Dim),
+        _ => text(
+            ui,
+            "The editor is closed. Open it to work the plug-in's own controls here.",
+            Role::Body,
+            Token::Dim,
+        ),
+    }
+}
+
+/// The generic parameters of a plug-in instance: its editor buttons on the
+/// engine's screen, its latency reserve and latency, Store state in show,
+/// and one row per visible parameter (under the touch-and-slide fader when
+/// the engine shows editors on its screen).
+fn parameters(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, editable: bool) {
+    let mirror = cx.mirror;
     reserve(ui, cx, fx.id, data.reserve, editable);
     if let Some(show) = mirror.show() {
         latency(ui, cx, show, fx.id);
     }
     let request = PluginRequest::State(fx.id);
-    let storing = cx.view.plugins.asking(request);
+    let storing = cx.view.plugins.asking(&request);
     let label = if storing {
         "Storing state…"
     } else {
@@ -349,18 +478,29 @@ pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, edit
         cx.view.plugins.ask(request, &mut cx.commands);
     }
     ui.add_space(space::S8);
-    let live = mirror.plugin(fx.id);
-    let from_plugin = live.is_some_and(|live| live.params);
-    if cx.view.plugins.live_params.insert(fx.id, from_plugin) != Some(from_plugin) && from_plugin {
-        cx.view.plugins.params.remove(&fx.id);
+    let Some(params) = parameter_list(ui, cx, fx.id) else {
+        return;
+    };
+    if editable && mode(cx) == Some(EditorMode::Screen) {
+        editor::touch_fader(ui, cx, fx.id, data, &params, editable);
+        ui.add_space(space::S8);
     }
-    let params = match cx.view.plugins.params.get(&fx.id) {
+    rows(ui, cx, fx.id, data, &params, editable);
+}
+
+/// The parameter list of plug-in `fx`, once it came: asks for it (again
+/// when the engine's list starts to come from the running plug-in), with a
+/// line while it is not there.
+fn parameter_list(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId) -> Option<Vec<PluginParam>> {
+    let from_plugin = cx.mirror.plugin(fx).is_some_and(|live| live.params);
+    if cx.view.plugins.live_params.insert(fx, from_plugin) != Some(from_plugin) && from_plugin {
+        cx.view.plugins.params.remove(&fx);
+    }
+    match cx.view.plugins.params.get(&fx) {
         None => {
-            cx.view
-                .plugins
-                .ask(PluginRequest::Params(fx.id), &mut cx.commands);
+            (cx.view.plugins).ask(PluginRequest::Params(fx), &mut cx.commands);
             text(ui, "Loading parameters…", Role::Body, Token::Dim);
-            return;
+            None
         }
         Some(None) => {
             note(
@@ -368,11 +508,10 @@ pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, edit
                 "The engine has no parameter list for this plug-in.",
                 Token::Warn,
             );
-            return;
+            None
         }
-        Some(Some(params)) => params.clone(),
-    };
-    rows(ui, cx, fx.id, data, &params, editable);
+        Some(Some(params)) => Some(params.clone()),
+    }
 }
 
 /// The rows of the visible parameters of plug-in `fx`, with the note of
@@ -442,6 +581,7 @@ fn rows(
                 (new * steps).round() / steps
             };
             cx.set(ParamRef::Plugin(fx, param.id), ParamValue::Number(new));
+            cx.view.plugins.touch(fx, param.id);
         }
     }
 }

@@ -627,14 +627,17 @@ popout title show the plug-in's name, not "Plug-in"; a long name ends in
 an ellipsis. A plug-in's page (`screens/plugin.rs`) has, in order:
 
 - the plug-in's name, then vendor, version and platform in the dim token;
-- when the engine shows editors and the plug-in has one, "Open editor"
-  (the primary button of the page); while the window is open, "Show
-  editor" (to the front) and "Close editor" beside it; a failed open's
-  reason in the warning token; when the UI is not the engine's own
-  (`EngineLink::is_local` is false), one dim line: "The window opens on the
-  engine's screen." A double-click on a plug-in's insert tile or block
-  opens the window too. With no editor, there is no button: the page is the
-  way to work;
+- when the engine shows editors on its screen (`EditorMode::Screen`,
+  macOS) and the plug-in has one, "Open editor" (the primary button of the
+  page); while the window is open, "Show editor" (to the front) and "Close
+  editor" beside it; a failed open's reason in the warning token; when the
+  UI is not the engine's own (`EngineLink::is_local` is false), one dim
+  line: "The window opens on the engine's screen." A double-click on a
+  plug-in's insert tile or block opens the window too. With no editor,
+  there is no button: the page is the way to work. When the engine streams
+  editors, the page is the streamed editor page below instead;
+- the touch-and-slide fader (below), when the engine shows editors on its
+  screen, at the top of the parameter list;
 - its latency reserve as a number field with Apply, then "Confirm:
   recompiles" (a new reserve recompiles the show), and under it one line:
   the latency that the rack's plug-ins report and the latency that the rack
@@ -654,6 +657,48 @@ an ellipsis. A plug-in's page (`screens/plugin.rs`) has, in order:
   row, the worker's bypass of the slot, with the latency kept) is the one
   bypass. When the plug-in's own bypass is on, a warning note says so, with
   "Turn off".
+
+**Streamed editor** (`EditorMode::Stream`, Linux; `screens/plugin/editor.rs`).
+When the plug-in has an editor, the page head has the two-way tabs
+"Editor | Parameters" and the editor buttons: "Open editor" while the
+window is closed (also "Opening editor…", not active, while it opens),
+"Take over" while it is open and another client holds it, and "Close
+editor", which closes it for every client. The Parameters tab is the page
+above (reserve, latency, Store state, the rows). The Editor tab:
+
+- *Open*: the plug-in's own window, docked and centred in the page. One
+  window pixel is `floor(pixels per point)` screen pixels, at least 1, so
+  the picture stays sharp: at 1:1 on a normal display, at 2:1 on a 2× one
+  (nearest filtering); a page that is too narrow or short scales it down
+  to fit (linear filtering), never up past that. Pop-ups (menus,
+  drop-downs) draw over it at their place, at the same scale, and may reach
+  past it. Under it, the touch-and-slide fader. While another client holds
+  the editor, a dim line says so and the picture takes no input.
+- *Opening*: "Opening the plug-in's window…"; *Closed*: one dim line;
+  *Failed*: the reason in the warning token, then the parameter rows.
+- Input, while this client holds the editor: the pointer and the wheel go
+  to the plug-in while the pointer is over the picture or a pop-up (or a
+  drag that started there goes on, also outside); the wheel then does not
+  scroll the page. A click on the picture gives it the keys: keys and
+  typed text go to the plug-in (Tab and the arrows too), Lambda's own
+  shortcuts do not fire, and Esc only takes the keys back, as a click
+  elsewhere does. Shift, Ctrl and Alt follow. Touch works as a pointer.
+- Leaving the page, or the Parameters tab, stops the picture; the window
+  stays open. The insert popout and the FX overlay both show the editor,
+  as both show the plug-in page.
+
+**Touch and slide** (after the Waves eMotion LV1 mixer). One large
+horizontal fader, the full width of the page, for the parameter that the
+operator touched last: in the plug-in's window (the engine's
+`PluginLive::touched`) or on a slider of the parameter rows, whichever came
+last. It shows the parameter's name at the left and the plug-in's text with
+the unit at the right. A drag moves the value relative to where it is: at
+full speed near the fader, slower as the finger moves above or below it (a
+tenth at 120 points away), and a tenth with Shift. A stepped parameter
+snaps to its steps; an on/off parameter is a large toggle that reads the
+plug-in's text. Before anything is touched it reads: "Touch a control in
+the plug-in's window: it comes here for fine control." A write is a normal
+parameter set.
 
 At the right: the sends card (on, pre fader, remove, level and pan of each
 send, and Add send) and the output card (pan, fader and meter, Mute, PFL,
@@ -1137,9 +1182,9 @@ Compressor` (a plug-in's own name), what it does (`Safe`, `Not safe`,
 
 ## 7. Not done
 
-- Views for plug-ins: a plug-in has the generic parameter page, and on
-  macOS its own window on the engine's screen. The plug-in's window inside
-  the UI (Superposition's window stream) comes later.
+- The streamed plug-in editor on macOS: a macOS engine shows the window on
+  its own screen only. Floating editor windows inside the UI: the editor
+  is docked in the plug-in page.
 - Export and import of presets. The UI has no file dialogs, as it also
   runs in a browser and on a remote link. The engine's `Get` and `Save`
   are the export and the import for other tools.

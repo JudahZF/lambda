@@ -2686,6 +2686,7 @@ dependencies = [
  "mdns-sd",
  "midir",
  "minicbor",
+ "miniz_oxide",
  "quanta-aes67",
  "quanta-audio-io",
  "rcgen",
@@ -2699,6 +2700,7 @@ dependencies = [
  "sp-shared-memory",
  "sp-shared-memory-os",
  "sp-supervisor",
+ "sp-window-stream",
  "sp-wine",
  "thiserror 2.0.18",
  "tokio",
@@ -2742,6 +2744,7 @@ dependencies = [
  "lambda-dsp",
  "lambda-model",
  "lambda-protocol",
+ "miniz_oxide",
  "uuid",
 ]
 

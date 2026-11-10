@@ -22,15 +22,21 @@
 //! - **Values and states**: `set_value`, `set_state` and `save_state` reach
 //!   the worker through its control pipes, on the supervisor thread.
 //! - **Live state**: the live parameter list and display texts, window
-//!   edits and the editor windows ([`live`], and "Live state" and "Editors"
-//!   in [`supervisor`]). On Linux the workers get a private Xvfb display,
-//!   so a window can open, but nobody sees it: the host reports no editor
-//!   capability there until the window stream exists.
+//!   edits, the last touched parameter and the editor windows ([`live`],
+//!   and "Live state" and "Editors" in [`supervisor`]).
+//! - **Editors**: on macOS a window on the engine's screen. On Linux the
+//!   workers draw on a private Xvfb display that [`PluginHost`] starts, and
+//!   the window stream ([`stream`]) sends the pictures to the clients and
+//!   takes their input. Without the streamer, Linux shows no editors.
 
 mod catalog;
 mod lane;
 mod live;
+#[cfg(target_os = "linux")]
+mod picture;
 mod state;
+#[cfg(target_os = "linux")]
+mod stream;
 mod supervisor;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,6 +52,8 @@ use lambda_protocol::{EditorState, ParamText, PluginLive, PluginParam};
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
 
 pub use crate::plugin_settings::PluginSettings;
+#[cfg(target_os = "linux")]
+pub use stream::{Answer, StreamHandle};
 pub use supervisor::{RESTART_LIMIT, RESTART_WINDOW, SupervisorConfig, helper_dir};
 
 use lane::{Lane, LaneShared};
@@ -54,16 +62,24 @@ use supervisor::{Command, OpenRack, Shared, Supervisor, lock};
 /// How long `save_state` waits for the worker.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The plug-in side of a host: the supervisor thread. Dropping it stops
-/// every worker.
+/// The plug-in side of a host: the supervisor thread, and on Linux the
+/// private display and the window stream. Dropping it stops every worker.
 pub struct PluginHost {
     handle: Plugins,
     thread: Option<JoinHandle<()>>,
+    /// The streamer and its relay, which [`PluginHost::drop`] stops first.
+    #[cfg(target_os = "linux")]
+    stream: Option<stream::EditorStream>,
+    /// The display of the plug-in windows, which outlives the workers.
+    #[cfg(target_os = "linux")]
+    _display: Option<sp_supervisor::PrivateDisplay>,
 }
 
 impl PluginHost {
     /// Starts the supervisor thread. It scans first; racks that open
-    /// meanwhile start when their plug-ins are found.
+    /// meanwhile start when their plug-ins are found. On Linux it first
+    /// starts the private display and, when the helper directory has it,
+    /// the window streamer on it; a note says when either does not start.
     ///
     /// # Errors
     ///
@@ -73,7 +89,17 @@ impl PluginHost {
         let generations = Arc::new(AtomicU64::new(1));
         let (commands, receiver) = mpsc::channel();
         let window_cap = config.window_cap;
-        let supervisor = Supervisor::new(config, Arc::clone(&shared), Arc::clone(&generations));
+        #[cfg(target_os = "linux")]
+        let (display, stream) = editor_display(&config.helpers, &shared);
+        let supervisor = Supervisor::new(
+            config,
+            Arc::clone(&shared),
+            Arc::clone(&generations),
+            #[cfg(target_os = "linux")]
+            display
+                .as_ref()
+                .map(sp_supervisor::PrivateDisplay::environment),
+        );
         let thread = thread::Builder::new()
             .name("lambda-plugins".into())
             .spawn(move || supervisor.run(&receiver))?;
@@ -84,8 +110,14 @@ impl PluginHost {
                 generations,
                 next_rack: Arc::new(AtomicU64::new(1)),
                 window_cap,
+                #[cfg(target_os = "linux")]
+                stream: stream.as_ref().map(stream::EditorStream::handle),
             },
             thread: Some(thread),
+            #[cfg(target_os = "linux")]
+            stream,
+            #[cfg(target_os = "linux")]
+            _display: display,
         })
     }
 
@@ -97,6 +129,8 @@ impl PluginHost {
 
 impl Drop for PluginHost {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        drop(self.stream.take());
         let _ = self.handle.commands.send(Command::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -113,6 +147,9 @@ pub struct Plugins {
     next_rack: Arc<AtomicU64>,
     /// [`SupervisorConfig::window_cap`].
     window_cap: Option<Duration>,
+    /// The window stream's relay, when editors stream (Linux).
+    #[cfg(target_os = "linux")]
+    stream: Option<StreamHandle>,
 }
 
 impl std::fmt::Debug for Plugins {
@@ -150,6 +187,12 @@ impl Plugins {
     /// The scans that ended, the first at start included.
     pub fn scans(&self) -> u64 {
         lock(&self.shared).completed
+    }
+
+    /// The window stream's relay, when the host streams editors (Linux).
+    #[cfg(target_os = "linux")]
+    pub fn stream(&self) -> Option<&StreamHandle> {
+        self.stream.as_ref()
     }
 
     /// Makes the first segment's bank pair and the lane that maps it.
@@ -260,6 +303,7 @@ impl RackHost for Plugins {
             editor: view.editor.clone(),
             texts,
             params: view.params.is_some(),
+            touched: view.touched,
         };
         Some((live, shared.mark))
     }
@@ -295,6 +339,46 @@ impl RackLane for NoLane {
     fn wake(&self) {}
 
     fn set_window(&mut self, _window: Duration) {}
+}
+
+/// Starts the private display of the plug-in windows and, when `helpers`
+/// has the streamer, the window stream on it. Each failure is a note.
+#[cfg(target_os = "linux")]
+fn editor_display(
+    helpers: &std::path::Path,
+    shared: &Arc<Mutex<Shared>>,
+) -> (
+    Option<sp_supervisor::PrivateDisplay>,
+    Option<stream::EditorStream>,
+) {
+    let display = match sp_supervisor::PrivateDisplay::start() {
+        Ok(display) => display,
+        Err(error) => {
+            lock(shared).notes.push(format!(
+                "no private display (Xvfb) for plug-in windows and Windows scans: {error}; \
+                 plug-in editors do not show"
+            ));
+            return (None, None);
+        }
+    };
+    let stream = match stream::streamer(helpers) {
+        None => {
+            lock(shared).notes.push(format!(
+                "no {} in {}: plug-in editors do not show",
+                stream::STREAMER,
+                helpers.display()
+            ));
+            None
+        }
+        Some(streamer) => stream::EditorStream::start(&streamer, &display, Arc::clone(shared))
+            .map_err(|error| {
+                lock(shared)
+                    .notes
+                    .push(format!("{error}: plug-in editors do not show"));
+            })
+            .ok(),
+    };
+    (Some(display), stream)
 }
 
 /// The CPU set of `cores`, or `None` if it has none that this system can

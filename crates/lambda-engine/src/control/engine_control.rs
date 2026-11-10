@@ -292,7 +292,7 @@ impl EngineControl {
                 .plans
                 .back()
                 .map_or_else(Vec::new, |plan| plan.key_lags()),
-            plugin_editors: self.racks.as_ref().is_some_and(|racks| racks.editors),
+            plugin_editors: self.racks.as_ref().and_then(|racks| racks.editors),
         }
     }
 
@@ -389,7 +389,7 @@ impl EngineControl {
             }
             Request::Show(request) => self.show_request(from, request, now, out),
             Request::Scene(request) => self.scene_request(request, now, out),
-            Request::Plugin(request) => self.plugin_request(request, now, out),
+            Request::Plugin(request) => self.plugin_request(&request, now, out),
             // The host's redundancy role answers these; an engine alone has
             // no role.
             Request::HandOver | Request::Peer(_) => Response::Failed(Failure::NotProtected),
@@ -872,11 +872,11 @@ impl EngineControl {
 
     fn plugin_request(
         &mut self,
-        request: PluginRequest,
+        request: &PluginRequest,
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
-        let fx = match request {
+        let fx = match *request {
             PluginRequest::Catalog => {
                 return Response::Plugins(
                     self.racks
@@ -888,6 +888,12 @@ impl EngineControl {
             | PluginRequest::State(fx)
             | PluginRequest::OpenEditor(fx)
             | PluginRequest::CloseEditor(fx) => fx,
+            // The host's editor stream answers these before the engine.
+            PluginRequest::Picture { .. }
+            | PluginRequest::StopPicture
+            | PluginRequest::Input(..) => {
+                return Response::Failed(Failure::Unsupported);
+            }
         };
         let data = match self.show.fx(fx) {
             Ok(instance) => instance.plugin.as_deref().cloned(),
@@ -897,14 +903,17 @@ impl EngineControl {
             return self.invalid(ModelError::PluginData(fx));
         };
         match request {
-            PluginRequest::Catalog => Response::Failed(Failure::Unsupported),
+            PluginRequest::Catalog
+            | PluginRequest::Picture { .. }
+            | PluginRequest::StopPicture
+            | PluginRequest::Input(..) => Response::Failed(Failure::Unsupported),
             PluginRequest::OpenEditor(_) | PluginRequest::CloseEditor(_) => {
                 let open = matches!(request, PluginRequest::OpenEditor(_));
                 let running = self.plans.back().is_some_and(|plan| plan.runs_plugin(fx));
                 let sent = self
                     .racks
                     .as_mut()
-                    .filter(|racks| racks.editors && running)
+                    .filter(|racks| racks.editors.is_some() && running)
                     .is_some_and(|racks| racks.host.editor(fx, open));
                 if sent {
                     Response::Done
