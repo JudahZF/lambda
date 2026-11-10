@@ -1516,3 +1516,81 @@ mod presets {
         assert!(cbor::encode(&message).len() < MAX_MESSAGE / 4);
     }
 }
+
+// ------------------------------------------------- scene pointers and undo
+
+/// The scene requests Go, Next, Previous, `SetNext` and Undo (indices 5 to
+/// 9), the failure `nothing-to-recall` (11), the edit `SetScenePointers`
+/// (45), the error `SceneLocked` (45), scene notes and lock (keys 6 and 7)
+/// and the show's pointers (key 19) round-trip and match the schema.
+#[test]
+fn scene_pointers_and_undo_round_trip_and_match_the_schema() {
+    use lambda_model::{SceneId, ScenePointers};
+    let next = SceneId(Uuid::from_u128(0x42));
+    let requests: Vec<ClientMessage> = [
+        SceneRequest::Go,
+        SceneRequest::Next,
+        SceneRequest::Previous,
+        SceneRequest::SetNext(Some(next)),
+        SceneRequest::SetNext(None),
+        SceneRequest::Undo,
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(scene, n)| ClientMessage::Request(RequestId(n), Request::Scene(scene)))
+    .collect();
+    for message in &requests {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* client-message]",
+        &cbor::encode(&requests),
+        "scene requests",
+    );
+    // array(1), then the index.
+    assert_eq!(cbor::encode(&SceneRequest::Go), [0x81, 5]);
+    assert_eq!(cbor::encode(&SceneRequest::Undo), [0x81, 9]);
+
+    let failed = EngineMessage::Response(
+        RequestId(7),
+        Box::new(Response::Failed(Failure::NothingToRecall)),
+    );
+    round_trip(&failed);
+    assert_matches_schema(
+        "engine-message",
+        &cbor::encode(&failed),
+        "nothing-to-recall",
+    );
+    assert_eq!(cbor::encode(&Failure::NothingToRecall), [11]);
+
+    let pointers = ScenePointers {
+        last: Some(VERSE),
+        next: Some(next),
+        undo: true,
+    };
+    let edits = vec![
+        Edit::SetScenePointers(pointers),
+        Edit::SetScenePointers(ScenePointers::default()),
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "SetScenePointers");
+    // array(2), index 45, then an empty map for the default.
+    assert_eq!(cbor::encode(&edits[1]), [0x82, 0x18, 45, 0xa0]);
+
+    let locked = ModelError::SceneLocked(VERSE);
+    round_trip(&locked);
+    assert_matches_schema("model-error", &cbor::encode(&locked), "SceneLocked");
+
+    let mut show = example_show();
+    show.scenes[0].notes = "House to half.".into();
+    show.scenes[0].locked = true;
+    show.pointers = ScenePointers {
+        last: Some(VERSE),
+        next: None,
+        undo: false,
+    };
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with scene pointers");
+}

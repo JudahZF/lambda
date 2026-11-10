@@ -201,6 +201,10 @@ pub enum Failure {
     /// The request would change a factory preset, or save a preset as one.
     #[n(10)]
     ReadOnly,
+    /// Go has no next scene, or Undo has no recall to take back. Nothing
+    /// changed.
+    #[n(11)]
+    NothingToRecall,
 }
 
 /// The engine's response to a request. CDDL `response`.

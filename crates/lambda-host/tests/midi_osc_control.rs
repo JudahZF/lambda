@@ -153,6 +153,8 @@ fn show() -> Show {
         ramp: Ramp::ZERO,
         values: show.capture(&scope),
         scope,
+        notes: String::new(),
+        locked: false,
     });
     show
 }

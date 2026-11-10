@@ -34,8 +34,9 @@ impl Show {
     /// and widths match, each FX instance sits in exactly one insert
     /// position, the bus graph has no cycle, no bus needs more input
     /// connections than its profile has, the AES67 streams fit the AES67
-    /// channels without overlap, and the layers are in their limits and
-    /// name only strips that exist.
+    /// channels without overlap, the layers are in their limits and name
+    /// only strips that exist, and the scene pointers name scenes that
+    /// exist.
     ///
     /// A receive's channel count comes from its SDP at run time, so for a
     /// receive only the first input is checked: it is an AES67 input, and no
@@ -60,6 +61,12 @@ impl Show {
         }
         self.check_templates()?;
         self.check_scenes()?;
+        for scene in [self.pointers.last, self.pointers.next]
+            .into_iter()
+            .flatten()
+        {
+            self.scene(scene)?;
+        }
         self.check_scope(&self.safes)?;
         self.check_midi()
     }

@@ -68,7 +68,9 @@ pub use preset::{
     MAX_PRESET_BYTES, MAX_PRESET_NAME_BYTES, Preset, PresetBody, PresetError, PresetFx, PresetId,
     PresetInput, PresetKind, PresetLabel, StripPreset, factory_preset, factory_presets,
 };
-pub use scene::{GroupSet, RecallPlan, RecallScope, Scene, ScopeRule, Setting, StripSet};
+pub use scene::{
+    GroupSet, RecallPlan, RecallScope, Scene, ScenePointers, ScopeRule, Setting, StripSet,
+};
 pub use show::{ClockSource, CueBus, CueSource, FORMAT_VERSION, Format, Show};
 pub use starter::{STANDARD_TEMPLATE, Starter, standard_template};
 pub use strip::{

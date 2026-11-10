@@ -381,12 +381,41 @@ are atomics in the plan; the control thread reads them about every 33 ms
   surface shows. No engine runs them; every engine keeps them with the
   show, so every UI on that engine sees the same layers. A removed strip
   leaves its columns empty. Layer edits need no new DSP plan.
+- Scenes (show key 11) store values, never structure. A scene has notes
+  (key 6) and a lock (key 7), each left out of the document at its
+  default. A locked scene keeps its scope and its stored values and cannot
+  be removed (`ModelError::SceneLocked`); its name, number, ramp, notes and
+  lock still change, and it recalls as usual.
+- Scene pointers (`ScenePointers`, show key 19) name the last recalled
+  scene and the next scene. Scenes are in the order of their numbers.
+  `Recall` and `Go` (a recall of the next scene) make the scene the last
+  scene and the scene after it the next scene; past the last scene there
+  is none. Next, Previous and SetNext move only the next scene. The engine
+  commits each pointer change as one `Edit::SetScenePointers` with no new
+  plan, so every client sees it and autosave keeps it. As every
+  `Change::Edits`, it makes a transaction with an older base stale. A
+  removed scene leaves no pointer to it.
+- Undo of a recall: the engine keeps one undo record in memory: the show's
+  value of each parameter that the last recall set, as it was just before
+  it (a running ramp counts as its target), the pointers before it and the
+  scene's ramp time. `SceneRequest::Undo` recalls those values over that
+  ramp time (the recall safes apply, as to every recall), puts the
+  pointers back and drops the record. Values that the operator changed
+  after the recall go back too. A new recall replaces the record. A show
+  load, a new show, an engine restart and an edit that removes an object
+  that the record names (the object of a stored value, or a scene of its
+  pointers) drop it. The pointers' `undo` flag tells clients that a record
+  exists: the engine clears it in a show that it loads or starts with, and
+  in the same commit as an edit that drops the record. MIDI and OSC
+  recalls are scene requests to the engine, so they set the pointers and
+  the record too. An engine that follows in a protected group gets the
+  pointers with the main's edits, but no record.
 - The show document and every protocol message are CBOR (`minicbor`, integer
   map keys, deterministic encoding). `spec/protocol.cddl` is the schema.
 - The show format version is 1. A show section that holds only defaults is
-  left out of the document (the AES67 section, key 15, and the layers,
-  key 16), so a document written before the section existed loads
-  unchanged. A change that an
+  left out of the document (the AES67 section, key 15, the layers, key 16,
+  and the scene pointers, key 19), so a document written before the
+  section existed loads unchanged. A change that an
   older document cannot express gets a new format version and a migration
   in `migrate.rs`.
 - A channel template fills a new channel's inserts. Each position holds an
@@ -1418,6 +1447,11 @@ a unit file and a README; it needs the glibc version that the README names.
   `lambda-dsp`, which has no IDs or names of this kind). Applying a preset
   is not an engine request. Not yet: presets inside a show, sends in a
   strip preset, factory strip presets.
+- Scenes (10 November 2026): one order of the scenes, by number; no named
+  cue lists, no per-parameter fade times, no scene that recalls another
+  engine. Undo takes back one recall, from memory, and is not an undo of
+  edits. Go, Next and Previous are scene requests; MIDI and OSC messages
+  for them come later, in the host.
 - Protocol 1.0 is not released yet, so until the first release it changes
   in place (direct outputs, the host report, MIDI learn messages, the
   show requests New, SaveAs, Delete and Rename, and the preset requests

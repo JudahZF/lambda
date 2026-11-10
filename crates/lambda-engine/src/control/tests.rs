@@ -11,7 +11,8 @@ use lambda_model::{
     Channel, ChannelId, ClockSource, GroupSet, InsertCount, PacketTime, ParamGroup, PtpDomain,
     RecallScope, SceneId, ScopeRule, ShowId, SourceSide, StripSet,
 };
-use lambda_protocol::{Chunk, ProtocolVersion, Transaction};
+use lambda_model::{Scene, ScenePointers};
+use lambda_protocol::{Chunk, ProtocolVersion, SceneRequest, Transaction};
 
 use super::*;
 use crate::cost::{BudgetPercent, Op, WorkerChoice};
@@ -1767,4 +1768,309 @@ fn preset_requests_are_answered_with_and_without_a_store() {
         ask(&mut alone, PresetRequest::Save(Box::new(mine))),
         Response::Failed(Failure::Storage)
     );
+}
+
+/// A show with one channel and scenes 1, 2 and 5 that store its fader at
+/// -10, -20 and -30 dB, with `ramp`. The fader is at 0 dB.
+fn pointer_fixture(ramp: Ramp) -> (Show, ParamRef, [SceneId; 3]) {
+    let mut show = show_with_channel(channel("One"));
+    let fader = ParamRef::Channel(show.channels[0].id, ChannelParam::Fader);
+    let scope = RecallScope(vec![ScopeRule {
+        strips: StripSet::All,
+        groups: GroupSet::EMPTY.with(ParamGroup::FaderMute),
+    }]);
+    let scenes = [
+        SceneId::generate(),
+        SceneId::generate(),
+        SceneId::generate(),
+    ];
+    for (id, (number, db)) in scenes.iter().zip([(1, -10.0), (2, -20.0), (5, -30.0)]) {
+        show.channels[0].fader_db = db;
+        let scene = Scene::capture(&show, *id, number, "", ramp, scope.clone());
+        show.scenes.push(scene);
+    }
+    show.channels[0].fader_db = 0.0;
+    (show, fader, scenes)
+}
+
+fn scene(control: &mut EngineControl, scene: SceneRequest, now: Instant) -> Response {
+    request(control, Request::Scene(scene), now)
+}
+
+fn fader_db(control: &EngineControl) -> f32 {
+    control.show().channels[0].fader_db
+}
+
+fn pointers(last: Option<SceneId>, next: Option<SceneId>, undo: bool) -> ScenePointers {
+    ScenePointers { last, next, undo }
+}
+
+/// Go recalls the next scene and moves the pointers in number order, over
+/// the gap from 2 to 5. Past the last scene there is no next scene, and Go
+/// fails and changes nothing. Every client's copy, replayed from its
+/// deltas, follows.
+#[test]
+fn go_recalls_the_next_scene_and_moves_the_pointers_for_every_client() {
+    let now = Instant::now();
+    let (show, _, [one, two, five]) = pointer_fixture(Ramp::ZERO);
+    let mut engine = engine(show.clone(), 32);
+    let mut out = vec![];
+    let clients = [ClientId(1), ClientId(2)];
+    for client in clients {
+        engine.control.handle(
+            Origin::Client(client),
+            Request::Subscribe(Subscribe {
+                state: StateMode::Snapshot,
+                ..Subscribe::default()
+            }),
+            now,
+            &mut out,
+        );
+    }
+    let control = &mut engine.control;
+    assert!(matches!(
+        scene(control, SceneRequest::SetNext(Some(one)), now),
+        Response::Committed(_)
+    ));
+    for (recalled, db, next) in [
+        (one, -10.0, Some(two)),
+        (two, -20.0, Some(five)),
+        (five, -30.0, None),
+    ] {
+        let response = control.handle(
+            Origin::Local,
+            Request::Scene(SceneRequest::Go),
+            now,
+            &mut out,
+        );
+        assert_eq!(response, Response::Committed(control.revision()));
+        assert_eq!(fader_db(control), db);
+        assert_eq!(
+            control.show().pointers,
+            pointers(Some(recalled), next, true)
+        );
+    }
+    let (before, revision) = (control.show().clone(), control.revision());
+    assert_eq!(
+        control.handle(
+            Origin::Local,
+            Request::Scene(SceneRequest::Go),
+            now,
+            &mut out
+        ),
+        Response::Failed(Failure::NothingToRecall)
+    );
+    assert_eq!((control.show(), control.revision()), (&before, revision));
+    for client in clients {
+        let mut copy = show.clone();
+        for outgoing in out.iter().filter(|outgoing| outgoing.to == client) {
+            if let EngineMessage::Delta(delta) = &outgoing.message {
+                copy.apply_change(&delta.change).unwrap();
+            }
+        }
+        assert_eq!(&copy, control.show(), "{client:?}");
+    }
+}
+
+/// Next and Previous move only the next scene. Next goes from none to the
+/// first scene and from the last to none; Previous goes from none to the
+/// last scene and stays on the first. A move that changes nothing commits
+/// nothing and answers `Done`.
+#[test]
+fn next_and_previous_move_the_next_scene_without_a_recall() {
+    let now = Instant::now();
+    let (show, _, [one, two, five]) = pointer_fixture(Ramp::ZERO);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    for expected in [Some(one), Some(two), Some(five), None, Some(one)] {
+        scene(control, SceneRequest::Next, now);
+        assert_eq!(control.show().pointers.next, expected);
+    }
+    scene(control, SceneRequest::SetNext(None), now);
+    for expected in [Some(five), Some(two), Some(one), Some(one)] {
+        scene(control, SceneRequest::Previous, now);
+        assert_eq!(control.show().pointers.next, expected);
+    }
+    let revision = control.revision();
+    assert_eq!(scene(control, SceneRequest::Previous, now), Response::Done);
+    assert_eq!(control.revision(), revision);
+    assert_eq!(fader_db(control), 0.0, "no recall");
+    assert_eq!(control.show().pointers.last, None);
+}
+
+/// A recall from the list sets the same pointers as Go: Go then goes on
+/// after the recalled scene.
+#[test]
+fn a_plain_recall_sets_the_pointers() {
+    let now = Instant::now();
+    let (show, _, [_, two, five]) = pointer_fixture(Ramp::ZERO);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::Recall(two), now);
+    assert_eq!(
+        control.show().pointers,
+        pointers(Some(two), Some(five), true)
+    );
+    scene(control, SceneRequest::Go, now);
+    assert_eq!(fader_db(control), -30.0);
+}
+
+/// Undo sets back what the recall changed, over the scene's ramp, also a
+/// value that the operator changed after the recall, and puts the pointers
+/// back. One level: a second Undo fails and changes nothing.
+#[test]
+fn undo_takes_back_the_last_recall_with_its_ramp_and_pointers() {
+    let now = Instant::now();
+    let (mut show, fader, [one, two, _]) = pointer_fixture(Ramp::from_ms(1_000).unwrap());
+    show.channels[0].fader_db = -6.0;
+    show.pointers = pointers(None, Some(two), false);
+    let mut engine = engine(show, 32);
+    let control = &mut engine.control;
+    // Full rings keep the DSP records here, where the test reads them.
+    fill_params(control);
+    assert_eq!(
+        scene(control, SceneRequest::Undo, now),
+        Response::Failed(Failure::NothingToRecall)
+    );
+    scene(control, SceneRequest::Recall(one), now);
+    control.tick(now + Duration::from_secs(1), &mut vec![]);
+    request(
+        control,
+        Request::Set(vec![set(fader, ParamValue::Number(-3.0))]),
+        now + Duration::from_secs(1),
+    );
+    let at = now + Duration::from_secs(2);
+    assert!(matches!(
+        scene(control, SceneRequest::Undo, at),
+        Response::Committed(_)
+    ));
+    assert_eq!(fader_db(control), -6.0, "the show holds the target at once");
+    assert_eq!(control.show().pointers, pointers(None, Some(two), false));
+    let slot = control.plans.back().unwrap().param_slot(&fader).unwrap();
+    control.tick(at + Duration::from_millis(500), &mut vec![]);
+    let halfway = control
+        .waiting
+        .iter()
+        .find(|record| record.slot == slot)
+        .unwrap();
+    assert_eq!(
+        halfway.value,
+        ParamValue::Number(-4.5),
+        "the ramp runs from -3 dB"
+    );
+    control.tick(at + Duration::from_secs(1), &mut vec![]);
+    let end = control
+        .waiting
+        .iter()
+        .find(|record| record.slot == slot)
+        .unwrap();
+    assert_eq!(end.value, ParamValue::Number(-6.0));
+
+    let (before, revision) = (control.show().clone(), control.revision());
+    assert_eq!(
+        scene(control, SceneRequest::Undo, at),
+        Response::Failed(Failure::NothingToRecall)
+    );
+    assert_eq!((control.show(), control.revision()), (&before, revision));
+}
+
+/// A second recall replaces the record, so Undo goes back to the values
+/// between the two recalls.
+#[test]
+fn a_new_recall_replaces_the_undo_record() {
+    let now = Instant::now();
+    let (show, _, [one, two, five]) = pointer_fixture(Ramp::ZERO);
+    let mut engine = engine(show, 32);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::Recall(one), now);
+    scene(control, SceneRequest::Recall(five), now);
+    scene(control, SceneRequest::Undo, now);
+    assert_eq!(fader_db(control), -10.0);
+    assert_eq!(
+        control.show().pointers,
+        pointers(Some(one), Some(two), false)
+    );
+}
+
+/// The record goes, with the undo flag in the same commit, when an edit
+/// removes an object that it names, and when a show loads. A loaded show
+/// that was saved with the flag set starts without it.
+#[test]
+fn a_removal_or_a_show_load_drops_the_undo_record() {
+    let now = Instant::now();
+    let (show, _, [one, two, _]) = pointer_fixture(Ramp::ZERO);
+    let channel_id = show.channels[0].id;
+    let path = std::env::temp_dir().join(format!("lambda-control-undo-{}", ShowId::generate()));
+    let store = ShowStore::open(&path).unwrap();
+    let mut engine = start(config(32, Some(store)), show, ()).unwrap();
+    let control = &mut engine.control;
+    let transact = |control: &mut EngineControl, edits| {
+        let base = control.revision();
+        request(
+            control,
+            Request::Transaction(Transaction { base, edits }),
+            now,
+        )
+    };
+
+    // The record names the fader and scene 2, the next scene before the
+    // recall. An edit that removes another object keeps it.
+    scene(control, SceneRequest::SetNext(Some(two)), now);
+    scene(control, SceneRequest::Recall(one), now);
+    let other = channel("Other");
+    let other_id = other.id;
+    transact(
+        control,
+        vec![Edit::AddChannel {
+            channel: other,
+            at: 1,
+        }],
+    );
+    transact(control, vec![Edit::RemoveChannel(other_id)]);
+    assert!(control.show().pointers.undo);
+
+    let base = control.revision();
+    assert!(matches!(
+        transact(control, vec![Edit::RemoveScene(two)]),
+        Response::Accepted(_)
+    ));
+    assert!(!control.show().pointers.undo);
+    assert_eq!(control.revision(), base.next(), "one commit");
+    assert_eq!(
+        scene(control, SceneRequest::Undo, now),
+        Response::Failed(Failure::NothingToRecall)
+    );
+
+    // So does a removal of the channel whose fader the recall changed.
+    let fader = ParamRef::Channel(channel_id, ChannelParam::Fader);
+    request(
+        control,
+        Request::Set(vec![set(fader, ParamValue::Number(0.0))]),
+        now,
+    );
+    scene(control, SceneRequest::Recall(one), now);
+    assert!(control.show().pointers.undo);
+    transact(control, vec![Edit::RemoveChannel(channel_id)]);
+    assert!(!control.show().pointers.undo);
+
+    // And a show load, also of a show saved with the flag set.
+    let (show, _, [one, ..]) = pointer_fixture(Ramp::ZERO);
+    let id = show.id;
+    control.install_show(show, now, &mut vec![]);
+    scene(control, SceneRequest::Recall(one), now);
+    assert!(control.show().pointers.undo);
+    assert_eq!(
+        request(control, Request::Show(ShowRequest::Save), now),
+        Response::Done
+    );
+    assert!(matches!(
+        request(control, Request::Show(ShowRequest::Load(id)), now),
+        Response::Committed(_)
+    ));
+    assert!(!control.show().pointers.undo);
+    assert_eq!(
+        scene(control, SceneRequest::Undo, now),
+        Response::Failed(Failure::NothingToRecall)
+    );
+    std::fs::remove_dir_all(path).unwrap();
 }

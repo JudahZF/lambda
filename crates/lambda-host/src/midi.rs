@@ -566,6 +566,8 @@ mod tests {
             ramp: Ramp::ZERO,
             scope: RecallScope::everything(),
             values: Vec::new(),
+            notes: String::new(),
+            locked: false,
         });
         bind(&mut show, &[0xc3, 16], MidiAction::RecallScene(id));
         assert_eq!(

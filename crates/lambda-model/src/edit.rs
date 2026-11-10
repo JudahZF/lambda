@@ -17,7 +17,7 @@ use crate::id::{
 use crate::layer::{Layer, LayerSize};
 use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
-use crate::scene::{RecallScope, Scene, StripSet};
+use crate::scene::{RecallScope, Scene, ScenePointers, StripSet};
 use crate::show::{ClockSource, CueSource, Show};
 use crate::strip::{
     Bus, BusProfile, BusSend, Channel, Colour, PreFaderPoint, SourceSide, Strip, channel_count,
@@ -203,10 +203,12 @@ pub enum Edit {
     /// Removes a channel template.
     #[n(23)]
     RemoveTemplate(#[n(0)] TemplateId),
-    /// Adds a scene, or replaces the one with the same ID.
+    /// Adds a scene, or replaces the one with the same ID. The scope and
+    /// the values of a locked scene cannot change.
     #[n(24)]
     PutScene(#[n(0)] Scene),
-    /// Removes a scene and the MIDI bindings that recall it.
+    /// Removes a scene, the MIDI bindings that recall it and the scene
+    /// pointers to it. A locked scene cannot be removed.
     #[n(25)]
     RemoveScene(#[n(0)] SceneId),
     /// Sets the recall safes.
@@ -298,6 +300,10 @@ pub enum Edit {
         #[n(1)]
         point: PreFaderPoint,
     },
+    /// Sets the scene pointers. The engine sends it after a recall, Go,
+    /// Undo, Next, Previous and `SetNext`; it needs no new DSP plan.
+    #[n(45)]
+    SetScenePointers(#[n(0)] ScenePointers),
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -548,6 +554,7 @@ impl Show {
                 Ok(())
             }
             Edit::PutScene(scene) => {
+                self.check_put_scene(scene)?;
                 put(&mut self.scenes, scene.clone(), |s| s.id == scene.id);
                 Ok(())
             }
@@ -557,6 +564,9 @@ impl Show {
                     .iter()
                     .position(|s| s.id == *id)
                     .ok_or(ModelError::NotFound(ObjectRef::Scene(*id)))?;
+                if self.scenes[index].locked {
+                    return Err(ModelError::SceneLocked(*id));
+                }
                 self.scenes.remove(index);
                 self.purge_all(&[Gone::Scene(*id)]);
                 Ok(())
@@ -627,6 +637,10 @@ impl Show {
             Edit::SetPreFaderPoint { bus, point } => {
                 let index = self.bus_index(*bus)?;
                 self.buses[index].pre_point = *point;
+                Ok(())
+            }
+            Edit::SetScenePointers(pointers) => {
+                self.pointers = *pointers;
                 Ok(())
             }
         }
@@ -788,8 +802,9 @@ impl Show {
             .ok_or(ModelError::NotFound(ObjectRef::Layer(id)))
     }
 
-    /// Removes every reference to `gone` from scenes, safes, the MIDI map
-    /// and the layers. A layer keeps the column of a removed strip, empty.
+    /// Removes every reference to `gone` from scenes, safes, the scene
+    /// pointers, the MIDI map and the layers. A layer keeps the column of a
+    /// removed strip, empty.
     fn purge_all(&mut self, gone: &[Gone]) {
         let hit = |target: &ParamRef| gone.iter().any(|g| g.hits(target));
         let strip_gone = |strip: &StripRef| {
@@ -808,6 +823,13 @@ impl Show {
             prune_scope(&mut scene.scope);
         }
         prune_scope(&mut self.safes);
+        for gone in gone {
+            if let Gone::Scene(scene) = *gone {
+                let pointers = &mut self.pointers;
+                pointers.last = pointers.last.filter(|last| *last != scene);
+                pointers.next = pointers.next.filter(|next| *next != scene);
+            }
+        }
         self.midi
             .0
             .retain(|binding| !gone.iter().any(|g| g.hits_action(&binding.action)));
