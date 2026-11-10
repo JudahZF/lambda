@@ -95,6 +95,7 @@ struct FakeEngine {
     ptp: PtpState,
     found: Vec<FoundStream>,
     hand_overs: usize,
+    clear_solos: usize,
     held: bool,
     settings: HostSettings,
     host_requests: Vec<HostRequest>,
@@ -135,6 +136,7 @@ impl FakeLink {
             ptp: PtpState::Following,
             found: found_streams(),
             hand_overs: 0,
+            clear_solos: 0,
             held: false,
             settings: HostSettings {
                 name: "Fake engine".to_owned(),
@@ -173,6 +175,11 @@ impl FakeLink {
     /// The `HandOver` requests that the fake answered.
     pub fn hand_overs(&self) -> usize {
         self.0.borrow().hand_overs
+    }
+
+    /// The `ClearSolo` requests that the fake answered.
+    pub fn clear_solos(&self) -> usize {
+        self.0.borrow().clear_solos
     }
 
     /// The running show.
@@ -509,16 +516,29 @@ impl FakeEngine {
         let response = match request {
             Request::Subscribe(subscribe) => self.subscribe(subscribe, &mut then),
             Request::Transaction(transaction) => self.transaction(transaction),
-            Request::Set(sets) => match self.show.apply_sets(&sets) {
-                Ok(()) => {
-                    self.commit(Change::Sets(sets));
-                    Response::Committed(self.revision)
+            Request::Set(mut sets) => {
+                // The solo mode, as the engine applies it.
+                let extra = self.show.solo_rule(&sets);
+                sets.extend(extra);
+                match self.show.apply_sets(&sets) {
+                    Ok(()) => {
+                        self.commit(Change::Sets(sets));
+                        Response::Committed(self.revision)
+                    }
+                    Err(error) => Response::Invalid {
+                        revision: self.revision,
+                        error,
+                    },
                 }
-                Err(error) => Response::Invalid {
-                    revision: self.revision,
-                    error,
-                },
-            },
+            }
+            Request::ClearSolo => {
+                self.clear_solos += 1;
+                let sets = self.show.clear_solo();
+                if !sets.is_empty() && self.show.apply_sets(&sets).is_ok() {
+                    self.commit(Change::Sets(sets));
+                }
+                Response::Committed(self.revision)
+            }
             Request::Scene(scene) => self.scene(scene),
             Request::Show(show) => self.show_request(&show),
             Request::Plugin(plugin) => self.plugin_request(plugin),

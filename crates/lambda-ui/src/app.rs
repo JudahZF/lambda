@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    BusId, ChannelId, DirectTap, Edit, FxId, FxKind, InsertSlot, IoChannel, MidiPattern,
+    BusId, ChannelId, DirectTap, Edit, FxId, FxKind, GroupRef, InsertSlot, IoChannel, MidiPattern,
     ModelError, OutputSource, ParamRef, ParamSet, ParamValue, SceneId, SendParam, Show, ShowId,
     SourceSide, StreamId, StripRef, TemplateId,
 };
@@ -132,6 +132,10 @@ pub enum Overlay {
     Reasons,
     /// A strip's name, colour, place and removal.
     StripSettings(StripRef),
+    /// A DCA or mute group's name, colour (a DCA) and removal.
+    GroupSettings(GroupRef),
+    /// The cue bus's dim level and PFL trim.
+    Monitor,
     /// Names a run of strips of one kind with a prefix and a number.
     NameStrips(NameStrips),
     /// Saves a channel's inserts as a new template, under this name.
@@ -179,6 +183,8 @@ pub enum Armed {
     SetWidth(StripRef),
     /// Set every band of a graphic EQ to 0 dB.
     FlatGraphicEq(FxId),
+    /// Remove a DCA or mute group; its members stay.
+    RemoveGroup(GroupRef),
 }
 
 /// UI state that is not engine state.
@@ -229,6 +235,9 @@ pub struct View {
     /// The active mix: a bus whose sends the strip faders set, or a channel
     /// whose sends the bus faders set. `None`: each fader is its strip's.
     pub mix: Option<StripRef>,
+    /// The active group mix: a DCA or mute group whose membership the
+    /// strip columns show and set. At most one of `mix` and `group_mix`.
+    pub group_mix: Option<GroupRef>,
     /// The send that a fader move adds in mix mode, until the show holds it.
     pub send_draft: Option<SendDraft>,
     /// The armed verb of the top bar: the next click on a target acts.
@@ -539,6 +548,7 @@ impl Default for View {
             layer: 0,
             layer_edit: false,
             mix: None,
+            group_mix: None,
             send_draft: None,
             verb: None,
             clipboard: None,
@@ -560,10 +570,23 @@ impl View {
     /// Makes `strip` the active mix and shows the mixer, where the mix
     /// works; or ends the mix when `strip` is the active mix.
     pub fn toggle_mix(&mut self, strip: StripRef) {
+        self.group_mix = None;
         if self.mix == Some(strip) {
             self.mix = None;
         } else {
             self.mix = Some(strip);
+            self.screen = Screen::Mixer;
+        }
+    }
+
+    /// Makes `group` the active group mix and shows the mixer; or ends it
+    /// when `group` is the active group mix.
+    pub fn toggle_group_mix(&mut self, group: GroupRef) {
+        self.mix = None;
+        if self.group_mix == Some(group) {
+            self.group_mix = None;
+        } else {
+            self.group_mix = Some(group);
             self.screen = Screen::Mixer;
         }
     }
@@ -752,6 +775,7 @@ impl LambdaApp {
         self.view.title_edit = None;
         self.view.armed = None;
         self.view.mix = None;
+        self.view.group_mix = None;
         self.view.send_draft = None;
         self.view.verb = None;
         self.view.clipboard = None;
@@ -830,6 +854,7 @@ impl LambdaApp {
             && self.view.armed.take().is_none()
             && self.view.verb.take().is_none()
             && self.view.mix.take().is_none()
+            && self.view.group_mix.take().is_none()
         {
             self.session.dismiss_notice();
         }
@@ -1007,6 +1032,11 @@ fn settle_mix(cx: &mut Cx<'_>, pointer_down: bool) {
     {
         cx.view.mix = None;
     }
+    if let Some(group) = cx.view.group_mix
+        && show.members(group).is_err()
+    {
+        cx.view.group_mix = None;
+    }
     let Some(draft) = cx.view.send_draft else {
         return;
     };
@@ -1097,17 +1127,7 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
     }
     left.add_space(space::S12);
     verbs(&mut left, cx);
-    let mix = cx
-        .view
-        .mix
-        .and_then(|mix| Some((mix, cx.mirror.show()?.strip(mix).ok()?)));
-    if let Some((mix, strip)) = mix {
-        left.add_space(space::S12);
-        let colour = rail_colour(strip.colour());
-        if mix_state(&mut left, mix, strip.name(), colour) {
-            cx.view.mix = None;
-        }
-    }
+    mix_states(&mut left, cx);
     let right_rect = Rect::from_min_max(
         Pos2::new(left.min_rect().right() + space::S24, inner.top()),
         inner.max,
@@ -1137,17 +1157,49 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
     ui.allocate_rect(rect, Sense::hover());
 }
 
+/// The active mix or group mix in the top bar, if any (see [`mix_state`]).
+fn mix_states(left: &mut Ui, cx: &mut Cx<'_>) {
+    let mix = cx
+        .view
+        .mix
+        .and_then(|mix| Some((mix, cx.mirror.show()?.strip(mix).ok()?)));
+    if let Some((mix, strip)) = mix {
+        left.add_space(space::S12);
+        let colour = rail_colour(strip.colour());
+        let name = strip.name();
+        let hint = match mix {
+            StripRef::Bus(_) => format!("The faders set the sends to {name}. Esc ends the mix."),
+            StripRef::Channel(_) => {
+                format!("The bus faders set the sends of {name}. Esc ends the mix.")
+            }
+        };
+        if mix_state(left, name, &hint, colour) {
+            cx.view.mix = None;
+        }
+    }
+    let group = cx.view.group_mix.and_then(|group| {
+        let show = cx.mirror.show()?;
+        Some((
+            show.group_name(group).ok()?,
+            crate::screens::mixer::group_colour(show, group),
+        ))
+    });
+    if let Some((name, colour)) = group {
+        left.add_space(space::S12);
+        let hint = format!(
+            "A click on a strip's Member switch adds it to {name} or removes it. Esc ends the mix."
+        );
+        if mix_state(left, name, &hint, colour) {
+            cx.view.group_mix = None;
+        }
+    }
+}
+
 /// The active mix in the top bar: a box in the mix strip's colour that
 /// names it, then End mix. Every fader of the mixer then means something
 /// else, so it must not be missed. Returns true when the operator ends it.
-fn mix_state(ui: &mut Ui, mix: StripRef, name: &str, colour: Color32) -> bool {
+fn mix_state(ui: &mut Ui, name: &str, hint: &str, colour: Color32) -> bool {
     let label = format!("Mix · {name}");
-    let hint = match mix {
-        StripRef::Bus(_) => format!("The faders set the sends to {name}. Esc ends the mix."),
-        StripRef::Channel(_) => {
-            format!("The bus faders set the sends of {name}. Esc ends the mix.")
-        }
-    };
     let pad = space::S10;
     let text_galley = galley(ui, &label, Role::Strong, Token::Text, 220.0);
     let size = Vec2::new(pad * 2.0 + DOT + space::S6 + text_galley.size().x, CONTROL);

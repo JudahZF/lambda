@@ -78,6 +78,7 @@ pub const fn group_name(group: ParamGroup) -> &'static str {
         ParamGroup::FaderMute => "Fader",
         ParamGroup::Sends => "Sends",
         ParamGroup::Pan => "Pan",
+        ParamGroup::Groups => "Groups",
     }
 }
 
@@ -442,6 +443,12 @@ fn grid_rows(ui: &mut Ui, show: &Show, grid: &ScopeGrid, lit: Token) -> Option<S
             let name = format!("{}  {}", strip.name(), width_name(strip.width()));
             cell(ui, &name, NAME, Role::Body, Token::Text);
             for group in ParamGroup::ALL {
+                if group == ParamGroup::Groups {
+                    // The groups belong to no strip: only the every-strip
+                    // row holds them.
+                    cell(ui, "", GROUP, Role::Label, Token::Dim);
+                    continue;
+                }
                 let state = if grid.all().contains(group) {
                     Mark::Covered
                 } else if grid.holds(strip_ref, group) {
