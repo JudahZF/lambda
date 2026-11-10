@@ -13,7 +13,9 @@
 //! the last settings change.
 //!
 //! An open effect view asks for its detail meters and spectrum with
-//! [`Mirror::watch`] in each frame; the session subscribes to them.
+//! [`Mirror::watch`] in each frame; the session subscribes to them. The
+//! meters of every strip, the cue bus and the outputs keep the time of
+//! their latest over, for the clip latches ([`crate::meters::Clips`]).
 //!
 //! The mirror never changes the show on its own: an edit shows only after
 //! the engine commits it and the delta comes back.
@@ -29,7 +31,7 @@ use lambda_protocol::{
     Telemetry,
 };
 
-use crate::meters::{FxLevels, Peak, StripLevels};
+use crate::meters::{FxLevels, Levels, MeterId, Peak, StripLevels};
 
 /// What a request that waits for its response was.
 #[derive(Clone, Debug, PartialEq)]
@@ -198,6 +200,9 @@ pub struct Mirror {
     answers: BTreeMap<RequestId, Response>,
     notice: Option<Notice>,
     meters: HashMap<StripRef, StripLevels>,
+    cue: Levels,
+    /// One per I/O output channel, in channel order.
+    outputs: Vec<Levels>,
     reduction: HashMap<FxId, Peak>,
     telemetry: Option<Telemetry>,
     host: Option<(HostReport, f64)>,
@@ -352,6 +357,27 @@ impl Mirror {
     /// The meter readings of `strip`.
     pub fn levels(&self, strip: StripRef) -> Option<&StripLevels> {
         self.meters.get(&strip)
+    }
+
+    /// The cue bus meter, after the cue level. No peaks until a frame
+    /// with the cue meter comes.
+    pub fn cue(&self) -> &Levels {
+        &self.cue
+    }
+
+    /// The meter of each I/O output channel, in channel order. Empty until
+    /// a frame with the output meters comes.
+    pub fn outputs(&self) -> &[Levels] {
+        &self.outputs
+    }
+
+    /// The UI time of the latest over of `meter`.
+    pub fn over_at(&self, meter: MeterId) -> Option<f64> {
+        match meter {
+            MeterId::Strip(strip) => self.meters.get(&strip)?.over_at,
+            MeterId::Output(channel) => self.outputs.get(usize::from(channel.0))?.over_at,
+            MeterId::Cue => self.cue.over_at,
+        }
     }
 
     /// The gain reduction of `fx`, in positive dB.
@@ -541,6 +567,16 @@ impl Mirror {
                     .entry(reduction.fx)
                     .or_default()
                     .update(reduction.db, now);
+            }
+        }
+        if !frame.cue.is_empty() {
+            self.cue.update(&frame.cue, now);
+        }
+        if !frame.outputs.is_empty() {
+            self.outputs
+                .resize_with(frame.outputs.len(), Levels::default);
+            for (levels, db) in self.outputs.iter_mut().zip(&frame.outputs) {
+                levels.update(std::slice::from_ref(db), now);
             }
         }
         for meters in &frame.fx {
