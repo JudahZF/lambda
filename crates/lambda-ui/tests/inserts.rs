@@ -506,8 +506,8 @@ fn plugin_settings_fit_by_class_not_name() {
     assert!(!settings_fit(&built_in, &copy));
 }
 
-/// Spec: a block drags onto an FX of its strip, and the two swap in one
-/// transaction (three `MoveFx` through a free position). A press that
+/// Spec: a block drags onto an FX of its strip, and the two swap with one
+/// `MoveFx`, so a strip with no free position can swap too. A press that
 /// moves less than the drag threshold is a tap: it selects the insert.
 #[test]
 fn a_drag_onto_an_fx_swaps_and_a_short_one_is_a_tap() {
@@ -529,7 +529,7 @@ fn a_drag_onto_an_fx_swaps_and_a_short_one_is_a_tap() {
 
     ui.drag(comp, gate, 8, false);
     ui.frames(2);
-    assert_eq!(last_edits(&fake).len(), 3);
+    assert_eq!(last_edits(&fake).len(), 1);
     assert_eq!(
         fake.show().channel(KICK).unwrap().inserts[..2],
         [Some(COMP), Some(GATE)]

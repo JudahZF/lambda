@@ -1274,3 +1274,41 @@ fn standard_template_is_flat() {
         assert_eq!(eq.params.value(desc), 0.0, "{}", desc.key);
     }
 }
+
+/// Spec: `MoveFx` onto a position that holds an FX swaps the two, on one
+/// strip and between strips of the same width, so a strip with no free
+/// position can still change its order. The show stays valid.
+#[test]
+fn a_move_onto_an_fx_swaps_the_two() {
+    let mut show = example_show();
+    let slot = |strip, index| InsertSlot {
+        strip: StripRef::Channel(strip),
+        index,
+    };
+    show.apply(&[Edit::MoveFx {
+        fx: HPF,
+        slot: slot(KICK, 1),
+    }])
+    .unwrap();
+    assert_eq!(
+        show.channel(KICK).unwrap().inserts[..2],
+        [Some(COMP), Some(HPF)]
+    );
+    // Kick and Vox are mono: the compressor and the EQ change strips.
+    show.apply(&[Edit::MoveFx {
+        fx: COMP,
+        slot: slot(VOX, 2),
+    }])
+    .unwrap();
+    assert_eq!(show.channel(KICK).unwrap().inserts[0], Some(EQ));
+    assert_eq!(show.channel(VOX).unwrap().inserts[2], Some(COMP));
+    // A move to its own position changes nothing.
+    let before = show.clone();
+    show.apply(&[Edit::MoveFx {
+        fx: COMP,
+        slot: slot(VOX, 2),
+    }])
+    .unwrap();
+    assert_eq!(show, before);
+    show.validate().unwrap();
+}

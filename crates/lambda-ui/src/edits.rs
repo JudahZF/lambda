@@ -1273,38 +1273,19 @@ pub fn paste_settings(fx: &FxInstance, copy: &PresetFx) -> Option<Changes> {
     Some(changes)
 }
 
-/// The edits that move the FX in `from` to `to`, in one transaction. To an
-/// empty position of the same strip, or of a strip of the same width: one
-/// `MoveFx`. Onto an FX of the same strip: the two swap, through a free
-/// position of the strip (three `MoveFx`), as `MoveFx` takes only an empty
-/// position. `None` when no move fits: no FX in `from`, the same position,
-/// another width, an FX of another strip, or no free position for a swap.
+/// The edit that moves the FX in `from` to `to`: one `MoveFx`. To an empty
+/// position of the same strip, or of a strip of the same width, it moves.
+/// Onto an FX of the same strip, the two swap. `None` when no move fits: no
+/// FX in `from`, the same position, another width, or an FX of another
+/// strip.
 pub fn move_insert(show: &Show, from: InsertSlot, to: InsertSlot) -> Option<Vec<Edit>> {
     let source = show.strip(from.strip).ok()?;
     let target = show.strip(to.strip).ok()?;
     let fx = (*source.inserts().get(usize::from(from.index))?)?;
-    if from == to || source.width() != target.width() {
-        return None;
-    }
-    let Some(other) = *target.inserts().get(usize::from(to.index))? else {
-        return Some(vec![Edit::MoveFx { fx, slot: to }]);
-    };
-    if from.strip != to.strip {
-        return None;
-    }
-    let free = source.inserts().iter().position(Option::is_none)?;
-    let free = InsertSlot {
-        strip: from.strip,
-        index: u8::try_from(free).ok()?,
-    };
-    Some(vec![
-        Edit::MoveFx { fx, slot: free },
-        Edit::MoveFx {
-            fx: other,
-            slot: from,
-        },
-        Edit::MoveFx { fx, slot: to },
-    ])
+    let filled = target.inserts().get(usize::from(to.index))?.is_some();
+    let fits =
+        from != to && source.width() == target.width() && (!filled || from.strip == to.strip);
+    fits.then(|| vec![Edit::MoveFx { fx, slot: to }])
 }
 
 /// True if the recall safes keep `fx` safe through its own FX rule.

@@ -908,10 +908,8 @@ the position has the accent ring and says what the drop does:
 
 - `Move here`: an empty position of the strip, or on the mixer, of
   another strip of the same width. One `MoveFx`.
-- `Swap`: an FX of the same strip. `MoveFx` takes only an empty position,
-  so a swap is three `MoveFx` in one transaction, through the first free
-  position of the strip. A strip with all eight positions full cannot
-  swap.
+- `Swap`: an FX of the same strip. One `MoveFx`: the FX in the target
+  position takes the position that the dragged one leaves.
 - `Copy here`, with Alt held (Option on macOS) at the drop: an empty
   position of any strip, as Copy then Paste FX.
 
@@ -1158,6 +1156,5 @@ Compressor` (a plug-in's own name), what it does (`Safe`, `Not safe`,
   ganged pan, Pre and inserts. The strip page's output card does not
   gang.
 - A drag of an FX between strips on the strip page (the mixer has it), a
-  swap on a strip with no free position (`MoveFx` takes an empty position
-  only), a drop that shifts the inserts after it, and the disabled head of
-  the plug-in page.
+  drop that shifts the inserts after it, and the disabled head of the
+  plug-in page.

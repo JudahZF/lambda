@@ -1144,7 +1144,7 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [8, tstr]                              ; RenameShow
      / [9, fx, insert-slot]                   ; CreateFx
      / [10, fx-id]                            ; RemoveFx
-     / [11, fx-id, insert-slot]               ; MoveFx
+     / [11, fx-id, insert-slot]               ; MoveFx: onto an FX, the two swap
      / [12, strip-ref, send]                  ; AddSend
      / [13, strip-ref, bus-id]                ; RemoveSend
      / [14, bus-id, bus-profile]              ; SetBusProfile

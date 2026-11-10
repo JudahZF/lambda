@@ -129,8 +129,10 @@ pub enum Edit {
     /// MIDI map.
     #[n(10)]
     RemoveFx(#[n(0)] FxId),
-    /// Moves an FX instance to an empty insert position, on the same strip
-    /// or another strip of the same width. It keeps its state.
+    /// Moves an FX instance to an insert position, on the same strip or
+    /// another strip of the same width. It keeps its state. If the position
+    /// holds an FX, the two swap: that FX takes the position that the moved
+    /// one leaves.
     #[n(11)]
     MoveFx {
         /// The instance.
@@ -649,7 +651,24 @@ impl Show {
             }
             Edit::MoveFx { fx, slot } => {
                 self.fx_index(*fx)?;
+                let from = self.fx_owner(*fx).and_then(|strip| {
+                    let inserts = self.strip(strip).ok()?.inserts();
+                    let index = inserts.iter().position(|held| *held == Some(*fx))?;
+                    Some(InsertSlot {
+                        strip,
+                        index: u8::try_from(index).ok()?,
+                    })
+                });
+                let other = *self
+                    .strip(slot.strip)?
+                    .inserts()
+                    .get(usize::from(slot.index))
+                    .ok_or(ModelError::NoSuchSlot(*slot))?;
                 self.clear_fx_slot(*fx);
+                if let (Some(other), Some(from)) = (other.filter(|other| other != fx), from) {
+                    self.clear_fx_slot(other);
+                    self.fill_slot(from, other)?;
+                }
                 self.fill_slot(*slot, *fx)
             }
             Edit::AddSend { from, send } => {
