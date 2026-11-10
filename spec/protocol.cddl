@@ -941,6 +941,8 @@ midi-action  = [0, param-ref, f32, f32]       ; SetParam: target, min, max; a wh
              / [2, scene-id]                  ; RecallScene: on each trigger
              / [3, param-ref]                 ; Toggle: a switch, on each trigger
              / [4, param-ref, param-value]    ; SetTo: target, value, on each trigger
+             / [5, scene-step]                ; Scene: a scene step, on each trigger
+scene-step   = &( go: 0, next: 1, previous: 2, undo: 3 )
 
 midi-binding = {
   0 => midi-pattern,

@@ -107,6 +107,29 @@ impl MidiMessage {
     }
 }
 
+/// A step through the scenes. CDDL `scene-step`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum SceneStep {
+    /// Recalls the next scene.
+    #[n(0)]
+    Go,
+    /// Moves the next scene one scene up, with no recall.
+    #[n(1)]
+    Next,
+    /// Moves the next scene one scene down, with no recall.
+    #[n(2)]
+    Previous,
+    /// Takes back the last recall.
+    #[n(3)]
+    Undo,
+}
+
+impl SceneStep {
+    /// Every step, in the order that operators see them.
+    pub const ALL: [Self; 4] = [Self::Go, Self::Next, Self::Previous, Self::Undo];
+}
+
 /// What a matched MIDI message does. CDDL `midi-action`.
 #[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
 #[cbor(flat)]
@@ -149,10 +172,15 @@ pub enum MidiAction {
         #[n(1)]
         value: ParamValue,
     },
+    /// Steps through the scenes on each trigger. It has no target and
+    /// shows nothing on a controller.
+    #[n(5)]
+    Scene(#[n(0)] SceneStep),
 }
 
 impl MidiAction {
-    /// The parameter that the action changes, or `None` for a recall.
+    /// The parameter that the action changes, or `None` for a recall and a
+    /// scene step.
     pub const fn target(&self) -> Option<ParamRef> {
         match *self {
             Self::SetParam { target, .. } | Self::Toggle(target) | Self::SetTo { target, .. } => {
@@ -162,14 +190,14 @@ impl MidiAction {
                 Some(ParamRef::Channel(id, ChannelParam::Mute))
             }
             Self::ToggleMute(StripRef::Bus(id)) => Some(ParamRef::Bus(id, BusParam::Mute)),
-            Self::RecallScene(_) => None,
+            Self::RecallScene(_) | Self::Scene(_) => None,
         }
     }
 
     /// The value that the action sets for `data` when the target holds
-    /// `current` and accepts `spec`. `None` for a recall, for a toggle or a
-    /// fixed value that `data` does not trigger, and for a value of the
-    /// wrong kind. `SetParam` stays in the range, and on a target with
+    /// `current` and accepts `spec`. `None` for a recall and a scene step,
+    /// for a toggle or a fixed value that `data` does not trigger, and for
+    /// a value of the wrong kind. `SetParam` stays in the range, and on a target with
     /// whole numbers it rounds to the nearest one.
     pub fn value(
         &self,
@@ -201,7 +229,8 @@ impl MidiAction {
     /// The data that shows `current` on a controller: the inverse of
     /// [`MidiAction::value`] for `SetParam`, and for a toggle or a fixed
     /// value 127 when the target has the bound state (on, or `value`) and 0
-    /// when not. `None` for a recall and a value of the wrong kind.
+    /// when not. `None` for a recall, a scene step and a value of the wrong
+    /// kind.
     pub fn data(&self, current: ParamValue) -> Option<U7> {
         let full = |on: bool| U7::new(if on { U7::MAX } else { 0 });
         match (*self, current) {
@@ -382,6 +411,12 @@ mod tests {
             max: 1.0,
         };
         assert_eq!(bind(&mut show, switch), Err(ModelError::MidiTarget(send)));
+        // A scene step needs no object: it is valid in any show, and it
+        // has no target, so no edit removes it.
+        for step in SceneStep::ALL {
+            assert_eq!(bind(&mut show, MidiAction::Scene(step)), Ok(()));
+            assert_eq!(MidiAction::Scene(step).target(), None);
+        }
     }
 
     #[test]
@@ -404,6 +439,7 @@ mod tests {
                 target: ParamRef::Solo(strip),
                 value: ParamValue::Solo(Solo::Afl),
             },
+            MidiAction::Scene(SceneStep::Previous),
         ] {
             let bytes = crate::cbor::encode(&action);
             assert_eq!(crate::cbor::decode::<MidiAction>(&bytes), Ok(action));
