@@ -612,8 +612,8 @@ impl Plan {
         self.output.borrow()
     }
 
-    /// One channel: patch input, trim, polarity, stereo image, alignment, then
-    /// [`Plan::finish`]. `analysing` is the analyser mask of the block.
+    /// One channel: patch input, trim, polarity, stereo image, alignment,
+    /// then [`Plan::finish`]. `analysing` is the analyser mask of the block.
     fn run_channel(&self, index: usize, analysing: u32) {
         let cell = &self.strips[index];
         let mut taps = cell.taps.borrow_mut();
@@ -659,8 +659,8 @@ impl Plan {
     }
 
     /// The common strip end: inserts, the delay of a bus, pre-fader tap,
-    /// mute, fader, post-fader tap, pan, meters. The post-fader meter reads before pan on a
-    /// mono strip and after balance on a stereo strip.
+    /// mute, fader, post-fader tap, pan, meters. The post-fader meter reads
+    /// before pan on a mono strip and after balance on a stereo strip.
     ///
     /// An insert's detail meters cost one relaxed load while off. While on,
     /// they add the peaks before and after the insert and the kernel's
