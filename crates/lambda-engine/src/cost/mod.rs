@@ -23,15 +23,12 @@ mod model;
 use std::num::NonZeroU16;
 
 use lambda_dsp::{FxKind, Width};
-use lambda_model::{BusProfile, InsertCount};
+use lambda_model::BusProfile;
 
 pub(crate) use admit::admit_layout;
 pub use admit::{Admission, admit};
 pub use calibrate::calibrate;
 pub use model::{CalibrationError, CostModel};
-
-/// The channel insert counts that the PC engine runs.
-pub const INSERT_COUNTS: &[InsertCount] = InsertCount::ALL;
 
 /// The bus input profiles that the PC engine runs.
 pub const BUS_PROFILES: &[BusProfile] = BusProfile::ALL;

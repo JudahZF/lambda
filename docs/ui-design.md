@@ -29,9 +29,9 @@ primitives), `app.rs` (top bar, banners, name bar), and `screens/`.
    Rejected and Missing (fault).
 4. The strip names live in the name bar at the bottom of every screen, not
    on the mixer columns.
-5. Every strip shows eight insert slots, so the columns have one rhythm. A
-   position that the strip does not have is hatched. A channel has four or
-   eight positions (`InsertCount`); a bus has four (`BUS_INSERTS`).
+5. Every strip shows eight insert slots, so the columns have one rhythm:
+   every channel and every bus has eight insert positions
+   (`STRIP_INSERTS`).
 6. As on a console, the mixer shows one layer of strips at a time, chosen
    on the layer rail. The operator makes the layers and puts any strip on
    any column. A layer has no name: it is called by its place, `A`, `B`,
@@ -157,8 +157,7 @@ changes:
   always replaced, so its state, values and latency reserve come whole.
 - A strip onto a strip: position by position as above; a position that the
   copy has empty, or does not have, becomes empty. Then, from a channel to
-  a channel, the input values and pan. When the copy fills a position that
-  the target lacks (8 against 4), nothing is pasted and the line says why.
+  a channel, the input values and pan.
 - Sends onto a strip: each send that the target lacks is added, and every
   copied send's level, pan, tap and on are set. A send that would make a
   loop (or to the strip itself) is left out, and the line names it. The
@@ -380,8 +379,9 @@ line over the strips says so: a warn dot and `No main bus` or `No output`,
 one sentence, and the one action that fixes it ("Add main bus…" opens the
 add-bus form on Main; "Open Patch" opens the Patch screen).
 
-The add-channels form selects the template named Standard when the show
-has one ("None" stays a choice). Each template row has Remove, then
+The add-channels form asks for the count, the width and the template; every
+new channel has eight insert positions. It selects the template named
+Standard when the show has one ("None" stays a choice). Each template row has Remove, then
 Confirm, which removes the template and leaves the form open. "Patch inputs" (on) patches source A of
 each new channel to the next input that no channel uses, in order; a
 stereo channel takes the next free pair. Channels past the last free input
@@ -557,8 +557,8 @@ bar action, a click outside an open popover first closes it.
 
 ## 5. Strip page
 
-The header: the colour, the number, the name, chips for width, input and
-insert count (and `Rejected`), then at the right previous, next,
+The header: the colour, the number, the name, chips for width and input
+(and `Rejected`), then at the right previous, next,
 "Library…" (the strip library, §5.2) and "Strip settings…". A click on the name edits it in place: Enter renames
 the strip, Esc or a click elsewhere cancels. The settings popover holds the
 name, the colour, Move left and right, Width, "Save inserts as template…"
@@ -591,7 +591,7 @@ eight insert blocks. An insert block shows the FX name and its gain
 reduction or state. A block 72 px wide inside or more with an EQ, graphic
 EQ or dynamics FX draws its small curve between the position and a last
 row of the name and the reading (`GR 3.2`, or the state); the curve is in
-the text colour, faint when the FX is not ready. Empty positions are dashed; missing ones are hatched.
+the text colour, faint when the FX is not ready. Empty positions are dashed.
 An insert block with an FX drags onto an empty position of the same strip
 (`MoveFx`); the position under the pointer says "Move here". A filled
 position is not a target: `MoveFx` needs an empty one, so two moves in one
@@ -780,9 +780,7 @@ factory preset, `Factory` at the right. It scrolls past 240 px.
   (`Compressor · Factory`). A click adds the FX with the preset's
   settings at the strip's width and closes the popover.
 - **Strip library** ("Library…" in the strip page header and in Strip
-  settings): the strip presets. A row that fills an insert position that
-  the strip does not have (`Preset::fits`) is disabled and says `Needs
-  insert 6`; its hover gives the strip's count. A click selects a preset,
+  settings): the strip presets. A click selects a preset,
   with no audition. "Recall options" are switches for what the preset
   holds: Inserts, Input and pan (onto a channel), Name and colour (off at
   first). "Recall", then "Confirm recall", applies them with the strip

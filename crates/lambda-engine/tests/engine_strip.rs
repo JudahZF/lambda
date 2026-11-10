@@ -10,8 +10,8 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam, ClockSource,
-    InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue,
-    Show, ShowId, Solo, SourceSide, Tap,
+    InputPatch, IoChannel, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, Show, ShowId,
+    Solo, SourceSide, Tap,
 };
 use lambda_protocol::{Request, Response};
 
@@ -29,8 +29,7 @@ fn new_show() -> Show {
 /// Adds a channel on `input` (and the next input if stereo).
 fn add_channel(show: &mut Show, width: Width, input: u16) -> ChannelId {
     let id = ChannelId::generate();
-    show.channels
-        .push(Channel::new(id, "ch", width, InsertCount::Four));
+    show.channels.push(Channel::new(id, "ch", width));
     show.patch.inputs.push(InputPatch {
         channel: id,
         side: SourceSide::A,

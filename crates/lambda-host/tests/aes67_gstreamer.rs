@@ -46,8 +46,8 @@ use lambda_host::clients::ClientHandle;
 use lambda_host::{Calibration, DataDir, Host, HostConfig, Paths, Settings};
 use lambda_model::{
     Aes67Receive, Aes67Send, Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId,
-    ClockSource, InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource, PacketTime,
-    PtpDomain, SampleRate, Show, ShowId, SourceSide, StreamId, Tap,
+    ClockSource, InputPatch, IoChannel, OutputPatch, OutputSource, PacketTime, PtpDomain,
+    SampleRate, Show, ShowId, SourceSide, StreamId, Tap,
 };
 use lambda_protocol::{
     Aes67Report, Capabilities, ClientHello, ClientMessage, ClockIdentity, EngineMessage,
@@ -322,12 +322,8 @@ fn show() -> Show {
             Width::Mono,
             BusProfile::In32,
         );
-        let mut channel = Channel::new(
-            ChannelId::generate(),
-            format!("Input {index}"),
-            Width::Mono,
-            InsertCount::Four,
-        );
+        let mut channel =
+            Channel::new(ChannelId::generate(), format!("Input {index}"), Width::Mono);
         channel.sends.push(BusSend::new(bus.id, Tap::PreFader));
         show.patch.inputs.push(InputPatch {
             channel: channel.id,

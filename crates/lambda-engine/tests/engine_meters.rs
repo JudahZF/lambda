@@ -22,8 +22,8 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueSource, FxId,
-    FxInstance, InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource, Show, ShowId,
-    SourceSide, StripRef, Tap,
+    FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, Show, ShowId, SourceSide,
+    StripRef, Tap,
 };
 use lambda_protocol::{
     EngineMessage, FxMeters, MeterFrame, MeterTap, Request, Response, SPECTRUM_BANDS, SpectrumTap,
@@ -58,7 +58,7 @@ impl Fixture {
             Width::Mono,
             BusProfile::In32,
         );
-        let mut vox = Channel::new(ChannelId::generate(), "vox", Width::Mono, InsertCount::Four);
+        let mut vox = Channel::new(ChannelId::generate(), "vox", Width::Mono);
         vox.sends.push(BusSend::new(main.id, Tap::PostFader));
         let mut comp = FxInstance::new(FxId::generate(), FxKind::Compressor, Width::Mono);
         comp.params.0.insert(ParamId(1), THRESHOLD_DB);

@@ -10,7 +10,7 @@ mod support;
 use egui::{Event, Pos2, Vec2};
 use lambda_model::{
     Change, Edit, FxKind, InsertSlot, ParamRef, ParamSet, ParamValue, Preset, PresetBody, PresetFx,
-    PresetId, StripPreset, StripRef, factory_presets,
+    PresetId, StripRef, factory_presets,
 };
 use lambda_ui::{FakeLink, Overlay, Screen};
 use support::harness::{Harness, Painted, contains, last_edits, shows};
@@ -264,7 +264,7 @@ fn a_strip_preset_stores_and_recalls_with_its_switches() {
         panic!("a strip preset")
     };
     assert_eq!(stored[0].name, "Kick lead");
-    assert_eq!(preset.inserts.len(), 4);
+    assert_eq!(preset.inserts.len(), 8);
     assert!(preset.inserts[1].is_some(), "the compressor");
     assert!(preset.input.is_some() && preset.label.is_some());
 
@@ -293,38 +293,6 @@ fn a_strip_preset_stores_and_recalls_with_its_switches() {
     let vox = show.channel(VOX).expect("Vox");
     assert_eq!(vox.name, "Kick");
     assert!(vox.inserts[1].is_some(), "the inserts stay");
-}
-
-/// A strip preset that fills a position the strip lacks shows disabled,
-/// with the reason, and offers no recall.
-#[test]
-fn a_strip_preset_that_does_not_fit_is_disabled() {
-    let fake = FakeLink::new(demo_show());
-    let mut inserts = vec![None; 8];
-    inserts[5] = Some(compressor(&fake));
-    fake.store_presets([Preset {
-        id: PresetId::generate(),
-        name: "Eight inserts".to_owned(),
-        factory: false,
-        body: PresetBody::Strip(StripPreset {
-            inserts,
-            input: None,
-            label: None,
-        }),
-    }]);
-    let mut ui = Harness::new(&fake);
-    ui.frames(4);
-    ui.app.view_mut().select(StripRef::Channel(KICK));
-    ui.open(Screen::Strip);
-    let painted = ui.click_text("Library…");
-    let painted = if shows(&painted, "Needs insert 6") {
-        painted
-    } else {
-        ui.frames(4)
-    };
-    assert!(shows(&painted, "Needs insert 6"));
-    let painted = click(&mut ui, "Eight inserts");
-    assert!(!shows(&painted, "Recall"), "it cannot be picked");
 }
 
 /// "From library…" in the FX picker lists the FX presets with their kind;

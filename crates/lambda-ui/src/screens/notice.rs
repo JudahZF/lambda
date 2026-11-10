@@ -4,8 +4,8 @@ use egui::{Align2, Pos2, Sense, Ui};
 use lambda_model::{
     BusId, BusParam, ChannelParam, CueParam, Edit, FxId, FxKind, GeneratorParam, InsertSlot,
     IoChannel, MAX_DCAS, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS, ModelError,
-    ObjectRef, ParamRef, SceneId, SendParam, Show, Signal, SourceSide, StreamId, StripRef,
-    TalkbackParam, TemplateId,
+    ObjectRef, ParamRef, STRIP_INSERTS, SceneId, SendParam, Show, Signal, SourceSide, StreamId,
+    StripRef, TalkbackParam, TemplateId,
 };
 use lambda_protocol::{
     ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, ProtectSide,
@@ -243,7 +243,7 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             )
         }
         ModelError::InsertCount { strip: at, count } => format!(
-            "{} has {count} insert positions. A channel has 4 or 8, a bus 4",
+            "{} has {count} insert positions. Every strip has {STRIP_INSERTS}",
             strip(*at)
         ),
         ModelError::NoSuchSlot(at) => format!("{} does not exist", slot(*at)),
@@ -463,9 +463,6 @@ pub fn reason_text(reason: &Reason) -> String {
             ms(available)
         ),
         Limit::IoChannels => format!("I/O channels: needs {needed}, the backend has {available}"),
-        Limit::Inserts => {
-            format!("Insert positions: needs {needed}, the engine runs {available}")
-        }
         Limit::BusInputs => {
             format!("Bus inputs: needs {needed} connections, the profile has {available}")
         }
@@ -930,9 +927,8 @@ pub fn link_line(ui: &mut Ui, failure: Option<ConnectError>, connect: bool) -> b
 #[cfg(test)]
 mod tests {
     use lambda_model::{
-        Aes67Receive, BusId, Channel, ChannelId, ClockSource, FxId, FxInstance, FxKind,
-        InsertCount, IoChannel, ModelError, ObjectRef, ParamRef, SampleRate, Show, ShowId,
-        StreamId, Width,
+        Aes67Receive, BusId, Channel, ChannelId, ClockSource, FxId, FxInstance, FxKind, IoChannel,
+        ModelError, ObjectRef, ParamRef, SampleRate, Show, ShowId, StreamId, Width,
     };
     use lambda_protocol::{Limit, Reason, Rejected, Revision};
     use uuid::Uuid;
@@ -954,7 +950,7 @@ mod tests {
         );
         let vox = ChannelId(Uuid::from_u128(2));
         let comp = FxId(Uuid::from_u128(3));
-        let mut channel = Channel::new(vox, "Vox", Width::Mono, InsertCount::Four);
+        let mut channel = Channel::new(vox, "Vox", Width::Mono);
         channel.inserts[1] = Some(comp);
         show.channels.push(channel);
         show.fx
@@ -1006,7 +1002,7 @@ mod tests {
         show.channels = (1..=12)
             .map(|n| {
                 let id = ChannelId(Uuid::from_u128(n));
-                Channel::new(id, format!("Ch {n}"), Width::Mono, InsertCount::Four)
+                Channel::new(id, format!("Ch {n}"), Width::Mono)
             })
             .collect();
         let objects = show

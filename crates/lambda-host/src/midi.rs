@@ -641,9 +641,9 @@ mod tests {
     use lambda_dsp::{FxKind, ParamKind, SampleRate, Width};
     use lambda_model::{
         Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
-        ClockSource, CueParam, Dca, DcaId, FxId, FxInstance, InsertCount, MuteGroup, MuteGroupId,
-        ParamRef, ParamValue, Ramp, RecallScope, Scene, SceneId, SendParam, ShowId, Solo,
-        SourceSide, StripRef, Tap,
+        ClockSource, CueParam, Dca, DcaId, FxId, FxInstance, MuteGroup, MuteGroupId, ParamRef,
+        ParamValue, Ramp, RecallScope, Scene, SceneId, SendParam, ShowId, Solo, SourceSide,
+        StripRef, Tap,
     };
 
     use super::*;
@@ -655,12 +655,8 @@ mod tests {
             SampleRate::Hz48000,
             ClockSource::Local(String::new()),
         );
-        show.channels.push(Channel::new(
-            ChannelId::generate(),
-            "One",
-            Width::Mono,
-            InsertCount::Four,
-        ));
+        show.channels
+            .push(Channel::new(ChannelId::generate(), "One", Width::Mono));
         let bus = Bus::new(
             BusId::generate(),
             BusPreset::Aux,
@@ -917,7 +913,7 @@ mod tests {
         let mut show = show();
         let keys = ChannelId::generate();
         show.channels
-            .push(Channel::new(keys, "Keys", Width::Stereo, InsertCount::Four));
+            .push(Channel::new(keys, "Keys", Width::Stereo));
         let target = ParamRef::Channel(keys, ChannelParam::StereoMode);
         bind(
             &mut show,

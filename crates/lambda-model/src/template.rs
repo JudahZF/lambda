@@ -9,8 +9,8 @@ use crate::fx::{FxInstance, ParamValues};
 use crate::id::{FxId, StripRef, TemplateId};
 use crate::strip::Channel;
 
-/// The most insert positions that a template can fill: the larger channel
-/// insert count.
+/// The most insert positions that a template can fill: the positions of a
+/// strip, [`crate::STRIP_INSERTS`].
 pub const MAX_TEMPLATE_INSERTS: usize = 8;
 
 /// The content of one insert position of a template. CDDL `template-fx`.

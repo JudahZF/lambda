@@ -12,9 +12,9 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Layout, PlanConfig, Planar};
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource,
-    CueSource, Edit, FxId, FxInstance, GeneratorParam, InputPatch, InsertCount, IoChannel,
-    OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, Show, ShowId, Signal, SourceSide,
-    TalkbackParam, Tap,
+    CueSource, Edit, FxId, FxInstance, GeneratorParam, InputPatch, IoChannel, OutputPatch,
+    OutputSource, ParamRef, ParamSet, ParamValue, Show, ShowId, Signal, SourceSide, TalkbackParam,
+    Tap,
 };
 use lambda_protocol::{Request, Response, Transaction};
 
@@ -48,7 +48,7 @@ fn add_bus(show: &mut Show, width: Width, output: u16) -> BusId {
 
 /// Adds a mono channel on `input` with a post-fader send to `to`.
 fn add_channel(show: &mut Show, input: u16, to: BusId) -> ChannelId {
-    let mut channel = Channel::new(ChannelId::generate(), "ch", Width::Mono, InsertCount::Four);
+    let mut channel = Channel::new(ChannelId::generate(), "ch", Width::Mono);
     channel.sends.push(BusSend::new(to, Tap::PostFader));
     let id = channel.id;
     show.channels.push(channel);
@@ -242,7 +242,7 @@ fn a_plan_swap_during_a_tone_has_no_step() {
         swapped.render(&Planar::new(1, 4_800)),
     );
     assert_eq!(bits(&before.0), bits(&before.1));
-    let channel = Channel::new(ChannelId::generate(), "new", Width::Mono, InsertCount::Four);
+    let channel = Channel::new(ChannelId::generate(), "new", Width::Mono);
     transact(
         &mut swapped,
         vec![

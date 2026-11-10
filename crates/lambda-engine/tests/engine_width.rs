@@ -21,8 +21,8 @@ use lambda_engine::rack::fake::{FAKE_GAIN, FakeRacks, fake_catalog};
 use lambda_engine::rack::{Qualification, RackConfig, RackRules};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, DirectTap, Edit,
-    FxId, FxInstance, InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource, Show, ShowId,
-    SourceSide, StripRef, Tap,
+    FxId, FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, Show, ShowId, SourceSide,
+    StripRef, Tap,
 };
 use lambda_protocol::{Request, Response, Transaction};
 
@@ -57,7 +57,7 @@ fn show(channel: ChannelId, width: Width) -> Show {
         SampleRate::Hz48000,
         ClockSource::Tunnel,
     );
-    let mut ch = Channel::new(channel, "Ch", width, InsertCount::Four);
+    let mut ch = Channel::new(channel, "Ch", width);
     let main = BusId::generate();
     ch.sends.push(BusSend::new(main, Tap::PostFader));
     for (index, (kind, key, value)) in [
@@ -283,7 +283,7 @@ fn a_width_change_ends_the_rack_and_opens_one_at_the_new_width() {
         SampleRate::Hz48000,
         ClockSource::Tunnel,
     );
-    let mut channel = Channel::new(ch, "Ch", Width::Mono, InsertCount::Four);
+    let mut channel = Channel::new(ch, "Ch", Width::Mono);
     let mut fx = FxInstance::plugin(FxId::generate(), Width::Mono, fake_catalog().remove(0));
     let data = fx.plugin.as_mut().unwrap();
     // Gain 0.5, so wet audio differs from the dry fallback.

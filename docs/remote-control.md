@@ -489,8 +489,8 @@ Applying a preset is not a request. The client gets the preset, then sends
 ordinary edits and parameter sets, as Paste does: for an FX preset,
 `Edit::CreateFx` with `PresetFx::instance` at the strip's width, or sets
 of each value on an FX of the same kind; for a strip preset, the same per
-insert position (`Preset::fits` says if the strip has the positions), then
-sets of the input values and pan on a channel, and the name and colour if
+insert position (every strip has the 8 positions that a preset can fill),
+then sets of the input values and pan on a channel, and the name and colour if
 the operator wants them. The show then holds the values, not the preset.
 
 ### Scenes

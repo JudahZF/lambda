@@ -239,27 +239,11 @@ impl Preset {
         }
     }
 
-    /// True if the preset can be recalled onto a strip with `positions`
-    /// insert positions. An FX preset fits every insert position: the new
-    /// FX takes the width of the strip. A strip preset needs each position
-    /// that it fills. Input values apply only to a channel; a bus ignores
-    /// them.
-    pub fn fits(&self, positions: usize) -> bool {
-        match &self.body {
-            PresetBody::Fx(_) => true,
-            PresetBody::Strip(strip) => strip
-                .inserts
-                .iter()
-                .rposition(Option::is_some)
-                .is_none_or(|last| last < positions),
-        }
-    }
-
     /// Checks the preset on its own: the name, each FX (every value has a
     /// catalogue descriptor and is in its range, plug-in data matches the
-    /// kind and is in its limits), the insert count, the input values and
-    /// the encoded size. Values out of range are refused, not clamped, as
-    /// in a template.
+    /// kind and is in its limits), the number of positions, the input
+    /// values and the encoded size. Values out of range are refused, not
+    /// clamped, as in a template.
     ///
     /// # Errors
     ///
@@ -586,32 +570,6 @@ mod tests {
         }
     }
 
-    /// An FX preset fits any insert position; a strip preset needs the
-    /// positions that it fills, and trailing empty positions do not count.
-    #[test]
-    fn a_strip_preset_needs_the_positions_that_it_fills() {
-        let fx = preset(PresetBody::Fx(compressor()));
-        assert!(fx.fits(1) && fx.fits(4));
-        let mut strip = StripPreset {
-            inserts: vec![None; 8],
-            input: None,
-            label: None,
-        };
-        strip.inserts[3] = Some(compressor());
-        let four = preset(PresetBody::Strip(strip.clone()));
-        assert!(four.fits(4) && four.fits(8));
-        assert!(!four.fits(3));
-        strip.inserts[5] = Some(compressor());
-        let six = preset(PresetBody::Strip(strip));
-        assert!(!six.fits(4) && six.fits(8));
-        let empty = preset(PresetBody::Strip(StripPreset {
-            inserts: vec![None; 8],
-            input: None,
-            label: None,
-        }));
-        assert!(empty.fits(0));
-    }
-
     /// A recall copies the settings into a new FX at the strip's width;
     /// the copy of an instance gives the same settings back.
     #[test]
@@ -633,12 +591,7 @@ mod tests {
     /// and 100 %.
     #[test]
     fn stereo_input_keys_are_left_out_at_their_defaults() {
-        let mut channel = Channel::new(
-            crate::id::ChannelId::generate(),
-            "Keys",
-            Width::Stereo,
-            crate::strip::InsertCount::Four,
-        );
+        let mut channel = Channel::new(crate::id::ChannelId::generate(), "Keys", Width::Stereo);
         let plain = PresetInput::of(&channel);
         assert_eq!(cbor::encode(&plain)[0], 0xa4, "keys 0 to 3 only");
         // A document from before keys 4 and 5: the same map of four keys.

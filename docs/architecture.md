@@ -582,6 +582,10 @@ are atomics in the plan; the control thread reads them about every 33 ms
   before the section existed loads unchanged. A change that an
   older document cannot express gets a new format version and a migration
   in `migrate.rs`.
+- Every channel and every bus has 8 insert positions (`STRIP_INSERTS`).
+  A document from before this rule can hold a list of 4. It decodes as
+  those 4, then 4 empty (`cbor::inserts`), so the rest of the code sees 8
+  and the format stays 1. Validation refuses any other length.
 - A channel template fills a new channel's inserts. Each position holds an
   FX kind, its values and a bypass flag (`TemplateFx` key 2, left out
   while false, so older templates load unchanged).
@@ -1782,6 +1786,9 @@ a unit file and a README; it needs the glibc version that the README names.
   WebSocket message of at most 1 MiB, so a show with large states needs a
   chunked snapshot later. On Linux the host runs racks through the plug-in
   supervisor (section 8.9) and gives them to each session.
+- Every channel and every bus has 8 insert positions (10 November 2026).
+  This replaces the product plan's choice of four or eight positions per
+  channel and the four positions of a bus. Older shows load (section 6).
 - Presets (9 November 2026, plan P3 item 3f): presets live in the engine's
   data directory, not in the show, so every show on that engine has them,
   with export (`Get`) and import (`Save`) of one CBOR document. A recall
@@ -1798,5 +1805,7 @@ a unit file and a README; it needs the glibc version that the README names.
 - Protocol 1.0 is not released yet, so until the first release it changes
   in place (direct outputs, the host report, MIDI learn messages, the
   show requests New, SaveAs, Delete and Rename, the preset requests, and
-  the groups, the monitor values and `ClearSolo` were added this way). After
+  the groups, the monitor values and `ClearSolo` were added this way;
+  capabilities key 6, the insert counts, and the `inserts` admission limit
+  were removed this way). After
   the first release, the version rules in `spec/protocol.cddl` apply.

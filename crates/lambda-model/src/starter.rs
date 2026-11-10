@@ -9,7 +9,7 @@ use crate::error::ModelError;
 use crate::fx::{FxInstance, ParamValues};
 use crate::id::{BusId, ChannelId, FxId, StripRef, TemplateId};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
-use crate::strip::{Bus, BusPreset, BusProfile, BusSend, Channel, InsertCount, SourceSide};
+use crate::strip::{Bus, BusPreset, BusProfile, BusSend, Channel, SourceSide};
 use crate::template::{ChannelTemplate, TemplateFx};
 
 /// The name of the Standard channel template. Clients find the template
@@ -87,7 +87,6 @@ impl Starter {
                     ChannelId::generate(),
                     format!("Ch {}", index + 1),
                     Width::Mono,
-                    InsertCount::Four,
                 );
                 // Faders start down: a microphone beside the loudspeakers
                 // must not sound before the operator raises its fader.

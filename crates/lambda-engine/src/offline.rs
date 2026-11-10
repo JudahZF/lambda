@@ -191,7 +191,7 @@ mod tests {
     use lambda_dsp::{SampleRate, Width};
     use lambda_model::{
         Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, InputPatch,
-        InsertCount, IoChannel, OutputPatch, OutputSource, ShowId, SourceSide, Tap,
+        IoChannel, OutputPatch, OutputSource, ShowId, SourceSide, Tap,
     };
 
     use super::*;
@@ -211,12 +211,8 @@ mod tests {
         );
         // Three channel tasks exercise the layer scheduler with every pool size.
         for index in 0..17 {
-            let mut channel = Channel::new(
-                ChannelId::generate(),
-                format!("Input {index}"),
-                Width::Mono,
-                InsertCount::Four,
-            );
+            let mut channel =
+                Channel::new(ChannelId::generate(), format!("Input {index}"), Width::Mono);
             channel.sends.push(BusSend::new(main.id, Tap::PreFader));
             show.patch.inputs.push(InputPatch {
                 channel: channel.id,

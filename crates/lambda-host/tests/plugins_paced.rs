@@ -32,9 +32,9 @@ use lambda_engine::plan::{BlockFrames, IoChannels};
 use lambda_engine::rack::{Qualification, RackConfig, RackHost, RackRules};
 use lambda_host::plugins::{PluginHost, SupervisorConfig};
 use lambda_model::{
-    Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertCount,
-    IoChannel, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PluginParamId,
-    PluginPlatform, PluginRef, SampleRate, Show, ShowId, SourceSide, Width,
+    Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, IoChannel,
+    OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PluginParamId, PluginPlatform,
+    PluginRef, SampleRate, Show, ShowId, SourceSide, Width,
 };
 use lambda_protocol::{PluginRequest, RackReport, RackState, Request, Response, Transaction};
 use support::{DataRoot, wait_long};
@@ -204,8 +204,8 @@ fn rack_show(plugin: PluginRef) -> (Show, FxId) {
         ClockSource::Local("lambda-test-no-device".into()),
     );
     let fx = FxInstance::plugin(FxId::generate(), Width::Mono, plugin);
-    let mut a = Channel::new(ChannelId::generate(), "A", Width::Mono, InsertCount::Four);
-    let b = Channel::new(ChannelId::generate(), "B", Width::Mono, InsertCount::Four);
+    let mut a = Channel::new(ChannelId::generate(), "A", Width::Mono);
+    let b = Channel::new(ChannelId::generate(), "B", Width::Mono);
     a.inserts[0] = Some(fx.id);
     let id = fx.id;
     show.fx.push(fx);

@@ -17,11 +17,11 @@ use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 
 use lambda_model::{
-    BusProfile, Change, ChannelParam, ClockSource, Colour, DirectTap, Edit, FxKind, InsertCount,
-    InsertSlot, IoChannel, LayerSize, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel,
-    MidiMessage, MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet,
-    ParamValue, PluginParamId, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId,
-    SourceSide, Starter, StripRef, U7,
+    BusProfile, Change, ChannelParam, ClockSource, Colour, DirectTap, Edit, FxKind, InsertSlot,
+    IoChannel, LayerSize, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel, MidiMessage,
+    MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet, ParamValue,
+    PluginParamId, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId, SourceSide,
+    Starter, StripRef, U7,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
@@ -277,7 +277,6 @@ fn engine_messages() -> Vec<EngineMessage> {
                 .into_iter()
                 .map(|kind| FxSupport { kind, schema: 1 })
                 .collect(),
-            insert_counts: InsertCount::ALL.to_vec(),
             bus_profiles: BusProfile::ALL.to_vec(),
             workers: 7,
             budget: Budget {
@@ -300,7 +299,6 @@ fn engine_messages() -> Vec<EngineMessage> {
             latency: 48,
             backends: vec![],
             fx: vec![],
-            insert_counts: vec![InsertCount::Four],
             bus_profiles: vec![BusProfile::In32],
             workers: 1,
             budget: Budget {
@@ -1104,7 +1102,6 @@ fn meter_views_round_trip_and_match_the_schema() {
             latency: 64,
             backends: vec![],
             fx: vec![],
-            insert_counts: vec![InsertCount::Four],
             bus_profiles: vec![BusProfile::In32],
             workers: 2,
             budget: Budget {

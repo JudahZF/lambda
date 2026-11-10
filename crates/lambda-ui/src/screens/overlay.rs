@@ -10,10 +10,10 @@ use egui::{Align2, Id, Pos2, Sense, Ui};
 use lambda_dsp::FxFamily;
 use lambda_model::{
     AES67_CHANNELS, Aes67Receive, BusId, BusPreset, BusProfile, BusSend, ChannelId, CueParam,
-    CueSource, DirectTap, Edit, FxKind, GroupRef, InputPatch, InsertCount, InsertSlot, IoChannel,
-    LayerItem, MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_STREAM_CHANNELS, OutputPatch,
-    OutputSource, PacketTime, ParamRef, ParamValue, Show, SourceSide, StreamId, Strip, StripRef,
-    Width, channel_count, range,
+    CueSource, DirectTap, Edit, FxKind, GroupRef, InputPatch, InsertSlot, IoChannel, LayerItem,
+    MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_STREAM_CHANNELS, OutputPatch, OutputSource,
+    PacketTime, ParamRef, ParamValue, Show, SourceSide, StreamId, Strip, StripRef, Width,
+    channel_count, range,
 };
 use lambda_protocol::{PluginRequest, PresetFilter};
 
@@ -229,27 +229,6 @@ fn channels_form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, form: &mut NewChanne
         }
     });
     width_choice(ui, &mut form.width);
-    let counts = cx.mirror.capabilities().map_or_else(
-        || InsertCount::ALL.to_vec(),
-        |caps| caps.insert_counts.clone(),
-    );
-    choice_row(ui, "Inserts", |ui| {
-        for count in counts {
-            let label = count.get().to_string();
-            if toggle(
-                ui,
-                &label,
-                true,
-                form.inserts == count,
-                Token::Text,
-                Some(32.0),
-            )
-            .clicked()
-            {
-                form.inserts = count;
-            }
-        }
-    });
     templates(ui, cx, show, form);
     ui.add_space(space::S8);
     let has_main = show.buses.iter().any(|bus| bus.preset == BusPreset::Main);
@@ -284,7 +263,6 @@ fn channels_form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, form: &mut NewChanne
         form.patch_inputs = !form.patch_inputs;
     }
     ui.add_space(space::S8);
-    // A template can fill more positions than the channel has.
     let built = add_channels(show, form, inputs);
     if let Err(error) = &built {
         note(ui, &error.to_string(), Token::Fault);

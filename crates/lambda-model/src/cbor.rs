@@ -7,8 +7,8 @@
 //! uses the shortest of half and single precision that holds it exactly.
 //! Decoders ignore unknown map keys.
 //!
-//! The field codecs are for types that `lambda-dsp` owns. Use them with
-//! `#[cbor(with = "...")]`.
+//! The field codecs are for types that `lambda-dsp` owns, and for fields
+//! whose stored form needs a rule. Use them with `#[cbor(with = "...")]`.
 
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::encode::{Encoder, Error as EncodeError, Write};
@@ -425,6 +425,52 @@ pub mod param_id {
     /// The decoder error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<ParamId, DecodeError> {
         d.u16().map(ParamId)
+    }
+}
+
+/// Codec for the insert positions of a channel or a bus. A strip has
+/// [`crate::STRIP_INSERTS`] positions. A document written while a strip
+/// could have 4 positions stores 4: they decode as those 4, then 4 empty.
+/// Other lengths decode unchanged, and validation refuses them.
+pub mod inserts {
+    use minicbor::{Decode, Encode};
+
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+    use crate::id::FxId;
+    use crate::strip::STRIP_INSERTS;
+
+    /// The length of an insert list in a document from before every strip
+    /// had [`STRIP_INSERTS`] positions.
+    const OLD_INSERTS: usize = 4;
+
+    /// Encodes `inserts`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        inserts: &[Option<FxId>],
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        inserts.encode(e, ctx)
+    }
+
+    /// Decodes an insert list, and fills a 4-position list to
+    /// [`STRIP_INSERTS`] with empty positions.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(
+        d: &mut Decoder<'_>,
+        ctx: &mut Ctx,
+    ) -> Result<Vec<Option<FxId>>, DecodeError> {
+        let mut inserts = Vec::<Option<FxId>>::decode(d, ctx)?;
+        if inserts.len() == OLD_INSERTS {
+            inserts.resize(usize::from(STRIP_INSERTS), None);
+        }
+        Ok(inserts)
     }
 }
 

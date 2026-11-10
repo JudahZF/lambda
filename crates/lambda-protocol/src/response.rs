@@ -49,9 +49,6 @@ pub enum Limit {
     /// The I/O channels of the backend.
     #[n(1)]
     IoChannels,
-    /// The insert positions that the engine runs.
-    #[n(2)]
-    Inserts,
     /// The input connections of a bus.
     #[n(3)]
     BusInputs,

@@ -111,7 +111,6 @@ capabilities = {
                                               ; AES67 clock: includes the receive delay D
   4 => [* backend],
   5 => [* fx-support],                        ; kinds that run; others are placeholders
-  6 => [* insert-count],
   7 => [* bus-profile],
   8 => u16,                                   ; DSP worker count
   9 => budget,
@@ -297,7 +296,7 @@ accepted = {
 ; the block size, available 0. rack-window: ns, needed (segments - 1) x hop
 ; margin + floor. plugin-workers: worker processes (segments) against the cap.
 ; plugin-cores: racks with no plug-in core set; needed 1, available 0.
-limit = &( dsp-budget: 0, io-channels: 1, inserts: 2, bus-inputs: 3,
+limit = &( dsp-budget: 0, io-channels: 1, bus-inputs: 3,
            rate: 4, aes67: 5, racks: 6, rack-plugins: 7, rack-block: 8,
            plugin-platform: 9, rack-window: 10, plugin-workers: 11,
            plugin-cores: 12 )
@@ -613,7 +612,6 @@ width         = 1 / 2                         ; mono, stereo
 fx-kind       = 1..27                         ; 12: Plugin, a hosted VST3 plug-in;
                                               ; new kind needs a new major protocol version
 param-id      = u16                           ; catalogue parameter ID
-insert-count  = 4 / 8
 bus-profile   = 32 / 64 / 128 / 256           ; mono input connections
 layer-size    = 8 / 12 / 16                   ; columns that a surface shows
 colour        = 0..16777215                   ; 0xRRGGBB
@@ -720,7 +718,8 @@ channel = {
   1 => tstr,                                  ; name
   2 => colour,
   3 => width,
-  4 => [* fx-id / null],                      ; inserts; 4 or 8 positions
+  4 => [* fx-id / null],                      ; inserts; 8 positions; a list of
+                                              ; 4 (older shows) reads as 8
   5 => source-side,                           ; active source
   6 => f32,                                   ; trim, dB, -24..24
   7 => [bool, bool],                          ; polarity invert: left, right
@@ -747,7 +746,8 @@ bus = {
   3 => bus-preset,
   4 => width,
   5 => bus-profile,
-  6 => [* fx-id / null],                      ; inserts; 4 positions
+  6 => [* fx-id / null],                      ; inserts; 8 positions; a list of
+                                              ; 4 (older shows) reads as 8
   7 => bool,                                  ; mute
   8 => f32,                                   ; fader, dB, -inf..10
   9 => f32,                                   ; pan or balance, -100..100
@@ -1164,7 +1164,7 @@ change = [0, [* edit]]                        ; Edits
 model-error = [0, object-ref]                         ; DuplicateId
             / [1, object-ref]                         ; NotFound
             / [2, object-ref, object-ref]             ; Dangling: from, to
-            / [3, strip-ref, u32]                     ; InsertCount
+            / [3, strip-ref, u32]                     ; InsertCount: not 8 positions
             / [4, insert-slot]                        ; NoSuchSlot
             / [5, insert-slot]                        ; SlotOccupied
             / [6, fx-id]                              ; FxPlacedTwice

@@ -18,8 +18,8 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Layout, PlanConfig, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, DirectTap, Edit,
-    FxId, FxInstance, InputPatch, InsertCount, IoChannel, KeySource, ModelError, OutputPatch,
-    OutputSource, Show, ShowId, SourceSide, StripRef, Tap,
+    FxId, FxInstance, InputPatch, IoChannel, KeySource, ModelError, OutputPatch, OutputSource,
+    Show, ShowId, SourceSide, StripRef, Tap,
 };
 use lambda_protocol::{KeyLag, Request, Response, Transaction};
 
@@ -45,7 +45,7 @@ fn empty() -> Show {
 
 /// A mono channel on input `input`.
 fn channel(show: &mut Show, name: &str, input: u16) -> ChannelId {
-    let channel = Channel::new(ChannelId::generate(), name, Width::Mono, InsertCount::Four);
+    let channel = Channel::new(ChannelId::generate(), name, Width::Mono);
     show.patch.inputs.push(InputPatch {
         channel: channel.id,
         side: SourceSide::A,

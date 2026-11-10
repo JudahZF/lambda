@@ -14,11 +14,11 @@ use lambda_dsp::FxFamily;
 use lambda_model::{
     AES67_CHANNELS, Aes67Send, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel,
     ChannelId, ChannelParam, ChannelTemplate, Dca, DcaId, Edit, FxId, FxInstance, FxKind,
-    InputPatch, InsertCount, InsertSlot, IoChannel, Layer, LayerId, LayerItem, MidiAction,
-    MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup,
-    MuteGroup, MuteGroupId, OutputPatch, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue,
-    PluginRef, PresetFx, PresetInput, PresetLabel, STANDARD_TEMPLATE, SceneId, SendParam, Show,
-    Solo, SoloMode, SourceSide, StreamId, StripPreset, StripRef, Tap, TemplateFx, TemplateId, U7,
+    InputPatch, InsertSlot, IoChannel, Layer, LayerId, LayerItem, MidiAction, MidiBinding,
+    MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup, MuteGroup,
+    MuteGroupId, OutputPatch, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, PluginRef,
+    PresetFx, PresetInput, PresetLabel, STANDARD_TEMPLATE, SceneId, SendParam, Show, Solo,
+    SoloMode, SourceSide, StreamId, StripPreset, StripRef, Tap, TemplateFx, TemplateId, U7,
     ValueSpec, Width, channel_count, range,
 };
 
@@ -33,8 +33,6 @@ pub struct NewChannels {
     pub count: u8,
     /// Mono or stereo.
     pub width: Width,
-    /// The insert count, fixed from now on.
-    pub inserts: InsertCount,
     /// The template that fills the inserts.
     pub template: Option<TemplateId>,
     /// True to add a send to every main bus.
@@ -48,7 +46,6 @@ impl Default for NewChannels {
         Self {
             count: 1,
             width: Width::Mono,
-            inserts: InsertCount::Four,
             template: None,
             send_to_main: true,
             patch_inputs: true,
@@ -176,12 +173,7 @@ pub fn add_channels(show: &Show, form: &NewChannels, inputs: u16) -> Result<Vec<
     let mut patches = Vec::new();
     for offset in 0..u32::from(form.count) {
         let at = u32::try_from(show.channels.len()).unwrap_or(u32::MAX) + offset;
-        let mut channel = Channel::new(
-            ChannelId::generate(),
-            format!("Ch {}", at + 1),
-            form.width,
-            form.inserts,
-        );
+        let mut channel = Channel::new(ChannelId::generate(), format!("Ch {}", at + 1), form.width);
         if form.send_to_main {
             channel.sends.extend(main_sends(show));
         }
@@ -1329,7 +1321,7 @@ pub fn reset_strip(show: &Show, strip: StripRef) -> Result<Vec<ParamSet>, ModelE
     match strip {
         StripRef::Channel(id) => {
             let channel = show.channel(id)?;
-            let fresh = Channel::new(id, "", channel.width, InsertCount::Four);
+            let fresh = Channel::new(id, "", channel.width);
             changes.set_input(channel, PresetInput::of(&fresh));
         }
         StripRef::Bus(id) => {
@@ -1751,29 +1743,13 @@ mod tests {
         show.apply_sets(&changes.sets).expect("the sets apply");
     }
 
-    /// A show with a mono channel of four inserts, a mono channel of
-    /// eight, a stereo channel of four, and two groups.
+    /// A show with two mono channels, a stereo channel and two groups.
     fn mix_show() -> Show {
         let mut show = empty_show();
         show.channels = vec![
-            Channel::new(
-                ChannelId::generate(),
-                "Kick",
-                Width::Mono,
-                InsertCount::Four,
-            ),
-            Channel::new(
-                ChannelId::generate(),
-                "Vox",
-                Width::Mono,
-                InsertCount::Eight,
-            ),
-            Channel::new(
-                ChannelId::generate(),
-                "Keys",
-                Width::Stereo,
-                InsertCount::Four,
-            ),
+            Channel::new(ChannelId::generate(), "Kick", Width::Mono),
+            Channel::new(ChannelId::generate(), "Vox", Width::Mono),
+            Channel::new(ChannelId::generate(), "Keys", Width::Stereo),
         ];
         show.buses = (0..2)
             .map(|_| {
@@ -1847,19 +1823,17 @@ mod tests {
         assert_eq!(insert(&show, kick, 1).map(|fx| fx.kind), Some(FxKind::Eq4));
         assert_eq!(show.fx.len(), 2, "the compressor went");
 
-        let absent = paste_insert(&show, slot(4), &copy);
-        assert_eq!(absent, Err(ModelError::NoSuchSlot(slot(4))));
+        let absent = paste_insert(&show, slot(8), &copy);
+        assert_eq!(absent, Err(ModelError::NoSuchSlot(slot(8))));
     }
 
-    /// A strip whose copy fills a position that the target lacks (8
-    /// against 4) is refused whole. Onto a strip with room, the inserts
-    /// follow the copy position by position, and the input values and pan
-    /// come along; a mono copy pastes onto a stereo channel at the
-    /// target's width.
+    /// A pasted strip's inserts follow the copy position by position, and
+    /// the input values and pan come along; a mono copy pastes onto a
+    /// stereo channel at the target's width.
     #[test]
-    fn a_strip_pastes_whole_or_not_at_all() {
+    fn a_strip_pastes_position_by_position() {
         let mut show = mix_show();
-        let (kick, vox, keys) = (strip(&show, 0), strip(&show, 1), strip(&show, 2));
+        let (vox, keys) = (strip(&show, 1), strip(&show, 2));
         let vox_fx = shaped_eq(Width::Mono);
         let late = FxInstance::new(FxId::generate(), FxKind::Gate, Width::Mono);
         show.channels[1].inserts[1] = Some(vox_fx.id);
@@ -1880,23 +1854,7 @@ mod tests {
         .expect("it builds")])
             .expect("the delay applies");
         let copy = copy_strip(&show, vox).expect("it copies");
-        let before = show.clone();
-        assert_eq!(
-            paste_strip(&show, kick, &copy, Recall::PASTE),
-            Err(ModelError::NoSuchSlot(InsertSlot {
-                strip: kick,
-                index: 6
-            })),
-            "refused: Kick has 4 positions"
-        );
-        assert_eq!(show, before, "nothing changed");
-
-        // Without the gate in position 7, Vox fits on the stereo Keys.
-        let fits = StripPreset {
-            inserts: copy.inserts.iter().take(4).cloned().collect(),
-            ..copy
-        };
-        let changes = paste_strip(&show, keys, &fits, Recall::PASTE).expect("it fits");
+        let changes = paste_strip(&show, keys, &copy, Recall::PASTE).expect("it fits");
         apply(&mut show, &changes);
         assert!(
             insert(&show, keys, 0).is_none(),
@@ -1907,6 +1865,8 @@ mod tests {
             (eq.kind, eq.width, eq.bypass),
             (FxKind::Eq4, Width::Stereo, true)
         );
+        let gate = insert(&show, keys, 6).expect("the gate");
+        assert_eq!((gate.kind, gate.width), (FxKind::Gate, Width::Stereo));
         let channel = show.channel(show.channels[2].id).expect("Keys");
         assert_eq!(channel.trim_db.to_bits(), 6.0f32.to_bits());
         assert_eq!(channel.invert, [true, false]);
@@ -1970,7 +1930,7 @@ mod tests {
         let reset = insert(&show, keys, 0).expect("the EQ stays");
         assert_eq!(reset.params, ParamValues::defaults(FxKind::Eq4));
         assert!(!reset.bypass);
-        let fresh = Channel::new(ChannelId::generate(), "", Width::Stereo, InsertCount::Four);
+        let fresh = Channel::new(ChannelId::generate(), "", Width::Stereo);
         assert_eq!(PresetInput::of(&show.channels[2]), PresetInput::of(&fresh));
 
         let bus = StripRef::Bus(show.buses[0].id);
@@ -2029,9 +1989,7 @@ mod tests {
     }
 
     /// A strip preset recalls what each switch asks for, and only that:
-    /// the inserts, the input values and pan, the name and colour. One that
-    /// fills a position the strip lacks is refused whole, as
-    /// `Preset::fits` says, unless the inserts are left out.
+    /// the inserts, the input values and pan, the name and colour.
     #[test]
     fn a_strip_preset_recalls_what_the_switches_ask() {
         let mut show = mix_show();
@@ -2075,28 +2033,6 @@ mod tests {
             assert_eq!(kick_now.name == "Vox", recall.label);
             assert_eq!(kick_now.colour == show.channels[1].colour, recall.label);
         }
-
-        let mut late = preset.clone();
-        late.inserts[5] = late.inserts[0].clone();
-        let stored = lambda_model::Preset {
-            id: lambda_model::PresetId::generate(),
-            name: "Late".into(),
-            factory: false,
-            body: lambda_model::PresetBody::Strip(late.clone()),
-        };
-        assert!(!stored.fits(4));
-        assert_eq!(
-            paste_strip(&show, kick, &late, Recall::PASTE),
-            Err(ModelError::NoSuchSlot(InsertSlot {
-                strip: kick,
-                index: 5
-            }))
-        );
-        let input_only = Recall {
-            input: true,
-            ..none
-        };
-        assert!(paste_strip(&show, kick, &late, input_only).is_ok());
     }
 
     /// Right polarity, stereo mode and stereo width go to a stereo channel

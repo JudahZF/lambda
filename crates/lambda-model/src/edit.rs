@@ -46,7 +46,7 @@ pub enum Edit {
     /// Adds a channel at position `at` of the channel order.
     #[n(0)]
     AddChannel {
-        /// The channel. Its insert count is fixed from now on.
+        /// The channel, with [`crate::STRIP_INSERTS`] insert positions.
         #[n(0)]
         channel: Channel,
         /// The position, 0 to the channel count.

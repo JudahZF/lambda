@@ -353,10 +353,6 @@ fn rows(ui: &mut Ui, id: Id, selected: Option<PresetId>, list: &[Row]) -> Option
                     selected == Some(row.id),
                     row.enabled,
                 );
-                let response = match &row.hint {
-                    Some(hint) => response.on_hover_text(hint),
-                    None => response,
-                };
                 if response.clicked() {
                     clicked = Some(row.id);
                 }
@@ -371,7 +367,6 @@ struct Row {
     name: String,
     detail: String,
     enabled: bool,
-    hint: Option<String>,
 }
 
 /// "Factory", or nothing for a user preset.
@@ -453,7 +448,6 @@ pub fn fx_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -
             name: entry.name.clone(),
             detail: origin(entry).to_owned(),
             enabled: online,
-            hint: None,
         });
     }
     if let Some(picked) = rows(
@@ -738,7 +732,6 @@ pub fn add_from_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertS
                     (kind, false) => kind.name().to_owned(),
                 },
                 enabled: online,
-                hint: None,
             })
         })
         .collect();
@@ -763,19 +756,17 @@ pub fn add_from_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertS
 
 /// The strip library of `strip`: its strip presets, Save strip as
 /// preset, and for the selected preset what to recall and Recall (two
-/// steps). A preset that fills a position that the strip lacks is
-/// disabled with the reason. Returns false when the popover closes.
+/// steps). Returns false when the popover closes.
 pub fn strip_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) -> bool {
     let Ok(view) = show.strip(strip) else {
         return false;
     };
     let online = cx.online;
     let name = view.name().to_owned();
-    let positions = view.inserts().len();
     popover_title(ui, "Strip library", &name);
     let library = &mut cx.view.library;
     library.keep_listing(online, &mut cx.commands);
-    let shown = strip_rows(library, &name, positions, online, &mut cx.commands);
+    let shown = strip_rows(library, online, &mut cx.commands);
     if let Some(picked) = rows(
         ui,
         Id::new(("strip-library", strip)),
@@ -813,7 +804,6 @@ pub fn strip_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef)
         ))
     });
     if let Some((entry, full)) = selected
-        && full.fits(positions)
         && let PresetBody::Strip(preset) = full.body
     {
         recall(ui, cx, show, strip, &entry, &preset);
@@ -843,50 +833,21 @@ pub fn strip_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef)
     open
 }
 
-/// The rows of the strip presets for a strip `name` with `positions`
-/// insert positions. A preset that fills a position the strip lacks is
-/// disabled, with the reason. Asks for the content of each preset.
-fn strip_rows(
-    library: &mut LibraryView,
-    name: &str,
-    positions: usize,
-    online: bool,
-    commands: &mut Vec<Command>,
-) -> Vec<Row> {
+/// The rows of the strip presets. Asks for the content of each preset.
+fn strip_rows(library: &mut LibraryView, online: bool, commands: &mut Vec<Command>) -> Vec<Row> {
     let entries = library.entries.clone();
     let mut shown = Vec::new();
     for entry in &entries {
-        let (detail, enabled, hint) = match library.content(entry.id, online, commands) {
-            Content::Loading => ("Loading".to_owned(), false, None),
-            Content::Missing => ("Missing".to_owned(), false, None),
-            Content::Found(full) if full.fits(positions) => {
-                (origin(entry).to_owned(), online, None)
-            }
-            Content::Found(Preset {
-                body: PresetBody::Strip(preset),
-                ..
-            }) => {
-                let last = preset
-                    .inserts
-                    .iter()
-                    .rposition(Option::is_some)
-                    .map_or(0, |at| at + 1);
-                (
-                    format!("Needs insert {last}"),
-                    false,
-                    Some(format!(
-                        "It fills insert {last}, and {name} has {positions} insert positions"
-                    )),
-                )
-            }
-            Content::Found(_) => continue,
+        let (detail, enabled) = match library.content(entry.id, online, commands) {
+            Content::Loading => ("Loading".to_owned(), false),
+            Content::Missing => ("Missing".to_owned(), false),
+            Content::Found(_) => (origin(entry).to_owned(), online),
         };
         shown.push(Row {
             id: entry.id,
             name: entry.name.clone(),
             detail,
             enabled,
-            hint,
         });
     }
     shown

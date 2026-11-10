@@ -24,9 +24,8 @@ use lambda_host::server::{Server, ServerConfig};
 use lambda_host::{Calibration, DataDir, Host, Paths};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId, ChannelParam,
-    ClockSource, Edit, InputPatch, InsertCount, IoChannel, OscSettings, OutputPatch, OutputSource,
-    ParamRef, ParamSet, ParamValue, SampleRate, Show, ShowId, SourceSide, StripRef, Tap, Width,
-    cbor,
+    ClockSource, Edit, InputPatch, IoChannel, OscSettings, OutputPatch, OutputSource, ParamRef,
+    ParamSet, ParamValue, SampleRate, Show, ShowId, SourceSide, StripRef, Tap, Width, cbor,
 };
 use lambda_protocol::{
     Delta, EngineMessage, Request, Response, Revision, RunId, StateMode, Subscribe, Transaction,
@@ -69,12 +68,7 @@ fn seed_show(data: &DataRoot, device: String) -> BusId {
         }),
     ];
     for input in 1..=4 {
-        let channel = Channel::new(
-            ChannelId::generate(),
-            format!("Ch {input}"),
-            Width::Mono,
-            InsertCount::Four,
-        );
+        let channel = Channel::new(ChannelId::generate(), format!("Ch {input}"), Width::Mono);
         edits.extend([
             Edit::AddChannel {
                 channel: channel.clone(),
@@ -238,7 +232,7 @@ impl Rig {
     /// Adds "Vox" on input 1, sent to the main bus, through a transaction,
     /// and waits for its delta.
     fn add_vox(&mut self) -> ChannelId {
-        let vox = Channel::new(ChannelId::generate(), "Vox", Width::Mono, InsertCount::Four);
+        let vox = Channel::new(ChannelId::generate(), "Vox", Width::Mono);
         let id = vox.id;
         self.transact(vec![
             Edit::AddChannel {

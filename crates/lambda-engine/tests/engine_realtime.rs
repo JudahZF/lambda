@@ -40,8 +40,8 @@ use lambda_engine::{EngineConfig, EngineControl, start};
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
     ChannelTemplate, ClockSource, CueParam, Dca, DcaId, DirectTap, Edit, FxId, FxInstance,
-    GeneratorParam, GroupRef, InputPatch, InsertCount, InsertSlot, IoChannel, KeySource, MuteGroup,
-    MuteGroupId, ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues,
+    GeneratorParam, GroupRef, InputPatch, InsertSlot, IoChannel, KeySource, MuteGroup, MuteGroupId,
+    ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues,
     PreFaderPoint, Ramp, SendParam, Show, ShowId, Signal, Solo, SourceSide, StereoMode, StripRef,
     TalkbackParam, Tap, TemplateFx, TemplateId,
 };
@@ -225,9 +225,9 @@ impl Fixture {
             Width::Mono,
             BusProfile::In32,
         );
-        let mut sig = Channel::new(ChannelId::generate(), "sig", Width::Mono, InsertCount::Four);
+        let mut sig = Channel::new(ChannelId::generate(), "sig", Width::Mono);
         sig.sends.push(BusSend::new(main.id, Tap::PostFader));
-        let mut fx = Channel::new(ChannelId::generate(), "fx", Width::Mono, InsertCount::Four);
+        let mut fx = Channel::new(ChannelId::generate(), "fx", Width::Mono);
         fx.sends.push(BusSend::new(aux.id, Tap::PreFader));
         for (channel, input) in [(sig.id, 0), (fx.id, 1)] {
             show.patch.inputs.push(InputPatch {
@@ -260,12 +260,7 @@ impl Fixture {
         stage.trim_db = -3.0;
         stage.invert = [false, true];
         stage.delay_ms = 120.0;
-        let mut wide = Channel::new(
-            ChannelId::generate(),
-            "wide",
-            Width::Stereo,
-            InsertCount::Four,
-        );
+        let mut wide = Channel::new(ChannelId::generate(), "wide", Width::Stereo);
         wide.stereo_mode = StereoMode::MidSide;
         wide.stereo_width = 60.0;
         wide.sends.push(BusSend::new(stage.id, Tap::PreFader));
@@ -447,7 +442,7 @@ impl Driver {
     /// Adds template channel `id` on input 1 into the aux bus. Returns its
     /// FX in insert order.
     fn add_template_channel(&mut self, id: ChannelId) -> Vec<FxId> {
-        let mut channel = Channel::new(id, "added", Width::Mono, InsertCount::Four);
+        let mut channel = Channel::new(id, "added", Width::Mono);
         channel
             .sends
             .push(BusSend::new(self.fixture.aux, Tap::PreFader));
@@ -723,12 +718,7 @@ fn oversized(at: u32) -> (Vec<Edit>, Vec<ObjectRef>) {
     let mut edits = Vec::new();
     let mut added = Vec::new();
     for index in 0..32 {
-        let channel = Channel::new(
-            ChannelId::generate(),
-            format!("Big {index}"),
-            Width::Stereo,
-            InsertCount::Four,
-        );
+        let channel = Channel::new(ChannelId::generate(), format!("Big {index}"), Width::Stereo);
         let strip = StripRef::Channel(channel.id);
         added.push(ObjectRef::Channel(channel.id));
         edits.push(Edit::AddChannel { channel, at });

@@ -82,8 +82,8 @@ pub use signals::{Generator, GeneratorParam, Signal, Talkback, TalkbackParam};
 pub use softkey::{MAX_SOFT_KEYS, SoftKey, SoftKeyAction};
 pub use starter::{STANDARD_TEMPLATE, Starter, standard_template};
 pub use strip::{
-    BUS_INSERTS, Bus, BusPreset, BusProfile, BusSend, Channel, Colour, InsertCount, PreFaderPoint,
-    Solo, SourceSide, Strip, Tap, channel_count,
+    Bus, BusPreset, BusProfile, BusSend, Channel, Colour, PreFaderPoint, STRIP_INSERTS, Solo,
+    SourceSide, Strip, Tap, channel_count,
 };
 pub use template::{ChannelTemplate, MAX_TEMPLATE_INSERTS, TemplateFx};
 

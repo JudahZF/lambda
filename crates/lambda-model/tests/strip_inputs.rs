@@ -4,7 +4,7 @@
 use lambda_model::cbor;
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, Channel, ChannelId, ChannelParam, ClockSource,
-    Edit, GroupSet, InsertCount, ModelError, ObjectRef, ParamGroup, ParamRef, ParamSet, ParamValue,
+    Edit, GroupSet, ModelError, ObjectRef, ParamGroup, ParamRef, ParamSet, ParamValue,
     PreFaderPoint, Ramp, RecallScope, SampleRate, Scene, SceneId, ScopeRule, Show, ShowId,
     StereoMode, StripSet, Width,
 };
@@ -24,7 +24,7 @@ fn strips() -> Strips {
         SampleRate::Hz48000,
         ClockSource::Tunnel,
     );
-    let channel = |width| Channel::new(ChannelId::generate(), "ch", width, InsertCount::Four);
+    let channel = |width| Channel::new(ChannelId::generate(), "ch", width);
     let bus = |width| Bus::new(BusId::generate(), BusPreset::Aux, width, BusProfile::In32);
     show.channels = vec![channel(Width::Mono), channel(Width::Stereo)];
     show.buses = vec![bus(Width::Mono), bus(Width::Stereo)];
