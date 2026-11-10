@@ -8,11 +8,15 @@
 //! clip latch is set; a click on it clears it), and a flag when it is
 //! muted, soloed or named by a rejection. A strip that a group mutes has a
 //! `Muted ·` flag with the group's name, apart from its own `M`. A click
-//! selects the strip; a double-click opens it on the strip page.
+//! selects the strip; Ctrl-click or Cmd-click adds it to the selection or
+//! removes it, Shift-click selects the range from the primary; a
+//! double-click opens it on the strip page. Every selected tile has the
+//! accent ring.
 //!
 //! A DCA or mute group has a tile too: its number, name and colour, a Mix
 //! chip, and its fader level and mute (a DCA) or its switch (a mute group).
-//! A double-click opens its settings.
+//! Ctrl, Cmd or Shift and a click add it to the selection; a double-click
+//! opens its settings.
 //!
 //! A tile's Mix chip makes the strip the active mix. While a mix is
 //! active, its tile has a ring in its colour, and the other tiles show
@@ -324,7 +328,7 @@ fn tile_at(
     };
     let id = Id::new(("name-tile", strip, column));
     let response = ui.interact(rect, id, Sense::click());
-    let selected = cx.view.selected == Some(strip);
+    let selected = cx.view.is_selected(strip.into());
     let border = if response.hovered() && !selected {
         Token::Dim
     } else {
@@ -409,7 +413,7 @@ fn tile_at(
         return;
     }
     if response.clicked() {
-        cx.view.select(strip);
+        mixer::click_select(ui, show, cx.view, strip.into());
     }
     if response.double_clicked() {
         cx.view.select(strip);
@@ -435,13 +439,14 @@ fn group_tile(
     };
     let id = Id::new(("group-tile", group, column));
     let response = ui.interact(rect, id, Sense::click());
-    let border = if response.hovered() {
+    let selected = cx.view.is_selected(group.into());
+    let border = if response.hovered() && !selected {
         Token::Dim
     } else {
         Token::Hairline
     };
     let colour = mixer::group_colour(show, group);
-    frame(ui, rect, colour, border, false);
+    frame(ui, rect, colour, border, selected);
     let mixing = cx.view.group_mix == Some(group);
     if mixing {
         ui.painter().rect_stroke(
@@ -505,7 +510,12 @@ fn group_tile(
         (right - left).max(0.0),
     );
     let text = format!("{label} {name}");
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &text));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, &text)
+    });
+    if response.clicked() {
+        mixer::click_select(ui, show, cx.view, group.into());
+    }
     if response.double_clicked() {
         cx.view.overlay = Some((
             Overlay::GroupSettings(group),
