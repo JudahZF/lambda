@@ -292,8 +292,9 @@ On first start, the engine makes a Front of house show on the default
 output device: a stereo main on outputs 1 and 2, one mono channel per
 input (at most 16), each on its input with a send to main and the Standard
 template (HP/LP, gate, 4-band EQ and compressor; only the EQ is in, flat),
-four monitor auxes, and a reverb and a delay return. Input 1 plays on
-outputs 1 and 2 with no other action. Use the desktop UI, or a remote UI,
+four monitor auxes, and a reverb and a delay return. The channel faders
+start at off: raise the fader of channel 1 and input 1 plays on outputs 1
+and 2. Use the desktop UI, or a remote UI,
 to build the show. Setup → New show makes a new show from one of four
 starters (Empty, Main only, Front of house, Monitors). To use the
 Tunnel clock, set the Tunnel interfaces, select Tunnel as the show's clock
@@ -459,8 +460,9 @@ Verified by tests on Linux (x86_64):
   rate and domain checks, and stable groups that avoid groups in use. The
   block thread follows the media clock (fake clock), and its block path
   does not allocate or free.
-- A new Front of house show plays input 1 on outputs 1 and 2 at the
-  declared latency, 3 dB down from the centre pan (`engine_starter`,
+- A new Front of house show is silent (its channel faders start at off).
+  With the fader of channel 1 at 0 dB it plays input 1 on outputs 1 and 2
+  at the declared latency, 3 dB down from the centre pan (`engine_starter`,
   offline). Every starter validates for 0 to 64 inputs and outputs.
 - The show library requests (list, save, save as, load, new, rename,
   delete) on the engine's store, and the refusals of the engine that

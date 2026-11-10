@@ -26,8 +26,9 @@ pub enum Starter {
     /// A stereo main bus on outputs 1 and 2.
     #[n(1)]
     MainOnly,
-    /// Main, one mono channel per input (at most 16) with a send to main,
-    /// four monitor auxes, and a reverb and a delay return into main.
+    /// Main, one mono channel per input (at most 16) with a send to main
+    /// and its fader off, four monitor auxes, and a reverb and a delay
+    /// return into main.
     #[n(2)]
     FrontOfHouse,
     /// One mono channel per input (at most 16), and one mono monitor aux
@@ -88,6 +89,9 @@ impl Starter {
                     Width::Mono,
                     InsertCount::Four,
                 );
+                // Faders start down: a microphone beside the loudspeakers
+                // must not sound before the operator raises its fader.
+                channel.fader_db = f32::NEG_INFINITY;
                 channel.sends.extend(main_send);
                 if index < inputs {
                     patches.push(Edit::PatchInput(InputPatch {

@@ -588,7 +588,9 @@ are atomics in the plan; the control thread reads them about every 33 ms
   channels with no main and no sends, and one mono aux per output (at most
   8; 4 when the count is 0 or not known), each on its output. Every object
   gets a new ID. A starter patches only I/O channels that exist, so it
-  validates for any counts. Faders stay at the model default, 0 dB.
+  validates for any counts. Channel faders start at off, so a microphone
+  beside the loudspeakers does not sound before the operator raises its
+  fader; bus faders stay at the model default, 0 dB.
 - The engine owns the running show and autosaves it atomically (temp file,
   fsync, rename, fsync of the directory) on its storage thread, 1 s
   (`AUTOSAVE_DELAY`) after the first commit that is not yet saved. Stopping

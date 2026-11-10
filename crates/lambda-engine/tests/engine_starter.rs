@@ -1,5 +1,5 @@
-//! First sound: a new Front of house show plays input 1 on outputs 1 and 2
-//! with no other action.
+//! First sound: a new Front of house show is silent, and plays input 1 on
+//! outputs 1 and 2 when the operator raises the fader of channel 1.
 
 #![allow(clippy::float_cmp, reason = "silence and default faders are exact")]
 
@@ -13,7 +13,7 @@ use lambda_model::{ClockSource, SampleRate, Show, ShowId, Starter};
 const FRAMES: usize = 4096;
 
 #[test]
-fn front_of_house_starter_plays_input_one_on_outputs_one_and_two() {
+fn front_of_house_starter_plays_input_one_when_its_fader_is_raised() {
     let mut show = Show::new(
         ShowId::generate(),
         "First sound",
@@ -22,8 +22,13 @@ fn front_of_house_starter_plays_input_one_on_outputs_one_and_two() {
     );
     show.apply(&Starter::FrontOfHouse.edits(2, 2).unwrap())
         .unwrap();
-    // The model's fader defaults are 0 dB, so the test sets no fader.
-    assert_eq!(show.channels[0].fader_db, 0.0);
+    // Every channel fader starts off, so no input sounds until the
+    // operator raises one; the buses are at 0 dB.
+    assert!(
+        show.channels
+            .iter()
+            .all(|channel| channel.fader_db == f32::NEG_INFINITY)
+    );
     assert!(show.buses.iter().all(|bus| bus.fader_db == 0.0));
 
     let config = OfflineConfig {
@@ -35,15 +40,22 @@ fn front_of_house_starter_plays_input_one_on_outputs_one_and_two() {
         },
         workers: NonZeroU16::MIN,
     };
-    let mut offline = Offline::new(show, config).unwrap();
-    let latency = usize::try_from(offline.control().latency()).unwrap();
-
     // A 1 kHz sine on input 1, silence on input 2.
     let mut input = Planar::new(2, FRAMES);
     for (n, sample) in input.iter_mut().next().unwrap().iter_mut().enumerate() {
         let n = f32::from(u16::try_from(n).unwrap());
         *sample = 0.5 * (std::f32::consts::TAU * 1000.0 * n / 48_000.0).sin();
     }
+
+    // As it starts, the show is silent.
+    let mut silent = Offline::new(show.clone(), config).unwrap();
+    let output = silent.render(&input);
+    assert!(output.iter().all(|side| side.iter().all(|s| *s == 0.0)));
+
+    // The operator raises the fader of channel 1.
+    show.channels[0].fader_db = 0.0;
+    let mut offline = Offline::new(show, config).unwrap();
+    let latency = usize::try_from(offline.control().latency()).unwrap();
     let output = offline.render(&input);
 
     // The mono channel is centred: the constant-power pan law gives each
