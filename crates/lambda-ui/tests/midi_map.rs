@@ -6,7 +6,7 @@ mod support;
 
 use lambda_model::{
     BusParam, ChannelParam, MidiAction, MidiBinding, MidiChannel, MidiMessage, MidiPattern,
-    ParamRef, ParamValue, SceneStep, SourceSide, U7,
+    MuteGroup, MuteGroupId, ParamRef, ParamValue, SceneStep, SourceSide, U7,
 };
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, contains, shows};
@@ -140,4 +140,34 @@ fn the_form_binds_clear_solo_and_the_row_names_it() {
         }]
     );
     assert!(contains(&painted, "→ Clear solo"));
+}
+
+/// The parameters that no strip holds have their own row: a mute group's
+/// switch binds as a toggle, and the binding row names the group.
+#[test]
+fn the_form_binds_a_mute_group_switch() {
+    let mut show = demo_show();
+    let band = MuteGroup::new(MuteGroupId::generate(), "Band");
+    let id = band.id;
+    show.mute_groups.push(band);
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.open(Screen::Setup);
+    ui.click_text("Parameter");
+    let painted = ui.click_text("Groups, monitor and signals");
+    // The first rows of the list; the generator and talkback rows are
+    // further down the scroll box.
+    for words in ["on, Band", "dim, cue", "mono, cue"] {
+        assert!(shows(&painted, words), "the form lacks {words:?}");
+    }
+    let painted = ui.click_text("on, Band");
+    assert!(shows(&painted, "Toggle"));
+    let note = pattern(MidiMessage::Note(U7::new(40).expect("a note")));
+    ui.click_text("Learn");
+    fake.send_midi(note);
+    ui.frames(3);
+    assert_eq!(
+        fake.show().midi.0[0].action,
+        MidiAction::Toggle(ParamRef::MuteGroup(id))
+    );
 }

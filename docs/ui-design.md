@@ -860,8 +860,11 @@ scene, Scene step, Cue level, Clear solo or Parameter. Recall scene lists
 the scenes. Scene step lists Go, Next, Previous and Undo: each press steps
 through the scenes as the Scenes screen's buttons do. Clear solo has no
 target: each press clears every solo (`MidiAction::ClearSolo`), and it
-shows nothing on the controller. Parameter lists the strips, then the parameters of
-the strip (base, sends, FX, solo), then what the binding does, as the
+shows nothing on the controller. Parameter lists "Groups, monitor and
+signals" and the strips, then the parameters of the one picked: for a strip
+its base parameters, sends, FX and solo; for the first row every DCA fader
+and mute, every mute group switch, the cue dim, dim level, mono and PFL
+trim, and the generator's and talkback's values. Then what the binding does, as the
 parameter's values allow: a continuous number has Range; an FX toggle or
 choice has Step (a knob steps through the values) and "Set to" each value,
 with its label; a stereo mode has Step and "Set to" each code, 0 to 5; a

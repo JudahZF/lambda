@@ -1182,6 +1182,14 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                     | MidiControl::Param(..),
                 ) => {
                     let Some(kind) = kind else { return };
+                    // Parameters that no strip holds, first: the list of strips
+                    // can be longer than the box.
+                    if kind == ControlKind::Param
+                        && list_row(ui, GLOBAL_PARAMS, "", strip.is_none(), true).clicked()
+                        && strip.is_some()
+                    {
+                        form.control = global_params(show).into_iter().next();
+                    }
                     for target in show.strips() {
                         let target = target.strip_ref();
                         let name = object_name(Some(show), &[], target.into());
@@ -1214,8 +1222,17 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                 ),
             }
         });
-    if let (Some(MidiControl::Param(current, how)), Some(strip)) = (form.control, strip) {
-        param_picker(ui, form, show, strip, current, how);
+    if let Some(MidiControl::Param(current, how)) = form.control {
+        let targets = strip.map_or_else(
+            || {
+                global_params(show)
+                    .into_iter()
+                    .filter_map(control_target)
+                    .collect()
+            },
+            |strip| show.strip_params(strip),
+        );
+        param_picker(ui, form, show, &targets, current, how);
     }
     ui.add_space(space::S8);
     ui.horizontal(|ui| {
@@ -1241,13 +1258,53 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     learn_and_add(ui, cx, show, pattern, control);
 }
 
-/// The parameters of `strip`, then what the binding does to the one picked:
-/// a range or a step for a number, Toggle or Set to for the other values.
+/// The row of the target list for the parameters that no strip holds.
+const GLOBAL_PARAMS: &str = "Groups, monitor and signals";
+
+/// The bindings of the parameters that no strip holds, each with its first
+/// use: every DCA fader and mute, every mute group switch, the cue monitor
+/// values, the generator and talkback. A parameter that MIDI cannot bind is
+/// left out.
+fn global_params(show: &Show) -> Vec<MidiControl> {
+    let cue = [
+        CueParam::Dim,
+        CueParam::DimLevel,
+        CueParam::Mono,
+        CueParam::PflTrim,
+    ]
+    .map(ParamRef::Cue);
+    let generator = [
+        GeneratorParam::On,
+        GeneratorParam::Kind,
+        GeneratorParam::Frequency,
+        GeneratorParam::Level,
+    ]
+    .map(ParamRef::Generator);
+    let talkback = [TalkbackParam::On, TalkbackParam::Level].map(ParamRef::Talkback);
+    (show.group_params().into_iter())
+        .chain(cue)
+        .chain(generator)
+        .chain(talkback)
+        .filter_map(|target| param_control(show, target))
+        .collect()
+}
+
+/// The parameter of a parameter control.
+const fn control_target(control: MidiControl) -> Option<ParamRef> {
+    match control {
+        MidiControl::Param(target, _) => Some(target),
+        _ => None,
+    }
+}
+
+/// The parameters in `targets`, then what the binding does to the one
+/// picked: a range or a step for a number, Toggle or Set to for the other
+/// values.
 fn param_picker(
     ui: &mut Ui,
     form: &mut NewBinding,
     show: &Show,
-    strip: StripRef,
+    targets: &[ParamRef],
     current: ParamRef,
     how: ParamUse,
 ) {
@@ -1257,13 +1314,14 @@ fn param_picker(
         .max_height(LINE * 8.0)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for target in show.strip_params(strip) {
+            for &target in targets {
                 let (what, whose) = param_text(show, target);
+                // A strip's own parameter needs no owner: the strip is
+                // picked above.
                 let label = match target {
-                    ParamRef::Fx(..) | ParamRef::FxBypass(_) | ParamRef::Plugin(..) => {
-                        format!("{what}, {whose}")
-                    }
-                    _ => what,
+                    ParamRef::Channel(..) | ParamRef::Bus(..) | ParamRef::Send { .. } => what,
+                    ParamRef::Solo(_) if show.owner(&target).is_some() => what,
+                    _ => format!("{what}, {whose}"),
                 };
                 if list_row(ui, &label, "", current == target, true).clicked() {
                     form.control = param_control(show, target);
