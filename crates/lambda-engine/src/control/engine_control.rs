@@ -1358,6 +1358,7 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::RemoveSoftKey(_)
             | Edit::MoveSoftKey { .. }
             | Edit::SetTalkbackDim(_)
+            | Edit::UpdateFxInScenes { .. }
     )
 }
 
@@ -1403,7 +1404,10 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
             | Edit::SetCueSource(lambda_model::CueSource::Bus(bus)) => {
                 objects.push(ObjectRef::Bus(*bus));
             }
-            Edit::MoveFx { fx, .. } | Edit::RemoveFx(fx) | Edit::SetKey { fx, .. } => {
+            Edit::MoveFx { fx, .. }
+            | Edit::RemoveFx(fx)
+            | Edit::SetKey { fx, .. }
+            | Edit::SetFxDisabled { fx, .. } => {
                 objects.push(ObjectRef::Fx(*fx));
             }
             Edit::PatchOutput(patch) => match patch.source {

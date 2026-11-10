@@ -670,3 +670,100 @@ fn plugin_requests_reach_the_host_and_values_reach_the_worker() {
     assert_eq!(fake.states(), [(ids[0], b"preset".to_vec())]);
     assert_eq!(fake.opened(), 1);
 }
+
+/// Commits one transaction and returns the accepted latency.
+fn transact(rig: &mut Rig, edits: Vec<Edit>) -> u32 {
+    let response = rig.offline.request(Request::Transaction(Transaction {
+        base: rig.offline.control().revision(),
+        edits,
+    }));
+    let Response::Accepted(accepted) = response else {
+        panic!("{response:?}");
+    };
+    accepted.latency
+}
+
+fn set_disabled(fx: FxId, disabled: bool) -> Vec<Edit> {
+    vec![Edit::SetFxDisabled { fx, disabled }]
+}
+
+/// Spec (architecture 5.1): a disabled plug-in is not in a rack, and the
+/// plug-ins on both sides of it make one rack. Enabling it recompiles: one
+/// rack of three opens, the latency stays one block plus the reserves, and
+/// the plug-in plays.
+#[test]
+fn a_disabled_plugin_leaves_its_rack_and_joins_it_when_enabled() {
+    let middle = Plug {
+        gain: Some(0.25),
+        ..NATIVE
+    };
+    let (mut show, ids) = show(&[NATIVE, middle, NATIVE]);
+    show.fx[1].disabled = true;
+    let (offline, fake) = start(show, 2, rules(BLOCK));
+    let mut rig = Rig { offline, frame: 0 };
+    assert_eq!(rig.offline.control().latency(), 2 * u32::from(BLOCK));
+    assert_eq!((fake.opened(), rig.report().fx), (1, vec![ids[0], ids[2]]));
+    assert!(
+        all(&rig.render(10, dc)[9][0], 1.0),
+        "the disabled gain is out"
+    );
+
+    assert_eq!(
+        transact(&mut rig, set_disabled(ids[1], false)),
+        2 * u32::from(BLOCK)
+    );
+    assert_eq!((fake.opened(), rig.report().fx), (2, ids.clone()));
+    assert!(all(&rig.render(10, dc)[9][0], 0.5), "enabled, it plays");
+
+    transact(&mut rig, set_disabled(ids[1], true));
+    assert_eq!((fake.opened(), rig.report().fx), (3, vec![ids[0], ids[2]]));
+}
+
+/// Spec: a disabled FX stays in scenes. A recall sets its values in the
+/// show while it is disabled (the plan has no slot for them), and enabling
+/// it runs those values.
+#[test]
+fn a_recall_sets_a_disabled_plugin_and_enabling_plays_the_recalled_value() {
+    let (mut show, ids) = show(&[Plug {
+        gain: Some(0.25),
+        ..NATIVE
+    }]);
+    show.fx[0].disabled = true;
+    let scene = lambda_model::SceneId::generate();
+    let stored = lambda_model::Scene::capture(
+        &show,
+        scene,
+        1,
+        "Half",
+        lambda_model::Ramp::ZERO,
+        lambda_model::RecallScope::everything(),
+    );
+    show.scenes.push(stored);
+    let (offline, fake) = start(show, 2, rules(BLOCK));
+    let mut rig = Rig { offline, frame: 0 };
+    assert_eq!(fake.opened(), 0, "no rack for a disabled plug-in");
+
+    let gain = ParamRef::Plugin(ids[0], FAKE_GAIN);
+    let set = rig.offline.request(Request::Set(vec![ParamSet {
+        target: gain,
+        value: ParamValue::Number(0.5),
+        ramp: None,
+    }]));
+    assert!(matches!(set, Response::Committed(_)), "{set:?}");
+    let recall = rig
+        .offline
+        .request(Request::Scene(lambda_protocol::SceneRequest::Recall(scene)));
+    assert!(matches!(recall, Response::Committed(_)), "{recall:?}");
+    assert_eq!(
+        rig.offline.control().show().param(&gain).unwrap().0,
+        ParamValue::Number(0.25)
+    );
+    assert!(all(&rig.render(4, dc)[3][0], 1.0), "still disabled");
+
+    transact(&mut rig, set_disabled(ids[0], false));
+    assert_eq!(fake.opened(), 1);
+    assert!(
+        all(&rig.render(10, dc)[9][0], 0.5),
+        "the recalled gain plays"
+    );
+}
