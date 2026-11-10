@@ -2074,3 +2074,161 @@ fn a_removal_or_a_show_load_drops_the_undo_record() {
     );
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// The compressor values of the key listen test: a key high-pass at 2 kHz.
+const LISTEN_VALUES: [(u16, f32); 4] = [(1, -40.0), (2, 20.0), (8, 1.0), (9, 2_000.0)];
+
+/// Music on input 0 with a compressor keyed from the voice on input 1, a
+/// direct output of the music on output 0 and the cue bus on outputs 2 and
+/// 3. Returns the show and the compressor.
+fn listen_show() -> (Show, lambda_model::FxId) {
+    use lambda_dsp::FxKind;
+    use lambda_model::{DirectTap, FxId, FxInstance, KeySource, OutputPatch};
+
+    let mut show = empty_show();
+    let mut music = channel("music");
+    let voice = channel("voice");
+    let mut compressor = FxInstance::new(FxId::generate(), FxKind::Compressor, Width::Mono);
+    for (id, value) in LISTEN_VALUES {
+        compressor.params.0.insert(lambda_dsp::ParamId(id), value);
+    }
+    compressor.key = Some(KeySource {
+        strip: StripRef::Channel(voice.id),
+        tap: DirectTap::PreFader,
+    });
+    music.inserts[0] = Some(compressor.id);
+    for (channel, input) in [(music.id, 0), (voice.id, 1)] {
+        show.patch.inputs.push(lambda_model::InputPatch {
+            channel,
+            side: SourceSide::A,
+            input: lambda_model::IoChannel(input),
+        });
+    }
+    show.patch.outputs.push(OutputPatch {
+        source: OutputSource::Direct {
+            channel: music.id,
+            tap: DirectTap::PostFader,
+        },
+        output: lambda_model::IoChannel(0),
+    });
+    show.patch.outputs.push(OutputPatch {
+        source: OutputSource::Cue,
+        output: lambda_model::IoChannel(2),
+    });
+    let fx = compressor.id;
+    show.channels.extend([music, voice]);
+    show.fx.push(compressor);
+    show.validate().unwrap();
+    (show, fx)
+}
+
+/// Key listen (architecture section 5, "Side-chain keys"): while a client
+/// listens, the cue bus plays the instance's key after its key filter, on
+/// both sides of a mono key; the audience output does not change; a new
+/// subscription without it, or the client's disconnect, ends it.
+#[test]
+fn key_listen_plays_the_filtered_key_on_the_cue_bus_until_the_client_goes() {
+    use lambda_dsp::{Fx, FxKind, KernelConfig};
+
+    const FRAMES: usize = 128;
+    let (show, fx) = listen_show();
+    let start_engine = || {
+        let mut config = config(8, None);
+        config.plan.io.outputs = 4;
+        start(config, show.clone(), ()).unwrap()
+    };
+    let mut listening = start_engine();
+    let mut plain = start_engine();
+    let subscribe = |listen| {
+        Request::Subscribe(Subscribe {
+            listen,
+            ..Subscribe::default()
+        })
+    };
+    let now = Instant::now();
+    let client = ClientId(3);
+    let respond = |engine: &mut Engine, request| {
+        engine
+            .control
+            .handle(Origin::Client(client), request, now, &mut vec![])
+    };
+    assert!(matches!(
+        respond(&mut listening, subscribe(Some(fx))),
+        Response::Subscribed(_)
+    ));
+
+    // The reference kernel: the same instance on the same key.
+    let kernel_config = KernelConfig::new(SampleRate::Hz48000, Width::Mono, FRAMES).unwrap();
+    let mut reference = Fx::new(FxKind::Compressor, &kernel_config).unwrap();
+    for (id, value) in LISTEN_VALUES {
+        reference.set_param(lambda_dsp::ParamId(id), value);
+    }
+    reference.reset();
+
+    let music_in = [0.1_f32; FRAMES];
+    let key = |block: usize| -> Vec<f32> {
+        (0..FRAMES)
+            .map(|n| {
+                if (block * FRAMES + n).is_multiple_of(3) {
+                    0.5
+                } else {
+                    -0.25
+                }
+            })
+            .collect()
+    };
+    let mut expected = [vec![0.0; FRAMES], vec![0.0; FRAMES]];
+    let run = |engine: &mut Engine, block: usize| -> [Vec<f32>; 4] {
+        let mut outputs = [[0.0_f32; FRAMES]; 4];
+        let voice_in = key(block);
+        let [a, b, c, d] = &mut outputs;
+        engine
+            .io
+            .process_planar(&[&music_in, &voice_in], &mut [a, b, c, d]);
+        assert_eq!(engine.lead.step(), Step::Ran);
+        outputs.map(|output| output.to_vec())
+    };
+    for block in 0..8 {
+        let heard = run(&mut listening, block);
+        let audience = run(&mut plain, block);
+        assert_eq!(heard[0], audience[0], "listen never changes another output");
+        // The cue output plays the block before: the engine's one block.
+        if block > 0 {
+            for (side, expected) in heard[2..].iter().zip(&expected) {
+                for (got, want) in side.iter().zip(expected) {
+                    assert!((got - want).abs() < 1e-6, "{got} != {want}");
+                }
+            }
+        }
+        let mut audio = music_in;
+        let voice_in = key(block);
+        let [left, right] = &mut expected;
+        reference.process_keyed(
+            &mut [&mut audio],
+            Some(&[&voice_in]),
+            Some(&mut [left, right]),
+        );
+        right.copy_from_slice(left);
+    }
+    assert!(
+        expected[0]
+            .iter()
+            .zip(key(7))
+            .any(|(filtered, raw)| *filtered != raw)
+    );
+    let cue_after = |engine: &mut Engine, from: usize| {
+        (from..from + 3)
+            .map(|block| run(engine, block))
+            .last()
+            .map(|outputs| outputs[2].iter().all(|sample| *sample == 0.0))
+    };
+
+    // A subscription without listen ends it; with it again, it plays.
+    respond(&mut listening, subscribe(None));
+    assert_eq!(cue_after(&mut listening, 8), Some(true));
+    respond(&mut listening, subscribe(Some(fx)));
+    assert_eq!(cue_after(&mut listening, 11), Some(false));
+    // The client goes: the cue bus is silent again.
+    listening.control.disconnect(client);
+    assert_eq!(cue_after(&mut listening, 14), Some(true));
+}

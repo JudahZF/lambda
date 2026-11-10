@@ -2,6 +2,10 @@
 //! constructor allocates (control thread); every other function is
 //! real-time safe.
 
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering::Relaxed;
+
+use atomic_refcell::AtomicRefCell;
 use lambda_dsp::base::{
     AlignmentDelay, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, Polarity, Send,
     StereoImage, delay_samples, sum_into,
@@ -364,7 +368,15 @@ impl Insert {
     }
 
     /// Feeds both paths so their histories stay current through bypass.
-    pub(super) fn process(&mut self, signal: &mut Planar) {
+    /// With `key`, the kernel's detector reads it; with `listen`, the
+    /// kernel writes its filtered key there (stereo; a mono key is copied
+    /// to both sides).
+    pub(super) fn process(
+        &mut self,
+        signal: &mut Planar,
+        key: Option<&Planar>,
+        listen: Option<&mut Planar>,
+    ) {
         let Some(fx) = &mut self.fx else { return };
         for (dry, input) in self.dry.iter_mut().zip(signal.iter()) {
             dry.copy_from_slice(input);
@@ -372,17 +384,124 @@ impl Insert {
         for (channel, hold) in self.dry.iter_mut().zip(&mut self.hold) {
             hold.process(channel);
         }
+        let mut key_sides: [&[f32]; 2] = [&[], &[]];
+        let mut key_width = 0;
+        if let Some(key) = key {
+            for (side, channel) in key_sides.iter_mut().zip(key) {
+                *side = channel;
+            }
+            key_width = key.channels().min(2);
+        }
+        let key = (key_width > 0).then_some(&key_sides[..key_width]);
+        // The key in use: the external key, or the instance's own input.
+        let used = if key_width > 0 {
+            key_width
+        } else {
+            signal.channels()
+        };
+        let mut listen = listen.and_then(|listen| {
+            let mut sides = listen.iter_mut();
+            Some([sides.next()?, sides.next()?])
+        });
+        let outputs = listen.as_mut().map(<[&mut [f32]; 2]>::as_mut_slice);
         let mut sides = signal.iter_mut();
         match (sides.next(), sides.next()) {
-            (Some(left), Some(right)) => fx.process(&mut [left, right]),
-            (Some(mono), None) => fx.process(&mut [mono]),
+            (Some(left), Some(right)) => fx.process_keyed(&mut [left, right], key, outputs),
+            (Some(mono), None) => fx.process_keyed(&mut [mono], key, outputs),
             _ => {}
+        }
+        // A mono key fills the left side; the cue bus plays both.
+        if used == 1
+            && let Some([left, right]) = &mut listen
+        {
+            right.copy_from_slice(left);
         }
         if self.bypass {
             for (output, dry) in signal.iter_mut().zip(&self.dry) {
                 output.copy_from_slice(dry);
             }
         }
+    }
+}
+
+/// The side-chain key of one keyed instance: a copy of the key tap,
+/// delayed to the audio at the instance. The keyed strip's task owns it.
+/// It carries over with its instance when the key strip, tap, width and
+/// delay stages are the same.
+#[derive(Debug)]
+pub(super) struct KeyFeed {
+    pub(super) signal: Planar,
+    delays: Box<[Compensation]>,
+}
+
+impl KeyFeed {
+    /// A key of `width` delayed by `frames`, silent. Allocates.
+    pub(super) fn new(rate: SampleRate, frames: usize, width: Width, delay: u32) -> Self {
+        Self {
+            signal: Planar::new(width.channels(), frames),
+            delays: (0..width.channels())
+                .map(|_| Compensation::new(rate, delay))
+                .collect(),
+        }
+    }
+
+    /// Sets the delay. A change crossfades.
+    pub(super) fn set(&mut self, delay: u32) {
+        self.delays.iter_mut().for_each(|side| side.set(delay));
+    }
+
+    /// Copies the block of the key tap `tap` and delays it. Silence if the
+    /// plan keeps no such tap.
+    pub(super) fn feed(&mut self, tap: Option<&Planar>) {
+        let Some(tap) = tap else {
+            self.signal.fill(0.0);
+            return;
+        };
+        for ((out, side), delay) in self.signal.iter_mut().zip(tap).zip(&mut self.delays) {
+            out.copy_from_slice(side);
+            delay.process(out);
+        }
+    }
+}
+
+/// Key listen of a plan: the instance whose filtered key the cue bus plays
+/// in place of the solos.
+#[derive(Debug)]
+pub(super) struct Listen {
+    /// The FX index plus one that the control thread asks for; 0 is none.
+    requested: AtomicU32,
+    /// The FX index plus one that the lead latched for the running block.
+    running: AtomicU32,
+    /// The filtered key of the block, stereo. The task of the instance's
+    /// strip writes it; the cue task reads it in the last layer.
+    pub(super) key: AtomicRefCell<Planar>,
+}
+
+impl Listen {
+    pub(super) fn new(frames: usize) -> Self {
+        Self {
+            requested: AtomicU32::new(0),
+            running: AtomicU32::new(0),
+            key: AtomicRefCell::new(Planar::new(2, frames)),
+        }
+    }
+
+    /// Asks for the instance `fx` (an FX index), or for none. The lead
+    /// uses it from the next block. No allocation.
+    pub(super) fn request(&self, fx: Option<usize>) {
+        let code = fx.and_then(|fx| u32::try_from(fx + 1).ok()).unwrap_or(0);
+        self.requested.store(code, Relaxed);
+    }
+
+    /// Latches the request for the next block. The lead calls it.
+    pub(super) fn latch(&self) {
+        self.running.store(self.requested.load(Relaxed), Relaxed);
+    }
+
+    /// The FX index that the running block listens to.
+    pub(super) fn running(&self) -> Option<usize> {
+        let code = self.running.load(Relaxed);
+        (code > 0).then(|| usize::try_from(code - 1).unwrap_or(usize::MAX))
     }
 }
 

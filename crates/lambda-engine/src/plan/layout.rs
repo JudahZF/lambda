@@ -45,6 +45,9 @@ pub struct Layout {
     pub(crate) racks: Vec<RackPlan>,
     /// Every bus source, by bus, then in source order.
     pub(super) sources: Vec<SourcePlan>,
+    /// Every side-chain key that runs, by keyed strip, then in insert
+    /// order.
+    pub(super) keys: Vec<KeyPlan>,
     /// The output patch.
     pub(super) outputs: Vec<OutputPlan>,
     /// The strip index of the cue bus idle source, if it is a bus.
@@ -95,6 +98,38 @@ pub(super) struct FxPlan {
     pub(super) kind: FxKind,
     pub(super) active: bool,
     pub(super) width: Width,
+    /// The side-chain key in [`Layout::keys`], if one runs.
+    pub(super) key: Option<usize>,
+}
+
+impl FxPlan {
+    /// True if the instance runs a kernel that can read a side-chain key
+    /// and play it to key listen.
+    pub(super) fn keyable(&self) -> bool {
+        self.active && self.kind.has_kernel() && self.kind.takes_key()
+    }
+}
+
+/// One side-chain key of a layout (architecture section 5, "Side-chain
+/// keys").
+#[derive(Debug)]
+pub(super) struct KeyPlan {
+    /// The keyed instance in [`Layout::fx`].
+    pub(super) fx: usize,
+    /// The strip index of the keyed strip.
+    pub(super) strip: usize,
+    /// The strip index of the key strip.
+    pub(super) from: usize,
+    /// The tap of the key strip.
+    pub(super) tap: DirectTap,
+    /// The key width: the width of the key strip.
+    pub(super) width: Width,
+    /// The key compensation delay, in frames: the latency of the audio at
+    /// the instance less the latency of the key tap, or 0.
+    pub(super) delay: u32,
+    /// How late the key is, in frames, when its tap has more latency than
+    /// the audio at the instance, or 0.
+    pub(super) lag: u32,
 }
 
 /// One plug-in rack: a contiguous run of plug-in inserts that run, on one
@@ -258,7 +293,7 @@ impl Layout {
             .map(|(i, view)| (view.strip_ref(), i))
             .collect();
 
-        let (mut strips, fx, mut racks) = strip_plans(show, config, supported);
+        let (mut strips, mut fx, mut racks) = strip_plans(show, config, supported);
 
         // The sources of each bus, in strip order.
         let mut feeds = vec![Vec::new(); views.len()];
@@ -274,6 +309,8 @@ impl Layout {
         for bus in channels..views.len() {
             visit(bus, &feeds, channels, &mut strips, &mut depth, &mut arrival);
         }
+        let keys = key_plans(show, config, &index, &mut strips, &mut fx, &racks);
+        let level = levels(channels, &feeds, &keys);
 
         // The arrival latency of a bus is that of its latest post-fader
         // tap: a send may change its tap without a new plan. A pre-insert
@@ -312,7 +349,7 @@ impl Layout {
             .any(|output| output.source == OutputSignal::Cue);
         let latency = compensate_outputs(&mut outputs, &mut strips, cue);
 
-        let layers = layers(channels, &depth, cue, &outputs);
+        let layers = layers(channels, &level, cue, &outputs);
         for (layer, jobs) in layers.iter().enumerate() {
             for job in jobs {
                 let strips = match job {
@@ -328,14 +365,16 @@ impl Layout {
         let fx_index = fx.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
         let (slots, targets, values) = slot_table(show, &index, &fx_index, &source_index);
 
-        let mut costs: Vec<Vec<TaskCost>> = layers
-            .iter()
-            .map(|layer| {
-                layer
-                    .iter()
-                    .map(|job| job_cost(job, &strips, &fx, &racks, &sources, &outputs, cue_idle))
-                    .collect()
-            })
+        let plans = Plans {
+            strips: &strips,
+            fx: &fx,
+            racks: &racks,
+            sources: &sources,
+            keys: &keys,
+            outputs: &outputs,
+        };
+        let mut costs: Vec<Vec<TaskCost>> = (layers.iter())
+            .map(|layer| (layer.iter().map(|job| job_cost(job, &plans, cue_idle))).collect())
             .collect();
         costs.push(vec![assembly_cost(&outputs)]);
 
@@ -348,6 +387,7 @@ impl Layout {
             fx,
             racks,
             sources,
+            keys,
             outputs,
             cue_idle,
             layers,
@@ -369,6 +409,14 @@ impl Layout {
     /// also adds a barrier for the assembly, which is conservative.
     pub fn costs(&self) -> &[Vec<TaskCost>] {
         &self.costs
+    }
+
+    /// The side-chain keys that arrive late, with their lag in frames, in
+    /// key order (architecture section 5, "Side-chain keys").
+    pub fn key_lags(&self) -> impl Iterator<Item = (FxId, u32)> + '_ {
+        (self.keys.iter())
+            .filter(|key| key.lag > 0)
+            .map(|key| (self.fx[key.fx].id, key.lag))
     }
 
     /// The longest compensated path from an input to an output, in frames.
@@ -410,6 +458,7 @@ fn strip_plans(
                 kind: instance.kind,
                 active,
                 width: instance.width,
+                key: None,
             });
             let Some(plugin) = instance.plugin.as_deref().filter(|_| active) else {
                 if active {
@@ -497,6 +546,98 @@ fn visit(
     strips[bus].input_latency = latest;
 }
 
+/// The side-chain keys that run, by keyed strip then insert order. A key
+/// runs on an active kernel of a kind that takes a key, from a strip of the
+/// plan. Each gets the delay that aligns its tap with the audio at the
+/// instance, or the lag of a tap that is later than the audio. A key from
+/// the pre-insert tap makes the key strip keep that tap.
+fn key_plans(
+    show: &Show,
+    config: PlanConfig,
+    index: &HashMap<StripRef, usize>,
+    strips: &mut [StripPlan],
+    fx: &mut [FxPlan],
+    racks: &[RackPlan],
+) -> Vec<KeyPlan> {
+    let mut keys = Vec::new();
+    for strip in 0..strips.len() {
+        let inserts = strips[strip].inserts.clone();
+        for position in inserts.clone() {
+            let plan = &fx[position];
+            let Some(source) = (plan.keyable())
+                .then(|| show.fx(plan.id).ok()?.key)
+                .flatten()
+            else {
+                continue;
+            };
+            let Some(&from) = index.get(&source.strip) else {
+                continue;
+            };
+            // The latency of the audio at the instance: the strip input,
+            // the kernels and the racks before it.
+            let kernels: u32 = (fx[inserts.start..position].iter())
+                .filter(|before| before.active && before.kind.has_kernel())
+                .map(|before| before.kind.latency(config.rate))
+                .sum();
+            let rack_latency: u32 = (racks[strips[strip].racks.clone()].iter())
+                .filter(|rack| rack.fx.end <= position)
+                .map(|rack| u32::from(config.block.get()).saturating_add(rack.reserve))
+                .sum();
+            let audio = strips[strip].input_latency + kernels + rack_latency;
+            let tap = match source.tap {
+                DirectTap::PreInsert => {
+                    strips[from].pre_insert = true;
+                    strips[from].input_latency
+                }
+                DirectTap::PreFader | DirectTap::PostFader => strips[from].latency,
+            };
+            fx[position].key = Some(keys.len());
+            keys.push(KeyPlan {
+                fx: position,
+                strip,
+                from,
+                tap: source.tap,
+                width: strips[from].width,
+                delay: audio.saturating_sub(tap),
+                lag: tap.saturating_sub(audio),
+            });
+        }
+    }
+    keys
+}
+
+/// The level of each strip: its layer before empty levels are dropped. A
+/// channel is at level 0, a bus at level 1 or more and after each strip
+/// that sends to it, and a strip with a keyed instance after each key
+/// strip other than itself. The show has no cycle through sends and keys.
+fn levels(channels: usize, feeds: &[Vec<usize>], keys: &[KeyPlan]) -> Vec<usize> {
+    let mut before = feeds.to_vec();
+    for key in keys.iter().filter(|key| key.strip != key.from) {
+        before[key.strip].push(key.from);
+    }
+    let mut level = vec![None; feeds.len()];
+    for strip in 0..feeds.len() {
+        strip_level(strip, channels, &before, &mut level);
+    }
+    level.into_iter().map(|level| level.unwrap_or(0)).collect()
+}
+
+/// Sets the level of `strip` after the strips before it. A provisional
+/// level stops the search if an invalid show has a cycle.
+fn strip_level(strip: usize, channels: usize, before: &[Vec<usize>], level: &mut [Option<usize>]) {
+    if level[strip].is_some() {
+        return;
+    }
+    let base = usize::from(strip >= channels);
+    level[strip] = Some(base);
+    let mut highest = base;
+    for &from in &before[strip] {
+        strip_level(from, channels, before, level);
+        highest = highest.max(level[from].unwrap_or(0) + 1);
+    }
+    level[strip] = Some(highest);
+}
+
 /// Sets the patched inputs of each channel and returns the output patch.
 /// Patch entries that do not fit in `config.io` are left out.
 fn patch(
@@ -578,27 +719,39 @@ fn compensate_outputs(outputs: &mut [OutputPlan], strips: &mut [StripPlan], cue:
     latency
 }
 
-/// The jobs of each layer: channel batches, then one layer per bus depth,
+/// The jobs of each layer: one layer per strip level, with the channels of
+/// that level (each run of them in show order, in batches) and its buses;
 /// then the cue bus (if an output plays it) beside the output batches.
-/// `depth` is by strip index (0 for a channel).
-fn layers(channels: usize, depth: &[usize], cue: bool, outputs: &[OutputPlan]) -> Vec<Vec<Job>> {
+/// Without keys that is the channels, then one layer per bus depth.
+/// `level` is by strip index.
+fn layers(channels: usize, level: &[usize], cue: bool, outputs: &[OutputPlan]) -> Vec<Vec<Job>> {
     let mut layers = Vec::new();
-    if channels > 0 {
-        layers.push(
-            (0..channels)
-                .step_by(BATCH_CHANNELS)
-                .map(|start| Job::Channels(start..(start + BATCH_CHANNELS).min(channels)))
-                .collect(),
+    let deepest = level.iter().copied().max().unwrap_or(0);
+    for at in 0..=deepest {
+        let mut jobs = Vec::new();
+        let mut start = 0;
+        while start < channels {
+            if level[start] != at {
+                start += 1;
+                continue;
+            }
+            let run = (start..channels)
+                .find(|&channel| level[channel] != at)
+                .unwrap_or(channels);
+            jobs.extend(
+                (start..run)
+                    .step_by(BATCH_CHANNELS)
+                    .map(|batch| Job::Channels(batch..(batch + BATCH_CHANNELS).min(run))),
+            );
+            start = run;
+        }
+        jobs.extend(
+            (channels..level.len())
+                .filter(|&bus| level[bus] == at)
+                .map(Job::Bus),
         );
-    }
-    let deepest = depth.iter().copied().max().unwrap_or(0);
-    for level in 1..=deepest {
-        let buses: Vec<Job> = (channels..depth.len())
-            .filter(|&bus| depth[bus] == level)
-            .map(Job::Bus)
-            .collect();
-        if !buses.is_empty() {
-            layers.push(buses);
+        if !jobs.is_empty() {
+            layers.push(jobs);
         }
     }
     let delayed_outputs: Vec<usize> = (outputs.iter().enumerate())
@@ -709,23 +862,38 @@ fn slot_table(
     (slots, targets, values)
 }
 
+/// The plans that a task's cost reads.
+struct Plans<'a> {
+    strips: &'a [StripPlan],
+    fx: &'a [FxPlan],
+    racks: &'a [RackPlan],
+    sources: &'a [SourcePlan],
+    keys: &'a [KeyPlan],
+    outputs: &'a [OutputPlan],
+}
+
 /// The cost items of one task. A rack's insert costs two sources (its dry
-/// and wet delays); plug-in CPU is not costed (it runs in workers).
-fn job_cost(
-    job: &Job,
-    strips: &[StripPlan],
-    fx: &[FxPlan],
-    racks: &[RackPlan],
-    sources: &[SourcePlan],
-    outputs: &[OutputPlan],
-    cue_idle: Option<usize>,
-) -> TaskCost {
+/// and wet delays); plug-in CPU is not costed (it runs in workers). A
+/// keyed instance costs one source at the key width: the key copy and its
+/// compensation delay.
+fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
+    let Plans {
+        strips,
+        fx,
+        racks,
+        sources,
+        keys,
+        outputs,
+    } = *plans;
     let mut ops = Vec::new();
     let strip_ops = |ops: &mut Vec<OpCount>, strip: &StripPlan| {
         add(ops, Op::Strip(strip.width), 1);
         for insert in &fx[strip.inserts.clone()] {
             if insert.active && insert.kind.has_kernel() {
                 add(ops, Op::Fx(insert.kind, insert.width), 1);
+            }
+            if let Some(key) = insert.key {
+                add(ops, Op::Source(keys[key].width), 1);
             }
         }
         add(
