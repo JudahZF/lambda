@@ -280,6 +280,36 @@ pub fn button(ui: &mut Ui, label: &str, kind: ButtonKind, enabled: bool) -> Resp
     response
 }
 
+/// A large primary button of `width` and 44 px, its label in the title
+/// face: the one action that an operator hits during a show (Go).
+pub fn large_button(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> Response {
+    let token = if enabled {
+        Token::AccentText
+    } else {
+        Token::Faint
+    };
+    let text = galley(ui, label, Role::Title, token, width - space::S16);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 44.0), sense);
+    if ui.is_rect_visible(rect) {
+        let fill = match (enabled, response.hovered()) {
+            (false, _) => Token::SegmentOff.color(),
+            (true, false) => Token::Accent.color(),
+            (true, true) => Token::Accent.color().gamma_multiply(0.85),
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, radius::CONTROL, fill);
+        painter.galley(rect.center() - text.size() / 2.0, text, token.color());
+        focus_outline(ui, &response, rect);
+    }
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+    response
+}
+
 /// Text that acts as a button on a 20 px row: hover fills it, `selected`
 /// fills it with the accent, and a disabled action is faint.
 pub fn action(ui: &mut Ui, label: &str, enabled: bool, selected: bool) -> Response {

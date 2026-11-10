@@ -1,6 +1,7 @@
-//! Scenes: the scene list, store, update and recall, the ramp time, and
-//! the recall scope editor for a scene's scope and the show's recall
-//! safes.
+//! Scenes: Go, Previous, Next and Undo recall; the scene list with the
+//! last and the next scene; store, update and recall; notes, the lock and
+//! the ramp time; and the recall scope editor for a scene's scope and the
+//! show's recall safes.
 //!
 //! The engine runs every scene request and sends the result back as a
 //! delta, so the screen always shows the engine's state.
@@ -13,9 +14,10 @@ use crate::app::{Armed, Command, Cx};
 use crate::scope::ScopeGrid;
 use crate::screens::strip::width_name;
 use crate::theme::widgets::{
-    action, cell, list_row, note, number, section, text, text_field, toggle, two_step,
+    action, cell, large_button, list_row, note, number, paint_state, section, text, text_field,
+    toggle, two_step,
 };
-use crate::theme::{HAIRLINE, LINE, Role, Token, space};
+use crate::theme::{HAIRLINE, LINE, ROW, Role, Token, space};
 
 /// The width of the list and detail columns.
 const COLUMN: f32 = 300.0;
@@ -25,6 +27,10 @@ const NAME: f32 = 160.0;
 const GROUP: f32 = 64.0;
 /// The ramp times that the ramp row offers, in milliseconds.
 const RAMPS: [u32; 7] = [0, 500, 1_000, 2_000, 3_000, 5_000, 10_000];
+/// The width of the pointer words (`Next`, `Last`) at the left of a row.
+const MARK: f32 = 76.0;
+/// Why a control of a locked scene does nothing.
+const LOCKED: &str = "This scene is locked. Unlock it to update it, change its scope or remove it.";
 
 /// Which scope the editor shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,6 +65,9 @@ pub struct ScenesView {
     pub new_name: String,
     /// The draft while the operator renames a scene.
     pub draft: Option<SceneDraft>,
+    /// The notes field: the scene and the text, which commits on Enter or
+    /// when the field loses focus.
+    pub notes: Option<(SceneId, String)>,
 }
 
 /// A ramp time as operators read it: `Cut`, `500 ms`, `2.0 s`.
@@ -106,7 +115,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                 ui.vertical(|ui| {
                     ui.set_width(COLUMN);
                     if let Some(scene) = selected {
-                        detail(ui, cx, scene);
+                        detail(ui, cx, show, scene);
                     } else {
                         section(ui, "Scene");
                         text(ui, "No scenes yet.", Role::Body, Token::Dim);
@@ -124,18 +133,87 @@ fn request(cx: &mut Cx<'_>, request: SceneRequest) {
     cx.commands.push(Command::Request(Request::Scene(request)));
 }
 
-/// The scene list and the store form.
+/// Go, Previous, Next and Undo recall. Go names the next scene.
+fn go(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    let online = cx.online;
+    let pointers = show.pointers;
+    let next = pointers.next.and_then(|id| show.scene(id).ok());
+    let label = next.map_or_else(
+        || "Go".to_owned(),
+        |scene| format!("Go: {} {}", scene.number, scene.name),
+    );
+    let hint = if next.is_some() {
+        "Recalls the next scene, then makes the scene after it the next one."
+    } else {
+        "No next scene. Choose one with Next, or with Set as next on a scene."
+    };
+    if large_button(ui, &label, COLUMN, online && next.is_some())
+        .on_hover_text(hint)
+        .clicked()
+    {
+        request(cx, SceneRequest::Go);
+    }
+    ui.add_space(space::S4);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S4;
+        if action(ui, "Previous", online, false).clicked() {
+            request(cx, SceneRequest::Previous);
+        }
+        if action(ui, "Next", online, false).clicked() {
+            request(cx, SceneRequest::Next);
+        }
+        ui.add_space(space::S8);
+        let hint = if pointers.undo {
+            "Sets back what the last recall changed, over its ramp time, also values changed since."
+        } else {
+            "No recall to undo."
+        };
+        if action(ui, "Undo recall", online && pointers.undo, false)
+            .on_hover_text(hint)
+            .clicked()
+        {
+            request(cx, SceneRequest::Undo);
+        }
+    });
+}
+
+/// Go, the scene list in number order with the last and the next scene in
+/// words, and the store form.
 fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, shown: Option<SceneId>) {
     section(ui, "Scenes");
+    go(ui, cx, show);
+    ui.add_space(space::S12);
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut scenes: Vec<&Scene> = show.scenes.iter().collect();
     scenes.sort_by_key(|scene| scene.number);
+    let pointers = show.pointers;
     for scene in scenes {
+        let mark = match (
+            pointers.last == Some(scene.id),
+            pointers.next == Some(scene.id),
+        ) {
+            (true, true) => Some((Token::Accent, "Last, next", Token::Text)),
+            (false, true) => Some((Token::Accent, "Next", Token::Text)),
+            (true, false) => Some((Token::Success, "Last", Token::Dim)),
+            (false, false) => None,
+        };
         let label = format!("{:>3}  {}", scene.number, scene.name);
+        let detail = if scene.locked {
+            format!("Locked · {}", ramp_label(scene.ramp))
+        } else {
+            ramp_label(scene.ramp)
+        };
         let current = shown == Some(scene.id);
-        if list_row(ui, &label, &ramp_label(scene.ramp), current, true).clicked() {
-            cx.view.scenes.selected = Some(scene.id);
-        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(MARK, ROW), Sense::hover());
+            if let Some((dot, word, token)) = mark {
+                paint_state(ui, rect.left(), rect.center().y, dot, word, token, MARK);
+            }
+            if list_row(ui, &label, &detail, current, true).clicked() {
+                cx.view.scenes.selected = Some(scene.id);
+            }
+        });
     }
     let number = show
         .scenes
@@ -176,8 +254,9 @@ fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, shown: Option<SceneId>) {
     );
 }
 
-/// The selected scene: its name, the actions and the ramp time.
-fn detail(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
+/// The selected scene: its name, the actions, the notes, the lock and the
+/// ramp time.
+fn detail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
     let online = cx.online;
     section(ui, &format!("Scene {}", scene.number));
     let editing = &mut cx.view.scenes.draft;
@@ -222,7 +301,19 @@ fn detail(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
         );
     }
     ui.add_space(space::S8);
-    actions(ui, cx, scene);
+    actions(ui, cx, show, scene);
+    section(ui, "Notes");
+    notes(ui, cx, show, scene);
+    ui.add_space(space::S8);
+    let lock = toggle(ui, "Locked", online, scene.locked, Token::Warn, None).on_hover_text(
+        "A locked scene keeps its stored values and its scope, and cannot be removed.",
+    );
+    if lock.clicked() {
+        cx.transact(vec![Edit::PutScene(Scene {
+            locked: !scene.locked,
+            ..scene.clone()
+        })]);
+    }
     section(ui, "Ramp");
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
@@ -248,18 +339,57 @@ fn detail(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
     );
 }
 
-/// Recall, Update, Rename and Remove. Update and Remove change what cannot
-/// be undone, so each needs a second click.
-fn actions(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
+/// The notes field of `scene`. It commits on Enter or when it loses
+/// focus; a draft of another scene commits to that scene first.
+fn notes(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
+    let view = &mut cx.view.scenes;
+    let other = view.notes.take_if(|(id, _)| *id != scene.id);
+    let draft = view
+        .notes
+        .get_or_insert_with(|| (scene.id, scene.notes.clone()));
+    let response = text_field(ui, &mut draft.1, "Notes for the operator", COLUMN);
+    let typed = draft.1.clone();
+    if !response.has_focus() && !response.lost_focus() {
+        draft.1.clone_from(&scene.notes);
+    }
+    let commits = other
+        .into_iter()
+        .chain(response.lost_focus().then_some((scene.id, typed)));
+    for (id, text) in commits {
+        let text = text.trim();
+        if let Ok(scene) = show.scene(id)
+            && scene.notes != text
+        {
+            cx.transact(vec![Edit::PutScene(Scene {
+                notes: text.to_owned(),
+                ..scene.clone()
+            })]);
+        }
+    }
+}
+
+/// Recall, Set as next, Update, Rename and Remove. Update and Remove
+/// change what cannot be undone, so each needs a second click; a locked
+/// scene has neither.
+fn actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
     let online = cx.online;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S4;
         if toggle(ui, "Recall", online, false, Token::Text, Some(72.0)).clicked() {
             request(cx, SceneRequest::Recall(scene.id));
         }
-        ui.add_space(space::S8);
+        let is_next = show.pointers.next == Some(scene.id);
+        if action(ui, "Set as next", online && !is_next, false).clicked() {
+            request(cx, SceneRequest::SetNext(Some(scene.id)));
+        }
+    });
+    ui.add_space(space::S4);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S4;
         let update = Armed::UpdateScene(scene.id);
-        if two_step(
+        if scene.locked {
+            action(ui, "Update", false, false).on_hover_text(LOCKED);
+        } else if two_step(
             ui,
             &mut cx.view.armed,
             update,
@@ -277,7 +407,9 @@ fn actions(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
             });
         }
         let remove = Armed::RemoveScene(scene.id);
-        if two_step(
+        if scene.locked {
+            action(ui, "Remove", false, false).on_hover_text(LOCKED);
+        } else if two_step(
             ui,
             &mut cx.view.armed,
             remove,
@@ -307,10 +439,15 @@ enum Mark {
     Covered,
 }
 
-/// One cell of the scope editor: a filled box when on.
-fn mark(ui: &mut Ui, mark: Mark, lit: Token, label: &str) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(GROUP, LINE + HAIRLINE * 2.0), Sense::click());
+/// One cell of the scope editor: a filled box when on. A cell that is not
+/// `enabled` does not react.
+fn mark(ui: &mut Ui, mark: Mark, lit: Token, label: &str, enabled: bool) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(GROUP, LINE + HAIRLINE * 2.0), sense);
     if ui.is_rect_visible(rect) {
         let inner = Rect::from_center_size(rect.center(), Vec2::new(GROUP - space::S16, 10.0));
         let painter = ui.painter();
@@ -322,7 +459,7 @@ fn mark(ui: &mut Ui, mark: Mark, lit: Token, label: &str) -> egui::Response {
                 painter.rect_filled(inner, 0.0, Token::Faint.color());
             }
             Mark::Off => {
-                let border = if response.hovered() {
+                let border = if enabled && response.hovered() {
                     Token::Dim
                 } else {
                     Token::Faint
@@ -332,9 +469,18 @@ fn mark(ui: &mut Ui, mark: Mark, lit: Token, label: &str) -> egui::Response {
         }
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, mark != Mark::Off, label)
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            enabled,
+            mark != Mark::Off,
+            label,
+        )
     });
-    response
+    if enabled {
+        response
+    } else {
+        response.on_hover_text(LOCKED)
+    }
 }
 
 /// The scope editor: a row for every strip, a row per strip, a column per
@@ -362,6 +508,7 @@ fn scope_editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: Option<&Scene>
         }
     });
     ui.add_space(space::S8);
+    let locked = cx.view.scenes.scope == ScopeOf::Scene && scene.is_some_and(|s| s.locked);
     let (scope, lit) = match (cx.view.scenes.scope, scene) {
         (ScopeOf::Scene, Some(scene)) => {
             text(
@@ -370,6 +517,13 @@ fn scope_editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: Option<&Scene>
                 Role::Body,
                 Token::Dim,
             );
+            if scene.locked {
+                note(
+                    ui,
+                    "Locked: unlock the scene to change its scope.",
+                    Token::Warn,
+                );
+            }
             (&scene.scope, Token::Text)
         }
         (ScopeOf::Scene, None) => {
@@ -392,7 +546,7 @@ fn scope_editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: Option<&Scene>
         }
     };
     ui.add_space(space::S8);
-    let changed = grid_rows(ui, show, &ScopeGrid::new(scope), lit).filter(|_| cx.online);
+    let changed = grid_rows(ui, show, &ScopeGrid::new(scope), lit, !locked).filter(|_| cx.online);
     if let Some(next) = changed {
         let scope = next.scope();
         let scene_request = match (cx.view.scenes.scope, scene) {
@@ -406,8 +560,15 @@ fn scope_editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: Option<&Scene>
     }
 }
 
-/// The grid of the scope editor. Returns the grid after a click.
-fn grid_rows(ui: &mut Ui, show: &Show, grid: &ScopeGrid, lit: Token) -> Option<ScopeGrid> {
+/// The grid of the scope editor. Returns the grid after a click. A grid
+/// that is not `enabled` does not react.
+fn grid_rows(
+    ui: &mut Ui,
+    show: &Show,
+    grid: &ScopeGrid,
+    lit: Token,
+    enabled: bool,
+) -> Option<ScopeGrid> {
     let mut changed: Option<ScopeGrid> = None;
     ui.spacing_mut().item_spacing.y = 0.0;
     ui.horizontal(|ui| {
@@ -427,7 +588,7 @@ fn grid_rows(ui: &mut Ui, show: &Show, grid: &ScopeGrid, lit: Token) -> Option<S
                 Mark::Off
             };
             let label = format!("Every strip {}", group_name(group));
-            if mark(ui, state, lit, &label).clicked() {
+            if mark(ui, state, lit, &label, enabled).clicked() {
                 let mut next = grid.clone();
                 next.toggle_all(group);
                 changed = Some(next);
@@ -450,7 +611,7 @@ fn grid_rows(ui: &mut Ui, show: &Show, grid: &ScopeGrid, lit: Token) -> Option<S
                     Mark::Off
                 };
                 let label = format!("{} {}", strip.name(), group_name(group));
-                if mark(ui, state, lit, &label).clicked() && state != Mark::Covered {
+                if mark(ui, state, lit, &label, enabled).clicked() && state != Mark::Covered {
                     let mut next = grid.clone();
                     next.toggle(strip_ref, group);
                     changed = Some(next);
