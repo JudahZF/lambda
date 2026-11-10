@@ -1308,6 +1308,14 @@ a unit file and a README; it needs the glibc version that the README names.
   follow it. A stored calibration table of format 1 does not load (the
   strip and source ops now include the mute of a pre-fader send); the host
   measures again.
+- The strip input and send rules (9 November 2026) add document keys:
+  bus 12 (pre-fader point), 13 (follow pan), 14 to 16 (trim, polarity,
+  delay) and channel 14 and 15 (stereo mode and width). Each is left out
+  while it holds its default, so a document written before loads
+  unchanged and the format stays 1. The pre-fader point is an edit
+  (`SetPreFaderPoint`, a new plan); the others are parameters. OSC reaches
+  none of them yet (its strip addresses are fader, mute and pan); a MIDI
+  map reaches the continuous ones (bus trim and delay, stereo width).
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. A plug-in state blob is at most 256 KiB; a show snapshot is one
   WebSocket message of at most 1 MiB, so a show with large states needs a
