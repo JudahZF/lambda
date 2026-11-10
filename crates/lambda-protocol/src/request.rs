@@ -380,6 +380,11 @@ pub enum HostChange {
     /// The MIDI outputs to send feedback to, by port name.
     #[n(8)]
     MidiOutputs(#[n(0)] Vec<String>),
+    /// The extra local devices that the clock device runs with, by UID, in
+    /// channel order: the complete new list (Core Audio only). A UID that
+    /// is already stored keeps its stored name and channel counts.
+    #[n(9)]
+    Devices(#[n(0)] Vec<String>),
 }
 
 impl HostChange {
@@ -387,7 +392,7 @@ impl HostChange {
     #[must_use]
     pub const fn effect(&self, clock: &ClockSource) -> HostEffect {
         match (self, clock) {
-            (Self::Block(_), ClockSource::Local(_))
+            (Self::Block(_) | Self::Devices(_), ClockSource::Local(_))
             | (Self::TunnelInterfaces(_), ClockSource::Tunnel)
             | (Self::Aes67Interface(_) | Self::Aes67Master(_), ClockSource::Aes67 { .. })
             | (Self::Workers(_) | Self::Budget(_), _) => HostEffect::NewSession,

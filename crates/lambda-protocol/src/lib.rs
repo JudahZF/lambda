@@ -34,7 +34,7 @@ pub use hello::{
     RefusalReason, RunId,
 };
 pub use host::{
-    ClockReport, HostFault, HostReport, HostSettings, InputReport, NotReady, ProtectSide,
+    ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, NotReady, ProtectSide,
     RedundancyReport, RedundancyState,
 };
 pub use message::{ClientMessage, EngineMessage};

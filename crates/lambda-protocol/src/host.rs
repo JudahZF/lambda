@@ -44,6 +44,11 @@ pub struct HostReport {
     /// engine.
     #[n(7)]
     pub redundancy: Option<RedundancyReport>,
+    /// Key 8: why connected extra devices are silent in this session: Core
+    /// Audio did not join them to the clock device. Absent: every connected
+    /// extra device runs, or there is none.
+    #[n(8)]
+    pub devices: Option<String>,
 }
 
 /// The role of an engine in a protected group of Tunnel flows, and its
@@ -244,4 +249,33 @@ pub struct HostSettings {
     /// cannot list them.
     #[n(11)]
     pub midi_outputs_available: Option<Vec<String>>,
+    /// Key 12: the extra local devices that the clock device runs with, in
+    /// channel order. Absent: none.
+    #[cbor(n(12), default, skip_if = "Vec::is_empty")]
+    pub devices: Vec<ExtraDevice>,
+}
+
+/// One extra local device of the host settings. Its channels follow the
+/// clock device's channels and the channels of the extra devices before
+/// it. The counts are the device's counts when the operator added it, so
+/// the channel layout does not move. CDDL `extra-device`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct ExtraDevice {
+    /// Key 0: the stable device UID.
+    #[n(0)]
+    pub uid: String,
+    /// Key 1: the display name.
+    #[n(1)]
+    pub name: String,
+    /// Key 2: the input channels that it has in the layout.
+    #[n(2)]
+    pub inputs: u16,
+    /// Key 3: the output channels that it has in the layout.
+    #[n(3)]
+    pub outputs: u16,
+    /// Key 4: true if the host lists the device now. A missing device keeps
+    /// its channels: its inputs are silent and its outputs go nowhere.
+    #[n(4)]
+    pub present: bool,
 }

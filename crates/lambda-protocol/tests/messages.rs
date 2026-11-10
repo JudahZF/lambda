@@ -26,7 +26,7 @@ use lambda_model::{
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
     Capabilities, Chunk, ClientHello, ClientMessage, ClientToken, ClockIdentity, ClockReport,
-    Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure,
+    Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, ExtraDevice, Failure,
     FoundStream, FxReduction, FxSupport, HostChange, HostEffect, HostFault, HostReport,
     HostRequest, HostSettings, InputReport, Limit, MeterFrame, NotReady, PROTOCOL_VERSION,
     PeerRequest, PeerStatus, PluginParam, PluginRequest, ProtectSide, ProtocolVersion, PtpState,
@@ -220,6 +220,8 @@ fn client_messages() -> Vec<ClientMessage> {
                 HostChange::Workers(NonZeroU16::new(4).unwrap()),
                 HostChange::Budget(60),
                 HostChange::Name("FOH rack".into()),
+                HostChange::Devices(vec!["BuiltInMicrophoneDevice".into()]),
+                HostChange::Devices(vec![]),
             ])),
         ),
         request(26, Request::Host(HostRequest::Devices)),
@@ -423,6 +425,13 @@ fn engine_messages() -> Vec<EngineMessage> {
                     budget: Some(60),
                     midi_outputs: vec!["X-Touch".into()],
                     midi_outputs_available: Some(vec!["X-Touch".into(), "Lamps".into()]),
+                    devices: vec![ExtraDevice {
+                        uid: "BuiltInMicrophoneDevice".into(),
+                        name: "MacBook Pro Microphone".into(),
+                        inputs: 1,
+                        outputs: 0,
+                        present: false,
+                    }],
                 }),
                 effects: vec![
                     HostEffect::Now,
@@ -447,6 +456,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     budget: None,
                     midi_outputs: vec![],
                     midi_outputs_available: None,
+                    devices: vec![],
                 }),
                 effects: vec![],
             },
@@ -577,6 +587,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     NotReady::Inputs,
                 ],
             }),
+            devices: Some("Core Audio did not take Loopback Audio: its channels are silent".into()),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -644,6 +655,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 side: ProtectSide::Backup,
                 peer: Some(vec![NotReady::Syncing]),
             }),
+            devices: None,
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -670,6 +682,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             aes67: None,
             racks: vec![],
             redundancy: None,
+            devices: None,
         })),
         EngineMessage::Midi(MidiPattern {
             channel: MidiChannel::new(9).unwrap(),
