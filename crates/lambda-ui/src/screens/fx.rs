@@ -8,9 +8,9 @@
 //!   transfer curve of the selected band.
 //! - Every other kind, a placeholder and a plug-in: the generic controls.
 //!
-//! Every view starts with the same row: Bypass, the mix (a kind with a
-//! `mix_percent` parameter), Library (presets), and Remove, which needs a
-//! second click. Then
+//! Every view starts with the same row: Bypass, Disable, the mix (a kind
+//! with a `mix_percent` parameter), Library (presets), and Remove, which
+//! needs a second click. Then
 //! the meters of the insert, as the engine sends them. What a graph does
 //! not drag is a labelled control under it, grouped by the parameter
 //! group ([`ParamGroup`]), choices first. A control or a handle sends the
@@ -37,8 +37,8 @@ use std::hash::{Hash, Hasher};
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_dsp::{FxFamily, ParamGroup};
 use lambda_model::{
-    FxId, FxInstance, FxKind, InsertSlot, ParamDesc, ParamId, ParamKind, ParamRef, ParamValue,
-    PresetFx, SampleRate,
+    Edit, FxId, FxInstance, FxKind, InsertSlot, ParamDesc, ParamId, ParamKind, ParamRef,
+    ParamValue, PresetFx, SampleRate,
 };
 use lambda_protocol::{MeterTap, PresetFilter, SpectrumTap};
 
@@ -110,14 +110,29 @@ fn keep_graph(ui: &Ui, fx: FxId, part: u8, graph: Graph) {
     ui.data_mut(|data| data.insert_temp(Id::new(("fx-graph", fx, part)), graph));
 }
 
-/// The first row of every view: Bypass, the mix, Library (the presets of
-/// the kind, [`library::fx_library`]) and Remove (two steps).
+/// The first row of every view: Bypass, Disable (a transaction, which the
+/// engine admits or refuses), the mix, Library (the presets of the kind,
+/// [`library::fx_library`]) and Remove (two steps).
 fn header(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) -> bool {
     let mut remove = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
-        if toggle(ui, "Bypass", editable, fx.bypass, Token::Info, None).clicked() {
+        if toggle(ui, "Bypass", editable, fx.bypass, Token::Info, None)
+            .on_hover_text("The FX stays in the chain and keeps its latency")
+            .clicked()
+        {
             cx.set(ParamRef::FxBypass(fx.id), ParamValue::Switch(!fx.bypass));
+        }
+        if toggle(ui, "Disable", cx.online, fx.disabled, Token::Text, None)
+            .on_hover_text(
+                "Takes the FX out of the DSP: no load, no latency. It keeps its settings",
+            )
+            .clicked()
+        {
+            cx.transact(vec![Edit::SetFxDisabled {
+                fx: fx.id,
+                disabled: !fx.disabled,
+            }]);
         }
         if let Some(mix) = fx.kind.params().iter().find(|desc| desc.key == MIX_KEY) {
             ui.add_space(space::S16);
