@@ -1,6 +1,6 @@
 //! The MIDI map form of the Setup screen against the fake engine, on an
 //! `egui::Context` without a window: bindings for parameters that are not
-//! numbers, and scene steps.
+//! numbers, scene steps and clear solo.
 
 mod support;
 
@@ -118,4 +118,26 @@ fn the_form_offers_the_bus_parameters_of_the_model() {
         fake.show().midi.0[0].action,
         MidiAction::Toggle(ParamRef::Bus(MAIN, BusParam::InvertRight))
     );
+}
+
+/// The form offers Clear solo, which needs no target; Learn binds it, and
+/// the row names it.
+#[test]
+fn the_form_binds_clear_solo_and_the_row_names_it() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.open(Screen::Setup);
+    ui.click_text("Clear solo");
+    let note = pattern(MidiMessage::Note(U7::new(70).expect("a note")));
+    ui.click_text("Learn");
+    fake.send_midi(note);
+    let painted = ui.frames(3);
+    assert_eq!(
+        fake.show().midi.0,
+        [MidiBinding {
+            pattern: note,
+            action: MidiAction::ClearSolo,
+        }]
+    );
+    assert!(contains(&painted, "→ Clear solo"));
 }

@@ -522,8 +522,8 @@ engine sends each result to every client as deltas.
 An engine that follows the other engine of its protected group is not in
 control (architecture section 8.8). It answers each request that changes
 the running show with `Response::Failed(Failure::NotInControl)`: a
-transaction, parameter sets, a scene request, a show load, a new show, a
-save as and a library rename, and also `HandOver`. Nothing changes.
+transaction, parameter sets, `ClearSolo`, a scene request, a show load, a
+new show, a save as and a library rename, and also `HandOver`. Nothing changes.
 Subscriptions, show lists, saves, uploads, downloads, library deletes,
 preset requests and host requests work, so a client can watch the engine and set up its host. The host report's
 `redundancy` field tells the state. A client edits the engine in control.

@@ -18,9 +18,9 @@ listener sends datagrams only to subscribers (see "Feedback").
 ## Addresses
 
 Each datagram contains one OSC message. A set message has exactly one
-argument. A scene trigger and `/lambda/subscribe` and `/lambda/unsubscribe`
-have none or one. Addresses and parameter keys are case-sensitive.
-Wildcards do not match.
+argument. A trigger (a scene step or `/lambda/solo/clear`) and
+`/lambda/subscribe` and `/lambda/unsubscribe` have none or one. Addresses
+and parameter keys are case-sensitive. Wildcards do not match.
 
 ### Scenes
 
@@ -34,14 +34,15 @@ Wildcards do not match.
 | `/lambda/scene/pointer/next` | `i` | Feedback only: the number of the next scene, the one that Go recalls; -1 for none. | yes |
 | `/lambda/scene/pointer/last` | `i` | Feedback only: the number of the scene that was recalled last; -1 for none. | yes |
 
-A scene trigger acts on a message with no argument, or with one int32 or
-float32 that is not 0 (control surfaces send a button as a float32). A
-value of 0 is a button's release: it does nothing and counts as ignored.
-Any other argument is ignored. Go with no next scene
-and Undo with no recall to take back do nothing; the engine answers
-`Failed(NothingToRecall)`, and the listener does not count that as
-rejected. The pointer numbers use -1 for none because 0 is a valid scene
-number. The listener ignores a message to a pointer address.
+A trigger (the four scene steps here and `/lambda/solo/clear`) acts on a
+message with no argument, or with one int32 or float32 that is not 0
+(control surfaces send a button as a float32). A value of 0 is a button's
+release: it does nothing and counts as ignored. Any other argument is
+ignored. Go with no next scene and Undo with no recall to take back do
+nothing; the engine answers `Failed(NothingToRecall)`, and the listener
+does not count that as rejected. The pointer numbers use -1 for none
+because 0 is a valid scene number. The listener ignores a message to a
+pointer address.
 
 ### Strips
 
@@ -74,18 +75,42 @@ feedback for it.
 list, and `<b>` is the 1-based order of the bus that receives the send.
 Reordering a strip changes its numbered address. The ID form
 `/lambda/id/<uuid>` uses the strip's stable UUID and does not change when
-the strip moves or is renamed. The ID must name a channel or a bus; it
-cannot name an FX instance or scene. In the ID form, the bus of a send is
-its UUID too: `/lambda/id/<uuid>/send/<bus uuid>/level`. A send address
-works only for a send that exists.
+the strip moves or is renamed. The ID must name a channel or a bus (or a
+group, see "Groups"); it cannot name an FX instance or scene. In the ID
+form, the bus of a send is its UUID too:
+`/lambda/id/<uuid>/send/<bus uuid>/level`. A send address works only for a
+send that exists.
 
-### FX, cue and subscriptions
+### Groups
+
+`<g>` is `dca/<n>`, `mutegroup/<n>` or `id/<uuid>`. Each address has
+feedback, in the numbered form.
+
+| Address | OSC type | Value | Groups |
+| --- | --- | --- | --- |
+| `/lambda/<g>/fader` | `f` | The DCA fader in dB, at most +10. Negative infinity means off. It adds to each member's own fader. | DCA |
+| `/lambda/<g>/mute` | `i` | The DCA mute: 0 off; 1 mutes every member. | DCA |
+| `/lambda/<g>/on` | `i` | The mute group: 0 off; 1 mutes every member. | mute group |
+
+`<n>` is the 1-based position in the show's DCA list or mute group list,
+as for strips. The ID form uses the group's stable UUID; `/lambda/id/<uuid>`
+names a channel, a bus, a DCA or a mute group. A key that the group does
+not have (`on` on a DCA, `fader` on a mute group) is ignored. A group
+address does not change the members' own fader or mute values: they keep
+their own feedback.
+
+### FX, cue, solo and subscriptions
 
 | Address | OSC type | Value | Feedback |
 | --- | --- | --- | --- |
 | `/lambda/fx/<instance uuid>/<param key>` | `f` | An FX parameter, in its catalogue units and range. | yes |
 | `/lambda/fx/<instance uuid>/bypass` | `i` | FX bypass: 0 in; 1 bypassed. | yes |
 | `/lambda/cue/level` | `f` | The cue bus level in dB, at most +10. Negative infinity means off. | yes |
+| `/lambda/cue/dim` | `i` | Cue dim: 0 off; 1 on. | yes |
+| `/lambda/cue/dim/level` | `f` | The dim level in dB, -40 to 0. | yes |
+| `/lambda/cue/mono` | `i` | Cue mono: 0 off; 1 on. | yes |
+| `/lambda/cue/pfltrim` | `f` | The PFL trim in dB, -24 to 0. | yes |
+| `/lambda/solo/clear` | none, `i` or `f` | A trigger: clears every solo (`Request::ClearSolo`). The solos' own feedback shows the result. | no |
 | `/lambda/subscribe` | none, or `i` | Starts or renews feedback. The optional int32 is the reply port, 1 to 65535. | — |
 | `/lambda/unsubscribe` | none, or `i` | Ends feedback to the sender's IP address and that port. | — |
 
@@ -102,7 +127,9 @@ the WebSocket protocol can.
 
 The strip keys are one table in `lambda-host` (`osc::KEYS`): key, channel
 parameter, bus parameter and argument type. Both the parsing of an address
-and the feedback use it, so a new strip parameter needs one row there.
+and the feedback use it, so a new strip parameter needs one row there. The
+group keys (`osc::GROUP_KEYS`: key, DCA parameter, mute group parameter)
+and the cue keys (`osc::CUE_KEYS`) are tables of the same kind.
 
 ## Feedback
 
@@ -113,7 +140,9 @@ source port when it names none.
 - **First burst.** Each subscribe message queues the current value of every
   address that has feedback, for every strip in order (the channels, then
   the buses; each with its base parameters, its sends, the FX in insert
-  order and its solo), then the cue level and the two scene pointers.
+  order and its solo), then each DCA's fader and mute and each mute
+  group's switch (in show order), then the cue level, dim, dim level, mono
+  and PFL trim, and the two scene pointers.
 - **Changes.** Then the listener sends every change of those values, from
   any cause: an OSC sender, MIDI, a client, a scene recall. A recall, Go,
   Next, Previous or Undo sends the scene pointers that changed. A scene recall
@@ -122,13 +151,22 @@ source port when it names none.
   (the engine commits them then). After a
   structural change or a new show (an engine restart, a show load), it
   sends each value that differs from the last one that it sent to that
-  subscriber; a reordered strip so gets the values of its new number.
+  subscriber.
+- **Numbers follow positions.** Feedback always uses the numbered form.
+  When a strip, a DCA or a mute group is added, removed or moved, the
+  numbers of others in its list can change. The subscriber then gets each
+  numbered address whose value differs from the last one that the
+  listener sent there, so each number shows the object that now has it. A
+  number that no longer exists (the last one, after a removal) gets no
+  message: the subscriber keeps its last value. A sender that must follow
+  one object across moves sets it by its ID form.
 - **Form.** Each feedback message is the message that sets that value: the
-  numbered form for strips and sends, the UUID form for FX, with the
-  argument type of the tables above. A fader that is off sends negative
-  infinity; pan sends -1 to +1; mute, polarity, follow pan, send on and
-  bypass send 0 or 1; the source sends 0 or 1; the stereo mode sends 0 to
-  5; solo sends 0, 1 or 2. The scene pointers are feedback only.
+  numbered form for strips, sends and groups, the UUID form for FX, with
+  the argument type of the tables above. A fader that is off sends
+  negative infinity; pan sends -1 to +1; mute, polarity, follow pan, send
+  on, bypass, a DCA mute, a mute group, cue dim and cue mono send 0 or 1;
+  the source sends 0 or 1; the stereo mode sends 0 to 5; solo sends 0, 1
+  or 2. The scene pointers are feedback only.
 - **Time.** A subscription lasts 60 seconds (`osc::SUBSCRIPTION`) after its
   last subscribe message. Send `/lambda/subscribe` again before then, for
   example every 30 seconds; each one also queues the first burst again.
@@ -173,21 +211,21 @@ messages in a datagram, additional arguments, trailing bytes and types other
 than the exact int32 or float32 type above are not supported. They are
 ignored. Malformed packets, unknown addresses or IDs, missing scene numbers,
 NaN, positive infinity and out-of-range values are also ignored, and so is a
-set message with no argument. Negative infinity is valid only for a fader,
-a send level and the cue level. A whole number (the source, the stereo
-mode) must be an int32, not a float32.
+set message with no argument. Negative infinity is valid only for a fader
+(of a strip or a DCA), a send level and the cue level. A whole number (the
+source, the stereo mode) must be an int32, not a float32.
 
 `OscServer::stats()` reports counters since the listener started:
 
 - `received`: UDP datagrams received.
 - `sent`: requests sent to the engine, not acknowledgements or guaranteed commits.
-- `ignored`: malformed, unsupported, unknown or out-of-range datagrams, scene
+- `ignored`: malformed, unsupported, unknown or out-of-range datagrams,
   triggers with a value of 0, and subscribe messages beyond the 8
   subscribers.
 - `rejected`: requests that the engine rejected after local validation, for
   example if another client removed the target before the request arrived,
-  or a scene request while the engine follows in a protected group. Go and
-  Undo with nothing to recall are not rejections.
+  or a set, a scene request or a clear solo while the engine follows in a
+  protected group. Go and Undo with nothing to recall are not rejections.
 - `subscriptions`: subscribe and unsubscribe messages that the listener took.
 - `replies`: feedback datagrams sent.
 
@@ -208,6 +246,10 @@ stops its worker, releases the socket and detaches its engine client.
 /lambda/scene/recall            ,i 42
 /lambda/scene/go
 /lambda/scene/next              ,i 1
+/lambda/dca/1/fader             ,f -3.0
+/lambda/mutegroup/2/on          ,i 1
+/lambda/cue/dim                 ,i 1
+/lambda/solo/clear
 /lambda/subscribe               ,i 9001
 /lambda/unsubscribe             ,i 9001
 ```

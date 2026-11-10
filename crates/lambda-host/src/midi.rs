@@ -139,8 +139,8 @@ pub fn binding(show: &Show, event: MidiEvent) -> Option<(usize, &MidiBinding)> {
 
 /// Matches the first binding and makes an engine request from the current
 /// show ([`MidiAction::value`]). Only a trigger
-/// ([`MidiMessage::triggers`]) toggles, sets a fixed value, recalls or
-/// steps through the scenes. Invalid targets return `None`.
+/// ([`MidiMessage::triggers`]) toggles, sets a fixed value, recalls, steps
+/// through the scenes or clears the solos. Invalid targets return `None`.
 pub fn request(show: &Show, event: MidiEvent) -> Option<Request> {
     let data = event.value();
     let (_, binding) = binding(show, event)?;
@@ -158,6 +158,7 @@ pub fn request(show: &Show, event: MidiEvent) -> Option<Request> {
                 SceneStep::Undo => SceneRequest::Undo,
             }));
         }
+        MidiAction::ClearSolo => return trigger.then_some(Request::ClearSolo),
         _ => {}
     }
     let target = binding.action.target()?;
@@ -640,8 +641,9 @@ mod tests {
     use lambda_dsp::{FxKind, ParamKind, SampleRate, Width};
     use lambda_model::{
         Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
-        ClockSource, FxId, FxInstance, InsertCount, ParamRef, ParamValue, Ramp, RecallScope, Scene,
-        SceneId, SendParam, ShowId, Solo, SourceSide, StripRef, Tap,
+        ClockSource, CueParam, Dca, DcaId, FxId, FxInstance, InsertCount, MuteGroup, MuteGroupId,
+        ParamRef, ParamValue, Ramp, RecallScope, Scene, SceneId, SendParam, ShowId, Solo,
+        SourceSide, StripRef, Tap,
     };
 
     use super::*;
@@ -989,6 +991,76 @@ mod tests {
             assert_eq!(feedback::shown(&show)[index], shown(!on));
         }
         assert!(show.buses[0].invert[0] && show.buses[0].invert[1]);
+    }
+
+    /// A motor fader drives a DCA and follows it; a button toggles a DCA
+    /// mute, a mute group, cue dim and cue mono, and its lamp shows the
+    /// new state.
+    #[test]
+    fn groups_and_the_cue_monitor_bind_with_feedback() {
+        let mut show = show();
+        let dca = DcaId::generate();
+        let group = MuteGroupId::generate();
+        show.dcas.push(Dca::new(dca, "Drums"));
+        show.mute_groups.push(MuteGroup::new(group, "Band"));
+        bind(
+            &mut show,
+            &[0xb0, 1, 0],
+            MidiAction::SetParam {
+                target: ParamRef::DcaFader(dca),
+                min: -80.0,
+                max: 10.0,
+            },
+        );
+        let switches = [
+            ParamRef::DcaMute(dca),
+            ParamRef::MuteGroup(group),
+            ParamRef::Cue(CueParam::Dim),
+            ParamRef::Cue(CueParam::Mono),
+        ];
+        for (note, target) in (60..).zip(switches) {
+            bind(&mut show, &[0x90, note, 1], MidiAction::Toggle(target));
+        }
+        show.validate().unwrap();
+        assert_eq!(
+            press(&mut show, &[0xb0, 1, 127]),
+            Some(ParamValue::Number(10.0))
+        );
+        assert_eq!(feedback::shown(&show)[0], U7::new(127));
+        // A change from elsewhere moves the motor fader.
+        show.dcas[0].fader_db = -80.0;
+        assert_eq!(feedback::shown(&show)[0], U7::new(0));
+        for (index, note) in (1..).zip(60..64) {
+            assert_eq!(feedback::shown(&show)[index], U7::new(0));
+            assert_eq!(
+                press(&mut show, &[0x90, note, 100]),
+                Some(ParamValue::Switch(true))
+            );
+            assert_eq!(feedback::shown(&show)[index], U7::new(127));
+            assert_eq!(press(&mut show, &[0x80, note, 0]), None);
+        }
+        assert!(show.dcas[0].mute && show.mute_groups[0].on);
+        assert!(show.cue.dim && show.cue.mono);
+    }
+
+    /// A button clears every solo on its press, not on its release, and
+    /// shows nothing.
+    #[test]
+    fn clear_solo_sends_its_request_on_a_trigger_only() {
+        let mut show = show();
+        bind(&mut show, &[0x90, 70, 1], MidiAction::ClearSolo);
+        bind(&mut show, &[0xb0, 70, 0], MidiAction::ClearSolo);
+        show.validate().unwrap();
+        for press in [[0x90, 70, 1], [0xb0, 70, 64]] {
+            assert_eq!(
+                request(&show, parse(&press).unwrap()),
+                Some(Request::ClearSolo)
+            );
+        }
+        for release in [[0x90, 70, 0], [0x80, 70, 100], [0xb0, 70, 63]] {
+            assert_eq!(request(&show, parse(&release).unwrap()), None);
+        }
+        assert_eq!(feedback::shown(&show), vec![None; 2]);
     }
 
     #[test]

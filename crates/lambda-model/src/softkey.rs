@@ -40,7 +40,8 @@ pub struct SoftKey {
 pub enum SoftKeyAction {
     /// A MIDI map action, as one trigger of it: toggle a switch, set a
     /// fixed value, recall a scene or step through the scenes. Not
-    /// `SetParam`: a press has no data.
+    /// `SetParam` (a press has no data) and not `ClearSolo` (use
+    /// [`SoftKeyAction::ClearSolo`]).
     #[n(0)]
     Control(#[n(0)] MidiAction),
     /// Clears every solo.

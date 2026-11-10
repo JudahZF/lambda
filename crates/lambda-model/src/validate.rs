@@ -536,7 +536,7 @@ impl Show {
             MidiAction::RecallScene(scene) => {
                 self.scene(scene)?;
             }
-            MidiAction::Scene(_) => {}
+            MidiAction::Scene(_) | MidiAction::ClearSolo => {}
             MidiAction::Toggle(target) => {
                 if self.param(&target)?.1 != ValueSpec::Switch {
                     return Err(ModelError::MidiTarget(target));
@@ -554,7 +554,8 @@ impl Show {
     /// The limit, then each key's action: its target exists
     /// ([`ModelError::Dangling`] from the key) and the action fits it
     /// ([`ModelError::SoftKeyAction`]). A control action has the MIDI
-    /// map's rules, and a press cannot give `SetParam` its data.
+    /// map's rules, a press cannot give `SetParam` its data, and a key
+    /// clears the solos with its own `ClearSolo`.
     fn check_soft_keys(&self) -> Result<(), ModelError> {
         if self.soft_keys.len() > MAX_SOFT_KEYS {
             return Err(ModelError::TooManySoftKeys(
@@ -564,7 +565,7 @@ impl Show {
         for key in &self.soft_keys {
             let from = ObjectRef::SoftKey(key.id);
             let result = match key.action {
-                SoftKeyAction::Control(MidiAction::SetParam { .. }) => {
+                SoftKeyAction::Control(MidiAction::SetParam { .. } | MidiAction::ClearSolo) => {
                     Err(ModelError::SoftKeyAction(key.id))
                 }
                 SoftKeyAction::Control(action) => self.check_midi_action(&action),

@@ -970,7 +970,7 @@ fn value_text(show: &Show, target: ParamRef, value: ParamValue) -> String {
 
 /// What a MIDI action does, in words: `Kick fader`, `Recall 3 Verse`,
 /// `toggle bypass, Compressor on Vox insert 1`, `set source to B, Vox`,
-/// `Scene: Go`.
+/// `Scene: Go`, `Clear solo`.
 pub fn action_text(show: &Show, action: &MidiAction) -> String {
     let strip = |strip: StripRef| object_name(Some(show), &[], strip.into());
     match *action {
@@ -1004,6 +1004,7 @@ pub fn action_text(show: &Show, action: &MidiAction) -> String {
             format!("set {what} to {}, {whose}", value_text(show, target, value))
         }
         MidiAction::Scene(step) => format!("Scene: {}", step_text(step)),
+        MidiAction::ClearSolo => "Clear solo".to_owned(),
     }
 }
 
@@ -1059,17 +1060,19 @@ enum ControlKind {
     Scene,
     Step,
     CueLevel,
+    ClearSolo,
     Param,
 }
 
 impl ControlKind {
-    const ALL: [(Self, &'static str); 7] = [
+    const ALL: [(Self, &'static str); 8] = [
         (Self::Fader, "Fader"),
         (Self::Pan, "Pan"),
         (Self::Mute, "Mute"),
         (Self::Scene, "Recall scene"),
         (Self::Step, "Scene step"),
         (Self::CueLevel, "Cue level"),
+        (Self::ClearSolo, "Clear solo"),
         (Self::Param, "Parameter"),
     ];
 
@@ -1081,6 +1084,7 @@ impl ControlKind {
             MidiControl::Scene(_) => Self::Scene,
             MidiControl::Step(_) => Self::Step,
             MidiControl::CueLevel => Self::CueLevel,
+            MidiControl::ClearSolo => Self::ClearSolo,
             MidiControl::Param(..) => Self::Param,
         }
     }
@@ -1099,6 +1103,7 @@ impl ControlKind {
                 .map(|scene| MidiControl::Scene(scene.id)),
             Self::Step => Some(MidiControl::Step(SceneStep::Go)),
             Self::CueLevel => Some(MidiControl::CueLevel),
+            Self::ClearSolo => Some(MidiControl::ClearSolo),
             Self::Param => param_control(show, *show.strip_params(strip?).first()?),
         }
     }
@@ -1185,7 +1190,7 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                         }
                     }
                 }
-                Some(MidiControl::CueLevel) => {}
+                Some(MidiControl::CueLevel | MidiControl::ClearSolo) => {}
                 None => text(
                     ui,
                     "Pick what the binding controls.",

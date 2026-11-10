@@ -1,7 +1,7 @@
 //! OSC control and feedback over UDP. See `docs/osc.md` for addresses,
 //! types, feedback and limits. One attached engine client follows the
-//! running show, including reordered strips. Address parsing, values,
-//! subscriptions and pacing are pure; the caller gives the time.
+//! running show, including reordered strips and groups. Address parsing,
+//! values, subscriptions and pacing are pure; the caller gives the time.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -11,8 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use lambda_model::{
-    BusId, BusParam, ChannelParam, FxId, OscSettings, ParamRef, ParamSet, ParamValue, SceneId,
-    SendParam, Show, Solo, SourceSide, StripRef,
+    BusId, BusParam, ChannelParam, CueParam, DcaId, FxId, GroupRef, MuteGroupId, OscSettings,
+    ParamRef, ParamSet, ParamValue, SceneId, SendParam, Show, Solo, SourceSide, StripRef,
 };
 use lambda_protocol::{Request, SceneRequest};
 use rosc::{OscMessage, OscPacket, OscType};
@@ -105,6 +105,27 @@ fn key_of(target: &ParamRef) -> Option<(&'static str, Arg)> {
     Some((key, *arg))
 }
 
+/// The group parameters by key: the key after the group's address, the
+/// parameter that it names on a DCA and on a mute group. Both directions
+/// use this table, as [`KEYS`] for strips.
+type DcaKey = fn(DcaId) -> ParamRef;
+type MuteKey = fn(MuteGroupId) -> ParamRef;
+const GROUP_KEYS: [(&str, Option<DcaKey>, Option<MuteKey>); 3] = [
+    ("fader", Some(ParamRef::DcaFader), None),
+    ("mute", Some(ParamRef::DcaMute), None),
+    ("on", None, Some(ParamRef::MuteGroup)),
+];
+
+/// The cue bus values by key after `/lambda/cue/`. Both directions use
+/// this table.
+const CUE_KEYS: [(&str, ParamRef); 5] = [
+    ("level", ParamRef::CueLevel),
+    ("dim", ParamRef::Cue(CueParam::Dim)),
+    ("dim/level", ParamRef::Cue(CueParam::DimLevel)),
+    ("mono", ParamRef::Cue(CueParam::Mono)),
+    ("pfltrim", ParamRef::Cue(CueParam::PflTrim)),
+];
+
 /// The argument of `target`, or `None` if OSC cannot address it.
 fn arg(target: &ParamRef) -> Option<Arg> {
     match target {
@@ -114,20 +135,19 @@ fn arg(target: &ParamRef) -> Option<Arg> {
             ..
         }
         | ParamRef::Fx(..)
-        | ParamRef::CueLevel => Some(Arg::Float),
+        | ParamRef::CueLevel
+        | ParamRef::DcaFader(_)
+        | ParamRef::Cue(CueParam::DimLevel | CueParam::PflTrim) => Some(Arg::Float),
         ParamRef::Send {
             param: SendParam::On,
             ..
         }
-        | ParamRef::FxBypass(_) => Some(Arg::Switch),
-        ParamRef::Solo(_) => Some(Arg::Solo),
-        // Groups and the cue monitor values have no OSC address yet.
-        ParamRef::Send { .. }
-        | ParamRef::Plugin(..)
-        | ParamRef::DcaFader(_)
+        | ParamRef::FxBypass(_)
         | ParamRef::DcaMute(_)
         | ParamRef::MuteGroup(_)
-        | ParamRef::Cue(_) => None,
+        | ParamRef::Cue(CueParam::Dim | CueParam::Mono) => Some(Arg::Switch),
+        ParamRef::Solo(_) => Some(Arg::Solo),
+        ParamRef::Send { .. } | ParamRef::Plugin(..) => None,
     }
 }
 
@@ -206,30 +226,28 @@ pub fn subscription(message: &OscMessage) -> Option<Subscription> {
     }
 }
 
-/// The scene triggers, by key after `/lambda/scene/`.
-const SCENE_STEPS: [(&str, SceneRequest); 4] = [
-    ("go", SceneRequest::Go),
-    ("next", SceneRequest::Next),
-    ("previous", SceneRequest::Previous),
-    ("undo", SceneRequest::Undo),
+/// The triggers, by key after `/lambda/`: the scene steps and clear solo.
+const TRIGGERS: [(&str, Request); 5] = [
+    ("scene/go", Request::Scene(SceneRequest::Go)),
+    ("scene/next", Request::Scene(SceneRequest::Next)),
+    ("scene/previous", Request::Scene(SceneRequest::Previous)),
+    ("scene/undo", Request::Scene(SceneRequest::Undo)),
+    ("solo/clear", Request::ClearSolo),
 ];
 
 /// Resolves one exact address and validates its argument against the show.
-/// Unknown addresses, missing objects, invalid values and a scene trigger
-/// with an int32 or float32 of 0 (a button's release) return `None`.
+/// Unknown addresses, missing objects, invalid values and a trigger with
+/// an int32 or float32 of 0 (a button's release) return `None`.
 pub fn request(show: &Show, message: &OscMessage) -> Option<Request> {
     let path = message.addr.strip_prefix("/lambda/")?;
-    if let Some((_, step)) = SCENE_STEPS
-        .iter()
-        .find(|(key, _)| path.strip_prefix("scene/") == Some(key))
-    {
+    if let Some((_, trigger)) = TRIGGERS.iter().find(|(key, _)| path == *key) {
         let press = match message.args.as_slice() {
             [] => true,
             [OscType::Int(n)] => *n != 0,
             [OscType::Float(n)] => *n != 0.0,
             _ => false,
         };
-        return press.then(|| Request::Scene(step.clone()));
+        return press.then(|| trigger.clone());
     }
     let [arg_value] = message.args.as_slice() else {
         return None;
@@ -244,7 +262,7 @@ pub fn request(show: &Show, message: &OscMessage) -> Option<Request> {
             let scene = show.scenes.iter().find(|scene| scene.number == number)?;
             return Some(Request::Scene(SceneRequest::Recall(scene.id)));
         }
-        ("cue", "level") => ParamRef::CueLevel,
+        ("cue", key) => CUE_KEYS.iter().find(|(other, _)| *other == key)?.1,
         ("fx", rest) => {
             let (id, key) = rest.split_once('/')?;
             let fx = show.fx(FxId(Uuid::parse_str(id).ok()?)).ok()?;
@@ -256,27 +274,11 @@ pub fn request(show: &Show, message: &OscMessage) -> Option<Request> {
             }
         }
         (kind, rest) => {
-            let (strip, key) = rest.split_once('/')?;
-            let (strip, numbered) = strip_of(show, kind, strip)?;
-            if let Some(send) = key.strip_prefix("send/") {
-                let (bus, param) = send.split_once('/')?;
-                let to = if numbered {
-                    show.buses.get(index(bus)?)?.id
-                } else {
-                    BusId(Uuid::parse_str(bus).ok()?)
-                };
-                let param = match param {
-                    "level" => SendParam::Level,
-                    "on" => SendParam::On,
-                    _ => return None,
-                };
-                ParamRef::Send {
-                    from: strip,
-                    to,
-                    param,
-                }
+            let (object, key) = rest.split_once('/')?;
+            if let Some(group) = group_of(show, kind, object) {
+                group_param(group, key)?
             } else {
-                strip_param(strip, key)?
+                strip_target(show, kind, object, key)?
             }
         }
     };
@@ -287,6 +289,32 @@ pub fn request(show: &Show, message: &OscMessage) -> Option<Request> {
     };
     show.check_set(&set).ok()?;
     Some(Request::Set(vec![set]))
+}
+
+/// The parameter of the strip `<kind>/<strip>` (see [`strip_of`]) with the
+/// address key `key`: a base parameter, the solo or a send.
+fn strip_target(show: &Show, kind: &str, strip: &str, key: &str) -> Option<ParamRef> {
+    let (strip, numbered) = strip_of(show, kind, strip)?;
+    if let Some(send) = key.strip_prefix("send/") {
+        let (bus, param) = send.split_once('/')?;
+        let to = if numbered {
+            show.buses.get(index(bus)?)?.id
+        } else {
+            BusId(Uuid::parse_str(bus).ok()?)
+        };
+        let param = match param {
+            "level" => SendParam::Level,
+            "on" => SendParam::On,
+            _ => return None,
+        };
+        Some(ParamRef::Send {
+            from: strip,
+            to,
+            param,
+        })
+    } else {
+        strip_param(strip, key)
+    }
 }
 
 /// A 1-based number as a list index.
@@ -314,6 +342,56 @@ fn strip_of(show: &Show, kind: &str, strip: &str) -> Option<(StripRef, bool)> {
         }
         _ => None,
     }
+}
+
+/// The group of `dca/<n>`, `mutegroup/<n>` or `id/<uuid>`, or `None` for
+/// another object.
+fn group_of(show: &Show, kind: &str, group: &str) -> Option<GroupRef> {
+    match kind {
+        "dca" => Some(GroupRef::Dca(show.dcas.get(index(group)?)?.id)),
+        "mutegroup" => Some(GroupRef::Mute(show.mute_groups.get(index(group)?)?.id)),
+        "id" => {
+            let id = Uuid::parse_str(group).ok()?;
+            if let Some(dca) = show.dcas.iter().find(|dca| dca.id.0 == id) {
+                Some(GroupRef::Dca(dca.id))
+            } else {
+                let group = show.mute_groups.iter().find(|group| group.id.0 == id)?;
+                Some(GroupRef::Mute(group.id))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The parameter of `group` with address key `key`, from [`GROUP_KEYS`].
+fn group_param(group: GroupRef, key: &str) -> Option<ParamRef> {
+    let (_, dca, mute) = GROUP_KEYS.iter().find(|(other, ..)| *other == key)?;
+    match group {
+        GroupRef::Dca(id) => Some((*dca)?(id)),
+        GroupRef::Mute(id) => Some((*mute)?(id)),
+    }
+}
+
+/// The numbered address of a group parameter: `/lambda/dca/<n>/<key>` or
+/// `/lambda/mutegroup/<n>/<key>`.
+fn group_address(show: &Show, target: ParamRef) -> Option<String> {
+    let (group, kind, index) = match target {
+        ParamRef::DcaFader(id) | ParamRef::DcaMute(id) => (
+            GroupRef::Dca(id),
+            "dca",
+            show.dcas.iter().position(|dca| dca.id == id)?,
+        ),
+        ParamRef::MuteGroup(id) => (
+            GroupRef::Mute(id),
+            "mutegroup",
+            show.mute_groups.iter().position(|group| group.id == id)?,
+        ),
+        _ => return None,
+    };
+    let (key, ..) = GROUP_KEYS
+        .iter()
+        .find(|(key, ..)| group_param(group, key) == Some(target))?;
+    Some(format!("/lambda/{kind}/{}/{key}", index + 1))
 }
 
 /// The base parameter or the solo of `strip` with address key `key`, from
@@ -345,8 +423,8 @@ fn strip_address(show: &Show, strip: StripRef) -> Option<String> {
 }
 
 /// The message that sets `target` to its current value, in the numbered
-/// form for strips and sends. `None` if OSC cannot address it, or the
-/// show does not have it.
+/// form for strips, sends and groups. `None` if OSC cannot address it, or
+/// the show does not have it.
 pub fn feedback(show: &Show, target: ParamRef) -> Option<OscMessage> {
     let addr = match target {
         ParamRef::Channel(id, _) => {
@@ -384,12 +462,14 @@ pub fn feedback(show: &Show, target: ParamRef) -> Option<OscMessage> {
             format!("/lambda/fx/{}/{}", id.0, desc.key)
         }
         ParamRef::FxBypass(id) => format!("/lambda/fx/{}/bypass", id.0),
-        ParamRef::CueLevel => "/lambda/cue/level".to_owned(),
-        ParamRef::Plugin(..)
-        | ParamRef::DcaFader(_)
-        | ParamRef::DcaMute(_)
-        | ParamRef::MuteGroup(_)
-        | ParamRef::Cue(_) => return None,
+        ParamRef::CueLevel | ParamRef::Cue(_) => {
+            let (key, _) = CUE_KEYS.iter().find(|(_, other)| *other == target)?;
+            format!("/lambda/cue/{key}")
+        }
+        ParamRef::DcaFader(_) | ParamRef::DcaMute(_) | ParamRef::MuteGroup(_) => {
+            group_address(show, target)?
+        }
+        ParamRef::Plugin(..) => return None,
     };
     let (current, _) = show.param(&target).ok()?;
     Some(OscMessage {
@@ -416,12 +496,14 @@ fn pointers(show: &Show) -> [OscMessage; 2] {
 }
 
 /// Every message of [`feedback`] for the show: the strips in order, each
-/// with its base parameters, sends, FX and solo; then the cue level and
-/// the scene pointers.
+/// with its base parameters, sends, FX and solo; then the groups (each
+/// DCA's fader and mute, each mute group's switch), the cue values and the
+/// scene pointers.
 pub fn every_value(show: &Show) -> Vec<OscMessage> {
     show.strips()
         .flat_map(|strip| show.strip_params(strip.strip_ref()))
-        .chain([ParamRef::CueLevel])
+        .chain(show.group_params())
+        .chain(CUE_KEYS.map(|(_, target)| target))
         .filter_map(|target| feedback(show, target))
         .chain(pointers(show))
         .collect()
@@ -816,8 +898,8 @@ mod tests {
 
     use lambda_dsp::{FxKind, SampleRate, Width};
     use lambda_model::{
-        Bus, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, FxInstance,
-        InsertCount, Ramp, RecallScope, Scene, ShowId, Strip, Tap, ValueSpec,
+        Bus, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, Dca, FxInstance,
+        InsertCount, MuteGroup, Ramp, RecallScope, Scene, ShowId, Strip, Tap, ValueSpec,
     };
 
     use super::*;
@@ -1143,59 +1225,101 @@ mod tests {
         }
     }
 
-    /// Every base parameter of the model, on each width of strip, has an
-    /// address in both forms that sets it, and its feedback is that
-    /// address with the new value. A parameter that the model adds later
-    /// without a row in `KEYS` fails here.
-    #[test]
-    fn every_strip_parameter_has_both_addresses_and_feedback() {
-        let show = every_width();
-        let mut seen = Vec::new();
+    /// The show of [`every_width`] with a DCA group and a mute group.
+    fn with_groups() -> Show {
+        let mut show = every_width();
+        show.dcas.push(Dca::new(DcaId::generate(), "Drums"));
+        show.mute_groups
+            .push(MuteGroup::new(MuteGroupId::generate(), "Band"));
+        show
+    }
+
+    /// Each base, group and cue parameter of `show`, with its numbered
+    /// address and its ID: none for the cue values.
+    fn addressed(show: &Show) -> Vec<(ParamRef, Option<(String, Uuid)>)> {
+        let mut targets = Vec::new();
         for strip in show.strips().map(Strip::strip_ref) {
             let id = match strip {
                 StripRef::Channel(id) => id.0,
                 StripRef::Bus(id) => id.0,
             };
-            let numbered = strip_address(&show, strip).unwrap();
-            let targets = show
+            let numbered = strip_address(show, strip).unwrap();
+            let base = show
                 .strip_params(strip)
                 .into_iter()
                 .filter(|target| matches!(target, ParamRef::Channel(..) | ParamRef::Bus(..)));
-            for target in targets {
-                seen.push(target);
-                let (current, spec) = show.param(&target).unwrap();
-                let set = ParamSet {
-                    target,
-                    value: other(current, &spec),
-                    ramp: None,
-                };
-                assert_ne!(set.value, current, "{target:?}");
-                let mut changed = show.clone();
-                changed.apply_sets(&[set]).unwrap();
-                let reply = feedback(&changed, target)
-                    .unwrap_or_else(|| panic!("{target:?} has no address"));
-                assert_eq!(
-                    request(&show, &reply),
-                    Some(Request::Set(vec![set])),
-                    "{}",
-                    reply.addr
-                );
-                let by_id = OscMessage {
-                    addr: reply
-                        .addr
-                        .replacen(&numbered, &format!("/lambda/id/{id}"), 1),
-                    args: reply.args.clone(),
-                };
-                assert_eq!(
-                    request(&show, &by_id),
-                    Some(Request::Set(vec![set])),
-                    "{}",
-                    by_id.addr
-                );
-            }
+            targets.extend(base.map(|target| (target, Some((numbered.clone(), id)))));
         }
-        // The strips above hold every variant of the model's enums: the
-        // CBOR codes 0 to 23 list them.
+        for target in show.group_params() {
+            let (numbered, id) = match target {
+                ParamRef::DcaFader(id) | ParamRef::DcaMute(id) => ("/lambda/dca/1", id.0),
+                ParamRef::MuteGroup(id) => ("/lambda/mutegroup/1", id.0),
+                _ => panic!("{target:?} is not a group parameter"),
+            };
+            targets.push((target, Some((numbered.to_owned(), id))));
+        }
+        // The CBOR codes 0 to 23 list every variant of the model's enums.
+        let cue = (0..24_u8)
+            .filter_map(|code| lambda_model::cbor::decode(&[code]).ok())
+            .map(ParamRef::Cue);
+        targets.extend(
+            std::iter::once(ParamRef::CueLevel)
+                .chain(cue)
+                .map(|target| (target, None)),
+        );
+        targets
+    }
+
+    /// Every base parameter of the model, on each width of strip, and every
+    /// group and cue parameter has an address that sets it (strips and
+    /// groups in both forms), and its feedback is that address with the new
+    /// value. A parameter that the model adds later without a row in
+    /// `KEYS`, `GROUP_KEYS` or `CUE_KEYS` fails here.
+    #[test]
+    fn every_parameter_has_its_addresses_and_feedback() {
+        let show = with_groups();
+        let targets = addressed(&show);
+        let mut group_and_cue = Vec::new();
+        for (target, forms) in &targets {
+            let target = *target;
+            let (current, spec) = show.param(&target).unwrap();
+            let set = ParamSet {
+                target,
+                value: other(current, &spec),
+                ramp: None,
+            };
+            assert_ne!(set.value, current, "{target:?}");
+            let mut changed = show.clone();
+            changed.apply_sets(&[set]).unwrap();
+            let reply =
+                feedback(&changed, target).unwrap_or_else(|| panic!("{target:?} has no address"));
+            assert_eq!(
+                request(&show, &reply),
+                Some(Request::Set(vec![set])),
+                "{}",
+                reply.addr
+            );
+            if show.owner(&target).is_none() {
+                group_and_cue.push(reply.addr.clone());
+            }
+            let Some((numbered, id)) = forms else {
+                continue;
+            };
+            let by_id = OscMessage {
+                addr: reply
+                    .addr
+                    .replacen(numbered, &format!("/lambda/id/{id}"), 1),
+                args: reply.args.clone(),
+            };
+            assert_ne!(by_id.addr, reply.addr);
+            assert_eq!(
+                request(&show, &by_id),
+                Some(Request::Set(vec![set])),
+                "{}",
+                by_id.addr
+            );
+        }
+        // The strips above hold every channel and bus parameter.
         let codes = || (0..24_u8).map(|code| [code]);
         let channel: HashSet<ChannelParam> = codes()
             .filter_map(|code| lambda_model::cbor::decode(&code).ok())
@@ -1203,33 +1327,79 @@ mod tests {
         let bus: HashSet<BusParam> = codes()
             .filter_map(|code| lambda_model::cbor::decode(&code).ok())
             .collect();
-        let seen_channel: HashSet<_> = seen
+        let seen_channel: HashSet<_> = targets
             .iter()
-            .filter_map(|target| match target {
+            .filter_map(|(target, _)| match target {
                 ParamRef::Channel(_, param) => Some(*param),
                 _ => None,
             })
             .collect();
-        let seen_bus: HashSet<_> = seen
+        let seen_bus: HashSet<_> = targets
             .iter()
-            .filter_map(|target| match target {
+            .filter_map(|(target, _)| match target {
                 ParamRef::Bus(_, param) => Some(*param),
                 _ => None,
             })
             .collect();
         assert_eq!(seen_channel, channel);
         assert_eq!(seen_bus, bus);
-        // The cue level too.
-        let set = ParamSet {
-            target: ParamRef::CueLevel,
-            value: ParamValue::Number(-12.0),
-            ramp: None,
+        // The contract of docs/osc.md.
+        assert_eq!(
+            group_and_cue,
+            [
+                "/lambda/dca/1/fader",
+                "/lambda/dca/1/mute",
+                "/lambda/mutegroup/1/on",
+                "/lambda/cue/level",
+                "/lambda/cue/dim",
+                "/lambda/cue/dim/level",
+                "/lambda/cue/mono",
+                "/lambda/cue/pfltrim",
+            ]
+        );
+    }
+
+    /// A group address names a group that the show has, by its position or
+    /// its ID, with a key of that kind of group. Feedback follows the
+    /// position: a moved DCA sends from its new number.
+    #[test]
+    fn group_addresses_follow_the_order_and_refuse_what_is_missing() {
+        let mut show = with_groups();
+        let first = show.dcas[0].id;
+        let gone = DcaId::generate();
+        for (addr, arg) in [
+            ("/lambda/dca/0/fader", OscType::Float(0.0)),
+            ("/lambda/dca/2/fader", OscType::Float(0.0)),
+            ("/lambda/mutegroup/2/on", OscType::Int(1)),
+            (&format!("/lambda/id/{gone}/mute"), OscType::Int(1)),
+            ("/lambda/dca/1/on", OscType::Int(1)),
+            ("/lambda/mutegroup/1/fader", OscType::Float(0.0)),
+            ("/lambda/mutegroup/1/mute", OscType::Int(1)),
+            ("/lambda/dca/1/pan", OscType::Float(0.0)),
+            ("/lambda/dca/1/fader", OscType::Float(10.5)),
+            ("/lambda/dca/1/mute", OscType::Float(1.0)),
+            ("/lambda/cue/dim", OscType::Int(2)),
+            ("/lambda/cue/dim/level", OscType::Float(1.0)),
+            ("/lambda/cue/pfltrim", OscType::Float(-25.0)),
+            ("/lambda/cue/mono/extra", OscType::Int(1)),
+        ] {
+            assert!(
+                request(&show, &message(addr, arg)).is_none(),
+                "accepted {addr}"
+            );
+        }
+        let target = ParamRef::DcaFader(first);
+        assert_eq!(feedback(&show, target).unwrap().addr, "/lambda/dca/1/fader");
+        show.dcas.insert(0, Dca::new(DcaId::generate(), "Vocals"));
+        assert_eq!(feedback(&show, target).unwrap().addr, "/lambda/dca/2/fader");
+        let Some(Request::Set(sets)) =
+            request(&show, &message("/lambda/dca/2/fader", OscType::Float(-5.0)))
+        else {
+            panic!("the moved DCA did not resolve")
         };
-        let mut changed = show.clone();
-        changed.apply_sets(&[set]).unwrap();
-        let reply = feedback(&changed, ParamRef::CueLevel).unwrap();
-        assert_eq!(reply, message("/lambda/cue/level", OscType::Float(-12.0)));
-        assert_eq!(request(&show, &reply), Some(Request::Set(vec![set])));
+        assert_eq!(sets[0].target, target);
+        show.dcas.remove(1);
+        assert!(feedback(&show, target).is_none());
     }
 
     /// A parameter that the strip does not have is refused, and sends no
@@ -1270,18 +1440,22 @@ mod tests {
         }
     }
 
-    /// Each scene trigger acts with no argument or a non-zero int32 or
-    /// float32, as a show-control button sends it; 0 is a release.
+    /// Each trigger (the scene steps and clear solo) acts with no argument
+    /// or a non-zero int32 or float32, as a show-control button sends it;
+    /// 0 is a release.
     #[test]
-    fn scene_triggers_send_their_requests() {
+    fn triggers_send_their_requests() {
         let show = show();
-        for (key, step) in [
-            ("go", SceneRequest::Go),
-            ("next", SceneRequest::Next),
-            ("previous", SceneRequest::Previous),
-            ("undo", SceneRequest::Undo),
+        for (addr, expected) in [
+            ("/lambda/scene/go", Request::Scene(SceneRequest::Go)),
+            ("/lambda/scene/next", Request::Scene(SceneRequest::Next)),
+            (
+                "/lambda/scene/previous",
+                Request::Scene(SceneRequest::Previous),
+            ),
+            ("/lambda/scene/undo", Request::Scene(SceneRequest::Undo)),
+            ("/lambda/solo/clear", Request::ClearSolo),
         ] {
-            let addr = format!("/lambda/scene/{key}");
             for args in [
                 vec![],
                 vec![OscType::Int(1)],
@@ -1289,12 +1463,12 @@ mod tests {
                 vec![OscType::Float(1.0)],
             ] {
                 let trigger = OscMessage {
-                    addr: addr.clone(),
+                    addr: addr.to_owned(),
                     args,
                 };
                 assert_eq!(
                     request(&show, &trigger),
-                    Some(Request::Scene(step.clone())),
+                    Some(expected.clone()),
                     "{trigger:?}"
                 );
             }
@@ -1305,13 +1479,19 @@ mod tests {
                 vec![OscType::Int(1), OscType::Int(1)],
             ] {
                 let release = OscMessage {
-                    addr: addr.clone(),
+                    addr: addr.to_owned(),
                     args,
                 };
                 assert!(request(&show, &release).is_none(), "{release:?}");
             }
         }
-        assert!(request(&show, &message("/lambda/scene/go/now", OscType::Int(1))).is_none());
+        for addr in [
+            "/lambda/scene/go/now",
+            "/lambda/solo",
+            "/lambda/solo/clear/all",
+        ] {
+            assert!(request(&show, &message(addr, OscType::Int(1))).is_none());
+        }
     }
 
     /// A subscriber gets the next and the last scene numbers on subscribe,

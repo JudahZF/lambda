@@ -757,11 +757,13 @@ network audio, plug-ins and the session.
 
 A MIDI map row says what the binding does in words: "Ch 1  CC 7 → Kick
 fader", "Ch 1  CC 20 → toggle bypass, Compressor on Vox insert 2", "Ch 1
-Note 36 → set source to B, Vox", "Ch 1  Note 60 → Scene: Go". The new
-binding picks Fader, Pan, Mute, Recall scene, Scene step, Cue level or
-Parameter. Recall scene lists the scenes. Scene step lists Go, Next,
-Previous and Undo: each press steps through the scenes as the Scenes
-screen's buttons do. Parameter lists the strips, then the parameters of
+Note 36 → set source to B, Vox", "Ch 1  Note 60 → Scene: Go", "Ch 1
+Note 70 → Clear solo". The new binding picks Fader, Pan, Mute, Recall
+scene, Scene step, Cue level, Clear solo or Parameter. Recall scene lists
+the scenes. Scene step lists Go, Next, Previous and Undo: each press steps
+through the scenes as the Scenes screen's buttons do. Clear solo has no
+target: each press clears every solo (`MidiAction::ClearSolo`), and it
+shows nothing on the controller. Parameter lists the strips, then the parameters of
 the strip (base, sends, FX, solo), then what the binding does, as the
 parameter's values allow: a continuous number has Range; an FX toggle or
 choice has Step (a knob steps through the values) and "Set to" each value,

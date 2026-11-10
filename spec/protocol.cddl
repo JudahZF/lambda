@@ -889,7 +889,8 @@ soft-key = {
 }
 
 soft-key-action = [0, midi-action]            ; Control: one trigger of the action; not
-                                              ; SetParam (code 0), as a press has no data
+                                              ; SetParam (code 0), as a press has no data,
+                                              ; nor ClearSolo (code 6): use [1]
                 / [1]                         ; ClearSolo
                 / [2, layer-item]             ; Mix: mix mode on the strip or group (surface)
                 / [3, dca-id]                 ; Spill: the DCA's members on the surface
@@ -1038,6 +1039,7 @@ midi-action  = [0, param-ref, f32, f32]       ; SetParam: target, min, max; a wh
              / [3, param-ref]                 ; Toggle: a switch, on each trigger
              / [4, param-ref, param-value]    ; SetTo: target, value, on each trigger
              / [5, scene-step]                ; Scene: a scene step, on each trigger
+             / [6]                            ; ClearSolo: clears every solo, on each trigger
 scene-step   = &( go: 0, next: 1, previous: 2, undo: 3 )
 
 midi-binding = {

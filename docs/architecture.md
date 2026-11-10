@@ -944,11 +944,14 @@ inputs and the outputs. The show's MIDI map turns messages into requests:
 toggle or choice it rounds to the nearest whole number, so a knob steps
 through the choices), `ToggleMute` and `Toggle` flip a switch, `SetTo`
 sets one value (a switch state, a source side, a tap, a solo state or a
-whole number), `RecallScene` recalls a scene, and `Scene` steps through
+whole number), `RecallScene` recalls a scene, `Scene` steps through
 the scenes (`SceneStep`: Go, Next, Previous or Undo, sent as the
-`SceneRequest` of the same name). A note on, a control change at 64 or
-above and any program change trigger a toggle, a fixed value, a recall and
-a scene step (`MidiMessage::triggers`); a release does nothing. The first
+`SceneRequest` of the same name), and `ClearSolo` sends
+`Request::ClearSolo`. The targets include the DCA fader and mute, the mute
+group switch and the cue monitor values. A note on, a control change at 64
+or above and any program change trigger a toggle, a fixed value, a recall,
+a scene step and a clear solo (`MidiMessage::triggers`); a release does
+nothing. The first
 binding of a pattern wins. Go with no next scene and Undo with no recall to
 take back answer `Failed(NothingToRecall)`: the MIDI and OSC workers take
 that as a press that does nothing, not as a rejected request, and log
@@ -965,8 +968,9 @@ thread.
   value scaled back to 0 to 127 (`MidiAction::data`, the inverse of the
   input scaling); a toggle or a fixed value sends 127 (a note on with
   velocity 127) when the parameter has the bound state and 0 (a note off)
-  when not. A recall, a scene step, a program change pattern and a
-  binding that an earlier binding of the same pattern hides send nothing.
+  when not. A recall, a scene step, a clear solo, a program change
+  pattern and a binding that an earlier binding of the same pattern hides
+  send nothing.
 - When an output opens, the show is replaced or the MIDI map changes, the
   worker sends every binding once.
 - An input and an output with the same port name are one controller. After
@@ -999,9 +1003,12 @@ same on every link, local or remote. The desktop UI always subscribes with
 
 **OSC.** The show's `OscSettings` turn the UDP listener on or off and set
 its port. The host restarts the listener when the settings change. Every
-base parameter of a channel and a bus, the cue level, and the scene steps
-(`/lambda/scene/go`, `next`, `previous`, `undo`) have an address. See
-[osc.md](osc.md).
+base parameter of a channel and a bus, the DCA fader and mute, the mute
+group switch, the cue level and monitor values (dim, dim level, mono, PFL
+trim), the scene steps (`/lambda/scene/go`, `next`, `previous`, `undo`) and
+clear solo (`/lambda/solo/clear`) have an address. Strips and groups have a
+numbered form (their position, which changes when the list changes) and a
+UUID form. See [osc.md](osc.md).
 
 **OSC feedback.** A sender asks for feedback with `/lambda/subscribe`. The
 listener then sends every change of an addressable value, as the OSC
