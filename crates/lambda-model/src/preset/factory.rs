@@ -32,6 +32,7 @@ struct Factory {
 // Hall, 2 Plate), 2 pre-delay, 3 decay, 5 mix, 6 size, 7 width, 8 damping.
 // Delay (delay.md) 1 time, 2 feedback, 3 high cut, 4 mix, 5 sync, 6 tempo,
 // 7 division (2 is 1/4, 4 dotted 1/8, 5 1/8), 8 low cut, 9 ping-pong.
+// Limiter (limiter.md) 1 drive, 2 ceiling, 3 release.
 //
 // Codes: the FX kind's wire code in the high byte, a number in the low.
 // Reverbs and delays are for an FX return bus, so their mix is 100 %.
@@ -453,6 +454,18 @@ const FACTORY: &[Factory] = &[
             (8, 200.0),
             (9, 1.0),
         ],
+    },
+    Factory {
+        code: 0x1b01,
+        name: "Main protect",
+        kind: FxKind::Limiter,
+        values: &[(1, 0.0), (2, -1.0), (3, 300.0)],
+    },
+    Factory {
+        code: 0x1b02,
+        name: "In-ear protect",
+        kind: FxKind::Limiter,
+        values: &[(1, 0.0), (2, -6.0), (3, 50.0)],
     },
 ];
 

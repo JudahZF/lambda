@@ -594,7 +594,7 @@ object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
 
 rate          = 48000 / 96000                 ; Hz
 width         = 1 / 2                         ; mono, stereo
-fx-kind       = 1..26                         ; 12: Plugin, a hosted VST3 plug-in;
+fx-kind       = 1..27                         ; 12: Plugin, a hosted VST3 plug-in;
                                               ; new kind needs a new major protocol version
 param-id      = u16                           ; catalogue parameter ID
 insert-count  = 4 / 8

@@ -153,7 +153,7 @@ fn curve_views_draw_every_kind_of_their_families() {
         .into_iter()
         .filter(|kind| families.contains(&kind.family()))
         .collect();
-    assert_eq!(kinds.len(), 15);
+    assert_eq!(kinds.len(), 16);
     for kind in kinds {
         for width in [Width::Mono, Width::Stereo] {
             for end in [None, Some(false), Some(true)] {
@@ -323,6 +323,44 @@ fn a_compressor_threshold_drags_and_the_detector_dot_follows_the_meter() {
             "the detector row"
         );
     }
+}
+
+/// The limiter opens the dynamics view through its family: the drawn
+/// curve is the kernel's transfer law (flat at the ceiling), and the
+/// detector dot sits on it. It is not an FX return effect.
+#[test]
+fn the_limiter_opens_the_dynamics_view_with_its_curve() {
+    let (fake, mut ui) = open(FxKind::Limiter, Some(METERS));
+    let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the transfer graph");
+    let curve = dynamics::drawn_transfer(&ui.ctx, FX, 0).expect("the curve");
+    let transfer = lambda_dsp::Transfer::new(FxKind::Limiter, [], lambda_dsp::SampleRate::Hz48000)
+        .expect("a transfer law");
+    for (index, db) in curve.output.iter().enumerate() {
+        let expected = transfer
+            .output_db(0, dynamics::point_db(index))
+            .expect("one band");
+        assert!(
+            (db - expected).abs() < 1e-4,
+            "point {index}: {db} against {expected}"
+        );
+    }
+    assert!(
+        (curve.at(0.0) + 1.0).abs() < 1e-4,
+        "flat at the -1 dBFS ceiling"
+    );
+    fake.send_meters(MeterFrame {
+        fx: vec![FxMeters {
+            fx: FX,
+            input: vec![-6.0],
+            output: vec![-6.0],
+            values: vec![FxMeter { id: 1, value: -6.0 }],
+        }],
+        ..MeterFrame::default()
+    });
+    let shapes = frame_shapes(&mut ui);
+    let at = graph.point(-6.0, curve.at(-6.0));
+    assert!(has_dot(&shapes, at, dynamics::DOT), "the detector dot");
+    assert!(!lambda_ui::edits::return_effects(|_| true).contains(&FxKind::Limiter));
 }
 
 /// A graphic EQ fader sends its band's gain alone. Flat asks first, then

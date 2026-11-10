@@ -378,7 +378,7 @@ too.
 | --- | --- | --- |
 | EQ | EQ band, HP/LP filter, 4-band EQ, 8-band EQ, console EQ, dynamic EQ | Response with band handles, analyser |
 | Graphic EQ | Graphic EQ | Fader bank under the response, analyser |
-| Dynamics | Compressor, gate, expander, dual-threshold expander, de-esser, character compressor, transient shaper | Transfer curve and meters; the transient shaper has meters only |
+| Dynamics | Compressor, gate, expander, dual-threshold expander, de-esser, character compressor, transient shaper, limiter | Transfer curve and meters; the transient shaper has meters only |
 | Multiband | Multiband compressor | Band map, the selected band's transfer curve |
 | Reverb and delay | Reverb, gated reverb, delay | Grouped controls |
 | Modulation and pitch | Chorus, flanger, phaser, pitch shifter, rotary speaker | Grouped controls |
