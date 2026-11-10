@@ -456,6 +456,38 @@ size), `RackWindow` (too little worker time in the block), `PluginWorkers`
 (more worker processes than the cap) or `PluginCores` (no plug-in core
 set).
 
+### Presets
+
+The engine keeps presets outside every show (architecture section 6). A
+preset is the settings of one FX, or of a strip's processing.
+`spec/protocol.cddl` gives the shapes (`preset`, `preset-request`).
+
+- `Request::Preset(PresetRequest::List { filter, offset })` answers
+  `Response::PresetList` with one page: the offset, the total, and at most
+  512 entries (ID, name, kind, factory flag), no content. The filter is
+  `All`, `Fx`, `Kind(kind)` (the library of one processing block) or
+  `Strip`. Factory presets come first, then user presets by name. Ask again
+  from `offset + entries.len()` until `total`.
+- `PresetRequest::Get(id)` answers `Response::Preset` with the whole
+  preset. That CBOR document is the export.
+- `PresetRequest::Save(preset)` stores a user preset under its ID: new, or
+  in place of the one with that ID. The client makes the ID of a new
+  preset. Saving an exported document is the import. Answer: `Done`.
+- `PresetRequest::Rename { preset, name }` and `PresetRequest::Delete(id)`
+  change a user preset. Answer: `Done`.
+- Failures: `ReadOnly` for a factory preset or a factory ID (also a save
+  with `factory` set), `PresetNotFound`, `BadDocument` for a save that is
+  not valid (a value out of range, a blank name or one over 64 bytes, more
+  than 960 KiB), and `Storage` when the engine has no store.
+
+Applying a preset is not a request. The client gets the preset, then sends
+ordinary edits and parameter sets, as Paste does: for an FX preset,
+`Edit::CreateFx` with `PresetFx::instance` at the strip's width, or sets
+of each value on an FX of the same kind; for a strip preset, the same per
+insert position (`Preset::fits` says if the strip has the positions), then
+sets of the input values and pan on a channel, and the name and colour if
+the operator wants them. The show then holds the values, not the preset.
+
 ### Engines that are not in control
 
 An engine that follows the other engine of its protected group is not in
@@ -463,8 +495,8 @@ control (architecture section 8.8). It answers each request that changes
 the running show with `Response::Failed(Failure::NotInControl)`: a
 transaction, parameter sets, a scene request, a show load, a new show, a
 save as and a library rename, and also `HandOver`. Nothing changes.
-Subscriptions, show lists, saves, uploads, downloads, library deletes and
-host requests work, so a client can watch the engine and set up its host. The host report's
+Subscriptions, show lists, saves, uploads, downloads, library deletes,
+preset requests and host requests work, so a client can watch the engine and set up its host. The host report's
 `redundancy` field tells the state. A client edits the engine in control.
 After a takeover, a client of the old main reconnects to the backup from
 its saved engines; the backup accepts edits once it has the main's last

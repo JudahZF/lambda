@@ -362,7 +362,7 @@ Both apps use the platform data directory for Quanta Systems / Lambda
 (`~/.local/share/lambda` on Linux,
 `~/Library/Application Support/uk.co.Quanta-Systems.Lambda` on macOS).
 `LAMBDA_DATA_DIR` or `--data-dir` overrides it. It holds the settings, the
-running show and the show library, calibration tables, the TLS identity,
+running show, the show library and the user presets, calibration tables, the TLS identity,
 paired client tokens, the desktop's remote engine credentials and the Tunnel
 state. Back it up with care: it contains credentials. Two engines on one
 machine need separate data directories and separate ports.

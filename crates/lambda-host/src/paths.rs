@@ -2,7 +2,7 @@
 //!
 //! | Path | Contents |
 //! | --- | --- |
-//! | `shows/` | The show store: the library and the running show |
+//! | `shows/` | The show store: the library, the running show and the user presets |
 //! | `calibration/` | Stored cost tables, one per rate, block and pool size |
 //! | `tls/` | The engine certificate and key |
 //! | `clients/` | Paired client tokens, hashed |
