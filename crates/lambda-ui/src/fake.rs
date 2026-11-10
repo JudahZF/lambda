@@ -51,12 +51,12 @@ use lambda_model::{
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
     ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EngineHello, EngineId,
-    EngineKind, EngineMessage, Failure, FoundStream, FxSupport, HostChange, HostReport,
-    HostRequest, HostSettings, InputReport, Limit, MAX_PRESET_PAGE, MeterFrame, MeterSupport,
-    PROTOCOL_VERSION, PluginParam, PluginRequest, PresetEntry, PresetPage, PresetRequest, PtpState,
-    Reason, RefClock, Refusal, RefusalReason, Rejected, Request, RequestId, Response, Revision,
-    RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport,
-    StreamState, Subscribe, Subscribed, Transaction,
+    EngineKind, EngineMessage, ExtraDevice, Failure, FoundStream, FxSupport, HostChange,
+    HostReport, HostRequest, HostSettings, InputReport, Limit, MAX_PRESET_PAGE, MeterFrame,
+    MeterSupport, PROTOCOL_VERSION, PluginParam, PluginRequest, PresetEntry, PresetPage,
+    PresetRequest, PtpState, Reason, RefClock, Refusal, RefusalReason, Rejected, Request,
+    RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
+    StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
 };
 use uuid::Uuid;
 
@@ -108,6 +108,8 @@ struct FakeEngine {
     settings: HostSettings,
     host_requests: Vec<HostRequest>,
     port_names: (Vec<String>, Vec<String>),
+    /// The local devices in place of the JACK device, if set.
+    local_backends: Option<Vec<Backend>>,
     meters: Option<MeterSupport>,
     /// The sets that take back the last recall, and the pointers before it.
     undo: Option<(Vec<ParamSet>, ScenePointers)>,
@@ -140,6 +142,7 @@ impl FakeLink {
                 aes67: None,
                 racks: Vec::new(),
                 redundancy: None,
+                devices: None,
             },
             fx: FxKind::ALL.to_vec(),
             local: false,
@@ -162,9 +165,11 @@ impl FakeLink {
                 budget: None,
                 midi_outputs: Vec::new(),
                 midi_outputs_available: Some(vec!["X-Touch".to_owned(), "Lamps".to_owned()]),
+                devices: Vec::new(),
             },
             host_requests: Vec::new(),
             port_names: (Vec::new(), Vec::new()),
+            local_backends: None,
             meters: None,
             undo: None,
         })))
@@ -178,6 +183,19 @@ impl FakeLink {
     /// The host settings of the fake.
     pub fn host_settings(&self) -> HostSettings {
         self.0.borrow().settings.clone()
+    }
+
+    /// Replaces the host settings, as a change on the engine's machine
+    /// does. A screen sees them at its next read.
+    pub fn set_host_settings(&self, settings: HostSettings) {
+        self.0.borrow_mut().settings = settings;
+    }
+
+    /// Lists `backends` as the local devices in place of the JACK device,
+    /// from the next hello. A `Devices` change takes its new devices from
+    /// them.
+    pub fn set_local_backends(&self, backends: Vec<Backend>) {
+        self.0.borrow_mut().local_backends = Some(backends);
     }
 
     /// Names the input and output channels of the local device, from the
@@ -500,6 +518,12 @@ impl FakeEngine {
     fn capabilities_message(&self) -> EngineMessage {
         let mut capabilities = FakeLink::capabilities(&self.show, &self.fx, self.aes67);
         capabilities.meters = self.meters;
+        if let Some(local) = &self.local_backends {
+            capabilities
+                .backends
+                .retain(|backend| matches!(backend.kind, BackendKind::Tunnel | BackendKind::Aes67));
+            capabilities.backends.splice(0..0, local.iter().cloned());
+        }
         if let Some(local) = capabilities
             .backends
             .iter_mut()
@@ -521,7 +545,8 @@ impl FakeEngine {
             HostRequest::Change(changes) => {
                 let mut settings = self.settings.clone();
                 for change in &changes {
-                    if let Err(reason) = fake_change(&mut settings, change) {
+                    let local = self.local_backends.as_deref().unwrap_or_default();
+                    if let Err(reason) = fake_change(&mut settings, change, local) {
                         return Response::HostRefused(reason.to_owned());
                     }
                 }
@@ -1066,8 +1091,13 @@ impl FakeEngine {
     }
 }
 
-/// Applies one settings change as the fake host checks it.
-fn fake_change(settings: &mut HostSettings, change: &HostChange) -> Result<(), &'static str> {
+/// Applies one settings change as the fake host checks it. A new extra
+/// device takes its name and counts from the `local` backends.
+fn fake_change(
+    settings: &mut HostSettings,
+    change: &HostChange,
+    local: &[Backend],
+) -> Result<(), &'static str> {
     let ipv4 = |text: &str| {
         text.split('/')
             .next()
@@ -1102,6 +1132,27 @@ fn fake_change(settings: &mut HostSettings, change: &HostChange) -> Result<(), &
                 return Err("the engine name must be 1 to 128 bytes");
             }
             settings.name.clone_from(name);
+        }
+        HostChange::Devices(uids) => {
+            let mut devices = Vec::new();
+            for uid in uids {
+                if let Some(device) = settings.devices.iter().find(|device| device.uid == *uid) {
+                    devices.push(device.clone());
+                    continue;
+                }
+                let backend = local
+                    .iter()
+                    .find(|backend| backend.name == *uid)
+                    .ok_or("no audio device has this UID")?;
+                devices.push(ExtraDevice {
+                    uid: uid.clone(),
+                    name: uid.clone(),
+                    inputs: backend.inputs,
+                    outputs: backend.outputs,
+                    present: true,
+                });
+            }
+            settings.devices = devices;
         }
     }
     Ok(())

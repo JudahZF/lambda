@@ -9,10 +9,10 @@ use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, Channel, ChannelId, ClockSource, Edit, InputPatch,
     IoChannel, SampleRate, Show, ShowId, SourceSide, Width,
 };
-use lambda_protocol::{HostChange, HostRequest};
+use lambda_protocol::{Backend, BackendKind, ExtraDevice, HostChange, HostRequest};
 use lambda_ui::fake::LOCAL_DEVICE;
 use lambda_ui::{FakeLink, Screen};
-use support::harness::{Harness, contains, find};
+use support::harness::{Harness, Painted, contains, find};
 use uuid::Uuid;
 
 const KICK: ChannelId = ChannelId(Uuid::from_u128(0x11));
@@ -162,4 +162,156 @@ fn all_channels_switch_to_one_source() {
             .iter()
             .all(|channel| channel.source == SourceSide::A)
     );
+}
+
+/// A Core Audio device of the fake, with `names` for its channels.
+fn core_audio(uid: &str, inputs: u16, outputs: u16, names: [Vec<String>; 2]) -> Backend {
+    let [input_names, output_names] = names;
+    Backend {
+        kind: BackendKind::CoreAudio,
+        name: uid.to_owned(),
+        inputs,
+        outputs,
+        input_names,
+        output_names,
+    }
+}
+
+/// The local show on the Core Audio device "interface".
+fn core_audio_show() -> Show {
+    let mut show = local_show();
+    show.clock = ClockSource::Local("interface".to_owned());
+    show
+}
+
+/// The centre of the switch `word` on the line of a painted `row`.
+fn switch(painted: &[Painted], row: &str, word: &str) -> Pos2 {
+    painted
+        .iter()
+        .filter(|line| line.text == row)
+        .find_map(|name| {
+            painted.iter().find(|line| {
+                line.text == word && (line.rect.center().y - name.rect.center().y).abs() < 4.0
+            })
+        })
+        .map_or_else(
+            || panic!("no {word:?} switch for {row:?}"),
+            |line| line.rect.center(),
+        )
+}
+
+/// On a Core Audio clock, Setup lists the other Core Audio devices and a
+/// stored device that is gone. A device that is turned on comes after the
+/// stored ones, and Apply asks again because a new session starts.
+#[test]
+fn more_devices_append_in_order_and_ask_first() {
+    let fake = FakeLink::new(core_audio_show());
+    let none = || [Vec::new(), Vec::new()];
+    fake.set_local_backends(vec![
+        core_audio("interface", 2, 2, none()),
+        core_audio("mic", 1, 0, none()),
+        core_audio("loopback", 2, 2, none()),
+    ]);
+    let mut settings = fake.host_settings();
+    settings.devices = vec![ExtraDevice {
+        uid: "usb".to_owned(),
+        name: "USB mixer".to_owned(),
+        inputs: 4,
+        outputs: 4,
+        present: false,
+    }];
+    fake.set_host_settings(settings);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.open(Screen::Setup);
+    let painted = ui.frames(2);
+    for words in [
+        "More devices",
+        "USB mixer",
+        "4 in, 4 out",
+        "1 in, 0 out",
+        "Not connected",
+    ] {
+        assert!(contains(&painted, words), "Setup lacks {words:?}");
+    }
+    assert!(
+        painted
+            .iter()
+            .filter(|line| line.text == "interface")
+            .count()
+            == 1,
+        "the clock device is not an extra device"
+    );
+
+    ui.click(switch(&painted, "loopback", "Off"));
+    let painted = ui.frames(2);
+    let below = find(&painted, "More devices");
+    let apply = painted
+        .iter()
+        .filter(|line| line.text == "Apply" && line.rect.top() > below.top())
+        .min_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
+        .expect("the Apply of the devices")
+        .rect
+        .center();
+    ui.click(apply);
+    let painted = ui.frames(2);
+    assert_eq!(fake.host_settings().devices.len(), 1, "one click asks");
+    assert!(contains(&painted, "A new device list starts a new session"));
+    ui.click_text("Confirm apply");
+    assert_eq!(
+        fake.host_requests().last(),
+        Some(&HostRequest::Change(vec![HostChange::Devices(vec![
+            "usb".to_owned(),
+            "loopback".to_owned()
+        ])]))
+    );
+    let uids: Vec<String> = fake
+        .host_settings()
+        .devices
+        .into_iter()
+        .map(|device| device.uid)
+        .collect();
+    assert_eq!(uids, ["usb", "loopback"]);
+}
+
+/// With extra devices, the backend of the clock device has every channel
+/// of the layout and a name for each, so the Patch screen offers the
+/// channels of the extra devices by name.
+#[test]
+fn the_patch_screen_offers_the_channels_of_extra_devices() {
+    let fake = FakeLink::new(core_audio_show());
+    let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    fake.set_local_backends(vec![core_audio(
+        "interface",
+        5,
+        2,
+        [
+            names(&[
+                "Interface 1",
+                "Interface 2",
+                "Mic 1",
+                "Loopback 1",
+                "Loopback 2",
+            ]),
+            names(&["Interface 1", "Interface 2"]),
+        ],
+    )]);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    let painted = ui.open(Screen::Patch);
+    assert!(contains(&painted, "In 1 · Interface 1"));
+
+    let painted = ui.click_text("Matrix");
+    let column = find(&painted, "5").center().x;
+    let row = find(&painted, "Kick").center().y;
+    ui.click(Pos2::new(column, row));
+    ui.frames(2);
+    assert!(
+        fake.show().patch.inputs.iter().any(|patch| {
+            (patch.channel, patch.side, patch.input) == (KICK, SourceSide::A, IoChannel(4))
+        }),
+        "the matrix offers input 5, the last of the layout"
+    );
+    let painted = ui.click_text("List");
+    assert!(contains(&painted, "In 5 · Loopback 2"));
 }

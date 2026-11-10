@@ -1,5 +1,6 @@
 //! The host settings on the Setup screen: the engine name, workers and
-//! budget; the rate, block size and channels of the audio I/O; the MIDI
+//! budget; the extra Core Audio devices, the rate, block size and channels
+//! of the audio I/O; the MIDI
 //! inputs and outputs; the network audio interfaces; a new plug-in scan;
 //! and a new session.
 //!
@@ -16,7 +17,8 @@ use std::num::NonZeroU16;
 use egui::Ui;
 use lambda_model::{ClockSource, Edit, SampleRate, Show};
 use lambda_protocol::{
-    BackendKind, Capabilities, HostChange, HostEffect, HostRequest, HostSettings, Request,
+    BackendKind, Capabilities, ExtraDevice, HostChange, HostEffect, HostRequest, HostSettings,
+    Request,
 };
 
 use super::{COLUMN, LABEL, status};
@@ -48,6 +50,8 @@ pub struct HostView {
     pub budget: Option<u8>,
     /// The block size draft, in frames.
     pub block: Option<u16>,
+    /// The draft of the extra devices, by UID, in the order of use.
+    pub devices: Option<Vec<String>>,
     /// The drafts of Tunnel paths A and B.
     pub tunnel: [Option<String>; 2],
     /// The AES67 interface draft.
@@ -71,6 +75,8 @@ pub enum Group {
     Engine,
     /// The block size.
     Audio,
+    /// The extra devices.
+    Devices,
     /// The MIDI inputs.
     Midi,
     /// The MIDI outputs.
@@ -265,6 +271,124 @@ pub(super) fn audio(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     rate(ui, cx, show);
     block(ui, cx, show);
     channels(ui, cx, show);
+}
+
+/// The extra Core Audio devices that the clock device runs with: a switch
+/// for each other Core Audio device and each stored device that is gone,
+/// with Apply. A device that the operator turns on comes after the others
+/// in the channel layout. Only for a show on a Core Audio device.
+pub(super) fn devices(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    let caps = cx.mirror.capabilities();
+    let ClockSource::Local(clock) = &show.clock else {
+        return;
+    };
+    if active_backend(show, caps).map(|backend| backend.kind) != Some(BackendKind::CoreAudio) {
+        return;
+    }
+    let Some(settings) = cx.mirror.host_settings().cloned() else {
+        return;
+    };
+    let stored: Vec<String> = settings
+        .devices
+        .iter()
+        .map(|device| device.uid.clone())
+        .collect();
+    // The stored devices first, in their order, then the others.
+    let rows: Vec<ExtraDevice> = settings
+        .devices
+        .iter()
+        .filter(|device| device.uid != *clock)
+        .cloned()
+        .chain(
+            caps.iter()
+                .flat_map(|caps| &caps.backends)
+                .filter(|backend| backend.kind == BackendKind::CoreAudio)
+                .filter(|backend| backend.name != *clock && !stored.contains(&backend.name))
+                .map(|backend| ExtraDevice {
+                    uid: backend.name.clone(),
+                    name: backend.name.clone(),
+                    inputs: backend.inputs,
+                    outputs: backend.outputs,
+                    present: true,
+                }),
+        )
+        .collect();
+    ui.add_space(space::S8);
+    text(ui, "More devices", Role::Body, Token::Dim);
+    ui.add_space(space::S4);
+    if rows.is_empty() {
+        text(
+            ui,
+            "No other Core Audio device found.",
+            Role::Body,
+            Token::Dim,
+        );
+    }
+    let view = &mut cx.view.setup.host;
+    let mut draft = view.devices.clone().unwrap_or_else(|| stored.clone());
+    device_switches(ui, cx.online, &rows, &mut draft);
+    view.devices = (draft != stored).then_some(draft);
+    if let Some(reason) = cx
+        .mirror
+        .host()
+        .and_then(|(report, _)| report.devices.clone())
+    {
+        note(ui, &format!("{reason}."), Token::Warn);
+    }
+    let changes: Vec<HostChange> = view
+        .devices
+        .clone()
+        .map(HostChange::Devices)
+        .into_iter()
+        .collect();
+    ui.horizontal(|ui| {
+        if apply(ui, cx, show, Group::Devices, &changes) {
+            cx.view.setup.host.devices = None;
+        }
+    });
+    armed_note(ui, cx, Armed::Apply(Group::Devices), "A new device list");
+    note(
+        ui,
+        "Their channels follow the clock device's, in this order. Core Audio keeps them in time with the clock device.",
+        Token::Dim,
+    );
+    outcome(ui, cx, Group::Devices);
+}
+
+/// A switch for each device of `rows`: on adds it to the end of `draft`,
+/// off takes it out.
+fn device_switches(ui: &mut Ui, online: bool, rows: &[ExtraDevice], draft: &mut Vec<String>) {
+    for row in rows {
+        let on = draft.contains(&row.uid);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
+            let label = if on { "On" } else { "Off" };
+            if toggle(ui, label, online, on, Token::Text, Some(40.0)).clicked() {
+                if on {
+                    draft.retain(|uid| *uid != row.uid);
+                } else {
+                    draft.push(row.uid.clone());
+                }
+            }
+            cell(
+                ui,
+                &row.name,
+                COLUMN - 48.0 - FIELD * 2.0,
+                Role::Body,
+                Token::Text,
+            );
+            let counts = format!("{} in, {} out", row.inputs, row.outputs);
+            cell(ui, &counts, FIELD * 2.0, Role::Body, Token::Dim);
+        });
+        if !row.present {
+            note(
+                ui,
+                "Not connected: its channels are silent. Connect it, then restart the engine.",
+                Token::Warn,
+            );
+        }
+        ui.add_space(space::S4);
+    }
 }
 
 /// The show rate, with a second click to change it.
