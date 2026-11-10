@@ -194,6 +194,10 @@ pub enum Failure {
     /// The engine could not send the request to the Tunnel master.
     #[n(8)]
     NoMaster,
+    /// Go has no next scene, or Undo has no recall to take back. Nothing
+    /// changed.
+    #[n(11)]
+    NothingToRecall,
 }
 
 /// The engine's response to a request. CDDL `response`.

@@ -40,7 +40,8 @@ use std::rc::Rc;
 use lambda_model::{
     AES67_CHANNELS, BusProfile, Change, ClockSource, DirectTap, Edit, FxKind, InsertCount,
     MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiPattern, ModelError, ObjectRef, PacketTime,
-    PluginParamId, PluginPlatform, PluginRef, PtpDomain, Scene, Show, ShowId,
+    ParamSet, PluginParamId, PluginPlatform, PluginRef, PtpDomain, Scene, SceneId, ScenePointers,
+    Show, ShowId,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
@@ -99,6 +100,8 @@ struct FakeEngine {
     settings: HostSettings,
     host_requests: Vec<HostRequest>,
     port_names: (Vec<String>, Vec<String>),
+    /// The sets that take back the last recall, and the pointers before it.
+    undo: Option<(Vec<ParamSet>, ScenePointers)>,
 }
 
 impl FakeLink {
@@ -149,6 +152,7 @@ impl FakeLink {
             },
             host_requests: Vec::new(),
             port_names: (Vec::new(), Vec::new()),
+            undo: None,
         })))
     }
 
@@ -669,6 +673,25 @@ impl FakeEngine {
             } => Ok(Edit::PutScene(Scene::capture(
                 &self.show, id, number, name, ramp, scope,
             ))),
+            SceneRequest::Go => {
+                return match self.show.pointers.next {
+                    Some(id) => self.recall(id),
+                    None => Response::Failed(Failure::NothingToRecall),
+                };
+            }
+            SceneRequest::Undo => return self.undo(),
+            SceneRequest::Next => Ok(Edit::SetScenePointers(ScenePointers {
+                next: self.show.scene_after(self.show.pointers.next),
+                ..self.show.pointers
+            })),
+            SceneRequest::Previous => Ok(Edit::SetScenePointers(ScenePointers {
+                next: (self.show.scene_before(self.show.pointers.next)).or(self.show.pointers.next),
+                ..self.show.pointers
+            })),
+            SceneRequest::SetNext(next) => Ok(Edit::SetScenePointers(ScenePointers {
+                next,
+                ..self.show.pointers
+            })),
             SceneRequest::Update(id) => self.show.scene(id).map(|scene| {
                 Edit::PutScene(Scene {
                     values: self.show.capture(&scene.scope),
@@ -747,8 +770,11 @@ impl FakeEngine {
                 let Some(stored) = self.library.iter().find(|stored| stored.id == *id) else {
                     return Response::Failed(Failure::ShowNotFound);
                 };
-                self.show = stored.clone();
-                self.commit(Change::Show(Box::new(stored.clone())));
+                let mut show = stored.clone();
+                show.pointers.undo = false;
+                self.show = show;
+                self.undo = None;
+                self.commit(Change::Show(Box::new(self.show.clone())));
                 Response::Committed(self.revision)
             }
             ShowRequest::New { name, starter } => {
@@ -765,6 +791,7 @@ impl FakeEngine {
                     return self.invalid(error);
                 }
                 self.show = show;
+                self.undo = None;
                 self.commit(Change::Show(Box::new(self.show.clone())));
                 Response::Committed(self.revision)
             }
@@ -805,23 +832,71 @@ impl FakeEngine {
         }
     }
 
-    /// Applies the recall plan of a scene at once.
-    fn recall(&mut self, id: lambda_model::SceneId) -> Response {
+    /// Applies the recall plan of a scene at once, then sets the pointers
+    /// and keeps the undo record, as the engine does.
+    fn recall(&mut self, id: SceneId) -> Response {
         let plan = match self.show.scene(id) {
             Ok(scene) => self.show.plan_recall(scene),
             Err(error) => return self.invalid(error),
         };
         let sets: Vec<_> = plan.start.into_iter().chain(plan.end).collect();
-        if sets.is_empty() {
-            return Response::Committed(self.revision);
+        let back = sets
+            .iter()
+            .filter_map(|set| {
+                let (value, _) = self.show.param(&set.target).ok()?;
+                Some(ParamSet {
+                    value,
+                    ramp: None,
+                    ..*set
+                })
+            })
+            .collect();
+        let before = self.show.pointers;
+        if let Err(error) = self.apply_sets(sets) {
+            return self.invalid(error);
         }
-        match self.show.apply_sets(&sets) {
-            Ok(()) => {
-                self.commit(Change::Sets(sets));
-                Response::Committed(self.revision)
-            }
-            Err(error) => self.invalid(error),
+        self.undo = Some((
+            back,
+            ScenePointers {
+                undo: false,
+                ..before
+            },
+        ));
+        self.set_pointers(ScenePointers {
+            last: Some(id),
+            next: self.show.scene_after(Some(id)),
+            undo: true,
+        })
+    }
+
+    /// Takes back the last recall at once.
+    fn undo(&mut self) -> Response {
+        let Some((sets, pointers)) = self.undo.take() else {
+            return Response::Failed(Failure::NothingToRecall);
+        };
+        if let Err(error) = self.apply_sets(sets) {
+            return self.invalid(error);
         }
+        self.set_pointers(pointers)
+    }
+
+    /// Applies and commits `sets`, if there are any.
+    fn apply_sets(&mut self, sets: Vec<ParamSet>) -> Result<(), ModelError> {
+        if !sets.is_empty() {
+            self.show.apply_sets(&sets)?;
+            self.commit(Change::Sets(sets));
+        }
+        Ok(())
+    }
+
+    /// Commits `pointers` as one edit, if they differ from the show's.
+    fn set_pointers(&mut self, pointers: ScenePointers) -> Response {
+        if pointers != self.show.pointers {
+            let edit = Edit::SetScenePointers(pointers);
+            self.show.pointers = pointers;
+            self.commit(Change::Edits(vec![edit]));
+        }
+        Response::Committed(self.revision)
     }
 
     fn invalid(&self, error: ModelError) -> Response {

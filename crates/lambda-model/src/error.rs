@@ -333,4 +333,9 @@ pub enum ModelError {
     #[error("the show has {0} layers")]
     #[n(38)]
     TooManyLayers(#[n(0)] u32),
+    /// An edit removes a locked scene, or changes its scope or its stored
+    /// values.
+    #[error("{0:?} is locked")]
+    #[n(45)]
+    SceneLocked(#[n(0)] SceneId),
 }

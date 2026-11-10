@@ -8,11 +8,15 @@
 //! Recall timing: continuous values ramp over the scene's ramp time. A mute
 //! that turns on changes at the start of the recall. Every other discrete
 //! value changes at the end.
+//!
+//! The show's scene pointers name the last recalled scene and the next
+//! scene, in number order. A locked scene keeps its scope and values.
 
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
 
+use crate::error::ModelError;
 use crate::id::{SceneId, StripRef};
 use crate::param::{BusParam, ChannelParam, ParamGroup, ParamRef, ParamSet, ParamValue, Ramp};
 use crate::show::Show;
@@ -164,6 +168,45 @@ pub struct Scene {
     /// parameter occurs at most once.
     #[n(5)]
     pub values: Vec<Setting>,
+    /// Key 6: the operator's notes, free text. Left out of the document
+    /// while empty.
+    #[cbor(n(6), default, skip_if = "String::is_empty")]
+    pub notes: String,
+    /// Key 7: true if the scene is locked. A locked scene keeps its scope
+    /// and its stored values, and cannot be removed. Its name, number,
+    /// ramp, notes and the lock itself can change, and it recalls as
+    /// usual. Left out of the document while false.
+    #[cbor(n(7), default, skip_if = "std::ops::Not::not")]
+    pub locked: bool,
+}
+
+/// The scene pointers of a show. CDDL `scene-pointers`.
+///
+/// Scenes are in the order of their numbers. Go recalls `next`, sets
+/// `last` to it and moves `next` to the scene after it. The engine sets
+/// the pointers; a client changes them with scene requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct ScenePointers {
+    /// Key 0: the scene that was recalled last.
+    #[n(0)]
+    pub last: Option<SceneId>,
+    /// Key 1: the scene that Go recalls.
+    #[n(1)]
+    pub next: Option<SceneId>,
+    /// Key 2: true while the engine can take back the last recall
+    /// (`SceneRequest::Undo`). The engine keeps the undo record in memory
+    /// only, so it clears this flag in a show that it loads or starts with.
+    #[cbor(n(2), default, skip_if = "std::ops::Not::not")]
+    pub undo: bool,
+}
+
+impl ScenePointers {
+    /// True for the default: no pointers and no undo. A show writes no
+    /// pointers section then.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// The parameter sets of one recall. The engine applies `start` at once
@@ -274,6 +317,44 @@ impl Scene {
             ramp,
             values: show.capture(&scope),
             scope,
+            notes: String::new(),
+            locked: false,
         }
+    }
+}
+
+impl Show {
+    /// Checks that `scene`, in place of the scene with its ID, keeps a
+    /// locked scene's scope and stored values.
+    pub(crate) fn check_put_scene(&self, scene: &Scene) -> Result<(), ModelError> {
+        match self.scene(scene.id) {
+            Ok(old) if old.locked && (old.scope != scene.scope || old.values != scene.values) => {
+                Err(ModelError::SceneLocked(scene.id))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The scene after `scene` in number order, or the first scene for
+    /// `None` or a scene that does not exist. `None` after the last scene.
+    pub fn scene_after(&self, scene: Option<SceneId>) -> Option<SceneId> {
+        let number = scene.and_then(|id| self.scene(id).ok()).map(|s| s.number);
+        self.scenes
+            .iter()
+            .filter(|s| number.is_none_or(|number| s.number > number))
+            .min_by_key(|s| s.number)
+            .map(|s| s.id)
+    }
+
+    /// The scene before `scene` in number order, or the last scene for
+    /// `None` or a scene that does not exist. `None` before the first
+    /// scene.
+    pub fn scene_before(&self, scene: Option<SceneId>) -> Option<SceneId> {
+        let number = scene.and_then(|id| self.scene(id).ok()).map(|s| s.number);
+        self.scenes
+            .iter()
+            .filter(|s| number.is_none_or(|number| s.number < number))
+            .max_by_key(|s| s.number)
+            .map(|s| s.id)
     }
 }

@@ -219,7 +219,8 @@ pub enum SceneRequest {
     /// Captures the running show into an existing scene, with its scope.
     #[n(1)]
     Update(#[n(0)] SceneId),
-    /// Recalls a scene. The engine runs the ramps.
+    /// Recalls a scene. The engine runs the ramps, makes it the last
+    /// scene and makes the scene after it the next scene.
     #[n(2)]
     Recall(#[n(0)] SceneId),
     /// Sets the scope of a scene. Its stored values do not change.
@@ -235,6 +236,29 @@ pub enum SceneRequest {
     /// Sets the show's recall safes.
     #[n(4)]
     Safes(#[n(0)] RecallScope),
+    /// Recalls the next scene (`ScenePointers::next`) as `Recall` does.
+    /// `Failed(NothingToRecall)` with no next scene; nothing changes then.
+    #[n(5)]
+    Go,
+    /// Moves the next scene one scene up in number order, with no recall.
+    /// From none it goes to the first scene; past the last, to none.
+    #[n(6)]
+    Next,
+    /// Moves the next scene one scene down in number order, with no
+    /// recall. From none it goes to the last scene; it stays on the first.
+    #[n(7)]
+    Previous,
+    /// Makes a scene the next scene, or clears the next scene.
+    #[n(8)]
+    SetNext(#[n(0)] Option<SceneId>),
+    /// Takes back the last recall (by `Recall` or `Go`, from any client,
+    /// MIDI or OSC): the values that it changed go back to their values
+    /// just before it, over the scene's ramp time, and the pointers go
+    /// back. Values that changed after the recall go back too. One level:
+    /// a second Undo fails. `Failed(NothingToRecall)` when there is no
+    /// recall to take back (`ScenePointers::undo` is false).
+    #[n(9)]
+    Undo,
 }
 
 /// A client request. CDDL `request`.

@@ -60,7 +60,9 @@ pub use param::{
     SendParam, ValueSpec, range,
 };
 pub use patch::{DirectTap, InputPatch, IoChannel, OutputPatch, OutputSource, Patch};
-pub use scene::{GroupSet, RecallPlan, RecallScope, Scene, ScopeRule, Setting, StripSet};
+pub use scene::{
+    GroupSet, RecallPlan, RecallScope, Scene, ScenePointers, ScopeRule, Setting, StripSet,
+};
 pub use show::{ClockSource, CueBus, CueSource, FORMAT_VERSION, Format, Show};
 pub use starter::{STANDARD_TEMPLATE, Starter, standard_template};
 pub use strip::{

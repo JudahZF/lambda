@@ -348,6 +348,10 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
         ModelError::TooManyLayers(count) => {
             format!("the show has {count} layers, at most {MAX_LAYERS}")
         }
+        ModelError::SceneLocked(id) => format!(
+            "{} is locked. Unlock it to update it, change its scope or remove it",
+            scene(*id)
+        ),
     };
     capitalized(text)
 }
@@ -447,6 +451,7 @@ impl NoticeText {
                     Failure::NotProtected => "This engine has no redundancy role.",
                     Failure::NotSwitched => "The Tunnel master has not switched the group.",
                     Failure::NoMaster => "The engine could not reach the Tunnel master.",
+                    Failure::NothingToRecall => "There is no next scene, or no recall to undo.",
                 }
                 .to_owned(),
             ),

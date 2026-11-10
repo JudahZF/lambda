@@ -12,7 +12,7 @@ use crate::fx::FxInstance;
 use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StripRef};
 use crate::layer::Layers;
 use crate::patch::Patch;
-use crate::scene::{RecallScope, Scene};
+use crate::scene::{RecallScope, Scene, ScenePointers};
 use crate::strip::{Bus, Channel, Strip};
 use crate::template::ChannelTemplate;
 
@@ -164,6 +164,10 @@ pub struct Show {
     /// while it holds only defaults, so older shows load unchanged.
     #[cbor(n(16), skip_if = "Layers::is_default")]
     pub layers: Layers,
+    /// Key 19: the scene pointers. Absent in the document while it holds
+    /// only defaults, so older shows load unchanged.
+    #[cbor(n(19), default, skip_if = "ScenePointers::is_default")]
+    pub pointers: ScenePointers,
 }
 
 impl Show {
@@ -187,6 +191,7 @@ impl Show {
             osc: OscSettings::default(),
             aes67: Aes67::default(),
             layers: Layers::default(),
+            pointers: ScenePointers::default(),
         }
     }
 

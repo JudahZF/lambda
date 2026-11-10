@@ -228,6 +228,11 @@ scene-request = [0, scene-id, u16, tstr, ramp, recall-scope]   ; Store
               / [2, scene-id]                                  ; Recall
               / [3, scene-id, recall-scope]                    ; Scope
               / [4, recall-scope]                              ; Safes
+              / [5]                                            ; Go: recall the next scene
+              / [6]                                            ; Next: next scene one up
+              / [7]                                            ; Previous: next scene one down
+              / [8, ? scene-id]                                ; SetNext; absent: clear it
+              / [9]                                            ; Undo: take back the last recall
 
 ; ---------------------------------------------------------------- responses
 
@@ -300,9 +305,11 @@ plugin-param = {
 ; not-in-control: the engine follows; it refuses requests that change the
 ; show, and HandOver. not-protected: no redundancy role. not-switched: the
 ; master has not switched the group to the engine that claims. no-master:
-; the request could not be sent to the Tunnel master.
+; the request could not be sent to the Tunnel master. nothing-to-recall: Go
+; with no next scene, or Undo with no recall to take back.
 failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4,
-             not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8 )
+             not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8,
+             nothing-to-recall: 11 )
 
 ; ---------------------------------------------------------------- pushed
 
@@ -585,6 +592,7 @@ show = {
   14 => osc,
   ? 15 => aes67,                              ; absent: no AES67 streams, default delay
   ? 16 => layers,                             ; absent: no layers, size 12
+  ? 19 => scene-pointers,                     ; absent: no pointers, no undo
 }
 
 clock-source = [0, tstr]                      ; Local: device name
@@ -797,6 +805,16 @@ scene = {
   3 => ramp,
   4 => recall-scope,
   5 => [* setting],                           ; each target occurs at most once
+  ? 6 => tstr,                                ; notes; absent: none
+  ? 7 => bool,                                ; locked; absent: false
+}
+
+; Scenes are in number order. Go recalls next, sets last to it and moves
+; next to the scene after it.
+scene-pointers = {
+  ? 0 => scene-id,                            ; last: the scene recalled last
+  ? 1 => scene-id,                            ; next: the scene that Go recalls
+  ? 2 => bool,                                ; undo: the engine can take back the last recall; absent: false
 }
 
 ; ---------------------------------------------------------------- control
@@ -867,6 +885,7 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [37, layer-id, u32]                    ; MoveLayer: layer, to
      / [38, layer-size]                       ; SetLayerSize
      / [39, strip-ref, width]                 ; SetWidth: the strip keeps its ID
+     / [45, scene-pointers]                   ; SetScenePointers
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -913,3 +932,4 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [36, template-id, u8]                   ; TemplatePlugin: position
             / [37, layer-id, u32]                     ; LayerColumns: columns
             / [38, u32]                               ; TooManyLayers: count
+            / [45, scene-id]                          ; SceneLocked

@@ -6,17 +6,18 @@ use std::time::{Duration, Instant};
 
 use lambda_model::{
     Change, ClockSource, DirectTap, Edit, FxId, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, ModelError,
-    ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, Ramp, RecallPlan, Scene,
-    Show, ShowId, Starter, StripRef,
+    ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, Ramp, Show, ShowId,
+    Starter, StripRef,
 };
 use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, ClientHello, Delta,
     DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxSupport, Limit,
     MeterFrame, MeterSupport, PROTOCOL_VERSION, PluginRequest, RackReport, Reason, Refusal,
-    RefusalReason, Rejected, Request, Response, Revision, RunId, SPECTRUM_BANDS, SceneRequest,
-    ShowRequest, Spectrum, SpectrumTap, StateMode, Subscribe, Subscribed, TapLimit, Telemetry,
+    RefusalReason, Rejected, Request, Response, Revision, RunId, SPECTRUM_BANDS, ShowRequest,
+    Spectrum, SpectrumTap, StateMode, Subscribe, Subscribed, TapLimit, Telemetry,
 };
 
+use self::scenes::UndoRecord;
 use super::history::History;
 use super::ramp::Ramps;
 use super::spectrum::Analyser;
@@ -87,6 +88,8 @@ pub struct EngineControl {
     ramps: Ramps,
     waiting: Vec<ParamRecord>,
     recall_ends: Vec<(Instant, Vec<ParamSet>)>,
+    /// What the last recall changed, for Undo. In memory only.
+    undo: Option<UndoRecord>,
     store: Option<ShowStore>,
     autosave: Option<Autosave>,
     storage_failures: u64,
@@ -113,7 +116,7 @@ impl EngineControl {
     /// Makes the control side with the first plan already installed.
     pub(crate) fn new(
         config: EngineConfig,
-        show: Show,
+        mut show: Show,
         link: RuntimeLink,
         plan: Arc<Plan>,
         admission: Admission,
@@ -129,6 +132,8 @@ impl EngineControl {
             None => (None, 0),
         };
         let next_plan = PlanId(plan.id().0 + 1);
+        // The undo record does not survive a restart.
+        show.pointers.undo = false;
         Self {
             engine: config.engine,
             run: RunId::generate(),
@@ -154,6 +159,7 @@ impl EngineControl {
             ramps: Ramps::default(),
             waiting: Vec::new(),
             recall_ends: Vec::new(),
+            undo: None,
             store: config.store,
             autosave,
             storage_failures,
@@ -485,6 +491,8 @@ impl EngineControl {
         if let Err(error) = candidate.apply(&edits) {
             return self.invalid(error);
         }
+        let mut edits = edits;
+        let undo_lost = self.undo_lost(&mut candidate, &mut edits);
         let replan = self.unadmitted.is_some() || edits.iter().any(needs_plan);
         // A new receive delay changes the declared latency, not the plan.
         let previous_capabilities = (replan
@@ -504,6 +512,9 @@ impl EngineControl {
         let before = std::mem::replace(&mut self.show, candidate);
         if transaction {
             self.sync_plugins(&before);
+        }
+        if undo_lost {
+            self.undo = None;
         }
         self.commit(Change::Edits(edits), now, out);
         if let Some(previous) = previous_capabilities
@@ -876,7 +887,10 @@ impl EngineControl {
                 }
             }
             ShowRequest::Load(id) => match store.load(id) {
-                Ok(show) => self.install_show(show, now, out),
+                Ok(mut show) => {
+                    show.pointers.undo = false;
+                    self.install_show(show, now, out)
+                }
                 Err(error) => Response::Failed(error.failure()),
             },
             ShowRequest::Upload(chunk) => {
@@ -950,6 +964,7 @@ impl EngineControl {
             return response;
         }
         self.recall_ends.clear();
+        self.undo = None;
         let before = std::mem::replace(&mut self.show, candidate);
         self.sync_plugins(&before);
         self.commit(Change::Show(Box::new(self.show.clone())), now, out);
@@ -957,126 +972,6 @@ impl EngineControl {
             self.publish_capabilities(out);
         }
         Response::Committed(self.revision)
-    }
-
-    fn scene_request(
-        &mut self,
-        request: SceneRequest,
-        now: Instant,
-        out: &mut Vec<Outgoing>,
-    ) -> Response {
-        let edit = match request {
-            SceneRequest::Store {
-                id,
-                number,
-                name,
-                ramp,
-                scope,
-            } => {
-                if self.show.scenes.iter().any(|scene| scene.id == id) {
-                    return self.invalid(ModelError::DuplicateId(ObjectRef::Scene(id)));
-                }
-                Edit::PutScene(Scene::capture(&self.show, id, number, name, ramp, scope))
-            }
-            SceneRequest::Update(id) => {
-                let scene = match self.show.scene(id) {
-                    Ok(scene) => scene,
-                    Err(error) => return self.invalid(error),
-                };
-                Edit::PutScene(Scene::capture(
-                    &self.show,
-                    id,
-                    scene.number,
-                    scene.name.clone(),
-                    scene.ramp,
-                    scene.scope.clone(),
-                ))
-            }
-            SceneRequest::Scope { scene, scope } => {
-                let mut scene = match self.show.scene(scene) {
-                    Ok(scene) => scene.clone(),
-                    Err(error) => return self.invalid(error),
-                };
-                scene.scope = scope;
-                Edit::PutScene(scene)
-            }
-            SceneRequest::Safes(safes) => Edit::SetSafes(safes),
-            SceneRequest::Recall(id) => {
-                let scene = match self.show.scene(id) {
-                    Ok(scene) => scene.clone(),
-                    Err(error) => return self.invalid(error),
-                };
-                return self.recall(&scene, now, out);
-            }
-        };
-        self.edits(vec![edit], now, out, false)
-    }
-
-    fn recall(&mut self, scene: &Scene, now: Instant, out: &mut Vec<Outgoing>) -> Response {
-        let mut current = self.show.clone();
-        for (target, value) in self.ramps.values(now) {
-            let _ = current.apply_sets(&[ParamSet {
-                target,
-                value: ParamValue::Number(value),
-                ramp: None,
-            }]);
-        }
-        // The model plan puts continuous values and mute-on at the start and
-        // every other switch at the end.
-        let mut recall = current.plan_recall(scene);
-        // A scene can match the intermediate value but not the show's old target.
-        let model_recall = self.show.plan_recall(scene);
-        let planned = |recall: &RecallPlan, set: &ParamSet| {
-            recall
-                .start
-                .iter()
-                .chain(&recall.end)
-                .any(|existing| existing.target == set.target)
-        };
-        for set in model_recall.start {
-            if !planned(&recall, &set) {
-                recall.start.push(set);
-            }
-        }
-        for set in model_recall.end {
-            if !planned(&recall, &set) {
-                recall.end.push(set);
-            }
-        }
-        let mut start = recall.start;
-        for setting in &scene.values {
-            if let Some(strip) = self.show.owner(&setting.target)
-                && let Some(group) = setting.target.group()
-                && scene.scope.contains(strip, group)
-                && !self.show.safes.contains(strip, group)
-                && self
-                    .show
-                    .param(&setting.target)
-                    .is_ok_and(|(_, spec)| spec.accepts(setting.value))
-            {
-                // The endpoint may be due but not sent by a tick yet.
-                if let Some(value) = self.ramps.value(&setting.target, now) {
-                    self.queue_param(setting.target, ParamValue::Number(value));
-                }
-                self.cancel_target(&setting.target);
-            }
-        }
-        if scene.ramp == Ramp::ZERO {
-            start.extend(recall.end);
-            return self.sets(start, now, out);
-        }
-        let previous = start
-            .iter()
-            .map(|set| current.param(&set.target).ok().map(|(value, _)| value))
-            .collect();
-        let response = self.sets_from(start, previous, now, out);
-        if !recall.end.is_empty() {
-            self.recall_ends.push((
-                now + Duration::from_millis(u64::from(scene.ramp.ms())),
-                recall.end,
-            ));
-        }
-        response
     }
 
     /// Applies the meter subscriptions of every client: the FX detail
@@ -1313,6 +1208,7 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::RemoveLayer(_)
             | Edit::MoveLayer { .. }
             | Edit::SetLayerSize(_)
+            | Edit::SetScenePointers(_)
     )
 }
 
@@ -1388,6 +1284,9 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
     objects.dedup();
     objects
 }
+
+#[path = "scenes.rs"]
+mod scenes;
 
 #[cfg(test)]
 #[path = "tests.rs"]
