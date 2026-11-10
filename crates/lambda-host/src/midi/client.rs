@@ -1,9 +1,9 @@
-//! The state link shared by the MIDI and OSC input workers.
+//! The state link shared by the MIDI and OSC workers.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lambda_model::Show;
+use lambda_model::{Change, ParamRef, Show};
 use lambda_protocol::{
     ClientHello, ClientMessage, EngineMessage, PROTOCOL_VERSION, Request, RequestId, Response,
     Revision, StateMode, Subscribe,
@@ -32,11 +32,24 @@ enum Pending {
     Commit(Revision),
 }
 
+/// What changed in the show mirror since the last
+/// [`ControlLink::take_changes`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Changes {
+    /// The targets of committed parameter sets, in order.
+    pub(crate) sets: Vec<ParamRef>,
+    /// A structural edit committed.
+    pub(crate) edited: bool,
+    /// A new show or a new snapshot: anything may differ.
+    pub(crate) replaced: bool,
+}
+
 /// Keeps a show mirror and one request in flight. Waiting for the commit's
 /// delta prevents two queued MIDI toggles from reading the same mute state.
 pub(crate) struct ControlLink {
     client: ClientHandle,
     show: Option<Box<Show>>,
+    changes: Changes,
     revision: Revision,
     next: u32,
     pending: Option<Pending>,
@@ -54,6 +67,7 @@ impl ControlLink {
         Ok(Self {
             client,
             show: None,
+            changes: Changes::default(),
             revision: Revision(0),
             next: 1,
             pending: None,
@@ -84,6 +98,13 @@ impl ControlLink {
                             self.subscribe()?;
                         } else {
                             self.revision = delta.revision;
+                            match delta.change {
+                                Change::Sets(sets) => {
+                                    self.changes.sets.extend(sets.iter().map(|set| set.target));
+                                }
+                                Change::Edits(_) => self.changes.edited = true,
+                                Change::Show(_) => self.changes.replaced = true,
+                            }
                         }
                     }
                 }
@@ -109,6 +130,16 @@ impl ControlLink {
         } else {
             None
         }
+    }
+
+    /// The show mirror, also while a request is pending.
+    pub(crate) fn show(&self) -> Option<&Show> {
+        self.show.as_deref()
+    }
+
+    /// Takes what changed in the mirror since the last call.
+    pub(crate) fn take_changes(&mut self) -> Changes {
+        std::mem::take(&mut self.changes)
     }
 
     /// Sends one request. The caller must first obtain a ready show.
@@ -141,6 +172,10 @@ impl ControlLink {
             (Some(Pending::Subscribe(expected)), Response::Subscribed(state)) if id == expected => {
                 self.show = Some(state.snapshot.ok_or(ControlError::MissingSnapshot)?);
                 self.revision = state.revision;
+                self.changes = Changes {
+                    replaced: true,
+                    ..Changes::default()
+                };
                 self.pending = None;
             }
             (Some(Pending::Request(expected)), Response::Committed(revision)) if id == expected => {
@@ -260,9 +295,22 @@ mod tests {
         );
         link.poll().unwrap();
         assert!(link.ready().unwrap().channels[0].mute);
+        // Feedback comes from these: the targets of the delta's sets.
+        assert_eq!(
+            link.take_changes(),
+            Changes {
+                sets: vec![set.target],
+                ..Changes::default()
+            }
+        );
+        assert_eq!(link.take_changes(), Changes::default());
         // A restarted run supplies fresh state and can begin again at revision zero.
         show.channels[0].fader_db = -20.0;
         snapshot(&mut link, &mut inbox, &show, Revision(0));
+        assert!(
+            link.take_changes().replaced,
+            "a new snapshot replaces the show"
+        );
         assert!(!link.ready().unwrap().channels[0].mute);
         assert_eq!(link.ready().unwrap().channels[0].fader_db, -20.0);
     }

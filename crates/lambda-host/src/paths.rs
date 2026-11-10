@@ -215,7 +215,7 @@ impl Paths {
 }
 
 /// The version of the settings document.
-const SETTINGS_VERSION: u16 = 7;
+const SETTINGS_VERSION: u16 = 8;
 
 /// Version 1 settings, before explicit Tunnel interfaces.
 type LegacySettingsDocument = (u16, EngineId, String, u16, Vec<String>);
@@ -276,7 +276,7 @@ type Version6SettingsDocument = (
 );
 
 /// Version 7 adds the block size that the host asks a local device for.
-type SettingsDocument = (
+type Version7SettingsDocument = (
     u16,
     EngineId,
     String,
@@ -291,6 +291,23 @@ type SettingsDocument = (
     u16,
 );
 
+/// Version 8 adds the MIDI outputs for feedback.
+type SettingsDocument = (
+    u16,
+    EngineId,
+    String,
+    u16,
+    Vec<String>,
+    Option<(InterfaceDocument, Option<InterfaceDocument>)>,
+    Option<std::num::NonZeroU16>,
+    Option<u8>,
+    Option<InterfaceDocument>,
+    Option<u8>,
+    Option<RoleDocument>,
+    u16,
+    Vec<String>,
+);
+
 /// The host settings. The settings file keeps them between runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -302,6 +319,8 @@ pub struct Settings {
     pub port: u16,
     /// The MIDI input ports to open, by port name.
     pub midi_inputs: Vec<String>,
+    /// The MIDI output ports to send feedback to, by port name.
+    pub midi_outputs: Vec<String>,
     /// Explicit IPv4 interfaces for Tunnel paths A and B. None disables Tunnel.
     pub tunnel_interfaces: Option<tunnel_host::net::Interfaces>,
     /// Pool size, including the lead. None selects the machine default.
@@ -355,6 +374,7 @@ impl Settings {
                     aes67_master,
                     role,
                     block,
+                    midi_outputs,
                 ) = document;
                 let block =
                     BlockFrames::new(block).ok_or(PathsError::Settings(CborError::Malformed))?;
@@ -392,6 +412,7 @@ impl Settings {
                     name,
                     port,
                     midi_inputs,
+                    midi_outputs,
                     tunnel_interfaces,
                     workers,
                     budget_percent,
@@ -407,6 +428,7 @@ impl Settings {
                     name: "Lambda".into(),
                     port: Self::DEFAULT_PORT,
                     midi_inputs: Vec::new(),
+                    midi_outputs: Vec::new(),
                     tunnel_interfaces: None,
                     workers: None,
                     budget_percent: None,
@@ -458,6 +480,7 @@ impl Settings {
                 )),
             },
             self.block.get(),
+            self.midi_outputs.clone(),
         );
         write_atomic(paths.settings(), &cbor::encode(&document))
     }
@@ -472,29 +495,34 @@ const fn default_block() -> BlockFrames {
 }
 
 /// Decodes a settings document of any version as the current version.
-/// Versions 1 to 6 get the defaults of the fields that they lack.
+/// Versions 1 to 7 get the defaults of the fields that they lack.
 fn migrate(bytes: &[u8]) -> Result<SettingsDocument, CborError> {
     let block = crate::audio::DEFAULT_FRAMES;
     cbor::decode::<SettingsDocument>(bytes)
     .or_else(|_| {
+        let (version, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, role, block): Version7SettingsDocument = cbor::decode(bytes)?;
+        if version != 7 { return Err(CborError::UnknownValue); }
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, role, block, Vec::new()))
+    })
+    .or_else(|_| {
         let (version, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, role): Version6SettingsDocument = cbor::decode(bytes)?;
         if !matches!(version, 5 | 6) { return Err(CborError::UnknownValue); }
-        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, role, block))
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, role, block, Vec::new()))
     })
     .or_else(|_| {
         let (version, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master): Version4SettingsDocument = cbor::decode(bytes)?;
         if version != 4 { return Err(CborError::UnknownValue); }
-        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, None, block))
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, None, block, Vec::new()))
     })
     .or_else(|_| {
         let (version, engine, name, port, midi_inputs, interfaces, workers, budget): Version3SettingsDocument = cbor::decode(bytes)?;
         if version != 3 { return Err(CborError::UnknownValue); }
-        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, None, DEFAULT_AES67_MASTER, None, block))
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, None, DEFAULT_AES67_MASTER, None, block, Vec::new()))
     })
     .or_else(|_| {
         let (version, engine, name, port, midi_inputs, interfaces): Version2SettingsDocument = cbor::decode(bytes)?;
         if version != 2 { return Err(CborError::UnknownValue); }
-        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, None, None, None, DEFAULT_AES67_MASTER, None, block))
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, None, None, None, DEFAULT_AES67_MASTER, None, block, Vec::new()))
     })
     .or_else(|_| {
         let (version, engine, name, port, midi_inputs): LegacySettingsDocument =
@@ -502,7 +530,7 @@ fn migrate(bytes: &[u8]) -> Result<SettingsDocument, CborError> {
         if version != 1 {
             return Err(CborError::UnknownValue);
         }
-        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, None, None, None, None, DEFAULT_AES67_MASTER, None, block))
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, None, None, None, None, DEFAULT_AES67_MASTER, None, block, Vec::new()))
     })
 }
 
@@ -718,6 +746,26 @@ mod tests {
         assert_eq!(Settings::load(&paths).unwrap(), settings);
         assert_eq!(settings.block.get(), crate::audio::DEFAULT_FRAMES);
         settings.block = BlockFrames::new(256).unwrap();
+        settings.midi_inputs = vec!["X-Touch".into()];
+        // Version 7 has no MIDI outputs; version 8 keeps its own.
+        let version7: Version7SettingsDocument = (
+            7,
+            settings.engine,
+            settings.name.clone(),
+            settings.port,
+            settings.midi_inputs.clone(),
+            version2.5,
+            settings.workers,
+            Some(60),
+            Some((u32::from(Ipv4Addr::new(192, 168, 10, 2)), 24)),
+            None,
+            Some((0, 7, Some("10.0.0.11:5190".to_owned()))),
+            256,
+        );
+        write_atomic(paths.settings(), &cbor::encode(&version7)).unwrap();
+        assert_eq!(Settings::load(&paths).unwrap(), settings);
+        assert!(settings.midi_outputs.is_empty());
+        settings.midi_outputs = vec!["X-Touch".into(), "Lamps".into()];
         settings.save(&paths).unwrap();
         assert_eq!(Settings::load(&paths).unwrap(), settings);
         assert!(paths.remote_clients().is_dir());

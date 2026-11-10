@@ -1,33 +1,39 @@
-//! MIDI inputs through `CoreMIDI` or ALSA. Parsing and map matching are pure.
-//! Each input set has one attached engine client and follows show deltas.
-//! Ports come and go: [`MidiInputs::reconnect`] opens named inputs that
-//! appeared and closes inputs that are gone. A learn queue receives every
-//! supported message, for MIDI learn in the UI.
+//! MIDI inputs and outputs through `CoreMIDI` or ALSA. Parsing, map
+//! matching and feedback ([`feedback`]) are pure. One worker serves every
+//! port: it has one attached engine client and follows show deltas. Ports
+//! come and go: [`MidiPorts::reconnect`] opens named ports that appeared
+//! and closes ports that are gone. A learn queue receives every supported
+//! input message, for MIDI learn in the UI.
+//!
+//! An input and an output with the same port name are one controller: a
+//! move on that input holds the feedback of that binding on that output
+//! ([`feedback::HOLD`]).
 
 pub(crate) mod client;
+pub mod feedback;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lambda_model::{
-    BusParam, ChannelParam, MidiAction, MidiChannel, MidiMessage, MidiPattern, ParamRef, ParamSet,
-    ParamValue, Show, StripRef, U7,
+    MidiAction, MidiBinding, MidiChannel, MidiMessage, MidiPattern, ParamSet, Show, U7,
 };
 use lambda_protocol::{Request, SceneRequest};
-use midir::{MidiInput, MidiInputConnection, MidiInputPort};
+use midir::{MidiInput, MidiInputConnection, MidiInputPort, MidiOutput, MidiOutputConnection};
 
 use crate::clients::Hub;
 use client::ControlLink;
+use feedback::Feedback;
 
 pub use client::ControlError;
 
 const POLL: Duration = Duration::from_millis(5);
 const QUEUE_CAPACITY: usize = 1024;
 
-/// How often the host calls [`MidiInputs::reconnect`].
+/// How often the host calls [`MidiPorts::reconnect`].
 pub const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The capacity of a learn queue. When it is full, new messages are dropped.
@@ -121,73 +127,58 @@ pub fn parse(bytes: &[u8]) -> Option<MidiEvent> {
     }
 }
 
-/// Matches the first binding and makes an engine request from the current show.
-/// Releases do not trigger toggles or recalls. Invalid targets return `None`.
-pub fn request(show: &Show, event: MidiEvent) -> Option<Request> {
-    let data = event.value();
-    let triggered = match event {
-        MidiEvent::ControlChange { value, .. } => value.get() >= 64,
-        MidiEvent::Note { velocity, .. } => velocity.get() > 0,
-        MidiEvent::ProgramChange { .. } => true,
-    };
+/// The binding that `event` matches: the first one with its pattern.
+pub fn binding(show: &Show, event: MidiEvent) -> Option<(usize, &MidiBinding)> {
     let pattern = event.pattern();
-    let action = show
-        .midi
+    show.midi
         .0
         .iter()
-        .find(|binding| binding.pattern == pattern)?
-        .action;
-    match action {
-        MidiAction::SetParam { target, .. } => {
-            let set = ParamSet {
-                target,
-                value: ParamValue::Number(action.scaled(data)?),
-                ramp: None,
-            };
-            show.check_set(&set).ok()?;
-            Some(Request::Set(vec![set]))
-        }
-        MidiAction::ToggleMute(strip) if triggered => {
-            let target = match strip {
-                StripRef::Channel(id) => ParamRef::Channel(id, ChannelParam::Mute),
-                StripRef::Bus(id) => ParamRef::Bus(id, BusParam::Mute),
-            };
-            let (ParamValue::Switch(muted), _) = show.param(&target).ok()? else {
-                return None;
-            };
-            Some(Request::Set(vec![ParamSet {
-                target,
-                value: ParamValue::Switch(!muted),
-                ramp: None,
-            }]))
-        }
-        MidiAction::RecallScene(scene) if triggered => {
-            show.scene(scene).ok()?;
-            Some(Request::Scene(SceneRequest::Recall(scene)))
-        }
-        MidiAction::ToggleMute(_) | MidiAction::RecallScene(_) => None,
-    }
+        .enumerate()
+        .find(|(_, binding)| binding.pattern == pattern)
 }
 
-/// MIDI input startup or worker failure.
+/// Matches the first binding and makes an engine request from the current
+/// show ([`MidiAction::value`]). Only a trigger
+/// ([`MidiMessage::triggers`]) toggles, sets a fixed value or recalls.
+/// Invalid targets return `None`.
+pub fn request(show: &Show, event: MidiEvent) -> Option<Request> {
+    let data = event.value();
+    let (_, binding) = binding(show, event)?;
+    let trigger = binding.pattern.message.triggers(data);
+    if let MidiAction::RecallScene(scene) = binding.action {
+        show.scene(scene).ok()?;
+        return trigger.then_some(Request::Scene(SceneRequest::Recall(scene)));
+    }
+    let target = binding.action.target()?;
+    let (current, spec) = show.param(&target).ok()?;
+    let set = ParamSet {
+        target,
+        value: binding.action.value(trigger, data, current, &spec)?,
+        ramp: None,
+    };
+    show.check_set(&set).ok()?;
+    Some(Request::Set(vec![set]))
+}
+
+/// MIDI startup or worker failure.
 #[derive(Debug, thiserror::Error)]
 pub enum MidiError {
-    /// `CoreMIDI` or ALSA could not open an input.
+    /// `CoreMIDI` or ALSA could not open a port.
     #[error("MIDI backend: {0}")]
     Backend(String),
-    /// No input has the configured name.
-    #[error("MIDI input not found: {0}")]
+    /// No port has the configured name.
+    #[error("MIDI port not found: {0}")]
     MissingPort(String),
-    /// Multiple inputs have the configured name, or it occurs twice in settings.
-    #[error("MIDI input name is not unique: {0}")]
+    /// Several ports have the configured name, or it occurs twice in settings.
+    #[error("MIDI port name is not unique: {0}")]
     AmbiguousPort(String),
     /// The worker could not use the engine.
     #[error(transparent)]
     Control(#[from] ControlError),
-    /// The OS could not start the input thread.
+    /// The OS could not start the MIDI thread.
     #[error("could not start MIDI worker: {0}")]
     Thread(#[source] std::io::Error),
-    /// The input worker panicked.
+    /// The MIDI worker panicked.
     #[error("the MIDI worker panicked")]
     WorkerPanic,
 }
@@ -206,7 +197,21 @@ pub fn input_ports() -> Result<Vec<String>, MidiError> {
         .collect()
 }
 
-/// MIDI counters since this input set started.
+/// Lists output names without connecting to a port.
+///
+/// # Errors
+///
+/// The MIDI backend or a port's name is not available.
+pub fn output_ports() -> Result<Vec<String>, MidiError> {
+    let output = MidiOutput::new("Lambda outputs").map_err(backend)?;
+    output
+        .ports()
+        .iter()
+        .map(|port| output.port_name(port).map_err(backend))
+        .collect()
+}
+
+/// MIDI counters since this port set started.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MidiStats {
     /// Complete messages delivered by the MIDI backend.
@@ -219,6 +224,8 @@ pub struct MidiStats {
     pub dropped: u64,
     /// Requests rejected by the engine.
     pub rejected: u64,
+    /// Feedback messages sent to the outputs.
+    pub feedback: u64,
 }
 
 #[derive(Default)]
@@ -228,6 +235,7 @@ struct Counters {
     ignored: AtomicU64,
     dropped: AtomicU64,
     rejected: Arc<AtomicU64>,
+    feedback: AtomicU64,
 }
 
 /// One named input and its open port, if any.
@@ -237,62 +245,101 @@ struct Input {
     open: Option<(String, MidiInputConnection<()>)>,
 }
 
-/// Owns the configured input connections and one non-real-time worker.
-/// Dropping it closes only its own ports and joins its worker.
-pub struct MidiInputs {
+/// One named output and the ID of its open port, if any. The worker holds
+/// the connection.
+struct Output {
+    name: String,
+    open: Option<String>,
+}
+
+/// An output that opened (with its connection) or closed, for the worker.
+type Opened = (usize, Option<MidiOutputConnection>);
+
+/// Owns the configured MIDI ports and one non-real-time worker. Dropping
+/// it closes only its own ports and joins its worker.
+pub struct MidiPorts {
     inputs: Vec<Input>,
-    events: SyncSender<MidiEvent>,
+    outputs: Vec<Output>,
+    events: SyncSender<(usize, MidiEvent)>,
+    opened: Sender<Opened>,
     learn: Option<SyncSender<MidiEvent>>,
     stop: Arc<AtomicBool>,
     counters: Arc<Counters>,
     worker: Option<JoinHandle<Result<(), MidiError>>>,
 }
 
-impl MidiInputs {
-    /// Starts the worker for the exact input names from the host settings.
-    /// It opens no port: call [`MidiInputs::reconnect`]. An empty list
-    /// starts nothing. The attached client starts with hello and subscribes
-    /// to the running show. Each supported message also goes to `learn`, if
-    /// given, without waiting; a full queue drops it.
+impl MidiPorts {
+    /// Starts the worker for the exact input and output names from the
+    /// host settings. It opens no port: call [`MidiPorts::reconnect`]. Two
+    /// empty lists start nothing. The attached client starts with hello
+    /// and subscribes to the running show. Each supported input message
+    /// also goes to `learn`, if given, without waiting; a full queue drops
+    /// it.
     ///
     /// # Errors
     ///
-    /// A name occurs twice, or the worker cannot start.
+    /// A name occurs twice in one list, or the worker cannot start.
     pub fn start(
-        names: &[String],
+        inputs: &[String],
+        outputs: &[String],
         hub: &Hub,
         learn: Option<SyncSender<MidiEvent>>,
     ) -> Result<Self, MidiError> {
-        for (index, name) in names.iter().enumerate() {
-            if names[..index].contains(name) {
-                return Err(MidiError::AmbiguousPort(name.clone()));
+        for names in [inputs, outputs] {
+            for (index, name) in names.iter().enumerate() {
+                if names[..index].contains(name) {
+                    return Err(MidiError::AmbiguousPort(name.clone()));
+                }
             }
         }
         let (send, events) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let (opened, open) = mpsc::channel();
         let counters = Arc::new(Counters::default());
         let stop = Arc::new(AtomicBool::new(false));
-        let worker = if names.is_empty() {
+        let worker = if inputs.is_empty() && outputs.is_empty() {
             None
         } else {
-            let link = ControlLink::new(hub, Arc::clone(&counters.rejected))?;
+            let worker = Worker {
+                link: ControlLink::new(hub, Arc::clone(&counters.rejected))?,
+                events,
+                open,
+                pairs: inputs
+                    .iter()
+                    .map(|name| outputs.iter().position(|output| output == name))
+                    .collect(),
+                outputs: outputs
+                    .iter()
+                    .map(|_| (None, Feedback::default()))
+                    .collect(),
+                map: Vec::new(),
+                want: Vec::new(),
+            };
             let stop = Arc::clone(&stop);
             let counters = Arc::clone(&counters);
             Some(
                 thread::Builder::new()
                     .name("lambda-midi".into())
-                    .spawn(move || run(link, &events, &stop, &counters))
+                    .spawn(move || worker.run(&stop, &counters))
                     .map_err(MidiError::Thread)?,
             )
         };
         Ok(Self {
-            inputs: names
+            inputs: inputs
                 .iter()
                 .map(|name| Input {
                     name: name.clone(),
                     open: None,
                 })
                 .collect(),
+            outputs: outputs
+                .iter()
+                .map(|name| Output {
+                    name: name.clone(),
+                    open: None,
+                })
+                .collect(),
             events: send,
+            opened,
             learn,
             stop,
             counters,
@@ -300,15 +347,24 @@ impl MidiInputs {
         })
     }
 
-    /// Opens each named input that has exactly one port and is not open on
-    /// that port yet, and closes each input whose port is gone or not
-    /// unique. Call it about every [`RECONNECT_INTERVAL`].
+    /// Opens each named port that has exactly one match and is not open on
+    /// that port yet, and closes each port that is gone or not unique. Call
+    /// it about every [`RECONNECT_INTERVAL`]. Gives the result of the
+    /// inputs, then of the outputs.
     ///
     /// # Errors
     ///
-    /// The backend failed, or an input is missing, not unique or did not
-    /// open. The error names the first such input; the others still open.
-    pub fn reconnect(&mut self) -> Result<(), MidiError> {
+    /// Each result: the backend failed, or a port is missing, not unique or
+    /// did not open. The error names the first such port; the others still
+    /// open.
+    pub fn reconnect(&mut self) -> (Result<(), MidiError>, Result<(), MidiError>) {
+        (self.reconnect_inputs(), self.reconnect_outputs())
+    }
+
+    fn reconnect_inputs(&mut self) -> Result<(), MidiError> {
+        if self.inputs.is_empty() {
+            return Ok(());
+        }
         let listing = MidiInput::new("Lambda inputs").map_err(backend)?;
         let ports = listing.ports();
         let names = ports
@@ -316,20 +372,12 @@ impl MidiInputs {
             .map(|port| listing.port_name(port).map_err(backend))
             .collect::<Result<Vec<_>, _>>()?;
         let mut first_error = None;
-        for input in &mut self.inputs {
-            let mut matches = ports
-                .iter()
-                .zip(&names)
-                .filter(|(_, name)| **name == input.name);
-            let port = match (matches.next(), matches.next()) {
-                (Some((port, _)), None) => port,
-                (found, _) => {
+        for (index, input) in self.inputs.iter_mut().enumerate() {
+            let port = match unique(&ports, &names, &input.name) {
+                Ok(port) => port,
+                Err(error) => {
                     input.open = None;
-                    first_error.get_or_insert(if found.is_some() {
-                        MidiError::AmbiguousPort(input.name.clone())
-                    } else {
-                        MidiError::MissingPort(input.name.clone())
-                    });
+                    first_error.get_or_insert(error);
                     continue;
                 }
             };
@@ -339,7 +387,13 @@ impl MidiInputs {
             }
             // A port with a new ID is a new device: the old connection is dead.
             input.open = None;
-            match connect(port, &self.events, self.learn.as_ref(), &self.counters) {
+            match connect(
+                port,
+                index,
+                &self.events,
+                self.learn.as_ref(),
+                &self.counters,
+            ) {
                 Ok(connection) => input.open = Some((id, connection)),
                 Err(error) => {
                     first_error.get_or_insert(error);
@@ -349,7 +403,48 @@ impl MidiInputs {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Reads the input counters. The fields may cover slightly different instants.
+    fn reconnect_outputs(&mut self) -> Result<(), MidiError> {
+        if self.outputs.is_empty() {
+            return Ok(());
+        }
+        let listing = MidiOutput::new("Lambda outputs").map_err(backend)?;
+        let ports = listing.ports();
+        let names = ports
+            .iter()
+            .map(|port| listing.port_name(port).map_err(backend))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut first_error = None;
+        for (index, output) in self.outputs.iter_mut().enumerate() {
+            let opened = unique(&ports, &names, &output.name).and_then(|port| {
+                let id = port.id();
+                if output.open.as_ref() == Some(&id) {
+                    return Ok(None);
+                }
+                let connection = MidiOutput::new("Lambda output")
+                    .map_err(backend)?
+                    .connect(port, "Lambda MIDI")
+                    .map_err(backend)?;
+                Ok(Some((id, connection)))
+            });
+            match opened {
+                Ok(None) => {}
+                Ok(Some((id, connection))) => {
+                    output.open = Some(id);
+                    // The worker is gone only while it stops.
+                    let _ = self.opened.send((index, Some(connection)));
+                }
+                Err(error) => {
+                    if output.open.take().is_some() {
+                        let _ = self.opened.send((index, None));
+                    }
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Reads the counters. The fields may cover slightly different instants.
     pub fn stats(&self) -> MidiStats {
         MidiStats {
             received: self.counters.received.load(Ordering::Relaxed),
@@ -357,10 +452,11 @@ impl MidiInputs {
             ignored: self.counters.ignored.load(Ordering::Relaxed),
             dropped: self.counters.dropped.load(Ordering::Relaxed),
             rejected: self.counters.rejected.load(Ordering::Relaxed),
+            feedback: self.counters.feedback.load(Ordering::Relaxed),
         }
     }
 
-    /// True while the worker has not exited. Empty input settings return false.
+    /// True while the worker has not exited. Empty settings return false.
     pub fn is_running(&self) -> bool {
         self.worker
             .as_ref()
@@ -386,7 +482,7 @@ impl MidiInputs {
     }
 }
 
-impl Drop for MidiInputs {
+impl Drop for MidiPorts {
     fn drop(&mut self) {
         let _ = self.finish();
     }
@@ -396,11 +492,22 @@ fn backend(error: impl std::fmt::Display) -> MidiError {
     MidiError::Backend(error.to_string())
 }
 
-/// Opens `port`. Its callback counts each message and queues it for the
-/// worker and the learn queue, without waiting.
+/// The one port of `ports` (with `names`) that has the name `name`.
+fn unique<'a, P>(ports: &'a [P], names: &[String], name: &str) -> Result<&'a P, MidiError> {
+    let mut matches = ports.iter().zip(names).filter(|(_, other)| *other == name);
+    match (matches.next(), matches.next()) {
+        (Some((port, _)), None) => Ok(port),
+        (Some(_), Some(_)) => Err(MidiError::AmbiguousPort(name.to_owned())),
+        (None, _) => Err(MidiError::MissingPort(name.to_owned())),
+    }
+}
+
+/// Opens `port`, the input `index`. Its callback counts each message and
+/// queues it for the worker and the learn queue, without waiting.
 fn connect(
     port: &MidiInputPort,
-    events: &SyncSender<MidiEvent>,
+    index: usize,
+    events: &SyncSender<(usize, MidiEvent)>,
     learn: Option<&SyncSender<MidiEvent>>,
     counters: &Arc<Counters>,
 ) -> Result<MidiInputConnection<()>, MidiError> {
@@ -422,7 +529,7 @@ fn connect(
                     // Learn is best effort: nobody may be reading.
                     let _ = learn.try_send(event);
                 }
-                if events.try_send(event).is_err() {
+                if events.try_send((index, event)).is_err() {
                     counters.dropped.fetch_add(1, Ordering::Relaxed);
                 }
             },
@@ -431,40 +538,99 @@ fn connect(
         .map_err(backend)
 }
 
-fn run(
-    mut link: ControlLink,
-    events: &Receiver<MidiEvent>,
-    stop: &AtomicBool,
-    counters: &Counters,
-) -> Result<(), MidiError> {
-    while !stop.load(Ordering::Relaxed) {
-        link.poll()?;
-        if let Some(show) = link.ready() {
-            match events.try_recv() {
-                Ok(event) => {
-                    if let Some(request) = request(show, event) {
-                        link.send(request)?;
-                        counters.sent.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        counters.ignored.fetch_add(1, Ordering::Relaxed);
+/// The MIDI worker's state.
+struct Worker {
+    link: ControlLink,
+    /// Input messages, with the index of their input.
+    events: Receiver<(usize, MidiEvent)>,
+    /// Outputs that opened or closed.
+    open: Receiver<Opened>,
+    /// The output of each input's controller: the output with its name.
+    pairs: Vec<Option<usize>>,
+    /// Each output's connection, while open, and its feedback state.
+    outputs: Vec<(Option<MidiOutputConnection>, Feedback)>,
+    /// The MIDI map that `want` is for.
+    map: Vec<MidiBinding>,
+    /// What each binding shows ([`feedback::shown`]).
+    want: Vec<Option<U7>>,
+}
+
+impl Worker {
+    fn run(mut self, stop: &AtomicBool, counters: &Counters) -> Result<(), MidiError> {
+        while !stop.load(Ordering::Relaxed) {
+            self.link.poll()?;
+            let now = Instant::now();
+            self.feedback(now, counters);
+            if let Some(show) = self.link.ready() {
+                match self.events.try_recv() {
+                    Ok((input, event)) => {
+                        let moved =
+                            binding(show, event).map(|(index, binding)| (index, binding.action));
+                        if let Some(request) = request(show, event) {
+                            self.link.send(request)?;
+                            counters.sent.fetch_add(1, Ordering::Relaxed);
+                            if let (Some((index, action)), Some(Some(output))) =
+                                (moved, self.pairs.get(input))
+                                && let Some((_, feedback)) = self.outputs.get_mut(*output)
+                            {
+                                feedback.moved(index, &action, event.value(), now);
+                            }
+                        } else {
+                            counters.ignored.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
                     }
-                    continue;
+                    Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => {}
                 }
-                Err(TryRecvError::Disconnected) => break,
-                Err(TryRecvError::Empty) => {}
+            }
+            thread::sleep(POLL);
+        }
+        Ok(())
+    }
+
+    /// Takes outputs that opened or closed and the show's changes, and
+    /// sends the feedback that is due.
+    fn feedback(&mut self, now: Instant, counters: &Counters) {
+        for (index, connection) in self.open.try_iter() {
+            if let Some((open, feedback)) = self.outputs.get_mut(index) {
+                *open = connection;
+                feedback.reset();
             }
         }
-        thread::sleep(POLL);
+        let changes = self.link.take_changes();
+        let Some(show) = self.link.show() else {
+            return;
+        };
+        if changes.replaced || changes.edited || !changes.sets.is_empty() {
+            // A new show or a new map: every binding goes again.
+            if changes.replaced || show.midi.0 != self.map {
+                self.map.clone_from(&show.midi.0);
+                for (_, feedback) in &mut self.outputs {
+                    feedback.reset();
+                }
+            }
+            self.want = feedback::shown(show);
+        }
+        for (open, feedback) in &mut self.outputs {
+            let Some(connection) = open else { continue };
+            for message in feedback.due(now, &show.midi.0, &self.want) {
+                // A failed send is a port that went: reconnect opens it again.
+                if connection.send(&message).is_ok() {
+                    counters.feedback.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use lambda_dsp::{SampleRate, Width};
+    use lambda_dsp::{FxKind, ParamKind, SampleRate, Width};
     use lambda_model::{
-        Channel, ChannelId, ClockSource, InsertCount, MidiBinding, Ramp, RecallScope, Scene,
-        SceneId, ShowId,
+        Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam, ClockSource,
+        FxId, FxInstance, InsertCount, ParamRef, ParamValue, Ramp, RecallScope, Scene, SceneId,
+        SendParam, ShowId, Solo, SourceSide, StripRef, Tap,
     };
 
     use super::*;
@@ -482,7 +648,29 @@ mod tests {
             Width::Mono,
             InsertCount::Four,
         ));
+        let bus = Bus::new(
+            BusId::generate(),
+            BusPreset::Aux,
+            Width::Stereo,
+            BusProfile::In32,
+        );
+        show.channels[0]
+            .sends
+            .push(BusSend::new(bus.id, Tap::PostFader));
+        show.buses.push(bus);
+        let fx = FxInstance::new(FxId::generate(), FxKind::Reverb, Width::Mono);
+        show.channels[0].inserts[0] = Some(fx.id);
+        show.fx.push(fx);
         show
+    }
+
+    /// The value that the first binding sets for `bytes`, applied to `show`.
+    fn press(show: &mut Show, bytes: &[u8]) -> Option<ParamValue> {
+        let Some(Request::Set(sets)) = request(show, parse(bytes).unwrap()) else {
+            return None;
+        };
+        show.apply_sets(&sets).unwrap();
+        Some(sets[0].value)
     }
 
     fn bind(show: &mut Show, bytes: &[u8], action: MidiAction) {
@@ -596,5 +784,117 @@ mod tests {
             matches!(parse(&[0x9f, 127, 0]), Some(MidiEvent::Note { velocity, .. })
             if velocity.get() == 0)
         );
+    }
+
+    #[test]
+    fn toggles_flip_bypass_and_send_on_and_fixed_values_set_source_and_solo() {
+        let mut show = show();
+        let channel = show.channels[0].id;
+        let send_on = ParamRef::Send {
+            from: StripRef::Channel(channel),
+            to: show.buses[0].id,
+            param: SendParam::On,
+        };
+        let bypass = ParamRef::FxBypass(show.fx[0].id);
+        bind(&mut show, &[0xb0, 20, 0], MidiAction::Toggle(bypass));
+        bind(&mut show, &[0x90, 36, 1], MidiAction::Toggle(send_on));
+        bind(
+            &mut show,
+            &[0x90, 37, 1],
+            MidiAction::SetTo {
+                target: ParamRef::Channel(channel, ChannelParam::Source),
+                value: ParamValue::Source(SourceSide::B),
+            },
+        );
+        bind(
+            &mut show,
+            &[0xb0, 21, 0],
+            MidiAction::SetTo {
+                target: ParamRef::Solo(StripRef::Channel(channel)),
+                value: ParamValue::Solo(Solo::Pfl),
+            },
+        );
+        show.validate().unwrap();
+        assert_eq!(
+            press(&mut show, &[0xb0, 20, 127]),
+            Some(ParamValue::Switch(true))
+        );
+        assert!(show.fx[0].bypass);
+        assert_eq!(
+            press(&mut show, &[0xb0, 20, 63]),
+            None,
+            "below 64 is a release"
+        );
+        assert_eq!(
+            press(&mut show, &[0xb0, 20, 64]),
+            Some(ParamValue::Switch(false))
+        );
+        assert_eq!(
+            press(&mut show, &[0x90, 36, 90]),
+            Some(ParamValue::Switch(false))
+        );
+        assert!(!show.channels[0].sends[0].on);
+        assert_eq!(press(&mut show, &[0x90, 36, 0]), None);
+        assert_eq!(
+            press(&mut show, &[0x90, 36, 90]),
+            Some(ParamValue::Switch(true))
+        );
+        // A fixed value stays fixed: each press sets it again.
+        for _ in 0..2 {
+            assert_eq!(
+                press(&mut show, &[0x90, 37, 100]),
+                Some(ParamValue::Source(SourceSide::B))
+            );
+            assert_eq!(
+                press(&mut show, &[0xb0, 21, 127]),
+                Some(ParamValue::Solo(Solo::Pfl))
+            );
+        }
+        assert_eq!(show.channels[0].source, SourceSide::B);
+        assert_eq!(show.channels[0].solo, Solo::Pfl);
+        assert_eq!(
+            press(&mut show, &[0x80, 37, 100]),
+            None,
+            "note off is a release"
+        );
+    }
+
+    #[test]
+    fn set_param_on_an_fx_choice_sends_only_valid_choices() {
+        let mut show = show();
+        let fx = show.fx[0].id;
+        let desc = *show.fx[0]
+            .kind
+            .params()
+            .iter()
+            .find(|desc| matches!(desc.kind, ParamKind::Choice(_)))
+            .unwrap();
+        let target = ParamRef::Fx(fx, desc.id);
+        bind(
+            &mut show,
+            &[0xb0, 22, 0],
+            MidiAction::SetParam {
+                target,
+                min: desc.min,
+                max: desc.max,
+            },
+        );
+        show.validate().unwrap();
+        let mut seen = Vec::new();
+        for data in 0..=127 {
+            let Some(Request::Set(sets)) = request(&show, parse(&[0xb0, 22, data]).unwrap()) else {
+                panic!("data {data} sent nothing");
+            };
+            show.check_set(&sets[0]).unwrap();
+            if seen.last() != Some(&sets[0].value) {
+                seen.push(sets[0].value);
+            }
+        }
+        let choices: Vec<_> = (0..=u8::MAX)
+            .map(f32::from)
+            .take_while(|n| *n <= desc.max)
+            .map(ParamValue::Number)
+            .collect();
+        assert_eq!(seen, choices, "every choice, in order");
     }
 }

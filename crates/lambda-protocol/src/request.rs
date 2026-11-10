@@ -337,6 +337,9 @@ pub enum HostChange {
     /// The engine name that clients see.
     #[n(7)]
     Name(#[n(0)] String),
+    /// The MIDI outputs to send feedback to, by port name.
+    #[n(8)]
+    MidiOutputs(#[n(0)] Vec<String>),
 }
 
 impl HostChange {

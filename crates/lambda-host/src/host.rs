@@ -11,11 +11,11 @@
 //!   and joins the device workgroup, if there is one.
 //! - The clock's I/O thread (the device callback, the Tunnel network
 //!   thread or the AES67 block thread) runs the engine's I/O side.
-//! - The MIDI and OSC input workers ([`MidiInputs`], [`OscServer`]) are
-//!   clients of the hub. The control thread owns them: it starts MIDI on
-//!   the inputs in the settings and reconnects them every
+//! - The MIDI and OSC workers ([`MidiPorts`], [`OscServer`]) are clients
+//!   of the hub. The control thread owns them: it starts MIDI on the
+//!   inputs and outputs in the settings and reconnects them every
 //!   [`RECONNECT_INTERVAL`], and starts or restarts OSC when the show's OSC
-//!   settings change.
+//!   settings change. Both send feedback from their own threads.
 //! - A `HostRequest::Devices` lists the devices on a short-lived thread, so
 //!   the control thread does not wait for the device layer. The plug-in
 //!   supervisor scans on its own thread.
@@ -25,7 +25,7 @@
 //! The control thread answers `Request::Host` itself, before the
 //! redundancy role and the engine, also while the engine is down and while
 //! the role follows. A settings change is checked as the command line
-//! checks it ([`crate::options::change`]), saved, then applied: MIDI inputs
+//! checks it ([`crate::options::change`]), saved, then applied: MIDI ports
 //! open again at once; a change that the running clock uses starts a new
 //! session, as [`Host::restart`] does. A new device list goes to the
 //! engine, which sends new capabilities when the backends changed.
@@ -84,7 +84,7 @@ use quanta_audio_io::{DeviceInfo, MAX_CHANNELS, Workgroup};
 
 use crate::audio::{self, Clock, ClockCounters, ClockError, ClockInfo, DeviceClock, Hooks};
 use crate::clients::{ClientHandle, Hub, Inbound, Inbox};
-use crate::midi::{LEARN_CAPACITY, MidiError, MidiEvent, MidiInputs, RECONNECT_INTERVAL};
+use crate::midi::{LEARN_CAPACITY, MidiError, MidiEvent, MidiPorts, RECONNECT_INTERVAL};
 use crate::osc::{OscError, OscServer};
 use crate::paths::{self, DataDir, Paths, PathsError, Settings};
 use crate::racks::PluginSide;
@@ -230,7 +230,7 @@ pub struct HostStatus {
     pub fault: Option<Arc<HostError>>,
     /// Why the stored show cannot run on this device. Audio is silent.
     pub unadmitted: Option<Vec<lambda_protocol::Reason>>,
-    /// The MIDI input.
+    /// The MIDI ports: the first failure of an input or an output.
     pub midi: InputStatus<MidiError>,
     /// The OSC input.
     pub osc: InputStatus<OscError>,
@@ -386,7 +386,7 @@ impl Host {
         let session = Session::start(&mut context, show, clock, 0)?;
         let (hub, inbox) = Inbox::new();
         let (learn_tx, learn) = mpsc::sync_channel(LEARN_CAPACITY);
-        let mut inputs = Inputs::start(hub.clone(), &settings.midi_inputs, learn_tx);
+        let mut inputs = Inputs::start(hub.clone(), &settings, learn_tx);
         inputs.follow(session.control.show().osc);
         let mut status = inputs.report(&session.status);
         status.redundancy = redundancy.report();
@@ -550,6 +550,14 @@ const MIDI_PORTS: fn() -> Result<Vec<String>, MidiError> = crate::midi::input_po
 #[cfg(test)]
 const MIDI_PORTS: fn() -> Result<Vec<String>, MidiError> = || Ok(vec!["Test input".into()]);
 
+/// Lists the MIDI outputs that exist, for a settings read.
+#[cfg(not(test))]
+const MIDI_OUTPUTS: fn() -> Result<Vec<String>, MidiError> = crate::midi::output_ports;
+
+/// Unit tests list one output and never open the ALSA sequencer.
+#[cfg(test)]
+const MIDI_OUTPUTS: fn() -> Result<Vec<String>, MidiError> = || Ok(vec!["Test output".into()]);
+
 impl Context {
     /// The configured audio backends advertised to clients. The device
     /// that `open` runs names its channels.
@@ -610,6 +618,8 @@ impl Context {
             aes67_master: settings.aes67_master,
             workers: settings.workers,
             budget: settings.budget_percent.map(BudgetPercent::get),
+            midi_outputs: settings.midi_outputs.clone(),
+            midi_outputs_available: MIDI_OUTPUTS().ok(),
         }
     }
 
@@ -1241,12 +1251,12 @@ impl Clients {
     }
 }
 
-/// The MIDI and OSC inputs. Control thread.
+/// The MIDI ports and the OSC listener. Control thread.
 struct Inputs {
     hub: Hub,
     /// Where each MIDI message also goes, for MIDI learn.
     learn: mpsc::SyncSender<MidiEvent>,
-    midi: Option<MidiInputs>,
+    midi: Option<MidiPorts>,
     midi_status: InputStatus<MidiError>,
     /// When to reconnect the MIDI inputs next.
     midi_reconnect: Instant,
@@ -1257,9 +1267,9 @@ struct Inputs {
 }
 
 impl Inputs {
-    /// Opens the MIDI inputs that the settings name; each message also goes
-    /// to `learn`. OSC starts with [`Inputs::follow`].
-    fn start(hub: Hub, midi_inputs: &[String], learn: mpsc::SyncSender<MidiEvent>) -> Self {
+    /// Opens the MIDI ports that the settings name; each input message
+    /// also goes to `learn`. OSC starts with [`Inputs::follow`].
+    fn start(hub: Hub, settings: &Settings, learn: mpsc::SyncSender<MidiEvent>) -> Self {
         let mut inputs = Self {
             hub,
             learn,
@@ -1270,20 +1280,20 @@ impl Inputs {
             osc_status: InputStatus::Off,
             osc_settings: None,
         };
-        inputs.open_midi(midi_inputs);
+        inputs.open_midi(&settings.midi_inputs, &settings.midi_outputs);
         inputs
     }
 
-    /// Opens the MIDI inputs `names` in place of the open ones.
-    fn open_midi(&mut self, names: &[String]) {
-        // An input port opens once: the old inputs close first.
+    /// Opens the MIDI ports `inputs` and `outputs` in place of the open ones.
+    fn open_midi(&mut self, inputs: &[String], outputs: &[String]) {
+        // An input port opens once: the old ports close first.
         if let Some(midi) = self.midi.take() {
             let _ = midi.stop();
         }
-        (self.midi, self.midi_status) = if names.is_empty() {
+        (self.midi, self.midi_status) = if inputs.is_empty() && outputs.is_empty() {
             (None, InputStatus::Off)
         } else {
-            match MidiInputs::start(names, &self.hub, Some(self.learn.clone())) {
+            match MidiPorts::start(inputs, outputs, &self.hub, Some(self.learn.clone())) {
                 Ok(mut midi) => {
                     let status = reconnected(midi.reconnect());
                     (Some(midi), status)
@@ -1510,8 +1520,8 @@ impl ControlLoop {
         if let Some(workers) = new.workers {
             self.context.pool = workers;
         }
-        if old.midi_inputs != new.midi_inputs {
-            self.inputs.open_midi(&new.midi_inputs);
+        if (&old.midi_inputs, &old.midi_outputs) != (&new.midi_inputs, &new.midi_outputs) {
+            self.inputs.open_midi(&new.midi_inputs, &new.midi_outputs);
         }
         if effects.contains(&HostEffect::NewSession) {
             self.manual.store(true, Ordering::Release);
@@ -1773,9 +1783,12 @@ fn takes_clock_rate(show: &Show) -> bool {
     show.channels.is_empty() && show.buses.is_empty()
 }
 
-/// The MIDI status after a reconnect.
-fn reconnected(reconnect: Result<(), MidiError>) -> InputStatus<MidiError> {
-    match reconnect {
+/// The MIDI status after a reconnect of the inputs and the outputs: the
+/// first failure.
+fn reconnected(
+    (inputs, outputs): (Result<(), MidiError>, Result<(), MidiError>),
+) -> InputStatus<MidiError> {
+    match inputs.and(outputs) {
         Ok(()) => InputStatus::Running,
         Err(error) => InputStatus::Failed(Arc::new(error)),
     }
@@ -2235,7 +2248,7 @@ mod tests {
         let settings = context.settings.clone();
         let (hub, inbox) = Inbox::new();
         let (learn_tx, learn) = mpsc::sync_channel(LEARN_CAPACITY);
-        let mut inputs = Inputs::start(hub.clone(), &[], learn_tx.clone());
+        let mut inputs = Inputs::start(hub.clone(), &context.settings, learn_tx.clone());
         inputs.follow(session.control.show().osc);
         let report = inputs.report(&session.status).report();
         let control = ControlLoop {
@@ -2924,6 +2937,11 @@ mod tests {
                 assert_eq!(settings.name, "Lambda");
                 assert_eq!(settings.block, audio::DEFAULT_FRAMES);
                 assert_eq!(settings.midi_available, Some(vec!["Test input".into()]));
+                assert!(settings.midi_outputs.is_empty());
+                assert_eq!(
+                    settings.midi_outputs_available,
+                    Some(vec!["Test output".into()])
+                );
                 let first = seen.iter().find_map(|message| match message {
                     EngineMessage::Hello(hello) => Some(hello.run),
                     _ => None,
@@ -2935,6 +2953,7 @@ mod tests {
                     vec![HostChange::TunnelInterfaces(vec!["10.0.0.300".into()])],
                     vec![HostChange::Aes67Interface(Some("10.0.0.2/33".into()))],
                     vec![HostChange::Budget(0)],
+                    vec![HostChange::MidiOutputs(vec!["Lamps\n".into()])],
                 ] {
                     assert!(
                         matches!(

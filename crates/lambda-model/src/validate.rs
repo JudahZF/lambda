@@ -416,7 +416,7 @@ impl Show {
             match binding.action {
                 MidiAction::SetParam { target, min, max } => {
                     let (_, spec) = self.param(&target)?;
-                    if !spec.can_ramp() {
+                    if !matches!(spec, ValueSpec::Number { .. }) {
                         return Err(ModelError::MidiTarget(target));
                     }
                     for value in [min, max] {
@@ -431,6 +431,16 @@ impl Show {
                 }
                 MidiAction::RecallScene(scene) => {
                     self.scene(scene)?;
+                }
+                MidiAction::Toggle(target) => {
+                    if self.param(&target)?.1 != ValueSpec::Switch {
+                        return Err(ModelError::MidiTarget(target));
+                    }
+                }
+                MidiAction::SetTo { target, value } => {
+                    if !self.param(&target)?.1.accepts(value) {
+                        return Err(ModelError::MidiTarget(target));
+                    }
                 }
             }
         }

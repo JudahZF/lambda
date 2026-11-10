@@ -146,6 +146,8 @@ impl FakeLink {
                 aes67_master: Some(250),
                 workers: None,
                 budget: None,
+                midi_outputs: Vec::new(),
+                midi_outputs_available: Some(vec!["X-Touch".to_owned(), "Lamps".to_owned()]),
             },
             host_requests: Vec::new(),
             port_names: (Vec::new(), Vec::new()),
@@ -868,6 +870,7 @@ fn fake_change(settings: &mut HostSettings, change: &HostChange) -> Result<(), &
             settings.block = *frames;
         }
         HostChange::MidiInputs(names) => settings.midi_inputs.clone_from(names),
+        HostChange::MidiOutputs(names) => settings.midi_outputs.clone_from(names),
         HostChange::TunnelInterfaces(texts) => {
             if texts.len() > 2 || !texts.iter().all(|text| ipv4(text)) {
                 return Err("the Tunnel interface needs an IPv4 address");

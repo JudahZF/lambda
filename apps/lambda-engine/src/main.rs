@@ -108,12 +108,18 @@ fn run(command: cli::Command) -> Result<()> {
             }
         }
         cli::Command::Midi => {
-            let ports = lambda_host::midi::input_ports()?;
-            if ports.is_empty() {
-                println!("No MIDI inputs found.");
-            }
-            for port in ports {
-                println!("{port}");
+            for (kind, ports) in [
+                ("inputs", lambda_host::midi::input_ports()?),
+                ("outputs", lambda_host::midi::output_ports()?),
+            ] {
+                if ports.is_empty() {
+                    println!("No MIDI {kind} found.");
+                } else {
+                    println!("MIDI {kind}:");
+                }
+                for port in ports {
+                    println!("  {port}");
+                }
             }
         }
         cli::Command::Render(options) => {
@@ -199,6 +205,7 @@ fn save_settings(options: &cli::Serve) -> Result<PluginSettings> {
         || options.port.is_some()
         || options.name.is_some()
         || !options.midi_inputs.is_empty()
+        || !options.midi_outputs.is_empty()
         || !options.tunnel_interfaces.is_empty()
         || !options.aes67.is_empty()
         || options.role != lambda_host::options::RoleOptions::default()
@@ -213,6 +220,9 @@ fn save_settings(options: &cli::Serve) -> Result<PluginSettings> {
         }
         if !options.midi_inputs.is_empty() {
             settings.midi_inputs.clone_from(&options.midi_inputs);
+        }
+        if !options.midi_outputs.is_empty() {
+            settings.midi_outputs.clone_from(&options.midi_outputs);
         }
         if let Some(a) = options.tunnel_interfaces.first() {
             settings.tunnel_interfaces = Some(lambda_host::tunnel::Interfaces {
@@ -245,7 +255,7 @@ fn print_start(host: &Host, plugins: &PluginSettings) {
         eprintln!("Audio is waiting: {error}. Control remains available.");
     }
     if let InputStatus::Failed(error) = status.midi {
-        eprintln!("MIDI input: {error}. Missing inputs are tried again every 2 s.");
+        eprintln!("MIDI: {error}. Missing ports are tried again every 2 s.");
     }
     if let InputStatus::Failed(error) = status.osc {
         eprintln!("OSC input did not start: {error}.");

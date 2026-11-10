@@ -26,7 +26,8 @@ pub struct HostReport {
     /// Empty when the show runs.
     #[n(2)]
     pub unadmitted: Vec<Reason>,
-    /// Key 3: the MIDI input.
+    /// Key 3: the MIDI ports, inputs and outputs. A failed port of either
+    /// kind fails it.
     #[n(3)]
     pub midi: InputReport,
     /// Key 4: the OSC input.
@@ -177,17 +178,17 @@ pub enum HostFault {
     Start(#[n(0)] String),
 }
 
-/// The state of a MIDI or OSC input. CDDL `input-report`.
+/// The state of the MIDI ports or the OSC listener. CDDL `input-report`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(flat)]
 pub enum InputReport {
-    /// Off: no MIDI input is set, or the show has OSC off.
+    /// Off: no MIDI port is set, or the show has OSC off.
     #[n(0)]
     Off,
     /// The input runs.
     #[n(1)]
     Running,
-    /// The input failed, for this reason. A missing MIDI input is retried.
+    /// The input failed, for this reason. A missing MIDI port is retried.
     #[n(2)]
     Failed(#[n(0)] String),
 }
@@ -235,4 +236,12 @@ pub struct HostSettings {
     /// Key 9: the admission budget in percent. Absent: 70.
     #[n(9)]
     pub budget: Option<u8>,
+    /// Key 10: the MIDI outputs to send feedback to, by port name. Absent:
+    /// none.
+    #[cbor(n(10), default, skip_if = "Vec::is_empty")]
+    pub midi_outputs: Vec<String>,
+    /// Key 11: the MIDI outputs that exist now. Absent when the host
+    /// cannot list them.
+    #[n(11)]
+    pub midi_outputs_available: Option<Vec<String>>,
 }

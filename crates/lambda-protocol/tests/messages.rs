@@ -421,6 +421,8 @@ fn engine_messages() -> Vec<EngineMessage> {
                     aes67_master: Some(250),
                     workers: NonZeroU16::new(4),
                     budget: Some(60),
+                    midi_outputs: vec!["X-Touch".into()],
+                    midi_outputs_available: Some(vec!["X-Touch".into(), "Lamps".into()]),
                 }),
                 effects: vec![
                     HostEffect::Now,
@@ -443,6 +445,8 @@ fn engine_messages() -> Vec<EngineMessage> {
                     aes67_master: None,
                     workers: None,
                     budget: None,
+                    midi_outputs: vec![],
+                    midi_outputs_available: None,
                 }),
                 effects: vec![],
             },
@@ -1197,4 +1201,55 @@ fn set_width_round_trips_and_matches_the_schema() {
         *width = 3;
     }
     assert!(cbor::decode::<Edit>(&bytes).is_err());
+}
+
+/// The MIDI actions of feedback work (`Toggle`, `SetTo`) in a show document,
+/// and the MIDI outputs host change, round-trip and match the schema.
+#[test]
+fn midi_actions_and_outputs_round_trip_and_match_the_schema() {
+    use lambda_model::{MidiAction, MidiBinding, Solo};
+    let mut show = example_show();
+    let pattern = |n| MidiPattern {
+        channel: MidiChannel::new(3).unwrap(),
+        message: MidiMessage::Note(U7::new(n).unwrap()),
+    };
+    show.midi.0.extend([
+        MidiBinding {
+            pattern: pattern(1),
+            action: MidiAction::Toggle(ParamRef::FxBypass(COMP)),
+        },
+        MidiBinding {
+            pattern: pattern(2),
+            action: MidiAction::SetTo {
+                target: ParamRef::Channel(VOX, ChannelParam::Source),
+                value: ParamValue::Source(SourceSide::B),
+            },
+        },
+        MidiBinding {
+            pattern: pattern(3),
+            action: MidiAction::SetTo {
+                target: ParamRef::Solo(StripRef::Channel(KICK)),
+                value: ParamValue::Solo(Solo::Pfl),
+            },
+        },
+    ]);
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema(
+        "show",
+        &cbor::encode(&show),
+        "a show with every MIDI action",
+    );
+
+    let change = HostChange::MidiOutputs(vec!["X-Touch".into()]);
+    assert_eq!(change.effect(&ClockSource::Tunnel), HostEffect::Now);
+    let request = ClientMessage::Request(
+        RequestId(1),
+        Request::Host(HostRequest::Change(vec![
+            change,
+            HostChange::MidiOutputs(vec![]),
+        ])),
+    );
+    round_trip(&request);
+    assert_matches_schema("client-message", &cbor::encode(&request), "MidiOutputs");
 }

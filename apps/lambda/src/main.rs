@@ -43,6 +43,7 @@ fn save_host_options(options: &cli::Options) -> Result<(), Box<dyn std::error::E
         || options.workers.is_some()
         || options.budget.is_some()
         || !options.midi_inputs.is_empty()
+        || !options.midi_outputs.is_empty()
         || !options.tunnel_interfaces.is_empty()
         || !options.aes67.is_empty()
     {
@@ -53,6 +54,9 @@ fn save_host_options(options: &cli::Options) -> Result<(), Box<dyn std::error::E
         }
         if !options.midi_inputs.is_empty() {
             settings.midi_inputs.clone_from(&options.midi_inputs);
+        }
+        if !options.midi_outputs.is_empty() {
+            settings.midi_outputs.clone_from(&options.midi_outputs);
         }
         if let Some(a) = options.tunnel_interfaces.first() {
             settings.tunnel_interfaces = Some(lambda_host::tunnel::Interfaces {
@@ -299,7 +303,7 @@ impl DesktopApp {
             notices.push(HostNotice {
                 action: None,
                 level: NoticeLevel::Warn,
-                title: "Local MIDI input",
+                title: "Local MIDI",
                 message: error.to_string(),
             });
         }

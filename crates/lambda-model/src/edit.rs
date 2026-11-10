@@ -352,10 +352,8 @@ impl Gone {
     /// True if `action` refers to the removed object.
     fn hits_action(self, action: &MidiAction) -> bool {
         match (self, action) {
-            (_, MidiAction::SetParam { target, .. }) => self.hits(target),
-            (Self::Strip(gone), MidiAction::ToggleMute(strip)) => gone == *strip,
             (Self::Scene(gone), MidiAction::RecallScene(scene)) => gone == *scene,
-            _ => false,
+            _ => action.target().is_some_and(|target| self.hits(&target)),
         }
     }
 }

@@ -867,6 +867,8 @@ pub fn action_text(show: &Show, action: &MidiAction) -> String {
             |_| "Recall a removed scene".to_owned(),
             |scene| format!("Recall {} {}", scene.number, scene.name),
         ),
+        MidiAction::Toggle(_) => "Toggle a switch".to_owned(),
+        MidiAction::SetTo { .. } => "Set a value".to_owned(),
     }
 }
 

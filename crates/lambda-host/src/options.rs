@@ -50,16 +50,40 @@ pub fn name(name: &str) -> Result<(), String> {
     }
 }
 
-/// Checks a MIDI input name: not empty, no control characters.
+/// Checks a MIDI input or output name: not empty, no control characters.
 ///
 /// # Errors
 /// The name is empty or has a control character.
-pub fn midi_input(name: &str) -> Result<(), String> {
+pub fn midi_port(name: &str) -> Result<(), String> {
     if name.is_empty() || name.chars().any(char::is_control) {
-        Err("a MIDI input name must be text without control characters".into())
+        Err("a MIDI port name must be text without control characters".into())
     } else {
         Ok(())
     }
+}
+
+/// Adds the MIDI port `name` to `names` once, after [`midi_port`].
+///
+/// # Errors
+/// The name is not valid.
+pub fn add_midi_port(names: &mut Vec<String>, name: &str) -> Result<(), String> {
+    midi_port(name)?;
+    if !names.iter().any(|other| other == name) {
+        names.push(name.to_owned());
+    }
+    Ok(())
+}
+
+/// The MIDI port names `names`, checked, without repeats.
+///
+/// # Errors
+/// A name is not valid ([`midi_port`]).
+fn midi_ports(names: &[String]) -> Result<Vec<String>, String> {
+    let mut ports = Vec::new();
+    for name in names {
+        add_midi_port(&mut ports, name)?;
+    }
+    Ok(ports)
 }
 
 /// Checks a PTP priority1 for AES67 master mode: 0 to 254. 255 means
@@ -87,16 +111,8 @@ pub fn change(settings: &mut crate::Settings, change: &HostChange) -> Result<(),
             settings.block =
                 BlockFrames::new(*frames).ok_or("the block size must be 1 to 1024 frames")?;
         }
-        HostChange::MidiInputs(names) => {
-            let mut inputs: Vec<String> = Vec::new();
-            for input in names {
-                midi_input(input)?;
-                if !inputs.contains(input) {
-                    inputs.push(input.clone());
-                }
-            }
-            settings.midi_inputs = inputs;
-        }
+        HostChange::MidiInputs(names) => settings.midi_inputs = midi_ports(names)?,
+        HostChange::MidiOutputs(names) => settings.midi_outputs = midi_ports(names)?,
         HostChange::TunnelInterfaces(texts) => {
             if texts.len() > 2 {
                 return Err(TUNNEL_PATHS.into());
