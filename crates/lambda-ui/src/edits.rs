@@ -14,8 +14,8 @@ use lambda_model::{
     ChannelId, ChannelParam, ChannelTemplate, Edit, FxId, FxInstance, FxKind, InputPatch,
     InsertCount, InsertSlot, IoChannel, Layer, LayerId, MidiAction, MidiBinding, MidiChannel,
     MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup, OutputPatch, OutputSource,
-    PacketTime, ParamRef, ParamSet, ParamValue, ParamValues, PluginFx, PluginRef,
-    STANDARD_TEMPLATE, SceneId, SendParam, Show, SourceSide, StereoMode, StreamId, StripRef,
+    PacketTime, ParamRef, ParamSet, ParamValue, PluginRef, PresetFx, PresetInput, PresetLabel,
+    STANDARD_TEMPLATE, SceneId, SendParam, Show, SourceSide, StreamId, StripPreset, StripRef,
     TemplateFx, TemplateId, U7, Width, channel_count, range,
 };
 
@@ -857,92 +857,18 @@ pub fn template_of(
     Ok((template, plugins))
 }
 
-/// What a copied insert holds: the FX kind, every parameter value and the
-/// bypass state, and for a plug-in its plug-in data (reference, values,
-/// state and latency reserve). It holds no ID, so it outlives its source.
-#[derive(Clone, Debug, PartialEq)]
-pub struct InsertCopy {
-    /// The kind.
-    pub kind: FxKind,
-    /// The catalogue parameter values.
-    pub params: ParamValues,
-    /// True if bypassed.
-    pub bypass: bool,
-    /// The plug-in data of a plug-in.
-    pub plugin: Option<Box<PluginFx>>,
-}
-
-impl InsertCopy {
-    /// The copy of `fx`.
-    pub fn of(fx: &FxInstance) -> Self {
-        Self {
-            kind: fx.kind,
-            params: fx.params.clone(),
-            bypass: fx.bypass,
-            plugin: fx.plugin.clone(),
-        }
-    }
-
-    /// A new FX instance with these settings, at `width`. A valid show
-    /// holds plug-in data that is valid on its own, so the copy of a
-    /// plug-in is valid too.
-    fn instance(&self, width: Width) -> FxInstance {
-        FxInstance {
-            id: FxId::generate(),
-            kind: self.kind,
-            width,
-            params: self.params.clone(),
-            bypass: self.bypass,
-            plugin: self.plugin.clone(),
-        }
-    }
-}
-
-/// The input values of a channel: trim, polarity, stereo mode and width,
-/// and alignment.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct InputCopy {
-    /// Trim, dB.
-    pub trim_db: f32,
-    /// Polarity invert, left (or mono) and right.
-    pub invert: [bool; 2],
-    /// Stereo mode; a stereo channel only takes it.
-    pub stereo_mode: StereoMode,
-    /// Stereo width, percent; a stereo channel only takes it.
-    pub stereo_width: f32,
-    /// Alignment, ms.
-    pub align_ms: f32,
-    /// Pan or balance.
-    pub pan: f32,
-}
-
-impl InputCopy {
-    /// The input values and the pan of `channel`.
-    pub fn of(channel: &Channel) -> Self {
-        Self {
-            trim_db: channel.trim_db,
-            invert: channel.invert,
-            stereo_mode: channel.stereo_mode,
-            stereo_width: channel.stereo_width,
-            align_ms: channel.align_ms,
-            pan: channel.pan,
-        }
-    }
-}
-
-/// What the clipboard holds.
+/// What the clipboard holds. An insert and a strip's processing are the
+/// model's preset types, so Paste and a preset recall use the same
+/// builders. They hold no IDs, so they outlive their source.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Copied {
-    /// One insert.
-    Insert(InsertCopy),
-    /// The processing of a strip: each insert position, and for a channel
-    /// its input values and pan.
-    Strip {
-        /// The insert positions in order.
-        inserts: Vec<Option<InsertCopy>>,
-        /// A channel's input values and pan.
-        input: Option<InputCopy>,
-    },
+    /// One insert: the kind, every value, the bypass, and for a plug-in its
+    /// plug-in data.
+    Insert(PresetFx),
+    /// The processing of a strip: each insert position, for a channel its
+    /// input values and pan, and its name and colour (Paste leaves those
+    /// out).
+    Strip(StripPreset),
     /// The sends of a strip.
     Sends(Vec<BusSend>),
 }
@@ -957,24 +883,52 @@ pub struct Clipboard {
     pub label: String,
 }
 
-/// The copy of `strip`'s processing: its inserts, and for a channel its
-/// input values and pan.
+/// The processing of `strip`: its inserts, for a channel its input values
+/// and pan, and its name and colour.
 ///
 /// # Errors
 ///
 /// [`ModelError::NotFound`] when the strip or one of its FX does not exist.
-pub fn copy_strip(show: &Show, strip: StripRef) -> Result<Copied, ModelError> {
-    let inserts = show
-        .strip(strip)?
+pub fn copy_strip(show: &Show, strip: StripRef) -> Result<StripPreset, ModelError> {
+    let view = show.strip(strip)?;
+    let inserts = view
         .inserts()
         .iter()
-        .map(|fx| fx.map(|id| show.fx(id).map(InsertCopy::of)).transpose())
+        .map(|fx| fx.map(|id| show.fx(id).map(PresetFx::of)).transpose())
         .collect::<Result<_, _>>()?;
     let input = match strip {
-        StripRef::Channel(id) => Some(InputCopy::of(show.channel(id)?)),
+        StripRef::Channel(id) => Some(PresetInput::of(show.channel(id)?)),
         StripRef::Bus(_) => None,
     };
-    Ok(Copied::Strip { inserts, input })
+    Ok(StripPreset {
+        inserts,
+        input,
+        label: Some(PresetLabel {
+            name: view.name().to_owned(),
+            colour: view.colour(),
+        }),
+    })
+}
+
+/// What a strip paste or a strip preset recall puts on the strip, of what
+/// the copy holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recall {
+    /// Every insert position.
+    pub inserts: bool,
+    /// A channel's input values and pan.
+    pub input: bool,
+    /// The name and the colour.
+    pub label: bool,
+}
+
+impl Recall {
+    /// What Paste puts on a strip: its processing, not its name and colour.
+    pub const PASTE: Self = Self {
+        inserts: true,
+        input: true,
+        label: false,
+    };
 }
 
 /// A transaction and parameter sets: what a paste or a reset sends. The
@@ -1005,7 +959,7 @@ impl Changes {
         show: &Show,
         slot: InsertSlot,
         current: Option<FxId>,
-        copy: Option<&InsertCopy>,
+        copy: Option<&PresetFx>,
     ) -> Result<(), ModelError> {
         let current = current.map(|id| show.fx(id)).transpose()?;
         match (current, copy) {
@@ -1024,7 +978,7 @@ impl Changes {
                 if let Some(copy) = copy {
                     let width = show.strip(slot.strip)?.width();
                     self.edits.push(Edit::CreateFx {
-                        fx: copy.instance(width),
+                        fx: copy.instance(FxId::generate(), width),
                         slot,
                     });
                 }
@@ -1045,8 +999,9 @@ impl Changes {
         self.set(ParamRef::FxBypass(fx.id), ParamValue::Switch(false));
     }
 
-    /// Sets the input values and the pan of `channel` to `input`.
-    fn set_input(&mut self, channel: &Channel, input: InputCopy) {
+    /// Sets the input values and the pan of `channel` to `input`. Right
+    /// polarity, stereo mode and stereo width go to a stereo channel only.
+    fn set_input(&mut self, channel: &Channel, input: PresetInput) {
         let param = |param| ParamRef::Channel(channel.id, param);
         self.set(param(ChannelParam::Trim), ParamValue::Number(input.trim_db));
         self.set(
@@ -1084,7 +1039,7 @@ impl Changes {
 pub fn paste_insert(
     show: &Show,
     slot: InsertSlot,
-    copy: &InsertCopy,
+    copy: &PresetFx,
 ) -> Result<Changes, ModelError> {
     let current = *show
         .strip(slot.strip)?
@@ -1096,38 +1051,56 @@ pub fn paste_insert(
     Ok(changes)
 }
 
-/// The changes that paste a strip's processing onto `strip`: position by
-/// position, the inserts of the copy (an empty one empties the target's
-/// position, and so does a position that the copy does not have); then,
-/// from a channel onto a channel, the input values and the pan. All or
-/// nothing.
+/// The changes that paste a strip's processing onto `strip`, or recall a
+/// strip preset: what `recall` asks for of what `copy` holds. The inserts
+/// go position by position (an empty one empties the target's position,
+/// and so does a position that the copy does not have); the input values
+/// and the pan only onto a channel; the name and the colour in the same
+/// transaction. All or nothing.
 ///
 /// # Errors
 ///
 /// [`ModelError::NoSuchSlot`] for the first position that the copy fills
-/// and the target does not have, and [`ModelError::NotFound`] when the
-/// strip does not exist.
+/// and the target does not have (when the inserts are recalled), and
+/// [`ModelError::NotFound`] when the strip does not exist.
 pub fn paste_strip(
     show: &Show,
     strip: StripRef,
-    inserts: &[Option<InsertCopy>],
-    input: Option<InputCopy>,
+    copy: &StripPreset,
+    recall: Recall,
 ) -> Result<Changes, ModelError> {
-    let positions = show.strip(strip)?.inserts();
-    if let Some(index) = (0u8..)
-        .zip(inserts)
-        .find(|(index, copy)| copy.is_some() && usize::from(*index) >= positions.len())
-        .map(|(index, _)| index)
-    {
-        return Err(ModelError::NoSuchSlot(InsertSlot { strip, index }));
-    }
+    let target = show.strip(strip)?;
+    let positions = target.inserts();
     let mut changes = Changes::default();
-    for (index, current) in (0u8..).zip(positions) {
-        let copy = inserts.get(usize::from(index)).and_then(Option::as_ref);
-        changes.put_insert(show, InsertSlot { strip, index }, *current, copy)?;
+    if recall.inserts {
+        if let Some(index) = (0u8..)
+            .zip(&copy.inserts)
+            .find(|(index, fx)| fx.is_some() && usize::from(*index) >= positions.len())
+            .map(|(index, _)| index)
+        {
+            return Err(ModelError::NoSuchSlot(InsertSlot { strip, index }));
+        }
+        for (index, current) in (0u8..).zip(positions) {
+            let fx = copy.inserts.get(usize::from(index)).and_then(Option::as_ref);
+            changes.put_insert(show, InsertSlot { strip, index }, *current, fx)?;
+        }
     }
-    if let (StripRef::Channel(id), Some(input)) = (strip, input) {
+    if let (true, StripRef::Channel(id), Some(input)) = (recall.input, strip, copy.input) {
         changes.set_input(show.channel(id)?, input);
+    }
+    if let (true, Some(label)) = (recall.label, &copy.label) {
+        if label.name != target.name() {
+            changes.edits.push(Edit::RenameStrip {
+                strip,
+                name: label.name.clone(),
+            });
+        }
+        if label.colour != target.colour() {
+            changes.edits.push(Edit::SetColour {
+                strip,
+                colour: label.colour,
+            });
+        }
     }
     Ok(changes)
 }
@@ -1200,7 +1173,7 @@ pub fn reset_strip(show: &Show, strip: StripRef) -> Result<Vec<ParamSet>, ModelE
         StripRef::Channel(id) => {
             let channel = show.channel(id)?;
             let fresh = Channel::new(id, "", channel.width, InsertCount::Four);
-            changes.set_input(channel, InputCopy::of(&fresh));
+            changes.set_input(channel, PresetInput::of(&fresh));
         }
         StripRef::Bus(id) => {
             let bus = show.bus(id)?;
@@ -1550,7 +1523,7 @@ mod tests {
         let mut show = mix_show();
         let kick = strip(&show, 0);
         let source = shaped_eq(Width::Mono);
-        let copy = InsertCopy::of(&source);
+        let copy = PresetFx::of(&source);
         let slot = |index| InsertSlot { strip: kick, index };
 
         let empty = paste_insert(&show, slot(0), &copy).expect("it builds");
@@ -1615,12 +1588,10 @@ mod tests {
         )
         .expect("it builds")])
             .expect("the delay applies");
-        let Copied::Strip { inserts, input } = copy_strip(&show, vox).expect("it copies") else {
-            unreachable!("a strip copy")
-        };
+        let copy = copy_strip(&show, vox).expect("it copies");
         let before = show.clone();
         assert_eq!(
-            paste_strip(&show, kick, &inserts, input),
+            paste_strip(&show, kick, &copy, Recall::PASTE),
             Err(ModelError::NoSuchSlot(InsertSlot {
                 strip: kick,
                 index: 6
@@ -1630,8 +1601,11 @@ mod tests {
         assert_eq!(show, before, "nothing changed");
 
         // Without the gate in position 7, Vox fits on the stereo Keys.
-        let fits: Vec<_> = inserts.iter().take(4).cloned().collect();
-        let changes = paste_strip(&show, keys, &fits, input).expect("it fits");
+        let fits = StripPreset {
+            inserts: copy.inserts.iter().take(4).cloned().collect(),
+            ..copy
+        };
+        let changes = paste_strip(&show, keys, &fits, Recall::PASTE).expect("it fits");
         apply(&mut show, &changes);
         assert!(
             insert(&show, keys, 0).is_none(),
@@ -1646,6 +1620,7 @@ mod tests {
         assert_eq!(channel.trim_db.to_bits(), 6.0f32.to_bits());
         assert_eq!(channel.invert, [true, false]);
         assert_eq!(channel.pan.to_bits(), (-40.0f32).to_bits());
+        assert_eq!(channel.name, "Keys", "Paste leaves the name");
     }
 
     /// Pasted sends add what the target lacks and take every value of the
@@ -1705,12 +1680,165 @@ mod tests {
         assert_eq!(reset.params, ParamValues::defaults(FxKind::Eq4));
         assert!(!reset.bypass);
         let fresh = Channel::new(ChannelId::generate(), "", Width::Stereo, InsertCount::Four);
-        assert_eq!(InputCopy::of(&show.channels[2]), InputCopy::of(&fresh));
+        assert_eq!(PresetInput::of(&show.channels[2]), PresetInput::of(&fresh));
 
         let bus = StripRef::Bus(show.buses[0].id);
         show.buses[0].pan = 20.0;
         show.apply_sets(&reset_strip(&show, bus).expect("it builds"))
             .expect("the bus reset applies");
         assert_eq!(show.buses[0].pan.to_bits(), 0.0f32.to_bits());
+    }
+
+    /// A factory FX preset applies through the paste builder: onto an
+    /// instance of its kind as sets of every value and the bypass, with no
+    /// structural edit, so the operator hears it on the same instance; onto
+    /// an empty position as a new FX.
+    #[test]
+    fn an_fx_preset_applies_as_a_paste() {
+        let preset = lambda_model::factory_presets()
+            .find_map(|preset| match preset.body {
+                lambda_model::PresetBody::Fx(fx) if fx.kind == FxKind::Compressor => Some(fx),
+                _ => None,
+            })
+            .expect("a factory compressor preset");
+        let mut show = mix_show();
+        let kick = strip(&show, 0);
+        let slot = |index| InsertSlot { strip: kick, index };
+        show.apply(&[create_fx(&show, slot(0), FxKind::Compressor).expect("it builds")])
+            .expect("a compressor applies");
+        let id = insert(&show, kick, 0).expect("the compressor").id;
+        show.apply_sets(&[ParamSet {
+            target: ParamRef::FxBypass(id),
+            value: ParamValue::Switch(!preset.bypass),
+            ramp: None,
+        }])
+        .expect("the bypass applies");
+
+        let changes = paste_insert(&show, slot(0), &preset).expect("it builds");
+        assert!(changes.edits.is_empty(), "no structural edit");
+        assert_eq!(changes.sets.len(), FxKind::Compressor.params().len() + 1);
+        apply(&mut show, &changes);
+        let fx = insert(&show, kick, 0).expect("the same compressor");
+        assert_eq!(fx.id, id);
+        assert_eq!(PresetFx::of(fx).bypass, preset.bypass);
+        for desc in FxKind::Compressor.params() {
+            assert_eq!(
+                fx.params.value(desc).to_bits(),
+                preset.params.value(desc).to_bits(),
+                "{}",
+                desc.key
+            );
+        }
+
+        let empty = paste_insert(&show, slot(1), &preset).expect("it builds");
+        assert!(matches!(empty.edits[..], [Edit::CreateFx { .. }]));
+        apply(&mut show, &empty);
+        let made = insert(&show, kick, 1).expect("a new compressor");
+        assert_eq!(made.params, preset.params);
+    }
+
+    /// A strip preset recalls what each switch asks for, and only that:
+    /// the inserts, the input values and pan, the name and colour. One that
+    /// fills a position the strip lacks is refused whole, as
+    /// `Preset::fits` says, unless the inserts are left out.
+    #[test]
+    fn a_strip_preset_recalls_what_the_switches_ask() {
+        let mut show = mix_show();
+        let (kick, vox) = (strip(&show, 0), strip(&show, 1));
+        let eq = shaped_eq(Width::Mono);
+        show.channels[1].inserts[0] = Some(eq.id);
+        show.channels[1].trim_db = 9.0;
+        show.channels[1].colour = lambda_model::Colour { r: 1, g: 2, b: 3 };
+        show.fx = vec![eq];
+        let preset = copy_strip(&show, vox).expect("it copies");
+        let none = Recall {
+            inserts: false,
+            input: false,
+            label: false,
+        };
+        assert_eq!(
+            paste_strip(&show, kick, &preset, none),
+            Ok(Changes::default())
+        );
+        let each = [
+            Recall {
+                inserts: true,
+                ..none
+            },
+            Recall {
+                input: true,
+                ..none
+            },
+            Recall {
+                label: true,
+                ..none
+            },
+        ];
+        for recall in each {
+            let mut target = show.clone();
+            let changes = paste_strip(&target, kick, &preset, recall).expect("it fits");
+            apply(&mut target, &changes);
+            let kick_now = &target.channels[0];
+            assert_eq!(kick_now.inserts[0].is_some(), recall.inserts);
+            assert_eq!(kick_now.trim_db.to_bits() == 9.0f32.to_bits(), recall.input);
+            assert_eq!(kick_now.name == "Vox", recall.label);
+            assert_eq!(kick_now.colour == show.channels[1].colour, recall.label);
+        }
+
+        let mut late = preset.clone();
+        late.inserts[5] = late.inserts[0].clone();
+        let stored = lambda_model::Preset {
+            id: lambda_model::PresetId::generate(),
+            name: "Late".into(),
+            factory: false,
+            body: lambda_model::PresetBody::Strip(late.clone()),
+        };
+        assert!(!stored.fits(4));
+        assert_eq!(
+            paste_strip(&show, kick, &late, Recall::PASTE),
+            Err(ModelError::NoSuchSlot(InsertSlot {
+                strip: kick,
+                index: 5
+            }))
+        );
+        let input_only = Recall {
+            input: true,
+            ..none
+        };
+        assert!(paste_strip(&show, kick, &late, input_only).is_ok());
+    }
+
+    /// Right polarity, stereo mode and stereo width go to a stereo channel
+    /// only: a mono channel has none of them, so no set names them.
+    #[test]
+    fn stereo_input_values_skip_a_mono_channel() {
+        let mut show = mix_show();
+        show.channels[2].stereo_mode = lambda_model::StereoMode::MidSide;
+        show.channels[2].stereo_width = 30.0;
+        show.channels[2].invert = [false, true];
+        let keys = copy_strip(&show, strip(&show, 2)).expect("it copies");
+        let stereo_only = |set: &ParamSet| {
+            matches!(
+                set.target,
+                ParamRef::Channel(
+                    _,
+                    ChannelParam::InvertRight | ChannelParam::StereoMode | ChannelParam::StereoWidth
+                )
+            )
+        };
+        let input = Recall {
+            inserts: false,
+            input: true,
+            label: false,
+        };
+        let onto_kick = paste_strip(&show, strip(&show, 0), &keys, input).expect("it builds");
+        assert!(!onto_kick.sets.iter().any(stereo_only));
+        apply(&mut show, &onto_kick);
+        let mut copy = show.clone();
+        copy.channels[2].stereo_mode = lambda_model::StereoMode::LeftRight;
+        let back = paste_strip(&copy, strip(&copy, 2), &keys, input).expect("it builds");
+        assert_eq!(back.sets.iter().filter(|set| stereo_only(set)).count(), 3);
+        apply(&mut copy, &back);
+        assert_eq!(copy.channels[2].stereo_mode, lambda_model::StereoMode::MidSide);
     }
 }

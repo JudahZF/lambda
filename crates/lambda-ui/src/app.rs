@@ -10,14 +10,14 @@ use std::time::Duration;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     BusId, ChannelId, DirectTap, Edit, FxId, FxKind, InsertSlot, IoChannel, MidiPattern,
-    ModelError, OutputSource, ParamRef, ParamSet, ParamValue, SceneId, SendParam, Show, ShowId,
-    SourceSide, StreamId, StripRef, TemplateId,
+    ModelError, OutputSource, ParamRef, ParamSet, ParamValue, PresetFx, SceneId, SendParam, Show,
+    ShowId, SourceSide, StreamId, StripRef, TemplateId,
 };
 use lambda_protocol::{ClientToken, EngineKind, PluginRequest, Request, RequestId, ShowRequest};
 
 use crate::connect::Connector;
 use crate::edits::{
-    Changes, Clipboard, Copied, InsertCopy, NameStrips, NewBus, NewChannels, SendForm, copy_strip,
+    Changes, Clipboard, Copied, NameStrips, NewBus, NewChannels, Recall, SendForm, copy_strip,
     paste_insert, paste_sends, paste_strip, reset_insert, reset_strip,
 };
 use crate::link::{EngineLink, LinkState};
@@ -300,7 +300,7 @@ impl Target {
                 cx.online
                     && match (copied, target) {
                         (Some(Copied::Insert(_)), Self::Insert(slot)) => position(slot).is_some(),
-                        (Some(Copied::Strip { .. }), Self::Strip(_))
+                        (Some(Copied::Strip(_)), Self::Strip(_))
                         | (Some(Copied::Sends(_)), Self::Sends(_)) => true,
                         _ => false,
                     }
@@ -357,7 +357,7 @@ fn slot_name(show: &Show, slot: InsertSlot) -> String {
 }
 
 /// The name of an FX: its plug-in's name, or its kind's.
-fn fx_name(copy: &InsertCopy) -> String {
+pub(crate) fn fx_name(copy: &PresetFx) -> String {
     copy.plugin.as_ref().map_or_else(
         || copy.kind.name().to_owned(),
         |data| data.plugin.name.clone(),
@@ -382,12 +382,12 @@ fn copy(view: &mut View, show: &Show, target: Target) -> Result<String, String> 
         Target::Insert(slot) => {
             let fx =
                 fx_in(show, slot).ok_or_else(|| format!("{} is empty", slot_name(show, slot)))?;
-            let copy = InsertCopy::of(show.fx(fx).map_err(error)?);
+            let copy = PresetFx::of(show.fx(fx).map_err(error)?);
             let label = format!("{} from {}", fx_name(&copy), slot_name(show, slot));
             (Copied::Insert(copy), label)
         }
         Target::Strip(strip) => (
-            copy_strip(show, strip).map_err(error)?,
+            Copied::Strip(copy_strip(show, strip).map_err(error)?),
             format!("the processing of {}", name(strip)),
         ),
         Target::Sends(strip) => {
@@ -408,7 +408,7 @@ fn copy(view: &mut View, show: &Show, target: Target) -> Result<String, String> 
 }
 
 /// Sends `changes`: the transaction, then the parameter sets.
-fn send_changes(cx: &mut Cx<'_>, changes: Changes) {
+pub(crate) fn send_changes(cx: &mut Cx<'_>, changes: Changes) {
     if !changes.edits.is_empty() {
         cx.transact(changes.edits);
     }
@@ -430,9 +430,9 @@ fn paste(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String>
             paste_insert(show, slot, copy),
             format!("Pasted {label} to {}", slot_name(show, slot)),
         ),
-        (Copied::Strip { inserts, input }, Target::Strip(strip)) => {
+        (Copied::Strip(copy), Target::Strip(strip)) => {
             let changes =
-                paste_strip(show, strip, inserts, *input).map_err(|error| match error {
+                paste_strip(show, strip, copy, Recall::PASTE).map_err(|error| match error {
                     ModelError::NoSuchSlot(slot) => format!(
                         "{} has no insert {}, which the copy fills. Nothing is pasted",
                         name(strip),
@@ -1206,7 +1206,7 @@ fn verbs(ui: &mut Ui, cx: &mut Cx<'_>) {
     let clipboard = cx.view.clipboard.as_ref();
     let targets = match clipboard.map(|clip| &clip.copied) {
         Some(Copied::Insert(_)) => "insert positions",
-        Some(Copied::Strip { .. }) => "strip names",
+        Some(Copied::Strip(_)) => "strip names",
         Some(Copied::Sends(_)) => "Mix buttons",
         None => "targets",
     };
