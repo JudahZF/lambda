@@ -9,7 +9,7 @@ use egui::{Event, Pos2};
 use lambda_model::{
     Aes67Receive, Aes67Send, BusPreset, Change, Channel, ChannelId, ChannelParam, ClockSource,
     CueSource, DirectTap, Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, Layer,
-    LayerId, MidiAction, MidiChannel, MidiMessage, MidiPattern, ObjectRef, OutputPatch,
+    LayerId, LayerItem, MidiAction, MidiChannel, MidiMessage, MidiPattern, ObjectRef, OutputPatch,
     OutputSource, PacketTime, ParamGroup, ParamRef, ParamSet, ParamValue, PtpDomain, SendParam,
     Show, SourceSide, StreamId, StripRef, U7, Width,
 };
@@ -703,7 +703,7 @@ fn a_main_bus_on_a_layer_has_its_own_controls() {
     let mut show = demo_show();
     show.layers.layers = vec![Layer {
         id: LayerId(Uuid::from_u128(0xA)),
-        columns: vec![Some(StripRef::Bus(MAIN))],
+        columns: vec![Some(LayerItem::Bus(MAIN))],
     }];
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
@@ -1393,9 +1393,9 @@ fn custom_layers_live_in_the_show() {
     assert_eq!(
         layers[0].columns[..3],
         [
-            Some(StripRef::Channel(KEYS)),
-            Some(StripRef::Channel(VOX)),
-            Some(StripRef::Channel(KEYS)),
+            Some(LayerItem::Channel(KEYS)),
+            Some(LayerItem::Channel(VOX)),
+            Some(LayerItem::Channel(KEYS)),
         ]
     );
 
@@ -1404,7 +1404,7 @@ fn custom_layers_live_in_the_show() {
     assert_eq!(layers.len(), 3);
     assert_eq!(
         layers[2].columns,
-        [Some(StripRef::Channel(KICK))],
+        [Some(LayerItem::Channel(KICK))],
         "Kick was on no layer"
     );
     let painted = ui.frames(2);
