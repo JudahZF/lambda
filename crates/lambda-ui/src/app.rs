@@ -1052,7 +1052,9 @@ impl LambdaApp {
         // place, disarms a change, disarms the verb, ends the spill, keeps
         // only the primary of a selection of many, ends the mix, or
         // dismisses the notice: the first that applies.
+        // While a plug-in's editor has the keys, Esc only takes them back.
         if host.pairing.is_none()
+            && !screens::plugin::holds_keys(ui.ctx())
             && ui.input(|input| input.key_pressed(egui::Key::Escape))
             && !cancel_typing(ui.ctx())
             && self.view.overlay.take().is_none()
@@ -1220,10 +1222,12 @@ impl LambdaApp {
                         .request(Request::Show(request))
                         .inspect(|id| self.view.setup.library.sent(*id, &asked))
                 }
-                Command::Plugin(request) => self
-                    .session
-                    .request(Request::Plugin(request))
-                    .inspect(|id| self.view.plugins.sent(*id, request)),
+                Command::Plugin(request) => {
+                    let asked = request.clone();
+                    self.session
+                        .request(Request::Plugin(request))
+                        .inspect(|id| self.view.plugins.sent(*id, &asked))
+                }
                 Command::Preset(request) => {
                     let asked = request.clone();
                     self.session
@@ -1333,7 +1337,10 @@ const F_KEYS: [egui::Key; 12] = [
 /// pointer does on the same control, through the same code.
 fn keyboard(ui: &Ui, cx: &mut Cx<'_>) {
     use egui::Key;
-    if cx.view.overlay.is_some() || ui.ctx().text_edit_focused() {
+    if cx.view.overlay.is_some()
+        || ui.ctx().text_edit_focused()
+        || screens::plugin::holds_keys(ui.ctx())
+    {
         return;
     }
     let Some(show) = cx.mirror.show() else {
