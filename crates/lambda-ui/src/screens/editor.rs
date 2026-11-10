@@ -7,20 +7,24 @@
 //! the same eight that a mixer column shows. An insert block drags onto an
 //! empty position of the strip. The selected block opens in a popout under
 //! the row: the input settings, or the FX of an insert. The sends and the
-//! output stay at the right. A bus's input popout has its input profile and
-//! lists its sources: the strips that send to it, each with its send.
+//! output stay at the right. A bus's input popout has its input profile,
+//! its trim, polarity and delay, where its pre-fader sends are taken, follow
+//! pan (stereo), and lists its sources: the strips that send to it, each
+//! with its send. A stereo channel's input popout also has its stereo mode
+//! and width.
 //! [`View::insert`](crate::app::View::insert) selects the block: `None` is
 //! the input.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    BusId, BusProfile, BusSend, ChannelParam, Colour, Edit, FxInstance, InsertSlot, ObjectRef,
-    ParamRef, ParamValue, SendParam, Show, Solo, SourceSide, Strip, StripRef, Tap, Width,
+    BusId, BusParam, BusProfile, BusSend, ChannelParam, Colour, Edit, FxInstance, InsertSlot,
+    ObjectRef, ParamRef, ParamValue, PreFaderPoint, SendParam, Show, Solo, SourceSide, StereoMode,
+    Strip, StripRef, Tap, Width, range,
 };
 
 use crate::app::{Armed, Cx, Overlay, Target};
 use crate::edits::{can_send, sources};
-use crate::scale::{Scale, fader_label};
+use crate::scale::{Curve, Format, Scale, fader_label};
 use crate::screens::fx;
 use crate::screens::mixer::{self, strip_label};
 use crate::screens::notice::reason_text;
@@ -43,6 +47,23 @@ const OUTPUT: f32 = 136.0;
 const BLOCK: f32 = 80.0;
 /// The gap between the popout and its block row, where the caret is.
 const CARET: f32 = 8.0;
+/// The delay of a bus.
+const BUS_DELAY: Scale = Scale {
+    min: *range::BUS_DELAY_MS.start(),
+    max: *range::BUS_DELAY_MS.end(),
+    curve: Curve::Linear,
+    format: Format::Ms,
+};
+/// The stereo width of a channel.
+const STEREO_WIDTH: Scale = Scale {
+    min: *range::STEREO_WIDTH.start(),
+    max: *range::STEREO_WIDTH.end(),
+    curve: Curve::Linear,
+    format: Format::Percent,
+};
+/// The speed of sound, in metres per millisecond: a delay reads also as a
+/// distance.
+const METRES_PER_MS: f32 = 0.343;
 
 /// Strip colours: muted tones that read on graphite. The first is "none".
 pub const PALETTE: [Colour; 9] = [
@@ -754,6 +775,7 @@ fn input_page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
         StripRef::Channel(id) => id,
         StripRef::Bus(id) => {
             bus_profile(ui, cx, show, id);
+            bus_input(ui, cx, show, id);
             bus_sources(ui, cx, show, id);
             return;
         }
@@ -818,6 +840,9 @@ fn input_page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
             }
         }
     });
+    if channel.width == Width::Stereo {
+        stereo_image(ui, cx, channel, id);
+    }
     if let Some(value) = slider(
         ui,
         id.with("align"),
@@ -854,6 +879,122 @@ fn bus_profile(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
             }
         }
     });
+}
+
+/// The stereo mode and width of a stereo channel.
+fn stereo_image(ui: &mut Ui, cx: &mut Cx<'_>, channel: &lambda_model::Channel, id: Id) {
+    let param = |param| ParamRef::Channel(channel.id, param);
+    row(ui, "Stereo mode", |ui| {
+        for mode in StereoMode::ALL {
+            let on = channel.stereo_mode == mode;
+            if toggle(ui, mode_name(mode), cx.online, on, Token::Text, None).clicked() && !on {
+                let code = ParamValue::Number(f32::from(mode.code()));
+                cx.set(param(ChannelParam::StereoMode), code);
+            }
+        }
+    });
+    if let Some(value) = slider(
+        ui,
+        id.with("width"),
+        "Width",
+        channel.stereo_width,
+        STEREO_WIDTH,
+        100.0,
+        cx.online,
+    ) {
+        cx.set(param(ChannelParam::StereoWidth), ParamValue::Number(value));
+    }
+    ui.add_space(space::S8);
+}
+
+/// The short name of a stereo mode.
+const fn mode_name(mode: StereoMode) -> &'static str {
+    match mode {
+        StereoMode::LeftRight => "L/R",
+        StereoMode::RightLeft => "R/L",
+        StereoMode::Mono => "Mono",
+        StereoMode::LeftLeft => "L/L",
+        StereoMode::RightRight => "R/R",
+        StereoMode::MidSide => "M/S",
+    }
+}
+
+/// The input of a bus: trim and polarity of its sum, its delay (in ms, and
+/// the distance at the speed of sound), where its pre-fader sends are taken
+/// (a pick sends `SetPreFaderPoint`), and follow pan for a stereo bus.
+fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
+    let Ok(bus) = show.bus(bus_id) else {
+        return;
+    };
+    let id = Id::new(("bus-input", bus_id));
+    let param = |param| ParamRef::Bus(bus_id, param);
+    ui.set_max_width(ui.available_width().min(520.0));
+    if let Some(value) = slider(
+        ui,
+        id.with("trim"),
+        "Trim",
+        bus.trim_db,
+        Scale::TRIM,
+        0.0,
+        cx.online,
+    ) {
+        cx.set(param(BusParam::Trim), ParamValue::Number(value));
+    }
+    ui.add_space(space::S8);
+    row(ui, "Polarity", |ui| {
+        let sides: &[(&str, usize, BusParam)] = match bus.width {
+            Width::Mono => &[("Invert", 0, BusParam::InvertLeft)],
+            Width::Stereo => &[
+                ("Invert L", 0, BusParam::InvertLeft),
+                ("Invert R", 1, BusParam::InvertRight),
+            ],
+        };
+        for (label, index, target) in sides {
+            let on = bus.invert[*index];
+            if toggle(ui, label, cx.online, on, Token::Text, None).clicked() {
+                cx.set(param(*target), ParamValue::Switch(!on));
+            }
+        }
+    });
+    let metres = bus.delay_ms * METRES_PER_MS;
+    if let Some(value) = slider(
+        ui,
+        id.with("delay"),
+        &format!("Delay · {metres:.1} m"),
+        bus.delay_ms,
+        BUS_DELAY,
+        0.0,
+        cx.online,
+    ) {
+        cx.set(param(BusParam::Delay), ParamValue::Number(value));
+    }
+    ui.add_space(space::S8);
+    row(ui, "Pre-fader sends", |ui| {
+        for (label, point) in [
+            ("After inserts", PreFaderPoint::AfterInserts),
+            ("Before inserts", PreFaderPoint::BeforeInserts),
+        ] {
+            let on = bus.pre_point == point;
+            if toggle(ui, label, cx.online, on, Token::Text, None)
+                .on_hover_text("Where this bus takes its pre-fader sends on each strip")
+                .clicked()
+                && !on
+            {
+                cx.transact(vec![Edit::SetPreFaderPoint { bus: bus_id, point }]);
+            }
+        }
+    });
+    if bus.width == Width::Stereo {
+        row(ui, "Post-fader sends", |ui| {
+            let on = bus.follow_pan;
+            if toggle(ui, "Follow pan", cx.online, on, Token::Text, None)
+                .on_hover_text("Post-fader sends arrive through each strip's own pan")
+                .clicked()
+            {
+                cx.set(param(BusParam::FollowPan), ParamValue::Switch(!on));
+            }
+        });
+    }
 }
 
 /// The sources of a bus: Mix, which puts the sends to the bus on the
