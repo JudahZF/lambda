@@ -504,6 +504,7 @@ impl Factory {
                 params,
                 bypass: false,
                 plugin: None,
+                disabled: false,
             }),
         }
     }

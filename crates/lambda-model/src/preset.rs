@@ -62,9 +62,9 @@ pub const MAX_PRESET_NAME_BYTES: usize = 64;
 pub const MAX_PRESET_BYTES: usize = 960 * 1024;
 
 /// The settings of one FX: its kind, every parameter value, the bypass
-/// state, and for a plug-in its plug-in data. No ID and no width: a recall
-/// makes a new FX at the width of the strip. CDDL `preset-fx`; keys 0 to 2
-/// are those of `template-fx`.
+/// state, the disabled state, and for a plug-in its plug-in data. No ID and
+/// no width: a recall makes a new FX at the width of the strip. CDDL
+/// `preset-fx`; keys 0 to 2 and 4 are those of `template-fx`.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
 pub struct PresetFx {
@@ -82,6 +82,10 @@ pub struct PresetFx {
     /// latency reserve. Present exactly when `kind` is [`FxKind::Plugin`].
     #[n(3)]
     pub plugin: Option<Box<PluginFx>>,
+    /// Key 4: true if disabled, so a strip preset keeps the structure of
+    /// its inserts. Absent while false.
+    #[cbor(n(4), default, skip_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
 
 impl PresetFx {
@@ -92,6 +96,7 @@ impl PresetFx {
             params: fx.params.clone(),
             bypass: fx.bypass,
             plugin: fx.plugin.clone(),
+            disabled: fx.disabled,
         }
     }
 
@@ -105,6 +110,7 @@ impl PresetFx {
             bypass: self.bypass,
             plugin: self.plugin.clone(),
             key: None,
+            disabled: self.disabled,
         }
     }
 }
@@ -399,6 +405,7 @@ mod tests {
             params: ParamValues::default(),
             bypass: true,
             plugin: Some(Box::new(plugin)),
+            disabled: false,
         }
     }
 
@@ -410,6 +417,7 @@ mod tests {
             params,
             bypass: false,
             plugin: None,
+            disabled: false,
         }
     }
 

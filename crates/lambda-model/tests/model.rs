@@ -572,6 +572,7 @@ fn validation_names_each_fault() {
                     kind: FxKind::Plugin,
                     params: lambda_model::ParamValues::default(),
                     bypass: false,
+                    disabled: false,
                 });
             }),
             ModelError::TemplatePlugin {
@@ -1181,6 +1182,7 @@ fn template_fills_inserts_on_creation() {
         kind: FxKind::Gate,
         params: lambda_model::ParamValues::default(),
         bypass: false,
+        disabled: false,
     }));
     assert_eq!(
         long.edits(Channel::new(lead, "Lead", Width::Mono), 0, &mut new_id),

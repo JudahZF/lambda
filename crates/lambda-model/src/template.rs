@@ -28,6 +28,11 @@ pub struct TemplateFx {
     /// document while false, so older templates load unchanged.
     #[cbor(n(2), default, skip_if = "std::ops::Not::not")]
     pub bypass: bool,
+    /// Key 4: true if the new FX instance is disabled. Absent in the
+    /// document while false. Key 3 is free: `preset-fx` uses it for the
+    /// plug-in data, and both types use key 4 for this flag.
+    #[cbor(n(4), default, skip_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
 
 /// A named list of insert contents, for example HPF, gate, 4-band EQ and
@@ -49,8 +54,8 @@ pub struct ChannelTemplate {
 
 impl ChannelTemplate {
     /// The edits that add `channel` at position `at` and fill its inserts
-    /// from this template, each FX instance bypassed as its template
-    /// position says. `new_id` makes the ID of each new FX instance.
+    /// from this template, each FX instance bypassed and disabled as its
+    /// template position says. `new_id` makes the ID of each new FX instance.
     /// The channel's own inserts must be empty.
     ///
     /// # Errors
@@ -78,6 +83,7 @@ impl ChannelTemplate {
             let mut fx = FxInstance::new(new_id(), content.kind, width);
             fx.params.0.extend(&content.params.0);
             fx.bypass = content.bypass;
+            fx.disabled = content.disabled;
             edits.push(Edit::CreateFx {
                 fx,
                 slot: InsertSlot { strip, index },

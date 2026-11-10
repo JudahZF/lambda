@@ -216,6 +216,13 @@ pub struct FxInstance {
     /// templates and presets do not hold it.
     #[n(6)]
     pub key: Option<KeySource>,
+    /// Key 7: true if disabled. A disabled instance keeps its position and
+    /// every setting, and stays in scenes and presets, but the plan treats
+    /// its position as empty: no DSP, no latency, no rack slot. It is
+    /// structure, not a parameter: an edit sets it ([`crate::Edit::SetFxDisabled`])
+    /// and scenes do not hold it. Left out of the document while false.
+    #[cbor(n(7), default, skip_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
 
 /// Where a side-chain key comes from: a strip at one of its taps. CDDL
@@ -234,7 +241,8 @@ pub struct KeySource {
 }
 
 impl FxInstance {
-    /// A new instance with every parameter at its default, not bypassed.
+    /// A new instance with every parameter at its default, not bypassed and
+    /// not disabled.
     /// A [`FxKind::Plugin`] instance gets empty plug-in data; use
     /// [`FxInstance::plugin`] to name the plug-in.
     pub fn new(id: FxId, kind: FxKind, width: Width) -> Self {
@@ -246,6 +254,7 @@ impl FxInstance {
             bypass: false,
             plugin: (kind == FxKind::Plugin).then(Box::default),
             key: None,
+            disabled: false,
         }
     }
 

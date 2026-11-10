@@ -400,4 +400,9 @@ pub enum ModelError {
         #[n(1)]
         bus: BusId,
     },
+    /// A scope names an FX instance in more than one rule, or an FX rule
+    /// holds a group other than [`crate::ParamGroup::Inserts`].
+    #[error("a scope rule for {0:?} is not valid")]
+    #[n(58)]
+    FxRule(#[n(0)] FxId),
 }

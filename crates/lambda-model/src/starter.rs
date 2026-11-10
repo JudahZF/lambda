@@ -170,6 +170,7 @@ pub fn standard_template(id: TemplateId) -> ChannelTemplate {
             kind,
             params: ParamValues::default(),
             bypass,
+            disabled: false,
         })
     };
     ChannelTemplate {
