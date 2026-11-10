@@ -60,6 +60,7 @@ impl<B: Backend> TunnelClock<B> {
             output_latency: 0,
             io_priority: locked.priority(),
             ports: quanta_audio_io::PortNames::default(),
+            devices: None,
         };
         drop(locked);
         Ok(Self {

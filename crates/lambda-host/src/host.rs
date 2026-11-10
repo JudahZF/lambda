@@ -272,6 +272,10 @@ impl HostStatus {
             aes67: self.aes67.clone(),
             racks: self.racks.clone(),
             redundancy: self.redundancy.clone(),
+            devices: match &self.clock {
+                ClockStatus::Running(info) => info.devices.clone(),
+                ClockStatus::Waiting { .. } => None,
+            },
         }
     }
 }
@@ -630,6 +634,17 @@ impl Context {
             budget: settings.budget_percent.map(BudgetPercent::get),
             midi_outputs: settings.midi_outputs.clone(),
             midi_outputs_available: MIDI_OUTPUTS().ok(),
+            devices: settings
+                .devices
+                .iter()
+                .map(|device| lambda_protocol::ExtraDevice {
+                    uid: device.uid.clone(),
+                    name: device.name.clone(),
+                    inputs: device.inputs,
+                    outputs: device.outputs,
+                    present: self.devices.iter().any(|listed| listed.uid == device.uid),
+                })
+                .collect(),
         }
     }
 
@@ -661,6 +676,7 @@ impl Context {
                 name,
                 show.rate,
                 self.settings.block,
+                &self.settings.devices,
             )?)),
             ClockSource::Tunnel => {
                 let interfaces = self
@@ -1511,15 +1527,17 @@ impl ControlLoop {
     /// that the running clock uses starts a new session after the answer.
     fn change_settings(&mut self, state: &mut State, changes: &[HostChange]) -> Response {
         let mut settings = self.context.settings.clone();
+        let clock = show_of(state).clock.clone();
         for change in changes {
-            if let Err(reason) = crate::options::change(&mut settings, change) {
+            let checked =
+                crate::options::change(&mut settings, change, &clock, &self.context.devices);
+            if let Err(reason) = checked {
                 return Response::HostRefused(reason);
             }
         }
         if settings.save(&self.context.paths).is_err() {
             return Response::Failed(Failure::Storage);
         }
-        let clock = show_of(state).clock.clone();
         let effects: Vec<HostEffect> = changes.iter().map(|change| change.effect(&clock)).collect();
         let old = std::mem::replace(&mut self.context.settings, settings);
         let new = &self.context.settings;
@@ -2583,6 +2601,7 @@ mod tests {
             aes67: None,
             racks: Vec::new(),
             redundancy: None,
+            devices: None,
         };
         let mut clients = Clients {
             inbox,
@@ -2668,6 +2687,7 @@ mod tests {
             aes67: None,
             racks: Vec::new(),
             redundancy: None,
+            devices: None,
         };
         let mut clients = Clients {
             inbox,
@@ -2997,6 +3017,7 @@ mod tests {
                     vec![HostChange::Aes67Interface(Some("10.0.0.2/33".into()))],
                     vec![HostChange::Budget(0)],
                     vec![HostChange::MidiOutputs(vec!["Lamps\n".into()])],
+                    vec![HostChange::Devices(vec!["not-listed".into()])],
                 ] {
                     assert!(
                         matches!(

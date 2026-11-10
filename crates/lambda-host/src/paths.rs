@@ -21,6 +21,7 @@ use lambda_model::cbor::{self, CborError};
 use lambda_protocol::EngineId;
 use uuid::Uuid;
 
+use crate::audio::StoredDevice;
 use crate::redundancy::Role;
 use crate::tunnel::protect::Side;
 
@@ -215,7 +216,7 @@ impl Paths {
 }
 
 /// The version of the settings document.
-const SETTINGS_VERSION: u16 = 8;
+const SETTINGS_VERSION: u16 = 9;
 
 /// Version 1 settings, before explicit Tunnel interfaces.
 type LegacySettingsDocument = (u16, EngineId, String, u16, Vec<String>);
@@ -292,6 +293,26 @@ type Version7SettingsDocument = (
 );
 
 /// Version 8 adds the MIDI outputs for feedback.
+type Version8SettingsDocument = (
+    u16,
+    EngineId,
+    String,
+    u16,
+    Vec<String>,
+    Option<(InterfaceDocument, Option<InterfaceDocument>)>,
+    Option<std::num::NonZeroU16>,
+    Option<u8>,
+    Option<InterfaceDocument>,
+    Option<u8>,
+    Option<RoleDocument>,
+    u16,
+    Vec<String>,
+);
+
+/// An extra device: `[uid, name, inputs, outputs]`.
+type DeviceDocument = (String, String, u16, u16);
+
+/// Version 9 adds the extra local devices.
 type SettingsDocument = (
     u16,
     EngineId,
@@ -306,6 +327,7 @@ type SettingsDocument = (
     Option<RoleDocument>,
     u16,
     Vec<String>,
+    Vec<DeviceDocument>,
 );
 
 /// The host settings. The settings file keeps them between runs.
@@ -338,6 +360,9 @@ pub struct Settings {
     /// The block size that the host asks a local device for. A JACK server
     /// keeps its own. The default is [`crate::audio::DEFAULT_FRAMES`].
     pub block: BlockFrames,
+    /// The extra local devices that a Core Audio clock device runs with, in
+    /// channel order, with their counts when the operator added them.
+    pub devices: Vec<StoredDevice>,
 }
 
 /// The default AES67 master priority1: below the default of real
@@ -375,6 +400,7 @@ impl Settings {
                     role,
                     block,
                     midi_outputs,
+                    devices,
                 ) = document;
                 let block =
                     BlockFrames::new(block).ok_or(PathsError::Settings(CborError::Malformed))?;
@@ -420,6 +446,15 @@ impl Settings {
                     aes67_master,
                     role,
                     block,
+                    devices: devices
+                        .into_iter()
+                        .map(|(uid, name, inputs, outputs)| StoredDevice {
+                            uid,
+                            name,
+                            inputs,
+                            outputs,
+                        })
+                        .collect(),
                 })
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -436,6 +471,7 @@ impl Settings {
                     aes67_master: DEFAULT_AES67_MASTER,
                     role: Role::Standalone,
                     block: default_block(),
+                    devices: Vec::new(),
                 };
                 settings.save(paths)?;
                 Ok(settings)
@@ -481,6 +517,17 @@ impl Settings {
             },
             self.block.get(),
             self.midi_outputs.clone(),
+            self.devices
+                .iter()
+                .map(|device| {
+                    (
+                        device.uid.clone(),
+                        device.name.clone(),
+                        device.inputs,
+                        device.outputs,
+                    )
+                })
+                .collect(),
         );
         write_atomic(paths.settings(), &cbor::encode(&document))
     }
@@ -495,34 +542,39 @@ const fn default_block() -> BlockFrames {
 }
 
 /// Decodes a settings document of any version as the current version.
-/// Versions 1 to 7 get the defaults of the fields that they lack.
+/// Versions 1 to 8 get the defaults of the fields that they lack.
 fn migrate(bytes: &[u8]) -> Result<SettingsDocument, CborError> {
     let block = crate::audio::DEFAULT_FRAMES;
     cbor::decode::<SettingsDocument>(bytes)
     .or_else(|_| {
+        let (version, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, role, block, midi_outputs): Version8SettingsDocument = cbor::decode(bytes)?;
+        if version != 8 { return Err(CborError::UnknownValue); }
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, role, block, midi_outputs, Vec::new()))
+    })
+    .or_else(|_| {
         let (version, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, role, block): Version7SettingsDocument = cbor::decode(bytes)?;
         if version != 7 { return Err(CborError::UnknownValue); }
-        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, role, block, Vec::new()))
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, role, block, Vec::new(), Vec::new()))
     })
     .or_else(|_| {
         let (version, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, role): Version6SettingsDocument = cbor::decode(bytes)?;
         if !matches!(version, 5 | 6) { return Err(CborError::UnknownValue); }
-        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, role, block, Vec::new()))
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, role, block, Vec::new(), Vec::new()))
     })
     .or_else(|_| {
         let (version, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master): Version4SettingsDocument = cbor::decode(bytes)?;
         if version != 4 { return Err(CborError::UnknownValue); }
-        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, None, block, Vec::new()))
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, aes67_interface, aes67_master, None, block, Vec::new(), Vec::new()))
     })
     .or_else(|_| {
         let (version, engine, name, port, midi_inputs, interfaces, workers, budget): Version3SettingsDocument = cbor::decode(bytes)?;
         if version != 3 { return Err(CborError::UnknownValue); }
-        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, None, DEFAULT_AES67_MASTER, None, block, Vec::new()))
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, workers, budget, None, DEFAULT_AES67_MASTER, None, block, Vec::new(), Vec::new()))
     })
     .or_else(|_| {
         let (version, engine, name, port, midi_inputs, interfaces): Version2SettingsDocument = cbor::decode(bytes)?;
         if version != 2 { return Err(CborError::UnknownValue); }
-        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, None, None, None, DEFAULT_AES67_MASTER, None, block, Vec::new()))
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, interfaces, None, None, None, DEFAULT_AES67_MASTER, None, block, Vec::new(), Vec::new()))
     })
     .or_else(|_| {
         let (version, engine, name, port, midi_inputs): LegacySettingsDocument =
@@ -530,7 +582,7 @@ fn migrate(bytes: &[u8]) -> Result<SettingsDocument, CborError> {
         if version != 1 {
             return Err(CborError::UnknownValue);
         }
-        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, None, None, None, None, DEFAULT_AES67_MASTER, None, block, Vec::new()))
+        Ok((SETTINGS_VERSION, engine, name, port, midi_inputs, None, None, None, None, DEFAULT_AES67_MASTER, None, block, Vec::new(), Vec::new()))
     })
 }
 
@@ -766,6 +818,39 @@ mod tests {
         assert_eq!(Settings::load(&paths).unwrap(), settings);
         assert!(settings.midi_outputs.is_empty());
         settings.midi_outputs = vec!["X-Touch".into(), "Lamps".into()];
+        // Version 8 has no extra devices; version 9 keeps them in order.
+        let version8: Version8SettingsDocument = (
+            8,
+            settings.engine,
+            settings.name.clone(),
+            settings.port,
+            settings.midi_inputs.clone(),
+            version2.5,
+            settings.workers,
+            Some(60),
+            Some((u32::from(Ipv4Addr::new(192, 168, 10, 2)), 24)),
+            None,
+            Some((0, 7, Some("10.0.0.11:5190".to_owned()))),
+            256,
+            settings.midi_outputs.clone(),
+        );
+        write_atomic(paths.settings(), &cbor::encode(&version8)).unwrap();
+        assert_eq!(Settings::load(&paths).unwrap(), settings);
+        assert!(settings.devices.is_empty());
+        settings.devices = vec![
+            StoredDevice {
+                uid: "BuiltInMicrophoneDevice".into(),
+                name: "MacBook Pro Microphone".into(),
+                inputs: 1,
+                outputs: 0,
+            },
+            StoredDevice {
+                uid: "LoopbackAudio".into(),
+                name: "Loopback Audio".into(),
+                inputs: 2,
+                outputs: 2,
+            },
+        ];
         settings.save(&paths).unwrap();
         assert_eq!(Settings::load(&paths).unwrap(), settings);
         assert!(paths.remote_clients().is_dir());

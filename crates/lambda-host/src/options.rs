@@ -3,7 +3,11 @@
 
 use lambda_engine::cost::BudgetPercent;
 use lambda_engine::plan::BlockFrames;
+use lambda_model::ClockSource;
 use lambda_protocol::HostChange;
+use quanta_audio_io::{DeviceId, DeviceInfo, MAX_CHANNELS};
+
+use crate::audio::{StoredDevice, capped};
 
 /// The error when more than two Tunnel interfaces are given.
 pub const TUNNEL_PATHS: &str = "Tunnel has at most two interfaces (A and B)";
@@ -99,13 +103,96 @@ pub fn priority1(priority1: u8) -> Result<u8, String> {
     }
 }
 
+/// The extra devices of `uids`, in order, for a show on `clock`, with the
+/// devices of the last listing. A stored UID keeps its stored entry, also
+/// while its device is gone or is the clock. A new UID takes the name and
+/// the channel counts that its device has now.
+///
+/// # Errors
+/// A UID is in the list twice; a new UID is the clock device, is not
+/// listed or is not a Core Audio device; the clock device is a JACK server;
+/// or with a new UID, the clock device and the extra devices have more
+/// than [`MAX_CHANNELS`] channels in a direction.
+pub fn extra_devices(
+    stored: &[StoredDevice],
+    uids: &[String],
+    clock: &ClockSource,
+    devices: &[DeviceInfo],
+) -> Result<Vec<StoredDevice>, String> {
+    let clock = match clock {
+        ClockSource::Local(uid) => Some(uid),
+        ClockSource::Tunnel | ClockSource::Aes67 { .. } => None,
+    };
+    let clock_device = clock.and_then(|uid| devices.iter().find(|device| device.uid == *uid));
+    if !uids.is_empty() && clock_device.is_some_and(|device| device.id == DeviceId::Jack) {
+        return Err("a JACK server is one device: extra devices need a Core Audio clock".into());
+    }
+    let mut list: Vec<StoredDevice> = Vec::new();
+    let mut added = false;
+    for uid in uids {
+        if list.iter().any(|device| device.uid == *uid) {
+            return Err(format!("the device {uid:?} is in the list twice"));
+        }
+        if let Some(device) = stored.iter().find(|device| device.uid == *uid) {
+            list.push(device.clone());
+            continue;
+        }
+        if clock == Some(uid) {
+            return Err(format!("{uid:?} is the clock device"));
+        }
+        let device = devices
+            .iter()
+            .find(|device| device.uid == *uid)
+            .ok_or_else(|| format!("no audio device is named {uid:?}"))?;
+        if !matches!(device.id, DeviceId::CoreAudio(_)) {
+            return Err(format!("{uid:?} is not a Core Audio device"));
+        }
+        added = true;
+        list.push(StoredDevice {
+            uid: uid.clone(),
+            name: device.name.clone(),
+            inputs: capped(device.input_channels),
+            outputs: capped(device.output_channels),
+        });
+    }
+    if added {
+        let total = |own: u32, count: fn(&StoredDevice) -> u16| {
+            let extras = list
+                .iter()
+                .filter(|device| Some(&device.uid) != clock)
+                .map(|device| u32::from(count(device)));
+            u32::from(capped(own)) + extras.sum::<u32>()
+        };
+        let inputs = total(
+            clock_device.map_or(0, |device| device.input_channels),
+            |device| device.inputs,
+        );
+        let outputs = total(
+            clock_device.map_or(0, |device| device.output_channels),
+            |device| device.outputs,
+        );
+        if inputs.max(outputs) > u32::from(MAX_CHANNELS) {
+            return Err(format!(
+                "the devices have {inputs} inputs and {outputs} outputs; Lambda runs at most {MAX_CHANNELS} each way"
+            ));
+        }
+    }
+    Ok(list)
+}
+
 /// Applies one settings change of `HostRequest::Change` to `settings`,
-/// with the checks of the command line. A block size must be 1 to 1024.
+/// with the checks of the command line, for a show on `clock` with the
+/// listed `devices`. A block size must be 1 to 1024.
 ///
 /// # Errors
 /// The value is not valid; `settings` may hold earlier changes of the
 /// same request, so the caller drops them.
-pub fn change(settings: &mut crate::Settings, change: &HostChange) -> Result<(), String> {
+pub fn change(
+    settings: &mut crate::Settings,
+    change: &HostChange,
+    clock: &ClockSource,
+    devices: &[DeviceInfo],
+) -> Result<(), String> {
     match change {
         HostChange::Block(frames) => {
             settings.block =
@@ -143,6 +230,9 @@ pub fn change(settings: &mut crate::Settings, change: &HostChange) -> Result<(),
         HostChange::Name(text) => {
             name(text)?;
             settings.name.clone_from(text);
+        }
+        HostChange::Devices(uids) => {
+            settings.devices = extra_devices(&settings.devices, uids, clock, devices)?;
         }
     }
     Ok(())
@@ -317,5 +407,87 @@ impl RoleOptions {
             side,
             peer: Some(peer),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(uid: &str, id: DeviceId, inputs: u32, outputs: u32) -> DeviceInfo {
+        DeviceInfo {
+            id,
+            uid: uid.into(),
+            name: format!("{uid} name"),
+            input_channels: inputs,
+            output_channels: outputs,
+            sample_rates: Vec::new(),
+            buffer_sizes: None,
+            is_default_input: false,
+            is_default_output: false,
+        }
+    }
+
+    fn uids(uids: &[&str]) -> Vec<String> {
+        uids.iter().map(|uid| (*uid).to_owned()).collect()
+    }
+
+    /// The host refuses an extra device list that would make a wrong or
+    /// impossible layout, and keeps stored entries as they were stored, so
+    /// the layout does not move.
+    #[test]
+    fn extra_devices_are_checked_and_keep_their_stored_counts() {
+        let clock = ClockSource::Local("interface".into());
+        let listed = [
+            device("interface", DeviceId::CoreAudio(1), 18, 20),
+            device("mic", DeviceId::CoreAudio(2), 1, 0),
+            device("loopback", DeviceId::CoreAudio(3), 64, 64),
+            device("wide", DeviceId::CoreAudio(4), 100, 2),
+        ];
+        let list = extra_devices(&[], &uids(&["loopback", "mic"]), &clock, &listed).unwrap();
+        assert_eq!(
+            list.iter()
+                .map(|device| (device.uid.as_str(), device.name.as_str(), device.inputs, device.outputs))
+                .collect::<Vec<_>>(),
+            [("loopback", "loopback name", 64, 64), ("mic", "mic name", 1, 0)]
+        );
+
+        // A stored entry keeps its counts and stays while its device is
+        // gone or is the clock.
+        let mut stored = list.clone();
+        stored[0].inputs = 8;
+        let gone = [device("interface", DeviceId::CoreAudio(1), 18, 20)];
+        assert_eq!(
+            extra_devices(&stored, &uids(&["loopback", "mic"]), &clock, &gone).unwrap(),
+            stored
+        );
+        let on_mic = ClockSource::Local("mic".into());
+        assert_eq!(
+            extra_devices(&stored, &uids(&["mic"]), &on_mic, &listed).unwrap(),
+            stored[1..]
+        );
+        assert_eq!(extra_devices(&stored, &[], &clock, &gone).unwrap(), []);
+
+        for (list, clock, listed, refusal) in [
+            (&["mic", "mic"][..], &clock, &listed[..], "twice"),
+            (&["interface"], &clock, &listed, "is the clock device"),
+            (&["usb"], &clock, &listed, "no audio device"),
+            (&["loopback", "wide"], &clock, &listed, "at most 128"),
+            (
+                &["mic"],
+                &ClockSource::Local("jack".into()),
+                &[device("jack", DeviceId::Jack, 2, 2), device("mic", DeviceId::CoreAudio(2), 1, 0)],
+                "JACK",
+            ),
+            (
+                &["jack"],
+                &clock,
+                &[device("jack", DeviceId::Jack, 2, 2)],
+                "not a Core Audio device",
+            ),
+        ] {
+            let error = extra_devices(&[], &uids(list), clock, listed).unwrap_err();
+            assert!(error.contains(refusal), "{list:?}: {error}");
+        }
     }
 }
