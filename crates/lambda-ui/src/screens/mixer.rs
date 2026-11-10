@@ -973,6 +973,13 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         cx.commands.push(Command::Request(Request::ClearSolo));
     }
     let bottom = monitor_controls(ui, cx, show, inner, clear.rect.bottom());
+    let row =
+        |top: f32| Rect::from_min_size(Pos2::new(inner.left(), top), Vec2::new(inner.width(), ROW));
+    let talk = row(bottom + space::S6);
+    crate::screens::signals::talk(ui, cx, show, talk);
+    let entries = row(talk.bottom() + space::S4);
+    crate::screens::signals::entries(ui, cx, entries);
+    let bottom = entries.bottom();
     let silent = [Peak::default(); 2];
     let peaks = match cx.mirror.cue() {
         _ if !meters::cue_and_outputs(cx.mirror) => &[][..],

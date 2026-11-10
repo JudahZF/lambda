@@ -71,7 +71,8 @@ Top bar, left to right: `λ Lambda`, the show name with its channel and bus
 counts, the screen tabs, the verbs Copy, Paste and Reset with the armed
 verb and the clipboard in words (§3.1), "Soft keys…" while the show has no
 soft key (§3.2), while a mix or a group mix is active, the mix state (§4.1,
-§4.2), and while a spill is on, the spill state (§4.3).
+§4.2), while a spill is on, the spill state (§4.3), and while the
+generator or talkback is on, its state with Turn off (§4.4).
 At the right: the engine readouts in mono (DSP,
 misses, underruns, a waiting transaction, rate, block, latency, workers),
 then the engine pill (`PC · Online`, `Connecting`, `Offline`). Readouts
@@ -305,7 +306,8 @@ with the next free name (`DCA 1`, `Mute 1`). The cue column has the solo
 state, "When no solo" and the idle source, Clear solo (one `ClearSolo`
 request), "One solo" (the exclusive solo mode: a new solo clears the
 others; off, solos add up), Dim and Mono, "Monitor…" (a popover with the
-dim level, −40 to 0 dB, and the PFL trim, −24 to 0 dB), "Clear clips" (it
+dim level, −40 to 0 dB, and the PFL trim, −24 to 0 dB), Talk, "Talkback…"
+and "Generator…" (§4.4), "Clear clips" (it
 clears every clip latch, §5a), then the cue level. When the engine sends the cue meter, the level has the cue
 bus meter beside it (left and right, after the cue level), with its clip
 latch over it.
@@ -457,6 +459,33 @@ End spill, Spill again, a layer button of the rail (which then shows), and
 Edit. The layer that showed before comes back. A spill is UI state
 (`View::spill`), not show state; it ends when its DCA is removed. Mix
 mode works on the spilled columns as on a layer.
+
+### 4.4 Generator and talkback
+
+Talk on the cue column is on while the pointer holds it: the press turns
+talkback on, the release turns it off. A Shift-click latches it; a click
+on a latched Talk releases it. Lit, it fills with the warn tint. It is
+disabled until talkback has an input and a bus ("Talkback…" says how).
+The engine turns talkback off when the client that turned it on goes, so
+a lost link never leaves it open.
+
+"Talkback…" opens a popover: the input (every backend input with its name
+where the backend gives one, and None), the level (−inf to +10 dB), the
+destination buses as switches (one `SetSignalBus` edit each) and "Dim cue
+bus while talking" (on by default).
+
+"Generator…" opens a popover: the kind (Sine, White noise, Pink noise),
+the frequency (a slider with a typed value, and the presets 100 Hz,
+440 Hz, 1 kHz and 10 kHz; it acts on the sine), the level (−60 to −18
+dBFS: the peak of the sine, the RMS of the noise), the destination buses
+as switches, and On. On is one click, and it waits for a bus.
+
+While the generator is on, the top bar of every screen says so in the
+warn colour beside a warn dot, with its kind and level in words
+(`Generator on · Sine 1.00 kHz · -20 dBFS`), then "Turn off". While
+talkback is on, held or latched, it says `Talkback on`, then "Turn off".
+A test tone is never on without a word on the screen. As for every top
+bar action, a click outside an open popover first closes it.
 
 ## 5. Strip page
 
@@ -864,7 +893,9 @@ react and gives the reason on hover.
 - One shared token crate for Lambda and Superposition. Until then, a change
   to Superposition's tokens is copied here.
 - Undo, and Copy and Paste through the system clipboard.
-- Talkback and tap tempo soft keys (the features do not exist yet), and
-  soft keys on MIDI controllers (the MIDI map binds the same actions).
+- A momentary talkback soft key (a soft key's toggle can target the
+  talkback switch, but it latches), tap tempo soft keys (the feature does
+  not exist yet), and soft keys on MIDI controllers (the MIDI map binds the
+  same actions).
 - A keyboard map of the operator's own, more than one selected strip, and
   a routing overview.

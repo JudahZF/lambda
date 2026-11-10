@@ -162,6 +162,8 @@ pub enum Overlay {
     StripLibrary(StripRef),
     /// The soft key editor: the keys, and the form for one key.
     SoftKeys,
+    /// The popover of the generator or of talkback.
+    Signal(lambda_model::Signal),
 }
 
 /// A change that cannot be undone, after the first click on its action and
@@ -1318,6 +1320,7 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
         screens::softkeys::entry(&mut left, cx);
     }
     mix_states(&mut left, cx);
+    screens::signals::states(&mut left, cx);
     let right_rect = Rect::from_min_max(
         Pos2::new(left.min_rect().right() + space::S24, inner.top()),
         inner.max,
