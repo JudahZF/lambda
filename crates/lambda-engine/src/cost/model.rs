@@ -12,9 +12,10 @@ use crate::plan::BlockFrames;
 /// The table format. Version 2 (9 November 2026): a strip op includes the
 /// mute gain that its pre-fader sends read, a source op applies it, and the
 /// bus input and stereo image ops are new. Version 3 (10 November 2026):
-/// the limiter kind (27) is new; an older table has no cost for it. A table
-/// of an older version does not decode, so the host measures again.
-const FORMAT_VERSION: u16 = 3;
+/// the limiter kind (27) is new; an older table has no cost for it.
+/// Version 4 (10 November 2026): the generator and talkback ops are new. A
+/// table of an older version does not decode, so the host measures again.
+const FORMAT_VERSION: u16 = 4;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -111,6 +112,10 @@ impl CostModel {
         // stereo strip's per-frame arithmetic.
         ops.insert(Op::StereoImage, FIXED_NS + frames * 40);
         ops.insert(Op::IoChannel, 50 + frames / 8);
+        // Not measured on the reference machine: a guess from one f64 sine
+        // per frame, and from two gain stages.
+        ops.insert(Op::Generator, FIXED_NS + frames * 40);
+        ops.insert(Op::Talkback, FIXED_NS + frames * 20);
         Self {
             basis: BudgetBasis::Estimate,
             rate,
@@ -329,6 +334,8 @@ impl StoredOp {
                 };
             }
             Op::StereoImage => (5, Width::Stereo, 0),
+            Op::Generator => (6, Width::Mono, 0),
+            Op::Talkback => (7, Width::Mono, 0),
         };
         Self {
             tag,
@@ -358,6 +365,8 @@ impl StoredOp {
             (2, 0) => Ok(Op::Source(width)),
             (4, 0) => Ok(Op::BusInput(width)),
             (5, 0) if width == Width::Stereo => Ok(Op::StereoImage),
+            (6, 0) if width == Width::Mono => Ok(Op::Generator),
+            (7, 0) if width == Width::Mono => Ok(Op::Talkback),
             _ => Err(CalibrationError::Format("invalid op code".into())),
         }
     }
@@ -420,6 +429,8 @@ mod tests {
         }
         ops.insert(Op::StereoImage, 654);
         ops.insert(Op::IoChannel, 12);
+        ops.insert(Op::Generator, 987);
+        ops.insert(Op::Talkback, 76);
         let measured = CostModel::measured(SampleRate::Hz96000, block, ops, vec![0, 890, 1_234]);
         for model in [
             &measured,

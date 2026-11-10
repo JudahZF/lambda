@@ -3,10 +3,23 @@
 //! the member strips, and the strips' own ramps smooth them
 //! (`spec/dsp/base.md`, "DCA groups and mute groups"). So a membership edit
 //! needs no new plan: it is a change of those targets.
+//!
+//! Dim on talkback folds the same way: the cue dim target is the acting
+//! dim, the Dim switch or talkback on with its dim option
+//! (`spec/dsp/generator.md`, "Dim on talkback").
 
 use lambda_model::{
-    BusParam, ChannelParam, ParamRef, ParamValue, Show, Strip, StripRef, combined_fader_db,
+    BusParam, ChannelParam, CueParam, ParamRef, ParamValue, Show, Strip, StripRef, TalkbackParam,
+    combined_fader_db,
 };
+
+/// The cue dim target of `show`: its acting dim.
+fn dim_target(show: &Show) -> (ParamRef, ParamValue) {
+    (
+        ParamRef::Cue(CueParam::Dim),
+        ParamValue::Switch(show.acting_dim()),
+    )
+}
 
 /// The fader (`true`) or mute (`false`) parameter of `strip`.
 const fn gain_param(strip: StripRef, fader: bool) -> ParamRef {
@@ -30,7 +43,8 @@ fn acting_fader(show: &Show, strip: StripRef, current: &impl Fn(&Show, &ParamRef
 
 /// The plan targets that carry the value `value` of `target`. A strip
 /// fader or mute becomes the acting value; a DCA fader, a DCA mute and a
-/// mute group become the acting fader or mute of each member. Every other
+/// mute group become the acting fader or mute of each member; the cue dim
+/// becomes the acting dim, and talkback on also sets it. Every other
 /// target is its own. `show` holds the committed values; `current` gives
 /// the value of a fader now (a running ramp's value, else the show's).
 pub(super) fn dsp_targets(
@@ -91,13 +105,16 @@ pub(super) fn dsp_targets(
         (ParamRef::MuteGroup(id), _) => show
             .mute_group(id)
             .map_or_else(|_| Vec::new(), |group| mutes(&group.members)),
+        (ParamRef::Cue(CueParam::Dim), _) => vec![dim_target(show)],
+        (ParamRef::Talkback(TalkbackParam::On), _) => vec![(target, value), dim_target(show)],
         _ => vec![(target, value)],
     }
 }
 
 /// The fader and mute targets of every strip of `after` whose acting value
-/// differs from `before`: the result of a membership edit, or of a removed
-/// group.
+/// differs from `before`, and the cue dim if the acting dim differs: the
+/// result of a membership edit, a removed group, or a change of dim on
+/// talkback.
 pub(super) fn changed_gains(
     before: &Show,
     after: &Show,
@@ -113,6 +130,9 @@ pub(super) fn changed_gains(
         if muted != before.acting_mute(strip) {
             changes.push((gain_param(strip, false), ParamValue::Switch(muted)));
         }
+    }
+    if after.acting_dim() != before.acting_dim() {
+        changes.push(dim_target(after));
     }
     changes
 }

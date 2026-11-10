@@ -24,6 +24,7 @@ use super::analyser::{Analyser, TapSource};
 use super::layout::{Job, OutputPlan, OutputSignal, Target, side_index};
 use super::meters::MeteredFx;
 use super::rack::{Rack, RackStats};
+use super::signals::{Reads, Signals};
 use super::state::{
     Compensation, Cue, CueDelay, Insert, KeyFeed, Listen, Monitor, Source, StripState, Taps,
     linked_gain, pan_into, polarity,
@@ -72,6 +73,9 @@ pub struct Plan {
     /// count.
     scratch: Box<[AtomicRefCell<Planar>]>,
     cue: AtomicRefCell<Cue>,
+    /// The generator and talkback. The signals task owns them; the
+    /// destination buses read them in later layers.
+    signals: AtomicRefCell<Signals>,
     /// Scratch and compensation of each output patch entry, in patch order.
     /// Its output task owns it. A cue entry has none.
     outputs: Box<[AtomicRefCell<OutputState>]>,
@@ -251,7 +255,9 @@ impl Plan {
     /// ID and width; send and compensation state by (sending strip, its
     /// width, bus); a rack by strip, width and plug-in IDs. With a
     /// `previous` plan, a new strip or send fades in from off, and so does
-    /// a strip whose width changed, with its sends.
+    /// a strip whose width changed, with its sends. Without a `previous`
+    /// plan (an engine start), the generator and talkback start off,
+    /// whatever the show holds, so power-on never starts a tone.
     ///
     /// `racks` opens the lane of each new rack ([`RackHost::open`]); a
     /// carried rack keeps its lane. Without it, a new rack has no lane and
@@ -326,6 +332,7 @@ impl Plan {
             .map(|_| AtomicRefCell::new(Planar::new(2, frames)))
             .collect();
         let cue = new_cue(&layout, show);
+        let signals = Signals::new(rate, frames, show, fade);
         let meters = meter_cells(&layout);
         let outputs = layout
             .outputs
@@ -350,6 +357,7 @@ impl Plan {
             listen: Listen::new(frames),
             scratch,
             cue: AtomicRefCell::new(cue),
+            signals: AtomicRefCell::new(signals),
             outputs,
             carry,
             meters,
@@ -468,9 +476,9 @@ impl Plan {
     /// Makes this plan ready to replace `old`: moves the state of every
     /// surviving FX instance, strip, send and compensation delay from `old`
     /// into this plan (swaps cell contents, so `old` takes the unused new
-    /// state), then applies the show value of every slot as a target. A cue
-    /// solo delay moves only if its strip was soloed in `old`: otherwise
-    /// its history is stale.
+    /// state), and the generator and talkback always, then applies the show
+    /// value of every slot as a target. A cue solo delay moves only if its
+    /// strip was soloed in `old`: otherwise its history is stale.
     ///
     /// The lead calls it once, between blocks, before
     /// [`Pool::install`](crate::exec::Pool::install). If `old` is not the
@@ -504,6 +512,7 @@ impl Plan {
                     delay.set(self.layout.outputs[n].delay);
                 }
             }
+            swap(&self.signals, &old.signals);
             let mut cue = self.cue.borrow_mut();
             let mut old_cue = old.cue.borrow_mut();
             mem::swap(&mut cue.level, &mut old_cue.level);
@@ -626,6 +635,12 @@ impl Plan {
                     _ => {}
                 }
             }
+            (Target::Generator(param), value) => {
+                self.signals.borrow_mut().set_generator(param, value);
+            }
+            (Target::Talkback(param), value) => {
+                self.signals.borrow_mut().set_talkback(param, value);
+            }
             _ => {}
         }
     }
@@ -686,7 +701,8 @@ impl Plan {
         self.finish(index, taps, state, analysing);
     }
 
-    /// One bus: gathers its sources in order, trim and polarity, then
+    /// One bus: gathers its sources in order, then the generator and
+    /// talkback where it is their destination, trim and polarity, then
     /// [`Plan::finish`] (with the bus delay after the inserts).
     fn run_bus(&self, index: usize, analysing: u32) {
         let cell = &self.strips[index];
@@ -701,6 +717,10 @@ impl Plan {
         {
             let from = self.strips[plan.from].taps.borrow();
             (source.borrow_mut()).mix(&from, state.follow_pan, &mut scratch, &mut taps.pre);
+        }
+        let reads = self.layout.strips[index].signals;
+        if reads != Reads::default() {
+            self.signals.borrow().mix(reads, &mut taps.pre);
         }
         self.tap(index, MeterTap::Input, &taps.pre, analysing);
         state.input.trim(&mut taps.pre);
@@ -969,6 +989,10 @@ impl Program for Plan {
                     .for_each(|i| self.run_channel(i, analysing));
             }
             Some(Job::Bus(bus)) => self.run_bus(*bus, self.analyser.mask()),
+            Some(Job::Signals) => {
+                let input = self.input.borrow();
+                (self.signals.borrow_mut()).run(&self.layout.signals, &input);
+            }
             Some(Job::Cue) => self.run_cue(self.analyser.mask()),
             Some(Job::Outputs(entries)) => self.run_outputs(entries.clone()),
             None => {}

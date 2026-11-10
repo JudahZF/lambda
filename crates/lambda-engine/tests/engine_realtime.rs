@@ -5,8 +5,9 @@
 //! - Real-time rules (architecture section 4): the I/O side, the lead and
 //!   every pool helper run under `assert_no_alloc`. The show also uses
 //!   every strip input and send rule, a DCA group, a mute group and the
-//!   monitor section of the cue bus, and moves them during audio (a member
-//!   edit too). An allocation or a free
+//!   monitor section of the cue bus, the signal generator and talkback,
+//!   and moves them during audio (a member edit and a generator
+//!   destination edit too). An allocation or a free
 //!   there aborts the test binary. Each added channel runs with the FX
 //!   detail meters of its inserts, the output meters and an analyser tap
 //!   on, through every plan swap. Each added channel also changes to
@@ -39,10 +40,10 @@ use lambda_engine::{EngineConfig, EngineControl, start};
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
     ChannelTemplate, ClockSource, CueParam, Dca, DcaId, DirectTap, Edit, FxId, FxInstance,
-    GroupRef, InputPatch, InsertCount, InsertSlot, IoChannel, KeySource, MuteGroup, MuteGroupId,
-    ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues,
-    PreFaderPoint, Ramp, SendParam, Show, ShowId, Solo, SourceSide, StereoMode, StripRef, Tap,
-    TemplateFx, TemplateId,
+    GeneratorParam, GroupRef, InputPatch, InsertCount, InsertSlot, IoChannel, KeySource, MuteGroup,
+    MuteGroupId, ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues,
+    PreFaderPoint, Ramp, SendParam, Show, ShowId, Signal, Solo, SourceSide, StereoMode, StripRef,
+    TalkbackParam, Tap, TemplateFx, TemplateId,
 };
 use lambda_protocol::{
     EngineId, EngineMessage, Limit, MeterTap, Request, Response, SpectrumTap, StateMode, Subscribe,
@@ -197,7 +198,8 @@ fn lead_thread(mut lead: Lead, probe: &Probe) {
 /// delay.
 ///
 /// A DCA holds `fx`, `wide` and `stage`; a mute group holds `wide`. The cue
-/// bus plays on outputs 3 and 4, with `fx` on PFL and `wide` on AFL.
+/// bus plays on outputs 3 and 4, with `fx` on PFL and `wide` on AFL. The
+/// generator feeds `aux` and `stage`; talkback takes input 1 to `stage`.
 struct Fixture {
     show: Show,
     fx: ChannelId,
@@ -293,6 +295,9 @@ impl Fixture {
         let (dca_id, mute_id) = (dca.id, mute.id);
         show.dcas.push(dca);
         show.mute_groups.push(mute);
+        show.generator.buses = vec![aux_id, stage_id];
+        show.talkback.input = Some(IoChannel(1));
+        show.talkback.buses = vec![stage_id];
         show.validate().expect("the fixture show is valid");
         Self {
             show,
@@ -606,6 +611,46 @@ impl Driver {
         }]);
     }
 
+    /// Moves the generator (every kind, the level and a frequency ramp) and
+    /// talkback, takes the generator off `aux` or back (a plan swap during
+    /// a tone), and changes dim on talkback (no plan).
+    fn move_signals(&mut self, flip: bool) {
+        let generator = |param| ParamRef::Generator(param);
+        let talkback = |param| ParamRef::Talkback(param);
+        self.commit_sets(vec![
+            set(generator(GeneratorParam::On), ParamValue::Switch(true), 0),
+            set(
+                generator(GeneratorParam::Kind),
+                ParamValue::Number(if flip { 2.0 } else { 0.0 }),
+                0,
+            ),
+            set(
+                generator(GeneratorParam::Frequency),
+                ParamValue::Number(if flip { 100.0 } else { 5_000.0 }),
+                20,
+            ),
+            set(
+                generator(GeneratorParam::Level),
+                ParamValue::Number(if flip { -30.0 } else { -20.0 }),
+                0,
+            ),
+            set(talkback(TalkbackParam::On), ParamValue::Switch(flip), 0),
+            set(
+                talkback(TalkbackParam::Level),
+                ParamValue::Number(if flip { -6.0 } else { 0.0 }),
+                20,
+            ),
+        ]);
+        self.accept(vec![
+            Edit::SetSignalBus {
+                signal: Signal::Generator,
+                bus: self.fixture.aux,
+                on: !flip,
+            },
+            Edit::SetTalkbackDim(flip),
+        ]);
+    }
+
     /// Creates a delay on the aux bus, or removes it.
     fn toggle_aux_delay(&mut self) {
         let edit = match self.delay.take() {
@@ -794,6 +839,7 @@ fn live_engine_takes_transactions_and_sets_during_audio_without_allocation_or_gl
         driver.key_inserts(&inserts);
         driver.move_aux_path(id, &inserts, cycle % 2 == 1);
         driver.move_groups(cycle % 2 == 0);
+        driver.move_signals(cycle % 2 == 0);
         driver.wait_for_meter(id, inserts[0]);
         driver.make_stereo(id);
         driver.toggle_aux_delay();
