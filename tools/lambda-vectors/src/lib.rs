@@ -347,7 +347,14 @@ mod tests {
         }
     }
 
+    /// The committed bytes come from `x86_64` Linux. Kernels call the
+    /// platform maths library, so other platforms differ in the last bits
+    /// (`vector-format.md`).
     #[test]
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        ignore = "the committed bytes are exact only on x86_64 Linux"
+    )]
     fn committed_vectors_match_the_kernels() {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors");
         check(&directory).expect("reference vectors changed: run lambda-vectors generate");
