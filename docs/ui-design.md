@@ -2,8 +2,9 @@
 
 Status: implemented 6 November 2026; mix mode (§4.1), the verbs (§3.1),
 names, the layer drag and the effect views (§5.1) 9 November 2026; the
-Meters screen, the clip latch and the cue and output meters (§5a), and Go,
-Undo recall, scene notes and the scene lock (§6b) 10 November 2026. It
+Meters screen, the clip latch and the cue and output meters (§5a), the
+preset library (§5.2), and Go, Undo recall, scene notes and the scene lock
+(§6b) 10 November 2026. It
 replaces the Quanta Bench style (one monospace face, hairline columns,
 inverted selection). The style is
 Superposition's (`../superposition/docs/ui-design.md`), after T3 Code's
@@ -132,7 +133,10 @@ The targets:
   and Paste. Every send, with level, pan, tap and on.
 
 The clipboard (`View::clipboard`) holds values, not the source's IDs, so it
-works after the source is gone. It lasts for the session.
+works after the source is gone. It lasts for the session. An insert and a
+strip's processing are held as the model's preset types (`PresetFx`,
+`StripPreset`), so a preset recall (§5.2) uses the same builders and rules
+as Paste.
 
 Each paste is one transaction, plus parameter sets where nothing structural
 changes:
@@ -239,7 +243,7 @@ FX picker. A placeholder's name is faint and its words show on hover.
 The FX picker lists the kinds that the engine runs by family, in two
 columns, each family under its name: EQ, Graphic EQ, Dynamics,
 Multiband, Reverb and delay, Modulation and pitch, Tone and colour,
-Plug-in.
+Plug-in. At its foot, "From library…" opens the FX presets (§5.2).
 
 ### 4.1 Mix mode
 
@@ -298,11 +302,12 @@ Mix stays.
 ## 5. Strip page
 
 The header: the colour, the number, the name, chips for width, input and
-insert count (and `Rejected`), then at the right previous, next and
-"Strip settings…". A click on the name edits it in place: Enter renames
+insert count (and `Rejected`), then at the right previous, next,
+"Library…" (the strip library, §5.2) and "Strip settings…". A click on the name edits it in place: Enter renames
 the strip, Esc or a click elsewhere cancels. The settings popover holds the
 name, the colour, Move left and right, Width, "Save inserts as template…"
-(a channel), "Name strips…" and Remove.
+(a channel), "Library…" and "Save strip as preset…" (§5.2), "Name
+strips…" and Remove.
 
 - Width has Mono and Stereo, the current one marked. A click on the other
   asks first: one line says that the strip's processing starts again and
@@ -387,8 +392,9 @@ too.
 
 Every view starts with one row: Bypass, Mix (for a kind with a
 `mix_percent` parameter, a one-row slider, so the mix is in the same place
-in every view) and Remove (two steps). A Library button for presets goes
-at the right of this row, before Remove. Then the meter rows, 480 px at
+in every view), Library (the presets of the kind, §5.2) and Remove (two
+steps). A plug-in's page and a placeholder have the same row; Library
+needs the link and a kind that the engine runs. Then the meter rows, 480 px at
 most: Input and Output (the peaks before and after the insert, one bar per
 channel) when the engine sends detail meters, and Gain reduction for a
 kind that reports it.
@@ -462,6 +468,60 @@ replaces the last one, so each one also holds the strips, the cue and
 output meters (§5a), telemetry and MIDI. It asks only for what `Capabilities::meters` offers; without it, the
 views have no Input, Output, Detector or analyser. A detail value that is
 older than 0.5 s shows as none.
+
+### 5.2 Library
+
+The code is in `screens/library.rs`. The engine keeps the presets, shared
+by every show on it (architecture §8.6): the factory presets, which are
+read-only, and the user presets (`docs/remote-control.md`, Presets). A
+library popover asks for its list when it opens (`PresetRequest::List`
+with its filter, page after page until the total) and for the content of
+a preset when it needs it (`Get`). An answer comes in a later frame; until
+then the popover says `Loading presets…` or `Loading the preset…`, so a
+slow link does not hold a frame. A recall is not a request: the popover
+builds the same changes as Paste (§3.1) and sends them. A failure shows on
+the banner, as any failed request does (a factory preset: `A factory
+preset cannot change.`). Opening a library disarms any two-step action.
+
+The list holds the factory presets first, in program order, then the user
+presets by name, as the engine sorts them. A row has the name and, for a
+factory preset, `Factory` at the right. It scrolls past 240 px.
+
+- **FX library** (Library on an effect view): the presets of the
+  instance's kind. A click on a row selects it and applies it at once,
+  the values and the bypass, so the operator hears it: on the same kind
+  these are parameter sets only. The popover stays. Revert puts back the
+  settings that the instance had when the popover opened (kept in
+  `View::library` while it is open); it is enabled while they differ.
+  Closing the popover keeps what is applied. A plug-in's library shows
+  only presets of the same plug-in (the same class ID on the same
+  platform; a version change keeps them), and says how many it hides. A
+  plug-in preset applies whole: the plug-in is replaced, with its state.
+- "Save as new…" asks for a name and stores the instance's settings as a
+  user preset; the list then shows it. For a selected user preset:
+  "Rename", "Overwrite" (two steps: it stores the current settings in its
+  place) and "Delete" (two steps). A factory preset offers none of the
+  three and says that it is read-only.
+- **Add from library** ("From library…" in the FX picker): the FX
+  presets of the kinds that the engine runs, each with its kind
+  (`Compressor · Factory`). A click adds the FX with the preset's
+  settings at the strip's width and closes the popover.
+- **Strip library** ("Library…" in the strip page header and in Strip
+  settings): the strip presets. A row that fills an insert position that
+  the strip does not have (`Preset::fits`) is disabled and says `Needs
+  insert 6`; its hover gives the strip's count. A click selects a preset,
+  with no audition. "Recall options" are switches for what the preset
+  holds: Inserts, Input and pan (onto a channel), Name and colour (off at
+  first). "Recall", then "Confirm recall", applies them with the strip
+  paste builder in one transaction and its parameter sets; the line on
+  the banner names the preset and the strip. Rename, Overwrite (it keeps
+  what the preset holds) and Delete work as above.
+- "Save strip as preset…" (in the strip library and in Strip settings)
+  asks for a name (the strip's at first) and what to store: the inserts
+  always, "Input and pan" (a channel; on at first) and "Name and colour"
+  (off at first). The input values are the trim, polarity, stereo mode and
+  width, alignment and pan; a recall puts the stereo values only on a
+  stereo channel.
 
 ## 5a. Meters
 
@@ -616,8 +676,11 @@ react and gives the reason on hover.
 
 ## 7. Not done
 
-- A Library button (presets) on each effect view, and views for
-  plug-ins.
+- Views for plug-ins: a plug-in has the generic parameter page.
+- Export and import of presets. The UI has no file dialogs, as it also
+  runs in a browser and on a remote link. The engine's `Get` and `Save`
+  are the export and the import for other tools.
+- Presets inside the show, and a preset browser screen of its own.
 - One shared token crate for Lambda and Superposition. Until then, a change
   to Superposition's tokens is copied here.
 - Undo, and Copy and Paste through the system clipboard.

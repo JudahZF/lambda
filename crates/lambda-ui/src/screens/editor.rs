@@ -210,7 +210,7 @@ fn neighbour(show: &Show, strip: StripRef, step: isize) -> Option<StripRef> {
 }
 
 /// The header: colour, number, name and chips at the left; the previous
-/// and next strip and Strip settings at the right.
+/// and next strip, the strip library and Strip settings at the right.
 fn header_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect) {
     let Ok(view) = show.strip(strip) else { return };
     let mut row = ui.new_child(
@@ -263,6 +263,17 @@ fn header_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: 
                 settings.rect.bottom() + space::S6,
             ),
         ));
+    }
+    let library = button(&mut actions, "Library…", ButtonKind::Outline, cx.online)
+        .on_hover_text("Strip presets: recall or save this strip's processing");
+    if library.clicked() {
+        let pos = Pos2::new(
+            library.rect.right() - 340.0,
+            library.rect.bottom() + space::S6,
+        );
+        let overlay = Overlay::StripLibrary(strip);
+        let filter = lambda_protocol::PresetFilter::Strip;
+        crate::screens::library::open(cx.view, overlay, pos, filter, None, None);
     }
     let next = neighbour(show, strip, 1);
     if button(&mut actions, "›", ButtonKind::Outline, next.is_some())

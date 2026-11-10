@@ -1353,6 +1353,8 @@ mod presets {
                         invert: [false, true],
                         align_ms: 0.5,
                         pan: 25.0,
+                        stereo_mode: lambda_model::StereoMode::MidSide,
+                        stereo_width: 50.0,
                     }),
                     label: Some(PresetLabel {
                         name: "Vox".into(),

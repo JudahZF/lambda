@@ -9,7 +9,8 @@
 //! - Every other kind, a placeholder and a plug-in: the generic controls.
 //!
 //! Every view starts with the same row: Bypass, the mix (a kind with a
-//! `mix_percent` parameter), and Remove, which needs a second click. Then
+//! `mix_percent` parameter), Library (presets), and Remove, which needs a
+//! second click. Then
 //! the meters of the insert, as the engine sends them. What a graph does
 //! not drag is a labelled control under it, grouped by the parameter
 //! group ([`ParamGroup`]), choices first. A control or a handle sends the
@@ -36,15 +37,16 @@ use std::hash::{Hash, Hasher};
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_dsp::{FxFamily, ParamGroup};
 use lambda_model::{
-    FxId, FxInstance, FxKind, ParamDesc, ParamId, ParamKind, ParamRef, ParamValue, SampleRate,
+    FxId, FxInstance, FxKind, InsertSlot, ParamDesc, ParamId, ParamKind, ParamRef, ParamValue,
+    PresetFx, SampleRate,
 };
-use lambda_protocol::{MeterTap, SpectrumTap};
+use lambda_protocol::{MeterTap, PresetFilter, SpectrumTap};
 
-use crate::app::{Armed, Cx};
+use crate::app::{Armed, Cx, Overlay};
 use crate::meters::{FLOOR_DB, Peak};
 use crate::mirror::Watch;
 use crate::scale::Scale;
-use crate::screens::plugin;
+use crate::screens::{library, plugin};
 use crate::theme::graph::Graph;
 use crate::theme::widgets::{
     action, horizontal_meter, inline_slider, paint_state, paint_text, reduction_meter, section,
@@ -108,8 +110,8 @@ fn keep_graph(ui: &Ui, fx: FxId, part: u8, graph: Graph) {
     ui.data_mut(|data| data.insert_temp(Id::new(("fx-graph", fx, part)), graph));
 }
 
-/// The first row of every view: Bypass, the mix, and Remove (two steps).
-/// A Library button goes at the right of this row, before Remove.
+/// The first row of every view: Bypass, the mix, Library (the presets of
+/// the kind, [`library::fx_library`]) and Remove (two steps).
 fn header(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) -> bool {
     let mut remove = false;
     ui.horizontal(|ui| {
@@ -148,6 +150,33 @@ fn header(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) -> bool
             });
         }
         ui.add_space(space::S24);
+        let slot = cx.mirror.show().and_then(|show| {
+            let strip = show.fx_owner(fx.id)?;
+            let index = show
+                .strip(strip)
+                .ok()?
+                .inserts()
+                .iter()
+                .position(|at| *at == Some(fx.id))?;
+            Some(InsertSlot {
+                strip,
+                index: u8::try_from(index).ok()?,
+            })
+        });
+        let button = action(ui, "Library", editable && slot.is_some(), false)
+            .on_hover_text("Presets of this kind: a click applies one");
+        if button.clicked()
+            && let Some(slot) = slot
+        {
+            library::open(
+                cx.view,
+                Overlay::FxLibrary(slot),
+                button.rect.left_bottom() + Vec2::new(0.0, space::S6),
+                PresetFilter::Kind(fx.kind),
+                Some(PresetFx::of(fx)),
+                None,
+            );
+        }
         remove = two_step(
             ui,
             &mut cx.view.armed,

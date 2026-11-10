@@ -12,6 +12,11 @@
 //! messages (to a subscriber that asks for MIDI), and connection failures,
 //! limit the FX kinds that it runs, and mark the link as local.
 //!
+//! Preset requests answer as the engine's preset store does, from user
+//! presets in memory and the factory presets of `lambda-model`, which are
+//! read-only: the list (factory first, then user presets by name, pages of
+//! [`MAX_PRESET_PAGE`]), get, save, rename, delete and their failures.
+//!
 //! Plug-in requests answer from a fixed catalogue of two plug-ins
 //! ([`fake_plugins`]), each with three parameters; a state request returns
 //! the state that the show holds.
@@ -40,17 +45,18 @@ use std::rc::Rc;
 use lambda_model::{
     AES67_CHANNELS, BusProfile, Change, ClockSource, DirectTap, Edit, FxKind, InsertCount,
     MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiPattern, ModelError, ObjectRef, PacketTime,
-    ParamSet, PluginParamId, PluginPlatform, PluginRef, PtpDomain, Scene, SceneId, ScenePointers,
-    Show, ShowId,
+    ParamSet, PluginParamId, PluginPlatform, PluginRef, Preset, PtpDomain, Scene, SceneId,
+    ScenePointers, Show, ShowId, factory_preset, factory_presets,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
     ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EngineHello, EngineId,
     EngineKind, EngineMessage, Failure, FoundStream, FxSupport, HostChange, HostReport,
-    HostRequest, HostSettings, InputReport, Limit, MeterFrame, MeterSupport, PROTOCOL_VERSION,
-    PluginParam, PluginRequest, PtpState, Reason, RefClock, Refusal, RefusalReason, Rejected,
-    Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
-    StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
+    HostRequest, HostSettings, InputReport, Limit, MAX_PRESET_PAGE, MeterFrame, MeterSupport,
+    PROTOCOL_VERSION, PluginParam, PluginRequest, PresetEntry, PresetPage, PresetRequest, PtpState,
+    Reason, RefClock, Refusal, RefusalReason, Rejected, Request, RequestId, Response, Revision,
+    RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport,
+    StreamState, Subscribe, Subscribed, Transaction,
 };
 use uuid::Uuid;
 
@@ -81,6 +87,7 @@ struct FakeEngine {
     run: RunId,
     show: Show,
     library: Vec<Show>,
+    presets: Vec<Preset>,
     revision: Revision,
     structural: Revision,
     history: Vec<Delta>,
@@ -114,6 +121,7 @@ impl FakeLink {
             run: RunId::generate(),
             show,
             library: Vec::new(),
+            presets: Vec::new(),
             revision: Revision(0),
             structural: Revision(0),
             history: Vec::new(),
@@ -179,6 +187,24 @@ impl FakeLink {
     /// The `HandOver` requests that the fake answered.
     pub fn hand_overs(&self) -> usize {
         self.0.borrow().hand_overs
+    }
+
+    /// The user presets, in the order they were first saved.
+    pub fn presets(&self) -> Vec<Preset> {
+        self.0.borrow().presets.clone()
+    }
+
+    /// Stores user presets as a save from another client does.
+    ///
+    /// # Panics
+    ///
+    /// A preset that a save would refuse (a test error).
+    pub fn store_presets(&self, presets: impl IntoIterator<Item = Preset>) {
+        let mut engine = self.0.borrow_mut();
+        for preset in presets {
+            let answer = engine.preset_request(PresetRequest::Save(Box::new(preset)));
+            assert_eq!(answer, Response::Done, "a fake preset must save");
+        }
     }
 
     /// The running show.
@@ -533,7 +559,7 @@ impl FakeEngine {
                 Response::Done
             }
             Request::Peer(_) => Response::Failed(Failure::NotProtected),
-            Request::Preset(_) => Response::Failed(Failure::Unsupported),
+            Request::Preset(preset) => self.preset_request(preset),
             Request::Host(HostRequest::Restart) => {
                 self.host_request(HostRequest::Restart, &mut then);
                 // A new run: the answer, then a new greeting.
@@ -769,6 +795,76 @@ impl FakeEngine {
                 .map_or(Response::Failed(Failure::Unsupported), |data| {
                     Response::PluginState(data.state.clone())
                 }),
+        }
+    }
+
+    /// Answers a preset request as the engine's preset store does.
+    fn preset_request(&mut self, request: PresetRequest) -> Response {
+        let user = |presets: &[Preset], id| presets.iter().position(|stored| stored.id == id);
+        match request {
+            PresetRequest::List { filter, offset } => {
+                let mut users: Vec<&Preset> = self.presets.iter().collect();
+                users.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+                let all: Vec<PresetEntry> = factory_presets()
+                    .map(|preset| PresetEntry::of(&preset))
+                    .chain(users.into_iter().map(PresetEntry::of))
+                    .filter(|entry| filter.matches(entry.kind))
+                    .collect();
+                Response::PresetList(PresetPage {
+                    offset,
+                    total: u32::try_from(all.len()).unwrap_or(u32::MAX),
+                    entries: all
+                        .into_iter()
+                        .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+                        .take(MAX_PRESET_PAGE)
+                        .collect(),
+                })
+            }
+            PresetRequest::Get(id) if id.is_factory() => factory_preset(id)
+                .map_or(Response::Failed(Failure::PresetNotFound), |preset| {
+                    Response::Preset(Box::new(preset))
+                }),
+            PresetRequest::Get(id) => user(&self.presets, id)
+                .map_or(Response::Failed(Failure::PresetNotFound), |at| {
+                    Response::Preset(Box::new(self.presets[at].clone()))
+                }),
+            PresetRequest::Save(preset) if preset.factory || preset.id.is_factory() => {
+                Response::Failed(Failure::ReadOnly)
+            }
+            PresetRequest::Save(preset) => {
+                if preset.validate().is_err() {
+                    return Response::Failed(Failure::BadDocument);
+                }
+                match user(&self.presets, preset.id) {
+                    Some(at) => self.presets[at] = *preset,
+                    None => self.presets.push(*preset),
+                }
+                Response::Done
+            }
+            PresetRequest::Rename { preset, .. } | PresetRequest::Delete(preset)
+                if preset.is_factory() =>
+            {
+                Response::Failed(Failure::ReadOnly)
+            }
+            PresetRequest::Rename { preset, name } => {
+                let Some(at) = user(&self.presets, preset) else {
+                    return Response::Failed(Failure::PresetNotFound);
+                };
+                let mut renamed = self.presets[at].clone();
+                renamed.name = name;
+                if renamed.validate().is_err() {
+                    return Response::Failed(Failure::BadDocument);
+                }
+                self.presets[at] = renamed;
+                Response::Done
+            }
+            PresetRequest::Delete(preset) => match user(&self.presets, preset) {
+                Some(at) => {
+                    self.presets.remove(at);
+                    Response::Done
+                }
+                None => Response::Failed(Failure::PresetNotFound),
+            },
         }
     }
 

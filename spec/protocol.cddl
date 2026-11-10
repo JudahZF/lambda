@@ -858,6 +858,10 @@ preset-input = {
   1 => [bool, bool],                          ; polarity invert: left, right
   2 => f32,                                   ; alignment delay, ms, 0..10
   3 => f32,                                   ; pan or balance, -100..100
+  ? 4 => stereo-mode,                         ; a stereo channel only takes it;
+                                              ; absent: left-right (encoders leave it out)
+  ? 5 => f32,                                 ; stereo width, %, 0..100, a stereo channel only
+                                              ; takes it; absent: 100 (encoders leave out 100)
 }
 
 preset-label = {

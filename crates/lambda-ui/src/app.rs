@@ -10,14 +10,16 @@ use std::time::Duration;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     BusId, ChannelId, DirectTap, Edit, FxId, FxKind, InsertSlot, IoChannel, MidiPattern,
-    ModelError, OutputSource, ParamRef, ParamSet, ParamValue, SceneId, SendParam, Show, ShowId,
-    SourceSide, StreamId, StripRef, TemplateId,
+    ModelError, OutputSource, ParamRef, ParamSet, ParamValue, PresetFx, PresetId, SceneId,
+    SendParam, Show, ShowId, SourceSide, StreamId, StripRef, TemplateId,
 };
-use lambda_protocol::{ClientToken, EngineKind, PluginRequest, Request, RequestId, ShowRequest};
+use lambda_protocol::{
+    ClientToken, EngineKind, PluginRequest, PresetRequest, Request, RequestId, ShowRequest,
+};
 
 use crate::connect::Connector;
 use crate::edits::{
-    Changes, Clipboard, Copied, InsertCopy, NameStrips, NewBus, NewChannels, SendForm, copy_strip,
+    Changes, Clipboard, Copied, NameStrips, NewBus, NewChannels, Recall, SendForm, copy_strip,
     paste_insert, paste_sends, paste_strip, reset_insert, reset_strip,
 };
 use crate::link::{EngineLink, LinkState};
@@ -25,6 +27,7 @@ use crate::mirror::{Mirror, Notice};
 use crate::network::NetworkLink;
 use crate::screens;
 use crate::screens::connect::ConnectView;
+use crate::screens::library::LibraryView;
 use crate::screens::network::NetworkView;
 use crate::screens::notice::{model_error_text, object_name};
 use crate::screens::plugin::PluginView;
@@ -146,6 +149,12 @@ pub enum Overlay {
     },
     /// The shown layer's place and removal.
     LayerSettings,
+    /// The preset library of the FX in this insert position.
+    FxLibrary(InsertSlot),
+    /// The FX presets for an empty insert position: a pick adds the FX.
+    AddFromLibrary(InsertSlot),
+    /// The strip presets of a strip: recall, save and change them.
+    StripLibrary(StripRef),
 }
 
 /// A change that cannot be undone, after the first click on its action and
@@ -179,6 +188,12 @@ pub enum Armed {
     SetWidth(StripRef),
     /// Set every band of a graphic EQ to 0 dB.
     FlatGraphicEq(FxId),
+    /// Store the current settings in a user preset, in place of its own.
+    OverwritePreset(PresetId),
+    /// Remove a user preset from the engine's library.
+    DeletePreset(PresetId),
+    /// Recall a strip preset onto a strip, in place of its inserts.
+    RecallStrip(StripRef),
 }
 
 /// UI state that is not engine state.
@@ -220,6 +235,8 @@ pub struct View {
     pub receive_delay: Option<u32>,
     /// The plug-in catalogue and parameter lists.
     pub plugins: PluginView,
+    /// The open preset library popover.
+    pub library: LibraryView,
     /// The layer that the mixer and the name bar show: an index into
     /// [`screens::mixer::layers`].
     pub layer: usize,
@@ -300,7 +317,7 @@ impl Target {
                 cx.online
                     && match (copied, target) {
                         (Some(Copied::Insert(_)), Self::Insert(slot)) => position(slot).is_some(),
-                        (Some(Copied::Strip { .. }), Self::Strip(_))
+                        (Some(Copied::Strip(_)), Self::Strip(_))
                         | (Some(Copied::Sends(_)), Self::Sends(_)) => true,
                         _ => false,
                     }
@@ -357,7 +374,7 @@ fn slot_name(show: &Show, slot: InsertSlot) -> String {
 }
 
 /// The name of an FX: its plug-in's name, or its kind's.
-fn fx_name(copy: &InsertCopy) -> String {
+pub(crate) fn fx_name(copy: &PresetFx) -> String {
     copy.plugin.as_ref().map_or_else(
         || copy.kind.name().to_owned(),
         |data| data.plugin.name.clone(),
@@ -382,12 +399,12 @@ fn copy(view: &mut View, show: &Show, target: Target) -> Result<String, String> 
         Target::Insert(slot) => {
             let fx =
                 fx_in(show, slot).ok_or_else(|| format!("{} is empty", slot_name(show, slot)))?;
-            let copy = InsertCopy::of(show.fx(fx).map_err(error)?);
+            let copy = PresetFx::of(show.fx(fx).map_err(error)?);
             let label = format!("{} from {}", fx_name(&copy), slot_name(show, slot));
             (Copied::Insert(copy), label)
         }
         Target::Strip(strip) => (
-            copy_strip(show, strip).map_err(error)?,
+            Copied::Strip(copy_strip(show, strip).map_err(error)?),
             format!("the processing of {}", name(strip)),
         ),
         Target::Sends(strip) => {
@@ -408,7 +425,7 @@ fn copy(view: &mut View, show: &Show, target: Target) -> Result<String, String> 
 }
 
 /// Sends `changes`: the transaction, then the parameter sets.
-fn send_changes(cx: &mut Cx<'_>, changes: Changes) {
+pub(crate) fn send_changes(cx: &mut Cx<'_>, changes: Changes) {
     if !changes.edits.is_empty() {
         cx.transact(changes.edits);
     }
@@ -430,9 +447,9 @@ fn paste(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String>
             paste_insert(show, slot, copy),
             format!("Pasted {label} to {}", slot_name(show, slot)),
         ),
-        (Copied::Strip { inserts, input }, Target::Strip(strip)) => {
+        (Copied::Strip(copy), Target::Strip(strip)) => {
             let changes =
-                paste_strip(show, strip, inserts, *input).map_err(|error| match error {
+                paste_strip(show, strip, copy, Recall::PASTE).map_err(|error| match error {
                     ModelError::NoSuchSlot(slot) => format!(
                         "{} has no insert {}, which the copy fills. Nothing is pasted",
                         name(strip),
@@ -536,6 +553,7 @@ impl Default for View {
             direct_tap: None,
             receive_delay: None,
             plugins: PluginView::default(),
+            library: LibraryView::default(),
             layer: 0,
             layer_edit: false,
             mix: None,
@@ -581,6 +599,8 @@ pub enum Command {
     Show(ShowRequest),
     /// A plug-in request. Its answer goes to [`View::plugins`].
     Plugin(PluginRequest),
+    /// A preset request. Its answer goes to [`View::library`].
+    Preset(PresetRequest),
     /// A note of the UI, shown as the notice.
     Note(Notice),
 }
@@ -756,6 +776,8 @@ impl LambdaApp {
         self.view.verb = None;
         self.view.clipboard = None;
         self.view.scenes = ScenesView::default();
+        // A new session counts its request IDs from 1 again.
+        self.view.library = LibraryView::default();
         self.view.receive_delay = None;
         self.view.setup.forget_engine();
     }
@@ -940,8 +962,9 @@ impl LambdaApp {
         }
     }
 
-    /// Gives the show library and the plug-in view the answers to their
-    /// requests, once they came or were lost with the link.
+    /// Gives the show library, the plug-in view and the preset library the
+    /// answers to their requests, once they came or were lost with the
+    /// link.
     fn take_answers(&mut self) {
         if let Some(id) = self.view.setup.library.waiting() {
             let answer = self.session.take_answer(id);
@@ -954,6 +977,13 @@ impl LambdaApp {
             let answer = self.session.take_answer(id);
             if answer.is_some() || !self.session.mirror().pending().contains_key(&id) {
                 self.view.plugins.answered(id, answer.as_ref());
+            }
+        }
+        let waiting: Vec<RequestId> = self.view.library.waiting().collect();
+        for id in waiting {
+            let answer = self.session.take_answer(id);
+            if answer.is_some() || !self.session.mirror().pending().contains_key(&id) {
+                self.view.library.answered(id, answer.as_ref());
             }
         }
     }
@@ -979,6 +1009,12 @@ impl LambdaApp {
                     .session
                     .request(Request::Plugin(request))
                     .inspect(|id| self.view.plugins.sent(*id, request)),
+                Command::Preset(request) => {
+                    let asked = request.clone();
+                    self.session
+                        .request(Request::Preset(request))
+                        .inspect(|id| self.view.library.sent(*id, &asked))
+                }
             };
         }
     }
@@ -1206,7 +1242,7 @@ fn verbs(ui: &mut Ui, cx: &mut Cx<'_>) {
     let clipboard = cx.view.clipboard.as_ref();
     let targets = match clipboard.map(|clip| &clip.copied) {
         Some(Copied::Insert(_)) => "insert positions",
-        Some(Copied::Strip { .. }) => "strip names",
+        Some(Copied::Strip(_)) => "strip names",
         Some(Copied::Sends(_)) => "Mix buttons",
         None => "targets",
     };
