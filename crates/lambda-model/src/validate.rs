@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use lambda_dsp::base::StereoMode;
 use lambda_dsp::{FxKind, Width};
 
 use crate::aes67::AES67_CHANNELS;
@@ -11,7 +12,7 @@ use crate::error::ModelError;
 use crate::fx::{MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES};
 use crate::id::{BusId, FxId, ObjectRef, StripRef};
 use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
-use crate::param::{ChannelParam, ParamRef, ParamValue, ValueSpec};
+use crate::param::{BusParam, ChannelParam, ParamRef, ParamValue, ValueSpec};
 use crate::scene::{RecallScope, StripSet};
 use crate::show::{CueSource, Show};
 use crate::strip::{BUS_INSERTS, Bus, InsertCount, channel_count};
@@ -133,15 +134,30 @@ impl Show {
                 spec.check(target, value)?;
             }
         }
-        if let Some(ch) = self
-            .channels
-            .iter()
-            .find(|ch| ch.width == Width::Mono && ch.invert[1])
-        {
-            return Err(ModelError::NoSuchParam(ParamRef::Channel(
-                ch.id,
-                ChannelParam::InvertRight,
-            )));
+        for ch in self.channels.iter().filter(|ch| ch.width == Width::Mono) {
+            let stereo_only = [
+                (ch.invert[1], ChannelParam::InvertRight),
+                (
+                    ch.stereo_mode != StereoMode::LeftRight,
+                    ChannelParam::StereoMode,
+                ),
+                (
+                    ch.stereo_width.to_bits() != 100.0_f32.to_bits(),
+                    ChannelParam::StereoWidth,
+                ),
+            ];
+            if let Some((_, param)) = stereo_only.into_iter().find(|(set, _)| *set) {
+                return Err(ModelError::NoSuchParam(ParamRef::Channel(ch.id, param)));
+            }
+        }
+        for bus in self.buses.iter().filter(|bus| bus.width == Width::Mono) {
+            let stereo_only = [
+                (bus.invert[1], BusParam::InvertRight),
+                (!bus.follow_pan, BusParam::FollowPan),
+            ];
+            if let Some((_, param)) = stereo_only.into_iter().find(|(set, _)| *set) {
+                return Err(ModelError::NoSuchParam(ParamRef::Bus(bus.id, param)));
+            }
         }
         let (value, spec) = self.param(&ParamRef::CueLevel)?;
         spec.check(ParamRef::CueLevel, value)

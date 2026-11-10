@@ -614,7 +614,15 @@ channel = {
   11 => f32,                                  ; pan or balance, -100..100
   12 => [* send],
   13 => solo,
+  ? 14 => stereo-mode,                        ; stereo channel only; absent: left-right
+                                              ; (encoders leave it out)
+  ? 15 => f32,                                ; stereo width, %, 0..100, stereo channel only;
+                                              ; absent: 100 (encoders leave out 100)
 }
+
+; How a stereo channel reads its input sides. mid-side: left is mid, right is side.
+stereo-mode = &( left-right: 0, right-left: 1, mono: 2, left-left: 3, right-right: 4,
+                 mid-side: 5 )
 
 bus = {
   0 => bus-id,
@@ -629,7 +637,16 @@ bus = {
   9 => f32,                                   ; pan or balance, -100..100
   10 => [* send],
   11 => solo,
+  ? 12 => pre-fader-point,                    ; absent: after-inserts (encoders leave it out)
+  ? 13 => bool,                               ; follow pan, stereo bus only; absent: true
+                                              ; (encoders leave out true)
+  ? 14 => f32,                                ; trim, dB, -24..24; absent: 0
+  ? 15 => [bool, bool],                       ; polarity invert: left, right; absent: both false
+  ? 16 => f32,                                ; delay, ms, 0..680; absent: 0
 }
+
+; Where a bus takes its pre-fader sources on the sending strip.
+pre-fader-point = &( after-inserts: 0, before-inserts: 1 )
 
 ; Keys are param-id values in ascending order. The key type is written as
 ; uint because the cddl 0.10 validator mishandles a named or constrained
@@ -755,8 +772,12 @@ template = {
 ; ---------------------------------------------------------------- parameters
 
 channel-param = &( source: 0, trim: 1, invert-left: 2, invert-right: 3,
-                   align: 4, mute: 5, fader: 6, pan: 7 )
-bus-param     = &( mute: 0, fader: 1, pan: 2 )
+                   align: 4, mute: 5, fader: 6, pan: 7,
+                   stereo-mode: 8,            ; a Number: the stereo-mode code
+                   stereo-width: 9 )          ; invert-right and both stereo-*: stereo only
+bus-param     = &( mute: 0, fader: 1, pan: 2, trim: 3, invert-left: 4,
+                   invert-right: 5, delay: 6,
+                   follow-pan: 7 )            ; invert-right, follow-pan: stereo bus only
 send-param    = &( level: 0, pan: 1, tap: 2, on: 3 )
 
 param-ref = [0, channel-id, channel-param]
@@ -867,6 +888,7 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [37, layer-id, u32]                    ; MoveLayer: layer, to
      / [38, layer-size]                       ; SetLayerSize
      / [39, strip-ref, width]                 ; SetWidth: the strip keeps its ID
+     / [40, bus-id, pre-fader-point]          ; SetPreFaderPoint
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets

@@ -124,6 +124,8 @@ fn param_name(show: Option<&Show>, target: ParamRef) -> String {
                 ChannelParam::Mute => "mute",
                 ChannelParam::Fader => "fader",
                 ChannelParam::Pan => "pan",
+                ChannelParam::StereoMode => "stereo mode",
+                ChannelParam::StereoWidth => "stereo width",
             };
             format!("{} {what}", name(ObjectRef::Channel(id)))
         }
@@ -132,6 +134,11 @@ fn param_name(show: Option<&Show>, target: ParamRef) -> String {
                 BusParam::Mute => "mute",
                 BusParam::Fader => "fader",
                 BusParam::Pan => "pan",
+                BusParam::FollowPan => "follow pan",
+                BusParam::Trim => "trim",
+                BusParam::InvertLeft => "left polarity",
+                BusParam::InvertRight => "right polarity",
+                BusParam::Delay => "delay",
             };
             format!("{} {what}", name(ObjectRef::Bus(id)))
         }

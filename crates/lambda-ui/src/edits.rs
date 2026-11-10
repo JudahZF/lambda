@@ -15,8 +15,8 @@ use lambda_model::{
     InsertCount, InsertSlot, IoChannel, Layer, LayerId, MidiAction, MidiBinding, MidiChannel,
     MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup, OutputPatch, OutputSource,
     PacketTime, ParamRef, ParamSet, ParamValue, ParamValues, PluginFx, PluginRef,
-    STANDARD_TEMPLATE, SceneId, SendParam, Show, SourceSide, StreamId, StripRef, TemplateFx,
-    TemplateId, U7, Width, channel_count, range,
+    STANDARD_TEMPLATE, SceneId, SendParam, Show, SourceSide, StereoMode, StreamId, StripRef,
+    TemplateFx, TemplateId, U7, Width, channel_count, range,
 };
 
 use crate::screens::mixer::automatic_layers;
@@ -898,13 +898,18 @@ impl InsertCopy {
     }
 }
 
-/// The input values of a channel: trim, polarity and alignment.
+/// The input values of a channel: trim, polarity, stereo mode and width,
+/// and alignment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InputCopy {
     /// Trim, dB.
     pub trim_db: f32,
     /// Polarity invert, left (or mono) and right.
     pub invert: [bool; 2],
+    /// Stereo mode; a stereo channel only takes it.
+    pub stereo_mode: StereoMode,
+    /// Stereo width, percent; a stereo channel only takes it.
+    pub stereo_width: f32,
     /// Alignment, ms.
     pub align_ms: f32,
     /// Pan or balance.
@@ -917,6 +922,8 @@ impl InputCopy {
         Self {
             trim_db: channel.trim_db,
             invert: channel.invert,
+            stereo_mode: channel.stereo_mode,
+            stereo_width: channel.stereo_width,
             align_ms: channel.align_ms,
             pan: channel.pan,
         }
@@ -1051,6 +1058,14 @@ impl Changes {
                 param(ChannelParam::InvertRight),
                 ParamValue::Switch(input.invert[1]),
             );
+            self.set(
+                param(ChannelParam::StereoMode),
+                ParamValue::Number(f32::from(input.stereo_mode.code())),
+            );
+            self.set(
+                param(ChannelParam::StereoWidth),
+                ParamValue::Number(input.stereo_width),
+            );
         }
         self.set(
             param(ChannelParam::Align),
@@ -1169,8 +1184,9 @@ pub fn reset_insert(show: &Show, fx: FxId) -> Result<Vec<ParamSet>, ModelError> 
 }
 
 /// The parameter sets that reset `strip`: each FX as [`reset_insert`],
-/// then a channel's input values and the pan to the model's defaults. It
-/// removes nothing.
+/// then the input values (a channel's trim, polarity, stereo mode and
+/// width, and alignment; a bus's trim, polarity and delay) and the pan to
+/// the model's defaults. It removes nothing.
 ///
 /// # Errors
 ///
@@ -1189,10 +1205,20 @@ pub fn reset_strip(show: &Show, strip: StripRef) -> Result<Vec<ParamSet>, ModelE
         StripRef::Bus(id) => {
             let bus = show.bus(id)?;
             let fresh = Bus::new(id, bus.preset, bus.width, bus.profile);
+            let param = |param| ParamRef::Bus(id, param);
+            changes.set(param(BusParam::Trim), ParamValue::Number(fresh.trim_db));
             changes.set(
-                ParamRef::Bus(id, BusParam::Pan),
-                ParamValue::Number(fresh.pan),
+                param(BusParam::InvertLeft),
+                ParamValue::Switch(fresh.invert[0]),
             );
+            if bus.width == Width::Stereo {
+                changes.set(
+                    param(BusParam::InvertRight),
+                    ParamValue::Switch(fresh.invert[1]),
+                );
+            }
+            changes.set(param(BusParam::Delay), ParamValue::Number(fresh.delay_ms));
+            changes.set(param(BusParam::Pan), ParamValue::Number(fresh.pan));
         }
     }
     Ok(changes.sets)

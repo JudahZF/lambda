@@ -9,7 +9,11 @@ use minicbor::{Decode, Encode};
 use super::{Op, TaskCost};
 use crate::plan::BlockFrames;
 
-const FORMAT_VERSION: u16 = 1;
+/// The table format. Version 2 (9 November 2026): a strip op includes the
+/// mute gain that its pre-fader sends read, a source op applies it, and the
+/// bus input and stereo image ops are new. A table of an older version does not decode, so the
+/// host measures again.
+const FORMAT_VERSION: u16 = 2;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +66,9 @@ impl CostModel {
                 Width::Stereo => stereo,
             };
             ops.insert(Op::Strip(width), FIXED_NS + frames * 70);
+            // Not measured on the reference machine: a guess from the
+            // trim, polarity and delay part of a strip.
+            ops.insert(Op::BusInput(width), FIXED_NS + frames * by_width([30, 45]));
             ops.insert(Op::Source(width), FIXED_NS + frames * 50);
             for kind in FxKind::KERNELS {
                 let ns = by_width(match kind {
@@ -96,6 +103,9 @@ impl CostModel {
                 ops.insert(Op::Fx(kind, width), FIXED_NS + frames * ns);
             }
         }
+        // Not measured on the reference machine: a guess from the cost of a
+        // stereo strip's per-frame arithmetic.
+        ops.insert(Op::StereoImage, FIXED_NS + frames * 40);
         ops.insert(Op::IoChannel, 50 + frames / 8);
         Self {
             basis: BudgetBasis::Estimate,
@@ -305,6 +315,7 @@ impl StoredOp {
             Op::Strip(width) => (0, width, 0),
             Op::Fx(kind, width) => (1, width, u16::from(kind)),
             Op::Source(width) => (2, width, 0),
+            Op::BusInput(width) => (4, width, 0),
             Op::IoChannel => {
                 return Self {
                     tag: 3,
@@ -313,6 +324,7 @@ impl StoredOp {
                     ns,
                 };
             }
+            Op::StereoImage => (5, Width::Stereo, 0),
         };
         Self {
             tag,
@@ -340,6 +352,8 @@ impl StoredOp {
                 .map(|kind| Op::Fx(kind, width))
                 .map_err(|error| CalibrationError::Format(error.to_string())),
             (2, 0) => Ok(Op::Source(width)),
+            (4, 0) => Ok(Op::BusInput(width)),
+            (5, 0) if width == Width::Stereo => Ok(Op::StereoImage),
             _ => Err(CalibrationError::Format("invalid op code".into())),
         }
     }
@@ -394,11 +408,13 @@ mod tests {
         let mut ops = HashMap::new();
         for width in Width::ALL {
             ops.insert(Op::Strip(width), 123);
+            ops.insert(Op::BusInput(width), 321);
             ops.insert(Op::Source(width), 456);
             for kind in FxKind::KERNELS {
                 ops.insert(Op::Fx(kind, width), u64::from(u16::from(kind)) * 789);
             }
         }
+        ops.insert(Op::StereoImage, 654);
         ops.insert(Op::IoChannel, 12);
         let measured = CostModel::measured(SampleRate::Hz96000, block, ops, vec![0, 890, 1_234]);
         for model in [

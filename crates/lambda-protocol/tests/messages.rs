@@ -1198,3 +1198,84 @@ fn set_width_round_trips_and_matches_the_schema() {
     }
     assert!(cbor::decode::<Edit>(&bytes).is_err());
 }
+
+// ------------------------------------------- strip inputs and send rules
+
+/// Every edit, parameter and document key of the strip input and send
+/// rules round-trips and matches the schema.
+#[test]
+fn strip_input_and_send_rules_round_trip_and_match_the_schema() {
+    use lambda_model::{BusParam, PreFaderPoint, StereoMode};
+
+    let show = example_show();
+    let mut channel = show.channels[0].clone();
+    channel.width = lambda_model::Width::Stereo;
+    channel.stereo_mode = StereoMode::MidSide;
+    channel.stereo_width = 37.5;
+    let mut bus = show.buses[0].clone();
+    bus.pre_point = PreFaderPoint::BeforeInserts;
+    bus.follow_pan = false;
+    bus.trim_db = -12.5;
+    bus.invert = [true, true];
+    bus.delay_ms = 680.0;
+    let edits = vec![
+        Edit::SetPreFaderPoint {
+            bus: MAIN,
+            point: PreFaderPoint::BeforeInserts,
+        },
+        Edit::SetPreFaderPoint {
+            bus: MAIN,
+            point: PreFaderPoint::AfterInserts,
+        },
+        Edit::AddBus { bus, at: 0 },
+        Edit::AddChannel { channel, at: 0 },
+    ];
+    let set = |param, value, ramp| ParamSet {
+        target: ParamRef::Bus(MAIN, param),
+        value,
+        ramp,
+    };
+    let sets = vec![
+        set(BusParam::FollowPan, ParamValue::Switch(false), None),
+        set(BusParam::Trim, ParamValue::Number(6.0), Ramp::from_ms(50)),
+        set(BusParam::InvertLeft, ParamValue::Switch(true), None),
+        set(BusParam::InvertRight, ParamValue::Switch(true), None),
+        set(BusParam::Delay, ParamValue::Number(340.5), None),
+        ParamSet {
+            target: ParamRef::Channel(KICK, ChannelParam::StereoMode),
+            value: ParamValue::Number(f32::from(StereoMode::RightRight.code())),
+            ramp: None,
+        },
+        ParamSet {
+            target: ParamRef::Channel(KICK, ChannelParam::StereoWidth),
+            value: ParamValue::Number(50.0),
+            ramp: Ramp::from_ms(200),
+        },
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    let changes = vec![Change::Edits(edits), Change::Sets(sets)];
+    for change in &changes {
+        round_trip(change);
+    }
+    assert_matches_schema("[* change]", &cbor::encode(&changes), "strip changes");
+}
+
+/// A strip that holds the defaults of the new keys encodes as before, so
+/// a document written before them loads with the defaults.
+#[test]
+fn strip_defaults_leave_the_new_keys_out() {
+    let show = example_show();
+    let map_len = |bytes: &[u8]| bytes[0] - 0xa0;
+    for bus in &show.buses {
+        let bytes = cbor::encode(bus);
+        assert_eq!(map_len(&bytes), 12, "bus keys 0 to 11 only");
+        round_trip(bus);
+    }
+    for channel in &show.channels {
+        let bytes = cbor::encode(channel);
+        assert_eq!(map_len(&bytes), 14, "channel keys 0 to 13 only");
+        round_trip(channel);
+    }
+}

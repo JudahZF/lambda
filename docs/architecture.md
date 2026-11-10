@@ -112,8 +112,14 @@ call. They match Tunnel `docs/architecture.md` section 10.
   latency is compensated; a bypassed insert keeps its latency. Both the FX
   and delayed dry path run on every block; bypass selects the dry output
   without freezing or resetting either history. An operator's
-  alignment delay is a deliberate offset: it is not compensated, it is not
-  part of the declared latency, and changing it does not recompile.
+  alignment delay (a channel, 0 to 10 ms, before the inserts) or bus delay
+  (0 to 680 ms, after the bus inserts) is a deliberate offset: it is not
+  compensated, it is not part of the declared latency, and changing it does
+  not recompile; it crossfades its taps over 5 ms. A bus also has trim and
+  polarity on its summed sources, before its inserts. Every bus keeps the
+  memory of a full 680 ms delay per side from the plan's start: 130 564
+  bytes per side at 48 kHz and 261 124 at 96 kHz. Admission prices a bus's
+  trim, polarity and delay as one `Op::BusInput` per bus.
 - **Recompile.** A new plan takes over the state of what survives: a strip
   by its ID and width, an FX instance by its ID, kind and width (also after
   `MoveFx`), a bus source by its sending strip, that strip's width and the
@@ -124,6 +130,13 @@ call. They match Tunnel `docs/architecture.md` section 10.
   the show's values) and rack start again at the new width and fade in.
   The old path stops at the swap, as a removed strip's path does, and a
   direct output, which has no fade, changes at once.
+- A stereo channel has a **stereo mode** (L/R, R/L, mono, L/L, R/R, M/S)
+  and a **width** (0 to 100 %), after trim and polarity and before the
+  alignment delay (`spec/dsp/base.md`, "Stereo mode and width"). Both are
+  parameters in the Input scene group; a mode change crossfades over 5 ms
+  and the width ramps, so neither recompiles or clicks. A mono channel has
+  neither. Admission prices them as one `Op::StereoImage` per stereo
+  channel, whatever the values, so a change needs no admission.
 - A channel **direct output** (`OutputSource::Direct`) sends one channel to
   outputs at the channel's width. It is never panned. Its tap
   (`DirectTap`) is one of:
@@ -133,10 +146,30 @@ call. They match Tunnel `docs/architecture.md` section 10.
 
   A pre-insert tap has no insert latency; the other taps have the channel's
   insert latency. The output task delays each direct output to the declared
-  latency, as it does for a bus output. Only a channel with a patched
-  pre-insert output keeps an extra tap buffer. Removing a channel removes
-  its direct outputs. The PC engine runs all three taps
+  latency, as it does for a bus output. Only a strip with a patched
+  pre-insert output, or with a send to a bus that takes its pre-fader
+  sources before the inserts, keeps an extra tap buffer. Removing a channel
+  removes its direct outputs.
+- Each bus sets its **pre-fader point** (`Bus::pre_point`,
+  `Edit::SetPreFaderPoint`): its pre-fader sources come from after the
+  inserts (the default) or from the sending strip's pre-insert tap. The
+  edit makes a new plan: it changes tap buffers and compensation. The bus
+  arrival latency stays that of its latest post-fader source, so a send may
+  change its tap without a new plan; each source keeps the delay of both
+  of its taps and crossfades between them. Each stereo bus has **follow
+  pan** (`BusParam::FollowPan`, a parameter in the Sends scene group): off,
+  its post-fader sources arrive from before the sending strip's pan, with
+  only the send's pan. `spec/dsp/base.md` ("Engine signal widths") has the
+  rules. The PC engine runs all three taps
   (`Capabilities::direct_taps`).
+- A strip's **mute stops every send** of the strip, pre-fader and
+  post-fader, with the 5 ms mute ramp (`spec/dsp/base.md`, "Engine signal
+  widths"). The strip task keeps the mute gain of each frame of a ramp
+  (only a strip with a send keeps it); a bus task applies it to a tap
+  before the mute, before the source's compensation delay. While the mute
+  is settled at unity, a send does no extra work. PFL, the pre-fader meter
+  and the direct outputs read the tap before the mute, so they do not
+  follow it.
 - An FX instance whose kind the engine does not run is a **placeholder**.
   `EngineConfig::fx` (and `OfflineConfig::fx`) selects the kinds that run;
   the default (`FxKinds::ALL`) runs the whole catalogue, and the host uses
@@ -1304,7 +1337,11 @@ a unit file and a README; it needs the glibc version that the README names.
   post-fader taps (section 5). Output sources are buses, the cue bus and
   channel direct outputs. An engine declares its taps in
   `Capabilities::direct_taps`; the PC engine runs all three.
-- Channel alignment is 0 to 10 ms. Reverb is the eight-line FDN in
+- Channel alignment is 0 to 10 ms (the Qubit role sizes its channel
+  memory from it). A bus delay is 0 to 680 ms, as on the reference
+  console (9 November 2026); it is the operator's offset, like the
+  alignment. A stereo channel has a stereo mode and width (9 November
+  2026). Reverb is the eight-line FDN in
   `spec/dsp/reverb.md`; delay is the manual/tempo-sync stereo delay in
   `spec/dsp/delay.md`. Tap tempo and incoming MIDI clock are not implemented.
 - An FX kind that the engine does not run is a placeholder (section 5):
@@ -1324,6 +1361,24 @@ a unit file and a README; it needs the glibc version that the README names.
   Compressor and Gate additions change the Qubit baseline contract.
   Avantis features that are not FX (the automatic mic mixer, duckers) are
   not in this set.
+- A mute stops every send (9 November 2026). Before, a pre-fader send was
+  taken before the mute, so a muted channel still played in every monitor
+  mix. Now the mute applies to pre-fader sends too, as on the reference
+  console; PFL, the pre-fader meter and direct outputs still read before
+  the mute. The show format stays 1 and a document does not change, but an
+  existing show with a muted strip and pre-fader sends sounds different.
+  This changes the base contract (`spec/dsp/base.md`): the Qubit role must
+  follow it. A stored calibration table of format 1 does not load (the
+  strip and source ops now include the mute of a pre-fader send); the host
+  measures again.
+- The strip input and send rules (9 November 2026) add document keys:
+  bus 12 (pre-fader point), 13 (follow pan), 14 to 16 (trim, polarity,
+  delay) and channel 14 and 15 (stereo mode and width). Each is left out
+  while it holds its default, so a document written before loads
+  unchanged and the format stays 1. The pre-fader point is an edit
+  (`SetPreFaderPoint`, a new plan); the others are parameters. OSC reaches
+  none of them yet (its strip addresses are fader, mute and pan); a MIDI
+  map reaches the continuous ones (bus trim and delay, stereo width).
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. A plug-in state blob is at most 256 KiB; a show snapshot is one
   WebSocket message of at most 1 MiB, so a show with large states needs a

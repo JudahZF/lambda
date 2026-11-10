@@ -7,7 +7,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
-use lambda_dsp::base::{GainStage, PeakMeter, alignment_samples, sum_into};
+use lambda_dsp::base::{
+    GainStage, MAX_BUS_DELAY_MS, PeakMeter, StereoMode, delay_samples, sum_into,
+};
 use lambda_dsp::{MAX_METERS, SampleRate, Width};
 use lambda_model::{BusSend, DirectTap, FxId, FxInstance, ParamRef, ParamValue, Show, Solo, Tap};
 use lambda_protocol::{MeterTap, RackReport, SpectrumTap};
@@ -21,8 +23,7 @@ use super::layout::{Job, OutputPlan, OutputSignal, Target, side_index};
 use super::meters::MeteredFx;
 use super::rack::{Rack, RackStats};
 use super::state::{
-    Compensation, Cue, CueDelay, InputStage, Insert, Source, StripState, Taps, linked_gain,
-    pan_into, polarity,
+    Compensation, Cue, CueDelay, Insert, Source, StripState, Taps, linked_gain, pan_into, polarity,
 };
 use super::{FxCells, Layout, Meters, ParamSlot, PlanConfig, PlanId, Planar};
 
@@ -192,7 +193,7 @@ impl Carry {
                 .filter_map(|(n, source)| {
                     let from = &new.strips[source.from];
                     let o = *by_source.get(&(from.strip, from.width, source.bus))?;
-                    same_stages(before.sources[o].delay, source.delay).then_some((o, n))
+                    same_stages(before.sources[o].capacity(), source.capacity()).then_some((o, n))
                 })
                 .collect(),
             racks: (new.racks.iter().enumerate())
@@ -263,7 +264,12 @@ impl Plan {
             );
         let strips = (layout.strips.iter().zip(states))
             .map(|(plan, state)| StripCell {
-                taps: AtomicRefCell::new(Taps::new(plan.width, frames, plan.pre_insert)),
+                taps: AtomicRefCell::new(Taps::new(
+                    plan.width,
+                    frames,
+                    plan.pre_insert,
+                    plan.sends,
+                )),
                 state: AtomicRefCell::new(state),
             })
             .collect();
@@ -290,7 +296,7 @@ impl Plan {
                 let send = (show.strip(from).ok())
                     .and_then(|strip| strip.sends().iter().find(|s| s.bus == plan.bus).copied())
                     .unwrap_or_else(|| BusSend::new(plan.bus, Tap::PostFader));
-                AtomicRefCell::new(Source::new(rate, &send, plan.delay, fade))
+                AtomicRefCell::new(Source::new(rate, &send, plan, fade))
             })
             .collect();
         let scratch = (layout.channels..layout.strips.len())
@@ -456,7 +462,7 @@ impl Plan {
                 swap(&self.sources[n], &old.sources[o]);
                 self.sources[n]
                     .borrow_mut()
-                    .set_delay(self.layout.sources[n].delay);
+                    .set_plan(&self.layout.sources[n]);
             }
             for &(o, n) in &self.carry.outputs {
                 swap(&self.outputs[n], &old.outputs[o]);
@@ -489,9 +495,10 @@ impl Plan {
     /// slot out of range or a value of the wrong kind is ignored. No
     /// allocation.
     ///
-    /// Source side, polarity, send tap, bypass and solo change at the next
-    /// frame; send on/off, levels, pan and FX parameters are smoothed by their
-    /// primitive or kernel. A new solo clears its cue delay.
+    /// Source side, polarity, send tap, follow pan, bypass and solo change
+    /// at the next frame; send on/off, levels, pan and FX parameters are
+    /// smoothed by their primitive or kernel. A send tap with other
+    /// compensation crossfades its delay. A new solo clears its cue delay.
     pub(crate) fn apply(&self, slot: ParamSlot, value: ParamValue) {
         let Some(&target) = (usize::try_from(slot.0).ok()).and_then(|i| self.layout.targets.get(i))
         else {
@@ -500,25 +507,36 @@ impl Plan {
         let rate = self.config.rate;
         match (target, value) {
             (Target::Source(strip), ParamValue::Source(side)) => {
-                self.with_input(strip, |input| input.source = side);
+                self.strips[strip].state.borrow_mut().source = side;
             }
             (Target::Trim(strip), ParamValue::Number(db)) => {
-                self.with_input(strip, |input| input.trim.set_gain_db(db));
+                (self.strips[strip].state.borrow_mut().input.trim).set_gain_db(db);
             }
             (Target::Invert(strip, side), ParamValue::Switch(invert)) => {
-                self.with_input(strip, |input| {
-                    if let Some(slot) = input.polarity.get_mut(side) {
-                        *slot = polarity(invert);
-                    }
-                });
+                let mut state = self.strips[strip].state.borrow_mut();
+                if let Some(slot) = state.input.polarity.get_mut(side) {
+                    *slot = polarity(invert);
+                }
             }
-            (Target::Align(strip), ParamValue::Number(ms)) => {
-                let samples = alignment_samples(rate, ms);
-                self.with_input(strip, |input| {
-                    for delay in &mut input.align {
-                        delay.set_delay_samples(samples);
-                    }
-                });
+            (Target::Delay(strip), ParamValue::Number(ms)) => {
+                // The model keeps a channel within 10 ms; each ring clamps
+                // to its own maximum.
+                let samples = delay_samples(rate, ms, MAX_BUS_DELAY_MS);
+                for delay in &mut self.strips[strip].state.borrow_mut().input.delay {
+                    delay.set_delay_samples(samples);
+                }
+            }
+            (Target::StereoMode(strip), ParamValue::Number(code)) => {
+                let mode = StereoMode::from_number(code);
+                let mut state = self.strips[strip].state.borrow_mut();
+                if let (Some(image), Some(mode)) = (&mut state.input.image, mode) {
+                    image.set_mode(mode);
+                }
+            }
+            (Target::StereoWidth(strip), ParamValue::Number(percent)) => {
+                if let Some(image) = &mut self.strips[strip].state.borrow_mut().input.image {
+                    image.set_width(percent / 100.0);
+                }
             }
             (Target::Mute(strip), ParamValue::Switch(muted)) => {
                 self.strips[strip].state.borrow_mut().mute.set_muted(muted);
@@ -528,6 +546,9 @@ impl Plan {
             }
             (Target::Pan(strip), ParamValue::Number(pan)) => {
                 (self.strips[strip].state.borrow_mut().pan).set_position(pan / 100.0);
+            }
+            (Target::FollowPan(strip), ParamValue::Switch(follow)) => {
+                self.strips[strip].state.borrow_mut().follow_pan = follow;
             }
             (Target::SendLevel(source), ParamValue::Number(db)) => {
                 self.sources[source].borrow_mut().send.gain.set_gain_db(db);
@@ -596,51 +617,32 @@ impl Plan {
         self.output.borrow()
     }
 
-    /// Runs `change` on the input stage of a channel. A bus has none.
-    fn with_input(&self, strip: usize, change: impl FnOnce(&mut InputStage)) {
-        if let Some(input) = &mut self.strips[strip].state.borrow_mut().input {
-            change(input);
-        }
-    }
-
-    /// One channel: patch input, trim, polarity, alignment, then
-    /// [`Plan::finish`]. `analysing` is the analyser mask of the block.
+    /// One channel: patch input, trim, polarity, stereo image, alignment,
+    /// then [`Plan::finish`]. `analysing` is the analyser mask of the block.
     fn run_channel(&self, index: usize, analysing: u32) {
         let cell = &self.strips[index];
         let mut taps = cell.taps.borrow_mut();
         let mut state = cell.state.borrow_mut();
         let (taps, state) = (&mut *taps, &mut *state);
-        if let Some(input) = &mut state.input {
-            let first = self.layout.strips[index].inputs[side_index(input.source)];
-            let io = self.input.borrow();
-            for (side, channel) in taps.pre.iter_mut().enumerate() {
-                match first {
-                    Some(first) => channel.copy_from_slice(io.channel(first + side)),
-                    None => channel.fill(0.0),
-                }
-            }
-            drop(io);
-            self.tap(index, MeterTap::Input, &taps.pre, analysing);
-            linked_gain(&mut taps.pre, || input.trim.next_gain());
-            let stages = taps
-                .pre
-                .iter_mut()
-                .zip(input.polarity)
-                .zip(&mut input.align);
-            for ((channel, polarity), delay) in stages {
-                polarity.process(channel);
-                delay.process(channel);
+        let first = self.layout.strips[index].inputs[side_index(state.source)];
+        let io = self.input.borrow();
+        for (side, channel) in taps.pre.iter_mut().enumerate() {
+            match first {
+                Some(first) => channel.copy_from_slice(io.channel(first + side)),
+                None => channel.fill(0.0),
             }
         }
-        if let Some(pre_insert) = &mut taps.pre_insert {
-            for (destination, source) in pre_insert.iter_mut().zip(&taps.pre) {
-                destination.copy_from_slice(source);
-            }
-        }
+        drop(io);
+        self.tap(index, MeterTap::Input, &taps.pre, analysing);
+        state.input.trim(&mut taps.pre);
+        state.input.image(&mut taps.pre);
+        state.input.delay(&mut taps.pre);
+        taps.keep_pre_insert();
         self.finish(index, taps, state, analysing);
     }
 
-    /// One bus: gathers its sources in order, then [`Plan::finish`].
+    /// One bus: gathers its sources in order, trim and polarity, then
+    /// [`Plan::finish`] (with the bus delay after the inserts).
     fn run_bus(&self, index: usize, analysing: u32) {
         let cell = &self.strips[index];
         let mut taps = cell.taps.borrow_mut();
@@ -653,15 +655,17 @@ impl Plan {
             .zip(&self.layout.sources[range])
         {
             let from = self.strips[plan.from].taps.borrow();
-            source.borrow_mut().mix(&from, &mut scratch, &mut taps.pre);
+            (source.borrow_mut()).mix(&from, state.follow_pan, &mut scratch, &mut taps.pre);
         }
         self.tap(index, MeterTap::Input, &taps.pre, analysing);
+        state.input.trim(&mut taps.pre);
+        taps.keep_pre_insert();
         self.finish(index, &mut taps, &mut state, analysing);
     }
 
-    /// The common strip end: inserts, pre-fader tap, mute, fader,
-    /// post-fader tap, pan, meters. The post-fader meter reads before pan on a
-    /// mono strip and after balance on a stereo strip.
+    /// The common strip end: inserts, the delay of a bus, pre-fader tap,
+    /// mute, fader, post-fader tap, pan, meters. The post-fader meter reads
+    /// before pan on a mono strip and after balance on a stereo strip.
     ///
     /// An insert's detail meters cost one relaxed load while off. While on,
     /// they add the peaks before and after the insert and the kernel's
@@ -716,11 +720,14 @@ impl Plan {
                 }
             }
         }
+        if index >= self.layout.channels {
+            state.input.delay(&mut taps.pre);
+        }
         self.tap(index, MeterTap::PreFader, &taps.pre, analysing);
         for (post, pre) in taps.post.iter_mut().zip(&taps.pre) {
             post.copy_from_slice(pre);
         }
-        linked_gain(&mut taps.post, || state.mute.next_gain());
+        taps.mute.record(&mut state.mute, &mut taps.post);
         linked_gain(&mut taps.post, || state.fader.next_gain());
         pan_into(&mut state.pan, &taps.post, &mut taps.panned);
         self.tap(index, MeterTap::PostFader, taps.output(), analysing);

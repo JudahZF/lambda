@@ -113,6 +113,8 @@ are zero-based. A ramp's first affected frame uses its first step.
 | 7 | Send; 1 = gain dB, 2 = direct position; adds to key 17's destination |
 | 8 | Ordered sum; 1 = linear gain; input planes are ordered sources, not sides |
 | 9 | Sample peak meter; no parameters; audio output is unchanged |
+| 10 | Bus delay; 1 = whole-sample delay; as code 4 with a 680 ms ring (32 640 frames at 48 kHz, 65 280 at 96 kHz) |
+| 11 | Stereo mode and width of a stereo channel; 1 = mode code 0..5 (L/R, R/L, mono, L/L, R/R, M/S), 2 = width 0..1; stereo input only |
 
 Shared controls advance once per frame, not once per side. Ordinary stereo
 stimuli use a different signed right input. Noise is independent, generated

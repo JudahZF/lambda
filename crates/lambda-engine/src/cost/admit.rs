@@ -706,6 +706,56 @@ mod tests {
         );
     }
 
+    /// The input stages of a bus and the stereo image of a stereo channel
+    /// are costed: a show is refused when either does not fit, with the
+    /// smallest bound as the reason.
+    #[test]
+    fn strip_input_ops_count_against_the_budget() {
+        let (mut show, plan, policy) = setup();
+        show.channels.push(Channel::new(
+            ChannelId::generate(),
+            "Wide",
+            Width::Stereo,
+            InsertCount::Four,
+        ));
+        show.buses.push(Bus::new(
+            BusId::generate(),
+            BusPreset::Aux,
+            Width::Stereo,
+            BusProfile::In32,
+        ));
+        let costs = Layout::new(&show, plan, crate::FxKinds::ALL)
+            .costs()
+            .to_vec();
+        let model = |bus_input_ns, image_ns| {
+            CostModel::measured(
+                plan.rate,
+                plan.block,
+                HashMap::from([
+                    (Op::Strip(Width::Stereo), 1_000),
+                    (Op::IoChannel, 0),
+                    (Op::BusInput(Width::Stereo), bus_input_ns),
+                    (Op::StereoImage, image_ns),
+                ]),
+                vec![0, 10_000, 10_000, 10_000],
+            )
+        };
+        assert!(admit(&show, &costs, &model(1_000, 1_000), &plan, &policy, true).is_ok());
+        for (bus_input_ns, image_ns) in [(800_000, 1_000), (1_000, 800_000)] {
+            let model = model(bus_input_ns, image_ns);
+            let reasons = admit(&show, &costs, &model, &plan, &policy, true).unwrap_err();
+            assert_eq!(
+                reasons,
+                vec![Reason {
+                    limit: Limit::DspBudget,
+                    needed: 803_000,
+                    available: 700_000,
+                    objects: vec![]
+                }]
+            );
+        }
+    }
+
     #[test]
     fn wrong_calibration_dimensions_are_not_used_for_admission() {
         let (show, plan, policy) = setup();

@@ -125,8 +125,8 @@ The targets:
   strip has.
 - A strip's processing: its name tile, or its name in the strip page
   header. That is every insert, and for a channel its trim, polarity,
-  alignment and pan. Not its name, colour, fader, mute, solo, sends or
-  patch.
+  stereo mode and width (stereo to stereo only), alignment and pan. Not its
+  name, colour, fader, mute, solo, sends or patch.
 - A strip's sends: its Mix button (column, tile chip, bus page), for Copy
   and Paste. Every send, with level, pan, tap and on.
 
@@ -151,7 +151,8 @@ changes:
 
 Reset sets an insert to the catalogue defaults of its kind, bypass off (a
 plug-in only turns bypass off: its values are not in the catalogue), and a
-strip's inserts so, with its input values and pan at the model defaults. It
+strip's inserts so, with its input values (a bus: trim, polarity and
+delay) and pan at the model defaults. It
 removes nothing, and it is not on the Mix button.
 
 Each action shows one line as the notice: `Copied EQ 4 from Vox insert 2`,
@@ -336,10 +337,18 @@ transaction cannot swap two FX.
 
 The selected block opens in a popout under the row, with a caret that
 points at it. `View::insert` selects the block: `None` is the input. The
-input popout of a channel has the source, trim, polarity and alignment. The
+input popout of a channel has the source, trim, polarity and alignment; a
+stereo channel also has its stereo mode (L/R, R/L, Mono, L/L, R/R, M/S, one
+lit) and its width (0 to 100 %), between polarity and alignment, as in the
+signal. A mono channel shows neither. The
 input popout of a bus has its input connections (32, 64, 128 or 256, as
 the engine offers; a pick sends `SetBusProfile`, and a refusal shows as
-usual), Mix (the bus becomes the active mix and the
+usual), then its trim, polarity (Invert, or Invert L and R), and delay (0
+to 680 ms; the label also gives the distance at 343 m/s, `Delay · 34.3 m`,
+a reading and not a second control). "Pre-fader sends" picks After inserts
+or Before inserts: a pick sends `SetPreFaderPoint` (a new plan, so it can
+be refused). A stereo bus has "Post-fader sends: Follow pan", a parameter.
+Then Mix (the bus becomes the active mix and the
 mixer shows), "+ Add source" (a picker of the strips that can send to the
 bus and do not; a click adds the send at the bus's preset tap), and its
 sources: each strip that sends to it, with On, Pre fader, Remove (two

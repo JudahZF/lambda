@@ -36,7 +36,7 @@ use lambda_model::{
 use lambda_protocol::{EngineMessage, MeterTap, Request, SpectrumTap, Subscribe};
 
 /// The hash of the reference render, per `(target_os, target_arch)`.
-const GOLDEN: &[(&str, &str, u64)] = &[("linux", "x86_64", 0x184c_a711_58ff_9870)];
+const GOLDEN: &[(&str, &str, u64)] = &[("linux", "x86_64", 0xa5f3_d3af_20a2_e78a)];
 
 const MONO_CHANNELS: u16 = 32;
 const STEREO_CHANNELS: u16 = 4;

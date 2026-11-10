@@ -41,14 +41,20 @@ pub const BUS_PROFILES: &[BusProfile] = BusProfile::ALL;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
     /// The base operations of one channel or bus strip: trim, polarity,
-    /// alignment delay, mute, fader, pan or balance, and the three meter
-    /// taps (a bus skips the input stages).
+    /// alignment delay, mute (and the record of its gain for the sends),
+    /// fader, pan or balance, and the three meter taps (a bus skips the
+    /// input stages).
     Strip(Width),
+    /// The trim, polarity and delay (a 680 ms ring) of one bus.
+    BusInput(Width),
+    /// The stereo mode and width of one stereo channel.
+    StereoImage,
     /// One FX instance, not bypassed.
     Fx(FxKind, Width),
-    /// One source summed into a bus or the cue bus: send gain and pan (or
-    /// `sum_into`), its mute ramp and compensation delay. Also bounds output
-    /// compensation. The width is the source's.
+    /// One source summed into a bus or the cue bus: the strip's mute gain
+    /// on a pre-fader tap, send gain and pan (or `sum_into`), its on/off
+    /// ramp and compensation delay. Also bounds output compensation. The
+    /// width is the source's.
     Source(Width),
     /// One I/O channel copied in (patch input) or out (output patch).
     IoChannel,

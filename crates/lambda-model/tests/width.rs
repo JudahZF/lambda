@@ -7,10 +7,10 @@
 mod example;
 
 use lambda_model::{
-    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam, DirectTap, Edit,
-    InsertCount, IoChannel, MidiAction, MidiBinding, MidiChannel, MidiMessage, MidiPattern,
-    ModelError, ObjectRef, OutputPatch, OutputSource, ParamRef, Ramp, RecallScope, Scene, SceneId,
-    Setting, StripRef, Tap, U7, Width,
+    Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
+    DirectTap, Edit, InsertCount, IoChannel, MidiAction, MidiBinding, MidiChannel, MidiMessage,
+    MidiPattern, ModelError, ObjectRef, OutputPatch, OutputSource, ParamRef, Ramp, RecallScope,
+    Scene, SceneId, Setting, StereoMode, StripRef, Tap, U7, Width,
 };
 use uuid::Uuid;
 
@@ -115,8 +115,13 @@ fn going_to_mono_removes_the_stereo_only_values() {
 
     show.apply(&[set_width(strip, Width::Mono)]).unwrap();
     assert_eq!(show.channel(KICK).unwrap().invert, [true, false]);
+    let stereo_only = [
+        right,
+        ParamRef::Channel(KICK, ChannelParam::StereoMode),
+        ParamRef::Channel(KICK, ChannelParam::StereoWidth),
+    ];
     let kept: Vec<Setting> = (scene.values.iter())
-        .filter(|setting| setting.target != right)
+        .filter(|setting| !stereo_only.contains(&setting.target))
         .copied()
         .collect();
     assert_eq!(show.scene(scene.id).unwrap().values, kept);
@@ -125,6 +130,73 @@ fn going_to_mono_removes_the_stereo_only_values() {
         Err(ModelError::NoSuchParam(right)),
         "a mono channel has no right polarity"
     );
+}
+
+/// The stereo mode and width of a channel, and the right polarity and
+/// follow pan of a bus, exist only at stereo. Going to mono sets each back
+/// to its default and removes the scene values and the MIDI binding that
+/// name them, so the show stays valid.
+#[test]
+fn going_to_mono_resets_the_stereo_image_and_the_bus_stereo_values() {
+    let mut show = example_show();
+    let kick = StripRef::Channel(KICK);
+    let main = StripRef::Bus(MAIN);
+    assert_eq!(show.bus(MAIN).unwrap().width, Width::Stereo);
+    show.apply(&[set_width(kick, Width::Stereo)]).unwrap();
+    show.channels[0].stereo_mode = StereoMode::MidSide;
+    show.channels[0].stereo_width = 50.0;
+    let main_index = show.buses.iter().position(|bus| bus.id == MAIN).unwrap();
+    show.buses[main_index].invert[1] = true;
+    show.buses[main_index].follow_pan = false;
+    let width = ParamRef::Channel(KICK, ChannelParam::StereoWidth);
+    let stereo_only = [
+        width,
+        ParamRef::Channel(KICK, ChannelParam::StereoMode),
+        ParamRef::Bus(MAIN, BusParam::InvertRight),
+        ParamRef::Bus(MAIN, BusParam::FollowPan),
+    ];
+    show.midi.0.push(MidiBinding {
+        pattern: MidiPattern {
+            channel: MidiChannel::new(1).unwrap(),
+            message: MidiMessage::ControlChange(U7::new(30).unwrap()),
+        },
+        action: MidiAction::SetParam {
+            target: width,
+            min: 0.0,
+            max: 100.0,
+        },
+    });
+    let scene = Scene::capture(
+        &show,
+        SceneId(Uuid::from_u128(0x43)),
+        3,
+        "Stereo image",
+        Ramp::ZERO,
+        RecallScope::everything(),
+    );
+    for target in stereo_only {
+        assert!(scene.values.iter().any(|setting| setting.target == target));
+    }
+    show.apply(&[Edit::PutScene(scene.clone())]).unwrap();
+    show.validate().unwrap();
+    let bindings = show.midi.0.len();
+
+    // The main bus has outputs 1 and 2; at mono it keeps output 1.
+    show.apply(&[set_width(kick, Width::Mono), set_width(main, Width::Mono)])
+        .unwrap();
+    let channel = show.channel(KICK).unwrap();
+    assert_eq!(channel.stereo_mode, StereoMode::LeftRight);
+    assert_eq!(channel.stereo_width, 100.0);
+    let bus = show.bus(MAIN).unwrap();
+    assert_eq!(bus.invert, [false, false]);
+    assert!(bus.follow_pan);
+    let stored = &show.scene(scene.id).unwrap().values;
+    for target in stereo_only {
+        assert!(!stored.iter().any(|setting| setting.target == target));
+        assert_eq!(show.param(&target), Err(ModelError::NoSuchParam(target)));
+    }
+    assert_eq!(show.midi.0.len(), bindings - 1, "the width binding went");
+    show.validate().unwrap();
 }
 
 /// A bus with an output patch takes the next output too. A channel with a

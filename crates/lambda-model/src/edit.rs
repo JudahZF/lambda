@@ -15,11 +15,13 @@ use crate::id::{
     BusId, ChannelId, FxId, LayerId, ObjectRef, SceneId, StreamId, StripRef, TemplateId,
 };
 use crate::layer::{Layer, LayerSize};
-use crate::param::{ChannelParam, ParamRef, ParamSet};
+use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
 use crate::scene::{RecallScope, Scene, StripSet};
 use crate::show::{ClockSource, CueSource, Show};
-use crate::strip::{Bus, BusProfile, BusSend, Channel, Colour, SourceSide, Strip, channel_count};
+use crate::strip::{
+    Bus, BusProfile, BusSend, Channel, Colour, PreFaderPoint, SourceSide, Strip, channel_count,
+};
 use crate::template::ChannelTemplate;
 
 /// One insert position of a strip. CDDL `insert-slot`: `[strip, index]`.
@@ -272,7 +274,7 @@ pub enum Edit {
     /// Makes a channel or a bus mono or stereo. The strip keeps its ID, its
     /// values, its sends and its place in scenes, safes, the MIDI map and
     /// the layers. Each of its FX instances gets the new width and keeps
-    /// its ID, values and bypass. To mono, a channel's stereo-only values
+    /// its ID, values and bypass. To mono, the strip's stereo-only values
     /// go back to their defaults, and every reference to them goes. The
     /// patch does not move: the show must validate at the new width. The
     /// same width changes nothing.
@@ -284,6 +286,17 @@ pub enum Edit {
         /// The new width.
         #[cbor(n(1), with = "crate::cbor::width")]
         width: Width,
+    },
+    /// Sets where a bus takes its pre-fader sources. It changes the
+    /// buffers and the compensation of the bus's sources.
+    #[n(40)]
+    SetPreFaderPoint {
+        /// The bus.
+        #[n(0)]
+        bus: BusId,
+        /// The new point.
+        #[n(1)]
+        point: PreFaderPoint,
     },
 }
 
@@ -309,21 +322,32 @@ enum Gone {
     Fx(FxId),
     Send(StripRef, BusId),
     Scene(SceneId),
-    /// The stereo-only parameters of a channel that became mono.
-    StereoParams(ChannelId),
+    /// The stereo-only parameters of a strip that became mono.
+    StereoParams(StripRef),
 }
 
 /// True for a parameter that only a stereo channel has.
 const fn stereo_only(param: ChannelParam) -> bool {
-    matches!(param, ChannelParam::InvertRight)
+    matches!(
+        param,
+        ChannelParam::InvertRight | ChannelParam::StereoMode | ChannelParam::StereoWidth
+    )
+}
+
+/// True for a parameter that only a stereo bus has.
+const fn stereo_only_bus(param: BusParam) -> bool {
+    matches!(param, BusParam::InvertRight | BusParam::FollowPan)
 }
 
 impl Gone {
     /// True if `target` refers to the removed object.
     fn hits(self, target: &ParamRef) -> bool {
         match (self, *target) {
-            (Self::StereoParams(gone), ParamRef::Channel(id, param)) => {
+            (Self::StereoParams(StripRef::Channel(gone)), ParamRef::Channel(id, param)) => {
                 gone == id && stereo_only(param)
+            }
+            (Self::StereoParams(StripRef::Bus(gone)), ParamRef::Bus(id, param)) => {
+                gone == id && stereo_only_bus(param)
             }
             (
                 Self::Strip(StripRef::Channel(gone)),
@@ -600,6 +624,11 @@ impl Show {
                 Ok(())
             }
             Edit::SetWidth { strip, width } => self.set_width(*strip, *width),
+            Edit::SetPreFaderPoint { bus, point } => {
+                let index = self.bus_index(*bus)?;
+                self.buses[index].pre_point = *point;
+                Ok(())
+            }
         }
     }
 
@@ -620,6 +649,9 @@ impl Show {
                 let index = self.bus_index(id)?;
                 let bus = &mut self.buses[index];
                 bus.width = width;
+                if width == Width::Mono {
+                    bus.clear_stereo_values();
+                }
                 &bus.inserts
             }
         };
@@ -628,8 +660,8 @@ impl Show {
                 fx.width = width;
             }
         }
-        if let (StripRef::Channel(id), Width::Mono) = (strip, width) {
-            self.purge_all(&[Gone::StereoParams(id)]);
+        if width == Width::Mono {
+            self.purge_all(&[Gone::StereoParams(strip)]);
         }
         Ok(())
     }

@@ -6,6 +6,7 @@
 
 use std::ops::RangeInclusive;
 
+use lambda_dsp::base::StereoMode;
 use lambda_dsp::{ParamDesc, ParamId, ParamKind, Width};
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
@@ -22,10 +23,17 @@ use crate::strip::{Solo, SourceSide, Tap};
 pub mod range {
     use std::ops::RangeInclusive;
 
-    /// Channel trim, dB.
+    /// Channel and bus trim, dB.
     pub const TRIM_DB: RangeInclusive<f32> = -24.0..=24.0;
     /// Alignment delay, ms.
     pub const ALIGN_MS: RangeInclusive<f32> = 0.0..=10.0;
+    /// Bus delay, ms.
+    pub const BUS_DELAY_MS: RangeInclusive<f32> = 0.0..=680.0;
+    /// Stereo mode code of a stereo channel, a whole number (see
+    /// `StereoMode::code`).
+    pub const STEREO_MODE: RangeInclusive<f32> = 0.0..=5.0;
+    /// Stereo width of a stereo channel, percent.
+    pub const STEREO_WIDTH: RangeInclusive<f32> = 0.0..=100.0;
     /// Channel and bus fader, dB. `-inf` is off.
     pub const FADER_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
     /// Pan or balance, -100 (left) to 100 (right).
@@ -66,6 +74,12 @@ pub enum ChannelParam {
     /// Pan or balance.
     #[n(7)]
     Pan,
+    /// The stereo mode, by its code as a whole number. Stereo only.
+    #[n(8)]
+    StereoMode,
+    /// The stereo width, percent. Stereo only.
+    #[n(9)]
+    StereoWidth,
 }
 
 /// A parameter of a bus's base strip. CDDL `bus-param`.
@@ -81,6 +95,22 @@ pub enum BusParam {
     /// Pan or balance.
     #[n(2)]
     Pan,
+    /// Trim of the summed sources.
+    #[n(3)]
+    Trim,
+    /// Polarity invert of the left (or mono) side.
+    #[n(4)]
+    InvertLeft,
+    /// Polarity invert of the right side. Stereo only.
+    #[n(5)]
+    InvertRight,
+    /// Delay, after the inserts.
+    #[n(6)]
+    Delay,
+    /// True if a post-fader source arrives through the sending strip's
+    /// pan. Stereo only.
+    #[n(7)]
+    FollowPan,
 }
 
 /// A parameter of a send. CDDL `send-param`.
@@ -151,7 +181,8 @@ pub enum ParamRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(index_only)]
 pub enum ParamGroup {
-    /// Active source, trim, polarity and alignment delay.
+    /// Active source, trim, polarity and alignment delay of a channel; trim,
+    /// polarity and delay of a bus.
     #[n(0)]
     Input,
     /// FX parameters and FX bypass.
@@ -160,7 +191,7 @@ pub enum ParamGroup {
     /// Fader and mute.
     #[n(2)]
     FaderMute,
-    /// Send level, pan, tap and on.
+    /// Send level, pan, tap and on, and the follow pan of a stereo bus.
     #[n(3)]
     Sends,
     /// Pan or balance.
@@ -190,12 +221,18 @@ impl ParamRef {
                 | ChannelParam::Trim
                 | ChannelParam::InvertLeft
                 | ChannelParam::InvertRight
+                | ChannelParam::StereoMode
+                | ChannelParam::StereoWidth
                 | ChannelParam::Align,
+            )
+            | Self::Bus(
+                _,
+                BusParam::Trim | BusParam::InvertLeft | BusParam::InvertRight | BusParam::Delay,
             ) => ParamGroup::Input,
             Self::Channel(_, ChannelParam::Mute | ChannelParam::Fader)
             | Self::Bus(_, BusParam::Mute | BusParam::Fader) => ParamGroup::FaderMute,
             Self::Channel(_, ChannelParam::Pan) | Self::Bus(_, BusParam::Pan) => ParamGroup::Pan,
-            Self::Send { .. } => ParamGroup::Sends,
+            Self::Send { .. } | Self::Bus(_, BusParam::FollowPan) => ParamGroup::Sends,
             Self::Fx(..) | Self::FxBypass(_) | Self::Plugin(..) => ParamGroup::Inserts,
             Self::Solo(_) | Self::CueLevel => return None,
         })
@@ -363,6 +400,8 @@ pub struct ParamSet {
 /// A mutable place that holds one value.
 enum Slot<'a> {
     Number(&'a mut f32),
+    /// A stereo mode, set by its code.
+    Mode(&'a mut StereoMode),
     Switch(&'a mut bool),
     Source(&'a mut SourceSide),
     Tap(&'a mut Tap),
@@ -389,7 +428,20 @@ impl Show {
                     ChannelParam::InvertRight if ch.width == Width::Stereo => {
                         (Switch(ch.invert[1]), ValueSpec::Switch)
                     }
-                    ChannelParam::InvertRight => return Err(no_param()),
+                    ChannelParam::StereoMode if ch.width == Width::Stereo => (
+                        Number(f32::from(ch.stereo_mode.code())),
+                        ValueSpec::Number {
+                            range: range::STEREO_MODE,
+                            whole: true,
+                        },
+                    ),
+                    ChannelParam::StereoWidth if ch.width == Width::Stereo => (
+                        Number(ch.stereo_width),
+                        ValueSpec::number(range::STEREO_WIDTH),
+                    ),
+                    ChannelParam::InvertRight
+                    | ChannelParam::StereoMode
+                    | ChannelParam::StereoWidth => return Err(no_param()),
                     ChannelParam::Align => {
                         (Number(ch.align_ms), ValueSpec::number(range::ALIGN_MS))
                     }
@@ -406,6 +458,18 @@ impl Show {
                     BusParam::Mute => (Switch(bus.mute), ValueSpec::Switch),
                     BusParam::Fader => (Number(bus.fader_db), ValueSpec::number(range::FADER_DB)),
                     BusParam::Pan => (Number(bus.pan), ValueSpec::number(range::PAN)),
+                    BusParam::Trim => (Number(bus.trim_db), ValueSpec::number(range::TRIM_DB)),
+                    BusParam::InvertLeft => (Switch(bus.invert[0]), ValueSpec::Switch),
+                    BusParam::InvertRight if bus.width == Width::Stereo => {
+                        (Switch(bus.invert[1]), ValueSpec::Switch)
+                    }
+                    BusParam::Delay => {
+                        (Number(bus.delay_ms), ValueSpec::number(range::BUS_DELAY_MS))
+                    }
+                    BusParam::FollowPan if bus.width == Width::Stereo => {
+                        (Switch(bus.follow_pan), ValueSpec::Switch)
+                    }
+                    BusParam::InvertRight | BusParam::FollowPan => return Err(no_param()),
                 }
             }
             ParamRef::Send { from, to, param } => {
@@ -497,7 +561,11 @@ impl Show {
                     ChannelParam::InvertLeft,
                 ];
                 if view.width() == Width::Stereo {
-                    base.push(ChannelParam::InvertRight);
+                    base.extend([
+                        ChannelParam::InvertRight,
+                        ChannelParam::StereoMode,
+                        ChannelParam::StereoWidth,
+                    ]);
                 }
                 base.extend([
                     ChannelParam::Align,
@@ -507,9 +575,23 @@ impl Show {
                 ]);
                 params.extend(base.into_iter().map(|p| ParamRef::Channel(id, p)));
             }
-            StripRef::Bus(id) => params.extend(
-                [BusParam::Mute, BusParam::Fader, BusParam::Pan].map(|p| ParamRef::Bus(id, p)),
-            ),
+            StripRef::Bus(id) => {
+                let stereo = view.width() == Width::Stereo;
+                let mut base = vec![BusParam::Trim, BusParam::InvertLeft];
+                if stereo {
+                    base.push(BusParam::InvertRight);
+                }
+                base.extend([
+                    BusParam::Delay,
+                    BusParam::Mute,
+                    BusParam::Fader,
+                    BusParam::Pan,
+                ]);
+                if stereo {
+                    base.push(BusParam::FollowPan);
+                }
+                params.extend(base.into_iter().map(|p| ParamRef::Bus(id, p)));
+            }
         }
         for send in view.sends() {
             params.extend(
@@ -564,6 +646,11 @@ impl Show {
     fn write(&mut self, target: &ParamRef, value: ParamValue) {
         match (self.slot(target), value) {
             (Some(Slot::Number(slot)), ParamValue::Number(v)) => *slot = v,
+            (Some(Slot::Mode(slot)), ParamValue::Number(v)) => {
+                if let Some(mode) = StereoMode::from_number(v) {
+                    *slot = mode;
+                }
+            }
             (Some(Slot::Switch(slot)), ParamValue::Switch(v)) => *slot = v,
             (Some(Slot::Source(slot)), ParamValue::Source(v)) => *slot = v,
             (Some(Slot::Tap(slot)), ParamValue::Tap(v)) => *slot = v,
@@ -586,6 +673,8 @@ impl Show {
                     ChannelParam::Mute => Slot::Switch(&mut ch.mute),
                     ChannelParam::Fader => Slot::Number(&mut ch.fader_db),
                     ChannelParam::Pan => Slot::Number(&mut ch.pan),
+                    ChannelParam::StereoMode => Slot::Mode(&mut ch.stereo_mode),
+                    ChannelParam::StereoWidth => Slot::Number(&mut ch.stereo_width),
                 }
             }
             ParamRef::Bus(id, param) => {
@@ -594,6 +683,11 @@ impl Show {
                     BusParam::Mute => Slot::Switch(&mut bus.mute),
                     BusParam::Fader => Slot::Number(&mut bus.fader_db),
                     BusParam::Pan => Slot::Number(&mut bus.pan),
+                    BusParam::FollowPan => Slot::Switch(&mut bus.follow_pan),
+                    BusParam::Trim => Slot::Number(&mut bus.trim_db),
+                    BusParam::InvertLeft => Slot::Switch(&mut bus.invert[0]),
+                    BusParam::InvertRight => Slot::Switch(&mut bus.invert[1]),
+                    BusParam::Delay => Slot::Number(&mut bus.delay_ms),
                 }
             }
             ParamRef::Send { from, to, param } => {
