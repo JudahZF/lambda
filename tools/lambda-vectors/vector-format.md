@@ -18,7 +18,8 @@ nix develop -c cargo test -p lambda-vectors
 
 Both commands accept an optional directory after the command. The default is
 this `spec/vectors` directory, resolved from the tool's manifest, not the current
-working directory. `generate` replaces the 12 CBOR files and this document. It
+working directory. `generate` replaces every CBOR file (one per kernel, the base operations and
+the signal generator) and this document. It
 does not delete other files. `check` renders in memory, compares every byte,
 and fails on missing, changed or unexpected `.cbor` files. It also checks this
 document. It never writes. There are no timestamps, random seeds from the OS,
@@ -50,7 +51,7 @@ Do not interpret these byte strings as CBOR floating-point arrays.
 | Key | Value |
 | --- | --- |
 | 0 | Format version, currently 1 |
-| 1 | Kind code: 0 base; 1..11 the `FxKind` wire code |
+| 1 | Kind code: 0 base; 1..27 the `FxKind` wire code; 256 the signal generator (not an FX kind) |
 | 2 | Human-readable kind name |
 | 3 | DSP spec path relative to the Lambda workspace |
 | 4 | Array of case maps |
@@ -115,6 +116,12 @@ are zero-based. A ramp's first affected frame uses its first step.
 | 9 | Sample peak meter; no parameters; audio output is unchanged |
 | 10 | Bus delay; 1 = whole-sample delay; as code 4 with a 680 ms ring (32 640 frames at 48 kHz, 65 280 at 96 kHz) |
 | 11 | Stereo mode and width of a stereo channel; 1 = mode code 0..5 (L/R, R/L, mono, L/L, R/R, M/S), 2 = width 0..1; stereo input only |
+| 12 | Signal generator; IDs are `Generator::PARAMS` (1 kind, 2 frequency Hz, 3 level dBFS, 4 on); no input planes (input width 0), one output plane |
+
+The generator cases start from a new generator (off, sine, 1 kHz, -20 dBFS,
+noise at its seed `0x6C616D62`, key 11). Set every listed parameter in table
+order before frame 0, with no reset: the level and on ramps start at frame 0.
+A block in which the generator is silent writes zeros.
 
 Shared controls advance once per frame, not once per side. Ordinary stereo
 stimuli use a different signed right input. Noise is independent, generated
@@ -171,7 +178,7 @@ the decoupled detector's release includes the specified following attack stage.
 ## Coverage and limits
 
 Every FX kind and the base primitives have named points at both rates and both
-widths. The small stimulus set includes impulses, continuous sine sweeps,
+widths; the generator, a mono source, has its cases at both rates. The small stimulus set includes impulses, continuous sine sweeps,
 constant level steps, and short fixed-seed noise bursts. Extra cases cover
 settled EQ response, ordered EQ bands, static dynamics and detector time steps,
 de-esser waveform steps, saturation latency and spectra, all reverb modes,

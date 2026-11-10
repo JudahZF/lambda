@@ -8,6 +8,7 @@ use lambda_dsp::base::{
     AlignmentDelay, Base, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, PeakMeter,
     Polarity, Send, StereoImage, StereoMode, balance_gains, delay_samples, pan_gains, sum_into,
 };
+use lambda_dsp::generator::Generator;
 use lambda_dsp::{
     Fx, FxKind, Kernel, KernelConfig, MAX_BLOCK_FRAMES, MAX_METERS, ParamDesc, ParamId, Response,
     SampleRate, Transfer, Width,
@@ -256,5 +257,21 @@ fn stereo_image_is_allocation_free() {
             }
         }
         assert_no_alloc(|| image.reset());
+    }
+}
+
+/// The signal generator: every parameter, each kind, rendering and the
+/// silent check do not allocate.
+#[test]
+fn generator_is_allocation_free() {
+    for rate in SampleRate::ALL {
+        let mut generator = Generator::new(rate);
+        let mut out = [0.0; MAX_BLOCK_FRAMES];
+        generator.set_param(ParamId(4), 1.0);
+        check_parameters(Generator::PARAMS, |id, value, frames| {
+            generator.set_param(id, value);
+            generator.render(&mut out[..frames]);
+            black_box((&out, generator.is_silent()));
+        });
     }
 }
