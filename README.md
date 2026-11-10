@@ -481,7 +481,7 @@ Verified by tests on Linux (x86_64):
   in the real host (`plugins_editor`): the whole window comes first, a
   drag on a knob comes back as a window edit in the show and as the
   touched parameter, then only the changed rectangles come (about 40 KB
-  for the whole 800 × 107 window, about 5.5 KB for one knob).
+  for the whole 800 × 107 window, 5.4 to 7.4 KB for one knob).
 - VST3 racks in the real host on Linux, through Superposition's workers
   (`plugins_jack`, private dummy JACK at 48 kHz, 128 frames): a native rack
   (ZamComp), a Windows rack under Wine (Lambda Test FX, built with

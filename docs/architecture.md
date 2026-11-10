@@ -1674,7 +1674,7 @@ opens on the private Xvfb display, and the host streams it to the clients
   flight, so a slow client gets the latest pixels once, never a queue, and
   the hub's backlog of 128 messages never fills with pictures. A window
   shows once its first pixels came. ZamComp (800 × 107): about 40 KB for
-  the whole window, about 5.5 KB for one turned knob.
+  the whole window, 5.4 to 7.4 KB for one turned knob (two tile rectangles).
 - *Control.* The client that sent `OpenEditor` last holds the editor; only
   its input reaches the window (`Failed(NotInControl)` for another), and
   `Picture::control` tells each client. A client that goes holds nothing.

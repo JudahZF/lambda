@@ -491,7 +491,7 @@ the static catalogue: the engine gives them.
   large change comes in parts: the next picture follows at once); a slow
   client gets the latest pixels of each changed tile, never a queue of
   pictures. Measured with ZamComp (800 × 107 pixels): the whole window is
-  about 40 KB, one turned knob about 5.5 KB.
+  about 40 KB, one turned knob 5.4 to 7.4 KB.
 - **Input.** `PluginRequest::Input(fx, EditorInput)` sends a pointer move,
   a button, wheel notches, a key (by X keysym, modifiers as keys) or typed
   text to the window. Positions are pixels from the editor window's
