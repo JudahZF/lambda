@@ -474,6 +474,7 @@ impl Redundancy {
                 request,
                 Request::Transaction(_)
                     | Request::Set(_)
+                    | Request::ClearSolo
                     | Request::Scene(_)
                     | Request::Show(
                         ShowRequest::Load(_)

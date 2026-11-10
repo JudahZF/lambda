@@ -5,7 +5,7 @@ use minicbor::{Decode, Encode};
 
 use crate::edit::InsertSlot;
 use crate::id::{
-    BusId, ChannelId, FxId, LayerId, ObjectRef, SceneId, StreamId, StripRef, TemplateId,
+    BusId, ChannelId, FxId, GroupRef, LayerId, ObjectRef, SceneId, StreamId, StripRef, TemplateId,
 };
 use crate::param::ParamRef;
 use crate::patch::IoChannel;
@@ -338,4 +338,23 @@ pub enum ModelError {
     #[error("{0:?} is locked")]
     #[n(45)]
     SceneLocked(#[n(0)] SceneId),
+    /// The show has more DCA groups than a show may hold.
+    #[error("the show has {0} DCA groups")]
+    #[n(46)]
+    TooManyDcas(#[n(0)] u32),
+    /// The show has more mute groups than a show may hold.
+    #[error("the show has {0} mute groups")]
+    #[n(47)]
+    TooManyMuteGroups(#[n(0)] u32),
+    /// A group lists a strip more than once.
+    #[error("{group:?} lists {strip:?} more than once")]
+    #[n(48)]
+    DuplicateMember {
+        /// The group.
+        #[n(0)]
+        group: GroupRef,
+        /// The strip.
+        #[n(1)]
+        strip: StripRef,
+    },
 }

@@ -2,9 +2,9 @@
 
 use egui::{Align2, Pos2, Sense, Ui};
 use lambda_model::{
-    BusId, BusParam, ChannelParam, Edit, FxId, FxKind, InsertSlot, IoChannel, MAX_LAYER_COLUMNS,
-    MAX_LAYERS, ModelError, ObjectRef, ParamRef, SceneId, SendParam, Show, SourceSide, StreamId,
-    StripRef, TemplateId,
+    BusId, BusParam, ChannelParam, CueParam, Edit, FxId, FxKind, InsertSlot, IoChannel, MAX_DCAS,
+    MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MUTE_GROUPS, ModelError, ObjectRef, ParamRef, SceneId,
+    SendParam, Show, SourceSide, StreamId, StripRef, TemplateId,
 };
 use lambda_protocol::{
     ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, ProtectSide,
@@ -87,6 +87,13 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
                 || format!("layer {}", short_id(id.0)),
                 |index| format!("layer {}", mixer::letter(index)),
             ),
+        ObjectRef::Dca(id) => show
+            .and_then(|show| show.dca(id).ok())
+            .map_or_else(|| format!("DCA {}", short_id(id.0)), |dca| dca.name.clone()),
+        ObjectRef::MuteGroup(id) => show.and_then(|show| show.mute_group(id).ok()).map_or_else(
+            || format!("mute group {}", short_id(id.0)),
+            |group| group.name.clone(),
+        ),
     }
 }
 
@@ -171,6 +178,16 @@ fn param_name(show: Option<&Show>, target: ParamRef) -> String {
         ParamRef::Plugin(id, param) => {
             format!("parameter {} of {}", param.0, name(ObjectRef::Fx(id)))
         }
+        ParamRef::DcaFader(id) => format!("{} fader", name(ObjectRef::Dca(id))),
+        ParamRef::DcaMute(id) => format!("{} mute", name(ObjectRef::Dca(id))),
+        ParamRef::MuteGroup(id) => format!("{} switch", name(ObjectRef::MuteGroup(id))),
+        ParamRef::Cue(param) => match param {
+            CueParam::Dim => "the cue dim",
+            CueParam::DimLevel => "the cue dim level",
+            CueParam::Mono => "the cue mono",
+            CueParam::PflTrim => "the PFL trim",
+        }
+        .to_owned(),
     }
 }
 
@@ -358,6 +375,17 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
         ModelError::SceneLocked(id) => format!(
             "{} is locked. Unlock it to update it, change its scope or remove it",
             scene(*id)
+        ),
+        ModelError::TooManyDcas(count) => {
+            format!("the show has {count} DCA groups, at most {MAX_DCAS}")
+        }
+        ModelError::TooManyMuteGroups(count) => {
+            format!("the show has {count} mute groups, at most {MAX_MUTE_GROUPS}")
+        }
+        ModelError::DuplicateMember { group, strip } => format!(
+            "{} lists {} twice",
+            name(ObjectRef::from(*group)),
+            name((*strip).into())
         ),
     };
     capitalized(text)

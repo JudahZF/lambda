@@ -5,7 +5,7 @@
 mod support;
 
 use egui::{Event, Pos2};
-use lambda_model::{BusProfile, Change, Edit, FxKind, InsertSlot, StripRef};
+use lambda_model::{BusProfile, Change, Edit, FxKind, InsertSlot, LayerItem, StripRef};
 use lambda_ui::app::Verb;
 use lambda_ui::edits::NewChannels;
 use lambda_ui::{FakeLink, Overlay, Screen};
@@ -249,7 +249,7 @@ fn a_name_tile_drags_onto_another_column() {
     let edits = last_edits(&fake);
     assert!(edits.iter().all(|edit| matches!(edit, Edit::PutLayer(_))));
     let layers = fake.show().layers.layers;
-    let channel = |id| Some(StripRef::Channel(id));
+    let channel = |id| Some(LayerItem::Channel(id));
     assert_eq!(
         layers[0].columns[..3],
         [channel(KEYS), channel(VOX), channel(KICK)]

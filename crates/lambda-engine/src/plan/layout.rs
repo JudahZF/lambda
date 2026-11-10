@@ -6,13 +6,22 @@ use std::time::Duration;
 
 use lambda_dsp::{FxKind, ParamId, Width};
 use lambda_model::{
-    BusId, BusParam, ChannelParam, CueSource, DirectTap, FxId, OutputSource, ParamRef, ParamValue,
-    PluginPlatform, PreFaderPoint, SendParam, Show, SourceSide, StripRef,
+    BusId, BusParam, ChannelParam, CueParam, CueSource, DirectTap, FxId, OutputSource, ParamRef,
+    ParamValue, PluginPlatform, PreFaderPoint, SendParam, Show, SourceSide, StripRef,
 };
 
 use crate::cost::{Op, OpCount, TaskCost};
 
 use super::{BATCH_CHANNELS, OUTPUT_BATCH, ParamSlot, PlanConfig};
+
+/// The monitor values of the cue bus, in slot order: dim before its level,
+/// so a new plan sets the dim gain from both.
+const CUE_PARAMS: [CueParam; 4] = [
+    CueParam::Dim,
+    CueParam::DimLevel,
+    CueParam::Mono,
+    CueParam::PflTrim,
+];
 
 /// The structure of a plan for one show: which task runs what, in which
 /// layer, and what each task costs.
@@ -221,6 +230,8 @@ pub(super) enum Target {
     Bypass(usize),
     Solo(usize),
     CueLevel,
+    /// A monitor value of the cue bus.
+    Cue(CueParam),
 }
 
 impl Layout {
@@ -607,7 +618,8 @@ fn layers(channels: usize, depth: &[usize], cue: bool, outputs: &[OutputPlan]) -
 }
 
 /// The slot index, the slot targets and the show values: every parameter
-/// of every strip, then the cue level.
+/// of every strip, then the cue bus. A fader or mute holds the acting
+/// value of its strip, with its groups folded in.
 fn slot_table(
     show: &Show,
     strips: &HashMap<StripRef, usize>,
@@ -658,8 +670,14 @@ fn slot_table(
             ParamRef::FxBypass(id) => Target::Bypass(*fx.get(&id)?),
             ParamRef::Solo(solo) => Target::Solo(strip(solo)?),
             ParamRef::CueLevel => Target::CueLevel,
+            ParamRef::Cue(param) => Target::Cue(param),
             // The host sends plug-in values to the worker; no plan slot.
-            ParamRef::Plugin(..) => return None,
+            // A plan has no group: the control thread folds group values
+            // into the members' fader and mute targets.
+            ParamRef::Plugin(..)
+            | ParamRef::DcaFader(_)
+            | ParamRef::DcaMute(_)
+            | ParamRef::MuteGroup(_) => return None,
         })
     };
     let mut slots = HashMap::new();
@@ -667,7 +685,8 @@ fn slot_table(
     let mut values = Vec::new();
     let params = (show.strips())
         .flat_map(|view| show.strip_params(view.strip_ref()))
-        .chain([ParamRef::CueLevel]);
+        .chain([ParamRef::CueLevel])
+        .chain(CUE_PARAMS.map(ParamRef::Cue));
     for param in params {
         let (Ok((value, _)), Some(target), Ok(slot)) = (
             show.param(&param),
@@ -675,6 +694,13 @@ fn slot_table(
             u32::try_from(targets.len()),
         ) else {
             continue;
+        };
+        let value = match (target, show.owner(&param)) {
+            (Target::Fader(_), Some(strip)) => show
+                .acting_fader_db(strip)
+                .map_or(value, ParamValue::Number),
+            (Target::Mute(_), Some(strip)) => ParamValue::Switch(show.acting_mute(strip)),
+            _ => value,
         };
         slots.insert(param, ParamSlot(slot));
         targets.push(target);
@@ -741,6 +767,12 @@ fn job_cost(
             if cue_idle.is_some() {
                 add(&mut ops, Op::Source(Width::Stereo), 1);
             }
+            // The monitor stages: mono is a stereo image; a stereo strip
+            // op bounds the PFL trim and dim gain stages and the level. A
+            // source op bounds a PFL source with its trim: the cue path has
+            // no send gain, pan or on/off ramp.
+            add(&mut ops, Op::StereoImage, 1);
+            add(&mut ops, Op::Strip(Width::Stereo), 1);
         }
         Job::Outputs(range) => {
             // A source op covers the copy and the compensation delay.

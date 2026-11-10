@@ -248,10 +248,8 @@ impl EngineControl {
             .collect();
         let mut start = recall.start;
         for setting in &scene.values {
-            if let Some(strip) = self.show.owner(&setting.target)
-                && let Some(group) = setting.target.group()
-                && scene.scope.contains(strip, group)
-                && !self.show.safes.contains(strip, group)
+            if self.show.in_scope(&setting.target, &scene.scope)
+                && !self.show.in_scope(&setting.target, &self.show.safes)
                 && self
                     .show
                     .param(&setting.target)
@@ -259,7 +257,7 @@ impl EngineControl {
             {
                 // The endpoint may be due but not sent by a tick yet.
                 if let Some(value) = self.ramps.value(&setting.target, now) {
-                    self.queue_param(setting.target, ParamValue::Number(value));
+                    self.queue_param(setting.target, ParamValue::Number(value), now);
                 }
                 self.cancel_target(&setting.target);
             }

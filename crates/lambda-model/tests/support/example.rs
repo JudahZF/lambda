@@ -7,11 +7,12 @@ use std::num::NonZeroU8;
 use lambda_model::{
     Aes67, Aes67Receive, Aes67Send, Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId,
     ChannelParam, ChannelTemplate, ClockSource, CueSource, DirectTap, FxId, FxInstance, FxKind,
-    GroupSet, InputPatch, InsertCount, IoChannel, Layer, LayerId, LayerSize, Layers, MidiAction,
-    MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, MulticastGroup, OutputPatch,
-    OutputSource, PacketTime, ParamGroup, ParamRef, ParamValues, PluginParamId, PluginPlatform,
-    PluginRef, Ramp, RecallScope, ReceiveDelay, SampleRate, Scene, SceneId, ScopeRule, Show,
-    ShowId, Solo, SourceSide, StreamId, StripRef, StripSet, Tap, TemplateFx, TemplateId, U7, Width,
+    GroupSet, InputPatch, InsertCount, IoChannel, Layer, LayerId, LayerItem, LayerSize, Layers,
+    MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, MulticastGroup,
+    OutputPatch, OutputSource, PacketTime, ParamGroup, ParamRef, ParamValues, PluginParamId,
+    PluginPlatform, PluginRef, Ramp, RecallScope, ReceiveDelay, SampleRate, Scene, SceneId,
+    ScopeRule, Show, ShowId, Solo, SourceSide, StreamId, StripRef, StripSet, Tap, TemplateFx,
+    TemplateId, U7, Width,
 };
 use uuid::Uuid;
 
@@ -233,15 +234,15 @@ pub fn example_show() -> Show {
             Layer {
                 id: FRONT,
                 columns: vec![
-                    Some(StripRef::Channel(KICK)),
+                    Some(LayerItem::Channel(KICK)),
                     None,
-                    Some(StripRef::Channel(VOX)),
-                    Some(StripRef::Bus(MAIN)),
+                    Some(LayerItem::Channel(VOX)),
+                    Some(LayerItem::Bus(MAIN)),
                 ],
             },
             Layer {
                 id: MONITORS,
-                columns: vec![Some(StripRef::Bus(MON))],
+                columns: vec![Some(LayerItem::Bus(MON))],
             },
         ],
     };

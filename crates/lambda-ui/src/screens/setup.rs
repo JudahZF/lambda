@@ -22,9 +22,9 @@ use std::num::NonZeroU16;
 use egui::{Rect, Sense, Ui, Vec2};
 use lambda_dsp::{ParamDesc, ParamId, ParamKind};
 use lambda_model::{
-    BusParam, ChannelParam, ClockSource, Edit, FxId, MidiAction, MidiMessage, MidiPattern,
-    ObjectRef, OscSettings, ParamRef, ParamValue, PtpDomain, SceneStep, SendParam, Show, ShowId,
-    Solo, SourceSide, Starter, StereoMode, Strip, StripRef, Tap, ValueSpec,
+    BusParam, ChannelParam, ClockSource, CueParam, Edit, FxId, MidiAction, MidiMessage,
+    MidiPattern, ObjectRef, OscSettings, ParamRef, ParamValue, PtpDomain, SceneStep, SendParam,
+    Show, ShowId, Solo, SourceSide, Starter, StereoMode, Strip, StripRef, Tap, ValueSpec,
 };
 use lambda_protocol::{
     BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, InputReport, RequestId, Response,
@@ -898,12 +898,24 @@ fn param_text(show: &Show, target: ParamRef) -> (String, String) {
         ParamRef::Solo(_) => "solo".to_owned(),
         ParamRef::CueLevel => "cue level".to_owned(),
         ParamRef::Plugin(_, param) => format!("parameter {}", param.0),
+        ParamRef::DcaFader(_) => "fader".to_owned(),
+        ParamRef::DcaMute(_) => "mute".to_owned(),
+        ParamRef::MuteGroup(_) => "on".to_owned(),
+        ParamRef::Cue(param) => match param {
+            CueParam::Dim => "dim",
+            CueParam::DimLevel => "dim level",
+            CueParam::Mono => "mono",
+            CueParam::PflTrim => "PFL trim",
+        }
+        .to_owned(),
     };
     let whose = match target {
         ParamRef::Fx(id, _) | ParamRef::FxBypass(id) | ParamRef::Plugin(id, _) => {
             name(ObjectRef::Fx(id))
         }
-        ParamRef::CueLevel => "cue".to_owned(),
+        ParamRef::CueLevel | ParamRef::Cue(_) => "cue".to_owned(),
+        ParamRef::DcaFader(id) | ParamRef::DcaMute(id) => name(ObjectRef::Dca(id)),
+        ParamRef::MuteGroup(id) => name(ObjectRef::MuteGroup(id)),
         _ => show
             .owner(&target)
             .map_or_else(|| "a removed strip".to_owned(), |strip| name(strip.into())),

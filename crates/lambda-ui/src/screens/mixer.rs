@@ -8,25 +8,33 @@
 //! surface shows the layer size of columns (8, 12 or 16), so a layer never
 //! scrolls. A show with no layers shows automatic layers: the channels in
 //! order, then the buses that are not main buses, each with an "Add" column
-//! at its end. The first change to a layer makes the automatic layers the
-//! show's own ([`crate::edits::own_layers`]).
+//! at its end, then the DCA and mute groups when the show has any. The
+//! first change to a layer makes the automatic layers the show's own
+//! ([`crate::edits::own_layers`]).
+//!
+//! A DCA or mute group shows as a column of its own kind
+//! ([`crate::screens::strip::group_column`]). Its Mix makes it the active
+//! group mix: the strip columns then show a Member switch.
 //!
 //! The strip names are in the name bar ([`super::names`]), which shows the
 //! same layer and lines up with these columns through [`split`] and
 //! [`column_rect`].
 
-use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
+use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    Bus, BusPreset, CueSource, LayerId, LayerSize, MAX_LAYERS, OutputSource, ParamRef, ParamSet,
-    ParamValue, Show, Solo, Strip, StripRef,
+    Bus, BusPreset, CueParam, CueSource, Edit, GroupRef, LayerId, LayerItem, LayerSize, MAX_DCAS,
+    MAX_LAYERS, MAX_MUTE_GROUPS, OutputSource, ParamRef, ParamValue, Show, Solo, SoloMode, Strip,
+    StripRef,
 };
 use lambda_protocol::Request;
 
 use crate::app::{Command, Cx, Overlay, Screen, View};
-use crate::edits::{NewBus, NewChannels, new_layer};
+use crate::edits::{NewBus, NewChannels, new_dca, new_layer, new_mute_group};
 use crate::meters::{MeterId, Peak};
 use crate::screens::meters;
-use crate::screens::strip::{FaderLook, STRIP_WIDTH, StripView, column, fader};
+use crate::screens::strip::{
+    FaderLook, STRIP_WIDTH, StripView, column, fader, group_column, rail_colour,
+};
 use crate::theme::widgets::{
     ChipTone, card, chip_at, chip_width, dashed_rect, galley, paint_state, paint_text, picker,
     toggle_at,
@@ -43,6 +51,8 @@ pub enum StripGroup {
     Channels,
     /// Buses that are not main buses.
     Buses,
+    /// DCA groups, then mute groups.
+    Groups,
 }
 
 /// A layer as the mixer shows it.
@@ -51,7 +61,7 @@ pub struct ShownLayer {
     /// The show's layer; `None` for an automatic layer.
     pub id: Option<LayerId>,
     /// The columns, exactly the layer size of them.
-    pub columns: Vec<Option<StripRef>>,
+    pub columns: Vec<Option<LayerItem>>,
     /// An automatic layer's "Add" column and what it adds.
     pub add: Option<(usize, StripGroup)>,
 }
@@ -61,6 +71,8 @@ pub struct ShownLayer {
 pub enum Slot {
     /// A strip and its operator number, such as `01` or `B2`.
     Strip(StripRef, String),
+    /// A DCA or mute group and its number, such as `D1` or `MG2`.
+    Group(GroupRef, String),
     /// The dashed "Add channels" or "Add bus" column of an automatic layer.
     Add(StripGroup),
     /// No strip. A click puts one there.
@@ -74,17 +86,26 @@ fn layer_buses(show: &Show) -> impl Iterator<Item = &Bus> {
         .filter(|bus| bus.preset != BusPreset::Main)
 }
 
-/// The strips of a group, in order, with their operator numbers.
-fn strips_of(show: &Show, group: StripGroup) -> Vec<(StripRef, String)> {
+/// The items of a group, in order, with their operator numbers.
+fn items_of(show: &Show, group: StripGroup) -> Vec<(LayerItem, String)> {
     match group {
         StripGroup::Channels => (1..)
             .zip(&show.channels)
-            .map(|(number, ch)| (StripRef::Channel(ch.id), format!("{number:02}")))
+            .map(|(number, ch)| (LayerItem::Channel(ch.id), format!("{number:02}")))
             .collect(),
         StripGroup::Buses => (1..)
             .zip(layer_buses(show))
-            .map(|(number, bus)| (StripRef::Bus(bus.id), format!("B{number}")))
+            .map(|(number, bus)| (LayerItem::Bus(bus.id), format!("B{number}")))
             .collect(),
+        StripGroup::Groups => {
+            let dcas = (1..)
+                .zip(&show.dcas)
+                .map(|(number, dca)| (LayerItem::Dca(dca.id), format!("D{number}")));
+            let mutes = (1..)
+                .zip(&show.mute_groups)
+                .map(|(number, group)| (LayerItem::MuteGroup(group.id), format!("MG{number}")));
+            dcas.chain(mutes).collect()
+        }
     }
 }
 
@@ -102,19 +123,21 @@ pub fn letter(index: usize) -> String {
 }
 
 /// The automatic layers of `show` at `size`: the channels, then the buses
-/// that are not main buses. Each group has room for its "Add" column.
+/// that are not main buses, each group with room for its "Add" column;
+/// then the DCA and mute groups, when the show has any.
 pub fn automatic_layers(show: &Show, size: LayerSize) -> Vec<ShownLayer> {
     let count = size.columns();
     let mut layers = Vec::new();
-    for group in [StripGroup::Channels, StripGroup::Buses] {
-        let strips: Vec<StripRef> = strips_of(show, group).into_iter().map(|(s, _)| s).collect();
-        for first in (0..=strips.len()).step_by(count) {
+    for group in [StripGroup::Channels, StripGroup::Buses, StripGroup::Groups] {
+        let items: Vec<LayerItem> = items_of(show, group).into_iter().map(|(s, _)| s).collect();
+        let adds = group != StripGroup::Groups;
+        let end = if adds { items.len() + 1 } else { items.len() };
+        for first in (0..end).step_by(count) {
             let columns = (first..first + count)
-                .map(|position| strips.get(position).copied())
+                .map(|position| items.get(position).copied())
                 .collect();
-            let add = (first..first + count)
-                .contains(&strips.len())
-                .then_some((strips.len() - first, group));
+            let add = (adds && (first..first + count).contains(&items.len()))
+                .then_some((items.len() - first, group));
             layers.push(ShownLayer {
                 id: None,
                 columns,
@@ -160,7 +183,11 @@ pub fn current(show: &Show, view: &View) -> Option<ShownLayer> {
 pub fn layer_slots(show: &Show, layer: &ShownLayer) -> Vec<Slot> {
     (0..layer.columns.len())
         .map(|index| match (layer.columns[index], layer.add) {
-            (Some(strip), _) => Slot::Strip(strip, strip_label(show, strip)),
+            (Some(item), _) => match (item.strip(), item.group()) {
+                (Some(strip), _) => Slot::Strip(strip, strip_label(show, strip)),
+                (None, Some(group)) => Slot::Group(group, group_label(show, group)),
+                (None, None) => Slot::Empty,
+            },
             (None, Some((at, group))) if at == index => Slot::Add(group),
             (None, _) => Slot::Empty,
         })
@@ -197,10 +224,29 @@ pub fn mains(show: &Show) -> Vec<(StripRef, String)> {
 pub fn strip_label(show: &Show, strip: StripRef) -> String {
     [StripGroup::Channels, StripGroup::Buses]
         .into_iter()
-        .flat_map(|group| strips_of(show, group))
+        .flat_map(|group| items_of(show, group))
+        .filter_map(|(item, label)| Some((item.strip()?, label)))
         .chain(mains(show))
         .find_map(|(found, label)| (found == strip).then_some(label))
         .unwrap_or_default()
+}
+
+/// The operator number of a group: `D1` for a DCA, `MG1` for a mute group.
+pub fn group_label(show: &Show, group: GroupRef) -> String {
+    items_of(show, StripGroup::Groups)
+        .into_iter()
+        .find_map(|(item, label)| (item.group() == Some(group)).then_some(label))
+        .unwrap_or_default()
+}
+
+/// The colour of a group: a DCA's own, the warn colour for a mute group.
+pub fn group_colour(show: &Show, group: GroupRef) -> Color32 {
+    match group {
+        GroupRef::Dca(id) => show
+            .dca(id)
+            .map_or(Token::Faint.color(), |dca| rail_colour(dca.colour)),
+        GroupRef::Mute(_) => Token::Warn.color(),
+    }
 }
 
 /// Splits `rect` into the layer rail at the left, the layer's columns, and
@@ -280,6 +326,11 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                         ui.new_child(UiBuilder::new().id_salt(("column", index)).max_rect(rect));
                     column(&mut child, cx, show, view, rect.width());
                 }
+            }
+            Slot::Group(group, _) => {
+                let mut child =
+                    ui.new_child(UiBuilder::new().id_salt(("column", index)).max_rect(rect));
+                group_column(&mut child, cx, show, group, rect.width());
             }
             Slot::Add(group) => add_column(ui, cx, show, rect, group),
             Slot::Empty => empty_column(ui, cx, rect, index),
@@ -398,10 +449,46 @@ fn no_sound(ui: &Ui, cx: &mut Cx<'_>, show: &Show, strips: Rect) -> Rect {
     )
 }
 
-/// The "+ Add bus" row at the top of the main section in `main`. Returns
-/// the rectangle left for the main buses and the cue column.
+/// The "+ Add bus" row at the top of the main section in `main`, and under
+/// it "+ DCA" and "+ Mute group", which add one group each. Returns the
+/// rectangle left for the main buses and the cue column.
 fn add_bus_row(ui: &Ui, cx: &mut Cx<'_>, show: &Show, main: Rect) -> Rect {
     let row = Rect::from_min_size(main.min, Vec2::new(main.width(), ROW));
+    let groups = row.translate(Vec2::new(0.0, ROW + space::S4));
+    let half = Vec2::new((groups.width() - space::S4) / 2.0, ROW);
+    let dca = Rect::from_min_size(groups.min, half);
+    let mute = Rect::from_min_size(groups.min + Vec2::new(half.x + space::S4, 0.0), half);
+    for (rect, id, label, hint, room, edit) in [
+        (
+            dca,
+            "main-add-dca",
+            "+ DCA",
+            "Add a DCA group",
+            show.dcas.len() < MAX_DCAS,
+            new_dca(show),
+        ),
+        (
+            mute,
+            "main-add-mute",
+            "+ Mute group",
+            "Add a mute group",
+            show.mute_groups.len() < MAX_MUTE_GROUPS,
+            new_mute_group(show),
+        ),
+    ] {
+        let response = toggle_at(
+            ui,
+            rect,
+            Id::new(id),
+            label,
+            cx.online && room,
+            false,
+            Token::Text,
+        );
+        if response.on_hover_text(hint).clicked() {
+            cx.transact(vec![edit]);
+        }
+    }
     let response = toggle_at(
         ui,
         row,
@@ -417,7 +504,10 @@ fn add_bus_row(ui: &Ui, cx: &mut Cx<'_>, show: &Show, main: Rect) -> Rect {
             row.left_bottom() + Vec2::new(0.0, space::S6),
         ));
     }
-    Rect::from_min_max(Pos2::new(main.left(), row.bottom() + space::S6), main.max)
+    Rect::from_min_max(
+        Pos2::new(main.left(), groups.bottom() + space::S6),
+        main.max,
+    )
 }
 
 /// What a strip column shows of `strip`.
@@ -668,7 +758,7 @@ fn add_column(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, kind: StripGrou
             "channels",
             Overlay::AddChannels(NewChannels::for_show(show)),
         ),
-        StripGroup::Buses => ("bus", Overlay::AddBus(NewBus::for_show(show))),
+        StripGroup::Buses | StripGroup::Groups => ("bus", Overlay::AddBus(NewBus::for_show(show))),
     };
     let sense = if cx.online {
         Sense::click()
@@ -718,9 +808,10 @@ fn add_column(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, kind: StripGrou
     }
 }
 
-/// The cue column: solo state, the idle source, Clear solo, Clear clips
-/// (every clip latch), and the cue level with the cue meter and its latch
-/// when the engine sends it.
+/// The cue column: solo state, the idle source, Clear solo, the solo mode
+/// ("One solo"), Dim and Mono, "Monitor…" (the dim level and the PFL trim),
+/// Clear clips (every clip latch), and the cue level with the cue meter
+/// and its latch when the engine sends it.
 fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     let (rect, _) = ui.allocate_exact_size(
         Vec2::new(STRIP_WIDTH, ui.available_height()),
@@ -768,23 +859,16 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         Token::Info,
     );
     if clear.clicked() {
-        let sets = soloed
-            .into_iter()
-            .map(|strip| ParamSet {
-                target: ParamRef::Solo(strip),
-                value: ParamValue::Solo(Solo::Off),
-                ramp: None,
-            })
-            .collect();
-        cx.commands.push(Command::Request(Request::Set(sets)));
+        cx.commands.push(Command::Request(Request::ClearSolo));
     }
+    let bottom = monitor_controls(ui, cx, show, inner, clear.rect.bottom());
     let silent = [Peak::default(); 2];
     let peaks = match cx.mirror.cue() {
         _ if !meters::cue_and_outputs(cx.mirror) => &[][..],
         cue if cue.peaks.is_empty() => &silent[..],
         cue => &cue.peaks[..],
     };
-    let top = clips_and_latch(ui, cx, show, inner, clear.rect.bottom(), !peaks.is_empty());
+    let top = clips_and_latch(ui, cx, show, inner, bottom, !peaks.is_empty());
     let area = Rect::from_min_max(
         Pos2::new(inner.left(), top),
         Pos2::new(inner.right(), inner.bottom() - LINE - space::S6),
@@ -820,6 +904,71 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         Token::Text,
         inner.width(),
     );
+}
+
+/// The monitor controls of the cue bus from `top` in `inner`: "One solo"
+/// (exclusive solo mode), Dim and Mono, and "Monitor…", which opens the
+/// dim level and the PFL trim. Returns the bottom of the last row.
+fn monitor_controls(ui: &Ui, cx: &mut Cx<'_>, show: &Show, inner: Rect, top: f32) -> f32 {
+    let row =
+        |y: f32| Rect::from_min_size(Pos2::new(inner.left(), y), Vec2::new(inner.width(), ROW));
+    let mode = row(top + space::S6);
+    let exclusive = show.cue.solo_mode == SoloMode::Exclusive;
+    let response = toggle_at(
+        ui,
+        mode,
+        Id::new("cue-solo-mode"),
+        "One solo",
+        cx.online,
+        exclusive,
+        Token::Info,
+    )
+    .on_hover_text("On: a new solo clears the other solos. Off: solos add up");
+    if response.clicked() {
+        let mode = if exclusive {
+            SoloMode::Additive
+        } else {
+            SoloMode::Exclusive
+        };
+        cx.transact(vec![Edit::SetSoloMode(mode)]);
+    }
+    let pair = row(mode.bottom() + space::S4);
+    let half = Vec2::new((pair.width() - space::S4) / 2.0, ROW);
+    let switches = [
+        (
+            Rect::from_min_size(pair.min, half),
+            "Dim",
+            CueParam::Dim,
+            show.cue.dim,
+        ),
+        (
+            Rect::from_min_size(pair.min + Vec2::new(half.x + space::S4, 0.0), half),
+            "Mono",
+            CueParam::Mono,
+            show.cue.mono,
+        ),
+    ];
+    for (rect, label, param, on) in switches {
+        let id = Id::new(("cue-switch", label));
+        if toggle_at(ui, rect, id, label, cx.online, on, Token::Warn).clicked() {
+            cx.set(ParamRef::Cue(param), ParamValue::Switch(!on));
+        }
+    }
+    let levels = row(pair.bottom() + space::S4);
+    let response = toggle_at(
+        ui,
+        levels,
+        Id::new("cue-monitor"),
+        "Monitor…",
+        cx.online,
+        false,
+        Token::Text,
+    )
+    .on_hover_text("The dim level and the PFL trim");
+    if response.clicked() {
+        cx.view.overlay = Some((Overlay::Monitor, levels.left_bottom()));
+    }
+    levels.bottom()
 }
 
 /// "Clear clips" from `top` in `inner`, then the latch line of the cue

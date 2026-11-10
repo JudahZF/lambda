@@ -18,6 +18,7 @@ use lambda_protocol::{
 };
 
 use self::scenes::UndoRecord;
+use super::groups;
 use super::history::History;
 use super::ramp::Ramps;
 use super::spectrum::Analyser;
@@ -350,6 +351,14 @@ impl EngineControl {
             // The host answers these; an engine alone has no host.
             Request::Host(_) => Response::Failed(Failure::Unsupported),
             Request::Preset(request) => self.preset_request(request),
+            Request::ClearSolo => {
+                let sets = self.show.clear_solo();
+                if sets.is_empty() {
+                    Response::Committed(self.revision)
+                } else {
+                    self.sets(sets, now, out)
+                }
+            }
         }
     }
 
@@ -386,7 +395,7 @@ impl EngineControl {
             intermediate.push((target, ParamValue::Number(value)));
         });
         for (target, value) in intermediate {
-            self.queue_param(target, value);
+            self.queue_param(target, value, now);
         }
         let mut due = Vec::new();
         self.recall_ends.retain_mut(|(at, sets)| {
@@ -524,6 +533,16 @@ impl EngineControl {
         if undo_lost {
             self.undo = None;
         }
+        if !replan {
+            // A member edit changes fader and mute targets, not the plan.
+            let changes = groups::changed_gains(&before, &self.show, |show, target| {
+                self.current(show, target, now)
+            });
+            for (target, value) in changes {
+                self.queue_record(target, value);
+            }
+            self.send_params();
+        }
         self.commit(Change::Edits(edits), now, out);
         if let Some(previous) = previous_capabilities
             && previous != self.capabilities()
@@ -659,7 +678,9 @@ impl EngineControl {
         }));
     }
 
-    fn sets(&mut self, sets: Vec<ParamSet>, now: Instant, out: &mut Vec<Outgoing>) -> Response {
+    fn sets(&mut self, mut sets: Vec<ParamSet>, now: Instant, out: &mut Vec<Outgoing>) -> Response {
+        let solo_rule = self.show.solo_rule(&sets);
+        sets.extend(solo_rule);
         let previous: Vec<_> = sets
             .iter()
             .map(|set| {
@@ -695,9 +716,9 @@ impl EngineControl {
                     Duration::from_millis(u64::from(ramp.ms())),
                     now,
                 );
-                self.queue_param(set.target, ParamValue::Number(from));
+                self.queue_param(set.target, ParamValue::Number(from), now);
             } else {
-                self.queue_param(set.target, set.value);
+                self.queue_param(set.target, set.value, now);
             }
         }
         self.send_params();
@@ -713,7 +734,30 @@ impl EngineControl {
         self.recall_ends.retain(|(_, sets)| !sets.is_empty());
     }
 
-    fn queue_param(&mut self, target: ParamRef, value: ParamValue) {
+    /// The value of the fader `target` of `show` now: a running ramp's
+    /// value, else the show's. `-inf` for a target that is not a number.
+    fn current(&self, show: &Show, target: &ParamRef, now: Instant) -> f32 {
+        self.ramps
+            .value(target, now)
+            .unwrap_or_else(|| match show.param(target) {
+                Ok((ParamValue::Number(value), _)) => value,
+                _ => f32::NEG_INFINITY,
+            })
+    }
+
+    /// Queues the plan targets of one model value: a group value goes to
+    /// its members' faders and mutes, a strip's fader and mute take its
+    /// groups (see [`groups::dsp_targets`]).
+    fn queue_param(&mut self, target: ParamRef, value: ParamValue, now: Instant) {
+        let targets = groups::dsp_targets(&self.show, target, value, |show, t| {
+            self.current(show, t, now)
+        });
+        for (target, value) in targets {
+            self.queue_record(target, value);
+        }
+    }
+
+    fn queue_record(&mut self, target: ParamRef, value: ParamValue) {
         if let (ParamRef::Plugin(fx, param), ParamValue::Number(value), Some(racks)) =
             (target, value, &mut self.racks)
         {
@@ -1238,6 +1282,14 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::MoveLayer { .. }
             | Edit::SetLayerSize(_)
             | Edit::SetScenePointers(_)
+            | Edit::AddDca { .. }
+            | Edit::AddMuteGroup { .. }
+            | Edit::RemoveGroup(_)
+            | Edit::MoveGroup { .. }
+            | Edit::SetMember { .. }
+            | Edit::RenameGroup { .. }
+            | Edit::SetDcaColour { .. }
+            | Edit::SetSoloMode(_)
     )
 }
 

@@ -11,12 +11,13 @@ use std::num::NonZeroU8;
 use lambda_dsp::FxFamily;
 use lambda_model::{
     AES67_CHANNELS, Aes67Send, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel,
-    ChannelId, ChannelParam, ChannelTemplate, Edit, FxId, FxInstance, FxKind, InputPatch,
-    InsertCount, InsertSlot, IoChannel, Layer, LayerId, MidiAction, MidiBinding, MidiChannel,
-    MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup, OutputPatch, OutputSource,
-    PacketTime, ParamRef, ParamSet, ParamValue, PluginRef, PresetFx, PresetInput, PresetLabel,
-    STANDARD_TEMPLATE, SceneId, SendParam, Show, Solo, SourceSide, StreamId, StripPreset, StripRef,
-    Tap, TemplateFx, TemplateId, U7, ValueSpec, Width, channel_count, range,
+    ChannelId, ChannelParam, ChannelTemplate, Dca, DcaId, Edit, FxId, FxInstance, FxKind,
+    InputPatch, InsertCount, InsertSlot, IoChannel, Layer, LayerId, LayerItem, MidiAction,
+    MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup,
+    MuteGroup, MuteGroupId, OutputPatch, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue,
+    PluginRef, PresetFx, PresetInput, PresetLabel, STANDARD_TEMPLATE, SceneId, SendParam, Show,
+    Solo, SourceSide, StreamId, StripPreset, StripRef, Tap, TemplateFx, TemplateId, U7, ValueSpec,
+    Width, channel_count, range,
 };
 
 use crate::screens::mixer::automatic_layers;
@@ -746,26 +747,26 @@ pub fn own_layers(show: &Show) -> (Vec<Layer>, Vec<Edit>) {
 }
 
 /// Drops the empty columns at the end of a layer.
-fn trim(columns: &mut Vec<Option<StripRef>>) {
+fn trim(columns: &mut Vec<Option<LayerItem>>) {
     while columns.last() == Some(&None) {
         columns.pop();
     }
 }
 
-/// The edits that put `strip`, or nothing, in column `column` of layer
-/// `index`. `None` when there is no such layer.
+/// The edits that put `item` (a strip or a group), or nothing, in column
+/// `column` of layer `index`. `None` when there is no such layer.
 pub fn assign_column(
     show: &Show,
     index: usize,
     column: usize,
-    strip: Option<StripRef>,
+    item: Option<LayerItem>,
 ) -> Option<Vec<Edit>> {
     let (mut layers, mut edits) = own_layers(show);
     let layer = layers.get_mut(index)?;
     if layer.columns.len() <= column {
         layer.columns.resize(column + 1, None);
     }
-    layer.columns[column] = strip;
+    layer.columns[column] = item;
     trim(&mut layer.columns);
     edits.push(Edit::PutLayer(layer.clone()));
     Some(edits)
@@ -806,7 +807,7 @@ pub fn fill_columns(
         layer.columns.resize(end, None);
     }
     for (at, strip) in (column..end).zip(&order[first..]) {
-        layer.columns[at] = Some(*strip);
+        layer.columns[at] = Some((*strip).into());
     }
     trim(&mut layer.columns);
     edits.push(Edit::PutLayer(layer.clone()));
@@ -820,7 +821,8 @@ pub fn new_layer(show: &Show) -> Vec<Edit> {
     let (layers, mut edits) = own_layers(show);
     let placed: Vec<StripRef> = layers
         .iter()
-        .flat_map(|layer| layer.columns.iter().flatten().copied())
+        .flat_map(|layer| layer.columns.iter().flatten())
+        .filter_map(|item| item.strip())
         .collect();
     let channels = show.channels.iter().map(|ch| StripRef::Channel(ch.id));
     let buses = show
@@ -832,13 +834,44 @@ pub fn new_layer(show: &Show) -> Vec<Edit> {
         .chain(buses)
         .filter(|strip| !placed.contains(strip))
         .take(show.layers.size.columns())
-        .map(Some)
+        .map(|strip| Some(strip.into()))
         .collect();
     edits.push(Edit::PutLayer(Layer {
         id: LayerId::generate(),
         columns,
     }));
     edits
+}
+
+/// The edit that adds a DCA group at the end, named `DCA` and the next
+/// number that no DCA name uses.
+pub fn new_dca(show: &Show) -> Edit {
+    let names: Vec<&str> = show.dcas.iter().map(|dca| dca.name.as_str()).collect();
+    let name = next_name("DCA", &names);
+    Edit::AddDca {
+        dca: Dca::new(DcaId::generate(), name),
+        at: u32::try_from(show.dcas.len()).unwrap_or(u32::MAX),
+    }
+}
+
+/// The edit that adds a mute group at the end, named `Mute` and the next
+/// number that no mute group name uses.
+pub fn new_mute_group(show: &Show) -> Edit {
+    let names: Vec<&str> = (show.mute_groups.iter())
+        .map(|group| group.name.as_str())
+        .collect();
+    Edit::AddMuteGroup {
+        group: MuteGroup::new(MuteGroupId::generate(), next_name("Mute", &names)),
+        at: u32::try_from(show.mute_groups.len()).unwrap_or(u32::MAX),
+    }
+}
+
+/// `prefix` and the first number from 1 that makes a name not in `names`.
+fn next_name(prefix: &str, names: &[&str]) -> String {
+    (1..=names.len() + 1)
+        .map(|number| format!("{prefix} {number}"))
+        .find(|name| !names.contains(&name.as_str()))
+        .unwrap_or_else(|| prefix.to_owned())
 }
 
 /// The edits that move layer `index` to position `to`.
@@ -1484,7 +1517,7 @@ mod tests {
     fn a_column_drag_swaps_or_moves() {
         let mut show = mix_show();
         show.layers.size = LayerSize::Eight;
-        let [kick, vox, keys] = [0, 1, 2].map(|index| Some(strip(&show, index)));
+        let [kick, vox, keys] = [0, 1, 2].map(|index| Some(LayerItem::from(strip(&show, index))));
         let edits = move_column(&show, 0, 0, 2).expect("layer A");
         show.apply(&edits).expect("the swap applies");
         assert_eq!(
@@ -1512,7 +1545,8 @@ mod tests {
         let vox = strip(&show, 1);
         let edits = fill_columns(&show, 0, 5, vox).expect("it builds");
         show.apply(&edits).expect("the fill applies");
-        let order: Vec<Option<StripRef>> = show.strips().map(|s| Some(s.strip_ref())).collect();
+        let order: Vec<Option<LayerItem>> =
+            show.strips().map(|s| Some(s.strip_ref().into())).collect();
         let columns = &show.layers.layers[0].columns;
         assert_eq!(columns.len(), 8, "to the end of the layer size");
         assert_eq!(columns[5..], order[1..4], "Vox, Keys, then the first bus");

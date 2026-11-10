@@ -1,17 +1,19 @@
 //! Popovers: the add-channels, add-bus, add-direct-output, AES67 send,
 //! name-strips and save-template forms, the FX, send, source, input,
-//! output, cue source and AES67 receive input pickers, the strip settings,
-//! the preset libraries ([`library`]), the remove confirmation, the notice
+//! output, cue source and AES67 receive input pickers, the strip and group
+//! settings, the cue monitor levels, the preset libraries ([`library`]), the
+//! remove confirmation, the notice
 //! reasons and the pairing request. A
 //! transparent scrim under an overlay closes it on an outside click.
 
 use egui::{Align2, Id, Pos2, Sense, Ui};
 use lambda_dsp::FxFamily;
 use lambda_model::{
-    AES67_CHANNELS, Aes67Receive, BusId, BusPreset, BusProfile, BusSend, ChannelId, CueSource,
-    DirectTap, Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, MAX_LAYERS,
-    MAX_STREAM_CHANNELS, OutputPatch, OutputSource, PacketTime, Show, SourceSide, StreamId, Strip,
-    StripRef, Width, channel_count,
+    AES67_CHANNELS, Aes67Receive, BusId, BusPreset, BusProfile, BusSend, ChannelId, CueParam,
+    CueSource, DirectTap, Edit, FxKind, GroupRef, InputPatch, InsertCount, InsertSlot, IoChannel,
+    LayerItem, MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_STREAM_CHANNELS, OutputPatch,
+    OutputSource, PacketTime, ParamRef, ParamValue, Show, SourceSide, StreamId, Strip, StripRef,
+    Width, channel_count, range,
 };
 use lambda_protocol::{PluginRequest, PresetFilter};
 
@@ -21,6 +23,7 @@ use crate::edits::{
     NewBus, NewChannels, SendForm, add_bus, add_channels, can_send, create_fx, create_plugin,
     remove_strip, return_effects,
 };
+use crate::scale::{Curve, Format, Scale};
 use crate::screens::editor::{PALETTE, kind_text};
 use crate::screens::library;
 use crate::screens::mixer;
@@ -32,8 +35,8 @@ use crate::screens::patch::{
 use crate::screens::plugin::plugin_detail;
 use crate::screens::strip::{rail_colour, width_name};
 use crate::theme::widgets::{
-    action, list_row, modal, note, number, popover, popover_title, text, text_field, toggle,
-    two_step,
+    action, inline_slider, list_row, modal, note, number, popover, popover_title, text, text_field,
+    toggle, two_step,
 };
 use crate::theme::{LINE, ROW, Role, Token, radius, space};
 
@@ -99,6 +102,8 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             }
             (Overlay::SendForm(form), Some(show)) => send_form(ui, cx, show, form),
             (Overlay::StripSettings(strip), Some(show)) => strip_settings(ui, cx, show, *strip),
+            (Overlay::GroupSettings(group), Some(show)) => group_settings(ui, cx, show, *group),
+            (Overlay::Monitor, Some(show)) => monitor(ui, cx, show),
             (Overlay::NameStrips(form), Some(show)) => name_strips_form(ui, cx, show, form),
             (Overlay::SaveTemplate(channel, name), Some(show)) => {
                 save_template(ui, cx, show, *channel, name)
@@ -649,10 +654,10 @@ fn assign_column(
     }
     ui.add_space(space::S6);
     let filling = *fill;
-    let pick = |strip: Option<StripRef>| {
-        let edits = match strip {
+    let pick = |item: Option<LayerItem>| {
+        let edits = match item.and_then(LayerItem::strip) {
             Some(strip) if filling => edits::fill_columns(show, index, column, strip),
-            strip => edits::assign_column(show, index, column, strip),
+            _ => edits::assign_column(show, index, column, item),
         };
         edits.map_or(Outcome::Close, Outcome::Commit)
     };
@@ -681,14 +686,17 @@ fn assign_column(
                         ui,
                         &label,
                         width_name(strip.width()),
-                        current == Some(at),
+                        current == Some(at.into()),
                         cx.online,
                     );
                     if row.clicked() {
-                        outcome = pick(Some(at));
+                        outcome = pick(Some(at.into()));
                     }
                 }
                 ui.add_space(space::S6);
+            }
+            if let Some(group) = group_rows(ui, show, current, cx.online) {
+                outcome = pick(Some(group));
             }
         });
     ui.add_space(space::S4);
@@ -703,8 +711,201 @@ fn assign_column(
         if action(ui, "Add bus…", cx.online, false).clicked() {
             outcome = Outcome::Next(Overlay::AddBus(NewBus::for_show(show)));
         }
+        if let Some(added) = new_group(ui, show, index, column, cx.online) {
+            outcome = added;
+        }
     });
     cancel(ui, outcome)
+}
+
+/// The DCA and mute groups of the column picker, the current one marked.
+/// Returns the picked one.
+fn group_rows(
+    ui: &mut Ui,
+    show: &Show,
+    current: Option<LayerItem>,
+    online: bool,
+) -> Option<LayerItem> {
+    let dcas = (show.dcas.iter()).map(|dca| (GroupRef::Dca(dca.id), &dca.name, "DCA"));
+    let mutes = (show.mute_groups.iter())
+        .map(|group| (GroupRef::Mute(group.id), &group.name, "Mute group"));
+    let groups: Vec<_> = dcas.chain(mutes).collect();
+    if !groups.is_empty() {
+        text(ui, "Groups", Role::Label, Token::Dim);
+    }
+    let mut picked = None;
+    for (group, name, kind) in groups {
+        let label = format!("{}  {name}", mixer::group_label(show, group));
+        let item = LayerItem::from(group);
+        if list_row(ui, &label, kind, current == Some(item), online).clicked() {
+            picked = Some(item);
+        }
+    }
+    picked
+}
+
+/// Add DCA and Add mute group of the column picker: a click adds the group
+/// and puts it on column `column` of layer `index`, in one transaction.
+fn new_group(
+    ui: &mut Ui,
+    show: &Show,
+    index: usize,
+    column: usize,
+    online: bool,
+) -> Option<Outcome> {
+    let new_groups = [
+        ("Add DCA", show.dcas.len() < MAX_DCAS, edits::new_dca(show)),
+        (
+            "Add mute group",
+            show.mute_groups.len() < MAX_MUTE_GROUPS,
+            edits::new_mute_group(show),
+        ),
+    ];
+    let mut outcome = None;
+    for (label, room, edit) in new_groups {
+        if action(ui, label, online && room, false).clicked() {
+            let item = match &edit {
+                Edit::AddDca { dca, .. } => Some(LayerItem::Dca(dca.id)),
+                Edit::AddMuteGroup { group, .. } => Some(LayerItem::MuteGroup(group.id)),
+                _ => None,
+            };
+            outcome = Some(
+                edits::assign_column(show, index, column, item).map_or(Outcome::Close, |layer| {
+                    Outcome::Commit(std::iter::once(edit).chain(layer).collect())
+                }),
+            );
+        }
+    }
+    outcome
+}
+
+/// A group's settings: its name, its colour (a DCA), and Remove, which
+/// asks first. Every other change goes at once. The popover stays.
+fn group_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef) -> Outcome {
+    let (Ok(name), Ok(members)) = (show.group_name(group), show.members(group)) else {
+        return Outcome::Close;
+    };
+    let online = cx.online;
+    let kind = match group {
+        GroupRef::Dca(_) => "DCA",
+        GroupRef::Mute(_) => "Mute group",
+    };
+    let detail = format!("{kind} · {} members", members.len());
+    popover_title(ui, "Group settings", &detail);
+    let mut outcome = Outcome::Open;
+    choice_row(ui, "Name", |ui| {
+        if let Some(draft) = &mut cx.view.rename {
+            let response = text_field(ui, draft, "Group name", 180.0);
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if action(ui, "Done", online, false).clicked() || enter {
+                let new = draft.trim().to_owned();
+                cx.view.rename = None;
+                if !new.is_empty() && new != name {
+                    let edit = Edit::RenameGroup { group, name: new };
+                    cx.commands.push(Command::Transact(vec![edit]));
+                }
+            } else if action(ui, "Cancel", true, false).clicked() {
+                cx.view.rename = None;
+            }
+        } else {
+            text(ui, name, Role::Strong, Token::Text);
+            if action(ui, "Rename", online, false).clicked() {
+                cx.view.rename = Some(name.to_owned());
+            }
+        }
+    });
+    if let GroupRef::Dca(dca) = group
+        && let Ok(current) = show.dca(dca).map(|dca| dca.colour)
+    {
+        choice_row(ui, "Colour", |ui| {
+            for colour in PALETTE {
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+                ui.painter()
+                    .rect_filled(rect.shrink(2.0), radius::SMALL, rail_colour(colour));
+                let border = if current == colour {
+                    Some(Token::Text)
+                } else if response.hovered() {
+                    Some(Token::Dim)
+                } else {
+                    None
+                };
+                if let Some(border) = border {
+                    ui.painter().rect_stroke(
+                        rect,
+                        radius::SMALL,
+                        border.hairline(),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if response.clicked() && current != colour && online {
+                    let edit = Edit::SetDcaColour { dca, colour };
+                    cx.commands.push(Command::Transact(vec![edit]));
+                }
+            }
+        });
+    }
+    ui.add_space(space::S8);
+    ui.horizontal(|ui| {
+        if two_step(
+            ui,
+            &mut cx.view.armed,
+            Armed::RemoveGroup(group),
+            "Remove",
+            "Confirm remove",
+            online,
+        ) {
+            outcome = Outcome::Commit(vec![Edit::RemoveGroup(group)]);
+        }
+        if action(ui, "Close  Esc", true, false).clicked() {
+            outcome = Outcome::Close;
+        }
+    });
+    outcome
+}
+
+/// The cue bus's dim level and PFL trim. A move sets the value at once.
+fn monitor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> Outcome {
+    popover_title(ui, "Monitor", "Cue bus");
+    let db = |range: std::ops::RangeInclusive<f32>| Scale {
+        min: *range.start(),
+        max: *range.end(),
+        curve: Curve::Linear,
+        format: Format::Db,
+    };
+    let sliders = [
+        (
+            "Dim level",
+            CueParam::DimLevel,
+            show.cue.dim_db,
+            db(range::DIM_DB),
+            range::DIM_DEFAULT_DB,
+        ),
+        (
+            "PFL trim",
+            CueParam::PflTrim,
+            show.cue.pfl_trim_db,
+            db(range::PFL_TRIM_DB),
+            0.0,
+        ),
+    ];
+    for (label, param, value, scale, reset) in sliders {
+        let id = Id::new(("monitor", label));
+        if let Some(value) = inline_slider(ui, id, label, value, scale, reset, cx.online) {
+            cx.set(ParamRef::Cue(param), ParamValue::Number(value));
+        }
+    }
+    note(
+        ui,
+        "Dim lowers the cue bus while Dim is on. The PFL trim lowers each PFL source \
+         against the AFL sources.",
+        Token::Dim,
+    );
+    if action(ui, "Close  Esc", true, false).clicked() {
+        return Outcome::Close;
+    }
+    Outcome::Open
 }
 
 /// The shown layer's settings: its place, New layer and Remove, which asks

@@ -23,8 +23,9 @@
 //!   through a compensation delay so that all sources arrive aligned. Then
 //!   inserts, mute, fader, pan, taps and meters.
 //! - The last layer: parallel tasks. The cue task sums the cue bus (PFL or
-//!   AFL of the soloed strips, or its idle source); it exists only if an
-//!   output plays the cue bus. Each output task takes up to
+//!   AFL of the soloed strips, or its idle source; a PFL source after the
+//!   PFL trim), then runs mono, the cue level and dim; it exists only if
+//!   an output plays the cue bus. Each output task takes up to
 //!   [`OUTPUT_BATCH`] bus or direct entries of the output patch and delays
 //!   each signal by its output compensation.
 //! - After the pool, the lead assembles the output block
@@ -42,6 +43,9 @@
 //! - Use the `lambda_dsp::base` primitives (`GainStage`, `Polarity`,
 //!   `AlignmentDelay`, `Mute`, `Pan`, `Send`, `PeakMeter`, `sum_into`); do
 //!   not reimplement them.
+//! - A plan has no DCA or mute group: every fader and mute target is the
+//!   strip's acting value, with its groups folded in (the control thread
+//!   does it for parameter records).
 //! - Parameters that may change without a compile (source side, send tap,
 //!   send on, bypass, solo) select paths at run time. So a bus gathers every
 //!   strip that has a send to it, and the cue task can read the PFL and AFL

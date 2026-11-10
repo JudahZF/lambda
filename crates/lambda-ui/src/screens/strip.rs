@@ -14,13 +14,19 @@
 //! Under PFL and AFL, Mix makes the strip the active mix. While a mix is
 //! active, a column's [`MixRole`] says what its lower part shows: the
 //! strip's own pan and fader, a send in a frame of the mix's colour, or
-//! nothing (the column is dim).
+//! nothing (the column is dim). While a DCA or mute group is the active
+//! group mix, the lower part is a Member switch.
+//!
+//! A strip that a group mutes says so over its fader: `Muted` and the
+//! group's name beside a warn dot. Its own Mute stays as it is.
+//!
+//! A DCA or mute group has a column of its own kind ([`group_column`]).
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    Bus, BusId, BusParam, BusSend, Channel, ChannelParam, Colour, Edit, FxId, FxInstance, FxKind,
-    InsertSlot, ParamRef, ParamValue, SendParam, Show, Solo, SourceSide, StripRef, Tap, Width,
-    channel_count,
+    Bus, BusId, BusParam, BusSend, Channel, ChannelParam, Colour, DcaId, Edit, FxId, FxInstance,
+    FxKind, GroupRef, InsertSlot, ParamRef, ParamValue, SendParam, Show, Solo, SourceSide,
+    StripRef, Tap, Width, channel_count,
 };
 
 use crate::app::{Armed, Cx, Overlay, Screen, SendDraft, Target, act};
@@ -162,6 +168,11 @@ pub fn rail_colour(colour: Colour) -> egui::Color32 {
 
 /// Paints the colour rail: a 2 px bar inside the top edge of `rect`.
 pub fn paint_rail(ui: &Ui, rect: Rect, colour: Colour) {
+    rail_bar(ui, rect, rail_colour(colour));
+}
+
+/// The 2 px rail bar of `paint_rail`, in an egui colour.
+fn rail_bar(ui: &Ui, rect: Rect, colour: Color32) {
     ui.painter().rect_filled(
         Rect::from_min_max(
             Pos2::new(rect.left() + space::S12, rect.top()),
@@ -173,7 +184,7 @@ pub fn paint_rail(ui: &Ui, rect: Rect, colour: Colour) {
             sw: 2,
             se: 2,
         },
-        rail_colour(colour),
+        colour,
     );
 }
 
@@ -399,11 +410,218 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
         post: &post,
         strip: view.strip,
     };
+    if let Some(group) = cx.view.group_mix {
+        member_switch(&mut body, cx, show, view.strip, group, &lower);
+        return;
+    }
     match MixRole::of(show, cx.view.mix, view.strip) {
         MixRole::Own => own_controls(&mut body, cx, show, &view, &lower),
         MixRole::Send { from, to } => send_controls(&mut body, cx, show, &view, &lower, from, to),
         MixRole::Out => out_of_mix(&body, cx, show, &view, rect, &lower),
     }
+}
+
+/// The Member switch of `strip` in the group mix of `group`, in place of
+/// the pan and fader: a click adds the strip to the group or removes it,
+/// one edit each.
+fn member_switch(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    strip: StripRef,
+    group: GroupRef,
+    lower: &Lower,
+) {
+    let member = show
+        .members(group)
+        .is_ok_and(|members| members.contains(&strip));
+    let size = Vec2::new(ui.available_width(), ROW * 2.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let name = show.group_name(group).unwrap_or_default();
+    let hint = if member {
+        format!("Remove this strip from {name}")
+    } else {
+        format!("Add this strip to {name}")
+    };
+    let response = toggle_at(
+        ui,
+        rect,
+        lower.id.with("member"),
+        "Member",
+        cx.online,
+        member,
+        Token::Accent,
+    );
+    if response.on_hover_text(hint).clicked() {
+        cx.transact(vec![Edit::SetMember {
+            group,
+            strip,
+            member: !member,
+        }]);
+    }
+}
+
+/// `Muted` and the names of the groups that mute `strip`, or `None` when
+/// no group does.
+pub fn group_mute_text(show: &Show, strip: StripRef) -> Option<String> {
+    let names: Vec<&str> = show
+        .muted_by(strip)
+        .into_iter()
+        .filter_map(|group| show.group_name(group).ok())
+        .collect();
+    (!names.is_empty()).then(|| format!("Muted · {}", names.join(", ")))
+}
+
+/// Draws the column of a DCA or mute group, `width` wide: the colour rail,
+/// the name, the kind and member count; for a DCA, Mute, Mix, Settings…
+/// and the fader; for a mute group, a large On switch, Mix and Settings….
+pub fn group_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, width: f32) {
+    let (Ok(name), Ok(members)) = (show.group_name(group), show.members(group)) else {
+        return;
+    };
+    let height = ui.available_height();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let id = ui.id().with(("group", group));
+    card(ui, rect, false);
+    rail_bar(ui, rect, crate::screens::mixer::group_colour(show, group));
+    let inner = rect.shrink(space::S8);
+    let mut body = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id.with("body"))
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
+    let kind = match group {
+        GroupRef::Dca(_) => "DCA",
+        GroupRef::Mute(_) => "Mute group",
+    };
+    let count = members.len();
+    let lines = [
+        (name.to_owned(), Role::Strong, Token::Text),
+        (format!("{kind} · {count}"), Role::Label, Token::Dim),
+    ];
+    for (line, role, token) in lines {
+        let (at, _) = body.allocate_exact_size(Vec2::new(inner.width(), LINE), Sense::hover());
+        paint_text(
+            &body,
+            at.left_center(),
+            Align2::LEFT_CENTER,
+            &line,
+            role,
+            token,
+            at.width(),
+        );
+    }
+    group_switches(&mut body, cx, show, group, id);
+    if let GroupRef::Dca(dca) = group {
+        let top = body.cursor().top() + space::S4;
+        dca_fader(
+            &body,
+            cx,
+            show,
+            dca,
+            id,
+            Rect::from_min_max(Pos2::new(inner.left(), top), inner.max),
+        );
+    }
+}
+
+/// The switches of a group column: a DCA's Mute or a mute group's large
+/// On, then Mix (the group mix) and Settings….
+fn group_switches(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, id: Id) {
+    let row = |ui: &mut Ui, rows: f32| {
+        let size = Vec2::new(ui.available_width(), ROW * rows);
+        ui.allocate_exact_size(size, Sense::hover()).0
+    };
+    // A DCA's Mute, or a mute group's large On switch.
+    let (target, on, rows, label, hint) = match group {
+        GroupRef::Dca(dca) => {
+            let muted = show.dca(dca).is_ok_and(|dca| dca.mute);
+            let hint = "Mutes every member";
+            (ParamRef::DcaMute(dca), muted, 1.0, "Mute", hint)
+        }
+        GroupRef::Mute(mute) => {
+            let on = show.mute_group(mute).is_ok_and(|group| group.on);
+            (
+                ParamRef::MuteGroup(mute),
+                on,
+                3.0,
+                "On",
+                "On mutes every member",
+            )
+        }
+    };
+    let rect = row(ui, rows);
+    let switch = toggle_at(ui, rect, id.with(label), label, cx.online, on, Token::Warn);
+    if switch.on_hover_text(hint).clicked() {
+        cx.set(target, ParamValue::Switch(!on));
+    }
+    let mixing = cx.view.group_mix == Some(group);
+    let rect = row(ui, 1.0);
+    let mix = toggle_at(ui, rect, id.with("mix"), "Mix", true, mixing, Token::Accent);
+    if mix
+        .on_hover_text("Show and set the members on the strip columns")
+        .clicked()
+    {
+        cx.view.toggle_group_mix(group);
+    }
+    let rect = row(ui, 1.0);
+    let settings = toggle_at(
+        ui,
+        rect,
+        id.with("settings"),
+        "Settings…",
+        true,
+        false,
+        Token::Text,
+    );
+    if settings.on_hover_text("Name, colour and removal").clicked() {
+        cx.view.overlay = Some((Overlay::GroupSettings(group), rect.left_bottom()));
+    }
+}
+
+/// A DCA's fader in `inner` (from its top to the column's foot), and the
+/// footer: `fader` and the level.
+fn dca_fader(ui: &Ui, cx: &mut Cx<'_>, show: &Show, dca: DcaId, id: Id, inner: Rect) {
+    let fader_db = show.dca(dca).map_or(0.0, |dca| dca.fader_db);
+    let area = Rect::from_min_max(
+        inner.min,
+        Pos2::new(inner.right(), inner.bottom() - LINE - space::S8),
+    );
+    let (shown, moved) = fader(
+        ui,
+        cx,
+        id.with("fader"),
+        area,
+        fader_db,
+        FaderLook::Plain,
+        &[],
+    );
+    if let Some(db) = moved {
+        cx.set(ParamRef::DcaFader(dca), ParamValue::Number(db));
+    }
+    let at = Pos2::new(inner.left(), inner.bottom() - LINE / 2.0);
+    let half = inner.width() / 2.0;
+    paint_text(
+        ui,
+        at,
+        Align2::LEFT_CENTER,
+        "fader",
+        Role::Label,
+        Token::Dim,
+        half,
+    );
+    let level = Pos2::new(inner.right(), at.y);
+    paint_text(
+        ui,
+        level,
+        Align2::RIGHT_CENTER,
+        fader_label(shown),
+        Role::Mono,
+        Token::Text,
+        half,
+    );
 }
 
 /// The parts of a column that its lower controls need: the inner rectangle,
@@ -450,7 +668,23 @@ fn own_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>,
     ) {
         cx.set(base_param(view.strip, Base::Pan), ParamValue::Number(value));
     }
+    let line = ui.cursor().top() + space::S4 + LINE / 2.0;
     let area = lower.fader_area(ui, cx);
+    if let Some(text) = group_mute_text(show, view.strip) {
+        // The clip latch keeps the right end of the line.
+        let room = (lower.inner.width() - space::S24 * 2.0).max(0.0);
+        let state = paint_state(
+            ui,
+            lower.inner.left(),
+            line,
+            Token::Warn,
+            &text,
+            Token::Text,
+            room,
+        );
+        ui.interact(state, lower.id.with("group-mute"), Sense::hover())
+            .on_hover_text("A group mutes this strip; its own Mute is apart");
+    }
     let (shown, moved) = fader(
         ui,
         cx,

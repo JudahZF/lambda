@@ -220,6 +220,48 @@ pub mod full_width {
     }
 }
 
+/// Codec for the cue bus dim level in dB, whose default is
+/// [`crate::range::DIM_DEFAULT_DB`]. Use it with `has_nil`: the key is left
+/// out at the default, and a missing key decodes as the default. Values
+/// encode as [`float`] does.
+pub mod dim_db {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
+    use crate::range::DIM_DEFAULT_DB;
+
+    /// Encodes `value`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &f32,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        float::encode(value, e, ctx)
+    }
+
+    /// Decodes a value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
+        float::decode(d, ctx)
+    }
+
+    /// The value of a missing key.
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<f32> {
+        Some(DIM_DEFAULT_DB)
+    }
+
+    /// True if the key is left out.
+    pub fn is_nil(value: &f32) -> bool {
+        value.to_bits() == DIM_DEFAULT_DB.to_bits()
+    }
+}
+
 /// Codec for [`lambda_dsp::base::StereoMode`]: its code, 0 to 5. CDDL
 /// `stereo-mode`.
 pub mod stereo_mode {

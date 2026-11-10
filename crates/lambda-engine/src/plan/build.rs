@@ -11,7 +11,9 @@ use lambda_dsp::base::{
     GainStage, MAX_BUS_DELAY_MS, PeakMeter, StereoMode, delay_samples, sum_into,
 };
 use lambda_dsp::{MAX_METERS, SampleRate, Width};
-use lambda_model::{BusSend, DirectTap, FxId, FxInstance, ParamRef, ParamValue, Show, Solo, Tap};
+use lambda_model::{
+    BusSend, CueParam, DirectTap, FxId, FxInstance, ParamRef, ParamValue, Show, Solo, Tap,
+};
 use lambda_protocol::{MeterTap, RackReport, SpectrumTap};
 use rtrb::Producer;
 
@@ -23,7 +25,8 @@ use super::layout::{Job, OutputPlan, OutputSignal, Target, side_index};
 use super::meters::MeteredFx;
 use super::rack::{Rack, RackStats};
 use super::state::{
-    Compensation, Cue, CueDelay, Insert, Source, StripState, Taps, linked_gain, pan_into, polarity,
+    Compensation, Cue, CueDelay, Insert, Monitor, Source, StripState, Taps, linked_gain, pan_into,
+    polarity,
 };
 use super::{FxCells, Layout, Meters, ParamSlot, PlanConfig, PlanId, Planar};
 
@@ -256,11 +259,11 @@ impl Plan {
         } = Racks::build(&layout, show, &carry, previous, racks);
 
         let states = (show.channels.iter())
-            .map(|channel| StripState::channel(rate, channel, fade))
+            .map(|channel| StripState::channel(rate, channel, show, fade))
             .chain(
                 show.buses
                     .iter()
-                    .map(|bus| StripState::bus(rate, bus, fade)),
+                    .map(|bus| StripState::bus(rate, bus, show, fade)),
             );
         let strips = (layout.strips.iter().zip(states))
             .map(|(plan, state)| StripCell {
@@ -302,22 +305,7 @@ impl Plan {
         let scratch = (layout.channels..layout.strips.len())
             .map(|_| AtomicRefCell::new(Planar::new(2, frames)))
             .collect();
-        let solos = (show.channels.iter().map(|channel| channel.solo))
-            .chain(show.buses.iter().map(|bus| bus.solo))
-            .collect();
-        let idle_delay = layout
-            .cue_idle
-            .map_or(0, |idle| layout.strips[idle].cue_delay);
-        let cue = Cue {
-            solos,
-            level: GainStage::new(rate, show.cue.level_db),
-            bus: Planar::new(2, frames),
-            scratch: Planar::new(2, frames),
-            delays: (layout.strips.iter())
-                .map(|strip| CueDelay::new(rate, strip.cue_delay))
-                .collect(),
-            idle: CueDelay::new(rate, idle_delay),
-        };
+        let cue = new_cue(&layout, show);
         let meters = meter_cells(&layout);
         let outputs = layout
             .outputs
@@ -473,6 +461,7 @@ impl Plan {
             let mut cue = self.cue.borrow_mut();
             let mut old_cue = old.cue.borrow_mut();
             mem::swap(&mut cue.level, &mut old_cue.level);
+            mem::swap(&mut cue.monitor, &mut old_cue.monitor);
             for &(o, n) in &self.carry.cue {
                 if old_cue.solos[o] != Solo::Off {
                     mem::swap(&mut cue.delays[n], &mut old_cue.delays[o]);
@@ -580,6 +569,16 @@ impl Plan {
             }
             (Target::CueLevel, ParamValue::Number(db)) => {
                 self.cue.borrow_mut().level.set_gain_db(db);
+            }
+            (Target::Cue(param), value) => {
+                let monitor = &mut self.cue.borrow_mut().monitor;
+                match (param, value) {
+                    (CueParam::Dim, ParamValue::Switch(on)) => monitor.set_dim(on),
+                    (CueParam::DimLevel, ParamValue::Number(db)) => monitor.set_dim_db(db),
+                    (CueParam::Mono, ParamValue::Switch(on)) => monitor.set_mono(on),
+                    (CueParam::PflTrim, ParamValue::Number(db)) => monitor.set_pfl_trim(db),
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -749,19 +748,22 @@ impl Plan {
         self.racks[rack].borrow_mut().process(signal, bypass, all);
     }
 
-    /// The cue bus: the sum of the soloed strips at their PFL or AFL tap,
-    /// or the idle source, each through its compensation delay, then the cue
-    /// level and the cue meter.
+    /// The cue bus: the sum of the soloed strips at their PFL or AFL tap
+    /// (a PFL source after the PFL trim), or the idle source, each through
+    /// its compensation delay; then mono, the cue level, dim and the cue
+    /// meter.
     fn run_cue(&self, analysing: u32) {
         let mut cue = self.cue.borrow_mut();
         let Cue {
             solos,
             level,
+            monitor,
             bus,
             scratch,
             delays,
             idle,
         } = &mut *cue;
+        monitor.start_block(self.config.block.frames());
         let soloed = solos.iter().any(|solo| *solo != Solo::Off);
         bus.fill(0.0);
         if let Some(index) = self.layout.cue_idle {
@@ -783,12 +785,17 @@ impl Plan {
                     Solo::Afl => &taps.panned,
                 };
                 delay.process(signal, scratch);
+                if *solo == Solo::Pfl {
+                    monitor.trim_pfl(scratch);
+                }
                 for (to, from) in bus.iter_mut().zip(scratch.iter()) {
                     sum_into(from, 1.0, to);
                 }
             }
         }
+        monitor.mono(bus);
         linked_gain(bus, || level.next_gain());
+        monitor.dim(bus);
         self.meters.cue(peaks(bus));
         self.analyser.copy(analysing, TapSource::Cue, bus);
     }
@@ -967,6 +974,29 @@ impl Racks {
 
 /// The meter cells of every strip and insert of `layout`, and of its I/O
 /// outputs.
+/// The cue bus of `layout`, settled at the values of `show`.
+fn new_cue(layout: &Layout, show: &Show) -> Cue {
+    let rate = layout.config().rate;
+    let frames = layout.config().block.frames();
+    let solos = (show.channels.iter().map(|channel| channel.solo))
+        .chain(show.buses.iter().map(|bus| bus.solo))
+        .collect();
+    let idle_delay = layout
+        .cue_idle
+        .map_or(0, |idle| layout.strips[idle].cue_delay);
+    Cue {
+        solos,
+        level: GainStage::new(rate, show.cue.level_db),
+        monitor: Monitor::new(rate, frames, &show.cue),
+        bus: Planar::new(2, frames),
+        scratch: Planar::new(2, frames),
+        delays: (layout.strips.iter())
+            .map(|strip| CueDelay::new(rate, strip.cue_delay))
+            .collect(),
+        idle: CueDelay::new(rate, idle_delay),
+    }
+}
+
 fn meter_cells(layout: &Layout) -> Meters {
     Meters::new(
         layout.strips.iter().map(|strip| {

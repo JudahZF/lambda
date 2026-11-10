@@ -170,6 +170,35 @@ call. They match Tunnel `docs/architecture.md` section 10.
   is settled at unity, a send does no extra work. PFL, the pre-fader meter
   and the direct outputs read the tap before the mute, so they do not
   follow it.
+- **DCA groups and mute groups** (`Dca`, `MuteGroup`) have no audio path
+  and no place in a plan. The control thread folds them into the members'
+  fader and mute targets (`spec/dsp/base.md`, "DCA groups and mute
+  groups"): every fader target that goes to a plan is the acting fader,
+  the strip's own dB plus its DCA faders, summed in `f64` in show order
+  and rounded once (`combined_fader_db`); every mute target is the acting
+  mute, the strip's own mute or any group's. A DCA fader set becomes one
+  fader record per member; a DCA mute or a mute group switch becomes one
+  mute record per member; a ramp of a DCA fader steps on the control side
+  as a strip fader ramp does. A group edit (add, remove, move, rename,
+  colour, a member) needs no new plan: the members whose acting values
+  change get new targets, and the strips' own 10 ms gain and 5 ms mute
+  ramps smooth them. A new plan reads the acting values for its install
+  targets and its new strip state. So a group costs no DSP work and no
+  admission; nothing in a plan grows with the groups.
+- The **cue bus monitor** (`CueBus` keys 2 to 6, `ParamRef::Cue`): the
+  PFL trim acts on each PFL source as it enters the cue bus; then mono,
+  the cue level and dim act on the bus, in that order. Each is a ramped
+  primitive (`GainStage`, `StereoImage`) that does nothing while settled
+  at its default, so a show at the defaults renders as before, bit for
+  bit. The cue task keeps one block of PFL trim gains (no allocation).
+  Admission prices the monitor as one `Op::StereoImage` and one
+  `Op::Strip(Stereo)` in the cue task; a PFL source with its trim stays
+  within its `Op::Source` (the cue path has no send gain, pan or on/off
+  ramp). The solo mode is the engine's rule: in exclusive mode a set that
+  turns a solo on also turns every other solo off in the same commit
+  (`Show::solo_rule`), for every sender. `Request::ClearSolo` turns every
+  solo off in one commit; an engine that follows in a protected group
+  refuses it, as it refuses parameter sets.
 - An FX instance whose kind the engine does not run is a **placeholder**.
   `EngineConfig::fx` (and `OfflineConfig::fx`) selects the kinds that run;
   the default (`FxKinds::ALL`) runs the whole catalogue, and the host uses
@@ -377,10 +406,23 @@ are atomics in the plan; the control thread reads them about every 33 ms
   move: the show must validate at the new width.
 - Layers (`Layers`, key 16) are the operator's pages of strips for
   surfaces, as on a console: each layer is a row of columns that hold a
-  strip or nothing, and the layer size (8, 12 or 16) says how many a
-  surface shows. No engine runs them; every engine keeps them with the
-  show, so every UI on that engine sees the same layers. A removed strip
-  leaves its columns empty. Layer edits need no new DSP plan.
+  strip, a DCA group, a mute group or nothing (`LayerItem`; its channel
+  and bus codes are those of `StripRef`, so a layer of strips encodes as
+  before), and the layer size (8, 12 or 16) says how many a surface shows.
+  No engine runs them; every engine keeps them with the show, so every UI
+  on that engine sees the same layers. A removed strip or group leaves its
+  columns empty. Layer edits need no new DSP plan.
+- DCA groups (key 17, at most 24) and mute groups (key 18, at most 16)
+  have stable IDs (`DcaId`, `MuteGroupId`; `GroupRef` names either). A
+  group's members are strips, each at most once; a strip may be in several
+  groups. Membership is structure: edits change it (`SetMember`), scenes
+  never do. The DCA fader and mute and the mute group switch are
+  parameters in the Groups scene group (`ParamGroup::Groups`). They belong
+  to no strip, so only a scope rule for every strip holds them, in a
+  scene's scope and in the recall safes. A removed strip leaves every
+  group; a removed group takes its scene values, its MIDI bindings and its
+  layer columns with it. `Show::muted_by` lists the groups that mute a
+  strip, for clients.
 - Scenes (show key 11) store values, never structure. A scene has notes
   (key 6) and a lock (key 7), each left out of the document at its
   default. A locked scene keeps its scope and its stored values and cannot
@@ -413,9 +455,10 @@ are atomics in the plan; the control thread reads them about every 33 ms
 - The show document and every protocol message are CBOR (`minicbor`, integer
   map keys, deterministic encoding). `spec/protocol.cddl` is the schema.
 - The show format version is 1. A show section that holds only defaults is
-  left out of the document (the AES67 section, key 15, the layers, key 16,
-  and the scene pointers, key 19), so a document written before the
-  section existed loads unchanged. A change that an
+  left out of the document (the AES67 section, key 15, the layers,
+  key 16, the DCA and mute groups, keys 17 and 18, the scene pointers,
+  key 19, and the cue bus monitor keys 2 to 6), so a document written
+  before the section existed loads unchanged. A change that an
   older document cannot express gets a new format version and a migration
   in `migrate.rs`.
 - A channel template fills a new channel's inserts. Each position holds an
@@ -1497,6 +1540,19 @@ a unit file and a README; it needs the glibc version that the README names.
   (`SetPreFaderPoint`, a new plan); the others are parameters. OSC reaches
   none of them yet (its strip addresses are fader, mute and pan); a MIDI
   map reaches the continuous ones (bus trim and delay, stereo width).
+- DCA groups, mute groups and the monitor (10 November 2026, plan P3
+  items 3b and 3e). A DCA adds its dB to the member's fader (one sum,
+  rounded once), so one DCA is bit-identical to the member's own fader
+  holding the sum; several DCAs add in show order. Groups live on the
+  control side, so membership needs no new plan and a group has no DSP
+  cost. A MIDI `SetParam` binding can target a DCA fader (a continuous
+  number). No MIDI action switches a DCA mute or a mute group yet:
+  `SetParam` takes a continuous number and `ToggleMute` takes a strip. OSC
+  reaches none of them. The cue monitor
+  adds a solo mode (additive or exclusive, show state, not in scenes),
+  dim with its level, mono and a PFL trim (parameters, not in scenes).
+  Not done: DCA spill, soft keys, solo in place (decided against on
+  3 October), a second cue bus, talkback, listen points.
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. A plug-in state blob is at most 256 KiB; a show snapshot is one
   WebSocket message of at most 1 MiB, so a show with large states needs a
@@ -1517,6 +1573,6 @@ a unit file and a README; it needs the glibc version that the README names.
   for them come later, in the host.
 - Protocol 1.0 is not released yet, so until the first release it changes
   in place (direct outputs, the host report, MIDI learn messages, the
-  show requests New, SaveAs, Delete and Rename, and the preset requests
-  were added this way). After
+  show requests New, SaveAs, Delete and Rename, the preset requests, and
+  the groups, the monitor values and `ClearSolo` were added this way). After
   the first release, the version rules in `spec/protocol.cddl` apply.

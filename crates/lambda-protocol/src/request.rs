@@ -304,6 +304,10 @@ pub enum Request {
     /// show: an engine that follows in a protected group answers it.
     #[n(9)]
     Preset(#[n(0)] PresetRequest),
+    /// Turns every solo off, in one delta. Answer: `Committed`, with the
+    /// current revision and no delta when no strip is soloed.
+    #[n(10)]
+    ClearSolo,
 }
 
 /// A request that the engine's host answers. CDDL `host-request`.

@@ -121,7 +121,13 @@ fn arg(target: &ParamRef) -> Option<Arg> {
         }
         | ParamRef::FxBypass(_) => Some(Arg::Switch),
         ParamRef::Solo(_) => Some(Arg::Solo),
-        ParamRef::Send { .. } | ParamRef::Plugin(..) => None,
+        // Groups and the cue monitor values have no OSC address yet.
+        ParamRef::Send { .. }
+        | ParamRef::Plugin(..)
+        | ParamRef::DcaFader(_)
+        | ParamRef::DcaMute(_)
+        | ParamRef::MuteGroup(_)
+        | ParamRef::Cue(_) => None,
     }
 }
 
@@ -379,7 +385,11 @@ pub fn feedback(show: &Show, target: ParamRef) -> Option<OscMessage> {
         }
         ParamRef::FxBypass(id) => format!("/lambda/fx/{}/bypass", id.0),
         ParamRef::CueLevel => "/lambda/cue/level".to_owned(),
-        ParamRef::Plugin(..) => return None,
+        ParamRef::Plugin(..)
+        | ParamRef::DcaFader(_)
+        | ParamRef::DcaMute(_)
+        | ParamRef::MuteGroup(_)
+        | ParamRef::Cue(_) => return None,
     };
     let (current, _) = show.param(&target).ok()?;
     Some(OscMessage {

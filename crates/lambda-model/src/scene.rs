@@ -30,7 +30,7 @@ impl GroupSet {
     /// No group.
     pub const EMPTY: Self = Self(0);
     /// Every group.
-    pub const ALL: Self = Self(0b1_1111);
+    pub const ALL: Self = Self(0b11_1111);
 
     /// The set with `group` added.
     #[must_use]
@@ -131,6 +131,14 @@ impl RecallScope {
             .iter()
             .any(|rule| rule.groups.contains(group) && rule.strips.contains(strip))
     }
+
+    /// True if a rule for every strip holds [`ParamGroup::Groups`]: the
+    /// parameters of the DCA and mute groups belong to no strip.
+    pub fn holds_groups(&self) -> bool {
+        self.0
+            .iter()
+            .any(|rule| rule.strips == StripSet::All && rule.groups.contains(ParamGroup::Groups))
+    }
 }
 
 /// One stored value. CDDL `setting`: `[target, value]`.
@@ -226,11 +234,13 @@ pub struct RecallPlan {
 
 impl Show {
     /// Captures the current values within `scope`. The order is fixed:
-    /// channels, then buses, each as [`Show::strip_params`] lists them.
-    /// Solo and cue level are never captured.
+    /// channels, then buses, each as [`Show::strip_params`] lists them, then
+    /// the groups as [`Show::group_params`] lists them. Solo and the cue bus
+    /// are never captured.
     pub fn capture(&self, scope: &RecallScope) -> Vec<Setting> {
         self.strips()
             .flat_map(|strip| self.strip_params(strip.strip_ref()))
+            .chain(self.group_params())
             .filter(|target| self.in_scope(target, scope))
             .filter_map(|target| {
                 let (value, _) = self.param(&target).ok()?;
@@ -281,22 +291,27 @@ impl Show {
         plan
     }
 
-    /// True if `scope` holds the group of `target` on the strip that holds
-    /// it.
-    fn in_scope(&self, target: &ParamRef, scope: &RecallScope) -> bool {
+    /// True if `scope` holds `target`: the group of `target` on the strip
+    /// that holds it, or, for a group parameter, [`RecallScope::holds_groups`].
+    pub fn in_scope(&self, target: &ParamRef, scope: &RecallScope) -> bool {
         match (self.owner(target), target.group()) {
+            (_, Some(ParamGroup::Groups)) => scope.holds_groups(),
             (Some(strip), Some(group)) => scope.contains(strip, group),
             _ => false,
         }
     }
 }
 
-/// True if the set of `value` on `target` turns a mute on.
+/// True if the set of `value` on `target` turns a mute on: a strip mute, a
+/// DCA mute or a mute group.
 fn is_mute_on(target: &ParamRef, value: ParamValue) -> bool {
     value == ParamValue::Switch(true)
         && matches!(
             target,
-            ParamRef::Channel(_, ChannelParam::Mute) | ParamRef::Bus(_, BusParam::Mute)
+            ParamRef::Channel(_, ChannelParam::Mute)
+                | ParamRef::Bus(_, BusParam::Mute)
+                | ParamRef::DcaMute(_)
+                | ParamRef::MuteGroup(_)
         )
 }
 

@@ -6,8 +6,13 @@
 //! operator can change layer from every screen. A tile shows the strip's
 //! number, name and colour, its post-fader level (or `Clip` while its
 //! clip latch is set; a click on it clears it), and a flag when it is
-//! muted, soloed or named by a rejection. A click selects the strip; a
-//! double-click opens it on the strip page.
+//! muted, soloed or named by a rejection. A strip that a group mutes has a
+//! `Muted ·` flag with the group's name, apart from its own `M`. A click
+//! selects the strip; a double-click opens it on the strip page.
+//!
+//! A DCA or mute group has a tile too: its number, name and colour, a Mix
+//! chip, and its fader level and mute (a DCA) or its switch (a mute group).
+//! A double-click opens its settings.
 //!
 //! A tile's Mix chip makes the strip the active mix. While a mix is
 //! active, its tile has a ring in its colour, and the other tiles show
@@ -20,7 +25,7 @@
 //! chip of its sends.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
-use lambda_model::{Show, Solo, StripRef, Tap};
+use lambda_model::{GroupRef, Show, Solo, StripRef, Tap};
 
 use crate::app::{Cx, Overlay, Screen, Target};
 use crate::edits::move_column;
@@ -29,7 +34,8 @@ use crate::scale::fader_label;
 use crate::screens::meters;
 use crate::screens::mixer::{self, Slot, solo_of};
 use crate::screens::strip::{
-    MixRole, NARROW, STRIP_WIDTH, find_send, peaks, rail_colour, rejected, verb_target,
+    MixRole, NARROW, STRIP_WIDTH, find_send, group_mute_text, peaks, rail_colour, rejected,
+    verb_target,
 };
 use crate::theme::widgets::{
     ChipTone, chip_at, chip_width, dashed_rect, dot, drop_target, horizontal_meter, paint_text,
@@ -68,6 +74,13 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
             Slot::Strip(strip, label) => {
                 tile_at(ui, cx, show, strip, &label, rect, Some(index));
                 if cx.view.layer_edit && !Target::Strip(strip).armed(cx, show) {
+                    dashed_rect(ui, rect.expand(space::S2), Token::Accent, radius::TILE);
+                    assign_target(ui, cx, show, strips, rect, index, true);
+                }
+            }
+            Slot::Group(group, label) => {
+                group_tile(ui, cx, show, group, &label, rect, index);
+                if cx.view.layer_edit {
                     dashed_rect(ui, rect.expand(space::S2), Token::Accent, radius::TILE);
                     assign_target(ui, cx, show, strips, rect, index, true);
                 }
@@ -382,6 +395,11 @@ fn tile_at(
     if view.mute {
         right = flag(ui, right, "M", ChipTone::Warn);
     }
+    if let Some(text) = group_mute_text(show, strip)
+        && rect.width() >= NARROW
+    {
+        right = flag(ui, right, &text, ChipTone::Warn);
+    }
     let left = rect.left() + space::S8;
     match MixRole::of(show, cx.view.mix, strip) {
         MixRole::Own => level(ui, cx, strip, view.width, id, left..=right, y),
@@ -401,6 +419,103 @@ fn tile_at(
     if response.double_clicked() {
         cx.view.select(strip);
         cx.view.screen = Screen::Strip;
+    }
+}
+
+/// The tile of a DCA or mute group in layer column `column`: a Mix chip
+/// that makes it the active group mix, and on the lower line its fader
+/// level and `M` while muted (a DCA), or `On` (a mute group).
+#[allow(clippy::too_many_arguments, reason = "one tile's place")]
+fn group_tile(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    group: GroupRef,
+    label: &str,
+    rect: Rect,
+    column: usize,
+) {
+    let Ok(name) = show.group_name(group) else {
+        return;
+    };
+    let id = Id::new(("group-tile", group, column));
+    let response = ui.interact(rect, id, Sense::click());
+    let border = if response.hovered() {
+        Token::Dim
+    } else {
+        Token::Hairline
+    };
+    let colour = mixer::group_colour(show, group);
+    frame(ui, rect, colour, border, false);
+    let mixing = cx.view.group_mix == Some(group);
+    if mixing {
+        ui.painter().rect_stroke(
+            rect.expand(space::S2),
+            radius::TILE,
+            egui::Stroke::new(space::S2, colour),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let mut title_rect = rect;
+    if rect.width() >= NARROW {
+        let width = chip_width(ui, "Mix");
+        let chip = Rect::from_min_size(
+            Pos2::new(
+                rect.right() - space::S8 - width,
+                rect.top() + space::S6 + 9.0 - CHIP / 2.0,
+            ),
+            Vec2::new(width, CHIP),
+        );
+        let tone = if mixing {
+            ChipTone::Neutral
+        } else {
+            ChipTone::Quiet
+        };
+        if chip_at(ui, chip, id.with("mix"), "Mix", tone, true)
+            .on_hover_text("Show and set the members on the strip columns")
+            .clicked()
+        {
+            cx.view.toggle_group_mix(group);
+        }
+        title_rect.max.x = chip.left() - space::S4;
+    }
+    title(ui, title_rect, label, name);
+    let y = rect.bottom() - space::S6 - CHIP / 2.0;
+    let (level, flag) = match group {
+        GroupRef::Dca(id) => show.dca(id).map_or((String::new(), None), |dca| {
+            (fader_label(dca.fader_db), dca.mute.then_some("M"))
+        }),
+        GroupRef::Mute(id) => show.mute_group(id).map_or((String::new(), None), |group| {
+            ("Mute group".to_owned(), group.on.then_some("On"))
+        }),
+    };
+    let mut right = rect.right() - space::S8;
+    if let Some(flag) = flag {
+        let width = chip_width(ui, flag);
+        let chip = Rect::from_min_size(
+            Pos2::new(right - width, y - CHIP / 2.0),
+            Vec2::new(width, CHIP),
+        );
+        chip_at(ui, chip, id.with(flag), flag, ChipTone::Warn, false);
+        right = chip.left() - space::S4;
+    }
+    let left = rect.left() + space::S8;
+    paint_text(
+        ui,
+        Pos2::new(left, y),
+        Align2::LEFT_CENTER,
+        level,
+        Role::Mono,
+        Token::Text,
+        (right - left).max(0.0),
+    );
+    let text = format!("{label} {name}");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &text));
+    if response.double_clicked() {
+        cx.view.overlay = Some((
+            Overlay::GroupSettings(group),
+            Pos2::new(rect.left(), rect.top() - 220.0),
+        ));
     }
 }
 

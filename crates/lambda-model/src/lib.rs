@@ -1,5 +1,5 @@
 //! Versioned Lambda show model: channels, buses, inserts, FX instances,
-//! patch, cue bus, scenes, AES67 streams, layers.
+//! patch, cue bus, DCA and mute groups, scenes, AES67 streams, layers.
 //!
 //! - [`Show`] is the show document. [`load_show`] reads one of any
 //!   supported format version; [`cbor::encode`] writes one.
@@ -26,6 +26,7 @@ mod control;
 mod edit;
 mod error;
 mod fx;
+mod groups;
 #[macro_use]
 mod id;
 mod layer;
@@ -54,14 +55,16 @@ pub use fx::{
     FxInstance, MAX_CLASS_ID_BYTES, MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES, ParamValues,
     PluginFx, PluginParamId, PluginPlatform, PluginRef, PluginValues,
 };
+pub use groups::{Dca, MAX_DCAS, MAX_MUTE_GROUPS, MuteGroup, SoloMode, combined_fader_db};
 pub use id::{
-    BusId, ChannelId, FxId, LayerId, ObjectRef, SceneId, ShowId, StreamId, StripRef, TemplateId,
+    BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, SceneId, ShowId,
+    StreamId, StripRef, TemplateId,
 };
-pub use layer::{Layer, LayerSize, Layers, MAX_LAYER_COLUMNS, MAX_LAYERS};
+pub use layer::{Layer, LayerItem, LayerSize, Layers, MAX_LAYER_COLUMNS, MAX_LAYERS};
 pub use migrate::{LoadError, load_show};
 pub use param::{
-    BusParam, ChannelParam, MAX_RAMP_MS, ParamGroup, ParamRef, ParamSet, ParamValue, Ramp,
-    SendParam, ValueSpec, range,
+    BusParam, ChannelParam, CueParam, MAX_RAMP_MS, ParamGroup, ParamRef, ParamSet, ParamValue,
+    Ramp, SendParam, ValueSpec, range,
 };
 pub use patch::{DirectTap, InputPatch, IoChannel, OutputPatch, OutputSource, Patch};
 pub use preset::{

@@ -73,7 +73,7 @@ impl Pending {
         match request {
             Request::Subscribe(_) => Self::Subscribe,
             Request::Transaction(transaction) => Self::Transaction(transaction.edits.clone()),
-            Request::Set(_) => Self::Set,
+            Request::Set(_) | Request::ClearSolo => Self::Set,
             // A preset answer waits for `take_answer`, as a show answer does.
             Request::Show(_) | Request::Preset(_) => Self::Show,
             Request::Scene(_) => Self::Scene,
@@ -107,7 +107,9 @@ impl Rejection {
                 ObjectRef::Scene(_)
                 | ObjectRef::Template(_)
                 | ObjectRef::Stream(_)
-                | ObjectRef::Layer(_) => None,
+                | ObjectRef::Layer(_)
+                | ObjectRef::Dca(_)
+                | ObjectRef::MuteGroup(_) => None,
             })
             .collect()
     }

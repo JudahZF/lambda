@@ -4,7 +4,9 @@
 //!
 //! - Real-time rules (architecture section 4): the I/O side, the lead and
 //!   every pool helper run under `assert_no_alloc`. The show also uses
-//!   every strip input and send rule, and moves them during audio. An allocation or a free
+//!   every strip input and send rule, a DCA group, a mute group and the
+//!   monitor section of the cue bus, and moves them during audio (a member
+//!   edit too). An allocation or a free
 //!   there aborts the test binary. Each added channel runs with the FX
 //!   detail meters of its inserts, the output meters and an analyser tap
 //!   on, through every plan swap. Each added channel also changes to
@@ -33,10 +35,10 @@ use lambda_engine::runtime::{IoBlock, IoSide, Lead, Step};
 use lambda_engine::{EngineConfig, EngineControl, start};
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
-    ChannelTemplate, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertCount,
-    InsertSlot, IoChannel, ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue,
-    ParamValues, PreFaderPoint, Ramp, SendParam, Show, ShowId, SourceSide, StereoMode, StripRef,
-    Tap, TemplateFx, TemplateId,
+    ChannelTemplate, ClockSource, CueParam, Dca, DcaId, DirectTap, Edit, FxId, FxInstance,
+    GroupRef, InputPatch, InsertCount, InsertSlot, IoChannel, MuteGroup, MuteGroupId, ObjectRef,
+    OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues, PreFaderPoint, Ramp,
+    SendParam, Show, ShowId, Solo, SourceSide, StereoMode, StripRef, Tap, TemplateFx, TemplateId,
 };
 use lambda_protocol::{
     EngineId, EngineMessage, Limit, MeterTap, Request, Response, SpectrumTap, StateMode, Subscribe,
@@ -122,11 +124,7 @@ impl IoBlock for AudioBlock<'_> {
 fn io_thread(mut io: IoSide, probe: &Probe) {
     let frames = io.frames();
     let mut input = [vec![0.0_f32; frames], vec![0.0_f32; frames]];
-    let mut output = [
-        vec![0.0_f32; frames],
-        vec![0.0_f32; frames],
-        vec![0.0_f32; frames],
-    ];
+    let mut output: [Vec<f32>; 5] = std::array::from_fn(|_| vec![0.0_f32; frames]);
     let mut noise = 0x2545_f491_u32;
     let mut block = 0_u64;
     let frames_u64 = u64::try_from(frames).unwrap_or(u64::MAX);
@@ -193,12 +191,17 @@ fn lead_thread(mut lead: Lead, probe: &Probe) {
 /// post-fader, to a stereo bus `stage` that takes its pre-fader sources
 /// before the inserts, does not follow pan, and has trim, polarity and a
 /// delay.
+///
+/// A DCA holds `fx`, `wide` and `stage`; a mute group holds `wide`. The cue
+/// bus plays on outputs 3 and 4, with `fx` on PFL and `wide` on AFL.
 struct Fixture {
     show: Show,
     fx: ChannelId,
     aux: BusId,
     wide: ChannelId,
     stage: BusId,
+    dca: DcaId,
+    mute: MuteGroupId,
 }
 
 impl Fixture {
@@ -267,8 +270,25 @@ impl Fixture {
             input: IoChannel(0),
         });
         let (fx_id, aux_id, wide_id, stage_id) = (fx.id, aux.id, wide.id, stage.id);
+        fx.solo = Solo::Pfl;
+        wide.solo = Solo::Afl;
         show.channels.extend([sig, fx, wide]);
         show.buses.extend([main, aux, stage]);
+        show.patch.outputs.push(OutputPatch {
+            source: OutputSource::Cue,
+            output: IoChannel(3),
+        });
+        let mut dca = Dca::new(DcaId::generate(), "Kit");
+        dca.members = vec![
+            StripRef::Channel(fx_id),
+            StripRef::Channel(wide_id),
+            StripRef::Bus(stage_id),
+        ];
+        let mut mute = MuteGroup::new(MuteGroupId::generate(), "Band");
+        mute.members = vec![StripRef::Channel(wide_id)];
+        let (dca_id, mute_id) = (dca.id, mute.id);
+        show.dcas.push(dca);
+        show.mute_groups.push(mute);
         show.validate().expect("the fixture show is valid");
         Self {
             show,
@@ -276,6 +296,8 @@ impl Fixture {
             aux: aux_id,
             wide: wide_id,
             stage: stage_id,
+            dca: dca_id,
+            mute: mute_id,
         }
     }
 }
@@ -521,6 +543,39 @@ impl Driver {
         self.accept(vec![Edit::SetPreFaderPoint { bus: stage, point }]);
     }
 
+    /// Moves the groups and the monitor section: a DCA fader ramp, the DCA
+    /// mute, the mute group, a member edit (no new plan), dim, mono and a
+    /// PFL trim ramp.
+    fn move_groups(&mut self, flip: bool) {
+        let (dca, mute) = (self.fixture.dca, self.fixture.mute);
+        self.commit_sets(vec![
+            set(
+                ParamRef::DcaFader(dca),
+                ParamValue::Number(if flip { -12.0 } else { 0.0 }),
+                30,
+            ),
+            set(ParamRef::DcaMute(dca), ParamValue::Switch(flip), 0),
+            set(ParamRef::MuteGroup(mute), ParamValue::Switch(!flip), 0),
+            set(ParamRef::Cue(CueParam::Dim), ParamValue::Switch(flip), 0),
+            set(
+                ParamRef::Cue(CueParam::DimLevel),
+                ParamValue::Number(if flip { -30.0 } else { -10.0 }),
+                0,
+            ),
+            set(ParamRef::Cue(CueParam::Mono), ParamValue::Switch(!flip), 0),
+            set(
+                ParamRef::Cue(CueParam::PflTrim),
+                ParamValue::Number(if flip { -12.0 } else { 0.0 }),
+                20,
+            ),
+        ]);
+        self.accept(vec![Edit::SetMember {
+            group: GroupRef::Dca(dca),
+            strip: StripRef::Bus(self.fixture.aux),
+            member: flip,
+        }]);
+    }
+
     /// Creates a delay on the aux bus, or removes it.
     fn toggle_aux_delay(&mut self) {
         let edit = match self.delay.take() {
@@ -632,7 +687,7 @@ fn start_live(fixture: Fixture, probe: &Arc<Probe>) -> (Driver, [JoinHandle<()>;
         block: BlockFrames::new(BLOCK).expect("a valid block size"),
         io: IoChannels {
             inputs: 2,
-            outputs: 3,
+            outputs: 5,
         },
     };
     let config = EngineConfig {
@@ -707,6 +762,7 @@ fn live_engine_takes_transactions_and_sets_during_audio_without_allocation_or_gl
         let inserts = driver.add_template_channel(id);
         driver.subscribe_views(&added, id, &inserts);
         driver.move_aux_path(id, &inserts, cycle % 2 == 1);
+        driver.move_groups(cycle % 2 == 0);
         driver.wait_for_meter(id, inserts[0]);
         driver.make_stereo(id);
         driver.toggle_aux_delay();

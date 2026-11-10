@@ -154,6 +154,12 @@ impl GainStage {
         }
     }
 
+    /// The gain of every next frame while no new target comes. `None`
+    /// during a ramp.
+    pub fn settled(&self) -> Option<f32> {
+        (self.gain.elapsed >= self.gain.frames).then_some(self.gain.value)
+    }
+
     /// Jumps to the target gain without a ramp.
     pub fn reset(&mut self) {
         self.gain.reset();
