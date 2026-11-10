@@ -81,7 +81,23 @@
           # The rack-test plug-ins, built from source.
           // pkgs.lib.filterAttrs (_: pkgs.lib.isDerivation) (pkgs.callPackage ./nix/test-plugins.nix { })
         )
-      );
+      )
+      // {
+        # macOS: the native plug-in helpers and the native test plug-ins, for racks and their tests.
+        aarch64-darwin =
+          let
+            pkgs = pkgsFor "aarch64-darwin";
+            test-plugins = pkgs.callPackage ./nix/test-plugins.nix { };
+          in
+          {
+            plugin-helpers = pkgs.callPackage ./nix/plugin-helpers.nix {
+              rustToolchain = pkgs.rust-bin.stable."1.95.0".default;
+              wine = null;
+              superposition = superposition.outPath;
+            };
+            inherit (test-plugins) lambda-test-fx zam-comp;
+          };
+      };
 
       # The Lambda appliance: services.lambda-engine. See nix/nixos-module.nix.
       nixosModules.default = import ./nix/nixos-module.nix {
@@ -211,6 +227,28 @@
               LAMBDA_TEST_VST3 = "${native}";
               LAMBDA_TEST_WINDOWS_VST3 = "${windows}";
             });
+        }
+        // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "aarch64-darwin") {
+          # The plug-in tests on macOS (lambda-host tests/plugins_paced.rs) and the best_path rack
+          # run: Superposition's native helpers and the native test plug-ins. No Wine.
+          plugins =
+            let
+              packages = self.packages.aarch64-darwin;
+              native = pkgs.linkFarm "lambda-test-vst3" [
+                {
+                  name = "ZamComp.vst3";
+                  path = "${packages.zam-comp}/lib/vst3/ZamComp.vst3";
+                }
+                {
+                  name = "LambdaTestFx.vst3";
+                  path = "${packages.lambda-test-fx}/lib/vst3/LambdaTestFx.vst3";
+                }
+              ];
+            in
+            default.overrideAttrs {
+              LAMBDA_PLUGIN_HELPERS = "${packages.plugin-helpers}/libexec/lambda";
+              LAMBDA_TEST_VST3 = "${native}";
+            };
         }
         // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
           # The Android check of lambda-client:

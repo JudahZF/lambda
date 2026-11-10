@@ -3,8 +3,10 @@
 # - lambda-test-fx: the fixture in tools/test-plugins (a pass-through that crashes, hangs or
 #   changes its latency on command), native and for Windows (mingw-w64, run under Wine).
 # - zam-comp-windows: ZamComp from zam-plugins, built for Windows with mingw-w64.
+# - zam-comp (macOS): ZamComp from zam-plugins, native. Linux uses the zam-plugins package.
 #
-# Both use the DPF that zam-plugins' source carries.
+# All use the DPF that zam-plugins' source carries. On macOS the native bundles are built
+# for the host (aarch64-darwin); the Windows builds are Linux only.
 {
   lib,
   stdenv,
@@ -53,7 +55,8 @@ let
         cp -r bin/${name}.vst3 $out/lib/vst3/
         runHook postInstall
       '';
-      meta.platforms = if windows then lib.platforms.windows else lib.platforms.linux;
+      meta.platforms =
+        if windows then lib.platforms.windows else lib.platforms.linux ++ lib.platforms.darwin;
     };
 in
 {
@@ -77,5 +80,14 @@ in
     name = "ZamComp";
     plugin = null;
     windows = true;
+  };
+}
+// lib.optionalAttrs stdenv.hostPlatform.isDarwin {
+  zam-comp = dpfVst3 {
+    env = stdenv;
+    pname = "zam-comp";
+    name = "ZamComp";
+    plugin = null;
+    windows = false;
   };
 }
