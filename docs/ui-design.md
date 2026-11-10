@@ -7,7 +7,8 @@ mute groups (§4.2), the cue monitor controls (§4), the preset library
 (§5.2), Go, Undo recall, scene notes and the scene lock (§6b), and soft
 keys, the keyboard map, typed values (§3.2, §3.3) and the DCA spill (§4.3)
 10 November 2026; the selection of many strips (§3.4) and the routing
-overview (§6a) 10 November 2026. It
+overview (§6a) 10 November 2026; the insert menu, the IN button and the
+drag of an FX (§5.3) 10 November 2026. It
 replaces the Quanta Bench style (one monospace face, hairline columns,
 inverted selection). The style is
 Superposition's (`../superposition/docs/ui-design.md`), after T3 Code's
@@ -25,8 +26,8 @@ primitives), `app.rs` (top bar, banners, name bar), and `screens/`.
    blue accent for selection and primary actions. Inter for text, IBM Plex
    Mono for levels, routes, counts and key hints. Sentence case.
 3. A state is a word beside a dot, never colour alone: Ready (success),
-   Bypassed and Not running (faint), Waiting and Connecting (warn),
-   Rejected and Missing (fault).
+   Bypassed, Disabled and Not running (faint), Waiting and Connecting
+   (warn), Rejected and Missing (fault).
 4. The strip names live in the name bar at the bottom of every screen, not
    on the mixer columns.
 5. Every strip shows eight insert slots, so the columns have one rhythm:
@@ -143,7 +144,8 @@ The targets:
   and Paste. Every send, with level, pan, tap and on.
 
 The clipboard (`View::clipboard`) holds values, not the source's IDs, so it
-works after the source is gone. It lasts for the session. An insert and a
+works after the source is gone. It lasts for the session. Copy in the
+insert menu (§5.3) fills the same clipboard. An insert and a
 strip's processing are held as the model's preset types (`PresetFx`,
 `StripPreset`), so a preset recall (§5.2) uses the same builders and rules
 as Paste.
@@ -422,7 +424,11 @@ EQ or dynamics FX (not the transient shaper) also draws the FX's small
 curve, 28 px wide, before the reading: the response, or the transfer
 curve (§5.1). It is dim, and faint when the FX is not ready. The first empty slot says "+ Add FX". A click on
 a filled slot opens it on the strip page; a click on an empty one opens the
-FX picker. A placeholder's name is faint and its words show on hover.
+FX picker. A placeholder's name is faint and its words show on hover. A
+disabled FX's slot has a faint dashed outline; a recall-safe FX has an `S`
+chip before its dot. A secondary click or a long press opens the insert
+menu, and a filled slot drags onto a slot of another column (§5.3). A slot
+is 19 px high, so it has no IN button: its menu has Bypass.
 The FX picker lists the kinds that the engine runs by family, in two
 columns, each family under its name: EQ, Graphic EQ, Dynamics,
 Multiband, Reverb and delay, Modulation and pitch, Tone and colour,
@@ -558,7 +564,8 @@ bar action, a click outside an open popover first closes it.
 ## 5. Strip page
 
 The header: the colour, the number, the name, chips for width and input
-(and `Rejected`), then at the right previous, next,
+(and `Rejected`), then at the right previous, next (both keep the
+selected insert position, §5.3),
 "Library…" (the strip library, §5.2) and "Strip settings…". A click on the name edits it in place: Enter renames
 the strip, Esc or a click elsewhere cancels. The settings popover holds the
 name, the colour, Move left and right, Width, "Save inserts as template…"
@@ -590,12 +597,10 @@ then the
 eight insert blocks. An insert block shows the FX name and its gain
 reduction or state. A block 72 px wide inside or more with an EQ, graphic
 EQ or dynamics FX draws its small curve between the position and a last
-row of the name and the reading (`GR 3.2`, or the state); the curve is in
-the text colour, faint when the FX is not ready. Empty positions are dashed.
-An insert block with an FX drags onto an empty position of the same strip
-(`MoveFx`); the position under the pointer says "Move here". A filled
-position is not a target: `MoveFx` needs an empty one, so two moves in one
-transaction cannot swap two FX.
+row of the name and the reading (`GR 3.2`); only an FX that is Ready has
+the curve, so every other state keeps its word. Empty positions are
+dashed. An insert block with an FX has the IN button, the insert menu and
+the drag (§5.3).
 
 The selected block opens in a popout under the row, with a caret that
 points at it. `View::insert` selects the block: `None` is the input. The
@@ -672,10 +677,13 @@ too.
 | Tone and colour | Tone + saturation, bass enhancer | Grouped controls |
 | Plug-in | Plug-in | The plug-in page (§5) |
 
-Every view starts with one row: Bypass, Mix (for a kind with a
+Every view starts with one row: Bypass, Disable (one `SetFxDisabled`
+transaction), Mix (for a kind with a
 `mix_percent` parameter, a one-row slider, so the mix is in the same place
 in every view), Library (the presets of the kind, §5.2) and Remove (two
-steps). A plug-in's page and a placeholder have the same row; Library
+steps). Over that row, the view of a disabled built-in FX says
+`Disabled: it uses no DSP and adds no latency.` with Enable; a refusal
+shows on the banner. A plug-in's page and a placeholder have the same row; Library
 needs the link and a kind that the engine runs. Then the meter rows, 480 px at
 most: Input and Output (the peaks before and after the insert, one bar per
 channel) when the engine sends detail meters, and Gain reduction for a
@@ -819,6 +827,105 @@ factory preset, `Factory` at the right. It scrolls past 240 px.
   (off at first). The input values are the trim, polarity, stereo mode and
   width, alignment and pan; a recall puts the stereo values only on a
   stereo channel.
+
+### 5.3 Inserts: states, IN, the menu and the drag
+
+The code is in `screens/inserts.rs` (the menu, the scene popover and the
+drag, for the mixer slots and the strip page blocks), `screens/editor.rs`
+(the blocks) and `screens/strip.rs` (the slots and `SlotState`).
+
+A tile (a mixer slot or a strip page block) shows the first state that
+applies: Rejected or Missing (fault), Disabled, Not running (a
+placeholder), Bypassed, Ready.
+
+| State | Outline | Dot and word | Name | IN |
+| --- | --- | --- | --- | --- |
+| Ready | card | success, `Ready` | text | lit |
+| Bypassed | card | faint, `Bypassed` | dim | off |
+| Disabled | faint dashed | faint, `Disabled` | faint | none |
+| Not running | card | faint, `Not running` | faint | off, inert |
+| Rejected | card | fault, `Rejected` | fault | as before |
+
+Bypassed keeps the FX in the chain with its latency. Disabled takes it out
+of the DSP: no load, no latency, no rack slot; it keeps its settings and
+its place (architecture §5). An FX that the recall safes keep safe (its own
+FX rule, §6b) has a `Safe` chip in warn before the dot; `S` on a narrow
+block and on a mixer slot.
+
+**IN.** A strip page block with an FX that is not disabled has an IN
+button at its bottom right, 28 by 22 px (the toggle height). One click
+bypasses the FX, or puts it back in: a parameter set (`FxBypass`), as
+Bypass on the page. It does not select the block, and two fast clicks on
+it do not open a plug-in's window.
+
+**Narrow blocks.** The nine blocks fit at a 1280 px window (54 px inside
+a block). On a narrow block these give way, in order: the word or the
+gain reduction in the last row, when it does not fit beside IN (the dot
+and the outline still say the state); on a block with the small curve, the
+reading, for the name; `Insert 3`, which becomes `3` when the safe mark
+and the menu button need its room. The name stays, cut with an ellipsis.
+
+**The menu.** A secondary click or a long press (touch) on a tile, or the
+menu button `…` (22 px, at the top right of the selected block), opens the
+insert menu. Its entries, in order, each only where it applies:
+
+- Open editor, or Close editor while the window is open: a plug-in that
+  runs and is not disabled, while the engine shows editors and the
+  plug-in did not say that it has none.
+- Bypass, or In while bypassed. Not for a disabled FX; off for a
+  placeholder.
+- Disable (`No DSP, no latency`), or Enable: one `SetFxDisabled`. A
+  refused Enable shows the engine's reason on the banner.
+- Copy, into the clipboard of §3.1. For a plug-in whose state is not in
+  the show, a dim line says that a copy holds its values only; "Store
+  state in show" on its page (§5) puts the state in the show.
+- Paste FX, with an FX copied: a new FX with the copy's settings, at this
+  strip's width. On a filled position it replaces the FX and its
+  settings, after a second click (`Confirm: replaces this FX`).
+- Paste settings: only onto an FX of the copied kind, and for a plug-in
+  of the same class on the same platform (not the same name). It sets the
+  values, the bypass, a plug-in's values and, when the copy holds one, its
+  state (`SetPluginState`). No structure changes. (The Paste verb of §3.1
+  picks one of the two by the kind; the menu names them.)
+- Recall safe, `✓` while on: one `SceneRequest::Safes` with the FX rule
+  added or removed. The other rules stay.
+- Update in scenes… (a show with scenes): a popover with All scenes (every
+  scene that is not locked; the default) and the scenes to pick from; a
+  locked scene says `Locked` and cannot be picked. A line says what
+  changes (`Updates 2 scenes, 1 locked scene skipped.`). Apply sends one
+  `UpdateFxInScenes`, and the banner says `Updated 2 scenes, 1 locked
+  scene skipped.`
+- Move left, Move right: a drag onto the next position, as below.
+- Remove, then Confirm remove.
+
+An empty position's menu has Add FX… and, with an FX copied, Paste FX. An
+action closes the menu; Esc and a click outside close it too.
+
+**The drag.** A press on a tile with an FX that moves 6 px or more is a
+drag (egui's click distance), so a tap, a double-click and a long press
+stay what they are. No drag starts while a popover is open. Over a target,
+the position has the accent ring and says what the drop does:
+
+- `Move here`: an empty position of the strip, or on the mixer, of
+  another strip of the same width. One `MoveFx`.
+- `Swap`: an FX of the same strip. `MoveFx` takes only an empty position,
+  so a swap is three `MoveFx` in one transaction, through the first free
+  position of the strip. A strip with all eight positions full cannot
+  swap.
+- `Copy here`, with Alt held (Option on macOS) at the drop: an empty
+  position of any strip, as Copy then Paste FX.
+
+A filled position of another strip is not a target. On the strip page, the
+dropped FX's position becomes the selected insert. A move asks for no
+confirmation. It changes the signal chain, and when it changes a plug-in
+rack, that rack starts again: it plays its dry signal for a few blocks,
+then fades in (architecture §5.1).
+
+**The channel step.** A step to another strip (previous and next on the
+strip page, a name tile, Left and Right) keeps the selected insert
+position (`View::insert`): the page opens the same position of the new
+strip, its FX or the empty view. An open plug-in window stays with its own
+FX.
 
 ## 5a. Meters
 
@@ -1050,3 +1157,7 @@ Compressor` (a plug-in's own name), what it does (`Safe`, `Not safe`,
 - Gangs stored in the show (the selection of many is UI state), and
   ganged pan, Pre and inserts. The strip page's output card does not
   gang.
+- A drag of an FX between strips on the strip page (the mixer has it), a
+  swap on a strip with no free position (`MoveFx` takes an empty position
+  only), a drop that shifts the inserts after it, and the disabled head of
+  the plug-in page.

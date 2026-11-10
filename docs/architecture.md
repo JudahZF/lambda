@@ -1943,8 +1943,8 @@ a unit file and a README; it needs the glibc version that the README names.
   edit has no partial result to report. Templates and presets keep the
   disabled flag; scenes do not. Document keys: fx 7, template-fx 4,
   preset-fx 4; edits 68 and 69 and model error 58 (a gap after 63 and 54
-  for parallel work). The format stays 1. Not done: the insert menu that
-  sends these edits.
+  for parallel work). The format stays 1. The insert menu sends these edits
+  (`docs/ui-design.md` §5.3).
 - Every channel and every bus has 8 insert positions (10 November 2026).
   This replaces the product plan's choice of four or eight positions per
   channel and the four positions of a bus. Older shows load (section 6).

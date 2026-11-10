@@ -537,6 +537,13 @@ Verified by tests on Linux (x86_64):
   the mixer says "No main bus" and opens the add-bus form on Main. A new
   main bus gets the sends and the output patch, and new channels the next
   free inputs, each in one transaction.
+- The insert row (headless, `tests/inserts.rs`): an IN button bypasses an
+  FX in one click; a tile shows Disabled, Not running, Bypassed, Ready and
+  a safe mark; the insert menu disables, copies, pastes an FX or its
+  settings across strips, sets the recall safe and updates an FX in
+  scenes; a drag moves, swaps or (with Alt) copies an FX, also between
+  mixer columns; a strip step keeps the insert position. Not yet checked
+  on a real screen or with touch.
 
 Checked by hand on Linux on 11 October 2026, with a private PipeWire 1.6.9
 daemon and virtual devices (no audio hardware):
