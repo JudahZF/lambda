@@ -32,6 +32,7 @@ impl Aes67Clock {
                 output_latency: 0,
                 io_priority,
                 ports: quanta_audio_io::PortNames::default(),
+                devices: None,
             },
             io,
         }

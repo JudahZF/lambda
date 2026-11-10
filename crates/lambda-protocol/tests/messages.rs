@@ -26,14 +26,15 @@ use lambda_model::{
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
     Capabilities, Chunk, ClientHello, ClientMessage, ClientToken, ClockIdentity, ClockReport,
-    Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure,
-    FoundStream, FxReduction, FxSupport, HostChange, HostEffect, HostFault, HostReport,
+    Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, ExtraDevice,
+    Failure, FoundStream, FxReduction, FxSupport, HostChange, HostEffect, HostFault, HostReport,
     HostRequest, HostSettings, InputReport, Limit, MeterFrame, NotReady, PROTOCOL_VERSION,
-    PeerRequest, PeerStatus, PluginParam, PluginRequest, ProtectSide, ProtocolVersion, PtpState,
-    RackFault, RackReport, RackState, Reason, RedundancyReport, RedundancyState, RefClock, Refusal,
-    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
-    ShowEntry, ShowRequest, StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState,
-    StripMeters, Subscribe, Subscribed, Telemetry, Transaction, TunnelCounters,
+    PeerRequest, PeerStatus, PluginLimits, PluginParam, PluginRequest, ProtectSide,
+    ProtocolVersion, PtpState, RackFault, RackFloor, RackPlatform, RackReport, RackState, Reason,
+    RedundancyReport, RedundancyState, RefClock, Refusal, RefusalReason, Rejected, Request,
+    RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
+    StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed,
+    Telemetry, Transaction, TunnelCounters,
 };
 use lambda_protocol::{
     EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,
@@ -225,6 +226,15 @@ fn client_messages() -> Vec<ClientMessage> {
                 HostChange::Workers(NonZeroU16::new(4).unwrap()),
                 HostChange::Budget(60),
                 HostChange::Name("FOH rack".into()),
+                HostChange::Devices(vec!["BuiltInMicrophoneDevice".into()]),
+                HostChange::Devices(vec![]),
+                HostChange::RackFloor {
+                    platform: RackPlatform::Mixed,
+                    block: 256,
+                    floor_us: 100_000,
+                },
+                HostChange::ResetRackFloors,
+                HostChange::PluginWorkers(64),
             ])),
         ),
         request(26, Request::Host(HostRequest::Devices)),
@@ -436,6 +446,30 @@ fn engine_messages() -> Vec<EngineMessage> {
                     budget: Some(60),
                     midi_outputs: vec!["X-Touch".into()],
                     midi_outputs_available: Some(vec!["X-Touch".into(), "Lamps".into()]),
+                    devices: vec![ExtraDevice {
+                        uid: "BuiltInMicrophoneDevice".into(),
+                        name: "MacBook Pro Microphone".into(),
+                        inputs: 1,
+                        outputs: 0,
+                        present: false,
+                    }],
+                    plugins: Some(PluginLimits {
+                        rows: vec![
+                            RackFloor {
+                                platform: RackPlatform::Native,
+                                block: 64,
+                                floor_us: 300,
+                                changed: false,
+                            },
+                            RackFloor {
+                                platform: RackPlatform::Windows,
+                                block: 32,
+                                floor_us: 333,
+                                changed: true,
+                            },
+                        ],
+                        max_workers: 16,
+                    }),
                 }),
                 effects: vec![
                     HostEffect::Now,
@@ -460,6 +494,8 @@ fn engine_messages() -> Vec<EngineMessage> {
                     budget: None,
                     midi_outputs: vec![],
                     midi_outputs_available: None,
+                    devices: vec![],
+                    plugins: None,
                 }),
                 effects: vec![],
             },
@@ -590,6 +626,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     NotReady::Inputs,
                 ],
             }),
+            devices: Some("Core Audio did not take Loopback Audio: its channels are silent".into()),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -657,6 +694,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 side: ProtectSide::Backup,
                 peer: Some(vec![NotReady::Syncing]),
             }),
+            devices: None,
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -683,6 +721,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             aes67: None,
             racks: vec![],
             redundancy: None,
+            devices: None,
         })),
         EngineMessage::Midi(MidiPattern {
             channel: MidiChannel::new(9).unwrap(),

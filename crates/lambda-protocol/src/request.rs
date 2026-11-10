@@ -380,6 +380,49 @@ pub enum HostChange {
     /// The MIDI outputs to send feedback to, by port name.
     #[n(8)]
     MidiOutputs(#[n(0)] Vec<String>),
+    /// The extra local devices that the clock device runs with, by UID, in
+    /// channel order: the complete new list (Core Audio only). A UID that
+    /// is already stored keeps its stored name and channel counts.
+    #[n(9)]
+    Devices(#[n(0)] Vec<String>),
+    /// The rack time floor of one row of the plug-in qualification table:
+    /// a rack is refused when it has less time than this in a block. A
+    /// block size that the default table does not have adds a row. Floor
+    /// 1 to 100 000 µs; block 1 to 256 frames.
+    #[n(10)]
+    RackFloor {
+        /// The platform of the row.
+        #[n(0)]
+        platform: RackPlatform,
+        /// The block size, in frames.
+        #[n(1)]
+        block: u16,
+        /// The floor, in microseconds.
+        #[n(2)]
+        floor_us: u32,
+    },
+    /// Removes every changed row: the default table is in use again.
+    #[n(11)]
+    ResetRackFloors,
+    /// The most plug-in worker processes for one show: 1 to 64.
+    #[n(12)]
+    PluginWorkers(#[n(0)] u16),
+}
+
+/// The platform of a row of the plug-in qualification table: one worker
+/// build, or racks with segments of both. CDDL `rack-platform`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum RackPlatform {
+    /// Native VST3 workers.
+    #[n(0)]
+    Native,
+    /// Windows VST3 workers under Wine.
+    #[n(1)]
+    Windows,
+    /// Racks with native and Windows segments.
+    #[n(2)]
+    Mixed,
 }
 
 impl HostChange {
@@ -387,10 +430,17 @@ impl HostChange {
     #[must_use]
     pub const fn effect(&self, clock: &ClockSource) -> HostEffect {
         match (self, clock) {
-            (Self::Block(_), ClockSource::Local(_))
+            (Self::Block(_) | Self::Devices(_), ClockSource::Local(_))
             | (Self::TunnelInterfaces(_), ClockSource::Tunnel)
             | (Self::Aes67Interface(_) | Self::Aes67Master(_), ClockSource::Aes67 { .. })
-            | (Self::Workers(_) | Self::Budget(_), _) => HostEffect::NewSession,
+            | (
+                Self::Workers(_)
+                | Self::Budget(_)
+                | Self::RackFloor { .. }
+                | Self::ResetRackFloors
+                | Self::PluginWorkers(_),
+                _,
+            ) => HostEffect::NewSession,
             (Self::Name(_), _) => HostEffect::NextStart,
             _ => HostEffect::Now,
         }

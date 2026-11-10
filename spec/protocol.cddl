@@ -279,6 +279,10 @@ host-change = [0, 1..1024]                    ; Block: frames to ask a local dev
             / [6, 1..100]                     ; Budget: percent of a block period
             / [7, tstr]                       ; Name: the engine name that clients see
             / [8, [* tstr]]                   ; MidiOutputs: port names, for feedback
+            / [9, [* tstr]]                   ; Devices: extra local device UIDs, in channel order
+            / [10, rack-platform, 1..256, 1..100000]  ; RackFloor: platform, block, floor in us
+            / [11]                            ; ResetRackFloors: the default table again
+            / [12, 1..64]                     ; PluginWorkers: worker processes per show
 
 ; now: at once. new-session: the host starts one after the answer.
 ; next-start: when the engine program starts again.
@@ -538,6 +542,7 @@ host-report = {
   ? 5 => aes67-report,                        ; absent while the show clock is not AES67
   6 => [* rack-report],                       ; racks of the running plan, in strip order
   ? 7 => redundancy-report,                   ; absent on a standalone engine
+  ? 8 => tstr,                                ; why connected extra devices are silent
 }
 
 rack-fault = &( miss: 0, worker: 1, latency: 2 )  ; latency: above the rack's reserve
@@ -606,6 +611,33 @@ host-settings = {
   ? 9 => 1..100,                              ; budget percent; absent: 70
   ? 10 => [* tstr],                           ; MIDI outputs for feedback; absent: none
   ? 11 => [* tstr],                           ; MIDI outputs that exist now; absent: unknown
+  ? 12 => [+ extra-device],                   ; extra local devices, in channel order; absent: none
+  ? 13 => plugin-limits,                      ; absent: the host runs no plug-ins
+}
+
+; A rack is refused when it has less time in a block than its row's floor.
+plugin-limits = {
+  0 => [* rack-floor],                        ; rows of the platforms the host runs
+  1 => u16,                                   ; most worker processes for one show
+}
+
+rack-floor = {
+  0 => rack-platform,
+  1 => u16,                                   ; block size, frames
+  2 => u32,                                   ; floor, microseconds
+  3 => bool,                                  ; changed by the operator; false: default
+}
+
+rack-platform = &( native: 0, windows: 1, mixed: 2 )
+
+; Channels follow the clock device's, in list order. The counts are the
+; counts when the device was added, so the layout does not move.
+extra-device = {
+  0 => tstr,                                  ; device UID
+  1 => tstr,                                  ; display name
+  2 => u16,                                   ; input channels in the layout
+  3 => u16,                                   ; output channels in the layout
+  4 => bool,                                  ; listed now; false: its channels are silent
 }
 
 input-report = [0]                            ; Off

@@ -433,6 +433,7 @@ impl Node {
             aes67: None,
             racks: Vec::new(),
             redundancy: self.role.report(),
+            devices: None,
         }
     }
 

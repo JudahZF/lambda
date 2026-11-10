@@ -365,6 +365,9 @@ host (architecture section 8.4):
   is down, or the show is not admitted). Empty: ready. For an engine in
   control, `peer` is the other engine's last status in the same terms;
   absent while the other engine does not follow it.
+- `devices`: why connected extra Core Audio devices are silent in this
+  session: Core Audio did not join them to the clock device, or left one
+  out. Absent: every connected extra device runs, or there is none.
 
 The host sends the report after each hello and capabilities, and again to every
 client with an accepted hello whenever it changes, also while the engine is
@@ -387,8 +390,13 @@ may send it.
   the MIDI inputs to open, the MIDI outputs that get feedback (key 10,
   absent: none), the Tunnel interfaces of paths A and B, the AES67
   interface, the AES67 master priority1 (absent: only follows), the worker
-  count (absent: the machine default) and the budget in percent (absent:
-  70). The choices that the host knows: the MIDI inputs and the MIDI
+  count (absent: the machine default), the budget in percent (absent:
+  70) and the extra Core Audio devices (key 12, absent: none): for each,
+  in channel order, the UID, the name, the input and output counts that
+  it has in the channel layout and whether the host lists it now; and the
+  plug-in rack limits (key 13, only on a host that runs plug-ins): the
+  qualification rows of the platforms that it runs (platform, block size,
+  floor in µs, and whether the operator changed it) and the worker cap. The choices that the host knows: the MIDI inputs and the MIDI
   outputs (key 11) that exist now (each absent when it cannot list them),
   and the smallest and largest block size of the show's local device, when
   the device reports them.
@@ -398,8 +406,9 @@ may send it.
   `HostSettings` with one `HostEffect` per change, in order: `Now` (MIDI
   inputs, MIDI outputs (`HostChange::MidiOutputs`, index 8: exact port
   names, as the inputs), or a setting of a clock that does not run now), `NewSession`
-  (the worker count and the budget; the block size, the Tunnel interfaces
-  and the AES67 settings while the running clock uses them) or `NextStart`
+  (the worker count and the budget; the block size, the extra devices, the
+  Tunnel interfaces and the AES67 settings while the running clock uses
+  them) or `NextStart`
   (the engine name, which DNS-SD and Tunnel show from the next start of the
   engine program). After a `NewSession` answer the engine restarts, as in
   "Engine restarts". Interfaces are `IPv4[/PREFIX]` text, prefix 0 to 32,
@@ -407,6 +416,22 @@ may send it.
   does not cut the control link: the server listens on every interface.
   `HostChange::effect` gives the effect for a clock, so a client can ask
   the operator first.
+- `HostChange::Devices` (index 9) is the complete new list of extra
+  devices, by UID, in channel order. A stored UID keeps its stored name and
+  counts, also while its device is gone. A new UID takes the name and the
+  counts of its device now. The host refuses a UID given twice, a new UID
+  that is the show's clock device, is not listed or is not a Core Audio
+  device, any extra device on a JACK clock, and a new UID that makes more
+  than 128 channels in a direction with the clock device. The channels of
+  the extra devices follow the clock device's, so a client adds a device
+  at the end of the list. The host report (key 8, `devices`) says why
+  connected extra devices are silent in the running session.
+- `HostChange::RackFloor { platform, block, floor_us }` (index 10) sets
+  the rack time floor of one row, or adds a row for a new block size:
+  floor 1 to 100 000 µs, block 1 to 256 frames. `ResetRackFloors` (11)
+  puts the default rows back. `PluginWorkers` (12) sets the worker cap, 1
+  to 64. Each starts a new session; a host that runs no plug-ins refuses
+  them. A lower floor admits more plug-ins and can cause drop-outs.
 - `Devices` lists the audio devices again. When the backends changed,
   every client gets new `Capabilities` before the answer, `Done`. The host
   lists devices only when a client asks.
@@ -514,7 +539,8 @@ A show that cannot run its racks is not admitted; `Rejected` or the host
 report's `unadmitted` gives the reason: `Racks` (more than 64),
 `RackPlugins` (more than 8 in one rack), `RackBlock` (block over 256
 frames), `PluginPlatform` (the platform is not qualified at this block
-size), `RackWindow` (too little worker time in the block), `PluginWorkers`
+size), `RackWindow` (too little worker time in the block: the floor of the
+host setting, `HostChange::RackFloor`), `PluginWorkers`
 (more worker processes than the cap) or `PluginCores` (no plug-in core
 set; Linux only, macOS has no plug-in cores).
 

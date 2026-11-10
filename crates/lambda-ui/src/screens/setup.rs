@@ -221,7 +221,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                 ui.vertical(|ui| {
                     ui.set_width(COLUMN);
                     host::network(ui, cx, show);
-                    host::plugins(ui, cx);
+                    host::plugins(ui, cx, show);
                     host::restart(ui, cx);
                 });
             });
@@ -660,8 +660,8 @@ fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
 }
 
 /// Audio and I/O: the clock source (a local device by name, Tunnel, or
-/// AES67 with its PTP domain), Refresh, the show rate, the block size and
-/// the channels. AES67 is a choice only when the engine runs it. With the
+/// AES67 with its PTP domain), the extra Core Audio devices, Refresh, the
+/// show rate, the block size and the channels. AES67 is a choice only when the engine runs it. With the
 /// AES67 clock, the PTP state follows the devices.
 fn audio_io(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Audio and I/O");
@@ -740,6 +740,7 @@ fn audio_io(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         ui.add_space(space::S4);
     }
     confirm_clock(ui, cx);
+    host::devices(ui, cx, show);
     if aes67_clock {
         ptp(ui, cx);
     }

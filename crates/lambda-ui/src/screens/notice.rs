@@ -482,7 +482,7 @@ pub fn reason_text(reason: &Reason) -> String {
             format!("Plug-in platform: not qualified at {needed}-frame blocks")
         }
         Limit::RackWindow => format!(
-            "Plug-in rack time: needs {:.3} ms per block, the rack has {:.3} ms",
+            "Plug-in rack time: needs {:.3} ms per block, the rack has {:.3} ms. Lower the rack time in Setup, Plug-ins",
             ms(needed),
             ms(available)
         ),

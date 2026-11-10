@@ -1,7 +1,8 @@
 //! The host settings on the Setup screen: the engine name, workers and
-//! budget; the rate, block size and channels of the audio I/O; the MIDI
-//! inputs and outputs; the network audio interfaces; a new plug-in scan;
-//! and a new session.
+//! budget; the extra Core Audio devices, the rate, block size and channels
+//! of the audio I/O; the MIDI
+//! inputs and outputs; the network audio interfaces; a new plug-in scan
+//! and the plug-in rack limits; and a new session.
 //!
 //! Each change is a `HostRequest::Change`. The host saves it and says when
 //! it takes effect. A change that starts a new session
@@ -10,13 +11,15 @@
 //! last change are in the mirror; the screen reads the settings once per
 //! engine and again on Refresh.
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 
 use egui::Ui;
 use lambda_model::{ClockSource, Edit, SampleRate, Show};
 use lambda_protocol::{
-    BackendKind, Capabilities, HostChange, HostEffect, HostRequest, HostSettings, Request,
+    BackendKind, Capabilities, ExtraDevice, HostChange, HostEffect, HostRequest, HostSettings,
+    PluginLimits, RackPlatform, Request,
 };
 
 use super::{COLUMN, LABEL, status};
@@ -48,6 +51,12 @@ pub struct HostView {
     pub budget: Option<u8>,
     /// The block size draft, in frames.
     pub block: Option<u16>,
+    /// The draft of the extra devices, by UID, in the order of use.
+    pub devices: Option<Vec<String>>,
+    /// The rack time drafts, in µs, by platform and block size.
+    pub floors: BTreeMap<(RackPlatform, u16), u32>,
+    /// The plug-in worker cap draft.
+    pub plugin_workers: Option<u16>,
     /// The drafts of Tunnel paths A and B.
     pub tunnel: [Option<String>; 2],
     /// The AES67 interface draft.
@@ -71,12 +80,16 @@ pub enum Group {
     Engine,
     /// The block size.
     Audio,
+    /// The extra devices.
+    Devices,
     /// The MIDI inputs.
     Midi,
     /// The MIDI outputs.
     MidiOutputs,
     /// Tunnel and AES67 interfaces.
     Network,
+    /// The plug-in rack limits.
+    Plugins,
 }
 
 /// A change that waits for its second click.
@@ -86,6 +99,8 @@ pub enum Armed {
     Rate(SampleRate),
     /// The changes of a group.
     Apply(Group),
+    /// The default rack times again.
+    ResetFloors,
     /// A new session.
     Restart,
 }
@@ -265,6 +280,124 @@ pub(super) fn audio(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     rate(ui, cx, show);
     block(ui, cx, show);
     channels(ui, cx, show);
+}
+
+/// The extra Core Audio devices that the clock device runs with: a switch
+/// for each other Core Audio device and each stored device that is gone,
+/// with Apply. A device that the operator turns on comes after the others
+/// in the channel layout. Only for a show on a Core Audio device.
+pub(super) fn devices(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    let caps = cx.mirror.capabilities();
+    let ClockSource::Local(clock) = &show.clock else {
+        return;
+    };
+    if active_backend(show, caps).map(|backend| backend.kind) != Some(BackendKind::CoreAudio) {
+        return;
+    }
+    let Some(settings) = cx.mirror.host_settings().cloned() else {
+        return;
+    };
+    let stored: Vec<String> = settings
+        .devices
+        .iter()
+        .map(|device| device.uid.clone())
+        .collect();
+    // The stored devices first, in their order, then the others.
+    let rows: Vec<ExtraDevice> = settings
+        .devices
+        .iter()
+        .filter(|device| device.uid != *clock)
+        .cloned()
+        .chain(
+            caps.iter()
+                .flat_map(|caps| &caps.backends)
+                .filter(|backend| backend.kind == BackendKind::CoreAudio)
+                .filter(|backend| backend.name != *clock && !stored.contains(&backend.name))
+                .map(|backend| ExtraDevice {
+                    uid: backend.name.clone(),
+                    name: backend.name.clone(),
+                    inputs: backend.inputs,
+                    outputs: backend.outputs,
+                    present: true,
+                }),
+        )
+        .collect();
+    ui.add_space(space::S8);
+    text(ui, "More devices", Role::Body, Token::Dim);
+    ui.add_space(space::S4);
+    if rows.is_empty() {
+        text(
+            ui,
+            "No other Core Audio device found.",
+            Role::Body,
+            Token::Dim,
+        );
+    }
+    let view = &mut cx.view.setup.host;
+    let mut draft = view.devices.clone().unwrap_or_else(|| stored.clone());
+    device_switches(ui, cx.online, &rows, &mut draft);
+    view.devices = (draft != stored).then_some(draft);
+    if let Some(reason) = cx
+        .mirror
+        .host()
+        .and_then(|(report, _)| report.devices.clone())
+    {
+        note(ui, &format!("{reason}."), Token::Warn);
+    }
+    let changes: Vec<HostChange> = view
+        .devices
+        .clone()
+        .map(HostChange::Devices)
+        .into_iter()
+        .collect();
+    ui.horizontal(|ui| {
+        if apply(ui, cx, show, Group::Devices, &changes) {
+            cx.view.setup.host.devices = None;
+        }
+    });
+    armed_note(ui, cx, Armed::Apply(Group::Devices), "A new device list");
+    note(
+        ui,
+        "Their channels follow the clock device's, in this order. Core Audio keeps them in time with the clock device.",
+        Token::Dim,
+    );
+    outcome(ui, cx, Group::Devices);
+}
+
+/// A switch for each device of `rows`: on adds it to the end of `draft`,
+/// off takes it out.
+fn device_switches(ui: &mut Ui, online: bool, rows: &[ExtraDevice], draft: &mut Vec<String>) {
+    for row in rows {
+        let on = draft.contains(&row.uid);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
+            let label = if on { "On" } else { "Off" };
+            if toggle(ui, label, online, on, Token::Text, Some(40.0)).clicked() {
+                if on {
+                    draft.retain(|uid| *uid != row.uid);
+                } else {
+                    draft.push(row.uid.clone());
+                }
+            }
+            cell(
+                ui,
+                &row.name,
+                COLUMN - 48.0 - FIELD * 2.0,
+                Role::Body,
+                Token::Text,
+            );
+            let counts = format!("{} in, {} out", row.inputs, row.outputs);
+            cell(ui, &counts, FIELD * 2.0, Role::Body, Token::Dim);
+        });
+        if !row.present {
+            note(
+                ui,
+                "Not connected: its channels are silent. Connect it, then restart the engine.",
+                Token::Warn,
+            );
+        }
+        ui.add_space(space::S4);
+    }
 }
 
 /// The show rate, with a second click to change it.
@@ -572,8 +705,9 @@ fn aes67_fields(ui: &mut Ui, view: &mut HostView, settings: &HostSettings) {
     });
 }
 
-/// A new plug-in scan, with its state.
-pub(super) fn plugins(ui: &mut Ui, cx: &mut Cx<'_>) {
+/// A new plug-in scan, with its state, and the rack limits of a host that
+/// runs plug-ins.
+pub(super) fn plugins(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Plug-ins");
     let scanning = cx
         .mirror
@@ -591,6 +725,93 @@ pub(super) fn plugins(ui: &mut Ui, cx: &mut Cx<'_>) {
             state(ui, Token::Warn, "Scanning", Token::Text);
         }
     });
+    if let Some(limits) = cx
+        .mirror
+        .host_settings()
+        .and_then(|settings| settings.plugins.clone())
+    {
+        ui.add_space(space::S8);
+        rack_limits(ui, cx, show, &limits);
+    }
+}
+
+/// The rack time of each qualified platform and block size, and the worker
+/// cap, with Apply and a reset to the defaults. Each starts a new session.
+fn rack_limits(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, limits: &PluginLimits) {
+    let view = &mut cx.view.setup.host;
+    for row in &limits.rows {
+        let key = (row.platform, row.block);
+        let platform = match row.platform {
+            RackPlatform::Native => "Native",
+            RackPlatform::Windows => "Windows",
+            RackPlatform::Mixed => "Mixed",
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
+            let label = format!("{platform}, {} frames", row.block);
+            cell(ui, &label, LABEL + FIELD, Role::Body, Token::Dim);
+            text(ui, "rack time", Role::Body, Token::Dim);
+            let mut floor = view.floors.get(&key).copied().unwrap_or(row.floor_us);
+            number(ui, &mut floor, 1..=100_000, FIELD);
+            text(ui, "µs", Role::Body, Token::Dim);
+            if row.changed {
+                text(ui, "changed", Role::Body, Token::Warn);
+            }
+            if floor == row.floor_us {
+                view.floors.remove(&key);
+            } else {
+                view.floors.insert(key, floor);
+            }
+        });
+        ui.add_space(space::S4);
+    }
+    row(ui, "Workers", |ui| {
+        let mut workers = view.plugin_workers.unwrap_or(limits.max_workers);
+        number(ui, &mut workers, 1..=64, FIELD);
+        view.plugin_workers = (workers != limits.max_workers).then_some(workers);
+        text(ui, "plug-in processes per show", Role::Body, Token::Dim);
+    });
+    let mut changes: Vec<HostChange> = (view.floors.iter())
+        .map(|(&(platform, block), &floor_us)| HostChange::RackFloor {
+            platform,
+            block,
+            floor_us,
+        })
+        .collect();
+    changes.extend(view.plugin_workers.map(HostChange::PluginWorkers));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        if apply(ui, cx, show, Group::Plugins, &changes) {
+            let view = &mut cx.view.setup.host;
+            view.floors.clear();
+            view.plugin_workers = None;
+        }
+        let edited = limits.rows.iter().any(|row| row.changed);
+        if two_step(
+            ui,
+            &mut cx.view.setup.host.armed,
+            Armed::ResetFloors,
+            "Reset to measured values",
+            "Confirm reset",
+            cx.online && edited,
+        ) {
+            cx.view.setup.host.floors.clear();
+            send(cx, Group::Plugins, vec![HostChange::ResetRackFloors]);
+        }
+    });
+    armed_note(
+        ui,
+        cx,
+        Armed::Apply(Group::Plugins),
+        "A new rack time or worker cap",
+    );
+    armed_note(ui, cx, Armed::ResetFloors, "The reset");
+    note(
+        ui,
+        "A rack is refused when it has less time than this in a block. A lower value admits more plug-ins and can cause drop-outs.",
+        Token::Dim,
+    );
+    outcome(ui, cx, Group::Plugins);
 }
 
 /// A new session of the engine, on a second click.

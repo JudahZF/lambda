@@ -418,6 +418,7 @@ fn the_host_report_shows_as_notices() {
         aes67: None,
         racks: Vec::new(),
         redundancy: None,
+        devices: None,
     });
     let painted = ui.frames(2);
     assert!(ui.app.shows_local_report());
@@ -457,6 +458,7 @@ fn a_start_fault_says_once_what_did_not_start() {
         aes67: None,
         racks: Vec::new(),
         redundancy: None,
+        devices: None,
     };
     let notices = lambda_ui::screens::notice::report_notices(&report, 0.0, None, true);
     assert_eq!(
@@ -486,6 +488,7 @@ fn redundancy(
             side,
             peer,
         }),
+        devices: None,
     }
 }
 

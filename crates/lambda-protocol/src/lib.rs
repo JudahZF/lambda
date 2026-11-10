@@ -38,8 +38,8 @@ pub use hello::{
     RefusalReason, RunId,
 };
 pub use host::{
-    ClockReport, HostFault, HostReport, HostSettings, InputReport, NotReady, ProtectSide,
-    RedundancyReport, RedundancyState,
+    ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, NotReady,
+    PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState,
 };
 pub use message::{ClientMessage, EngineMessage};
 pub use plugin::{
@@ -49,7 +49,7 @@ pub use plugin::{
 pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
 pub use request::{
     Chunk, HostChange, HostEffect, HostRequest, MAX_CHUNK, MAX_SHOW_BYTES, PeerRequest, PeerStatus,
-    Request, RequestId, SceneRequest, ShowRequest, StateMode, Subscribe, Transaction,
+    RackPlatform, Request, RequestId, SceneRequest, ShowRequest, StateMode, Subscribe, Transaction,
 };
 pub use response::{
     Accepted, Failure, Limit, Reason, Rejected, Response, Revision, ShowEntry, Subscribed,

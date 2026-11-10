@@ -14,8 +14,9 @@ use lambda_engine::runtime::{IoBlock, IoSide};
 use lambda_model::{ClockSource, SampleRate};
 use lambda_protocol::{Backend, BackendKind};
 use quanta_audio_io::{
-    AudioBlock, Callback, Counters, DeviceId, DeviceInfo, FailureReason, MAX_CHANNELS, PortNames,
-    Stream, StreamConfig, StreamState, Workgroup, WorkgroupMembership,
+    Aggregate, AggregateMember, AudioBlock, Callback, Counters, DeviceId, DeviceInfo,
+    FailureReason, MAX_CHANNELS, PortNames, Stream, StreamConfig, StreamState, Workgroup,
+    WorkgroupMembership,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -73,9 +74,13 @@ pub struct ClockInfo {
     pub output_latency: u32,
     /// The real-time priority of the I/O thread, if the backend reports one.
     pub io_priority: Option<i32>,
-    /// The JACK port names of the engine, in channel order. Empty for other
-    /// backends.
+    /// The channel names of the engine, in channel order: the JACK port
+    /// names, or on Core Audio with extra devices `"<device name> <n>"`.
+    /// Else empty.
     pub ports: PortNames,
+    /// Why connected extra devices are silent in this session: Core Audio
+    /// did not join them to the clock device. `None` for other clocks.
+    pub devices: Option<String>,
 }
 
 impl ClockInfo {
@@ -239,13 +244,141 @@ impl From<quanta_audio_io::Error> for ClockError {
     }
 }
 
-/// A local device stream as the engine's clock.
+/// An extra local device of the host settings, with its channel counts
+/// when the operator added it. The counts fix its place in the layout
+/// ([`channel_map`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredDevice {
+    /// The stable device UID.
+    pub uid: String,
+    /// The display name.
+    pub name: String,
+    /// The input channels in the layout.
+    pub inputs: u16,
+    /// The output channels in the layout.
+    pub outputs: u16,
+}
+
+/// The stream channel of each engine channel, per direction. `None`: an
+/// input that is silent, or an output that goes nowhere.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelMap {
+    /// The stream input of each engine input.
+    pub inputs: Box<[Option<u16>]>,
+    /// The stream output of each engine output.
+    pub outputs: Box<[Option<u16>]>,
+}
+
+/// The channel layout of a local clock. The engine channels are the
+/// channels of each device of `layout` in order (the clock device first),
+/// with the counts that `layout` gives, up to [`MAX_CHANNELS`] in each
+/// direction. `stream` is the devices of the open stream in its channel
+/// order, with the channels that each one gives.
+///
+/// The layout does not move when the stream differs, because a patch is an
+/// index into it: a device that is not in the stream keeps its channels,
+/// silent; a device with fewer channels than its count is silent on the
+/// rest; a device with more does not use the surplus.
+pub fn channel_map(layout: &[StoredDevice], stream: &[AggregateMember]) -> ChannelMap {
+    let direction = |count: fn(&StoredDevice) -> u16, gives: fn(&AggregateMember) -> u32| {
+        layout
+            .iter()
+            .flat_map(|device| {
+                let mut first = 0;
+                let found = stream.iter().find_map(|member| {
+                    let at = first;
+                    first += gives(member);
+                    (member.uid == device.uid).then_some((at, gives(member)))
+                });
+                (0..count(device)).map(move |channel| {
+                    let (at, given) = found?;
+                    let channel = u32::from(channel);
+                    (channel < given)
+                        .then(|| u16::try_from(at + channel).ok())
+                        .flatten()
+                })
+            })
+            .take(usize::from(MAX_CHANNELS))
+            .collect()
+    };
+    ChannelMap {
+        inputs: direction(|device| device.inputs, |member| member.input_channels),
+        outputs: direction(|device| device.outputs, |member| member.output_channels),
+    }
+}
+
+/// The device that a local clock's stream runs on, with its members in
+/// channel order: an aggregate of the clock `device` and the `connected`
+/// extra devices, or with none connected the clock device alone. If Core
+/// Audio does not make the aggregate or leaves a device out, the third
+/// value says why the extras are silent.
+fn join(
+    device: &DeviceInfo,
+    connected: &[&DeviceInfo],
+) -> (Option<Aggregate>, Vec<AggregateMember>, Option<String>) {
+    let alone = || {
+        vec![AggregateMember {
+            uid: device.uid.clone(),
+            input_channels: device.input_channels,
+            output_channels: device.output_channels,
+        }]
+    };
+    if connected.is_empty() {
+        return (None, alone(), None);
+    }
+    let others: Vec<DeviceId> = connected.iter().map(|device| device.id).collect();
+    match Aggregate::create(device.id, &others) {
+        Ok(aggregate) => {
+            let members = aggregate.members().to_vec();
+            let left: Vec<&str> = connected
+                .iter()
+                .filter(|extra| !members.iter().any(|member| member.uid == extra.uid))
+                .map(|extra| extra.name.as_str())
+                .collect();
+            let note = (!left.is_empty()).then(|| {
+                format!(
+                    "Core Audio did not take {}: its channels are silent",
+                    left.join(", ")
+                )
+            });
+            (Some(aggregate), members, note)
+        }
+        Err(error) => (
+            None,
+            alone(),
+            Some(format!(
+                "Core Audio did not join the extra devices to the clock device ({error}); their channels are silent"
+            )),
+        ),
+    }
+}
+
+/// One name per engine channel of `layout`: `"<device name> <n>"`, with n
+/// from 1 for each device.
+fn layout_names(layout: &[StoredDevice]) -> PortNames {
+    let names = |count: fn(&StoredDevice) -> u16| -> Vec<String> {
+        layout
+            .iter()
+            .flat_map(|device| (1..=count(device)).map(|n| format!("{} {n}", device.name)))
+            .take(usize::from(MAX_CHANNELS))
+            .collect()
+    };
+    PortNames {
+        inputs: names(|device| device.inputs),
+        outputs: names(|device| device.outputs),
+    }
+}
+
+/// A local device stream as the engine's clock. The stream drops before
+/// the aggregate device that it runs on (field order).
 pub struct DeviceClock {
     stream: Stream,
     counters: Counters,
     io: Producer<IoSide>,
     workgroup: Option<Arc<Workgroup>>,
     info: ClockInfo,
+    /// Kept for the life of the stream on it.
+    _aggregate: Option<Aggregate>,
 }
 
 impl DeviceClock {
@@ -256,41 +389,76 @@ impl DeviceClock {
     /// another rate that Lambda supports (JACK owns its rate), it opens at
     /// that rate. The stream stays stopped until [`Clock::start`].
     ///
+    /// On Core Audio, the `extras` follow the clock device in the layout
+    /// ([`channel_map`]); an extra that is the clock device is ignored.
+    /// With an extra device that is connected, the stream runs on an
+    /// aggregate device of the clock device and the connected extras. If
+    /// Core Audio does not make it, the clock device runs alone, the
+    /// extras are silent and [`ClockInfo::devices`] says why. JACK ignores
+    /// `extras`.
+    ///
     /// DSP threads share an owned workgroup for their whole life.
     ///
     /// # Errors
     ///
     /// The device is missing, has an unsupported format, or did not open.
-    pub fn open(name: &str, rate: SampleRate, block: BlockFrames) -> Result<Self, ClockError> {
-        let device = quanta_audio_io::enumerate_devices()?
-            .into_iter()
+    pub fn open(
+        name: &str,
+        rate: SampleRate,
+        block: BlockFrames,
+        extras: &[StoredDevice],
+    ) -> Result<Self, ClockError> {
+        let devices = quanta_audio_io::enumerate_devices()?;
+        let device = devices
+            .iter()
             .find(|device| device.uid == name)
             .ok_or_else(|| ClockError::DeviceMissing(name.to_owned()))?;
+        let core_audio = matches!(device.id, DeviceId::CoreAudio(_));
+        let clock = StoredDevice {
+            uid: device.uid.clone(),
+            name: device.name.clone(),
+            inputs: capped(device.input_channels),
+            outputs: capped(device.output_channels),
+        };
+        let layout: Vec<StoredDevice> = std::iter::once(clock)
+            .chain(
+                extras
+                    .iter()
+                    .filter(|extra| core_audio && extra.uid != device.uid)
+                    .cloned(),
+            )
+            .collect();
+        let connected: Vec<&DeviceInfo> = layout[1..]
+            .iter()
+            .filter_map(|extra| devices.iter().find(|device| device.uid == extra.uid))
+            .collect();
+        let (aggregate, members, note) = join(device, &connected);
+        let target = aggregate.as_ref().map_or(device, Aggregate::info);
         let config = StreamConfig {
-            device: Some(device.id),
+            device: Some(target.id),
             sample_rate: rate.hz(),
             frames_per_buffer: u32::from(block.get()),
-            input_channels: capped(device.input_channels),
-            output_channels: capped(device.output_channels),
+            input_channels: capped(target.input_channels),
+            output_channels: capped(target.output_channels),
             auto_connect: true,
         };
         if config.input_channels == 0 && config.output_channels == 0 {
             return Err(ClockError::NoChannels(name.to_owned()));
         }
-        let (stream, io) = match open_stream(config) {
+        let map = channel_map(&layout, &members);
+        let (stream, io) = match open_stream(config, map.clone()) {
             Err(quanta_audio_io::Error::SampleRateMismatch { actual, .. }) => {
                 SampleRate::try_from(actual).map_err(|_| ClockError::UnsupportedRate(actual))?;
-                open_stream(StreamConfig {
-                    sample_rate: actual,
-                    ..config
-                })?
+                open_stream(
+                    StreamConfig {
+                        sample_rate: actual,
+                        ..config
+                    },
+                    map.clone(),
+                )?
             }
             opened => opened?,
         };
-        Self::new(stream, io, device)
-    }
-
-    fn new(stream: Stream, io: Producer<IoSide>, device: DeviceInfo) -> Result<Self, ClockError> {
         let actual = stream.info();
         let rate = SampleRate::try_from(actual.sample_rate)
             .map_err(|_| ClockError::UnsupportedRate(actual.sample_rate))?;
@@ -298,21 +466,26 @@ impl DeviceClock {
             .ok()
             .and_then(BlockFrames::new)
             .ok_or(ClockError::UnsupportedBlock(actual.frames_per_buffer))?;
-        let ports = stream.port_names().clone();
+        let ports = if layout.len() > 1 {
+            layout_names(&layout)
+        } else {
+            stream.port_names().clone()
+        };
         let info = ClockInfo {
-            source: ClockSource::Local(device.uid),
+            source: ClockSource::Local(device.uid.clone()),
             backend: backend_kind(device.id),
-            device: device.name,
+            device: device.name.clone(),
             rate,
             block,
             io: IoChannels {
-                inputs: capped(device.input_channels),
-                outputs: capped(device.output_channels),
+                inputs: channel_count(map.inputs.len()),
+                outputs: channel_count(map.outputs.len()),
             },
             input_latency: actual.input_latency.maximum_frames,
             output_latency: actual.output_latency.maximum_frames,
             io_priority: stream.real_time_priority(),
             ports,
+            devices: note,
         };
         // A missing workgroup only costs scheduling quality, not audio.
         let workgroup = stream.workgroup().ok().flatten().map(Arc::new);
@@ -322,6 +495,7 @@ impl DeviceClock {
             io,
             workgroup,
             info,
+            _aggregate: aggregate,
         })
     }
 }
@@ -366,6 +540,7 @@ impl Clock for DeviceClock {
 struct DeviceCallback {
     io: Option<IoSide>,
     incoming: Consumer<IoSide>,
+    map: ChannelMap,
 }
 
 impl Callback for DeviceCallback {
@@ -374,37 +549,61 @@ impl Callback for DeviceCallback {
             self.io = self.incoming.pop().ok();
         }
         if let Some(io) = &mut self.io {
-            io.process(&mut DeviceBlock(block));
+            io.process(&mut DeviceBlock {
+                block,
+                map: &self.map,
+            });
         }
     }
 }
 
-/// Opens a stopped stream whose callback waits for the engine's I/O side.
-fn open_stream(config: StreamConfig) -> Result<(Stream, Producer<IoSide>), quanta_audio_io::Error> {
+/// Opens a stopped stream whose callback waits for the engine's I/O side
+/// and gives it the stream channels through `map`.
+fn open_stream(
+    config: StreamConfig,
+    map: ChannelMap,
+) -> Result<(Stream, Producer<IoSide>), quanta_audio_io::Error> {
     let (io, incoming) = RingBuffer::new(1);
-    let stream = Stream::open(config, DeviceCallback { io: None, incoming })?;
+    let callback = DeviceCallback {
+        io: None,
+        incoming,
+        map,
+    };
+    let stream = Stream::open(config, callback)?;
     Ok((stream, io))
 }
 
 /// A device channel count, capped at the most that one stream opens.
-fn capped(count: u32) -> u16 {
+pub(crate) fn capped(count: u32) -> u16 {
     u16::try_from(count).map_or(MAX_CHANNELS, |count| count.min(MAX_CHANNELS))
 }
 
-/// A device block seen as an engine I/O block.
-struct DeviceBlock<'a>(AudioBlock<'a>);
+/// A channel count of the layout, which [`channel_map`] keeps at most
+/// [`MAX_CHANNELS`].
+fn channel_count(count: usize) -> u16 {
+    u16::try_from(count).unwrap_or(MAX_CHANNELS)
+}
 
-impl IoBlock for DeviceBlock<'_> {
+/// A device block seen as an engine I/O block, through the channel map.
+/// Stream outputs that the map does not use stay silent.
+struct DeviceBlock<'a, 'm> {
+    block: AudioBlock<'a>,
+    map: &'m ChannelMap,
+}
+
+impl IoBlock for DeviceBlock<'_, '_> {
     fn input(&self, channel: usize) -> Option<&[f32]> {
-        self.0.input(channel)
+        let stream = (*self.map.inputs.get(channel)?)?;
+        self.block.input(usize::from(stream))
     }
 
     fn output(&mut self, channel: usize) -> Option<&mut [f32]> {
-        self.0.output(channel)
+        let stream = (*self.map.outputs.get(channel)?)?;
+        self.block.output(usize::from(stream))
     }
 
     fn output_channels(&self) -> usize {
-        self.0.output_channels()
+        self.map.outputs.len()
     }
 }
 
@@ -475,21 +674,20 @@ impl std::fmt::Debug for DeviceClock {
 }
 
 /// The local devices as engine backends, for the capabilities. The
-/// backend of the device that `open` runs has its port names.
+/// backend of the device that `open` runs has the channels of the engine
+/// (its layout, with the extra devices) and their names.
 pub fn backends(devices: &[DeviceInfo], open: Option<&ClockInfo>) -> Vec<Backend> {
     devices
         .iter()
         .map(|device| {
-            let ports = open
-                .filter(
-                    |info| matches!(&info.source, ClockSource::Local(uid) if *uid == device.uid),
-                )
-                .map(|info| info.ports.clone())
-                .unwrap_or_default();
+            let open = open.filter(
+                |info| matches!(&info.source, ClockSource::Local(uid) if *uid == device.uid),
+            );
+            let ports = open.map(|info| info.ports.clone()).unwrap_or_default();
             Backend {
                 kind: backend_kind(device.id),
-                inputs: capped(device.input_channels),
-                outputs: capped(device.output_channels),
+                inputs: open.map_or(capped(device.input_channels), |info| info.io.inputs),
+                outputs: open.map_or(capped(device.output_channels), |info| info.io.outputs),
                 name: device.uid.clone(),
                 input_names: ports.inputs,
                 output_names: ports.outputs,
@@ -509,6 +707,89 @@ fn backend_kind(device: DeviceId) -> BackendKind {
 mod tests {
     use super::*;
 
+    fn stored(uid: &str, inputs: u16, outputs: u16) -> StoredDevice {
+        StoredDevice {
+            uid: uid.into(),
+            name: uid.into(),
+            inputs,
+            outputs,
+        }
+    }
+
+    fn member(uid: &str, inputs: u32, outputs: u32) -> AggregateMember {
+        AggregateMember {
+            uid: uid.into(),
+            input_channels: inputs,
+            output_channels: outputs,
+        }
+    }
+
+    /// A patch is an index into the layout, so the layout keeps the stored
+    /// counts of each extra device whatever the stream has: a missing
+    /// device or channel is silent, a surplus channel is not used.
+    #[test]
+    fn the_channel_layout_keeps_stored_counts() {
+        let layout = [
+            stored("clock", 2, 2),
+            stored("mic", 1, 0),
+            stored("loop", 2, 2),
+        ];
+        let map = |stream: &[AggregateMember]| {
+            let map = channel_map(&layout, stream);
+            (map.inputs.to_vec(), map.outputs.to_vec())
+        };
+        let all = [
+            member("clock", 2, 2),
+            member("mic", 1, 0),
+            member("loop", 2, 2),
+        ];
+        assert_eq!(
+            map(&all),
+            (
+                vec![Some(0), Some(1), Some(2), Some(3), Some(4)],
+                vec![Some(0), Some(1), Some(2), Some(3)]
+            )
+        );
+        // The microphone is gone: its input is silent, the loopback stays
+        // at engine inputs 4 and 5 and takes stream inputs 3 and 4.
+        assert_eq!(
+            map(&[member("clock", 2, 2), member("loop", 2, 2)]),
+            (
+                vec![Some(0), Some(1), None, Some(2), Some(3)],
+                vec![Some(0), Some(1), Some(2), Some(3)]
+            )
+        );
+        // The loopback now has 1 channel each way, then 4 each way.
+        assert_eq!(
+            map(&[
+                member("clock", 2, 2),
+                member("mic", 1, 0),
+                member("loop", 1, 1)
+            ]),
+            (
+                vec![Some(0), Some(1), Some(2), Some(3), None],
+                vec![Some(0), Some(1), Some(2), None]
+            )
+        );
+        assert_eq!(
+            map(&[
+                member("clock", 2, 2),
+                member("loop", 4, 4),
+                member("mic", 1, 0)
+            ]),
+            (
+                vec![Some(0), Some(1), Some(6), Some(2), Some(3)],
+                vec![Some(0), Some(1), Some(2), Some(3)]
+            )
+        );
+        // No extra device: the stream channels as they are.
+        let alone = channel_map(&layout[..1], &all[..1]);
+        assert_eq!(
+            (alone.inputs.to_vec(), alone.outputs.to_vec()),
+            (vec![Some(0), Some(1)], vec![Some(0), Some(1)])
+        );
+    }
+
     #[test]
     fn workers_stay_below_io_and_use_the_block_period() {
         let mut info = ClockInfo {
@@ -525,6 +806,7 @@ mod tests {
             output_latency: 0,
             io_priority: Some(10),
             ports: PortNames::default(),
+            devices: None,
         };
         let expected = if cfg!(target_os = "macos") {
             DEFAULT_WORKER_LEVEL
