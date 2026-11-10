@@ -9,8 +9,8 @@
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{
-    GroupRef, LayerItem, MAX_SOFT_KEYS, MidiAction, ObjectRef, ParamRef, ParamSet, ParamValue,
-    SceneStep, Show, SoftKey, SoftKeyAction, SoftKeyId, Solo, SourceSide, StripRef, U7,
+    GroupRef, LayerItem, MAX_SOFT_KEYS, MidiAction, ObjectRef, ParamRef, ParamValue, SceneStep,
+    Show, SoftKey, SoftKeyAction, SoftKeyId, Solo, SourceSide, StripRef, U7,
 };
 use lambda_protocol::{Request, SceneRequest};
 
@@ -306,16 +306,7 @@ pub fn press(cx: &mut Cx<'_>, show: &Show, key: &SoftKey) {
         },
         SoftKeyAction::Spill(dca) => cx.view.toggle_spill(dca),
         SoftKeyAction::AllSources(side) => {
-            let sets: Vec<ParamSet> = show
-                .channels
-                .iter()
-                .filter(|channel| channel.source != side)
-                .map(|channel| ParamSet {
-                    target: ParamRef::Channel(channel.id, lambda_model::ChannelParam::Source),
-                    value: ParamValue::Source(side),
-                    ramp: None,
-                })
-                .collect();
+            let sets = crate::edits::all_sources(show, side);
             if !sets.is_empty() {
                 cx.commands.push(Command::Request(Request::Set(sets)));
             }

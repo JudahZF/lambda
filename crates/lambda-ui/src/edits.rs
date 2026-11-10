@@ -306,6 +306,21 @@ pub fn add_bus(show: &Show, form: NewBus, outputs: u16) -> Vec<Edit> {
     edits
 }
 
+/// The parameter sets that put every channel of `show` on source `side`:
+/// one for each channel that is not on it. A virtual soundcheck plays the
+/// recording on source B.
+pub fn all_sources(show: &Show, side: SourceSide) -> Vec<ParamSet> {
+    show.channels
+        .iter()
+        .filter(|channel| channel.source != side)
+        .map(|channel| ParamSet {
+            target: ParamRef::Channel(channel.id, ChannelParam::Source),
+            value: ParamValue::Source(side),
+            ramp: None,
+        })
+        .collect()
+}
+
 /// True if `from` can send to the bus `to`: a channel always can; a bus can
 /// when it is not `to` and `to` does not feed it, through any chain of bus
 /// sends, as a send back would make a loop.

@@ -23,8 +23,8 @@ pub mod matrix;
 use egui::{Sense, Ui, Vec2};
 use lambda_model::{
     Bus, Channel, ChannelId, ChannelParam, ClockSource, DirectTap, Edit, IoChannel, OutputPatch,
-    OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, ReceiveDelay, Show, SourceSide,
-    StreamId, Width, channel_count,
+    OutputSource, PacketTime, ParamRef, ParamValue, ReceiveDelay, Show, SourceSide, StreamId,
+    Width, channel_count,
 };
 use lambda_protocol::{
     Aes67Report, Backend, BackendKind, Capabilities, ClockIdentity, FoundStream, PtpState,
@@ -377,16 +377,7 @@ fn all_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         for (label, side) in [("All to A", SourceSide::A), ("All to B", SourceSide::B)] {
             let on = show.channels.iter().all(|channel| channel.source == side);
             if toggle(ui, label, cx.online, on, Token::Text, None).clicked() && !on {
-                let sets = show
-                    .channels
-                    .iter()
-                    .filter(|channel| channel.source != side)
-                    .map(|channel| ParamSet {
-                        target: ParamRef::Channel(channel.id, ChannelParam::Source),
-                        value: ParamValue::Source(side),
-                        ramp: None,
-                    })
-                    .collect();
+                let sets = crate::edits::all_sources(show, side);
                 cx.commands.push(Command::Request(Request::Set(sets)));
             }
         }
