@@ -10,10 +10,12 @@ use std::time::Duration;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     BusId, ChannelId, DirectTap, Edit, FxId, FxKind, InsertSlot, IoChannel, MidiPattern,
-    ModelError, OutputSource, ParamRef, ParamSet, ParamValue, PresetFx, SceneId, SendParam, Show,
+    ModelError, OutputSource, ParamRef, ParamSet, ParamValue, PresetFx, PresetId, SceneId, SendParam, Show,
     ShowId, SourceSide, StreamId, StripRef, TemplateId,
 };
-use lambda_protocol::{ClientToken, EngineKind, PluginRequest, Request, RequestId, ShowRequest};
+use lambda_protocol::{
+    ClientToken, EngineKind, PluginRequest, PresetRequest, Request, RequestId, ShowRequest,
+};
 
 use crate::connect::Connector;
 use crate::edits::{
@@ -25,6 +27,7 @@ use crate::mirror::{Mirror, Notice};
 use crate::network::NetworkLink;
 use crate::screens;
 use crate::screens::connect::ConnectView;
+use crate::screens::library::LibraryView;
 use crate::screens::network::NetworkView;
 use crate::screens::notice::{model_error_text, object_name};
 use crate::screens::plugin::PluginView;
@@ -146,6 +149,12 @@ pub enum Overlay {
     },
     /// The shown layer's place and removal.
     LayerSettings,
+    /// The preset library of the FX in this insert position.
+    FxLibrary(InsertSlot),
+    /// The FX presets for an empty insert position: a pick adds the FX.
+    AddFromLibrary(InsertSlot),
+    /// The strip presets of a strip: recall, save and change them.
+    StripLibrary(StripRef),
 }
 
 /// A change that cannot be undone, after the first click on its action and
@@ -179,6 +188,12 @@ pub enum Armed {
     SetWidth(StripRef),
     /// Set every band of a graphic EQ to 0 dB.
     FlatGraphicEq(FxId),
+    /// Store the current settings in a user preset, in place of its own.
+    OverwritePreset(PresetId),
+    /// Remove a user preset from the engine's library.
+    DeletePreset(PresetId),
+    /// Recall a strip preset onto a strip, in place of its inserts.
+    RecallStrip(StripRef),
 }
 
 /// UI state that is not engine state.
@@ -220,6 +235,8 @@ pub struct View {
     pub receive_delay: Option<u32>,
     /// The plug-in catalogue and parameter lists.
     pub plugins: PluginView,
+    /// The open preset library popover.
+    pub library: LibraryView,
     /// The layer that the mixer and the name bar show: an index into
     /// [`screens::mixer::layers`].
     pub layer: usize,
@@ -536,6 +553,7 @@ impl Default for View {
             direct_tap: None,
             receive_delay: None,
             plugins: PluginView::default(),
+            library: LibraryView::default(),
             layer: 0,
             layer_edit: false,
             mix: None,
@@ -581,6 +599,8 @@ pub enum Command {
     Show(ShowRequest),
     /// A plug-in request. Its answer goes to [`View::plugins`].
     Plugin(PluginRequest),
+    /// A preset request. Its answer goes to [`View::library`].
+    Preset(PresetRequest),
     /// A note of the UI, shown as the notice.
     Note(Notice),
 }
@@ -940,8 +960,9 @@ impl LambdaApp {
         }
     }
 
-    /// Gives the show library and the plug-in view the answers to their
-    /// requests, once they came or were lost with the link.
+    /// Gives the show library, the plug-in view and the preset library the
+    /// answers to their requests, once they came or were lost with the
+    /// link.
     fn take_answers(&mut self) {
         if let Some(id) = self.view.setup.library.waiting() {
             let answer = self.session.take_answer(id);
@@ -954,6 +975,13 @@ impl LambdaApp {
             let answer = self.session.take_answer(id);
             if answer.is_some() || !self.session.mirror().pending().contains_key(&id) {
                 self.view.plugins.answered(id, answer.as_ref());
+            }
+        }
+        let waiting: Vec<RequestId> = self.view.library.waiting().collect();
+        for id in waiting {
+            let answer = self.session.take_answer(id);
+            if answer.is_some() || !self.session.mirror().pending().contains_key(&id) {
+                self.view.library.answered(id, answer.as_ref());
             }
         }
     }
@@ -979,6 +1007,12 @@ impl LambdaApp {
                     .session
                     .request(Request::Plugin(request))
                     .inspect(|id| self.view.plugins.sent(*id, request)),
+                Command::Preset(request) => {
+                    let asked = request.clone();
+                    self.session
+                        .request(Request::Preset(request))
+                        .inspect(|id| self.view.library.sent(*id, &asked))
+                }
             };
         }
     }

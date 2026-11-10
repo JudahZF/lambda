@@ -1,7 +1,8 @@
 //! Popovers: the add-channels, add-bus, add-direct-output, AES67 send,
 //! name-strips and save-template forms, the FX, send, source, input,
 //! output, cue source and AES67 receive input pickers, the strip settings,
-//! the remove confirmation, the notice reasons and the pairing request. A
+//! the preset libraries ([`library`]), the remove confirmation, the notice
+//! reasons and the pairing request. A
 //! transparent scrim under an overlay closes it on an outside click.
 
 use egui::{Align2, Id, Pos2, Sense, Ui};
@@ -12,7 +13,7 @@ use lambda_model::{
     MAX_STREAM_CHANNELS, OutputPatch, OutputSource, PacketTime, Show, SourceSide, StreamId, Strip,
     StripRef, Width, channel_count,
 };
-use lambda_protocol::PluginRequest;
+use lambda_protocol::{PluginRequest, PresetFilter};
 
 use crate::app::{Armed, Command, Cx, Overlay, PairingAction, PairingRequest, Screen};
 use crate::edits;
@@ -21,6 +22,7 @@ use crate::edits::{
     remove_strip, return_effects,
 };
 use crate::screens::editor::{PALETTE, kind_text};
+use crate::screens::library;
 use crate::screens::mixer;
 use crate::screens::notice::{NoticeText, object_name};
 use crate::screens::patch::{
@@ -105,6 +107,15 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
                 assign_column(ui, cx, show, *column, fill)
             }
             (Overlay::LayerSettings, Some(show)) => layer_settings(ui, cx, show),
+            (Overlay::FxLibrary(slot), Some(show)) => {
+                kept(library::fx_library(ui, cx, show, *slot))
+            }
+            (Overlay::AddFromLibrary(slot), Some(show)) => {
+                kept(library::add_from_library(ui, cx, show, *slot))
+            }
+            (Overlay::StripLibrary(strip), Some(show)) => {
+                kept(library::strip_library(ui, cx, show, *strip))
+            }
         },
     )
     .inner;
@@ -132,6 +143,11 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             cx.transact(edits);
         }
     }
+}
+
+/// The outcome of a popover that says only whether it stays open.
+const fn kept(open: bool) -> Outcome {
+    if open { Outcome::Open } else { Outcome::Close }
 }
 
 /// A transparent full-screen layer under popovers. Returns true when the
@@ -438,9 +454,25 @@ fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Out
         }
     });
     ui.add_space(space::S8);
-    if action(ui, "Cancel  Esc", true, false).clicked() {
-        outcome = Outcome::Close;
-    }
+    ui.horizontal(|ui| {
+        if action(ui, "From library…", cx.online, false)
+            .on_hover_text("Add an FX with the settings of a preset")
+            .clicked()
+        {
+            library::open(
+                cx.view,
+                Overlay::AddFromLibrary(slot),
+                ui.min_rect().left_top(),
+                PresetFilter::Fx,
+                None,
+                None,
+            );
+            outcome = Outcome::Next(Overlay::AddFromLibrary(slot));
+        }
+        if action(ui, "Cancel  Esc", true, false).clicked() {
+            outcome = Outcome::Close;
+        }
+    });
     outcome
 }
 
@@ -733,7 +765,8 @@ fn layer_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> Outcome {
 }
 
 /// A strip's settings: its name, colour, place and width; for a channel,
-/// Save inserts as template; Name strips; and Remove. A width change and
+/// Save inserts as template; the strip library and Save strip as preset;
+/// Name strips; and Remove. A width change and
 /// Remove ask first; every other change goes at once. The popover stays.
 fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) -> Outcome {
     let Ok(view) = show.strip(strip) else {
@@ -799,6 +832,21 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
     {
         outcome = Outcome::Next(Overlay::SaveTemplate(channel, view.name().to_owned()));
     }
+    ui.add_space(space::S8);
+    ui.horizontal(|ui| {
+        let open = action(ui, "Library…", online, false)
+            .on_hover_text("Recall a strip preset")
+            .clicked();
+        let save = action(ui, "Save strip as preset…", online, false)
+            .on_hover_text("Store this strip's processing in the engine's library")
+            .clicked();
+        if open || save {
+            let name = save.then(|| view.name().to_owned());
+            let pos = ui.min_rect().left_top();
+            library::open(cx.view, Overlay::StripLibrary(strip), pos, PresetFilter::Strip, None, name);
+            outcome = Outcome::Next(Overlay::StripLibrary(strip));
+        }
+    });
     ui.add_space(space::S8);
     ui.horizontal(|ui| {
         if action(ui, "Name strips…", online, false)
