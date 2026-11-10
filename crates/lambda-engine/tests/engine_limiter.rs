@@ -46,10 +46,10 @@ fn show(limited: bool) -> Show {
     vox.sends.push(BusSend::new(main.id, Tap::PostFader));
     vox.sends.push(BusSend::new(aux.id, Tap::PostFader));
     if limited {
-        let mut limiter = FxInstance::new(FxId::generate(), FxKind::Limiter, Width::Mono);
-        limiter.params.0.insert(ParamId(2), CEILING_DB);
-        main.inserts[0] = Some(limiter.id);
-        show.fx.push(limiter);
+        let mut insert = FxInstance::new(FxId::generate(), FxKind::Limiter, Width::Mono);
+        insert.params.0.insert(ParamId(2), CEILING_DB);
+        main.inserts[0] = Some(insert.id);
+        show.fx.push(insert);
     }
     show.patch.inputs.push(InputPatch {
         channel: vox.id,

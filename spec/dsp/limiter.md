@@ -161,9 +161,10 @@ y_c[n]   = flush(g[n] * s_c[n - L])         // frames before reset have s = 0
 ```
 
 The reference sizes every buffer for the 96 kHz look-ahead when it is
-created, so creation does not allocate. It keeps `S` as a running sum: add `q[n]`, subtract
-`q[n - W]`. An integer sum is exact, so it does not drift and gives the same
-value for any split into blocks. `floor` keeps `q[n] / Q <= e[n]`.
+created, so creation does not allocate. It keeps `S` as a running sum: add
+`q[n]`, subtract `q[n - W]`. An integer sum is exact, so it does not drift
+and gives the same value for any split into blocks. `floor` keeps
+`q[n] / Q <= e[n]`.
 
 ### Ceiling guarantee
 
@@ -226,7 +227,7 @@ O = min(I + D, C)
 ```
 
 unity slope with the drive gain up to the input level `C - D`, and flat at
-the ceiling above it. The settled kernel level is within `2e-5` dB of the
+the ceiling above it. The settled kernel level is within 0.001 dB of the
 curve. This is the `lambda_dsp::Transfer` law of the kind. Its input axis
 is the input level before the drive, the level of the `detector_db` meter.
 
@@ -308,7 +309,7 @@ channel.
 | Ceiling, full-scale step | Zero, then a constant of +1.0, then -1.0; drive 0 and 24 dB; ceiling -1 and -12 dBFS; release 10 ms | Every sample `abs(y) <= c` |
 | Ceiling, impulse train | Impulses of 4.0 (+12 dBFS) at spacings 1, 2, L/2, L, L + 1 and 2L frames, signs alternating; same points | Every sample `abs(y) <= c` |
 | Ceiling, sine burst | 1 kHz and 10 kHz sine at 12 dB above the ceiling, on for 20 ms, off for 20 ms, three times; same points | Every sample `abs(y) <= c` |
-| Ceiling, noise | Uniform noise of peak 8 for 0.5 s, then a parameter change each block (drive, ceiling, release) | Every sample `abs(y) <= c[n - L]` |
+| Ceiling, noise | Uniform noise of peak 8 for 0.5 s, with a new drive, ceiling and release every 64 frames | Every sample `abs(y) <= c[n - L]` |
 | Latency | Impulse of 0.5 at frame 0, defaults | Peak at frame L exactly; every other sample exactly 0 |
 | Pass-through | Sine of peak 0.5 and the level steps, defaults | Output bits equal the input delayed by L frames |
 | Static level | Constant at -10, -1 and +6 dBFS; drive 0 and 6 dB; ceiling -1 and -6 dBFS; after W frames | Settled output `min(I + D, C)` within 0.001 dB |
