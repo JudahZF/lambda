@@ -133,6 +133,36 @@ impl Harness {
         }]);
     }
 
+    /// Presses and releases `key` with the modifiers held, in one frame
+    /// each, then runs a frame.
+    pub fn key(&mut self, key: egui::Key) -> Vec<Painted> {
+        let modifiers = self.modifiers;
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        self.frame(vec![event(true)]);
+        self.frame(vec![event(false)]);
+        self.frames(1)
+    }
+
+    /// Types `text` into the focused field, then runs a frame.
+    pub fn type_text(&mut self, text: &str) -> Vec<Painted> {
+        self.frame(vec![Event::Text(text.to_owned())]);
+        self.frames(1)
+    }
+
+    /// Two clicks at `pos`, close enough in time for a double-click, then
+    /// frames.
+    pub fn double_click(&mut self, pos: Pos2) -> Vec<Painted> {
+        self.click(pos);
+        self.click(pos);
+        self.frames(2)
+    }
+
     /// Clicks at `pos`: move, press, release.
     pub fn click(&mut self, pos: Pos2) {
         let modifiers = self.modifiers;

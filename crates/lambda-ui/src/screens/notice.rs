@@ -124,7 +124,7 @@ fn fx_place(show: Option<&Show>, edits: &[Edit], id: FxId) -> Option<(FxKind, In
 
 /// The operator name of a parameter: `Vox fader`, `Threshold of
 /// Compressor on Vox insert 1`.
-fn param_name(show: Option<&Show>, target: ParamRef) -> String {
+pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
     let name = |object: ObjectRef| object_name(show, &[], object);
     match target {
         ParamRef::Channel(id, param) => {
@@ -405,7 +405,7 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
 }
 
 /// `text` with its first letter in upper case, as a sentence starts.
-fn capitalized(text: String) -> String {
+pub fn capitalized(text: String) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),

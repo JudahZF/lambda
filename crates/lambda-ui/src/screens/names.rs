@@ -112,9 +112,9 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     cue_tile(ui, show, rect);
 }
 
-/// The layer cell under the rail: "Layer" over the shown layer's letter,
-/// with a step to the previous layer at the left and the next at the
-/// right.
+/// The layer cell under the rail: "Layer" over the shown layer's letter
+/// (the page of a spill), with a step to the previous layer at the left
+/// and the next at the right.
 fn layer_cell(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
     let painter = ui.painter();
     painter.rect_filled(rect, radius::TILE, Token::Surface.color());
@@ -124,9 +124,7 @@ fn layer_cell(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
         Token::Hairline.hairline(),
         egui::StrokeKind::Inside,
     );
-    let count = mixer::layers(show).len();
-    let shown = mixer::current_index(show, cx.view);
-    let label = mixer::letter(shown);
+    let (shown, count, label) = mixer::layer_position(show, cx.view);
     paint_text(
         ui,
         Pos2::new(rect.center().x, rect.top() + space::S6 + 8.0),
@@ -153,10 +151,7 @@ fn layer_cell(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
             Vec2::new(rect.width() / 2.0, rect.height()),
         )
     };
-    for (left, arrow, enabled, to) in [
-        (true, "‹", shown > 0, shown.saturating_sub(1)),
-        (false, "›", shown + 1 < count, shown + 1),
-    ] {
+    for (left, arrow, enabled) in [(true, "‹", shown > 0), (false, "›", shown + 1 < count)] {
         let area = half(left);
         let sense = if enabled {
             Sense::click()
@@ -185,7 +180,7 @@ fn layer_cell(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
         );
         let hint = if left { "Previous layer" } else { "Next layer" };
         if response.on_hover_text(hint).clicked() {
-            cx.view.layer = to;
+            mixer::step_layer(show, cx.view, !left);
         }
     }
 }

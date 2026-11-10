@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    BusId, ChannelId, DirectTap, Edit, FxId, FxKind, GroupRef, InsertSlot, IoChannel, MidiPattern,
-    ModelError, OutputSource, ParamRef, ParamSet, ParamValue, PresetFx, PresetId, SceneId,
-    SendParam, Show, ShowId, SourceSide, StreamId, StripRef, TemplateId,
+    BusId, ChannelId, DcaId, DirectTap, Edit, FxId, FxKind, GroupRef, InsertSlot, IoChannel,
+    MidiPattern, ModelError, OutputSource, ParamRef, ParamSet, ParamValue, PresetFx, PresetId,
+    SceneId, SendParam, Show, ShowId, SoftKeyId, SourceSide, StreamId, StripRef, TemplateId,
 };
 use lambda_protocol::{
     ClientToken, EngineKind, PluginRequest, PresetRequest, Request, RequestId, ShowRequest,
@@ -33,9 +33,10 @@ use crate::screens::notice::{model_error_text, object_name};
 use crate::screens::plugin::PluginView;
 use crate::screens::scenes::ScenesView;
 use crate::screens::setup::SetupView;
+use crate::screens::softkeys::SoftKeysView;
 use crate::screens::strip::{adding_send, rail_colour};
 use crate::session::Session;
-use crate::theme::widgets::{galley, paint_text, pill, tabs, text, toggle};
+use crate::theme::widgets::{cancel_typing, galley, paint_text, pill, tabs, text, toggle};
 use crate::theme::{
     self, BANNER, CONTROL, DOT, HAIRLINE, NAME_BAR, Role, TOP_BAR, Token, radius, space,
 };
@@ -159,6 +160,8 @@ pub enum Overlay {
     AddFromLibrary(InsertSlot),
     /// The strip presets of a strip: recall, save and change them.
     StripLibrary(StripRef),
+    /// The soft key editor: the keys, and the form for one key.
+    SoftKeys,
 }
 
 /// A change that cannot be undone, after the first click on its action and
@@ -200,6 +203,8 @@ pub enum Armed {
     RecallStrip(StripRef),
     /// Remove a DCA or mute group; its members stay.
     RemoveGroup(GroupRef),
+    /// Remove a soft key.
+    RemoveSoftKey(SoftKeyId),
 }
 
 /// UI state that is not engine state.
@@ -261,6 +266,21 @@ pub struct View {
     pub verb: Option<Verb>,
     /// What Copy copied, for Paste.
     pub clipboard: Option<Clipboard>,
+    /// The DCA whose members the mixer shows in place of the shown layer.
+    /// While it is on, [`View::layer`] is the page of the spill.
+    pub spill: Option<Spill>,
+    /// The state of the soft key editor.
+    pub soft_keys: SoftKeysView,
+}
+
+/// A DCA spill: the mixer shows the DCA's members, page by page, in place
+/// of the shown layer. UI state, not show state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spill {
+    /// The DCA.
+    pub dca: DcaId,
+    /// The layer that shows again when the spill ends.
+    pub layer: usize,
 }
 
 /// A verb of the top bar, as the Copy, Paste and Reset keys of a console.
@@ -570,6 +590,8 @@ impl Default for View {
             send_draft: None,
             verb: None,
             clipboard: None,
+            spill: None,
+            soft_keys: SoftKeysView::default(),
         }
     }
 }
@@ -595,6 +617,34 @@ impl View {
             self.mix = Some(strip);
             self.screen = Screen::Mixer;
         }
+    }
+
+    /// Spills `dca` onto the mixer's columns and shows the mixer; or ends
+    /// the spill when it is the DCA that spills. Layer edit mode ends, as
+    /// a spill is not a layer.
+    pub fn toggle_spill(&mut self, dca: DcaId) {
+        match self.spill {
+            Some(spill) if spill.dca == dca => {
+                self.end_spill();
+            }
+            spill => {
+                let layer = spill.map_or(self.layer, |spill| spill.layer);
+                self.spill = Some(Spill { dca, layer });
+                self.layer = 0;
+                self.layer_edit = false;
+                self.screen = Screen::Mixer;
+            }
+        }
+    }
+
+    /// Ends the spill and shows the layer that showed before it. Returns
+    /// false when no spill was on.
+    pub fn end_spill(&mut self) -> bool {
+        let Some(spill) = self.spill.take() else {
+            return false;
+        };
+        self.layer = spill.layer;
+        true
     }
 
     /// Makes `group` the active group mix and shows the mixer; or ends it
@@ -799,6 +849,8 @@ impl LambdaApp {
         self.view.send_draft = None;
         self.view.verb = None;
         self.view.clipboard = None;
+        self.view.end_spill();
+        self.view.soft_keys = SoftKeysView::default();
         self.view.scenes = ScenesView::default();
         // A new session counts its request IDs from 1 again.
         self.view.library = LibraryView::default();
@@ -866,15 +918,17 @@ impl LambdaApp {
         let midi = self.session.take_midi();
         let engine_notices = self.report_notices(link, now);
         // While the pairing modal shows, Esc is for it alone. Else it
-        // closes the overlay, cancels a rename in place, disarms a change,
-        // disarms the verb, ends the mix, or dismisses the notice: the
-        // first that applies.
+        // cancels a typed value, closes the overlay, cancels a rename in
+        // place, disarms a change, disarms the verb, ends the spill, ends
+        // the mix, or dismisses the notice: the first that applies.
         if host.pairing.is_none()
             && ui.input(|input| input.key_pressed(egui::Key::Escape))
+            && !cancel_typing(ui.ctx())
             && self.view.overlay.take().is_none()
             && self.view.title_edit.take().is_none()
             && self.view.armed.take().is_none()
             && self.view.verb.take().is_none()
+            && !self.view.end_spill()
             && self.view.mix.take().is_none()
             && self.view.group_mix.take().is_none()
         {
@@ -891,6 +945,9 @@ impl LambdaApp {
             midi,
         };
         settle_mix(&mut cx, pointer_down);
+        if host.pairing.is_none() {
+            keyboard(ui, &mut cx);
+        }
         bars(ui, &mut cx, link, &screens);
         let fault_panel = |id: egui::Id| {
             egui::Panel::top(id)
@@ -1073,6 +1130,13 @@ fn settle_mix(cx: &mut Cx<'_>, pointer_down: bool) {
     {
         cx.view.group_mix = None;
     }
+    if cx
+        .view
+        .spill
+        .is_some_and(|spill| show.dca(spill.dca).is_err())
+    {
+        cx.view.end_spill();
+    }
     let Some(draft) = cx.view.send_draft else {
         return;
     };
@@ -1102,7 +1166,81 @@ fn settle_mix(cx: &mut Cx<'_>, pointer_down: bool) {
     }
 }
 
-/// The top bar and the name bar, around every screen.
+/// The keys that press soft keys 1 to 12; with Shift, 13 to 24.
+const F_KEYS: [egui::Key; 12] = [
+    egui::Key::F1,
+    egui::Key::F2,
+    egui::Key::F3,
+    egui::Key::F4,
+    egui::Key::F5,
+    egui::Key::F6,
+    egui::Key::F7,
+    egui::Key::F8,
+    egui::Key::F9,
+    egui::Key::F10,
+    egui::Key::F11,
+    egui::Key::F12,
+];
+
+/// The keys of the keyboard map (`docs/ui-design.md`, Keyboard). None acts
+/// while a text field has focus or an overlay is open. Each does what the
+/// pointer does on the same control, through the same code.
+fn keyboard(ui: &Ui, cx: &mut Cx<'_>) {
+    use egui::Key;
+    if cx.view.overlay.is_some() || ui.ctx().text_edit_focused() {
+        return;
+    }
+    let Some(show) = cx.mirror.show() else {
+        return;
+    };
+    let (pressed, modifiers) = ui.input(|input| {
+        let pressed: Vec<Key> = input
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::Key {
+                    key, pressed: true, ..
+                } => Some(*key),
+                _ => None,
+            })
+            .collect();
+        (pressed, input.modifiers)
+    });
+    // Ctrl, Cmd and Alt with a key belong to the system and the browser.
+    if modifiers.command || modifiers.ctrl || modifiers.alt {
+        return;
+    }
+    let shift = modifiers.shift;
+    for key in pressed {
+        if let Some(index) = F_KEYS.iter().position(|f| *f == key) {
+            let index = if shift { index + F_KEYS.len() } else { index };
+            if let Some(soft_key) = show.soft_keys.get(index) {
+                screens::softkeys::press(cx, show, soft_key);
+            }
+            continue;
+        }
+        match key {
+            Key::PageUp => screens::mixer::step_layer(show, cx.view, false),
+            Key::PageDown => screens::mixer::step_layer(show, cx.view, true),
+            Key::ArrowLeft => screens::mixer::select_next(show, cx.view, false),
+            Key::ArrowRight => screens::mixer::select_next(show, cx.view, true),
+            _ => {}
+        }
+        let Some(strip) = cx.view.selected else {
+            continue;
+        };
+        let step = if shift { 0.1 } else { 0.5 };
+        match key {
+            Key::ArrowUp => screens::strip::nudge(cx, show, strip, step),
+            Key::ArrowDown => screens::strip::nudge(cx, show, strip, -step),
+            Key::M => screens::strip::press_mute(cx, show, strip),
+            _ => {}
+        }
+    }
+}
+
+/// The top bar, the name bar and the soft key bar over it, around every
+/// screen. The soft key bar shows while the show has a soft key.
 fn bars(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
     let panel = |panel: egui::Panel, size| {
         panel
@@ -1114,6 +1252,14 @@ fn bars(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
     panel(egui::Panel::top("head"), TOP_BAR).show_inside(ui, |ui| top_bar(ui, cx, link, screens));
     panel(egui::Panel::bottom("names"), NAME_BAR)
         .show_inside(ui, |ui| screens::names::show(ui, cx));
+    if cx
+        .mirror
+        .show()
+        .is_some_and(|show| !show.soft_keys.is_empty())
+    {
+        panel(egui::Panel::bottom("soft-keys"), screens::softkeys::BAR)
+            .show_inside(ui, |ui| screens::softkeys::bar(ui, cx));
+    }
 }
 
 /// The top bar: the wordmark, the show and the screen tabs at the left;
@@ -1163,6 +1309,14 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
     }
     left.add_space(space::S12);
     verbs(&mut left, cx);
+    if cx
+        .mirror
+        .show()
+        .is_some_and(|show| show.soft_keys.is_empty())
+    {
+        left.add_space(space::S12);
+        screens::softkeys::entry(&mut left, cx);
+    }
     mix_states(&mut left, cx);
     let right_rect = Rect::from_min_max(
         Pos2::new(left.min_rect().right() + space::S24, inner.top()),
@@ -1209,7 +1363,7 @@ fn mix_states(left: &mut Ui, cx: &mut Cx<'_>) {
                 format!("The bus faders set the sends of {name}. Esc ends the mix.")
             }
         };
-        if mix_state(left, name, &hint, colour) {
+        if mix_state(left, &format!("Mix · {name}"), &hint, colour, "End mix") {
             cx.view.mix = None;
         }
     }
@@ -1225,19 +1379,37 @@ fn mix_states(left: &mut Ui, cx: &mut Cx<'_>) {
         let hint = format!(
             "A click on a strip's Member switch adds it to {name} or removes it. Esc ends the mix."
         );
-        if mix_state(left, name, &hint, colour) {
+        if mix_state(left, &format!("Mix · {name}"), &hint, colour, "End mix") {
             cx.view.group_mix = None;
+        }
+    }
+    let spill = cx.view.spill.and_then(|spill| {
+        let show = cx.mirror.show()?;
+        let name = show.dca(spill.dca).ok()?.name.as_str();
+        Some((
+            name,
+            screens::mixer::group_colour(show, GroupRef::Dca(spill.dca)),
+        ))
+    });
+    if let Some((name, colour)) = spill {
+        left.add_space(space::S12);
+        let hint = format!(
+            "The columns show the members of {name}. Page Up and Page Down step its pages. \
+             Esc ends the spill."
+        );
+        if mix_state(left, &format!("Spill · {name}"), &hint, colour, "End spill") {
+            cx.view.end_spill();
         }
     }
 }
 
-/// The active mix in the top bar: a box in the mix strip's colour that
-/// names it, then End mix. Every fader of the mixer then means something
-/// else, so it must not be missed. Returns true when the operator ends it.
-fn mix_state(ui: &mut Ui, name: &str, hint: &str, colour: Color32) -> bool {
-    let label = format!("Mix · {name}");
+/// The active mix or the spill in the top bar: a box in the colour of its
+/// strip or group with `label`, then `end`. The mixer's faders or columns
+/// then mean something else, so it must not be missed. Returns true when
+/// the operator ends it.
+fn mix_state(ui: &mut Ui, label: &str, hint: &str, colour: Color32, end: &str) -> bool {
     let pad = space::S10;
-    let text_galley = galley(ui, &label, Role::Strong, Token::Text, 220.0);
+    let text_galley = galley(ui, label, Role::Strong, Token::Text, 220.0);
     let size = Vec2::new(pad * 2.0 + DOT + space::S6 + text_galley.size().x, CONTROL);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
@@ -1258,15 +1430,15 @@ fn mix_state(ui: &mut Ui, name: &str, hint: &str, colour: Color32) -> bool {
         ui,
         Pos2::new(rect.left() + pad + DOT + space::S6, rect.center().y),
         Align2::LEFT_CENTER,
-        &label,
+        label,
         Role::Strong,
         Token::Text,
         f32::INFINITY,
     );
     response
         .on_hover_text(hint)
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
-    toggle(ui, "End mix", true, false, Token::Text, None)
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+    toggle(ui, end, true, false, Token::Text, None)
         .on_hover_text("Esc also ends it")
         .clicked()
 }
