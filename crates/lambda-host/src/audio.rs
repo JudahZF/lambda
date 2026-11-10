@@ -729,12 +729,20 @@ mod tests {
     /// device or channel is silent, a surplus channel is not used.
     #[test]
     fn the_channel_layout_keeps_stored_counts() {
-        let layout = [stored("clock", 2, 2), stored("mic", 1, 0), stored("loop", 2, 2)];
+        let layout = [
+            stored("clock", 2, 2),
+            stored("mic", 1, 0),
+            stored("loop", 2, 2),
+        ];
         let map = |stream: &[AggregateMember]| {
             let map = channel_map(&layout, stream);
             (map.inputs.to_vec(), map.outputs.to_vec())
         };
-        let all = [member("clock", 2, 2), member("mic", 1, 0), member("loop", 2, 2)];
+        let all = [
+            member("clock", 2, 2),
+            member("mic", 1, 0),
+            member("loop", 2, 2),
+        ];
         assert_eq!(
             map(&all),
             (
@@ -753,14 +761,22 @@ mod tests {
         );
         // The loopback now has 1 channel each way, then 4 each way.
         assert_eq!(
-            map(&[member("clock", 2, 2), member("mic", 1, 0), member("loop", 1, 1)]),
+            map(&[
+                member("clock", 2, 2),
+                member("mic", 1, 0),
+                member("loop", 1, 1)
+            ]),
             (
                 vec![Some(0), Some(1), Some(2), Some(3), None],
                 vec![Some(0), Some(1), Some(2), None]
             )
         );
         assert_eq!(
-            map(&[member("clock", 2, 2), member("loop", 4, 4), member("mic", 1, 0)]),
+            map(&[
+                member("clock", 2, 2),
+                member("loop", 4, 4),
+                member("mic", 1, 0)
+            ]),
             (
                 vec![Some(0), Some(1), Some(6), Some(2), Some(3)],
                 vec![Some(0), Some(1), Some(2), Some(3)]

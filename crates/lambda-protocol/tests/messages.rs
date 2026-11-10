@@ -26,8 +26,8 @@ use lambda_model::{
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
     Capabilities, Chunk, ClientHello, ClientMessage, ClientToken, ClockIdentity, ClockReport,
-    Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, ExtraDevice, Failure,
-    FoundStream, FxReduction, FxSupport, HostChange, HostEffect, HostFault, HostReport,
+    Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, ExtraDevice,
+    Failure, FoundStream, FxReduction, FxSupport, HostChange, HostEffect, HostFault, HostReport,
     HostRequest, HostSettings, InputReport, Limit, MeterFrame, NotReady, PROTOCOL_VERSION,
     PeerRequest, PeerStatus, PluginParam, PluginRequest, ProtectSide, ProtocolVersion, PtpState,
     RackFault, RackReport, RackState, Reason, RedundancyReport, RedundancyState, RefClock, Refusal,

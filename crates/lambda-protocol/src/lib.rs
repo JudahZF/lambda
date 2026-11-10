@@ -34,8 +34,8 @@ pub use hello::{
     RefusalReason, RunId,
 };
 pub use host::{
-    ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, NotReady, ProtectSide,
-    RedundancyReport, RedundancyState,
+    ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, NotReady,
+    ProtectSide, RedundancyReport, RedundancyState,
 };
 pub use message::{ClientMessage, EngineMessage};
 pub use plugin::{PluginParam, PluginRequest, RackFault, RackReport, RackState};

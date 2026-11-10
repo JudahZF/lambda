@@ -447,9 +447,17 @@ mod tests {
         let list = extra_devices(&[], &uids(&["loopback", "mic"]), &clock, &listed).unwrap();
         assert_eq!(
             list.iter()
-                .map(|device| (device.uid.as_str(), device.name.as_str(), device.inputs, device.outputs))
+                .map(|device| (
+                    device.uid.as_str(),
+                    device.name.as_str(),
+                    device.inputs,
+                    device.outputs
+                ))
                 .collect::<Vec<_>>(),
-            [("loopback", "loopback name", 64, 64), ("mic", "mic name", 1, 0)]
+            [
+                ("loopback", "loopback name", 64, 64),
+                ("mic", "mic name", 1, 0)
+            ]
         );
 
         // A stored entry keeps its counts and stays while its device is
@@ -476,7 +484,10 @@ mod tests {
             (
                 &["mic"],
                 &ClockSource::Local("jack".into()),
-                &[device("jack", DeviceId::Jack, 2, 2), device("mic", DeviceId::CoreAudio(2), 1, 0)],
+                &[
+                    device("jack", DeviceId::Jack, 2, 2),
+                    device("mic", DeviceId::CoreAudio(2), 1, 0),
+                ],
                 "JACK",
             ),
             (
