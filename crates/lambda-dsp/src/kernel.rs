@@ -126,7 +126,7 @@ impl KernelConfig {
 ///
 /// # Real-time rules
 ///
-/// `new` may allocate. `set_param`, `process`, `reset`,
+/// `new` may allocate. `set_param`, `process`, `process_keyed`, `reset`,
 /// `gain_reduction_db` and `meters` run on a DSP worker: they must not allocate, free,
 /// lock, do I/O or block, and must not panic on valid input. Keep all state
 /// free of subnormal numbers (see [`crate::flush_subnormal`]).
@@ -159,6 +159,25 @@ pub trait Kernel: Send + fmt::Debug {
     /// `channels` holds `width.channels()` planar slices of equal length, in
     /// `1..=max_frames` frames.
     fn process(&mut self, channels: &mut [&mut [f32]]);
+
+    /// Processes one block in place with a side-chain key, and writes the
+    /// key after the key filter to `listen` (`spec/dsp/dynamics.md`,
+    /// "External key").
+    ///
+    /// `key` holds 1 or 2 read-only key channels with the frames of
+    /// `channels`, or is `None`: the kernel then keys from its own input,
+    /// bit-identical to [`Kernel::process`]. `listen`, if given, holds 2
+    /// channels with those frames; the kernel writes one per key channel.
+    /// A kind that takes no key ([`crate::FxKind::takes_key`]) keeps this
+    /// default: it ignores the key and writes no listen.
+    fn process_keyed(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        _key: Option<&[&[f32]]>,
+        _listen: Option<&mut [&mut [f32]]>,
+    ) {
+        self.process(channels);
+    }
 
     /// Clears all signal state (filter histories, envelopes, delay lines).
     /// Parameter values stay, and smoothers jump to their targets.

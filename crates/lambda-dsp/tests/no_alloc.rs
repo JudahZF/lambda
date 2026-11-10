@@ -76,6 +76,9 @@ fn every_fx_control_process_and_reset_is_allocation_free() {
                 let mut fx = Fx::new(kind, &config).unwrap();
                 let mut left = [0.0; MAX_BLOCK_FRAMES];
                 let mut right = [0.0; MAX_BLOCK_FRAMES];
+                let key = [0.5; MAX_BLOCK_FRAMES];
+                let mut listen_left = [0.0; MAX_BLOCK_FRAMES];
+                let mut listen_right = [0.0; MAX_BLOCK_FRAMES];
                 let mut meters = [0.0; MAX_METERS];
                 check_parameters(kind.params(), |id, value, frames| {
                     fx.set_param(id, value);
@@ -84,6 +87,15 @@ fn every_fx_control_process_and_reset_is_allocation_free() {
                     let mut channels = [&mut left[..frames], &mut right[..frames]];
                     fx.process(&mut channels[..width.channels()]);
                     black_box(fx.gain_reduction_db());
+                    // The keyed call with a listen output, for the kinds that
+                    // take a key and for the default of the others.
+                    let mut channels = [&mut left[..frames], &mut right[..frames]];
+                    let mut sides = [&mut listen_left[..frames], &mut listen_right[..frames]];
+                    fx.process_keyed(
+                        &mut channels[..width.channels()],
+                        Some(&[&key[..frames]]),
+                        Some(&mut sides),
+                    );
                     fx.meters(&mut meters);
                     black_box(&meters);
                     black_box(&channels);

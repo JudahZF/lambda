@@ -273,6 +273,21 @@ impl FxKind {
         )
     }
 
+    /// True if the kind's detector can read a side-chain key
+    /// ([`crate::Kernel::process_keyed`]): the compressors, the gate and
+    /// the expanders. Not the de-esser, the multiband kinds, the limiter or
+    /// the transient shaper.
+    pub const fn takes_key(self) -> bool {
+        matches!(
+            self,
+            Self::Compressor
+                | Self::Gate
+                | Self::Expander
+                | Self::CharacterCompressor
+                | Self::DualExpander
+        )
+    }
+
     /// True if the kind is in the Qubit FX baseline: the kinds up to
     /// [`FxKind::ToneSaturation`]. Qubit does not run reverb, delay,
     /// plug-ins or the kinds from code 13 on; the Qubit role decides when
