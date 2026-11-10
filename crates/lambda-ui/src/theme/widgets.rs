@@ -852,7 +852,10 @@ fn paint_track(ui: &Ui, rect: Rect, position: f32, enabled: bool) -> Rect {
 /// left, the reading at the right, the track under them. Drag moves the
 /// value (Shift: finely); a click alone does not. Ctrl-click (Cmd-click on
 /// macOS) sets `reset`. Returns the new value while the operator moves it.
-/// A disabled slider is faint and does not react.
+/// A disabled slider is faint and does not react. The reading is the
+/// scale's label, which a double-click lets the operator type, or `reading`
+/// when given (a plug-in's own text), which is not typed.
+#[allow(clippy::too_many_arguments, reason = "one control's facts")]
 pub fn slider(
     ui: &mut Ui,
     id: Id,
@@ -861,6 +864,7 @@ pub fn slider(
     scale: Scale,
     reset: f32,
     enabled: bool,
+    reading: Option<&str>,
 ) -> Option<f32> {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE * 2.0), Sense::hover());
@@ -887,12 +891,34 @@ pub fn slider(
         Token::Dim,
         width / 2.0,
     );
-    let reading = Rect::from_min_max(
+    let reading_rect = Rect::from_min_max(
         Pos2::new(label_row.center().x, label_row.top()),
         label_row.max,
     );
     let token = if enabled { Token::Text } else { Token::Dim };
-    let typed = typed_reading(ui, id.with("typed"), reading, enabled, &scale, shown, token);
+    let typed = match reading {
+        Some(reading) => {
+            paint_text(
+                ui,
+                reading_rect.right_center(),
+                Align2::RIGHT_CENTER,
+                reading,
+                Role::Mono,
+                token,
+                reading_rect.width(),
+            );
+            None
+        }
+        None => typed_reading(
+            ui,
+            id.with("typed"),
+            reading_rect,
+            enabled,
+            &scale,
+            shown,
+            token,
+        ),
+    };
     let track = paint_track(ui, track_rect, position, enabled);
     focus_outline(ui, &response, track_rect);
     response.widget_info(|| WidgetInfo::slider(enabled, f64::from(shown), name));

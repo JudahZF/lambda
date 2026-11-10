@@ -2,30 +2,49 @@
 //! parameter page, and the page itself.
 //!
 //! The engine owns a plug-in's parameter list, so the UI asks for it
-//! (`PluginRequest::Params`) and keeps the answer per instance. The browser
-//! asks for the catalogue each time it opens (`PluginRequest::Catalog`).
-//! There are no plug-in editor GUIs: the page has one slider per
-//! parameter, with normalized values (0 to 1).
+//! (`PluginRequest::Params`) and keeps the answer per instance. It asks
+//! again when the engine's list starts to come from the running plug-in
+//! (`PluginLive::params`), which gives the hidden and list flags. The
+//! browser asks for the catalogue each time it opens
+//! (`PluginRequest::Catalog`).
+//!
+//! The generic page has one row per visible parameter: the name, and the
+//! plug-in's own display text with the unit ([`Mirror::plugin`]), else the
+//! normalized value. A 1-step parameter is a toggle, a stepped one a slider
+//! that snaps, and a read-only one a value and a bar. The plug-in's own
+//! bypass parameter is not a row: the page's Bypass is the one bypass, and
+//! a note says when the plug-in's own bypass is on.
+//!
+//! When the engine shows editors (`Capabilities::plugin_editors`) and the
+//! plug-in has one, "Open editor" opens the plug-in's own window on the
+//! engine's screen; while it is open, "Show editor" brings it to the front
+//! and "Close editor" closes it. Values changed in the window come back as
+//! show values.
 //!
 //! The show keeps a plug-in's state only when a client asks: "Store state
 //! in show" sends `PluginRequest::State`, and the engine commits the saved
 //! state as `Edit::SetPluginState` when it changed. The latency reserve is a
 //! number field; a new reserve recompiles the show, so it needs a second
-//! click.
+//! click. Beside it, the latency that the rack's plug-ins report and the
+//! latency that the rack declares.
+//!
+//! [`Mirror::plugin`]: crate::mirror::Mirror::plugin
 
 use std::collections::HashMap;
 
-use egui::{Id, Ui};
+use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{
-    Edit, FxId, FxInstance, MAX_LATENCY_RESERVE, ParamRef, ParamValue, PluginFx, PluginPlatform,
-    PluginRef,
+    Edit, FxId, FxInstance, FxKind, MAX_LATENCY_RESERVE, ParamRef, ParamValue, PluginFx,
+    PluginPlatform, PluginRef, Show,
 };
-use lambda_protocol::{PluginParam, PluginRequest, RequestId, Response};
+use lambda_protocol::{EditorState, PluginParam, PluginRequest, RequestId, Response};
 
 use crate::app::{Armed, Command, Cx};
 use crate::scale::{Curve, Format, Scale};
-use crate::theme::widgets::{action, note, number, slider, text, two_step};
-use crate::theme::{Role, Token, space};
+use crate::theme::widgets::{
+    ButtonKind, action, button, note, number, paint_text, slider, text, toggle_at, two_step,
+};
+use crate::theme::{LINE, ROW, Role, Token, radius, space};
 
 /// The scale of a normalized plug-in value.
 const NORMALIZED: Scale = Scale {
@@ -47,6 +66,11 @@ pub struct PluginView {
     /// The latency reserve draft of a plug-in instance in frames, while it
     /// differs from the show.
     pub reserve: Option<(FxId, u32)>,
+    /// Whether the engine's parameter list of each instance came from the
+    /// running plug-in, as the page last saw it.
+    pub live_params: HashMap<FxId, bool>,
+    /// The instance whose editor the engine refused to open last.
+    pub refused: Option<FxId>,
     /// Requests that are asked for and not answered yet. `None` until the
     /// request has an ID.
     asked: Vec<(PluginRequest, Option<RequestId>)>,
@@ -97,9 +121,21 @@ impl PluginView {
             (PluginRequest::Params(fx), Some(_)) => {
                 self.params.insert(fx, None);
             }
+            (PluginRequest::OpenEditor(fx), Some(Response::Failed(_))) => {
+                self.refused = Some(fx);
+            }
+            (PluginRequest::OpenEditor(fx), Some(_)) if self.refused == Some(fx) => {
+                self.refused = None;
+            }
             // A lost answer is asked for again; a state answer comes as a
-            // delta too.
-            (_, None) | (PluginRequest::State(_), Some(_)) => {}
+            // delta too; an editor's state comes in the detail meters.
+            (_, None)
+            | (
+                PluginRequest::State(_)
+                | PluginRequest::OpenEditor(_)
+                | PluginRequest::CloseEditor(_),
+                Some(_),
+            ) => {}
         }
     }
 }
@@ -161,15 +197,141 @@ pub fn plugin_detail(plugin: &PluginRef) -> String {
     )
 }
 
+/// Opens (or brings to the front) the window of plug-in instance `fx`,
+/// when the engine shows editors and runs the plug-in. A double-click on
+/// an insert tile does it.
+pub fn open_editor(cx: &mut Cx<'_>, fx: &FxInstance) {
+    let shows = (cx.mirror.capabilities()).is_some_and(|caps| caps.plugin_editors);
+    if shows && cx.online && fx.kind == FxKind::Plugin && cx.mirror.runs_fx(fx.kind) {
+        (cx.view.plugins).ask(PluginRequest::OpenEditor(fx.id), &mut cx.commands);
+    }
+}
+
+/// The plug-in's own window: "Open editor", or "Show editor" and "Close
+/// editor" while it is open. Nothing when the engine does not show editors
+/// or the plug-in has none.
+fn editor(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId) {
+    let mirror = cx.mirror;
+    let shows = mirror
+        .capabilities()
+        .is_some_and(|caps| caps.plugin_editors);
+    let Some(state) = mirror.plugin(fx).map(|live| &live.editor).filter(|_| shows) else {
+        return;
+    };
+    let (label, ready) = match state {
+        EditorState::None => return,
+        EditorState::Opening => ("Opening editor…", false),
+        EditorState::Open => ("Show editor", true),
+        EditorState::Closed | EditorState::Failed(_) => ("Open editor", true),
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        if button(ui, label, ButtonKind::Primary, ready && cx.online)
+            .on_hover_text("The plug-in's own window")
+            .clicked()
+        {
+            (cx.view.plugins).ask(PluginRequest::OpenEditor(fx), &mut cx.commands);
+        }
+        if *state == EditorState::Open
+            && button(ui, "Close editor", ButtonKind::Outline, cx.online).clicked()
+        {
+            (cx.view.plugins).ask(PluginRequest::CloseEditor(fx), &mut cx.commands);
+        }
+    });
+    if let EditorState::Failed(reason) = state {
+        note(ui, reason, Token::Warn);
+    } else if cx.view.plugins.refused == Some(fx) {
+        note(ui, "The engine did not open the window.", Token::Warn);
+    }
+    if !cx.local {
+        text(
+            ui,
+            "The window opens on the engine's screen.",
+            Role::Body,
+            Token::Dim,
+        );
+    }
+    ui.add_space(space::S8);
+}
+
+/// The latency that the rack of `fx` reports now and the latency that it
+/// declares (one block and its reserves), in frames and ms. In the warning
+/// colour when the report is above the reserves: the rack plays its
+/// fallback.
+fn latency(ui: &mut Ui, cx: &Cx<'_>, show: &Show, fx: FxId) {
+    let Some((report, _)) = cx.mirror.host() else {
+        return;
+    };
+    let (Some(rack), Some(caps)) = (
+        report.racks.iter().find(|rack| rack.fx.contains(&fx)),
+        cx.mirror.capabilities(),
+    ) else {
+        return;
+    };
+    let reserve: u32 = (rack.fx.iter())
+        .filter_map(|id| {
+            show.fx(*id)
+                .ok()?
+                .plugin
+                .as_deref()
+                .map(|data| data.reserve)
+        })
+        .sum();
+    let declared = u32::from(caps.block_frames) + reserve;
+    let ms = |frames: u32| f64::from(frames) * 1000.0 / f64::from(show.rate.hz());
+    let who = if rack.fx.len() == 1 {
+        "Reports"
+    } else {
+        "Rack's plug-ins report"
+    };
+    let line = format!(
+        "{who} {} frames ({:.2} ms) · rack declares {declared} frames ({:.2} ms)",
+        rack.latency,
+        ms(rack.latency),
+        ms(declared),
+    );
+    let token = if rack.latency > reserve {
+        Token::Warn
+    } else {
+        Token::Dim
+    };
+    text(ui, line, Role::Body, token);
+    if rack.latency > reserve {
+        note(
+            ui,
+            "The report is above the reserve: the rack plays its fallback. Raise the reserve.",
+            Token::Warn,
+        );
+    }
+    ui.add_space(space::S8);
+}
+
+/// A plug-in's display text with its unit: `3.5 dB`. The text alone when
+/// it has the unit already, or there is none.
+fn with_unit(text: &str, unit: &str) -> String {
+    if unit.is_empty() || text.ends_with(unit) {
+        text.to_owned()
+    } else {
+        format!("{text} {unit}")
+    }
+}
+
 /// The generic parameter page of a plug-in instance: the plug-in, its
-/// latency reserve, Store state in show, and one slider per parameter that
-/// the engine lists. A stepped parameter snaps to its steps. Read-only
-/// parameters and a placeholder (not `editable`) do not change.
+/// editor, its latency reserve and latency, Store state in show, and one
+/// row per visible parameter. A placeholder (not `editable`) does not
+/// change.
 pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, editable: bool) {
+    let mirror = cx.mirror;
     text(ui, data.plugin.name.clone(), Role::Body, Token::Text);
     text(ui, plugin_detail(&data.plugin), Role::Body, Token::Dim);
     ui.add_space(space::S8);
+    if editable {
+        editor(ui, cx, fx.id);
+    }
     reserve(ui, cx, fx.id, data.reserve, editable);
+    if let Some(show) = mirror.show() {
+        latency(ui, cx, show, fx.id);
+    }
     let request = PluginRequest::State(fx.id);
     let storing = cx.view.plugins.asking(request);
     let label = if storing {
@@ -187,6 +349,11 @@ pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, edit
         cx.view.plugins.ask(request, &mut cx.commands);
     }
     ui.add_space(space::S8);
+    let live = mirror.plugin(fx.id);
+    let from_plugin = live.is_some_and(|live| live.params);
+    if cx.view.plugins.live_params.insert(fx.id, from_plugin) != Some(from_plugin) && from_plugin {
+        cx.view.plugins.params.remove(&fx.id);
+    }
     let params = match cx.view.plugins.params.get(&fx.id) {
         None => {
             cx.view
@@ -205,24 +372,67 @@ pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, edit
         }
         Some(Some(params)) => params.clone(),
     };
-    ui.spacing_mut().item_spacing.y = space::S4;
-    for param in &params {
-        let value = data
-            .values
+    rows(ui, cx, fx.id, data, &params, editable);
+}
+
+/// The rows of the visible parameters of plug-in `fx`, with the note of
+/// its own bypass.
+fn rows(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    fx: FxId,
+    data: &PluginFx,
+    params: &[PluginParam],
+    editable: bool,
+) {
+    let live = cx.mirror.plugin(fx);
+    let value = |param: &PluginParam| {
+        data.values
             .0
             .get(&param.id)
             .copied()
-            .unwrap_or(param.default);
-        let id = Id::new(("plugin-param", fx.id, param.id));
-        let changed = slider(
-            ui,
-            id,
-            &param.name,
-            value,
-            NORMALIZED,
-            param.default,
-            editable && !param.read_only,
-        );
+            .unwrap_or(param.default)
+    };
+    if let Some(bypass) = params.iter().find(|param| param.bypass && !param.read_only)
+        && value(bypass) >= 0.5
+    {
+        ui.horizontal(|ui| {
+            note(ui, "The plug-in's own bypass is on.", Token::Warn);
+            if action(ui, "Turn off", editable && cx.online, false).clicked() {
+                cx.set(ParamRef::Plugin(fx, bypass.id), ParamValue::Number(0.0));
+            }
+        });
+    }
+    ui.spacing_mut().item_spacing.y = space::S4;
+    for param in params.iter().filter(|param| !param.hidden && !param.bypass) {
+        let text = live.and_then(|live| live.texts.get(&param.id));
+        let reading = text.map(|(_, text)| with_unit(text, &param.unit));
+        let id = Id::new(("plugin-param", fx, param.id));
+        if param.read_only {
+            let shown = text.map_or_else(|| value(param), |(value, _)| *value);
+            read_only(
+                ui,
+                &param.name,
+                shown,
+                reading.unwrap_or_else(|| NORMALIZED.label(shown)),
+            );
+            continue;
+        }
+        let value = value(param);
+        let changed = if param.steps == 1 {
+            switch(ui, id, &param.name, value, reading, editable)
+        } else {
+            slider(
+                ui,
+                id,
+                &param.name,
+                value,
+                NORMALIZED,
+                param.default,
+                editable,
+                reading.as_deref(),
+            )
+        };
         if let Some(new) = changed {
             let new = if param.steps == 0 {
                 new
@@ -231,7 +441,69 @@ pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, edit
                 let steps = param.steps as f32;
                 (new * steps).round() / steps
             };
-            cx.set(ParamRef::Plugin(fx.id, param.id), ParamValue::Number(new));
+            cx.set(ParamRef::Plugin(fx, param.id), ParamValue::Number(new));
         }
     }
+}
+
+/// The name at the left of a row of `width`, in up to half of it.
+fn row(ui: &mut Ui, name: &str, height: f32) -> Rect {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    paint_text(
+        ui,
+        Pos2::new(rect.left(), rect.top() + LINE / 2.0),
+        Align2::LEFT_CENTER,
+        name,
+        Role::Body,
+        Token::Dim,
+        width / 2.0,
+    );
+    rect
+}
+
+/// A 1-step parameter: its name and a toggle at the right, which reads the
+/// plug-in's text (else On or Off). Returns the new value on a click.
+fn switch(
+    ui: &mut Ui,
+    id: Id,
+    name: &str,
+    value: f32,
+    reading: Option<String>,
+    enabled: bool,
+) -> Option<f32> {
+    let on = value >= 0.5;
+    let rect = row(ui, name, ROW);
+    let width = (rect.width() / 2.0).min(96.0);
+    let toggle = Rect::from_min_max(Pos2::new(rect.right() - width, rect.top()), rect.max);
+    let label = reading.unwrap_or_else(|| if on { "On" } else { "Off" }.to_owned());
+    toggle_at(ui, toggle, id, &label, enabled, on, Token::Info)
+        .clicked()
+        .then_some(if on { 0.0 } else { 1.0 })
+}
+
+/// A read-only parameter: its name and reading, and a bar of its
+/// normalized value under them.
+fn read_only(ui: &mut Ui, name: &str, value: f32, reading: String) {
+    let rect = row(ui, name, LINE + space::S8);
+    paint_text(
+        ui,
+        Pos2::new(rect.right(), rect.top() + LINE / 2.0),
+        Align2::RIGHT_CENTER,
+        reading,
+        Role::Mono,
+        Token::Dim,
+        rect.width() / 2.0,
+    );
+    let bar = Rect::from_min_size(
+        Pos2::new(rect.left(), rect.top() + LINE + space::S2),
+        Vec2::new(rect.width(), 3.0),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(bar, radius::SMALL, Token::SegmentOff.color());
+    let fill = Rect::from_min_size(
+        bar.min,
+        Vec2::new(bar.width() * value.clamp(0.0, 1.0), bar.height()),
+    );
+    painter.rect_filled(fill, radius::SMALL, Token::Dim.color());
 }

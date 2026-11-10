@@ -25,13 +25,13 @@ use lambda_model::{
 use crate::app::{Armed, Cx, Overlay, Target};
 use crate::edits::{can_send, sources};
 use crate::scale::{Curve, Format, Scale, fader_label};
-use crate::screens::fx;
 use crate::screens::mixer::{self, strip_label};
 use crate::screens::notice::reason_text;
 use crate::screens::strip::{
     Base, FaderLook, SlotState, base_param, fader, find_send, input_label, paint_rail, peaks,
     placeholder_text, rail_colour, reduction, rejected, verb_target, width_name,
 };
+use crate::screens::{fx, plugin};
 use crate::theme::widgets::{
     ButtonKind, ChipTone, button, card, chip, dashed_rect, drop_target, galley, inline_slider,
     note, paint_state, paint_text, slider, text, text_field, toggle, toggle_at, two_step,
@@ -415,6 +415,11 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
         if verb_target(ui, cx, show, target, &response, radius::CARD) {
             continue;
         }
+        if response.double_clicked()
+            && let Some(fx) = instance
+        {
+            plugin::open_editor(cx, fx);
+        }
         if let Some(fx) = instance
             && (response.dragged() || response.drag_stopped())
         {
@@ -580,7 +585,7 @@ fn insert_block(
     );
     block_content(ui, cx, inner, state, instance, add);
     match (state, instance) {
-        (SlotState::NotRunning, Some(fx)) => response.on_hover_text(placeholder_text(fx.kind)),
+        (SlotState::NotRunning, Some(fx)) => response.on_hover_text(placeholder_text(fx)),
         _ => response,
     }
 }
@@ -642,7 +647,7 @@ fn block_content(
                 ui,
                 Pos2::new(inner.left(), inner.center().y + space::S4),
                 Align2::LEFT_CENTER,
-                fx.kind.name(),
+                fx.name(),
                 Role::Strong,
                 state.name_token(),
                 inner.width(),
@@ -693,7 +698,7 @@ fn curve_content(
         ui,
         Pos2::new(inner.left(), inner.bottom() - LINE / 2.0),
         Align2::LEFT_CENTER,
-        fx.kind.name(),
+        fx.name(),
         Role::Strong,
         state.name_token(),
         (reading.left() - inner.left() - space::S4).max(0.0),
@@ -851,6 +856,7 @@ fn input_page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
         Scale::TRIM,
         0.0,
         cx.online,
+        None,
     ) {
         cx.set(param(ChannelParam::Trim), ParamValue::Number(value));
     }
@@ -881,6 +887,7 @@ fn input_page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
         Scale::ALIGN,
         0.0,
         cx.online,
+        None,
     ) {
         cx.set(param(ChannelParam::Align), ParamValue::Number(value));
     }
@@ -931,6 +938,7 @@ fn stereo_image(ui: &mut Ui, cx: &mut Cx<'_>, channel: &lambda_model::Channel, i
         STEREO_WIDTH,
         100.0,
         cx.online,
+        None,
     ) {
         cx.set(param(ChannelParam::StereoWidth), ParamValue::Number(value));
     }
@@ -967,6 +975,7 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
         Scale::TRIM,
         0.0,
         cx.online,
+        None,
     ) {
         cx.set(param(BusParam::Trim), ParamValue::Number(value));
     }
@@ -995,6 +1004,7 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
         BUS_DELAY,
         0.0,
         cx.online,
+        None,
     ) {
         cx.set(param(BusParam::Delay), ParamValue::Number(value));
     }
@@ -1088,7 +1098,7 @@ fn fx_page(
         .unwrap_or_default();
     popout_title(
         ui,
-        instance.kind.name(),
+        instance.name(),
         &format!("Insert {} · {name}", index + 1),
         Some(state.look()),
     );
@@ -1096,7 +1106,7 @@ fn fx_page(
     if !running {
         note(
             ui,
-            &format!("Not running. {}", placeholder_text(instance.kind)),
+            &format!("Not running. {}", placeholder_text(instance)),
             Token::Warn,
         );
         ui.add_space(space::S8);
@@ -1300,6 +1310,7 @@ fn send_controls(
         Scale::FADER,
         0.0,
         cx.online,
+        None,
     ) {
         cx.set(target(SendParam::Level), ParamValue::Number(value));
     }
@@ -1313,6 +1324,7 @@ fn send_controls(
             Scale::PAN,
             0.0,
             cx.online,
+            None,
         ) {
             cx.set(target(SendParam::Pan), ParamValue::Number(value));
         }

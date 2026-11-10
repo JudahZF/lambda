@@ -28,7 +28,7 @@
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     Bus, BusId, BusParam, BusSend, Channel, ChannelParam, Colour, DcaId, Edit, FxId, FxInstance,
-    FxKind, GroupRef, InsertSlot, LayerItem, ParamRef, ParamSet, ParamValue, SendParam, Show, Solo,
+    GroupRef, InsertSlot, LayerItem, ParamRef, ParamSet, ParamValue, SendParam, Show, Solo,
     SourceSide, StripRef, Tap, Width, channel_count, range,
 };
 use lambda_protocol::Request;
@@ -42,7 +42,7 @@ use crate::mirror::Mirror;
 use crate::scale::{Scale, fader_label};
 use crate::screens::mixer::click_select;
 use crate::screens::patch::io_label;
-use crate::screens::{fx, meters};
+use crate::screens::{fx, meters, plugin};
 use crate::theme::widgets::{
     ChipTone, Typed, card, chip_at, chip_width, dashed_rect, dot, drag_position, focus_outline,
     galley, horizontal_meter, inline_slider, keep_drag, paint_state, paint_text, parse_value,
@@ -1382,11 +1382,14 @@ fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
                 continue;
             }
             let response = match (state, instance) {
-                (SlotState::NotRunning, Some(fx)) => {
-                    response.on_hover_text(placeholder_text(fx.kind))
-                }
+                (SlotState::NotRunning, Some(fx)) => response.on_hover_text(placeholder_text(fx)),
                 _ => response,
             };
+            if response.double_clicked()
+                && let Some(fx) = instance
+            {
+                plugin::open_editor(cx, fx);
+            }
             if !response.clicked() {
                 continue;
             }
@@ -1488,7 +1491,7 @@ fn paint_slot(
     }
     let name = match (state, instance) {
         (SlotState::Missing, _) => "Missing".to_owned(),
-        (_, Some(fx)) => fx.kind.name().to_owned(),
+        (_, Some(fx)) => fx.name().to_owned(),
         (SlotState::Empty | SlotState::Rejected, None) if add && rect.width() < NARROW => {
             "+ FX".to_owned()
         }
@@ -1513,10 +1516,10 @@ fn paint_slot(
 }
 
 /// Why a placeholder does nothing, for operators.
-pub fn placeholder_text(kind: FxKind) -> String {
+pub fn placeholder_text(fx: &FxInstance) -> String {
     format!(
         "This engine does not run {}. Audio passes through; the settings are kept.",
-        kind.name()
+        fx.name()
     )
 }
 

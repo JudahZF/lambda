@@ -249,6 +249,15 @@ impl FxInstance {
         }
     }
 
+    /// The name that labels the instance: its plug-in's name for a plug-in
+    /// that has one, else its kind's name.
+    pub fn name(&self) -> &str {
+        match self.plugin.as_deref() {
+            Some(data) if !data.plugin.name.is_empty() => &data.plugin.name,
+            _ => self.kind.name(),
+        }
+    }
+
     /// A new plug-in instance of `plugin`, with no state, no set values and
     /// no latency reserve.
     pub fn plugin(id: FxId, width: Width, plugin: PluginRef) -> Self {
