@@ -20,7 +20,7 @@
 
 pub mod matrix;
 
-use egui::{Ui, Vec2};
+use egui::{Sense, Ui, Vec2};
 use lambda_model::{
     Bus, Channel, ChannelId, ChannelParam, ClockSource, DirectTap, Edit, IoChannel, OutputPatch,
     OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, ReceiveDelay, Show, SourceSide,
@@ -33,11 +33,13 @@ use lambda_protocol::{
 
 use crate::app::{Armed, Command, Cx, Overlay};
 use crate::edits::SendForm;
+use crate::meters::Peak;
+use crate::screens::meters;
 use crate::screens::strip::width_name;
 use crate::theme::widgets::{
-    action, cell, note, number, picker, section, tabs, text, toggle, two_step,
+    action, cell, note, number, picker, section, tabs, text, toggle, two_step, vertical_meter,
 };
-use crate::theme::{LINE, Role, Token, space};
+use crate::theme::{LINE, ROW, Role, Token, space};
 
 /// The width of the name column.
 const NAME: f32 = 160.0;
@@ -587,7 +589,8 @@ fn tap_choice(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, source: OutputSource, t
 }
 
 /// One output source: the cells of `head`, then a picker per output it
-/// feeds, then Add output.
+/// feeds, each with a small meter of its channels when the engine sends
+/// the output meters, then Add output.
 fn output_row(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
@@ -598,6 +601,7 @@ fn output_row(
     let width = source_width(show, source);
     let (_, names) = port_names(show, cx.mirror.capabilities());
     let patch = if names.is_empty() { PATCH } else { NAMED_PATCH };
+    let metered = meters::cue_and_outputs(cx.mirror);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(space::S8, space::S4);
         head(ui, cx);
@@ -617,6 +621,9 @@ fn output_row(
                     response.rect.left_bottom(),
                 ));
             }
+            if metered {
+                output_meter(ui, cx, output.output, channel_count(width));
+            }
         }
         let add = action(ui, "Add output", cx.online, false);
         if add.clicked() {
@@ -624,6 +631,21 @@ fn output_row(
         }
     });
     ui.add_space(space::S4);
+}
+
+/// A small vertical meter of the `count` output channels from `first`, as
+/// they leave the engine.
+fn output_meter(ui: &mut Ui, cx: &Cx<'_>, first: IoChannel, count: u16) {
+    let mut peaks = [Peak::default(); 2];
+    let count = usize::from(count).min(peaks.len());
+    for (offset, peak) in peaks.iter_mut().take(count).enumerate() {
+        if let Some(levels) = cx.mirror.outputs().get(usize::from(first.0) + offset) {
+            *peak = levels.peaks.first().copied().unwrap_or_default();
+        }
+    }
+    let width = if count > 1 { 14.0 } else { 6.0 };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW), Sense::hover());
+    vertical_meter(ui, rect, &peaks[..count], cx.now, cx.online);
 }
 
 /// The state cell of a show stream: Off while the host does not report

@@ -24,6 +24,8 @@ use lambda_protocol::Request;
 
 use crate::app::{Command, Cx, Overlay, Screen, View};
 use crate::edits::{NewBus, NewChannels, new_layer};
+use crate::meters::{MeterId, Peak};
+use crate::screens::meters;
 use crate::screens::strip::{FaderLook, STRIP_WIDTH, StripView, column, fader};
 use crate::theme::widgets::{
     ChipTone, card, chip_at, chip_width, dashed_rect, galley, paint_state, paint_text, picker,
@@ -716,8 +718,9 @@ fn add_column(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, kind: StripGrou
     }
 }
 
-/// The cue column: solo state, the idle source, Clear solo and the cue
-/// level.
+/// The cue column: solo state, the idle source, Clear solo, Clear clips
+/// (every clip latch), and the cue level with the cue meter and its latch
+/// when the engine sends it.
 fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     let (rect, _) = ui.allocate_exact_size(
         Vec2::new(STRIP_WIDTH, ui.available_height()),
@@ -775,8 +778,15 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             .collect();
         cx.commands.push(Command::Request(Request::Set(sets)));
     }
+    let silent = [Peak::default(); 2];
+    let peaks = match cx.mirror.cue() {
+        _ if !meters::cue_and_outputs(cx.mirror) => &[][..],
+        cue if cue.peaks.is_empty() => &silent[..],
+        cue => &cue.peaks[..],
+    };
+    let top = clips_and_latch(ui, cx, show, inner, clear.rect.bottom(), !peaks.is_empty());
     let area = Rect::from_min_max(
-        Pos2::new(inner.left(), clear.rect.bottom() + space::S12),
+        Pos2::new(inner.left(), top),
         Pos2::new(inner.right(), inner.bottom() - LINE - space::S6),
     );
     let (shown, moved) = fader(
@@ -786,7 +796,7 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         area,
         show.cue.level_db,
         FaderLook::Plain,
-        &[],
+        peaks,
     );
     if let Some(db) = moved {
         cx.set(ParamRef::CueLevel, ParamValue::Number(db));
@@ -810,6 +820,47 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         Token::Text,
         inner.width(),
     );
+}
+
+/// "Clear clips" from `top` in `inner`, then the latch line of the cue
+/// meter, with its latch when `metered`. Returns the top of the fader.
+fn clips_and_latch(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    inner: Rect,
+    top: f32,
+    metered: bool,
+) -> f32 {
+    let rect = Rect::from_min_size(
+        Pos2::new(inner.left(), top + space::S6),
+        Vec2::new(inner.width(), ROW),
+    );
+    let clips = toggle_at(
+        ui,
+        rect,
+        Id::new("cue-clear-clips"),
+        "Clear clips",
+        meters::any_latched(cx, show),
+        false,
+        Token::Text,
+    )
+    .on_hover_text("Clear the clip latch of every meter");
+    if clips.clicked() {
+        cx.view.meters.clips.clear_all(cx.now);
+    }
+    let latch = rect.bottom() + space::S6 + LINE / 2.0;
+    if metered {
+        meters::clip_latch(
+            ui,
+            cx,
+            MeterId::Cue,
+            Id::new("cue-clip"),
+            Pos2::new(inner.right(), latch),
+            Align2::RIGHT_CENTER,
+        );
+    }
+    latch + LINE / 2.0 + space::S4
 }
 
 /// "When no solo" and the picker of the cue bus's idle source, from `top`

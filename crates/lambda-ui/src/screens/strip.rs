@@ -4,6 +4,7 @@
 //! A column is a card. Top to bottom: the colour rail, the input chips,
 //! the input meter, the eight insert slots, Mute, PFL and AFL, pan, and the
 //! fader with its segmented post-fader meter and the meter's dBFS scale.
+//! Over the fader, a line holds the strip's clip latch while it is latched.
 //! The name is in the name bar under the screen.
 //!
 //! The column always shows eight insert slots, so every strip has the same
@@ -24,11 +25,11 @@ use lambda_model::{
 
 use crate::app::{Armed, Cx, Overlay, Screen, SendDraft, Target, act};
 use crate::edits::can_send;
-use crate::meters::{Peak, fraction};
+use crate::meters::{MeterId, Peak, fraction};
 use crate::mirror::Mirror;
 use crate::scale::{Scale, fader_label};
-use crate::screens::fx;
 use crate::screens::patch::io_label;
+use crate::screens::{fx, meters};
 use crate::theme::widgets::{
     ChipTone, card, chip_at, chip_width, dashed_rect, dot, drag_position, focus_outline, galley,
     hatched_rect, horizontal_meter, inline_slider, keep_drag, paint_state, paint_text, toggle_at,
@@ -396,6 +397,7 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
         id,
         narrow,
         post: &post,
+        strip: view.strip,
     };
     match MixRole::of(show, cx.view.mix, view.strip) {
         MixRole::Own => own_controls(&mut body, cx, show, &view, &lower),
@@ -405,19 +407,31 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
 }
 
 /// The parts of a column that its lower controls need: the inner rectangle,
-/// the column's ID, the narrow flag and the post-fader peaks.
+/// the column's ID, the narrow flag, the post-fader peaks and the strip.
 struct Lower<'a> {
     inner: Rect,
     id: Id,
     narrow: bool,
     post: &'a [Peak],
+    strip: StripRef,
 }
 
 impl Lower<'_> {
-    /// The fader area: from under the controls above to over the footer.
-    fn fader_area(&self, ui: &Ui) -> Rect {
+    /// The fader area: from under the controls above and the latch line to
+    /// over the footer. Paints the strip's clip latch in the latch line, at
+    /// the right, over the meter.
+    fn fader_area(&self, ui: &Ui, cx: &mut Cx<'_>) -> Rect {
+        let top = ui.cursor().top() + space::S4;
+        meters::clip_latch(
+            ui,
+            cx,
+            MeterId::Strip(self.strip),
+            self.id.with("clip"),
+            Pos2::new(self.inner.right(), top + LINE / 2.0),
+            Align2::RIGHT_CENTER,
+        );
         Rect::from_min_max(
-            Pos2::new(self.inner.left(), ui.cursor().top() + space::S8),
+            Pos2::new(self.inner.left(), top + LINE + space::S4),
             Pos2::new(self.inner.right(), self.inner.bottom() - LINE - space::S8),
         )
     }
@@ -436,11 +450,12 @@ fn own_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>,
     ) {
         cx.set(base_param(view.strip, Base::Pan), ParamValue::Number(value));
     }
+    let area = lower.fader_area(ui, cx);
     let (shown, moved) = fader(
         ui,
         cx,
         lower.id.with("fader"),
-        lower.fader_area(ui),
+        area,
         view.fader_db,
         FaderLook::Plain,
         lower.post,
@@ -688,11 +703,12 @@ fn send_fader(
         (None, Some(draft)) => (draft.level_db, FaderLook::NoSend(colour)),
         (None, None) => (f32::NEG_INFINITY, FaderLook::NoSend(colour)),
     };
+    let area = lower.fader_area(ui, cx);
     let (shown, moved) = fader(
         ui,
         cx,
         lower.id.with("fader"),
-        lower.fader_area(ui),
+        area,
         value,
         look,
         lower.post,
@@ -746,7 +762,7 @@ fn move_send(cx: &mut Cx<'_>, bus: &Bus, from: StripRef, exists: bool, db: f32) 
 /// fader, and says why. Its own switches still work.
 fn out_of_mix(
     ui: &Ui,
-    cx: &Cx<'_>,
+    cx: &mut Cx<'_>,
     show: &Show,
     view: &StripView<'_>,
     card_rect: Rect,
@@ -767,7 +783,7 @@ fn out_of_mix(
         StripRef::Channel(_) => "A channel sends only to buses.".to_owned(),
         StripRef::Bus(_) => format!("{mix} feeds this bus, so a send to {mix} would make a loop."),
     };
-    let area = lower.fader_area(ui);
+    let area = lower.fader_area(ui, cx);
     let word = paint_text(
         ui,
         area.center(),
