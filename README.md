@@ -70,20 +70,22 @@ Dependencies outside this repository:
   `tunnel-types`, `tunnel-ptp`, `tunnel-os`), each pinned to a git revision
   on an SSH remote. Cargo fetches them with the system `git` and your SSH
   agent (`.cargo/config.toml`).
-- Superposition (Linux): `sp-rack-lane`, `sp-shared-memory`,
-  `sp-shared-memory-os`, `sp-supervisor`, `sp-protocol` and `sp-wine`, for
-  plug-in racks, pinned to `39f6b9e` on its `main`. The package
-  ships its `sp-plugin-worker`, `sp-plugin-scanner` and Wine bridge
-  (`nix/plugin-helpers.nix`).
+- Superposition (Linux and macOS): `sp-rack-lane`, `sp-shared-memory`,
+  `sp-shared-memory-os`, `sp-supervisor` and `sp-protocol`, and on Linux
+  `sp-wine`, for plug-in racks, pinned to `39f6b9e` on its `main`. The
+  package ships its `sp-plugin-worker`, `sp-plugin-scanner` and, on Linux,
+  the Wine bridge (`nix/plugin-helpers.nix`).
 - Tunnel is pinned to `473102d` and Superposition to `39f6b9e`, both on
   their `main`. The flake's Superposition input must be at the same
   revision as the `sp-*` crates in `Cargo.toml`, because the package
   builds Superposition's plug-in helpers from it.
 
-The plug-in JACK tests run in the `plugins` shell:
+The plug-in tests run in the `plugins` shell: the JACK tests on Linux, and
+on macOS the paced tests, which need no audio device:
 
 ```sh
 nix develop .#plugins -c cargo test -p lambda-host --test plugins_jack -- --include-ignored
+nix develop .#plugins -c cargo test -p lambda-host --test plugins_paced -- --include-ignored
 ```
 
 Some tests are `#[ignore]` because they need more than the build:
@@ -92,6 +94,7 @@ Some tests are `#[ignore]` because they need more than the build:
 | --- | --- |
 | `lambda-host` `host_jack`, `e2e_remote_jack` | `jackd` from the dev shell. Each test starts a private server with the dummy driver. |
 | `lambda-host` `plugins_jack` (JACK tests) | The `plugins` dev shell: `jackd`, the plug-in helpers, the test plug-ins (built from source), the pinned Wine and Xvfb. The Wine prefix is kept in `LAMBDA_TEST_WINE_PREFIX` (default `$TMPDIR/lambda-test-wine`); the first run makes it, which takes a minute. |
+| `lambda-host` `plugins_paced` (macOS) | The `plugins` dev shell on macOS: the native plug-in helpers and the native test plug-ins (built from source). No audio device. The scan visits only `LAMBDA_TEST_VST3`. |
 | `lambda-host` `midi_osc_control` (ALSA test) | Access to `/dev/snd/seq`. Without it, the test prints a skip message. |
 | `lambda-host` `server_control` (DNS-SD test) | A network interface with multicast. |
 | `lambda-host` `aes67_gstreamer` | Unprivileged user namespaces (`unshare`) and the `aes67` dev shell: GStreamer with its Python bindings, and `ptp4l`. |
@@ -264,11 +267,13 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   `--budget PERCENT` (1 to 100, default 70) and the redundancy role
   (`--role main|backup --group N --peer HOST[:PORT]`, with the other
   engine's address),
-  and on Linux the plug-in options: `--plugin-cores LIST` (for example
-  `10-11`; racks are refused until it is set), `--plugin-workers N` (16 by
-  default) and `--qualify PLATFORM:BLOCK:FLOOR_US` (repeat; replaces the
-  default qualification table, which holds P1 smoke values). `serve`
-  prints the qualification table and the plug-in notes.
+  and the plug-in options: `--plugin-cores LIST` (Linux only, for example
+  `10-11`; racks are refused until it is set; macOS has no core pinning
+  and refuses the option), `--plugin-workers N` (16 by default) and
+  `--qualify PLATFORM:BLOCK:FLOOR_US` (repeat; replaces the default
+  qualification table: on Linux the P1 smoke values, on macOS the values
+  measured on 10 November 2026). `serve` prints the qualification table
+  and the plug-in notes.
   The host saves these options in
   the data directory settings. The desktop accepts the same MIDI, Tunnel,
   AES67, worker and budget options (but not `--name`).
@@ -306,15 +311,35 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
 - `render` runs a show file through the offline engine and writes a 32-bit
   float WAV at the show's rate.
 
-**Plug-ins** (Linux) are installed on the machine, from the console or over
-SSH; there is no remote installer in v1. Put native VST3 bundles in
-`~/.vst3` of the engine's user (on the appliance, `/var/lib/lambda/.vst3`),
-or in a folder of `VST3_PATH`. Run Windows installers in the engine's Wine
-prefix, `<data directory>/plugins/wine`:
+**Plug-ins** (Linux and macOS) are installed on the machine, from the
+console or over SSH; there is no remote installer in v1. On Linux, put
+native VST3 bundles in `~/.vst3` of the engine's user (on the appliance,
+`/var/lib/lambda/.vst3`), or in a folder of `VST3_PATH`. Run Windows
+installers in the engine's Wine prefix, `<data directory>/plugins/wine`:
 `WINEPREFIX=/var/lib/lambda/plugins/wine $SUPERPOSITION_WINE setup.exe` as
 the engine's user. Then press Setup → Plug-ins → Scan again (or restart
 the engine, which scans at start). Running racks keep playing during the
 scan. Licence managers such as iLok may not run under Wine.
+
+On macOS the engine scans `/Library/Audio/Plug-Ins/VST3` and
+`~/Library/Audio/Plug-Ins/VST3` (`VST3_PATH` has no effect), and runs
+native VST3 plug-ins only: a Windows plug-in in a show is a placeholder
+that keeps its settings and passes audio. A scan starts each bundle in a
+scanner process, so a plug-in can show a licence window or contact its
+licence service at that time. The engine needs Superposition's helpers:
+build them and point `LAMBDA_PLUGIN_HELPERS` at them, or put them beside
+the binary. There is no app bundle yet.
+
+```sh
+nix build .#plugin-helpers -o result-helpers
+LAMBDA_PLUGIN_HELPERS=$PWD/result-helpers/libexec/lambda \
+    nix develop -c cargo run --release -p lambda-engine-bin -- serve
+```
+
+On macOS the system places the plug-in workers (there are no plug-in
+cores), and the default DSP pool leaves one more performance core free
+for them. To measure racks on a loopback device such as BlackHole, see
+the `best_path` example; it refuses the default input and output device.
 
 On first start, the engine makes a Front of house show on the default
 output device: a stereo main on outputs 1 and 2, one mono channel per
@@ -422,8 +447,9 @@ Verified by tests on Linux (x86_64):
   The UI shows it as "Not running". The PC engine runs every catalogue
   FX kind: 26 native kinds, 25 that cover the Avantis library, DEEP
   models included, and a look-ahead peak limiter (`spec/dsp/README.md`
-  lists them); on Linux with the plug-in helpers, plug-ins run in racks;
-  elsewhere they are placeholders.
+  lists them); on Linux and macOS with the plug-in helpers, plug-ins run
+  in racks; elsewhere they are placeholders. On macOS a Windows plug-in is
+  a placeholder.
 - Plug-in racks in the engine, with an in-process fake worker: a rack
   plays at its declared latency (one block plus its reserve), a crash, a
   hang and a latency change beyond the reserve fall back and recover as
@@ -528,9 +554,10 @@ Checked on macOS on 10 November 2026, on a MacBook Pro (Apple Silicon,
 10 performance cores, macOS 27.2), in the Nix dev shell:
 
 - The workspace builds, clippy has no warnings, and `cargo test
-  --workspace` passes: 785 tests, 2 ignored (the DNS-SD test, and the byte
+  --workspace` passes: 796 tests, 4 ignored (the DNS-SD test; the byte
   comparison of the reference vectors, which is exact only on x86_64
-  Linux; on the Mac 15 of the 28 CBOR files differ in the last bits). The
+  Linux, where on the Mac 15 of the 28 CBOR files differ in the last bits;
+  and the 2 plug-in tests, which need the `plugins` shell). The
   golden render is bit-identical with 1, 2 and 8 workers and has its own
   macOS hash. `lambda-web` checks for `wasm32-unknown-unknown`.
 - `devices` lists the Core Audio devices with their UID, channel counts,
@@ -551,6 +578,47 @@ Checked on macOS on 10 November 2026, on a MacBook Pro (Apple Silicon,
 - `serve` ran 30 s with the same show in a new data directory, `pair`
   printed a code over the local socket, and SIGTERM stopped `serve` with
   exit code 0 in 0.13 s.
+
+Checked on macOS on 10 November 2026, plug-in racks (same MacBook Pro;
+Superposition `39f6b9e`; its helpers and the test plug-ins built by the
+flake for aarch64-darwin; the linker's ad-hoc signature was enough):
+
+- `plugins_paced` (no audio device: the offline engine with the real
+  supervisor and workers, paced in real time at 128 frames and 48 kHz):
+  the scan visits only the test folder (2 bundles, 2 classes). A native
+  rack plays Lambda Test FX at the declared latency (256 frames, exact).
+  A value reaches the worker. A state saved from the worker restores the
+  plug-in. A crash and a hang each fall back to the dry signal at once,
+  are counted, and a new worker plays wet audio again. The output without
+  a rack stays exact. 2 tests; they passed in each of 9 runs.
+- `best_path --rack "native:Lambda Test FX"` on BlackHole 64ch at
+  48 kHz, release build, 60 s per block size, impulses at −40 dBFS on
+  channels 61 to 63:
+
+  | Block | Declared | Measured (60 impulses) | Rack misses, faults | Deadline misses | Underruns | Xruns |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 32 | 96 frames | 96 frames | 0, 0 | 0 | 0 | 1 |
+  | 64 | 160 frames | 160 frames | 0, 0 | 0 | 0 | 1 |
+  | 128 | 288 frames | 288 frames | 0, 0 | 0 | 0 | 0 |
+
+  The rack window was almost a whole block (662, 1324 and 2648 µs); the
+  macOS qualification table comes from these runs. Each run measured its
+  own cost table first.
+
+Not checked for racks on macOS: ZamComp in a rack (it scans), windows
+shorter than a block, runs longer than 60 s, a show with heavy DSP before
+the rack, a real audio interface, the desktop app with racks, whether the
+xrun at 32 and 64 frames comes from the probe stream that `best_path`
+opens on the same device, and whether a workgroup can span a worker
+process (Superposition has no workgroup code).
+
+Known problem (seen on macOS, not checked on Linux, where the worker code
+is the same): plug-in values that a new worker gets before its first
+block do not change the test plug-in. The supervisor writes them while
+the slot is inactive; Superposition flushes them at activation with a
+zero-frame process call, and the DPF plug-in keeps its default. So a
+replacement worker plays the plug-in's defaults until a value changes.
+A state restored into a new worker is not checked.
 
 Not checked on macOS: any audible audio or listening test, device inputs
 and the microphone permission, a device that runs at another rate than the
@@ -584,8 +652,8 @@ Not done:
   today), a full plug-in show through a cycle change, the real session
   start time after a cycle change, and a client that reconnects to the
   backup. The simulated checks above stand in for them until then.
-- macOS: plug-in racks (plug-ins are placeholders there), AES67 and
-  Tunnel on macOS.
+- macOS: AES67 and Tunnel, Windows plug-ins, plug-in editor windows, AU
+  plug-ins, and the helpers inside an app bundle.
 - Distribution: a signed macOS app. The Linux tarball needs a new glibc
   (2.43); a build against an older glibc is not done.
 - The appliance on its hardware (plan phase P3): the disk image, the BIOS and

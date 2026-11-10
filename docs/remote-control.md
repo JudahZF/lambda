@@ -449,7 +449,9 @@ the static catalogue: the engine gives them.
   loads a state, for example a preset. A state blob is at most 256 KiB.
 - An engine that does not run plug-ins answers an empty catalogue and
   `Failed(Unsupported)` for parameters; it keeps plug-in instances as
-  placeholders that pass audio through.
+  placeholders that pass audio through. An engine that runs no workers
+  for a platform (Windows plug-ins on macOS) keeps the plug-ins of that
+  platform as placeholders in the same way, and its catalogue has none.
 
 A show that cannot run its racks is not admitted; `Rejected` or the host
 report's `unadmitted` gives the reason: `Racks` (more than 64),
@@ -457,7 +459,7 @@ report's `unadmitted` gives the reason: `Racks` (more than 64),
 frames), `PluginPlatform` (the platform is not qualified at this block
 size), `RackWindow` (too little worker time in the block), `PluginWorkers`
 (more worker processes than the cap) or `PluginCores` (no plug-in core
-set).
+set; Linux only, macOS has no plug-in cores).
 
 ### Presets
 

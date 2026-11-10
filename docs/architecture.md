@@ -430,11 +430,18 @@ code.
   window below (segments − 1) × hop margin + the measured floor
   (`RackWindow`), more
   worker processes than the cap (`PluginWorkers`; one per segment, a run of
-  one platform), and racks with no plug-in core set (`PluginCores`). The
+  one platform), and racks when the host has no place for the workers
+  (`PluginCores`, `RackRules::worker_cores`: on Linux, no plug-in core is
+  set; macOS has no plug-in cores and never refuses for this). The
   window is one block period less the schedule bound up to the end of the
   rack's layer, at the admitted worker count. The hop margin is an eighth
   of a block, at least 100 µs. Plug-in CPU is not costed in v1; a rack's
   insert costs two sources (its delays).
+- **Platforms.** `FxKinds` also holds the plug-in platforms that run
+  (`FxKinds::with_platform`). A plug-in of another platform is a
+  placeholder: it makes no rack, has no latency, passes audio and keeps
+  its settings. It is never refused. The host on macOS runs no Windows
+  plug-ins, so they are placeholders there.
 - **Tests.** `rack::fake::FakeRacks` is an in-process host whose workers
   run inside the wake, so offline renders with racks are deterministic for
   any worker count. It can crash, hang and change its latency.
@@ -669,9 +676,18 @@ Tests never touch the user's audio server, MIDI devices or network:
 - The plug-in tests (`lambda-host` `plugins_jack`) run real workers on a
   private JACK server, with the test plug-ins that the `plugins` dev shell
   builds from source: ZamComp (zam-plugins), and Lambda Test FX
-  (`tools/test-plugins`), a pass-through that crashes, hangs or changes its
-  latency on command, each native and for Windows (mingw-w64). The child
-  test process scans only those folders.
+  (`tools/test-plugins`), a pass-through with a gain that crashes, hangs or
+  changes its latency on command, each native and for Windows (mingw-w64).
+  The child test process scans only those folders.
+- On macOS the plug-in tests (`lambda-host` `plugins_paced`) need no audio
+  device: the offline engine runs the real supervisor, lane and workers,
+  and the test renders one block per block period in real time, on a
+  thread with the worker's real-time time constraint (as a device callback
+  has). They scan only the `plugins` shell's test folder
+  (`SupervisorConfig::folders`) and check that the catalogue holds nothing
+  else. A scan of the standard folders on macOS would load the user's own
+  plug-ins: `/Library/Audio/Plug-Ins/VST3` is absolute, so a temporary
+  `HOME` does not keep a scan out of it.
 
 ## 8. Host
 
@@ -690,7 +706,7 @@ loop and its inputs. Both applications use it (section 9).
 | `lambda-storage` | normal | Autosave writes. |
 | `lambda-calibrate` | at the helpers' level | Measures a cost table, then ends. |
 | `lambda-devices` | normal | Lists the audio devices for a `HostRequest::Devices` (section 8.2), then ends. |
-| `lambda-plugins` | normal | The plug-in supervisor (Linux, section 8.9): scans, starts and replaces worker processes, sends values and states. |
+| `lambda-plugins` | normal | The plug-in supervisor (Linux and macOS, section 8.9): scans, starts and replaces worker processes, sends values and states. |
 | `lambda-midi`, `lambda-osc` | normal | The MIDI and OSC workers: input, and feedback to MIDI outputs and OSC subscribers (section 8.5). Each is a hub client. |
 | `lambda-websocket` | normal | The server's single-thread Tokio runtime (section 8.7). |
 
@@ -700,7 +716,9 @@ CPU count less one on Linux, at least one, counting the lead. On Linux the
 host first takes the plug-in cores (section 8.9) out of its own CPU mask
 (`sched_setaffinity`), so the count leaves them out, and every thread that
 it starts later keeps off them: the lead, the helpers and the JACK process
-thread, which libjack starts. If the macOS
+thread, which libjack starts. macOS has no core pinning: when the plug-in
+supervisor runs, the default pool leaves one more performance core free
+for the plug-in workers (one less helper). If the macOS
 query fails, it falls back to the available CPU count. The persisted
 `workers` setting overrides this default. Admission picks the fewest workers
 that fit, within the persisted `budget_percent` setting (70% by default).
@@ -720,6 +738,15 @@ DSP priority comes from the clock (`ClockInfo::worker_realtime`):
   workgroup, which the DSP threads share for their whole life. Tunnel has no
   workgroup yet. Creating an AudioWorkInterval for Tunnel is deferred to the
   macOS P7 integration; its network runtime has not run on macOS yet.
+
+Plug-in workers are other processes. Superposition gives each worker's
+processing thread its own real-time policy: `SCHED_FIFO` (or rtkit) on
+Linux, a Mach time constraint sized to the block on macOS, which it takes
+when it processes a block and leaves after two idle blocks or to serve a
+control command. A worker does not
+join the device's audio workgroup: Superposition at the pinned revision
+has no workgroup code, so whether a workgroup can span the worker process
+is not known.
 
 On Linux, without `RLIMIT_RTPRIO` or `CAP_SYS_NICE`, the OS refuses the
 promotion and the DSP threads run at normal priority. `HostStatus::lead` and
@@ -1400,19 +1427,30 @@ user.
 
 ### 8.9 Plug-in supervisor
 
-The product plan's section 04 and phase P2. `lambda_host::plugins` (Linux)
-implements the engine's `RackHost` with Superposition's code. It does not
-copy it: the lane is `sp-rack-lane`, the banks and the clock are
-`sp-shared-memory-os`, the processes, the scanner, the quarantine and the
-worker control pipes are `sp-supervisor`, and Wine is `sp-wine`.
-`HostConfig::plugins` names the helper directory; without it, plug-ins
-are placeholders. `lambda-engine serve` and the desktop app on Linux use
-`plugins::helper_dir`: `LAMBDA_PLUGIN_HELPERS`, else `../libexec/lambda`
-beside the binary (the Nix package), else the binary's directory. The
-directory holds `sp-plugin-worker`, `sp-plugin-scanner`,
-`windows/sp-plugin-worker.exe`, `windows/sp-plugin-scanner.exe` and
-`wine-bridge/` (`nix/plugin-helpers.nix` builds them from the Superposition
-source, against the pinned Wine).
+The product plan's section 04 and phase P2. `lambda_host::plugins` (Linux
+and macOS) implements the engine's `RackHost` with Superposition's code.
+It does not copy it: the lane is `sp-rack-lane`, the banks and the clock
+are `sp-shared-memory-os`, the processes, the scanner, the quarantine and
+the worker control pipes are `sp-supervisor`, and Wine is `sp-wine`
+(Linux only). `HostConfig::plugins` names the helper directory; without
+it, plug-ins are placeholders. `lambda-engine serve` and the desktop app
+use `plugins::helper_dir`: `LAMBDA_PLUGIN_HELPERS`, else
+`../libexec/lambda` beside the binary (the Nix package), else the
+binary's directory. The directory holds `sp-plugin-worker` and
+`sp-plugin-scanner`, and on Linux also `windows/sp-plugin-worker.exe`,
+`windows/sp-plugin-scanner.exe` and `wine-bridge/`
+(`nix/plugin-helpers.nix` builds them from the Superposition source,
+against the pinned Wine; on macOS it builds only the native helpers).
+
+**macOS.** The supervisor runs native workers only: Wine, the Windows
+scanner, Xvfb and core pinning are Linux only, and the engine keeps
+Windows plug-ins as placeholders (section 5.1). The banks are POSIX shared
+memory (`/sp-<pid>-<nonce>-<id>`); the host creates them and unlinks each
+name when it drops the bank, so a host that is killed leaves its names
+until the next restart of macOS. The lane wakes a worker with
+`os_sync_wake_by_address_any` (macOS 14.4 or later). The helpers and the
+test plug-ins need no signature other than the ad-hoc one that the linker
+adds.
 
 **Threads.** `RackHost` runs on the control thread. `open` makes the first
 segment's bank pair and the lane (both mappings), touches every page of
@@ -1423,10 +1461,16 @@ answer (5 s at most). The supervisor thread scans first, then serves
 commands and checks its racks every 2 ms. Bank creation and bank reset run
 only on the control and the supervisor threads, never on a DSP thread.
 
-**Scanning.** At start the supervisor scans the native VST3 folders
-(`VST3_PATH`, `~/.vst3`, `/usr/lib/vst3`, `/usr/local/lib/vst3`) and the Wine
-prefix's VST3 folder (and `SUPERPOSITION_WINDOWS_VST3_PATH`), one isolated
-scanner process per bundle, with the persistent quarantine (3 failures).
+**Scanning.** At start the supervisor scans the native VST3 folders and,
+on Linux, the Wine prefix's VST3 folder (and
+`SUPERPOSITION_WINDOWS_VST3_PATH`), one isolated scanner process per
+bundle, with the persistent quarantine (3 failures). The native folders
+are `HostConfig::vst3_folders` (`SupervisorConfig::folders`: only their
+direct `.vst3` children), or by default the system's standard folders:
+`VST3_PATH`, `~/.vst3`, `/usr/lib/vst3` and `/usr/local/lib/vst3` on
+Linux; `/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/VST3`
+on macOS (`VST3_PATH` has no effect there). Tests and measurement runs
+give their own folders.
 Windows scans get a private Xvfb display (`SUPERPOSITION_XVFB` or `Xvfb` on
 `PATH`). The catalogue holds the classes with a main audio input and output
 of one or two channels. A bundle that does not load is a note
@@ -1443,7 +1487,8 @@ catalogue. There is no remote installer in v1.
 Each segment has one worker process (native, or the Windows worker under
 the pinned Wine) and a bank pair. Workers start last to first; each is
 pointed at the next segment's bank (`Rechain`), so the host publishes to the
-first segment only. A worker is pinned to the plug-in cores. Its plug-ins
+first segment only. On Linux a worker is pinned to the plug-in cores; on
+macOS the system places it. Its plug-ins
 are loaded with `RebuildRack`, then each state and value is restored. A
 rack whose plug-ins are not in the catalogue (yet) waits and is tried again
 every 2 s; the engine plays its fallback.
@@ -1464,8 +1509,10 @@ The engine's trait needs `Sync` because `wake` runs on the thread that ends
 the strip's layer, and Superposition's lane is only `Send`. The lane sits in
 a `Mutex`: the `&mut self` calls use `Mutex::get_mut`, which does not lock,
 and `wake` uses `try_lock`, which never waits and always succeeds, because
-the engine never calls two methods of one lane at the same time. The
-allocation checker covers these calls (`plugins::lane` tests).
+the engine never calls two methods of one lane at the same time. On macOS
+std's `Mutex` allocates its pthread mutex at the first lock, so the lane
+locks it once when it is made, on the control thread. The allocation
+checker covers these calls (`plugins::lane` tests, on Linux and macOS).
 
 **Deadline.** The read deadline is the publication tick plus the rack's
 window (`RackSpec::window`). The read in the same layer of block N + 1
@@ -1500,19 +1547,32 @@ the re-activation can click. Above it the rack plays its fallback.
 captures both VST3 streams. The blob is CBOR `[1, component, controller]`.
 The supervisor keeps each plug-in's last state and values for a new worker.
 
-**Qualification table.** `plugins/settings` holds the plug-in cores, the
-worker cap (16 by default) and the table that `RackRules` comes from: rows
-of platform (native, Windows or mixed) × block size with a window floor.
-`lambda-engine serve` prints it. Refusals are admission reasons, so the
-host report gives them (`unadmitted`). The default table holds the P1
-smoke values (Ryzen 5 9600X, 96 kHz, 2-minute runs under load). They are
-smoke values: the 8-hour soaks replace them.
+**Qualification table.** `plugins/settings` holds the plug-in cores
+(Linux), the worker cap (16 by default) and the table that `RackRules`
+comes from: rows of platform (native, Windows or mixed) × block size with
+a window floor. `lambda-engine serve` prints it. Refusals are admission
+reasons, so the host report gives them (`unadmitted`). On Linux the
+default table holds the P1 smoke values (Ryzen 5 9600X, 96 kHz, 2-minute
+runs under load). They are smoke values: the 8-hour soaks replace them.
 
 | Platform | Qualified blocks (floor) | Not qualified |
 | --- | --- | --- |
 | native | 32 (100 µs), 64 (200 µs), 128 (267 µs) | 12; 24 (clean only at a whole block) |
 | Windows | 64 (200 µs), 128 (133 µs) | 12, 24; 32 (clean only at a whole block) |
 | mixed | 128 (367 µs: the clean 533 µs less one hop margin of 167 µs) | every other size |
+
+On macOS the default table holds smoke values from 10 November 2026 (MacBook
+Pro, M4 Pro, macOS 27.2): `best_path` with Lambda Test FX in a native rack,
+48 kHz on BlackHole 64ch, 60 s at each block size, with no miss, fault,
+deadline miss or underrun. The rack windows of those runs were almost a
+whole block, and shorter windows are not measured, so each floor is the
+window of its run (rounded down to 10 µs). A show whose rack layer ends
+later in the block is refused (`RackWindow`).
+
+| Platform (macOS) | Qualified blocks (floor) | Not qualified |
+| --- | --- | --- |
+| native | 32 (660 µs), 64 (1320 µs), 128 (2640 µs) | 12, 24, 256 (not measured) |
+| Windows, mixed | none: macOS runs no Windows plug-ins | every size |
 
 **Real-time risk.** In P1, a worker replacement after a miss stalled the
 driver thread for up to 32 ms. Superposition's soak already ran its
