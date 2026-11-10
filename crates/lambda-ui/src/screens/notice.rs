@@ -426,6 +426,10 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             signal_name(*signal),
             name(ObjectRef::Bus(*bus))
         ),
+        ModelError::FxRule(id) => format!(
+            "A scope names {} twice, or with a group other than Inserts",
+            fx(*id)
+        ),
     };
     capitalized(text)
 }

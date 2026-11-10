@@ -270,6 +270,15 @@ impl ParamGroup {
 }
 
 impl ParamRef {
+    /// The FX instance that holds the parameter: its bypass, a catalogue
+    /// parameter or a plug-in value. `None` for every other parameter.
+    pub const fn fx(&self) -> Option<FxId> {
+        match *self {
+            Self::Fx(fx, _) | Self::FxBypass(fx) | Self::Plugin(fx, _) => Some(fx),
+            _ => None,
+        }
+    }
+
     /// The group of the parameter, or `None` for a parameter that scenes do
     /// not store (solo, the cue bus, the generator and talkback).
     pub const fn group(&self) -> Option<ParamGroup> {

@@ -169,3 +169,46 @@ fn the_notes_field_commits_on_enter() {
     assert_eq!(last_edits(&fake), [Edit::PutScene(expected)]);
     assert!(shows(&ui.frames(1), "Band in"));
 }
+
+/// The recall safes list an FX rule by strip, insert number and name, and
+/// say what it does; Remove rule removes only that rule. A grid click
+/// keeps the FX rules.
+#[test]
+fn an_fx_rule_is_shown_by_name_and_can_be_removed() {
+    use lambda_model::{GroupSet, ParamGroup, ScopeRule, StripSet};
+    use support::COMP;
+
+    let mut safe = show();
+    let strip_rule = ScopeRule {
+        strips: StripSet::All,
+        groups: GroupSet::EMPTY.with(ParamGroup::Pan),
+    };
+    safe.safes = RecallScope(vec![
+        strip_rule.clone(),
+        ScopeRule {
+            strips: StripSet::Fx(COMP),
+            groups: GroupSet::INSERTS,
+        },
+    ]);
+    safe.validate().unwrap();
+    let fake = FakeLink::new(safe);
+    let mut ui = scenes(&fake);
+    let painted = ui.click_text("Recall safes");
+    in_row(&painted, "Kick · Insert 2 · Compressor", "Safe");
+
+    let fader = find(&painted, "Fader");
+    let row = find(&painted, "Every strip");
+    ui.click(egui::Pos2::new(fader.left() + 32.0, row.center().y));
+    ui.frames(2);
+    let safes = fake.show().safes;
+    assert!(safes.0[0].groups.contains(ParamGroup::FaderMute));
+    assert!(
+        safes.fx_rule(COMP).is_some(),
+        "a grid click keeps the FX rule"
+    );
+
+    let painted = ui.click_text("Remove rule");
+    assert!(!shows(&painted, "Kick · Insert 2 · Compressor"));
+    assert_eq!(fake.show().safes.fx_rule(COMP), None);
+    assert_eq!(fake.show().safes.0[0].strips, StripSet::All);
+}

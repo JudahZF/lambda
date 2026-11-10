@@ -14,7 +14,7 @@ use crate::id::{BusId, FxId, ObjectRef, StripRef};
 use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
 use crate::param::{BusParam, ChannelParam, CueParam, ParamRef, ParamValue, ValueSpec};
 use crate::patch::DirectTap;
-use crate::scene::{RecallScope, StripSet};
+use crate::scene::{GroupSet, RecallScope, StripSet};
 use crate::show::{CueSource, Show};
 use crate::softkey::{MAX_SOFT_KEYS, SoftKeyAction};
 use crate::strip::{Bus, STRIP_INSERTS, channel_count};
@@ -497,11 +497,27 @@ impl Show {
         Ok(())
     }
 
+    /// Each strip and FX instance that a rule names exists. An FX rule
+    /// holds no group or only Inserts, and names an instance no other rule
+    /// names.
     fn check_scope(&self, scope: &RecallScope) -> Result<(), ModelError> {
+        let mut named = HashSet::new();
         for rule in &scope.0 {
-            if let StripSet::Only(strips) = &rule.strips {
-                for strip in strips {
-                    self.strip(*strip)?;
+            match &rule.strips {
+                StripSet::All => {}
+                StripSet::Only(strips) => {
+                    for strip in strips {
+                        self.strip(*strip)?;
+                    }
+                }
+                StripSet::Fx(fx) => {
+                    self.fx(*fx)?;
+                    let groups = rule.groups;
+                    if !named.insert(*fx)
+                        || (groups != GroupSet::EMPTY && groups != GroupSet::INSERTS)
+                    {
+                        return Err(ModelError::FxRule(*fx));
+                    }
                 }
             }
         }

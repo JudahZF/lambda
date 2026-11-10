@@ -152,12 +152,14 @@ pub fn example_show() -> Show {
                 kind: FxKind::HpLp,
                 params: ParamValues::default(),
                 bypass: false,
+                disabled: false,
             }),
             None,
             Some(TemplateFx {
                 kind: FxKind::Compressor,
                 params: ParamValues::defaults(FxKind::Compressor),
                 bypass: true,
+                disabled: false,
             }),
         ],
     }];

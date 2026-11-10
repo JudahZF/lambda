@@ -245,6 +245,27 @@ call. They match Tunnel `docs/architecture.md` section 10.
   parameter and bypass slots, so edits and recompiles keep them.
   Admission does not reject it. `Capabilities::fx` lists the kinds that
   run; a client derives "placeholder" from that list.
+- An FX instance can be **disabled** (`FxInstance::disabled`, key 7, left
+  out while false; `Edit::SetFxDisabled`). Bypass and disable are
+  different states:
+  - A bypassed instance stays in the plan, with its cost and latency; a
+    bypass change is a parameter (click-free, in scenes).
+  - A disabled instance keeps its position and every setting (values,
+    plug-in state, latency reserve, key), and stays in scenes and presets.
+    The compiler leaves it out of the layout, as an empty position: no
+    kernel, no latency, no cost, no parameter slot and no rack slot, so
+    admission, the load report and the declared latency do not count it.
+    A side-chain key that another instance takes from a strip's tap does
+    not change, but a tap after the inserts loses the disabled instance's
+    latency.
+  - Disable is structure, as the key is: an edit and a new plan, so
+    enabling can be refused (a DSP budget refusal names the instance).
+    Scenes do not hold it, so a recall never changes the structure. A
+    recall still sets the values of a disabled instance in the show; the
+    plan has no slot for them, and the instance runs them when it is
+    enabled. A placeholder can be disabled and enabled as any instance.
+  - Clients read the state from the show: disabled first, then
+    placeholder (`Capabilities::fx`), then bypass.
 - An engine runs AES67 shows only if `EngineConfig::aes67` is true; then
   `Capabilities::aes67` gives its packet times and channel limit. The PC
   engine sets it on Linux. An engine without AES67, such as the Qubit role,
@@ -381,7 +402,13 @@ code.
   from the scan. Every label of the instance is the plug-in's name
   (`FxInstance::name`); `FxKind::name` stays the name of the kind.
 - A **rack** is each contiguous run of plug-in inserts on one strip. Empty
-  insert positions do not split a run; another FX kind does. The strip
+  insert positions do not split a run; another FX kind does, also a
+  placeholder. A disabled instance is an empty position (section 5): a
+  disabled plug-in is not in a rack, and a disabled instance of any kind
+  does not split a run, so the plug-ins on both sides of it make one rack.
+  Its reserve is not in the rack's latency. A change of the disabled state
+  in a rack changes the rack's plug-in IDs, so the rack starts again (the
+  carry-over rule below). The strip
   task runs the rack at its insert position: it reads the rack output of
   the last block (`RackLane::read`), then publishes this block's input
   (`RackLane::publish`) with the bypass of each plug-in. It touches only
@@ -558,6 +585,28 @@ are atomics in the plan; the control thread reads them about every 33 ms
   group; a removed group takes its scene values, its MIDI bindings and its
   layer columns with it. `Show::muted_by` lists the groups that mute a
   strip, for clients.
+- A scope rule (`ScopeRule`) selects every strip, listed strips, or one FX
+  instance (`StripSet::Fx`, `[2, fx-id]`). An FX rule decides for its
+  instance before the strip rules: with the Inserts group the scope holds
+  the instance's bypass, parameters and plug-in values; with no group it
+  holds none of them, whatever the strip rules say. So one rule puts one
+  instance in or out of a scene's scope, and in the recall safes one rule
+  makes one instance safe from every recall (or not safe in a strip whose
+  inserts are safe). A scope names an instance in at most one rule, with
+  no other group (`ModelError::FxRule`, 58). The rule follows the
+  instance when it moves; removing the instance removes the rule. The
+  edits are the usual ones: `SetSafes` and the scene's scope.
+- `Edit::UpdateFxInScenes { fx, scenes }` copies the current values of one
+  instance (the set that an FX rule holds) into the listed scenes, or into
+  every scene that is not locked when the list is empty. A named scene
+  that is locked refuses the whole edit (`SceneLocked`); with the empty
+  list a locked scene is skipped, and a client counts the skipped scenes
+  from its own show. In each scene the values replace the instance's old
+  values; a scene that did not hold them gets them at their place in
+  capture order, so each parameter stays at most once and in order. The
+  edit does not change a scope: a scene whose scope does not hold the
+  instance keeps the values and does not recall them. It needs no new
+  plan.
 - Scenes (show key 11) store values, never structure. A scene has notes
   (key 6) and a lock (key 7), each left out of the document at its
   default. A locked scene keeps its scope and its stored values and cannot
@@ -602,8 +651,10 @@ are atomics in the plan; the control thread reads them about every 33 ms
   those 4, then 4 empty (`cbor::inserts`), so the rest of the code sees 8
   and the format stays 1. Validation refuses any other length.
 - A channel template fills a new channel's inserts. Each position holds an
-  FX kind, its values and a bypass flag (`TemplateFx` key 2, left out
-  while false, so older templates load unchanged).
+  FX kind, its values, a bypass flag (`TemplateFx` key 2) and a disabled
+  flag (key 4), each left out while false, so older templates load
+  unchanged. A preset FX (`PresetFx`) has the disabled flag at key 4 too,
+  so a strip preset keeps the structure of its inserts.
 - A new show starts from a `Starter` (`Starter::edits`): Empty, Main only,
   Front of house or Monitors. Every starter holds the Standard template:
   HP/LP, gate, 4-band EQ and compressor, all at catalogue defaults, with
@@ -1878,6 +1929,22 @@ a unit file and a README; it needs the glibc version that the README names.
   WebSocket message of at most 1 MiB, so a show with large states needs a
   chunked snapshot later. On Linux the host runs racks through the plug-in
   supervisor (section 8.9) and gives them to each session.
+- Disable, FX scope rules and the FX update (10 November 2026), after a
+  look at the Waves eMotion LV1. Disable is a second state beside bypass:
+  the instance keeps its settings and its place, and the plan treats the
+  position as empty, so it costs nothing. It is structure, as on LV1,
+  where scenes never change rack structure. A disabled plug-in leaves its
+  rack, and the plug-ins on both sides join one rack: this keeps the rack
+  rule of section 5.1 ("empty positions do not split a run") without a
+  new case, and a disabled plug-in needs no worker slot. A recall-safe or
+  scoped instance is a scope rule (`StripSet::Fx`) that decides before the
+  strip rules, not a second mechanism. `UpdateFxInScenes` refuses a named
+  locked scene and skips locked scenes only for "every scene", because an
+  edit has no partial result to report. Templates and presets keep the
+  disabled flag; scenes do not. Document keys: fx 7, template-fx 4,
+  preset-fx 4; edits 68 and 69 and model error 58 (a gap after 63 and 54
+  for parallel work). The format stays 1. Not done: the insert menu that
+  sends these edits.
 - Every channel and every bus has 8 insert positions (10 November 2026).
   This replaces the product plan's choice of four or eight positions per
   channel and the four positions of a bus. Older shows load (section 6).

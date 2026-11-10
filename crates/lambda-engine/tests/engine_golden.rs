@@ -64,6 +64,7 @@ fn template() -> ChannelTemplate {
             kind,
             params,
             bypass: false,
+            disabled: false,
         })
     };
     ChannelTemplate {

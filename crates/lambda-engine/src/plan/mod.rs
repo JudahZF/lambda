@@ -93,7 +93,8 @@
 //!   be soloed. The runtime adds one block.
 //! - A pre-insert direct tap has zero compensated latency. Other direct
 //!   taps have the channel insert latency. Placeholder inserts have no
-//!   kernel, latency or cost and leave samples unchanged.
+//!   kernel, latency or cost and leave samples unchanged. A disabled insert
+//!   is not in the plan at all: its position is empty.
 //! - Compensation does not cover the alignment delay: that is the
 //!   operator's deliberate offset. It is not part of the plan latency, and a
 //!   change to it does not compile.

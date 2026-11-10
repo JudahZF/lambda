@@ -1402,6 +1402,7 @@ mod presets {
             params,
             bypass: true,
             plugin: None,
+            disabled: false,
         }
     }
 
@@ -2197,4 +2198,66 @@ fn generator_and_talkback_round_trip_and_match_the_schema() {
     let bytes = cbor::encode(&show);
     assert_eq!(lambda_model::load_show(&bytes), Ok(show));
     assert_matches_schema("show", &bytes, "talkback without an input");
+}
+
+// --------------------------------- disabled FX, FX scope rules, FX update
+
+/// The disabled flag of an instance, a template position and a preset, an
+/// FX rule in a scene scope and in the recall safes, the two edits and the
+/// FX rule error round-trip and match the schema.
+#[test]
+fn disabled_fx_and_fx_scope_rules_round_trip_and_match_the_schema() {
+    use lambda_model::{
+        GroupSet, PresetBody, PresetFx, ScopeRule, StripPreset, StripSet, TemplateFx,
+    };
+
+    let fx_rule = |groups| ScopeRule {
+        strips: StripSet::Fx(COMP),
+        groups,
+    };
+    let mut show = example_show();
+    show.apply(&[Edit::SetFxDisabled {
+        fx: COMP,
+        disabled: true,
+    }])
+    .unwrap();
+    show.safes.0.push(fx_rule(GroupSet::INSERTS));
+    show.scenes[0].scope.0.push(fx_rule(GroupSet::EMPTY));
+    show.templates[0].inserts[0] = Some(TemplateFx {
+        disabled: true,
+        ..show.templates[0].inserts[0].clone().unwrap()
+    });
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with a disabled FX");
+
+    let strip = PresetBody::Strip(StripPreset {
+        inserts: vec![Some(PresetFx::of(show.fx(COMP).unwrap())), None],
+        input: None,
+        label: None,
+    });
+    round_trip(&strip);
+    assert_matches_schema("preset-body", &cbor::encode(&strip), "a disabled preset FX");
+
+    let edits = vec![
+        Edit::SetFxDisabled {
+            fx: COMP,
+            disabled: false,
+        },
+        Edit::UpdateFxInScenes {
+            fx: COMP,
+            scenes: Vec::new(),
+        },
+        Edit::UpdateFxInScenes {
+            fx: COMP,
+            scenes: vec![VERSE],
+        },
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "FX state edits");
+    let error = ModelError::FxRule(COMP);
+    round_trip(&error);
+    assert_matches_schema("model-error", &cbor::encode(&error), "the FX rule error");
 }

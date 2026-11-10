@@ -423,12 +423,21 @@ mod tests {
     /// Spec (measurement window cap): with a cap, a completion that comes
     /// after the publication plus the capped window is a miss and asks the
     /// supervisor for a quiet bank, although it is there at the read. A
-    /// worker inside the cap plays.
+    /// worker inside the cap plays. The times are far apart, so a loaded
+    /// test machine does not change the result.
     #[test]
     fn a_capped_lane_misses_a_completion_after_the_capped_window() {
-        for (delay, expected) in [
-            (Duration::ZERO, Read::Ready { latency: 0 }),
-            (Duration::from_millis(2), Read::Late),
+        for (delay, cap, expected) in [
+            (
+                Duration::ZERO,
+                Duration::from_millis(40),
+                Read::Ready { latency: 0 },
+            ),
+            (
+                Duration::from_millis(5),
+                Duration::from_millis(1),
+                Read::Late,
+            ),
         ] {
             let banks = [
                 SharedMemoryRegion::create(1).unwrap(),
@@ -456,7 +465,7 @@ mod tests {
                 FRAMES,
                 1,
                 Duration::from_millis(50),
-                Some(Duration::from_millis(1)),
+                Some(cap),
                 (7, commands),
             );
             let stop = Arc::new(AtomicBool::new(false));
@@ -468,7 +477,7 @@ mod tests {
             assert_eq!(lane.publish(&input, 0), Publish::Sent);
             lane.wake();
             // The read comes long after the cap, as in a device block.
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(60));
             assert_eq!(assert_no_alloc(|| lane.read(&mut output)), expected);
             // The next block drives the handoff: a miss makes the bank quiet.
             assert!(!lane.fresh_worker());

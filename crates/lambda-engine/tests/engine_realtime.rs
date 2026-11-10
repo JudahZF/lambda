@@ -697,6 +697,7 @@ fn template() -> ChannelTemplate {
             kind,
             params: ParamValues::defaults(kind),
             bypass: false,
+            disabled: false,
         })
     };
     ChannelTemplate {

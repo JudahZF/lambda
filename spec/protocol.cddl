@@ -803,7 +803,13 @@ fx = {
   4 => bool,                                  ; bypass
   ? 5 => plugin-fx,                           ; present exactly when fx-kind is 12
   ? 6 => key-source,                          ; side-chain key; absent: the instance's own input
+  ? 7 => bool,                                ; disabled; absent: false (encoders leave out false)
 }
+
+; A disabled instance keeps its position and every setting, and stays in
+; scenes and presets. The plan treats its position as empty: no DSP, no
+; latency, no rack slot. It is structure: edit 68 sets it; scenes do not
+; hold it.
 
 ; A side-chain key: a strip at one of its taps. Only the kinds that take a
 ; key (FxKind::takes_key: 5, 6, 7, 17, 18) may hold one. A key from the
@@ -885,6 +891,7 @@ template-fx = {
   0 => fx-kind,
   1 => param-values,
   ? 2 => bool,                                ; bypass; absent: false (encoders leave out false)
+  ? 4 => bool,                                ; disabled; absent: false (key 3 is the plug-in of preset-fx)
 }
 
 ; AES67 streams run only with the AES67 clock. The engine has 128 AES67
@@ -977,13 +984,14 @@ preset-body = [0, preset-fx]                  ; Fx: one FX, for any insert posit
 preset-kind = [0, fx-kind]                    ; Fx
             / [1]                             ; Strip
 
-; Keys 0 to 2 are those of template-fx. No ID and no width: a recall makes
-; a new FX at the width of the strip.
+; Keys 0 to 2 and 4 are those of template-fx. No ID and no width: a recall
+; makes a new FX at the width of the strip.
 preset-fx = {
   0 => fx-kind,
   1 => param-values,                          ; empty for a plug-in
   ? 2 => bool,                                ; bypass; absent: false
   ? 3 => plugin-fx,                           ; present exactly when fx-kind is 12
+  ? 4 => bool,                                ; disabled; absent: false
 }
 
 ; No sends: they name the buses of one show.
@@ -1059,10 +1067,16 @@ param-set = {
 ; to no strip: only a scope rule with strip-set All holds them.
 param-group  = &( input: 0, inserts: 1, fader-mute: 2, sends: 3, pan: 4, groups: 5 )
 group-set    = 0..63                          ; bit n is the group with code n
+; An FX rule ([2, fx-id]) decides for its instance before the strip rules:
+; groups 2 (inserts only) holds the instance's bypass, parameters and
+; plug-in values; groups 0 holds none of them. Other groups are invalid.
+; A scope names an instance in at most one rule; removing the instance
+; removes the rule.
 strip-set    = [0]                            ; All
              / [1, [* strip-ref]]             ; Only
+             / [2, fx-id]                     ; Fx: one FX instance
 scope-rule   = [strips: strip-set, groups: group-set]
-recall-scope = [* scope-rule]                 ; union of the rules
+recall-scope = [* scope-rule]                 ; union of the rules, after the FX rules
 setting      = [target: param-ref, value: param-value]
 
 scene = {
@@ -1180,6 +1194,11 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
                                               ; new plan
      / [62, ? io-channel]                     ; SetTalkbackInput: without it, none; new plan
      / [63, bool]                             ; SetTalkbackDim; no plan
+     / [68, fx-id, bool]                      ; SetFxDisabled: true disables; new plan
+     / [69, fx-id, [* scene-id]]              ; UpdateFxInScenes: copies the FX's current
+                                              ; values into the scenes; [] is every scene
+                                              ; that is not locked; a named locked scene
+                                              ; refuses the edit; no plan
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -1236,3 +1255,5 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [52, soft-key-id]                       ; SoftKeyAction: does not fit its target
             / [53, signal, bus-id]                    ; SignalBus: the destination does not exist
             / [54, signal, bus-id]                    ; DuplicateSignalBus
+            / [58, fx-id]                             ; FxRule: an FX twice in a scope, or a group
+                                                      ; other than inserts

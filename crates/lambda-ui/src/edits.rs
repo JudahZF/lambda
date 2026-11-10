@@ -993,6 +993,7 @@ pub fn template_of(
                 kind: fx.kind,
                 params: fx.params.clone(),
                 bypass: fx.bypass,
+                disabled: fx.disabled,
             }))
         })
         .collect::<Result<Vec<_>, ModelError>>()?;
@@ -1515,12 +1516,14 @@ mod tests {
                     kind: FxKind::HpLp,
                     params: ParamValues::default(),
                     bypass: false,
+                    disabled: false,
                 }),
                 None,
                 Some(TemplateFx {
                     kind: FxKind::Compressor,
                     params: ParamValues::default(),
                     bypass: false,
+                    disabled: false,
                 }),
             ],
         };
@@ -1729,6 +1732,7 @@ mod tests {
                     kind: FxKind::Eq4,
                     params: eq.params,
                     bypass: true,
+                    disabled: false,
                 })
             ],
             "the plug-in's position and the empty ones after it go"

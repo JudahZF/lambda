@@ -11,13 +11,20 @@
 //!
 //! The show's scene pointers name the last recalled scene and the next
 //! scene, in number order. A locked scene keeps its scope and values.
+//!
+//! A scope rule names strips or one FX instance. An FX rule decides for its
+//! instance, before the strip rules: with [`ParamGroup::Inserts`] the scope
+//! holds the instance's values (bypass, parameters and plug-in values);
+//! with no group it holds none of them.
 
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
 
+use std::collections::HashMap;
+
 use crate::error::ModelError;
-use crate::id::{SceneId, StripRef};
+use crate::id::{FxId, SceneId, StripRef};
 use crate::param::{BusParam, ChannelParam, ParamGroup, ParamRef, ParamSet, ParamValue, Ramp};
 use crate::show::Show;
 
@@ -31,6 +38,9 @@ impl GroupSet {
     pub const EMPTY: Self = Self(0);
     /// Every group.
     pub const ALL: Self = Self(0b11_1111);
+    /// Only [`ParamGroup::Inserts`]: the groups of an FX rule that holds its
+    /// instance.
+    pub const INSERTS: Self = Self::EMPTY.with(ParamGroup::Inserts);
 
     /// The set with `group` added.
     #[must_use]
@@ -76,7 +86,8 @@ impl<'b, C> Decode<'b, C> for GroupSet {
     }
 }
 
-/// The strips of a scope rule. CDDL `strip-set`.
+/// What a scope rule selects: strips, or one FX instance. CDDL
+/// `strip-set`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(flat)]
 pub enum StripSet {
@@ -86,14 +97,21 @@ pub enum StripSet {
     /// The listed strips.
     #[n(1)]
     Only(#[n(0)] Vec<StripRef>),
+    /// One FX instance, wherever it is. Its rule holds no group or only
+    /// [`ParamGroup::Inserts`], and it decides for the instance before the
+    /// strip rules. A scope names an instance in at most one rule. Removing
+    /// the instance removes the rule.
+    #[n(2)]
+    Fx(#[n(0)] FxId),
 }
 
 impl StripSet {
-    /// True if the set holds `strip`.
+    /// True if the set holds `strip`. An FX rule holds no strip.
     pub fn contains(&self, strip: StripRef) -> bool {
         match self {
             Self::All => true,
             Self::Only(strips) => strips.contains(&strip),
+            Self::Fx(_) => false,
         }
     }
 }
@@ -125,7 +143,13 @@ impl RecallScope {
         }])
     }
 
-    /// True if a rule holds `group` of `strip`.
+    /// The rule that names the FX instance `fx`, if any.
+    pub fn fx_rule(&self, fx: FxId) -> Option<&ScopeRule> {
+        self.0.iter().find(|rule| rule.strips == StripSet::Fx(fx))
+    }
+
+    /// True if a strip rule holds `group` of `strip`. FX rules are not
+    /// asked: [`Show::in_scope`] applies them first.
     pub fn contains(&self, strip: StripRef, group: ParamGroup) -> bool {
         self.0
             .iter()
@@ -238,9 +262,7 @@ impl Show {
     /// the groups as [`Show::group_params`] lists them. Solo and the cue bus
     /// are never captured.
     pub fn capture(&self, scope: &RecallScope) -> Vec<Setting> {
-        self.strips()
-            .flat_map(|strip| self.strip_params(strip.strip_ref()))
-            .chain(self.group_params())
+        self.capture_order()
             .filter(|target| self.in_scope(target, scope))
             .filter_map(|target| {
                 let (value, _) = self.param(&target).ok()?;
@@ -291,9 +313,23 @@ impl Show {
         plan
     }
 
-    /// True if `scope` holds `target`: the group of `target` on the strip
-    /// that holds it, or, for a group parameter, [`RecallScope::holds_groups`].
+    /// Every parameter that a scene can store, in capture order.
+    fn capture_order(&self) -> impl Iterator<Item = ParamRef> + '_ {
+        self.strips()
+            .flat_map(|strip| self.strip_params(strip.strip_ref()))
+            .chain(self.group_params())
+    }
+
+    /// True if `scope` holds `target`. For a value of an FX instance that
+    /// an FX rule names, that rule decides. Else it is the group of
+    /// `target` on the strip that holds it, or, for a group parameter,
+    /// [`RecallScope::holds_groups`].
     pub fn in_scope(&self, target: &ParamRef, scope: &RecallScope) -> bool {
+        if let Some(rule) = target.fx().and_then(|fx| scope.fx_rule(fx)) {
+            return target
+                .group()
+                .is_some_and(|group| rule.groups.contains(group));
+        }
         match (self.owner(target), target.group()) {
             (_, Some(ParamGroup::Groups)) => scope.holds_groups(),
             (Some(strip), Some(group)) => scope.contains(strip, group),
@@ -348,6 +384,59 @@ impl Show {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Copies the current values of the FX instance `fx` (bypass,
+    /// parameters, plug-in values) into `scenes`, or into every scene that
+    /// is not locked when `scenes` is empty. In each scene they replace the
+    /// instance's old values. A scene that did not hold them gets them at
+    /// their place in capture order. A scope does not change, so a scene
+    /// whose scope does not hold the instance keeps the values but does not
+    /// recall them.
+    ///
+    /// # Errors
+    ///
+    /// [`ModelError::NotFound`] for a missing FX instance or a missing
+    /// named scene, and [`ModelError::SceneLocked`] for a named scene that
+    /// is locked.
+    pub(crate) fn update_fx_in_scenes(
+        &mut self,
+        fx: FxId,
+        scenes: &[SceneId],
+    ) -> Result<(), ModelError> {
+        self.fx(fx)?;
+        for id in scenes {
+            if self.scene(*id)?.locked {
+                return Err(ModelError::SceneLocked(*id));
+            }
+        }
+        let current = self.capture(&RecallScope(vec![ScopeRule {
+            strips: StripSet::Fx(fx),
+            groups: GroupSet::INSERTS,
+        }]));
+        let rank: HashMap<ParamRef, usize> = (self.capture_order().enumerate())
+            .map(|(rank, target)| (target, rank))
+            .collect();
+        let first = current
+            .first()
+            .and_then(|setting| rank.get(&setting.target));
+        let chosen = |scene: &Scene| {
+            if scenes.is_empty() {
+                !scene.locked
+            } else {
+                scenes.contains(&scene.id)
+            }
+        };
+        for scene in self.scenes.iter_mut().filter(|scene| chosen(scene)) {
+            scene
+                .values
+                .retain(|setting| setting.target.fx() != Some(fx));
+            let at = (scene.values.iter())
+                .position(|setting| rank.get(&setting.target) > first)
+                .unwrap_or(scene.values.len());
+            scene.values.splice(at..at, current.iter().copied());
+        }
+        Ok(())
     }
 
     /// The scene after `scene` in number order, or the first scene for

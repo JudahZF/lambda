@@ -304,7 +304,8 @@ impl Layout {
     /// [`Layout::latency`]. It does not cover the alignment delay of a
     /// channel or the delay of a bus: they are the operator's offset.
     /// Kinds outside `supported` are pass-through placeholders with no
-    /// latency or DSP cost.
+    /// latency or DSP cost. A disabled FX instance is not in the layout:
+    /// its position is empty.
     pub fn new(show: &Show, config: PlanConfig, supported: crate::FxKinds) -> Self {
         let channels = show.channels.len();
         let views: Vec<_> = show.strips().collect();
@@ -442,10 +443,11 @@ impl Layout {
     }
 }
 
-/// The strips, their insert ranges (including disabled placeholders) and
-/// their racks. A rack is each contiguous run of plug-ins that run; empty
-/// insert positions do not split a run. It has one block of latency plus
-/// its reserve.
+/// The strips, their insert ranges (including placeholders) and their
+/// racks. A disabled instance is left out, as an empty position. A rack is
+/// each contiguous run of plug-ins that run; empty positions (also those of
+/// disabled instances) do not split a run, a placeholder does. It has one
+/// block of latency plus its reserve.
 fn strip_plans(
     show: &Show,
     config: PlanConfig,
@@ -463,6 +465,7 @@ fn strip_plans(
             .iter()
             .flatten()
             .filter_map(|id| show.fx(*id).ok())
+            .filter(|instance| !instance.disabled)
         {
             let index = fx.len();
             let active = match instance.plugin.as_deref() {
