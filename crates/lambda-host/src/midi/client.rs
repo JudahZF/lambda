@@ -267,6 +267,10 @@ mod tests {
         ));
         snapshot(&mut link, &mut inbox, &show, Revision(0));
         assert!(link.ready().is_some());
+        assert!(
+            link.take_changes().replaced,
+            "the first snapshot is a new show"
+        );
         let set = ParamSet {
             target: ParamRef::Channel(show.channels[0].id, ChannelParam::Mute),
             value: ParamValue::Switch(true),

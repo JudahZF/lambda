@@ -599,7 +599,7 @@ impl Worker {
             }
         }
         let changes = self.link.take_changes();
-        let Some(show) = self.link.show() else {
+        let Some(show) = self.link.show().filter(|_| !self.outputs.is_empty()) else {
             return;
         };
         if changes.replaced || changes.edited || !changes.sets.is_empty() {
