@@ -1,7 +1,8 @@
 # Lambda UI design
 
 Status: implemented 6 November 2026; mix mode (§4.1), the verbs (§3.1),
-names and the layer drag 9 November 2026. It
+names and the layer drag 9 November 2026; Go, Undo recall, scene notes and
+the scene lock (§6b) 10 November 2026. It
 replaces the Quanta Bench style (one monospace face, hairline columns,
 inverted selection). The style is
 Superposition's (`../superposition/docs/ui-design.md`), after T3 Code's
@@ -56,8 +57,9 @@ Type (12 px text on a 16 px line):
 | Mono | Plex Mono 400 | 11 | levels, routes, counts, readouts |
 | MonoSmall | Plex Mono 400 | 10 | fader and meter scales, slot numbers |
 
-Heights: top bar 52 px, banner 42 px (a 36 px card), name bar 64 px,
-buttons and tabs 26 px, toggles, pickers and rows 22 px, chips 18 px.
+Heights: top bar 52 px, banner 42 px (a 36 px card), name bar 64 px, the
+Go button 44 px, buttons and tabs 26 px, toggles, pickers and rows 22 px,
+chips 18 px.
 
 ## 3. Frame
 
@@ -389,6 +391,37 @@ when the I/O channel feeds or is fed by another row. A stereo row has one
 cell per pair. A click patches or removes; a press and a drag down the grid
 patches the rows one to one to the next channels, in one transaction. An
 output patch that replaces another source names it and waits for Replace.
+
+## 6b. Scenes
+
+Three columns: the scene list, the selected scene, and the recall scope
+editor. Scene recall stays on this screen (decision 7).
+
+The list column starts with Go (`large_button`): a 44 px primary button as
+wide as the column that names the next scene, `Go: 12 Interval`. With no
+next scene it says `Go`, is off, and its hover says how to choose one.
+Under it, Previous and Next move the next scene one scene down or up in
+number order, with no recall, and "Undo recall" takes back the last
+recall. Undo recall is on only while the engine can undo
+(`ScenePointers::undo`), and its hover says that values changed since the
+recall go back too. It needs no second click: a recall of the same scene
+does the recall again.
+
+The list is in scene number order. At the left of a row, a word beside a
+dot names the pointers: `Next` (accent), `Last` (success) or `Last, next`.
+A locked scene's row says `Locked` before its ramp time. A click on a row
+selects the scene for editing; it does not recall it. Under the list, the
+store form.
+
+The selected scene: its number and name (Rename edits both in place),
+Recall and "Set as next" (off when it is the next scene), then Update and
+Remove, each with a second click. A locked scene has Update and Remove off,
+and their hover says why. Then Notes, a text field that commits on Enter or
+when it loses focus, the Locked switch, and the ramp times.
+
+The scope editor shows the selected scene's scope or the recall safes. For
+a locked scene, a line says that the scope is locked, and the grid does not
+react and gives the reason on hover.
 
 ## 7. Not done
 

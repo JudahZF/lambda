@@ -456,6 +456,32 @@ size), `RackWindow` (too little worker time in the block), `PluginWorkers`
 (more worker processes than the cap) or `PluginCores` (no plug-in core
 set).
 
+### Scenes
+
+`Request::Scene(SceneRequest)` stores, changes and recalls scenes. The
+engine sends each result to every client as deltas.
+
+- `Recall(scene)` recalls a scene; `Go` recalls the show's next scene
+  (`Show::pointers.next`). Each makes the scene the last scene
+  (`pointers.last`) and the scene after it, by scene number, the next
+  scene, in one `Edit::SetScenePointers` after the recall's parameter
+  sets. `Go` with no next scene answers `Failed(NothingToRecall)`.
+- `Next`, `Previous` and `SetNext(scene)` (or `SetNext` with no scene)
+  move the next scene with no recall. From none, `Next` goes to the first
+  scene and `Previous` to the last; past the last scene, `Next` goes to
+  none; `Previous` stays on the first scene. A move that changes nothing
+  answers `Done` and sends no delta.
+- `Undo` takes back the last recall, from any client, MIDI or OSC: the
+  values that it changed go back over the scene's ramp time, also values
+  changed since, and the pointers go back. `pointers.undo` is true while
+  the engine can undo; else `Undo` answers `Failed(NothingToRecall)`. One
+  level only. A new recall replaces what Undo takes back. A show load, a
+  new show, an engine restart, and an edit that removes an object whose
+  value the recall set or a scene that a pointer named before it, end it.
+- A locked scene (`Scene::locked`) refuses `Update`, `Scope` and
+  `RemoveScene` with `Invalid(SceneLocked)`. Change its name, number,
+  ramp, notes (`Scene::notes`) and lock with `Edit::PutScene`.
+
 ### Engines that are not in control
 
 An engine that follows the other engine of its protected group is not in
