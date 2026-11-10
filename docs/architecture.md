@@ -1524,7 +1524,13 @@ comes at the start of block N + 1 at the earliest, and the publication of
 block N comes at most at the admitted end of the rack's layer; so the
 window is a lower bound of the time to the read while the schedule holds
 (a late block start shortens it by its lateness). Segments of a mixed rack
-derive their own deadlines from it (`Hop`).
+derive their own deadlines from it (`Hop`). A one-segment worker does not
+use the deadline; only the read decides. So a measurement that needs a
+shorter window than its show has caps it (`HostConfig::rack_window_cap`,
+`best_path --rack-window`): the lane then counts a completion that the
+worker published later than the publication plus the capped window as a
+miss (`Read::Late`, the gate closes, the worker is replaced), as if the
+read came at the deadline. Products leave it `None`.
 
 **Replacement.** A miss or a fault closes the lane's gate, and the lane asks
 for a quiet bank. When it is quiet, the supervisor stops the first
@@ -1565,17 +1571,24 @@ runs under load). They are smoke values: the 8-hour soaks replace them.
 | Windows | 64 (200 µs), 128 (133 µs) | 12, 24; 32 (clean only at a whole block) |
 | mixed | 128 (367 µs: the clean 533 µs less one hop margin of 167 µs) | every other size |
 
-On macOS the default table holds smoke values from 10 November 2026 (MacBook
-Pro, M4 Pro, macOS 27.2): `best_path` with Lambda Test FX in a native rack,
-48 kHz on BlackHole 64ch, 60 s at each block size, with no miss, fault,
-deadline miss or underrun. The rack windows of those runs were almost a
-whole block, and shorter windows are not measured, so each floor is the
-window of its run (rounded down to 10 µs). A show whose rack layer ends
-later in the block is refused (`RackWindow`).
+On macOS the default table holds smoke values from 10 November 2026: 60 s
+step-down runs on one MacBook Pro (M4 Pro, macOS 27.2, mostly on battery)
+with one plug-in, Lambda Test FX, in a native rack, 48 kHz on BlackHole
+64ch, while the user's own Lambda app ran (`best_path --rack-window`, see "Deadline").
+At 32, 64, 128 and 256 frames every window from 150 µs to a whole block ran
+with no rack miss, fault or replacement; 100 µs missed at 32, 128 and 256
+frames, and at 64 frames once at a worker's start; 75 and 50 µs missed at
+every size. Each floor is twice the shortest clean window. One more 60 s
+run at 300 µs was clean at 32, 64 and 128 frames and had one miss at 256
+frames, so 256 is not qualified. With the default
+budget (70 %) admission never gives a window below 30 % of a block, so at 64
+frames and more the floor refuses no show that the DSP budget admits; at 32
+frames (30 % is 200 µs) a show whose schedule up to the rack's layer ends
+after 55 % of the block is refused (`RackWindow`).
 
 | Platform (macOS) | Qualified blocks (floor) | Not qualified |
 | --- | --- | --- |
-| native | 32 (660 µs), 64 (1320 µs), 128 (2640 µs) | 12, 24, 256 (not measured) |
+| native | 32, 64 and 128 (300 µs: twice the clean 150 µs) | 12, 24 (not measured); 256 (a miss at 300 µs) |
 | Windows, mixed | none: macOS runs no Windows plug-ins | every size |
 
 **Real-time risk.** In P1, a worker replacement after a miss stalled the

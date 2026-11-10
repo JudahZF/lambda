@@ -143,6 +143,10 @@ pub struct SupervisorConfig {
     /// The plug-in cores. Workers are pinned to them.
     #[cfg(target_os = "linux")]
     pub cores: Vec<usize>,
+    /// Measurement only (`best_path --rack-window`), `None` in a product.
+    /// Caps each rack's window; a worker that completes later than the
+    /// capped window after the publication is a rack miss.
+    pub window_cap: Option<Duration>,
 }
 
 /// What the control thread reads: the catalogue and the notes.

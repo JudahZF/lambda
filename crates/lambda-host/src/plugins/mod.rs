@@ -66,6 +66,7 @@ impl PluginHost {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let generations = Arc::new(AtomicU64::new(1));
         let (commands, receiver) = mpsc::channel();
+        let window_cap = config.window_cap;
         let supervisor = Supervisor::new(config, Arc::clone(&shared), Arc::clone(&generations));
         let thread = thread::Builder::new()
             .name("lambda-plugins".into())
@@ -76,6 +77,7 @@ impl PluginHost {
                 shared,
                 generations,
                 next_rack: Arc::new(AtomicU64::new(1)),
+                window_cap,
             },
             thread: Some(thread),
         })
@@ -103,6 +105,8 @@ pub struct Plugins {
     shared: Arc<Mutex<Shared>>,
     generations: Arc<AtomicU64>,
     next_rack: Arc<AtomicU64>,
+    /// [`SupervisorConfig::window_cap`].
+    window_cap: Option<Duration>,
 }
 
 impl std::fmt::Debug for Plugins {
@@ -170,6 +174,7 @@ impl Plugins {
             spec.block.frames(),
             spec.plugins.len(),
             spec.window,
+            self.window_cap,
             (id, self.commands.clone()),
         );
         let open = OpenRack {

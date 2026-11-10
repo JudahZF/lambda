@@ -97,6 +97,7 @@ fn start() -> Rig {
         helpers: var("LAMBDA_PLUGIN_HELPERS"),
         folders: Some(vec![folder.clone()]),
         dir: dir.clone(),
+        window_cap: None,
     })
     .unwrap();
     let mut handle = host.handle();
