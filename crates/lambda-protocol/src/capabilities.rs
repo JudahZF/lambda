@@ -1,6 +1,6 @@
 //! Engine capabilities: what an engine runs and what it admits.
 
-use lambda_model::{BusProfile, DirectTap, FxId, FxKind, InsertCount, PacketTime, SampleRate};
+use lambda_model::{BusProfile, DirectTap, FxId, FxKind, PacketTime, SampleRate};
 use minicbor::{Decode, Encode};
 
 /// The kind of engine. CDDL `engine-kind`.
@@ -174,9 +174,6 @@ pub struct Capabilities {
     /// tolerant decoder exists.
     #[n(5)]
     pub fx: Vec<FxSupport>,
-    /// Key 6: the channel insert counts that it runs.
-    #[n(6)]
-    pub insert_counts: Vec<InsertCount>,
     /// Key 7: the bus input profiles that it runs.
     #[n(7)]
     pub bus_profiles: Vec<BusProfile>,

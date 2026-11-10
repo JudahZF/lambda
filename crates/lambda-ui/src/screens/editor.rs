@@ -18,8 +18,8 @@
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     BusId, BusParam, BusProfile, BusSend, ChannelParam, Colour, Edit, FxInstance, InsertSlot,
-    ObjectRef, ParamRef, ParamValue, PreFaderPoint, SendParam, Show, Solo, SourceSide, StereoMode,
-    Strip, StripRef, Tap, Width, range,
+    ObjectRef, ParamRef, ParamValue, PreFaderPoint, STRIP_INSERTS, SendParam, Show, Solo,
+    SourceSide, StereoMode, Strip, StripRef, Tap, Width, range,
 };
 
 use crate::app::{Armed, Cx, Overlay, Target};
@@ -29,13 +29,12 @@ use crate::screens::fx;
 use crate::screens::mixer::{self, strip_label};
 use crate::screens::notice::reason_text;
 use crate::screens::strip::{
-    Base, FaderLook, SLOTS, SlotState, base_param, fader, find_send, input_label, paint_rail,
-    peaks, placeholder_text, rail_colour, reduction, rejected, verb_target, width_name,
+    Base, FaderLook, SlotState, base_param, fader, find_send, input_label, paint_rail, peaks,
+    placeholder_text, rail_colour, reduction, rejected, verb_target, width_name,
 };
 use crate::theme::widgets::{
-    ButtonKind, ChipTone, button, card, chip, dashed_rect, drop_target, galley, hatched_rect,
-    inline_slider, note, paint_state, paint_text, slider, text, text_field, toggle, toggle_at,
-    two_step,
+    ButtonKind, ChipTone, button, card, chip, dashed_rect, drop_target, galley, inline_slider,
+    note, paint_state, paint_text, slider, text, text_field, toggle, toggle_at, two_step,
 };
 use crate::theme::{CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, radius, shadow, space};
 
@@ -174,18 +173,12 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     output(ui, cx, show, strip, output_rect);
 }
 
-/// The kind of a strip in words: `Channel, mono, 4 inserts`.
+/// The kind of a strip in words: `Channel, mono`.
 pub fn kind_text(show: &Show, strip: StripRef) -> String {
     match strip {
         StripRef::Channel(id) => show.channel(id).map_or_else(
             |_| String::new(),
-            |ch| {
-                format!(
-                    "Channel, {}, {} inserts",
-                    width_name(ch.width),
-                    ch.inserts.len()
-                )
-            },
+            |ch| format!("Channel, {}", width_name(ch.width)),
         ),
         StripRef::Bus(id) => show.bus(id).map_or_else(
             |_| String::new(),
@@ -239,12 +232,6 @@ fn header_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: 
         );
         chip(&mut row, &input, tone, false);
     }
-    chip(
-        &mut row,
-        &format!("{} inserts", view.inserts().len()),
-        ChipTone::Quiet,
-        false,
-    );
     if rejected(cx, show, strip) {
         chip(&mut row, "Rejected", ChipTone::Fault, false);
     }
@@ -389,7 +376,7 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
     let Ok(view) = show.strip(strip) else {
         return rect.left();
     };
-    let count = f32::from(SLOTS) + 1.0;
+    let count = f32::from(STRIP_INSERTS) + 1.0;
     let width = (rect.width() - space::S6 * (count - 1.0)) / count;
     let tile_top = rect.top() + LINE + space::S4;
     let tile = |index: f32| {
@@ -415,9 +402,9 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
         cx.view.insert = None;
     }
     let first_empty = view.inserts().iter().position(Option::is_none);
-    for index in 0..SLOTS {
+    for (index, position) in (0u8..).zip(view.inserts()) {
         let rect = tile(f32::from(index) + 1.0);
-        let (state, instance) = SlotState::of(cx, show, strip, view.inserts(), index);
+        let (state, instance) = SlotState::of(cx, show, strip, *position, index);
         let selected = cx.view.insert == Some(index);
         if selected {
             caret = rect.center().x;
@@ -434,7 +421,7 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
             // A move goes to an empty position only: `MoveFx` needs one, so
             // two moves cannot swap two FX.
             let to = ui.ctx().pointer_latest_pos().and_then(|pos| {
-                (0..SLOTS).find(|to| {
+                (0..STRIP_INSERTS).find(|to| {
                     *to != index
                         && tile(f32::from(*to) + 1.0).contains(pos)
                         && matches!(view.inserts().get(usize::from(*to)), Some(None))
@@ -455,7 +442,7 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
             continue;
         }
         cx.view.insert = Some(index);
-        if instance.is_none() && state != SlotState::Absent && cx.online {
+        if instance.is_none() && cx.online {
             let slot = InsertSlot { strip, index };
             cx.view.overlay = Some((Overlay::FxPicker(slot), response.rect.left_bottom()));
         }
@@ -545,15 +532,14 @@ fn insert_block(
     selected: bool,
     add: bool,
 ) -> egui::Response {
-    let sense = match (state, instance) {
-        (SlotState::Absent, _) => Sense::hover(),
-        (_, Some(_)) if cx.online && cx.view.verb.is_none() => Sense::click_and_drag(),
-        _ => Sense::click(),
+    let sense = if instance.is_some() && cx.online && cx.view.verb.is_none() {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
     };
     let response = ui.interact(rect, Id::new(("block-insert", strip, index)), sense);
-    let hovered = response.hovered() && state != SlotState::Absent;
+    let hovered = response.hovered();
     match (state, instance) {
-        (SlotState::Absent, _) => hatched_rect(ui, rect),
         (_, None) if state != SlotState::Missing => {
             if hovered {
                 ui.painter()
@@ -583,26 +569,18 @@ fn insert_block(
         }
     }
     let inner = rect.shrink2(Vec2::new(space::S10, space::S10));
-    let label_token = if state == SlotState::Absent {
-        Token::Faint
-    } else {
-        Token::Dim
-    };
     paint_text(
         ui,
         Pos2::new(inner.left(), inner.top() + LINE / 2.0),
         Align2::LEFT_CENTER,
         format!("Insert {}", index + 1),
         Role::Label,
-        label_token,
+        Token::Dim,
         inner.width(),
     );
     block_content(ui, cx, inner, state, instance, add);
     match (state, instance) {
         (SlotState::NotRunning, Some(fx)) => response.on_hover_text(placeholder_text(fx.kind)),
-        (SlotState::Absent, _) => {
-            response.on_hover_text(format!("This strip has no insert {}.", index + 1))
-        }
         _ => response,
     }
 }
@@ -619,17 +597,6 @@ fn block_content(
 ) {
     let (dot, word) = state.look();
     match (state, instance) {
-        (SlotState::Absent, _) => {
-            paint_text(
-                ui,
-                Pos2::new(inner.left(), inner.bottom() - LINE / 2.0),
-                Align2::LEFT_CENTER,
-                "No position",
-                Role::Label,
-                Token::Faint,
-                inner.width(),
-            );
-        }
         (SlotState::Missing, _) => {
             paint_state(
                 ui,
@@ -768,10 +735,13 @@ fn popout(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
             match cx.view.insert {
                 None => input_page(ui, cx, show, strip),
                 Some(index) => {
-                    let (state, instance) = SlotState::of(cx, show, strip, view.inserts(), index);
+                    let Some(position) = view.inserts().get(usize::from(index)) else {
+                        return;
+                    };
+                    let (state, instance) = SlotState::of(cx, show, strip, *position, index);
                     match instance {
                         Some(fx) => fx_page(ui, cx, show, strip, index, state, fx),
-                        None => empty_page(ui, cx, strip, index, state),
+                        None => empty_page(ui, cx, strip, index),
                     }
                 }
             }
@@ -1152,17 +1122,9 @@ fn fx_page(
 }
 
 /// An empty insert: what it is, and Add FX.
-fn empty_page(ui: &mut Ui, cx: &mut Cx<'_>, strip: StripRef, index: u8, state: SlotState) {
-    let (title, detail) = if state == SlotState::Absent {
-        ("No position", "This strip has fewer inserts.")
-    } else {
-        ("Empty", "No FX in this position.")
-    };
-    popout_title(ui, &format!("Insert {}", index + 1), title, None);
-    note(ui, detail, Token::Dim);
-    if state == SlotState::Absent {
-        return;
-    }
+fn empty_page(ui: &mut Ui, cx: &mut Cx<'_>, strip: StripRef, index: u8) {
+    popout_title(ui, &format!("Insert {}", index + 1), "Empty", None);
+    note(ui, "No FX in this position.", Token::Dim);
     ui.add_space(space::S12);
     let add = button(ui, "Add FX…", ButtonKind::Primary, cx.online);
     if add.clicked() {

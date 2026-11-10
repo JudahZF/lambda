@@ -8,8 +8,8 @@ use std::num::NonZeroU8;
 use egui::{Event, Pos2};
 use lambda_model::{
     Aes67Receive, Aes67Send, BusPreset, Change, Channel, ChannelId, ChannelParam, ClockSource,
-    CueSource, DirectTap, Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, Layer,
-    LayerId, LayerItem, MidiAction, MidiChannel, MidiMessage, MidiPattern, ObjectRef, OutputPatch,
+    CueSource, DirectTap, Edit, FxKind, InputPatch, InsertSlot, IoChannel, Layer, LayerId,
+    LayerItem, MidiAction, MidiChannel, MidiMessage, MidiPattern, ObjectRef, OutputPatch,
     OutputSource, PacketTime, ParamGroup, ParamRef, ParamSet, ParamValue, PtpDomain, SendParam,
     Show, SourceSide, StreamId, StripRef, U7, Width,
 };
@@ -1334,7 +1334,6 @@ fn layers_page_the_strips() {
             ChannelId(Uuid::from_u128(0x100 + number)),
             format!("Ch {number}"),
             Width::Mono,
-            InsertCount::Four,
         ));
     }
     let fake = FakeLink::new(show);

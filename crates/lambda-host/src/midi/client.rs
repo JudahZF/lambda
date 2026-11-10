@@ -209,8 +209,8 @@ impl ControlLink {
 mod tests {
     use lambda_dsp::{SampleRate, Width};
     use lambda_model::{
-        Change, Channel, ChannelId, ChannelParam, ClockSource, InsertCount, ParamRef, ParamSet,
-        ParamValue, ShowId,
+        Change, Channel, ChannelId, ChannelParam, ClockSource, ParamRef, ParamSet, ParamValue,
+        ShowId,
     };
     use lambda_protocol::{Delta, EngineHello, EngineId, RunId, SceneRequest, Subscribed};
 
@@ -264,12 +264,8 @@ mod tests {
             SampleRate::Hz48000,
             ClockSource::Local(String::new()),
         );
-        show.channels.push(Channel::new(
-            ChannelId::generate(),
-            "One",
-            Width::Mono,
-            InsertCount::Four,
-        ));
+        show.channels
+            .push(Channel::new(ChannelId::generate(), "One", Width::Mono));
         snapshot(&mut link, &mut inbox, &show, Revision(0));
         assert!(link.ready().is_some());
         assert!(

@@ -517,7 +517,6 @@ mod tests {
             lambda_model::ChannelId(valid.id.0),
             "Duplicate ID",
             lambda_dsp::Width::Mono,
-            lambda_model::InsertCount::Four,
         );
         invalid.channels.push(channel.clone());
         invalid.channels.push(channel);

@@ -945,7 +945,7 @@ mod tests {
     use lambda_dsp::{FxKind, SampleRate, Width};
     use lambda_model::{
         Bus, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, Dca, FxInstance,
-        InsertCount, MuteGroup, Ramp, RecallScope, Scene, ShowId, Strip, Tap, ValueSpec,
+        MuteGroup, Ramp, RecallScope, Scene, ShowId, Strip, Tap, ValueSpec,
     };
 
     use super::*;
@@ -957,18 +957,10 @@ mod tests {
             SampleRate::Hz48000,
             ClockSource::Local(String::new()),
         );
-        show.channels.push(Channel::new(
-            ChannelId::generate(),
-            "One",
-            Width::Mono,
-            InsertCount::Four,
-        ));
-        show.channels.push(Channel::new(
-            ChannelId::generate(),
-            "Two",
-            Width::Mono,
-            InsertCount::Four,
-        ));
+        show.channels
+            .push(Channel::new(ChannelId::generate(), "One", Width::Mono));
+        show.channels
+            .push(Channel::new(ChannelId::generate(), "Two", Width::Mono));
         show.buses.push(Bus::new(
             BusId::generate(),
             BusPreset::Main,
@@ -1239,12 +1231,7 @@ mod tests {
     /// A mono and a stereo channel, a stereo and a mono bus.
     fn every_width() -> Show {
         let mut show = show();
-        show.channels[1] = Channel::new(
-            ChannelId::generate(),
-            "Keys",
-            Width::Stereo,
-            InsertCount::Four,
-        );
+        show.channels[1] = Channel::new(ChannelId::generate(), "Keys", Width::Stereo);
         show.buses.push(Bus::new(
             BusId::generate(),
             BusPreset::Aux,

@@ -17,8 +17,8 @@ use lambda_host::clients::{Hub, Inbound, Inbox};
 use lambda_host::osc::{MAX_PACKET_BYTES, MAX_SUBSCRIBERS, OscServer, every_value};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId, ChannelParam,
-    ClockSource, InsertCount, ParamRef, ParamSet, ParamValue, Ramp, RecallScope, Scene, SceneId,
-    Show, ShowId, Tap,
+    ClockSource, ParamRef, ParamSet, ParamValue, Ramp, RecallScope, Scene, SceneId, Show, ShowId,
+    Tap,
 };
 use lambda_protocol::{
     ClientMessage, Delta, EngineHello, EngineId, EngineMessage, PROTOCOL_VERSION, Request,
@@ -140,12 +140,8 @@ fn show() -> Show {
         SampleRate::Hz48000,
         ClockSource::Local(String::new()),
     );
-    show.channels.push(Channel::new(
-        ChannelId::generate(),
-        "One",
-        Width::Mono,
-        InsertCount::Four,
-    ));
+    show.channels
+        .push(Channel::new(ChannelId::generate(), "One", Width::Mono));
     let bus = Bus::new(
         BusId::generate(),
         BusPreset::Aux,

@@ -6,9 +6,9 @@
 mod support;
 
 use lambda_model::{
-    Channel, ChannelId, ChannelParam, Dca, DcaId, Edit, InsertCount, LayerItem, LayerSize,
-    MidiAction, MuteGroup, MuteGroupId, ParamRef, Ramp, RecallScope, Scene, SceneId, SceneStep,
-    Show, SoftKey, SoftKeyAction, SoftKeyId, Solo, StripRef, Width,
+    Channel, ChannelId, ChannelParam, Dca, DcaId, Edit, LayerItem, LayerSize, MidiAction,
+    MuteGroup, MuteGroupId, ParamRef, Ramp, RecallScope, Scene, SceneId, SceneStep, Show, SoftKey,
+    SoftKeyAction, SoftKeyId, Solo, StripRef, Width,
 };
 use lambda_ui::{FakeLink, Overlay, Screen};
 use support::harness::{Harness, Painted, contains, find, last_edits, shows};
@@ -240,7 +240,7 @@ fn spill_shows_the_dca_members_and_esc_ends_it_before_the_mix() {
     drums.members = vec![StripRef::Channel(KEYS), StripRef::Channel(KICK)];
     for n in 1..=8 {
         let id = ChannelId(Uuid::from_u128(0x600 + n));
-        let tom = Channel::new(id, format!("Tom {n}"), Width::Mono, InsertCount::Four);
+        let tom = Channel::new(id, format!("Tom {n}"), Width::Mono);
         fixture.channels.push(tom);
         drums.members.push(StripRef::Channel(id));
     }

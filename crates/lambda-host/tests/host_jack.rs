@@ -15,8 +15,8 @@ use lambda_host::host::{CHECK_INTERVAL, ClockStatus, CostSource};
 use lambda_host::server::{Server, ServerConfig};
 use lambda_host::{Calibration, Host};
 use lambda_model::{
-    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, Edit, InputPatch, InsertCount,
-    IoChannel, OutputPatch, OutputSource, SampleRate, SourceSide, StripRef, Tap, Width,
+    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, Edit, InputPatch, IoChannel,
+    OutputPatch, OutputSource, SampleRate, SourceSide, StripRef, Tap, Width,
 };
 use lambda_protocol::{
     ClientHello, ClientMessage, EngineMessage, HostChange, HostEffect, HostRequest,
@@ -36,12 +36,7 @@ fn running_clock(host: &Host) -> Option<ClockInfo> {
 
 /// Input 1 to a mono channel, to a mono main bus, to output 1.
 fn passthrough() -> Vec<Edit> {
-    let channel = Channel::new(
-        ChannelId::generate(),
-        "In 1",
-        Width::Mono,
-        InsertCount::Four,
-    );
+    let channel = Channel::new(ChannelId::generate(), "In 1", Width::Mono);
     let bus = Bus::new(
         BusId::generate(),
         BusPreset::Main,

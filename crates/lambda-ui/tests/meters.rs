@@ -9,8 +9,7 @@ mod support;
 
 use egui::{Pos2, RawInput, Rect, Shape, Vec2};
 use lambda_model::{
-    Channel, ChannelId, InsertCount, IoChannel, OutputPatch, OutputSource, Show, Strip, StripRef,
-    Width,
+    Channel, ChannelId, IoChannel, OutputPatch, OutputSource, Show, Strip, StripRef, Width,
 };
 use lambda_protocol::{MeterFrame, MeterSupport, StripMeters};
 use lambda_ui::theme::Token;
@@ -128,7 +127,7 @@ fn meters_screen_draws_every_strip() {
     large.channels = (0..128)
         .map(|index| {
             let id = ChannelId(Uuid::from_u128(0x1000 + index));
-            Channel::new(id, format!("Ch {index}"), Width::Mono, InsertCount::Four)
+            Channel::new(id, format!("Ch {index}"), Width::Mono)
         })
         .collect();
     let (_fake, mut ui) = start(large, Some(METERS));

@@ -79,9 +79,8 @@ use lambda_host::host::ClockStatus;
 use lambda_host::plugin_settings::{PluginSettings, QualifiedBlock, parse_cores, parse_row};
 use lambda_host::{Calibration, DataDir, Host, HostConfig, Paths};
 use lambda_model::{
-    Channel, ChannelId, ClockSource, DirectTap, FxId, FxInstance, FxKind, InputPatch, InsertCount,
-    IoChannel, OutputPatch, OutputSource, PluginPlatform, SampleRate, Show, ShowId, SourceSide,
-    Width, cbor,
+    Channel, ChannelId, ClockSource, DirectTap, FxId, FxInstance, FxKind, InputPatch, IoChannel,
+    OutputPatch, OutputSource, PluginPlatform, SampleRate, Show, ShowId, SourceSide, Width, cbor,
 };
 #[cfg(unix)]
 use lambda_model::{Edit, InsertSlot, StripRef};
@@ -194,7 +193,7 @@ fn best_path_show(device: &str, rate: SampleRate) -> Show {
     );
     let channel_id = ChannelId::generate();
     let saturation = FxInstance::new(FxId::generate(), FxKind::ToneSaturation, Width::Mono);
-    let mut channel = Channel::new(channel_id, "Path", Width::Mono, InsertCount::Four);
+    let mut channel = Channel::new(channel_id, "Path", Width::Mono);
     channel.inserts[0] = Some(saturation.id);
     show.channels.push(channel);
     show.fx.push(saturation);

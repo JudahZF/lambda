@@ -310,8 +310,8 @@ mod tests {
     use super::*;
     use crate::{
         Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueParam, Dca,
-        DcaId, FxId, FxInstance, InsertCount, ModelError, MuteGroup, MuteGroupId, SendParam, Show,
-        ShowId, SoftKey, SoftKeyAction, SoftKeyId, Solo, SourceSide, Tap,
+        DcaId, FxId, FxInstance, ModelError, MuteGroup, MuteGroupId, SendParam, Show, ShowId,
+        SoftKey, SoftKeyAction, SoftKeyId, Solo, SourceSide, Tap,
     };
 
     /// A channel with a send to a bus and a reverb on its first insert.
@@ -328,8 +328,7 @@ mod tests {
             Width::Stereo,
             BusProfile::In32,
         );
-        let mut channel =
-            Channel::new(ChannelId::generate(), "Vox", Width::Mono, InsertCount::Four);
+        let mut channel = Channel::new(ChannelId::generate(), "Vox", Width::Mono);
         channel.sends.push(BusSend::new(bus.id, Tap::PostFader));
         let fx = FxInstance::new(FxId::generate(), FxKind::Reverb, Width::Mono);
         channel.inserts[0] = Some(fx.id);

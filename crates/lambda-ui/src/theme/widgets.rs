@@ -145,7 +145,7 @@ pub fn dashed_rect(ui: &Ui, rect: Rect, token: Token, corner: egui::CornerRadius
 }
 
 /// Diagonal hairlines across `rect`: a place that does not exist here,
-/// such as an insert position that a strip does not have.
+/// such as the routing cell of a bus to itself.
 pub fn hatched_rect(ui: &Ui, rect: Rect) {
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     painter.rect_stroke(

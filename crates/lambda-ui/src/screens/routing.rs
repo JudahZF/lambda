@@ -945,7 +945,7 @@ fn outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
 #[cfg(test)]
 mod tests {
     use lambda_model::{
-        Channel, ChannelId, ClockSource, InputPatch, InsertCount, IoChannel, SampleRate, ShowId,
+        Channel, ChannelId, ClockSource, InputPatch, IoChannel, SampleRate, ShowId,
     };
 
     use super::*;
@@ -960,12 +960,7 @@ mod tests {
             SampleRate::Hz48000,
             ClockSource::Tunnel,
         );
-        let mut kick = Channel::new(
-            ChannelId::generate(),
-            "Kick",
-            Width::Mono,
-            InsertCount::Four,
-        );
+        let mut kick = Channel::new(ChannelId::generate(), "Kick", Width::Mono);
         let main = Bus::new(
             BusId::generate(),
             BusPreset::Main,

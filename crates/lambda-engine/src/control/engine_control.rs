@@ -23,7 +23,7 @@ use super::history::History;
 use super::ramp::Ramps;
 use super::spectrum::Analyser;
 use super::{ClientId, METER_INTERVAL, Origin, Outgoing, Restart, TELEMETRY_INTERVAL};
-use crate::cost::{self, Admission, BUS_PROFILES, CostModel, INSERT_COUNTS, Policy};
+use crate::cost::{self, Admission, BUS_PROFILES, CostModel, Policy};
 use crate::engine::{EngineConfig, FxKinds};
 use crate::plan::{Layout, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS};
 use crate::rack::RackConfig;
@@ -268,7 +268,6 @@ impl EngineControl {
                 .filter(|&&kind| self.fx.contains(kind))
                 .map(|&kind| FxSupport { kind, schema: 1 })
                 .collect(),
-            insert_counts: INSERT_COUNTS.to_vec(),
             bus_profiles: BUS_PROFILES.to_vec(),
             workers: self.policy.pool.get(),
             budget: Budget {

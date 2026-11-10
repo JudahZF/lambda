@@ -17,7 +17,7 @@ use crate::patch::DirectTap;
 use crate::scene::{RecallScope, StripSet};
 use crate::show::{CueSource, Show};
 use crate::softkey::{MAX_SOFT_KEYS, SoftKeyAction};
-use crate::strip::{BUS_INSERTS, Bus, InsertCount, channel_count};
+use crate::strip::{Bus, STRIP_INSERTS, channel_count};
 use crate::template::MAX_TEMPLATE_INSERTS;
 
 /// The state of a bus in the cycle search.
@@ -32,10 +32,11 @@ enum Visit {
 impl Show {
     /// Checks every rule of the model: IDs are unique, references exist,
     /// values are in range (FX values against the catalogue, plug-in values
-    /// 0 to 1), plug-in data matches the kind and is in its limits, insert counts
-    /// and widths match, each FX instance sits in exactly one insert
-    /// position, the bus graph has no cycle, no bus needs more input
-    /// connections than its profile has, each side-chain key is on a kind
+    /// 0 to 1), plug-in data matches the kind and is in its limits, each
+    /// strip has [`STRIP_INSERTS`] insert positions, widths match, each FX
+    /// instance sits in exactly one insert position, the bus graph has no
+    /// cycle, no bus needs more input connections than its profile has,
+    /// each side-chain key is on a kind
     /// that takes one, names a strip that exists and makes no cycle through
     /// sends and keys, the AES67 streams fit the AES67
     /// channels without overlap, the layers are in their limits and name
@@ -116,13 +117,7 @@ impl Show {
         for strip in self.strips() {
             let at = strip.strip_ref();
             let count = strip.inserts().len();
-            let allowed = match at {
-                StripRef::Channel(_) => InsertCount::ALL
-                    .iter()
-                    .any(|c| usize::from(c.get()) == count),
-                StripRef::Bus(_) => count == BUS_INSERTS,
-            };
-            if !allowed {
+            if count != usize::from(STRIP_INSERTS) {
                 return Err(ModelError::InsertCount {
                     strip: at,
                     count: u32::try_from(count).unwrap_or(u32::MAX),

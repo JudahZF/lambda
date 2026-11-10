@@ -7,10 +7,6 @@
 //! Over the fader, a line holds the strip's clip latch while it is latched.
 //! The name is in the name bar under the screen.
 //!
-//! The column always shows eight insert slots, so every strip has the same
-//! rhythm. A slot for a position that the strip does not have (a channel
-//! with four inserts, or a bus) is hatched.
-//!
 //! Under PFL and AFL, Mix makes the strip the active mix. While a mix is
 //! active, a column's [`MixRole`] says what its lower part shows: the
 //! strip's own pan and fader, a send in a frame of the mix's colour, or
@@ -49,15 +45,13 @@ use crate::screens::patch::io_label;
 use crate::screens::{fx, meters};
 use crate::theme::widgets::{
     ChipTone, Typed, card, chip_at, chip_width, dashed_rect, dot, drag_position, focus_outline,
-    galley, hatched_rect, horizontal_meter, inline_slider, keep_drag, paint_state, paint_text,
-    parse_value, toggle_at, two_step, typed, vertical_meter,
+    galley, horizontal_meter, inline_slider, keep_drag, paint_state, paint_text, parse_value,
+    toggle_at, two_step, typed, vertical_meter,
 };
 use crate::theme::{CHIP, HAIRLINE, LINE, ROW, Role, Token, radius, space};
 
 /// The width of a strip column.
 pub const STRIP_WIDTH: f32 = 112.0;
-/// The insert slots that a column and the strip page always show.
-pub const SLOTS: u8 = 8;
 /// The height of an insert slot in a column.
 const SLOT: f32 = 19.0;
 /// The width of the small curve in an insert slot, and the narrowest slot
@@ -235,8 +229,6 @@ pub fn rejected(cx: &Cx<'_>, show: &Show, strip: StripRef) -> bool {
 /// The state of an insert position, as a dot and a word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotState {
-    /// The strip has no such position.
-    Absent,
     /// No FX.
     Empty,
     /// The FX runs.
@@ -252,17 +244,15 @@ pub enum SlotState {
 }
 
 impl SlotState {
-    /// The state of position `index` of `strip`, and its FX.
+    /// The state of position `index` of `strip`, which holds `position`,
+    /// and its FX.
     pub fn of<'a>(
         cx: &Cx<'_>,
         show: &'a Show,
         strip: StripRef,
-        inserts: &[Option<FxId>],
+        position: Option<FxId>,
         index: u8,
     ) -> (Self, Option<&'a FxInstance>) {
-        let Some(position) = inserts.get(usize::from(index)) else {
-            return (Self::Absent, None);
-        };
         let rejected = cx
             .mirror
             .rejection()
@@ -275,7 +265,7 @@ impl SlotState {
             };
             return (state, None);
         };
-        let Ok(instance) = show.fx(*fx) else {
+        let Ok(instance) = show.fx(fx) else {
             return (Self::Missing, None);
         };
         let state = if rejected {
@@ -293,7 +283,6 @@ impl SlotState {
     /// The dot and the word.
     pub const fn look(self) -> (Token, &'static str) {
         match self {
-            Self::Absent => (Token::Faint, "No position"),
             Self::Empty => (Token::Faint, "Empty"),
             Self::Ready => (Token::Success, "Ready"),
             Self::Bypassed => (Token::Faint, "Bypassed"),
@@ -309,7 +298,7 @@ impl SlotState {
             Self::Ready => Token::Text,
             Self::Bypassed => Token::Dim,
             Self::Missing | Self::Rejected => Token::Fault,
-            Self::Absent | Self::Empty | Self::NotRunning => Token::Faint,
+            Self::Empty | Self::NotRunning => Token::Faint,
         }
     }
 }
@@ -1373,18 +1362,14 @@ fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
     let width = ui.available_width();
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = space::S2;
-        for index in 0..SLOTS {
-            let (state, instance) = SlotState::of(cx, show, view.strip, view.inserts, index);
+        for (index, position) in (0u8..).zip(view.inserts) {
+            let (state, instance) = SlotState::of(cx, show, view.strip, *position, index);
             let slot = InsertSlot {
                 strip: view.strip,
                 index,
             };
             let target = Target::Insert(slot);
-            let interactive = match state {
-                SlotState::Absent => false,
-                SlotState::Empty => cx.online,
-                _ => true,
-            } || target.armed(cx, show);
+            let interactive = state != SlotState::Empty || cx.online || target.armed(cx, show);
             let sense = if interactive {
                 Sense::click()
             } else {
@@ -1399,9 +1384,6 @@ fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
             let response = match (state, instance) {
                 (SlotState::NotRunning, Some(fx)) => {
                     response.on_hover_text(placeholder_text(fx.kind))
-                }
-                (SlotState::Absent, _) => {
-                    response.on_hover_text(format!("This strip has no insert {}.", index + 1))
                 }
                 _ => response,
             };
@@ -1436,29 +1418,25 @@ fn paint_slot(
         return;
     }
     let painter = ui.painter();
-    let hovered = response.hovered() && state != SlotState::Absent;
-    match state {
-        SlotState::Absent => hatched_rect(ui, rect),
-        SlotState::Empty => {
-            if hovered && cx.online {
-                painter.rect_filled(rect, radius::CONTROL, Token::HoverFill.color());
-            }
-            dashed_rect(ui, rect, Token::Hairline, radius::CONTROL);
+    let hovered = response.hovered();
+    if state == SlotState::Empty {
+        if hovered && cx.online {
+            painter.rect_filled(rect, radius::CONTROL, Token::HoverFill.color());
         }
-        _ => {
-            let fill = if hovered {
-                Token::HoverFill
-            } else {
-                Token::Base
-            };
-            painter.rect_filled(rect, radius::CONTROL, fill.color());
-            painter.rect_stroke(
-                rect,
-                radius::CONTROL,
-                Token::Hairline.hairline(),
-                egui::StrokeKind::Inside,
-            );
-        }
+        dashed_rect(ui, rect, Token::Hairline, radius::CONTROL);
+    } else {
+        let fill = if hovered {
+            Token::HoverFill
+        } else {
+            Token::Base
+        };
+        painter.rect_filled(rect, radius::CONTROL, fill.color());
+        painter.rect_stroke(
+            rect,
+            radius::CONTROL,
+            Token::Hairline.hairline(),
+            egui::StrokeKind::Inside,
+        );
     }
     let number = paint_text(
         ui,

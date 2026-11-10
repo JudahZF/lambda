@@ -24,7 +24,7 @@ use lambda_engine::{DEFAULT_HISTORY, Engine, EngineConfig};
 use lambda_host::tunnel::{self, Endpoints, EngineApp, Query, TunnelControl};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, InputPatch,
-    InsertCount, IoChannel, OutputPatch, OutputSource, Show, ShowId, SourceSide, Tap,
+    IoChannel, OutputPatch, OutputSource, Show, ShowId, SourceSide, Tap,
 };
 use lambda_protocol::EngineId;
 use tunnel_device::{ClientError, DeviceIndex, Pending, SimDeviceSpec, SimSystem};
@@ -109,12 +109,8 @@ fn passthrough() -> Show {
             Width::Mono,
             BusProfile::In32,
         );
-        let mut channel = Channel::new(
-            ChannelId::generate(),
-            format!("Input {index}"),
-            Width::Mono,
-            InsertCount::Four,
-        );
+        let mut channel =
+            Channel::new(ChannelId::generate(), format!("Input {index}"), Width::Mono);
         channel.sends.push(BusSend::new(bus.id, Tap::PreFader));
         show.patch.inputs.push(InputPatch {
             channel: channel.id,

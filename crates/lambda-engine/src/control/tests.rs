@@ -8,8 +8,8 @@
 use std::num::NonZeroU16;
 
 use lambda_model::{
-    Channel, ChannelId, ClockSource, GroupSet, InsertCount, PacketTime, ParamGroup, PtpDomain,
-    RecallScope, SceneId, ScopeRule, ShowId, SourceSide, StripSet,
+    Channel, ChannelId, ClockSource, GroupSet, PacketTime, ParamGroup, PtpDomain, RecallScope,
+    SceneId, ScopeRule, ShowId, SourceSide, StripSet,
 };
 use lambda_model::{Scene, ScenePointers};
 use lambda_protocol::{Chunk, ProtocolVersion, SceneRequest, Transaction};
@@ -32,7 +32,7 @@ fn empty_show() -> Show {
 }
 
 fn channel(name: &str) -> Channel {
-    Channel::new(ChannelId::generate(), name, Width::Mono, InsertCount::Four)
+    Channel::new(ChannelId::generate(), name, Width::Mono)
 }
 
 fn config(history: usize, store: Option<ShowStore>) -> EngineConfig {

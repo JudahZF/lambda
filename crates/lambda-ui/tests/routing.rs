@@ -6,8 +6,8 @@ mod support;
 
 use egui::{Key, Pos2};
 use lambda_model::{
-    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, Edit, InsertCount, Show,
-    StripRef, Tap, Width,
+    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, Edit, Show, StripRef, Tap,
+    Width,
 };
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, find, last_edits, shows};
@@ -203,12 +203,8 @@ fn a_large_show_draws_only_the_cells_in_view() {
         .collect();
     show.channels = (0..64)
         .map(|index| {
-            let mut channel = Channel::new(
-                ChannelId::generate(),
-                format!("Ch {index}"),
-                Width::Mono,
-                InsertCount::Four,
-            );
+            let mut channel =
+                Channel::new(ChannelId::generate(), format!("Ch {index}"), Width::Mono);
             channel.sends = (show.buses.iter())
                 .map(|bus| BusSend::new(bus.id, Tap::PostFader))
                 .collect();

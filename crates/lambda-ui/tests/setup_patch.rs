@@ -7,7 +7,7 @@ mod support;
 use egui::Pos2;
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, Channel, ChannelId, ClockSource, Edit, InputPatch,
-    InsertCount, IoChannel, SampleRate, Show, ShowId, SourceSide, Width,
+    IoChannel, SampleRate, Show, ShowId, SourceSide, Width,
 };
 use lambda_protocol::{HostChange, HostRequest};
 use lambda_ui::fake::LOCAL_DEVICE;
@@ -30,11 +30,11 @@ fn local_show() -> Show {
     );
     show.apply(&[
         Edit::AddChannel {
-            channel: Channel::new(KICK, "Kick", Width::Mono, InsertCount::Four),
+            channel: Channel::new(KICK, "Kick", Width::Mono),
             at: 0,
         },
         Edit::AddChannel {
-            channel: Channel::new(KEYS, "Keys", Width::Stereo, InsertCount::Four),
+            channel: Channel::new(KEYS, "Keys", Width::Stereo),
             at: 1,
         },
         Edit::AddBus {

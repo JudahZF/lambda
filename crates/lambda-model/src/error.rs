@@ -36,15 +36,14 @@ pub enum ModelError {
         #[n(1)]
         to: ObjectRef,
     },
-    /// A strip has an insert count that its kind does not allow: 4 or 8 for
-    /// a channel, 4 for a bus.
-    #[error("{strip:?} has {count} insert positions")]
+    /// A strip does not have [`crate::STRIP_INSERTS`] insert positions.
+    #[error("{strip:?} has {count} insert positions, not {}", crate::STRIP_INSERTS)]
     #[n(3)]
     InsertCount {
         /// The strip.
         #[n(0)]
         strip: StripRef,
-        /// Its insert count.
+        /// Its number of insert positions.
         #[n(1)]
         count: u32,
     },

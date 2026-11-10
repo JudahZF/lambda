@@ -15,7 +15,7 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, FxId, FxInstance,
-    InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource, Show, ShowId, SourceSide, Tap,
+    InputPatch, IoChannel, OutputPatch, OutputSource, Show, ShowId, SourceSide, Tap,
 };
 
 const BLOCK: u16 = 64;
@@ -42,7 +42,7 @@ fn show(limited: bool) -> Show {
         Width::Mono,
         BusProfile::In32,
     );
-    let mut vox = Channel::new(ChannelId::generate(), "vox", Width::Mono, InsertCount::Four);
+    let mut vox = Channel::new(ChannelId::generate(), "vox", Width::Mono);
     vox.sends.push(BusSend::new(main.id, Tap::PostFader));
     vox.sends.push(BusSend::new(aux.id, Tap::PostFader));
     if limited {

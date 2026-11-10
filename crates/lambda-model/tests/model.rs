@@ -13,13 +13,13 @@ use std::num::NonZeroU8;
 use lambda_model::cbor::{self, CborError};
 use lambda_model::{
     Aes67, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId,
-    ChannelParam, ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertCount,
-    InsertSlot, IoChannel, Layer, LayerId, LayerItem, LayerSize, Layers, LoadError,
-    MAX_LATENCY_RESERVE, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MidiAction,
-    ModelError, ObjectRef, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind,
-    ParamRef, ParamSet, ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay,
-    STANDARD_TEMPLATE, SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo,
-    SourceSide, Starter, StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
+    ChannelParam, ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertSlot,
+    IoChannel, Layer, LayerId, LayerItem, LayerSize, Layers, LoadError, MAX_LATENCY_RESERVE,
+    MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MidiAction, ModelError, ObjectRef,
+    OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind, ParamRef, ParamSet,
+    ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay, STANDARD_TEMPLATE,
+    SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo, SourceSide, Starter,
+    StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
 };
 use uuid::Uuid;
 
@@ -57,6 +57,28 @@ fn load_rejects_unknown_format_and_rate() {
         load_show(&show),
         Err(LoadError::Cbor(CborError::UnknownValue))
     );
+}
+
+/// A show from before every strip had 8 insert positions holds lists of 4.
+/// Such a channel and bus load with 8 positions: the 4 stored ones, then 4
+/// empty. The old document is the example show with two lists cut to 4, so
+/// its insert arrays have the old length.
+#[test]
+fn a_show_with_four_insert_positions_loads_with_eight() {
+    let mut show = example_show();
+    show.channels[0].inserts.swap(1, 3);
+    let mut old = show.clone();
+    old.channels[0].inserts.truncate(4);
+    old.buses[2].inserts.truncate(4);
+    let loaded = load_show(&cbor::encode(&old)).unwrap();
+    let kick = &loaded.channels[0].inserts;
+    assert_eq!(
+        kick,
+        &[Some(HPF), None, None, Some(COMP), None, None, None, None]
+    );
+    assert_eq!(loaded.buses[2].inserts.len(), 8);
+    assert_eq!(loaded.buses[2].inserts[0], Some(REVERB));
+    assert_eq!(loaded, show);
 }
 
 /// A show without AES67 streams has no key 15, and a show with no layers at
@@ -239,15 +261,15 @@ fn validation_names_each_fault() {
             Box::new(|s| s.channels[0].inserts.push(None)),
             ModelError::InsertCount {
                 strip: StripRef::Channel(KICK),
-                count: 5,
+                count: 9,
             },
         ),
         (
             "bus insert count",
-            Box::new(|s| s.buses[0].inserts.resize(8, None)),
+            Box::new(|s| s.buses[0].inserts.truncate(4)),
             ModelError::InsertCount {
                 strip: StripRef::Bus(MAIN),
-                count: 8,
+                count: 4,
             },
         ),
         (
@@ -617,24 +639,14 @@ fn bus_fan_in_counts_stereo_sources_twice() {
         BusProfile::In32,
     ));
     for n in 0..16 {
-        let mut ch = Channel::new(
-            ChannelId(Uuid::from_u128(0x100 + n)),
-            "St",
-            Width::Stereo,
-            InsertCount::Four,
-        );
+        let mut ch = Channel::new(ChannelId(Uuid::from_u128(0x100 + n)), "St", Width::Stereo);
         ch.sends.push(BusSend::new(MAIN, Tap::PostFader));
         show.channels.push(ch);
     }
     assert_eq!(show.bus_inputs(MAIN), 32);
     show.validate().unwrap();
 
-    let mut mono = Channel::new(
-        ChannelId(Uuid::from_u128(0x200)),
-        "M",
-        Width::Mono,
-        InsertCount::Four,
-    );
+    let mut mono = Channel::new(ChannelId(Uuid::from_u128(0x200)), "M", Width::Mono);
     mono.sends.push(BusSend::new(MAIN, Tap::PostFader));
     let edit = Edit::AddChannel {
         channel: mono,
@@ -695,12 +707,12 @@ fn failed_edits_leave_the_show_unchanged() {
                 fx: new_fx,
                 slot: InsertSlot {
                     strip: StripRef::Channel(KICK),
-                    index: 4,
+                    index: 8,
                 },
             },
             ModelError::NoSuchSlot(InsertSlot {
                 strip: StripRef::Channel(KICK),
-                index: 4,
+                index: 8,
             }),
         ),
         (
@@ -1140,37 +1152,41 @@ fn template_fills_inserts_on_creation() {
     };
     let lead = ChannelId(Uuid::from_u128(0x14));
     let edits = template
-        .edits(
-            Channel::new(lead, "Lead", Width::Mono, InsertCount::Four),
-            3,
-            &mut new_id,
-        )
+        .edits(Channel::new(lead, "Lead", Width::Mono), 3, &mut new_id)
         .unwrap();
     show.apply(&edits).unwrap();
     let ch = show.channel(lead).unwrap();
     let ids = [FxId(Uuid::from_u128(0x61)), FxId(Uuid::from_u128(0x62))];
-    assert_eq!(ch.inserts, [Some(ids[0]), None, Some(ids[1]), None]);
+    assert_eq!(
+        ch.inserts,
+        [
+            Some(ids[0]),
+            None,
+            Some(ids[1]),
+            None,
+            None,
+            None,
+            None,
+            None
+        ]
+    );
     assert_eq!(show.fx(ids[1]).unwrap().kind, FxKind::Compressor);
     // The example template bypasses its compressor position only.
     assert!(!show.fx(ids[0]).unwrap().bypass);
     assert!(show.fx(ids[1]).unwrap().bypass);
 
     let mut long = template;
-    long.inserts.resize(5, None);
+    long.inserts.resize(8, None);
     long.inserts.push(Some(TemplateFx {
         kind: FxKind::Gate,
         params: lambda_model::ParamValues::default(),
         bypass: false,
     }));
     assert_eq!(
-        long.edits(
-            Channel::new(lead, "Lead", Width::Mono, InsertCount::Four),
-            0,
-            &mut new_id
-        ),
+        long.edits(Channel::new(lead, "Lead", Width::Mono), 0, &mut new_id),
         Err(ModelError::TemplateTooLong {
             template: VOCAL,
-            positions: 6,
+            positions: 9,
         })
     );
 }
@@ -1233,7 +1249,8 @@ fn standard_template_is_flat() {
     let fx: Vec<&FxInstance> = channel
         .inserts
         .iter()
-        .map(|id| show.fx(id.unwrap()).unwrap())
+        .flatten()
+        .map(|id| show.fx(*id).unwrap())
         .collect();
     let kinds: Vec<(FxKind, bool)> = fx.iter().map(|fx| (fx.kind, fx.bypass)).collect();
     assert_eq!(

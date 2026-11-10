@@ -123,8 +123,8 @@ impl Feedback {
 mod tests {
     use lambda_dsp::{SampleRate, Width};
     use lambda_model::{
-        Channel, ChannelId, ChannelParam, ClockSource, InsertCount, MidiChannel, ParamRef, SceneId,
-        ShowId, StripRef,
+        Channel, ChannelId, ChannelParam, ClockSource, MidiChannel, ParamRef, SceneId, ShowId,
+        StripRef,
     };
 
     use super::*;
@@ -171,8 +171,7 @@ mod tests {
             ClockSource::Local(String::new()),
         );
         let id = ChannelId::generate();
-        show.channels
-            .push(Channel::new(id, "One", Width::Mono, InsertCount::Four));
+        show.channels.push(Channel::new(id, "One", Width::Mono));
         show.channels[0].mute = true;
         show.channels[0].fader_db = 10.0;
         let mute = MidiAction::ToggleMute(StripRef::Channel(id));

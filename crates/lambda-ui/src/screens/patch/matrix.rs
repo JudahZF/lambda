@@ -667,8 +667,7 @@ fn paint_headers(ui: &Ui, rect: Rect, view: Rect, rows: &[Row], count: u16) {
 #[cfg(test)]
 mod tests {
     use lambda_model::{
-        Bus, BusId, BusPreset, BusProfile, Channel, ChannelId, ClockSource, InsertCount,
-        SampleRate, ShowId,
+        Bus, BusId, BusPreset, BusProfile, Channel, ChannelId, ClockSource, SampleRate, ShowId,
     };
 
     use super::*;
@@ -691,7 +690,7 @@ mod tests {
             .zip([Width::Mono, Width::Mono, Width::Stereo])
             .enumerate()
         {
-            let channel = Channel::new(*id, format!("Ch {at}"), width, InsertCount::Four);
+            let channel = Channel::new(*id, format!("Ch {at}"), width);
             show.apply(&[Edit::AddChannel {
                 channel,
                 at: u32::try_from(at).unwrap(),

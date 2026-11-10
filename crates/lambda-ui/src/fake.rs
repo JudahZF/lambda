@@ -43,10 +43,10 @@ use std::net::Ipv4Addr;
 use std::rc::Rc;
 
 use lambda_model::{
-    AES67_CHANNELS, BusProfile, Change, ClockSource, DirectTap, Edit, FxKind, InsertCount,
-    MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiPattern, ModelError, ObjectRef, PacketTime,
-    ParamSet, PluginParamId, PluginPlatform, PluginRef, Preset, PtpDomain, Scene, SceneId,
-    ScenePointers, Show, ShowId, factory_preset, factory_presets,
+    AES67_CHANNELS, BusProfile, Change, ClockSource, DirectTap, Edit, FxKind, MAX_PAYLOAD_BYTES,
+    MAX_STREAM_CHANNELS, MidiPattern, ModelError, ObjectRef, PacketTime, ParamSet, PluginParamId,
+    PluginPlatform, PluginRef, Preset, PtpDomain, Scene, SceneId, ScenePointers, Show, ShowId,
+    factory_preset, factory_presets,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
@@ -363,9 +363,8 @@ impl FakeLink {
     }
 
     /// The capabilities of the fake: a PC engine that runs the FX kinds
-    /// `fx`, every insert count, bus profile and direct output tap, at the
-    /// show's rate, with a JACK device and Tunnel of [`IO_CHANNELS`] in and
-    /// out each. With `aes67`, it runs AES67 as a PC engine does, and has
+    /// `fx`, every bus profile and direct output tap, at the show's rate,
+    /// with a JACK device and Tunnel of [`IO_CHANNELS`] in and out each. With `aes67`, it runs AES67 as a PC engine does, and has
     /// the AES67 backend.
     pub fn capabilities(show: &Show, fx: &[FxKind], aes67: bool) -> Capabilities {
         let backend = |kind, name: &str, channels| Backend {
@@ -397,7 +396,6 @@ impl FakeLink {
                 .iter()
                 .map(|&kind| FxSupport { kind, schema: 1 })
                 .collect(),
-            insert_counts: InsertCount::ALL.to_vec(),
             bus_profiles: BusProfile::ALL.to_vec(),
             workers: 1,
             budget: Budget {

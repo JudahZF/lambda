@@ -8,8 +8,8 @@ use std::time::Duration;
 use lambda_dsp::{FxKind, ParamId, SampleRate, Width};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, DirectTap, FxId,
-    FxInstance, InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource, Show, ShowId, Solo,
-    SourceSide, StripRef, Tap,
+    FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, Show, ShowId, Solo, SourceSide,
+    StripRef, Tap,
 };
 
 use super::layout::Job;
@@ -57,8 +57,7 @@ fn new_show() -> Show {
 /// Adds a channel fed by `input` (and the next input if stereo).
 fn add_channel(show: &mut Show, width: Width, input: u16) -> StripRef {
     let id = ChannelId::generate();
-    show.channels
-        .push(Channel::new(id, "ch", width, InsertCount::Four));
+    show.channels.push(Channel::new(id, "ch", width));
     show.patch.inputs.push(InputPatch {
         channel: id,
         side: SourceSide::A,
@@ -990,12 +989,9 @@ fn racks_are_contiguous_plugin_runs_with_one_block_plus_reserve() {
     let eq = FxInstance::new(FxId::generate(), FxKind::Eq4, Width::Mono);
     let eq_id = eq.id;
     show.fx.push(eq);
-    show.channels[0].inserts = vec![
-        plugin(&mut show, PluginPlatform::Native, 3),
-        None,
-        plugin(&mut show, PluginPlatform::Windows, 4),
-        Some(eq_id),
-    ];
+    show.channels[0].inserts[0] = plugin(&mut show, PluginPlatform::Native, 3);
+    show.channels[0].inserts[2] = plugin(&mut show, PluginPlatform::Windows, 4);
+    show.channels[0].inserts[3] = Some(eq_id);
     show.channels[0]
         .sends
         .push(BusSend::new(bus, Tap::PreFader));

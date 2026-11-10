@@ -30,8 +30,8 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelTemplate, ClockSource,
-    CueSource, FxId, FxInstance, InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource,
-    ParamValues, Show, ShowId, Solo, SourceSide, StripRef, Tap, TemplateFx, TemplateId,
+    CueSource, FxId, FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, ParamValues,
+    Show, ShowId, Solo, SourceSide, StripRef, Tap, TemplateFx, TemplateId,
 };
 use lambda_protocol::{EngineMessage, MeterTap, Request, SpectrumTap, Subscribe};
 
@@ -154,12 +154,7 @@ fn channel(index: u16, routing: &Routing) -> Channel {
     } else {
         Width::Stereo
     };
-    let mut channel = Channel::new(
-        ChannelId::generate(),
-        format!("Ch {index}"),
-        width,
-        InsertCount::Four,
-    );
+    let mut channel = Channel::new(ChannelId::generate(), format!("Ch {index}"), width);
     let step = f32::from(index);
     channel.pan = -90.0 + step * 5.0;
     channel.fader_db = -3.0 - f32::from(index % 5);
@@ -210,7 +205,7 @@ fn reference_show() -> Show {
         let (id, width) = (channel.id, channel.width);
         let edits = template
             .edits(channel, u32::from(index), FxId::generate)
-            .expect("the template fits four inserts");
+            .expect("the template fits");
         show.apply(&edits).expect("the template edits are valid");
         show.patch.inputs.push(InputPatch {
             channel: id,

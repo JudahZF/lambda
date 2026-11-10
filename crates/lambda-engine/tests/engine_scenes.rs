@@ -9,8 +9,8 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, GroupSet,
-    InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource, ParamGroup, Ramp, RecallScope,
-    Scene, SceneId, ScopeRule, Show, ShowId, SourceSide, StripSet, Tap,
+    InputPatch, IoChannel, OutputPatch, OutputSource, ParamGroup, Ramp, RecallScope, Scene,
+    SceneId, ScopeRule, Show, ShowId, SourceSide, StripSet, Tap,
 };
 use lambda_protocol::{Request, Response, SceneRequest};
 
@@ -29,7 +29,7 @@ fn show() -> (Show, SceneId) {
     );
     let channel = ChannelId::generate();
     let main = BusId::generate();
-    let mut ch = Channel::new(channel, "Tone", Width::Mono, InsertCount::Four);
+    let mut ch = Channel::new(channel, "Tone", Width::Mono);
     ch.sends.push(BusSend::new(main, Tap::PostFader));
     ch.fader_db = -20.0;
     show.channels.push(ch);

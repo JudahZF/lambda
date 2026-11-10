@@ -23,8 +23,8 @@ use lambda_engine::rack::fake::{FAKE_GAIN, FakeRack, FakeRacks, fake_catalog};
 use lambda_engine::rack::{MixedQualification, Qualification, RackConfig, RackRules};
 use lambda_engine::{FxKinds, StartError};
 use lambda_model::{
-    Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertCount,
-    IoChannel, ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PluginParamId,
+    Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, IoChannel,
+    ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PluginParamId,
     PluginPlatform, Show, ShowId, SourceSide,
 };
 use lambda_protocol::{
@@ -59,8 +59,8 @@ fn show(plugins: &[Plug]) -> (Show, Vec<FxId>) {
         SampleRate::Hz48000,
         ClockSource::Tunnel,
     );
-    let mut a = Channel::new(ChannelId::generate(), "A", Width::Mono, InsertCount::Eight);
-    let b = Channel::new(ChannelId::generate(), "B", Width::Mono, InsertCount::Four);
+    let mut a = Channel::new(ChannelId::generate(), "A", Width::Mono);
+    let b = Channel::new(ChannelId::generate(), "B", Width::Mono);
     let mut ids = Vec::new();
     for (slot, plug) in a.inserts.iter_mut().zip(plugins) {
         let reference = fake_catalog()
@@ -453,7 +453,7 @@ fn refused_rack_shows_give_the_reason_and_the_plugins() {
     // 65 channels with one plug-in each: 65 racks.
     let (mut many_racks, _) = show(&[]);
     for _ in 0..65 {
-        let mut channel = Channel::new(ChannelId::generate(), "P", Width::Mono, InsertCount::Four);
+        let mut channel = Channel::new(ChannelId::generate(), "P", Width::Mono);
         let fx = FxInstance::plugin(FxId::generate(), Width::Mono, fake_catalog()[0].clone());
         channel.inserts[0] = Some(fx.id);
         many_racks.fx.push(fx);

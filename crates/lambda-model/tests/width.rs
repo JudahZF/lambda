@@ -8,9 +8,9 @@ mod example;
 
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
-    DirectTap, Edit, InsertCount, IoChannel, MidiAction, MidiBinding, MidiChannel, MidiMessage,
-    MidiPattern, ModelError, ObjectRef, OutputPatch, OutputSource, ParamRef, Ramp, RecallScope,
-    Scene, SceneId, Setting, StereoMode, StripRef, Tap, U7, Width,
+    DirectTap, Edit, IoChannel, MidiAction, MidiBinding, MidiChannel, MidiMessage, MidiPattern,
+    ModelError, ObjectRef, OutputPatch, OutputSource, ParamRef, Ramp, RecallScope, Scene, SceneId,
+    Setting, StereoMode, StripRef, Tap, U7, Width,
 };
 use uuid::Uuid;
 
@@ -274,7 +274,7 @@ fn refused_width_changes_leave_the_show_unchanged() {
         .map(|n| ChannelId(Uuid::from_u128(0x1000 + n)))
         .collect();
     for id in &senders {
-        let mut channel = Channel::new(*id, "Sender", Width::Mono, InsertCount::Four);
+        let mut channel = Channel::new(*id, "Sender", Width::Mono);
         channel.sends.push(BusSend::new(crowded, Tap::PostFader));
         fan_in.channels.push(channel);
     }
