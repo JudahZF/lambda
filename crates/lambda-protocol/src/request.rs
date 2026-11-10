@@ -248,7 +248,8 @@ pub enum SceneRequest {
     /// recall. From none it goes to the last scene; it stays on the first.
     #[n(7)]
     Previous,
-    /// Makes a scene the next scene, or clears the next scene.
+    /// Makes a scene the next scene, or clears the next scene. Next,
+    /// Previous and `SetNext` answer `Done` when the next scene stays.
     #[n(8)]
     SetNext(#[n(0)] Option<SceneId>),
     /// Takes back the last recall (by `Recall` or `Go`, from any client,

@@ -106,7 +106,7 @@ impl EngineControl {
             SceneRequest::Undo => return self.undo_recall(now, out),
         };
         if edit == Edit::SetScenePointers(pointers) {
-            return Response::Committed(self.revision);
+            return Response::Done;
         }
         self.edits(vec![edit], now, out, false)
     }

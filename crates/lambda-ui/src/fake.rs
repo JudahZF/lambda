@@ -707,6 +707,12 @@ impl FakeEngine {
             SceneRequest::Safes(scope) => Ok(Edit::SetSafes(scope)),
             SceneRequest::Recall(id) => return self.recall(id),
         };
+        if edit
+            .as_ref()
+            .is_ok_and(|edit| *edit == Edit::SetScenePointers(self.show.pointers))
+        {
+            return Response::Done;
+        }
         let applied = edit.and_then(|edit| {
             self.show.apply(std::slice::from_ref(&edit))?;
             Ok(edit)

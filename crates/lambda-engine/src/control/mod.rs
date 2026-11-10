@@ -38,6 +38,10 @@
 //!   The show and deltas hold final continuous targets; intermediate DSP
 //!   records do not add revisions. A recall changes mute-on at the start;
 //!   mute-off and all other switches change at the end.
+//! - A recall (`Recall` or `Go`, from any origin) commits its sets, then
+//!   one `SetScenePointers` edit, and keeps the undo record. Undo, Next,
+//!   Previous and `SetNext` commit that edit too; when the pointers stay
+//!   the same they commit nothing and answer `Done`.
 //! - Meters: about every [`METER_INTERVAL`], read the meters of the
 //!   installed plan ([`RuntimeLink::installed`](crate::runtime::RuntimeLink::installed))
 //!   once for the union of subscribed strips, and send each client its

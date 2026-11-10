@@ -1781,7 +1781,7 @@ fn go_recalls_the_next_scene_and_moves_the_pointers_for_every_client() {
 /// Next and Previous move only the next scene. Next goes from none to the
 /// first scene and from the last to none; Previous goes from none to the
 /// last scene and stays on the first. A move that changes nothing commits
-/// nothing.
+/// nothing and answers `Done`.
 #[test]
 fn next_and_previous_move_the_next_scene_without_a_recall() {
     let now = Instant::now();
@@ -1798,10 +1798,7 @@ fn next_and_previous_move_the_next_scene_without_a_recall() {
         assert_eq!(control.show().pointers.next, expected);
     }
     let revision = control.revision();
-    assert_eq!(
-        scene(control, SceneRequest::Previous, now),
-        Response::Committed(revision)
-    );
+    assert_eq!(scene(control, SceneRequest::Previous, now), Response::Done);
     assert_eq!(control.revision(), revision);
     assert_eq!(fader_db(control), 0.0, "no recall");
     assert_eq!(control.show().pointers.last, None);
