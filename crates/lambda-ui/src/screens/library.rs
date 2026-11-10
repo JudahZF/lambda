@@ -18,8 +18,8 @@ use std::collections::HashMap;
 
 use egui::{Id, Pos2, Ui};
 use lambda_model::{
-    InsertSlot, MAX_PRESET_NAME_BYTES, Preset, PresetBody, PresetFx, PresetId, Show,
-    StripPreset, StripRef,
+    InsertSlot, MAX_PRESET_NAME_BYTES, Preset, PresetBody, PresetFx, PresetId, Show, StripPreset,
+    StripRef,
 };
 use lambda_protocol::{PresetEntry, PresetFilter, PresetRequest, RequestId, Response};
 
@@ -27,7 +27,9 @@ use crate::app::{Armed, Command, Cx, Overlay, View, fx_name, send_changes};
 use crate::edits::{Recall, copy_strip, paste_insert, paste_strip};
 use crate::mirror::Notice;
 use crate::screens::notice::{model_error_text, object_name};
-use crate::theme::widgets::{action, list_row, note, popover_title, text, text_field, toggle, two_step};
+use crate::theme::widgets::{
+    action, list_row, note, popover_title, text, text_field, toggle, two_step,
+};
 use crate::theme::{Role, Token, space};
 
 /// The height of the preset list before it scrolls.
@@ -121,7 +123,8 @@ impl LibraryView {
     /// Notes the ID of a request that went out.
     pub fn sent(&mut self, id: RequestId, request: &PresetRequest) {
         let asked = Asked::of(request);
-        if let Some((_, slot)) = (self.asked.iter_mut()).find(|(a, slot)| *a == asked && slot.is_none())
+        if let Some((_, slot)) =
+            (self.asked.iter_mut()).find(|(a, slot)| *a == asked && slot.is_none())
         {
             *slot = Some(id);
         }
@@ -218,25 +221,37 @@ impl LibraryView {
     }
 
     /// The content of `preset`, once it came; asks for it until then.
-    /// `Some(None)` when the engine has no such preset.
     fn content(
         &mut self,
         preset: PresetId,
         online: bool,
         commands: &mut Vec<Command>,
-    ) -> Option<Option<&Preset>> {
+    ) -> Content<'_> {
         if !self.contents.contains_key(&preset) {
             if online {
                 self.ask(PresetRequest::Get(preset), commands);
             }
-            return None;
+            return Content::Loading;
         }
-        self.contents.get(&preset).map(Option::as_ref)
+        match self.contents.get(&preset) {
+            Some(Some(found)) => Content::Found(found),
+            _ => Content::Missing,
+        }
     }
 
     fn entry(&self, preset: PresetId) -> Option<&PresetEntry> {
         self.entries.iter().find(|entry| entry.id == preset)
     }
+}
+
+/// The content of a preset as the library has it.
+enum Content<'a> {
+    /// Asked for; the answer did not come yet.
+    Loading,
+    /// The engine has no such preset.
+    Missing,
+    /// The preset.
+    Found(&'a Preset),
 }
 
 /// Opens `overlay`, a library popover, at `pos` for the presets of
@@ -251,7 +266,10 @@ pub fn open(
     original: Option<PresetFx>,
     save: Option<String>,
 ) {
-    let asked = std::mem::take(&mut view.library.asked);
+    // Requests in flight keep their place, so their answers are taken; one
+    // that never went out is dropped, so it can be asked for again.
+    let mut asked = std::mem::take(&mut view.library.asked);
+    asked.retain(|(_, id)| id.is_some());
     view.library = LibraryView {
         filter: Some(filter),
         asked,
@@ -265,7 +283,11 @@ pub fn open(
 
 /// The FX in `slot`, if any.
 fn fx_in(show: &Show, slot: InsertSlot) -> Option<&lambda_model::FxInstance> {
-    let id = (*show.strip(slot.strip).ok()?.inserts().get(usize::from(slot.index))?)?;
+    let id = (*show
+        .strip(slot.strip)
+        .ok()?
+        .inserts()
+        .get(usize::from(slot.index))?)?;
     show.fx(id).ok()
 }
 
@@ -283,7 +305,12 @@ fn preset_name(typed: &str) -> Result<String, &'static str> {
 
 /// The name form: a field, `confirm` and Cancel. Returns the name when the
 /// operator confirms it.
-fn name_form(ui: &mut Ui, typed: &mut String, confirm: &str, online: bool) -> (Option<String>, bool) {
+fn name_form(
+    ui: &mut Ui,
+    typed: &mut String,
+    confirm: &str,
+    online: bool,
+) -> (Option<String>, bool) {
     let name = preset_name(typed);
     let mut done = None;
     let mut cancel = false;
@@ -319,8 +346,13 @@ fn rows(ui: &mut Ui, id: Id, selected: Option<PresetId>, list: &[Row]) -> Option
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for row in list {
-                let response =
-                    list_row(ui, &row.name, &row.detail, selected == Some(row.id), row.enabled);
+                let response = list_row(
+                    ui,
+                    &row.name,
+                    &row.detail,
+                    selected == Some(row.id),
+                    row.enabled,
+                );
                 let response = match &row.hint {
                     Some(hint) => response.on_hover_text(hint),
                     None => response,
@@ -385,7 +417,7 @@ pub fn fx_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -
     };
     let online = cx.online;
     let current = PresetFx::of(fx);
-    popover_title(ui, "Library", &fx_name(&current));
+    popover_title(ui, "FX library", &fx_name(&current));
     let library = &mut cx.view.library;
     library.keep_listing(online, &mut cx.commands);
     // A plug-in preset fits only the same plug-in: the same class ID on
@@ -398,16 +430,19 @@ pub fn fx_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -
     for entry in &entries {
         if let Some(plugin) = plugin {
             match library.content(entry.id, online, &mut cx.commands) {
-                None => {
+                Content::Loading => {
                     loading = true;
                     continue;
                 }
-                Some(Some(Preset {
-                    body: PresetBody::Fx(PresetFx { plugin: Some(data), .. }),
+                Content::Found(Preset {
+                    body:
+                        PresetBody::Fx(PresetFx {
+                            plugin: Some(data), ..
+                        }),
                     ..
-                })) if data.plugin.class_id == plugin.class_id
+                }) if data.plugin.class_id == plugin.class_id
                     && data.plugin.platform == plugin.platform => {}
-                Some(_) => {
+                Content::Found(_) | Content::Missing => {
                     hidden += 1;
                     continue;
                 }
@@ -421,14 +456,25 @@ pub fn fx_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -
             hint: None,
         });
     }
-    if let Some(picked) = rows(ui, Id::new(("fx-library", slot)), library.selected, &rows_shown) {
+    if let Some(picked) = rows(
+        ui,
+        Id::new(("fx-library", slot)),
+        library.selected,
+        &rows_shown,
+    ) {
         library.selected = Some(picked);
         library.apply = Some(picked);
         library.form = None;
         cx.view.armed = None;
     }
     let library = &mut cx.view.library;
-    list_state(ui, library, online, rows_shown.len(), "No presets of this kind yet.");
+    list_state(
+        ui,
+        library,
+        online,
+        rows_shown.len(),
+        "No presets of this kind yet.",
+    );
     if loading {
         text(ui, "Loading presets…", Role::Body, Token::Dim);
     }
@@ -440,27 +486,43 @@ pub fn fx_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -
         note(ui, &words, Token::Dim);
     }
     // Audition: apply the picked preset once its content is here.
-    if let Some(picked) = library.apply {
-        match library.content(picked, online, &mut cx.commands) {
-            None => text(ui, "Loading the preset…", Role::Body, Token::Dim),
-            Some(content) => {
-                let preset = content.and_then(|preset| match &preset.body {
-                    PresetBody::Fx(preset) => Some(preset.clone()),
-                    PresetBody::Strip(_) => None,
-                });
-                cx.view.library.apply = None;
-                if let Some(preset) = preset {
-                    match paste_insert(show, slot, &preset) {
-                        Ok(changes) => send_changes(cx, changes),
-                        Err(error) => notify(cx, Err(model_error_text(&error, Some(show)))),
-                    }
-                }
-            }
-        }
-    }
+    apply(ui, cx, show, slot);
     ui.add_space(space::S8);
     let original = cx.view.library.original.clone();
     fx_actions(ui, cx, show, slot, &current, original.as_ref())
+}
+
+/// Applies the picked FX preset to `slot` once its content is here, as a
+/// paste does; says "Loading" until then. Returns true when it sent the
+/// changes.
+fn apply(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> bool {
+    let library = &mut cx.view.library;
+    let Some(picked) = library.apply else {
+        return false;
+    };
+    let preset = match library.content(picked, cx.online, &mut cx.commands) {
+        Content::Loading => {
+            text(ui, "Loading the preset…", Role::Body, Token::Dim);
+            return false;
+        }
+        Content::Found(Preset {
+            body: PresetBody::Fx(preset),
+            ..
+        }) => Some(preset.clone()),
+        Content::Found(_) | Content::Missing => None,
+    };
+    cx.view.library.apply = None;
+    match preset.map(|preset| paste_insert(show, slot, &preset)) {
+        Some(Ok(changes)) => {
+            send_changes(cx, changes);
+            true
+        }
+        Some(Err(error)) => {
+            notify(cx, Err(model_error_text(&error, Some(show))));
+            false
+        }
+        None => false,
+    }
 }
 
 /// The actions under an effect's list: Revert and Save as new, then for a
@@ -487,14 +549,14 @@ fn fx_actions(
     let mut open = true;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S6;
-        let changed = original.is_some_and(|original| original != current);
-        if action(ui, "Revert", online && changed, false)
+        let differs = original.is_some_and(|then| !same_settings(then, current));
+        if action(ui, "Revert", online && differs, false)
             .on_hover_text("Put back the settings from when the library opened")
             .clicked()
-            && let Some(original) = original
+            && let Some(then) = original
         {
             cx.view.library.selected = None;
-            match paste_insert(show, slot, original) {
+            match paste_insert(show, slot, then) {
                 Ok(changes) => send_changes(cx, changes),
                 Err(error) => notify(cx, Err(model_error_text(&error, Some(show)))),
             }
@@ -520,6 +582,18 @@ fn fx_actions(
     open
 }
 
+/// True if `a` and `b` set the same values: a value that a map leaves out
+/// is the catalogue default.
+fn same_settings(a: &PresetFx, b: &PresetFx) -> bool {
+    a.kind == b.kind
+        && a.bypass == b.bypass
+        && a.plugin == b.plugin
+        && a.kind
+            .params()
+            .iter()
+            .all(|desc| a.params.value(desc).to_bits() == b.params.value(desc).to_bits())
+}
+
 /// The name form, while it shows: Save for a new preset of `body`, or Done
 /// for a rename. Returns true while it shows.
 fn form(ui: &mut Ui, cx: &mut Cx<'_>, body: impl FnOnce() -> PresetBody) -> bool {
@@ -530,7 +604,16 @@ fn form(ui: &mut Ui, cx: &mut Cx<'_>, body: impl FnOnce() -> PresetBody) -> bool
         Some(NameForm::New(typed)) => (typed, "Save"),
         Some(NameForm::Rename(_, typed)) => (typed, "Done"),
     };
-    text(ui, if confirm == "Save" { "New preset" } else { "Rename preset" }, Role::Label, Token::Dim);
+    text(
+        ui,
+        if confirm == "Save" {
+            "New preset"
+        } else {
+            "Rename preset"
+        },
+        Role::Label,
+        Token::Dim,
+    );
     let (done, cancel) = name_form(ui, typed, confirm, online);
     if cancel {
         library.form = None;
@@ -560,7 +643,11 @@ fn form(ui: &mut Ui, cx: &mut Cx<'_>, body: impl FnOnce() -> PresetBody) -> bool
 fn user_actions(ui: &mut Ui, cx: &mut Cx<'_>, entry: &PresetEntry, body: PresetBody) {
     let online = cx.online;
     if entry.factory {
-        note(ui, "A factory preset is read-only. Save as new to keep a change.", Token::Dim);
+        note(
+            ui,
+            "A factory preset is read-only. Save as new to keep a change.",
+            Token::Dim,
+        );
         return;
     }
     ui.horizontal(|ui| {
@@ -605,12 +692,18 @@ fn user_actions(ui: &mut Ui, cx: &mut Cx<'_>, entry: &PresetEntry, body: PresetB
     match cx.view.armed {
         Some(Armed::OverwritePreset(id)) if id == entry.id => note(
             ui,
-            &format!("Overwrite stores the current settings in {}. Esc cancels.", entry.name),
+            &format!(
+                "Overwrite stores the current settings in {}. Esc cancels.",
+                entry.name
+            ),
             Token::Warn,
         ),
         Some(Armed::DeletePreset(id)) if id == entry.id => note(
             ui,
-            &format!("Delete removes {} from the library. Esc cancels.", entry.name),
+            &format!(
+                "Delete removes {} from the library. Esc cancels.",
+                entry.name
+            ),
             Token::Warn,
         ),
         _ => {}
@@ -623,7 +716,11 @@ fn user_actions(ui: &mut Ui, cx: &mut Cx<'_>, entry: &PresetEntry, body: PresetB
 pub fn add_from_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> bool {
     let online = cx.online;
     let strip = object_name(Some(show), &[], slot.strip.into());
-    popover_title(ui, "Add from library", &format!("{strip}, insert {}", slot.index + 1));
+    popover_title(
+        ui,
+        "Add from library",
+        &format!("{strip}, insert {}", slot.index + 1),
+    );
     let library = &mut cx.view.library;
     library.keep_listing(online, &mut cx.commands);
     let shown: Vec<Row> = library
@@ -649,30 +746,14 @@ pub fn add_from_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertS
         library.selected = Some(picked);
         library.apply = Some(picked);
     }
-    let library = &mut cx.view.library;
-    list_state(ui, library, online, shown.len(), "No FX presets yet.");
-    let mut open = true;
-    if let Some(picked) = library.apply {
-        match library.content(picked, online, &mut cx.commands) {
-            None => text(ui, "Loading the preset…", Role::Body, Token::Dim),
-            Some(content) => {
-                let preset = content.and_then(|preset| match &preset.body {
-                    PresetBody::Fx(preset) => Some(preset.clone()),
-                    PresetBody::Strip(_) => None,
-                });
-                cx.view.library.apply = None;
-                if let Some(preset) = preset {
-                    match paste_insert(show, slot, &preset) {
-                        Ok(changes) => {
-                            send_changes(cx, changes);
-                            open = false;
-                        }
-                        Err(error) => notify(cx, Err(model_error_text(&error, Some(show)))),
-                    }
-                }
-            }
-        }
-    }
+    list_state(
+        ui,
+        &cx.view.library,
+        online,
+        shown.len(),
+        "No FX presets yet.",
+    );
+    let mut open = !apply(ui, cx, show, slot);
     ui.add_space(space::S8);
     if action(ui, "Cancel  Esc", true, false).clicked() {
         open = false;
@@ -694,68 +775,26 @@ pub fn strip_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef)
     popover_title(ui, "Strip library", &name);
     let library = &mut cx.view.library;
     library.keep_listing(online, &mut cx.commands);
-    let entries = library.entries.clone();
-    let mut shown = Vec::new();
-    for entry in &entries {
-        let (detail, enabled, hint) = match library.content(entry.id, online, &mut cx.commands) {
-            None => ("Loading".to_owned(), false, None),
-            Some(None) => ("Missing".to_owned(), false, None),
-            Some(Some(
-                full @ Preset {
-                    body: PresetBody::Strip(preset),
-                    ..
-                },
-            )) => {
-                if full.fits(positions) {
-                    (origin(entry).to_owned(), online, None)
-                } else {
-                    let last = preset.inserts.iter().rposition(Option::is_some).map_or(0, |at| at + 1);
-                    (
-                        format!("Needs insert {last}"),
-                        false,
-                        Some(format!(
-                            "It fills insert {last}, and {name} has {positions} insert positions"
-                        )),
-                    )
-                }
-            }
-            Some(Some(_)) => continue,
-        };
-        shown.push(Row {
-            id: entry.id,
-            name: entry.name.clone(),
-            detail,
-            enabled,
-            hint,
-        });
-    }
-    if let Some(picked) = rows(ui, Id::new(("strip-library", strip)), library.selected, &shown) {
+    let shown = strip_rows(library, &name, positions, online, &mut cx.commands);
+    if let Some(picked) = rows(
+        ui,
+        Id::new(("strip-library", strip)),
+        library.selected,
+        &shown,
+    ) {
         library.selected = Some(picked);
         library.form = None;
         cx.view.armed = None;
     }
-    list_state(ui, &cx.view.library, online, shown.len(), "No strip presets yet.");
+    list_state(
+        ui,
+        &cx.view.library,
+        online,
+        shown.len(),
+        "No strip presets yet.",
+    );
     ui.add_space(space::S8);
-    let store = cx.view.library.store;
-    let is_channel = matches!(strip, StripRef::Channel(_));
-    if matches!(cx.view.library.form, Some(NameForm::New(_))) {
-        text(ui, "Store", Role::Label, Token::Dim);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(space::S4, space::S4);
-            toggle(ui, "Inserts", false, true, Token::Text, None)
-                .on_hover_text("A strip preset always holds the inserts");
-            let library = &mut cx.view.library;
-            if is_channel
-                && toggle(ui, "Input and pan", true, store.input, Token::Text, None).clicked()
-            {
-                library.store.input = !store.input;
-            }
-            if toggle(ui, "Name and colour", true, store.label, Token::Text, None).clicked() {
-                library.store.label = !store.label;
-            }
-        });
-        ui.add_space(space::S8);
-    }
+    let store = store_switches(ui, cx, strip);
     let stored = copy_strip(show, strip).ok().map(|mut preset| {
         preset.input = preset.input.filter(|_| store.input);
         preset.label = preset.label.filter(|_| store.label);
@@ -768,7 +807,10 @@ pub fn strip_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef)
     }
     let selected = cx.view.library.selected.and_then(|id| {
         let library = &cx.view.library;
-        Some((library.entry(id)?.clone(), library.contents.get(&id)?.clone()?))
+        Some((
+            library.entry(id)?.clone(),
+            library.contents.get(&id)?.clone()?,
+        ))
     });
     if let Some((entry, full)) = selected
         && full.fits(positions)
@@ -801,6 +843,82 @@ pub fn strip_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef)
     open
 }
 
+/// The rows of the strip presets for a strip `name` with `positions`
+/// insert positions. A preset that fills a position the strip lacks is
+/// disabled, with the reason. Asks for the content of each preset.
+fn strip_rows(
+    library: &mut LibraryView,
+    name: &str,
+    positions: usize,
+    online: bool,
+    commands: &mut Vec<Command>,
+) -> Vec<Row> {
+    let entries = library.entries.clone();
+    let mut shown = Vec::new();
+    for entry in &entries {
+        let (detail, enabled, hint) = match library.content(entry.id, online, commands) {
+            Content::Loading => ("Loading".to_owned(), false, None),
+            Content::Missing => ("Missing".to_owned(), false, None),
+            Content::Found(full) if full.fits(positions) => {
+                (origin(entry).to_owned(), online, None)
+            }
+            Content::Found(Preset {
+                body: PresetBody::Strip(preset),
+                ..
+            }) => {
+                let last = preset
+                    .inserts
+                    .iter()
+                    .rposition(Option::is_some)
+                    .map_or(0, |at| at + 1);
+                (
+                    format!("Needs insert {last}"),
+                    false,
+                    Some(format!(
+                        "It fills insert {last}, and {name} has {positions} insert positions"
+                    )),
+                )
+            }
+            Content::Found(_) => continue,
+        };
+        shown.push(Row {
+            id: entry.id,
+            name: entry.name.clone(),
+            detail,
+            enabled,
+            hint,
+        });
+    }
+    shown
+}
+
+/// While the form for a new strip preset shows, what it stores: the
+/// inserts always, and switches for the input values and pan (a channel)
+/// and the name and colour. Returns the choice.
+fn store_switches(ui: &mut Ui, cx: &mut Cx<'_>, strip: StripRef) -> Recall {
+    let store = cx.view.library.store;
+    if !matches!(cx.view.library.form, Some(NameForm::New(_))) {
+        return store;
+    }
+    text(ui, "Store", Role::Label, Token::Dim);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(space::S4, space::S4);
+        toggle(ui, "Inserts", false, true, Token::Text, None)
+            .on_hover_text("A strip preset always holds the inserts");
+        let library = &mut cx.view.library;
+        if matches!(strip, StripRef::Channel(_))
+            && toggle(ui, "Input and pan", true, store.input, Token::Text, None).clicked()
+        {
+            library.store.input = !store.input;
+        }
+        if toggle(ui, "Name and colour", true, store.label, Token::Text, None).clicked() {
+            library.store.label = !store.label;
+        }
+    });
+    ui.add_space(space::S8);
+    store
+}
+
 /// What to recall of the selected strip preset, as switches for what it
 /// holds, then Recall and Confirm recall.
 fn recall(
@@ -813,7 +931,7 @@ fn recall(
 ) {
     let online = cx.online;
     let switches = cx.view.library.recall;
-    text(ui, "Recall", Role::Label, Token::Dim);
+    text(ui, "Recall options", Role::Label, Token::Dim);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(space::S4, space::S4);
         let library = &mut cx.view.library;
@@ -827,7 +945,15 @@ fn recall(
             library.recall.input = !switches.input;
         }
         if preset.label.is_some()
-            && toggle(ui, "Name and colour", true, switches.label, Token::Text, None).clicked()
+            && toggle(
+                ui,
+                "Name and colour",
+                true,
+                switches.label,
+                Token::Text,
+                None,
+            )
+            .clicked()
         {
             library.recall.label = !switches.label;
         }

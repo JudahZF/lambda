@@ -152,7 +152,12 @@ fn header(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) -> bool
         ui.add_space(space::S24);
         let slot = cx.mirror.show().and_then(|show| {
             let strip = show.fx_owner(fx.id)?;
-            let index = show.strip(strip).ok()?.inserts().iter().position(|at| *at == Some(fx.id))?;
+            let index = show
+                .strip(strip)
+                .ok()?
+                .inserts()
+                .iter()
+                .position(|at| *at == Some(fx.id))?;
             Some(InsertSlot {
                 strip,
                 index: u8::try_from(index).ok()?,

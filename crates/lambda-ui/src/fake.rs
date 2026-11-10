@@ -53,9 +53,10 @@ use lambda_protocol::{
     ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EngineHello, EngineId,
     EngineKind, EngineMessage, Failure, FoundStream, FxSupport, HostChange, HostReport,
     HostRequest, HostSettings, InputReport, Limit, MAX_PRESET_PAGE, MeterFrame, MeterSupport,
-    PROTOCOL_VERSION, PluginParam, PluginRequest, PresetEntry, PresetPage, PresetRequest, PtpState, Reason, RefClock, Refusal, RefusalReason, Rejected,
-    Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
-    StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
+    PROTOCOL_VERSION, PluginParam, PluginRequest, PresetEntry, PresetPage, PresetRequest, PtpState,
+    Reason, RefClock, Refusal, RefusalReason, Rejected, Request, RequestId, Response, Revision,
+    RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport,
+    StreamState, Subscribe, Subscribed, Transaction,
 };
 use uuid::Uuid;
 

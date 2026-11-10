@@ -10,8 +10,8 @@ use std::time::Duration;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     BusId, ChannelId, DirectTap, Edit, FxId, FxKind, InsertSlot, IoChannel, MidiPattern,
-    ModelError, OutputSource, ParamRef, ParamSet, ParamValue, PresetFx, PresetId, SceneId, SendParam, Show,
-    ShowId, SourceSide, StreamId, StripRef, TemplateId,
+    ModelError, OutputSource, ParamRef, ParamSet, ParamValue, PresetFx, PresetId, SceneId,
+    SendParam, Show, ShowId, SourceSide, StreamId, StripRef, TemplateId,
 };
 use lambda_protocol::{
     ClientToken, EngineKind, PluginRequest, PresetRequest, Request, RequestId, ShowRequest,
@@ -776,6 +776,8 @@ impl LambdaApp {
         self.view.verb = None;
         self.view.clipboard = None;
         self.view.scenes = ScenesView::default();
+        // A new session counts its request IDs from 1 again.
+        self.view.library = LibraryView::default();
         self.view.receive_delay = None;
         self.view.setup.forget_engine();
     }

@@ -1036,11 +1036,7 @@ impl Changes {
 ///
 /// [`ModelError::NoSuchSlot`] when the strip does not have the position,
 /// and [`ModelError::NotFound`] when the strip does not exist.
-pub fn paste_insert(
-    show: &Show,
-    slot: InsertSlot,
-    copy: &PresetFx,
-) -> Result<Changes, ModelError> {
+pub fn paste_insert(show: &Show, slot: InsertSlot, copy: &PresetFx) -> Result<Changes, ModelError> {
     let current = *show
         .strip(slot.strip)?
         .inserts()
@@ -1081,7 +1077,10 @@ pub fn paste_strip(
             return Err(ModelError::NoSuchSlot(InsertSlot { strip, index }));
         }
         for (index, current) in (0u8..).zip(positions) {
-            let fx = copy.inserts.get(usize::from(index)).and_then(Option::as_ref);
+            let fx = copy
+                .inserts
+                .get(usize::from(index))
+                .and_then(Option::as_ref);
             changes.put_insert(show, InsertSlot { strip, index }, *current, fx)?;
         }
     }
@@ -1822,7 +1821,9 @@ mod tests {
                 set.target,
                 ParamRef::Channel(
                     _,
-                    ChannelParam::InvertRight | ChannelParam::StereoMode | ChannelParam::StereoWidth
+                    ChannelParam::InvertRight
+                        | ChannelParam::StereoMode
+                        | ChannelParam::StereoWidth
                 )
             )
         };
@@ -1839,6 +1840,9 @@ mod tests {
         let back = paste_strip(&copy, strip(&copy, 2), &keys, input).expect("it builds");
         assert_eq!(back.sets.iter().filter(|set| stereo_only(set)).count(), 3);
         apply(&mut copy, &back);
-        assert_eq!(copy.channels[2].stereo_mode, lambda_model::StereoMode::MidSide);
+        assert_eq!(
+            copy.channels[2].stereo_mode,
+            lambda_model::StereoMode::MidSide
+        );
     }
 }

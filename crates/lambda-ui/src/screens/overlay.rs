@@ -833,20 +833,9 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
         outcome = Outcome::Next(Overlay::SaveTemplate(channel, view.name().to_owned()));
     }
     ui.add_space(space::S8);
-    ui.horizontal(|ui| {
-        let open = action(ui, "Library…", online, false)
-            .on_hover_text("Recall a strip preset")
-            .clicked();
-        let save = action(ui, "Save strip as preset…", online, false)
-            .on_hover_text("Store this strip's processing in the engine's library")
-            .clicked();
-        if open || save {
-            let name = save.then(|| view.name().to_owned());
-            let pos = ui.min_rect().left_top();
-            library::open(cx.view, Overlay::StripLibrary(strip), pos, PresetFilter::Strip, None, name);
-            outcome = Outcome::Next(Overlay::StripLibrary(strip));
-        }
-    });
+    if library_row(ui, cx, strip, view.name()) {
+        outcome = Outcome::Next(Overlay::StripLibrary(strip));
+    }
     ui.add_space(space::S8);
     ui.horizontal(|ui| {
         if action(ui, "Name strips…", online, false)
@@ -863,6 +852,28 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
         }
     });
     outcome
+}
+
+/// Library and Save strip as preset of a strip named `name`. Returns true
+/// when one opens the strip library.
+fn library_row(ui: &mut Ui, cx: &mut Cx<'_>, strip: StripRef, name: &str) -> bool {
+    let online = cx.online;
+    ui.horizontal(|ui| {
+        let open = action(ui, "Library…", online, false)
+            .on_hover_text("Recall a strip preset")
+            .clicked();
+        let save = action(ui, "Save strip as preset…", online, false)
+            .on_hover_text("Store this strip's processing in the engine's library")
+            .clicked();
+        if open || save {
+            let name = save.then(|| name.to_owned());
+            let overlay = Overlay::StripLibrary(strip);
+            let pos = ui.min_rect().left_top();
+            library::open(cx.view, overlay, pos, PresetFilter::Strip, None, name);
+        }
+        open || save
+    })
+    .inner
 }
 
 /// Mono and Stereo, the current one marked. A click on the other one asks

@@ -267,7 +267,10 @@ fn header_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: 
     let library = button(&mut actions, "Library…", ButtonKind::Outline, cx.online)
         .on_hover_text("Strip presets: recall or save this strip's processing");
     if library.clicked() {
-        let pos = Pos2::new(library.rect.right() - 340.0, library.rect.bottom() + space::S6);
+        let pos = Pos2::new(
+            library.rect.right() - 340.0,
+            library.rect.bottom() + space::S6,
+        );
         let overlay = Overlay::StripLibrary(strip);
         let filter = lambda_protocol::PresetFilter::Strip;
         crate::screens::library::open(cx.view, overlay, pos, filter, None, None);
