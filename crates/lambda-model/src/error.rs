@@ -5,7 +5,8 @@ use minicbor::{Decode, Encode};
 
 use crate::edit::InsertSlot;
 use crate::id::{
-    BusId, ChannelId, FxId, GroupRef, LayerId, ObjectRef, SceneId, StreamId, StripRef, TemplateId,
+    BusId, ChannelId, FxId, GroupRef, LayerId, ObjectRef, SceneId, SoftKeyId, StreamId, StripRef,
+    TemplateId,
 };
 use crate::param::ParamRef;
 use crate::patch::IoChannel;
@@ -357,4 +358,15 @@ pub enum ModelError {
         #[n(1)]
         strip: StripRef,
     },
+    /// The show has more soft keys than a show may hold.
+    #[error("the show has {0} soft keys")]
+    #[n(51)]
+    TooManySoftKeys(#[n(0)] u32),
+    /// A soft key's action does not fit its target: a toggle of a value
+    /// that is not a switch, a value that the target does not take, a
+    /// parameter that the target does not have, or a MIDI action that a
+    /// press cannot trigger.
+    #[error("{0:?} has an action that does not fit its target")]
+    #[n(52)]
+    SoftKeyAction(#[n(0)] SoftKeyId),
 }

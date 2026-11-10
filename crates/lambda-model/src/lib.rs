@@ -1,5 +1,6 @@
 //! Versioned Lambda show model: channels, buses, inserts, FX instances,
-//! patch, cue bus, DCA and mute groups, scenes, AES67 streams, layers.
+//! patch, cue bus, DCA and mute groups, scenes, AES67 streams, layers,
+//! soft keys.
 //!
 //! - [`Show`] is the show document. [`load_show`] reads one of any
 //!   supported format version; [`cbor::encode`] writes one.
@@ -36,6 +37,7 @@ mod patch;
 mod preset;
 mod scene;
 mod show;
+mod softkey;
 mod starter;
 mod strip;
 mod template;
@@ -58,7 +60,7 @@ pub use fx::{
 pub use groups::{Dca, MAX_DCAS, MAX_MUTE_GROUPS, MuteGroup, SoloMode, combined_fader_db};
 pub use id::{
     BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, SceneId, ShowId,
-    StreamId, StripRef, TemplateId,
+    SoftKeyId, StreamId, StripRef, TemplateId,
 };
 pub use layer::{Layer, LayerItem, LayerSize, Layers, MAX_LAYER_COLUMNS, MAX_LAYERS};
 pub use migrate::{LoadError, load_show};
@@ -75,6 +77,7 @@ pub use scene::{
     GroupSet, RecallPlan, RecallScope, Scene, ScenePointers, ScopeRule, Setting, StripSet,
 };
 pub use show::{ClockSource, CueBus, CueSource, FORMAT_VERSION, Format, Show};
+pub use softkey::{MAX_SOFT_KEYS, SoftKey, SoftKeyAction};
 pub use starter::{STANDARD_TEMPLATE, Starter, standard_template};
 pub use strip::{
     BUS_INSERTS, Bus, BusPreset, BusProfile, BusSend, Channel, Colour, InsertCount, PreFaderPoint,

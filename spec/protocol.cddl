@@ -587,12 +587,13 @@ stream-id   = uuid                            ; an AES67 receive or send
 layer-id    = uuid
 dca-id      = uuid
 mute-group-id = uuid
+soft-key-id = uuid
 preset-id   = uuid                            ; factory: 6c616d62-6461-8000-8000-00000000xxxx
 
 strip-ref  = [0, channel-id] / [1, bus-id]
 object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
            / [4, template-id] / [5, stream-id] / [6, layer-id] / [7, dca-id]
-           / [8, mute-group-id]
+           / [8, mute-group-id] / [9, soft-key-id]
 group-ref  = [0, dca-id] / [1, mute-group-id]    ; GroupRef: Dca, Mute
 
 ; ---------------------------------------------------------------- values
@@ -640,6 +641,7 @@ show = {
   ? 17 => [* dca],                            ; operator order, at most 24; absent: none
   ? 18 => [* mute-group],                     ; operator order, at most 16; absent: none
   ? 19 => scene-pointers,                     ; absent: no pointers, no undo
+  ? 20 => [* soft-key],                       ; operator order, at most 24; absent: none
 }
 
 ; A DCA group and a mute group control the fader and the mute of their
@@ -854,6 +856,24 @@ layer = {
 ; strip, leaves its columns empty.
 layer-item = [0, channel-id] / [1, bus-id] / [2, dca-id] / [3, mute-group-id]
 
+; Soft keys are the operator's own keys for a show, as on a console. No
+; engine runs them; every engine keeps them with the show, and a surface
+; turns a press into a request or a change of its own state. Removing an
+; object removes the soft keys that name it.
+soft-key = {
+  0 => soft-key-id,
+  1 => tstr,                                  ; label; empty: named by the action
+  ? 2 => colour,                              ; absent: the surface's key colour
+  3 => soft-key-action,
+}
+
+soft-key-action = [0, midi-action]            ; Control: one trigger of the action; not
+                                              ; SetParam (code 0), as a press has no data
+                / [1]                         ; ClearSolo
+                / [2, layer-item]             ; Mix: mix mode on the strip or group (surface)
+                / [3, dca-id]                 ; Spill: the DCA's members on the surface
+                / [4, source-side]            ; AllSources: every channel to source A or B
+
 template = {
   0 => template-id,
   1 => tstr,                                  ; name
@@ -1066,6 +1086,10 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [53, group-ref, tstr]                  ; RenameGroup
      / [54, dca-id, colour]                   ; SetDcaColour
      / [55, solo-mode]                        ; SetSoloMode
+     / [58, soft-key, u32]                    ; PutSoftKey: key, at; a key with the same
+                                              ; ID leaves its old place; no plan
+     / [59, soft-key-id]                      ; RemoveSoftKey; no plan
+     / [60, soft-key-id, u32]                 ; MoveSoftKey: key, to; no plan
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -1116,3 +1140,5 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [46, u32]                               ; TooManyDcas: count
             / [47, u32]                               ; TooManyMuteGroups: count
             / [48, group-ref, strip-ref]              ; DuplicateMember
+            / [51, u32]                               ; TooManySoftKeys: count
+            / [52, soft-key-id]                       ; SoftKeyAction: does not fit its target

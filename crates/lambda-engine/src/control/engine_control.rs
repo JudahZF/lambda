@@ -1290,6 +1290,9 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::RenameGroup { .. }
             | Edit::SetDcaColour { .. }
             | Edit::SetSoloMode(_)
+            | Edit::PutSoftKey { .. }
+            | Edit::RemoveSoftKey(_)
+            | Edit::MoveSoftKey { .. }
     )
 }
 

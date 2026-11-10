@@ -1820,3 +1820,86 @@ fn groups_and_monitor_round_trip_and_match_the_schema() {
     assert_eq!(lambda_model::load_show(&bytes), Ok(show));
     assert_matches_schema("show", &bytes, "the show with groups");
 }
+
+/// The soft key edits (58 to 60), errors (51, 52) and object (9) round
+/// trip and match the schema, with every action kind; a show with soft
+/// keys matches `show`.
+#[test]
+fn soft_key_messages_round_trip_and_match_the_schema() {
+    use lambda_model::{
+        DcaId, LayerItem, MidiAction, SceneStep, SoftKey, SoftKeyAction, SoftKeyId,
+    };
+
+    let key = |n: u128, action| SoftKey {
+        id: SoftKeyId(Uuid::from_u128(0xa0 + n)),
+        label: String::new(),
+        colour: None,
+        action,
+    };
+    let actions = [
+        SoftKeyAction::Control(MidiAction::Toggle(ParamRef::Channel(
+            KICK,
+            ChannelParam::Mute,
+        ))),
+        SoftKeyAction::Control(MidiAction::SetTo {
+            target: ParamRef::Channel(VOX, ChannelParam::Source),
+            value: ParamValue::Source(SourceSide::B),
+        }),
+        SoftKeyAction::Control(MidiAction::RecallScene(VERSE)),
+        SoftKeyAction::Control(MidiAction::Scene(SceneStep::Go)),
+        SoftKeyAction::ClearSolo,
+        SoftKeyAction::Mix(LayerItem::Bus(MAIN)),
+        SoftKeyAction::Spill(DcaId(Uuid::from_u128(0x91))),
+        SoftKeyAction::AllSources(SourceSide::A),
+    ];
+    let keys: Vec<SoftKey> = (0..)
+        .zip(actions)
+        .map(|(n, action)| key(n, action))
+        .collect();
+    let labelled = SoftKey {
+        label: "Band".into(),
+        colour: Some(Colour { r: 1, g: 2, b: 3 }),
+        ..keys[0].clone()
+    };
+    let edits = vec![
+        Edit::PutSoftKey {
+            key: labelled,
+            at: 0,
+        },
+        Edit::PutSoftKey {
+            key: keys[4].clone(),
+            at: 1,
+        },
+        Edit::RemoveSoftKey(keys[4].id),
+        Edit::MoveSoftKey {
+            key: keys[0].id,
+            to: 2,
+        },
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    let changes = vec![Change::Edits(edits)];
+    assert_matches_schema("[* change]", &cbor::encode(&changes), "soft key changes");
+    let errors = vec![
+        ModelError::TooManySoftKeys(25),
+        ModelError::SoftKeyAction(keys[0].id),
+        ModelError::NotFound(ObjectRef::SoftKey(keys[1].id)),
+    ];
+    for error in &errors {
+        round_trip(error);
+    }
+    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "soft key errors");
+
+    let mut show = example_show();
+    show.dcas.push(lambda_model::Dca::new(
+        DcaId(Uuid::from_u128(0x91)),
+        "Drums",
+    ));
+    show.soft_keys = keys;
+    show.validate().expect("the show with soft keys is valid");
+    let bytes = cbor::encode(&show);
+    assert_deterministic(&bytes);
+    assert_eq!(lambda_model::load_show(&bytes), Ok(show));
+    assert_matches_schema("show", &bytes, "the show with soft keys");
+}

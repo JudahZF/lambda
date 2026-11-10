@@ -15,6 +15,7 @@ use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
 use crate::param::{BusParam, ChannelParam, CueParam, ParamRef, ParamValue, ValueSpec};
 use crate::scene::{RecallScope, StripSet};
 use crate::show::{CueSource, Show};
+use crate::softkey::{MAX_SOFT_KEYS, SoftKeyAction};
 use crate::strip::{BUS_INSERTS, Bus, InsertCount, channel_count};
 use crate::template::MAX_TEMPLATE_INSERTS;
 
@@ -35,8 +36,8 @@ impl Show {
     /// position, the bus graph has no cycle, no bus needs more input
     /// connections than its profile has, the AES67 streams fit the AES67
     /// channels without overlap, the layers are in their limits and name
-    /// only strips that exist, and the scene pointers name scenes that
-    /// exist.
+    /// only strips that exist, the scene pointers name scenes that exist,
+    /// and each soft key's action fits a target that exists.
     ///
     /// A receive's channel count comes from its SDP at run time, so for a
     /// receive only the first input is checked: it is an AES67 input, and no
@@ -69,7 +70,8 @@ impl Show {
             self.scene(scene)?;
         }
         self.check_scope(&self.safes)?;
-        self.check_midi()
+        self.check_midi()?;
+        self.check_soft_keys()
     }
 
     /// The mono input connections that the sends into `bus` use. A source
@@ -91,7 +93,8 @@ impl Show {
             .chain(self.aes67.sends.iter().map(|s| ObjectRef::Stream(s.id)))
             .chain(self.layers.layers.iter().map(|l| ObjectRef::Layer(l.id)))
             .chain(self.dcas.iter().map(|dca| ObjectRef::Dca(dca.id)))
-            .chain(self.mute_groups.iter().map(|g| ObjectRef::MuteGroup(g.id)));
+            .chain(self.mute_groups.iter().map(|g| ObjectRef::MuteGroup(g.id)))
+            .chain(self.soft_keys.iter().map(|key| ObjectRef::SoftKey(key.id)));
         let mut seen = HashSet::new();
         for object in objects {
             if !seen.insert(object.uuid()) {
@@ -452,37 +455,75 @@ impl Show {
 
     fn check_midi(&self) -> Result<(), ModelError> {
         for binding in &self.midi.0 {
-            match binding.action {
-                MidiAction::SetParam { target, min, max } => {
-                    let (_, spec) = self.param(&target)?;
-                    if !matches!(spec, ValueSpec::Number { .. }) {
-                        return Err(ModelError::MidiTarget(target));
-                    }
-                    for value in [min, max] {
-                        spec.check(target, ParamValue::Number(value))?;
-                        if !value.is_finite() {
-                            return Err(ModelError::OutOfRange { target, value });
-                        }
-                    }
+            self.check_midi_action(&binding.action)?;
+        }
+        Ok(())
+    }
+
+    fn check_midi_action(&self, action: &MidiAction) -> Result<(), ModelError> {
+        match *action {
+            MidiAction::SetParam { target, min, max } => {
+                let (_, spec) = self.param(&target)?;
+                if !matches!(spec, ValueSpec::Number { .. }) {
+                    return Err(ModelError::MidiTarget(target));
                 }
-                MidiAction::ToggleMute(strip) => {
-                    self.strip(strip)?;
-                }
-                MidiAction::RecallScene(scene) => {
-                    self.scene(scene)?;
-                }
-                MidiAction::Scene(_) => {}
-                MidiAction::Toggle(target) => {
-                    if self.param(&target)?.1 != ValueSpec::Switch {
-                        return Err(ModelError::MidiTarget(target));
-                    }
-                }
-                MidiAction::SetTo { target, value } => {
-                    if !self.param(&target)?.1.accepts(value) {
-                        return Err(ModelError::MidiTarget(target));
+                for value in [min, max] {
+                    spec.check(target, ParamValue::Number(value))?;
+                    if !value.is_finite() {
+                        return Err(ModelError::OutOfRange { target, value });
                     }
                 }
             }
+            MidiAction::ToggleMute(strip) => {
+                self.strip(strip)?;
+            }
+            MidiAction::RecallScene(scene) => {
+                self.scene(scene)?;
+            }
+            MidiAction::Scene(_) => {}
+            MidiAction::Toggle(target) => {
+                if self.param(&target)?.1 != ValueSpec::Switch {
+                    return Err(ModelError::MidiTarget(target));
+                }
+            }
+            MidiAction::SetTo { target, value } => {
+                if !self.param(&target)?.1.accepts(value) {
+                    return Err(ModelError::MidiTarget(target));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The limit, then each key's action: its target exists
+    /// ([`ModelError::Dangling`] from the key) and the action fits it
+    /// ([`ModelError::SoftKeyAction`]). A control action has the MIDI
+    /// map's rules, and a press cannot give `SetParam` its data.
+    fn check_soft_keys(&self) -> Result<(), ModelError> {
+        if self.soft_keys.len() > MAX_SOFT_KEYS {
+            return Err(ModelError::TooManySoftKeys(
+                u32::try_from(self.soft_keys.len()).unwrap_or(u32::MAX),
+            ));
+        }
+        for key in &self.soft_keys {
+            let from = ObjectRef::SoftKey(key.id);
+            let result = match key.action {
+                SoftKeyAction::Control(MidiAction::SetParam { .. }) => {
+                    Err(ModelError::SoftKeyAction(key.id))
+                }
+                SoftKeyAction::Control(action) => self.check_midi_action(&action),
+                SoftKeyAction::Mix(item) => match (item.strip(), item.group()) {
+                    (Some(strip), _) => self.strip(strip).map(|_| ()),
+                    (None, Some(group)) => self.members(group).map(|_| ()),
+                    (None, None) => Ok(()),
+                },
+                SoftKeyAction::Spill(dca) => self.dca(dca).map(|_| ()),
+                SoftKeyAction::ClearSolo | SoftKeyAction::AllSources(_) => Ok(()),
+            };
+            result.map_err(|error| match error {
+                ModelError::NotFound(to) => ModelError::Dangling { from, to },
+                _ => ModelError::SoftKeyAction(key.id),
+            })?;
         }
         Ok(())
     }

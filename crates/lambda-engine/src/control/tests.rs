@@ -2074,3 +2074,54 @@ fn a_removal_or_a_show_load_drops_the_undo_record() {
     );
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// Soft keys are surface state that the engine only keeps: putting,
+/// moving and removing one commits with no new plan, as a layer edit does.
+#[test]
+fn soft_key_edits_commit_without_a_plan() {
+    use lambda_model::{MidiAction, SoftKey, SoftKeyAction, SoftKeyId};
+
+    let mut engine = engine(show_with_channel(channel("One")), 16);
+    let now = Instant::now();
+    let mute = ParamRef::Channel(engine.control.show().channels[0].id, ChannelParam::Mute);
+    let key = |action| SoftKey {
+        id: SoftKeyId::generate(),
+        label: String::new(),
+        colour: None,
+        action,
+    };
+    let (toggle, clear) = (
+        key(SoftKeyAction::Control(MidiAction::Toggle(mute))),
+        key(SoftKeyAction::ClearSolo),
+    );
+    let edits = [
+        vec![
+            Edit::PutSoftKey {
+                key: toggle.clone(),
+                at: 0,
+            },
+            Edit::PutSoftKey {
+                key: clear.clone(),
+                at: 1,
+            },
+        ],
+        vec![Edit::MoveSoftKey {
+            key: clear.id,
+            to: 0,
+        }],
+        vec![Edit::RemoveSoftKey(toggle.id)],
+    ];
+    for (revision, edits) in (1..).zip(edits) {
+        let transaction = Transaction {
+            base: Revision(revision - 1),
+            edits,
+        };
+        let response = request(&mut engine.control, Request::Transaction(transaction), now);
+        assert!(
+            matches!(&response, Response::Accepted(accepted) if accepted.revision == Revision(revision)),
+            "{response:?}"
+        );
+    }
+    assert_eq!(engine.control.show().soft_keys, [clear]);
+    assert_eq!(engine.control.plans.len(), 1, "no new plan");
+}
