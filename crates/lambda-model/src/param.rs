@@ -7,6 +7,7 @@
 use std::ops::RangeInclusive;
 
 use lambda_dsp::base::StereoMode;
+use lambda_dsp::generator::GeneratorKind;
 use lambda_dsp::{ParamDesc, ParamId, ParamKind, Width};
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
@@ -16,6 +17,7 @@ use crate::error::ModelError;
 use crate::fx::PluginParamId;
 use crate::id::{BusId, ChannelId, DcaId, FxId, MuteGroupId, StripRef};
 use crate::show::{CueBus, Show};
+use crate::signals::{GeneratorParam, TalkbackParam};
 use crate::strip::{Solo, SourceSide, Tap};
 
 /// The value ranges of the base strip, sends and the cue bus. The model
@@ -50,6 +52,15 @@ pub mod range {
     pub const DIM_DEFAULT_DB: f32 = -20.0;
     /// Cue bus PFL trim, dB.
     pub const PFL_TRIM_DB: RangeInclusive<f32> = -24.0..=0.0;
+    /// Signal generator frequency, Hz.
+    pub const GENERATOR_HZ: RangeInclusive<f32> =
+        lambda_dsp::generator::MIN_FREQ_HZ..=lambda_dsp::generator::MAX_FREQ_HZ;
+    /// Signal generator level, dBFS: the sine peak, the noise RMS. At the
+    /// top no kind reaches full scale.
+    pub const GENERATOR_DB: RangeInclusive<f32> =
+        lambda_dsp::generator::MIN_LEVEL_DB..=lambda_dsp::generator::MAX_LEVEL_DB;
+    /// Talkback level, dB. `-inf` is off.
+    pub const TALKBACK_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
 }
 
 /// A parameter of a channel's base strip. CDDL `channel-param`.
@@ -211,6 +222,12 @@ pub enum ParamRef {
     /// A monitor parameter of the cue bus.
     #[n(11)]
     Cue(#[n(0)] CueParam),
+    /// A parameter of the signal generator. Scenes do not store it.
+    #[n(12)]
+    Generator(#[n(0)] GeneratorParam),
+    /// A parameter of talkback. Scenes do not store it.
+    #[n(13)]
+    Talkback(#[n(0)] TalkbackParam),
 }
 
 /// A parameter group, for scene scope and recall safes. CDDL
@@ -254,7 +271,7 @@ impl ParamGroup {
 
 impl ParamRef {
     /// The group of the parameter, or `None` for a parameter that scenes do
-    /// not store (solo and the cue bus).
+    /// not store (solo, the cue bus, the generator and talkback).
     pub const fn group(&self) -> Option<ParamGroup> {
         Some(match self {
             Self::Channel(
@@ -277,7 +294,11 @@ impl ParamRef {
             Self::Send { .. } | Self::Bus(_, BusParam::FollowPan) => ParamGroup::Sends,
             Self::Fx(..) | Self::FxBypass(_) | Self::Plugin(..) => ParamGroup::Inserts,
             Self::DcaFader(_) | Self::DcaMute(_) | Self::MuteGroup(_) => ParamGroup::Groups,
-            Self::Solo(_) | Self::CueLevel | Self::Cue(_) => return None,
+            Self::Solo(_)
+            | Self::CueLevel
+            | Self::Cue(_)
+            | Self::Generator(_)
+            | Self::Talkback(_) => return None,
         })
     }
 }
@@ -460,6 +481,8 @@ enum Slot<'a> {
     Number(&'a mut f32),
     /// A stereo mode, set by its code.
     Mode(&'a mut StereoMode),
+    /// A generator kind, set by its code.
+    Kind(&'a mut GeneratorKind),
     Switch(&'a mut bool),
     Source(&'a mut SourceSide),
     Tap(&'a mut Tap),
@@ -572,6 +595,7 @@ impl Show {
                 self.group_param(target)?
             }
             ParamRef::Cue(param) => cue_param(&self.cue, param),
+            ParamRef::Generator(_) | ParamRef::Talkback(_) => self.signal_param(target)?,
         })
     }
 
@@ -699,7 +723,8 @@ impl Show {
     }
 
     /// The strip that holds the parameter `target`, or `None` for the cue
-    /// bus, a group and an FX instance that no strip holds.
+    /// bus, a group, the generator, talkback and an FX instance that no
+    /// strip holds.
     pub fn owner(&self, target: &ParamRef) -> Option<StripRef> {
         match *target {
             ParamRef::Channel(id, _) => Some(StripRef::Channel(id)),
@@ -710,6 +735,8 @@ impl Show {
             }
             ParamRef::CueLevel
             | ParamRef::Cue(_)
+            | ParamRef::Generator(_)
+            | ParamRef::Talkback(_)
             | ParamRef::DcaFader(_)
             | ParamRef::DcaMute(_)
             | ParamRef::MuteGroup(_) => None,
@@ -724,6 +751,11 @@ impl Show {
             (Some(Slot::Mode(slot)), ParamValue::Number(v)) => {
                 if let Some(mode) = StereoMode::from_number(v) {
                     *slot = mode;
+                }
+            }
+            (Some(Slot::Kind(slot)), ParamValue::Number(v)) => {
+                if let Some(kind) = GeneratorKind::from_number(v) {
+                    *slot = kind;
                 }
             }
             (Some(Slot::Switch(slot)), ParamValue::Switch(v)) => *slot = v,
@@ -811,6 +843,16 @@ impl Show {
                 CueParam::DimLevel => Slot::Number(&mut self.cue.dim_db),
                 CueParam::Mono => Slot::Switch(&mut self.cue.mono),
                 CueParam::PflTrim => Slot::Number(&mut self.cue.pfl_trim_db),
+            },
+            ParamRef::Generator(param) => match param {
+                GeneratorParam::On => Slot::Switch(&mut self.generator.on),
+                GeneratorParam::Kind => Slot::Kind(&mut self.generator.kind),
+                GeneratorParam::Frequency => Slot::Number(&mut self.generator.freq_hz),
+                GeneratorParam::Level => Slot::Number(&mut self.generator.level_db),
+            },
+            ParamRef::Talkback(param) => match param {
+                TalkbackParam::On => Slot::Switch(&mut self.talkback.on),
+                TalkbackParam::Level => Slot::Number(&mut self.talkback.level_db),
             },
         })
     }

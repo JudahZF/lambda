@@ -830,7 +830,9 @@ fn slot_table(
             ParamRef::Plugin(..)
             | ParamRef::DcaFader(_)
             | ParamRef::DcaMute(_)
-            | ParamRef::MuteGroup(_) => return None,
+            | ParamRef::MuteGroup(_)
+            | ParamRef::Generator(_)
+            | ParamRef::Talkback(_) => return None,
         })
     };
     let mut slots = HashMap::new();

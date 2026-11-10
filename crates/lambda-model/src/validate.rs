@@ -39,8 +39,11 @@ impl Show {
     /// that takes one, names a strip that exists and makes no cycle through
     /// sends and keys, the AES67 streams fit the AES67
     /// channels without overlap, the layers are in their limits and name
-    /// only strips that exist, the scene pointers name scenes that exist,
-    /// and each soft key's action fits a target that exists.
+    /// only strips that exist, the destinations of the generator and
+    /// talkback exist and occur once, the scene pointers name scenes that
+    /// exist, and each soft key's action fits a target that exists. The
+    /// talkback input is any I/O channel: it is mono, and an input that the
+    /// backend does not have reads silence.
     ///
     /// A receive's channel count comes from its SDP at run time, so for a
     /// receive only the first input is checked: it is an AES67 input, and no
@@ -61,6 +64,7 @@ impl Show {
         self.check_patch()?;
         self.check_aes67()?;
         self.check_groups()?;
+        self.check_signals()?;
         self.check_layers()?;
         if let CueSource::Bus(id) = self.cue.idle {
             self.bus(id)?;

@@ -1,6 +1,6 @@
 //! Versioned Lambda show model: channels, buses, inserts, FX instances,
 //! patch, cue bus, DCA and mute groups, scenes, AES67 streams, layers,
-//! soft keys.
+//! soft keys, the signal generator and talkback.
 //!
 //! - [`Show`] is the show document. [`load_show`] reads one of any
 //!   supported format version; [`cbor::encode`] writes one.
@@ -37,6 +37,7 @@ mod patch;
 mod preset;
 mod scene;
 mod show;
+mod signals;
 mod softkey;
 mod starter;
 mod strip;
@@ -77,6 +78,7 @@ pub use scene::{
     GroupSet, RecallPlan, RecallScope, Scene, ScenePointers, ScopeRule, Setting, StripSet,
 };
 pub use show::{ClockSource, CueBus, CueSource, FORMAT_VERSION, Format, Show};
+pub use signals::{Generator, GeneratorParam, Signal, Talkback, TalkbackParam};
 pub use softkey::{MAX_SOFT_KEYS, SoftKey, SoftKeyAction};
 pub use starter::{STANDARD_TEMPLATE, Starter, standard_template};
 pub use strip::{
@@ -87,4 +89,5 @@ pub use template::{ChannelTemplate, MAX_TEMPLATE_INSERTS, TemplateFx};
 
 /// The `lambda-dsp` types that the model uses in its public API.
 pub use lambda_dsp::base::StereoMode;
+pub use lambda_dsp::generator::GeneratorKind;
 pub use lambda_dsp::{FxKind, ParamDesc, ParamId, ParamKind, SampleRate, Taper, Unit, Width};

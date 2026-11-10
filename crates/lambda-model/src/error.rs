@@ -10,6 +10,7 @@ use crate::id::{
 };
 use crate::param::ParamRef;
 use crate::patch::IoChannel;
+use crate::signals::Signal;
 use crate::strip::SourceSide;
 
 /// Why the model rejects a show, an edit or a parameter set.
@@ -378,4 +379,26 @@ pub enum ModelError {
     #[error("{0:?} has an action that does not fit its target")]
     #[n(52)]
     SoftKeyAction(#[n(0)] SoftKeyId),
+    /// A destination of the generator or talkback is not a bus of the show.
+    #[error("the {signal:?} destination {bus:?} does not exist")]
+    #[n(53)]
+    SignalBus {
+        /// The generator or talkback.
+        #[n(0)]
+        signal: Signal,
+        /// The missing bus.
+        #[n(1)]
+        bus: BusId,
+    },
+    /// The generator or talkback lists a destination bus more than once.
+    #[error("the {signal:?} lists {bus:?} more than once")]
+    #[n(54)]
+    DuplicateSignalBus {
+        /// The generator or talkback.
+        #[n(0)]
+        signal: Signal,
+        /// The repeated bus.
+        #[n(1)]
+        bus: BusId,
+    },
 }

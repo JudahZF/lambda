@@ -127,7 +127,9 @@ fn arg(target: &ParamRef) -> Option<Arg> {
         | ParamRef::DcaFader(_)
         | ParamRef::DcaMute(_)
         | ParamRef::MuteGroup(_)
-        | ParamRef::Cue(_) => None,
+        | ParamRef::Cue(_)
+        | ParamRef::Generator(_)
+        | ParamRef::Talkback(_) => None,
     }
 }
 
@@ -389,7 +391,9 @@ pub fn feedback(show: &Show, target: ParamRef) -> Option<OscMessage> {
         | ParamRef::DcaFader(_)
         | ParamRef::DcaMute(_)
         | ParamRef::MuteGroup(_)
-        | ParamRef::Cue(_) => return None,
+        | ParamRef::Cue(_)
+        | ParamRef::Generator(_)
+        | ParamRef::Talkback(_) => return None,
     };
     let (current, _) = show.param(&target).ok()?;
     Some(OscMessage {
