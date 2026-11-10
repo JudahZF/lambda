@@ -23,8 +23,10 @@
 //! peer. It mounts a fresh sysfs, so that the Tunnel network layer sees the
 //! veth link. It needs the `aes67` dev shell of the flake: GStreamer and
 //! its Python bindings, linuxptp, iproute2 and util-linux.
-
+//!
+//! Linux only: it needs Linux namespaces and Linux socket options.
 #![expect(clippy::doc_markdown, reason = "GStreamer is a name, not code")]
+#![cfg(target_os = "linux")]
 
 use std::collections::HashMap;
 use std::env;

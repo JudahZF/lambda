@@ -709,6 +709,7 @@ impl Context {
     }
 
     #[cfg(not(target_os = "linux"))]
+    #[expect(clippy::unused_self, reason = "the Linux version keeps the AES67 I/O")]
     fn open_aes67(
         &mut self,
         _rate: SampleRate,
@@ -720,6 +721,10 @@ impl Context {
     /// The AES67 report of `show`: from the AES67 I/O, which first makes
     /// its streams match the show and gives the telemetry to `control`;
     /// else every stream waits.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only Linux has AES67 I/O")
+    )]
     fn follow_aes67(&self, control: &mut EngineControl, rate: SampleRate) -> Aes67Report {
         #[cfg(target_os = "linux")]
         if let Some(io) = &self.aes67 {
@@ -1953,6 +1958,22 @@ mod tests {
         }
     }
 
+    /// Writes a running show on a device that does not exist, so that a
+    /// host on `paths` runs clockless. Without it, a new data directory
+    /// gets a show on the default device, which exists on macOS.
+    fn write_deviceless_show(paths: &Paths) {
+        let show = Show::new(
+            ShowId::generate(),
+            "No device",
+            SampleRate::Hz48000,
+            ClockSource::Local("lambda-test-no-device".into()),
+        );
+        ShowStore::open(paths.shows())
+            .unwrap()
+            .write_running(&lambda_model::cbor::encode(&show))
+            .unwrap();
+    }
+
     /// Runs `body` in a child test process with a JACK server name that does
     /// not exist, so device enumeration never reaches the user's server.
     /// `test` is the test's full path.
@@ -1991,6 +2012,7 @@ mod tests {
                 settings.workers = Some(NonZeroU16::MIN);
                 settings.budget_percent = BudgetPercent::new(60);
                 settings.save(&paths).unwrap();
+                write_deviceless_show(&paths);
                 let config = HostConfig {
                     data: DataDir::At(root.clone()),
                     calibration: Calibration::Never,
@@ -2919,6 +2941,7 @@ mod tests {
             || {
                 let root = std::env::temp_dir()
                     .join(format!("lambda-host-settings-{}", uuid::Uuid::now_v7()));
+                write_deviceless_show(&Paths::open(&DataDir::At(root.clone())).unwrap());
                 let host = Host::start(HostConfig {
                     data: DataDir::At(root.clone()),
                     calibration: Calibration::Never,
