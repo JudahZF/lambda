@@ -1,7 +1,7 @@
 //! Layers: the operator's own pages of strips, as on a console.
 //!
-//! A layer is a row of columns from the left; each column holds a strip or
-//! nothing. A layer has no name: a surface calls it by its place in the
+//! A layer is a row of columns from the left; each column holds a strip, a
+//! DCA group, a mute group, or nothing. A layer has no name: a surface calls it by its place in the
 //! show, `A`, `B`, `C` and on. A surface shows one layer at a time, [`LayerSize`] columns of
 //! it. A layer may hold more columns than the size; a surface does not show
 //! them, and a later, larger size shows them again. No engine runs layers:
@@ -11,7 +11,7 @@ use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
 
-use crate::id::{LayerId, StripRef};
+use crate::id::{BusId, ChannelId, DcaId, GroupRef, LayerId, MuteGroupId, StripRef};
 use crate::strip::number_enum;
 
 /// The most layers in a show.
@@ -53,16 +53,74 @@ pub struct Layer {
     /// Key 0: the ID.
     #[n(0)]
     pub id: LayerId,
-    /// Key 1: the columns from the left: a strip, or nothing. At most
-    /// [`MAX_LAYER_COLUMNS`]; columns past the end are empty.
+    /// Key 1: the columns from the left: a strip, a group, or nothing. At
+    /// most [`MAX_LAYER_COLUMNS`]; columns past the end are empty.
     #[n(1)]
-    pub columns: Vec<Option<StripRef>>,
+    pub columns: Vec<Option<LayerItem>>,
 }
 
 impl Layer {
-    /// The strip in column `index`, if any.
-    pub fn column(&self, index: usize) -> Option<StripRef> {
+    /// What column `index` holds, if anything.
+    pub fn column(&self, index: usize) -> Option<LayerItem> {
         self.columns.get(index).copied().flatten()
+    }
+}
+
+/// What one layer column holds: a strip or a group. The channel and bus
+/// codes are those of [`StripRef`], so a layer of strips encodes as it did
+/// before groups. CDDL `layer-item`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[cbor(flat)]
+pub enum LayerItem {
+    /// A channel.
+    #[n(0)]
+    Channel(#[n(0)] ChannelId),
+    /// A bus.
+    #[n(1)]
+    Bus(#[n(0)] BusId),
+    /// A DCA group.
+    #[n(2)]
+    Dca(#[n(0)] DcaId),
+    /// A mute group.
+    #[n(3)]
+    MuteGroup(#[n(0)] MuteGroupId),
+}
+
+impl LayerItem {
+    /// The strip, if the item is one.
+    pub const fn strip(self) -> Option<StripRef> {
+        match self {
+            Self::Channel(id) => Some(StripRef::Channel(id)),
+            Self::Bus(id) => Some(StripRef::Bus(id)),
+            Self::Dca(_) | Self::MuteGroup(_) => None,
+        }
+    }
+
+    /// The group, if the item is one.
+    pub const fn group(self) -> Option<GroupRef> {
+        match self {
+            Self::Dca(id) => Some(GroupRef::Dca(id)),
+            Self::MuteGroup(id) => Some(GroupRef::Mute(id)),
+            Self::Channel(_) | Self::Bus(_) => None,
+        }
+    }
+}
+
+impl From<StripRef> for LayerItem {
+    fn from(strip: StripRef) -> Self {
+        match strip {
+            StripRef::Channel(id) => Self::Channel(id),
+            StripRef::Bus(id) => Self::Bus(id),
+        }
+    }
+}
+
+impl From<GroupRef> for LayerItem {
+    fn from(group: GroupRef) -> Self {
+        match group {
+            GroupRef::Dca(id) => Self::Dca(id),
+            GroupRef::Mute(id) => Self::MuteGroup(id),
+        }
     }
 }
 

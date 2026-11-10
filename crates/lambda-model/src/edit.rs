@@ -11,10 +11,12 @@ use crate::aes67::{Aes67Receive, Aes67Send, ReceiveDelay};
 use crate::control::{MidiAction, MidiMap, OscSettings};
 use crate::error::ModelError;
 use crate::fx::{FxInstance, PluginFx};
+use crate::groups::{Dca, MuteGroup, SoloMode};
 use crate::id::{
-    BusId, ChannelId, FxId, LayerId, ObjectRef, SceneId, StreamId, StripRef, TemplateId,
+    BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, SceneId, StreamId,
+    StripRef, TemplateId,
 };
-use crate::layer::{Layer, LayerSize};
+use crate::layer::{Layer, LayerItem, LayerSize};
 use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
 use crate::scene::{RecallScope, Scene, StripSet};
@@ -298,6 +300,77 @@ pub enum Edit {
         #[n(1)]
         point: PreFaderPoint,
     },
+    /// Adds a DCA group at position `at` of the DCA order.
+    #[n(48)]
+    AddDca {
+        /// The group.
+        #[n(0)]
+        dca: Dca,
+        /// The position, 0 to the DCA count.
+        #[n(1)]
+        at: u32,
+    },
+    /// Adds a mute group at position `at` of the mute group order.
+    #[n(49)]
+    AddMuteGroup {
+        /// The group.
+        #[n(0)]
+        group: MuteGroup,
+        /// The position, 0 to the mute group count.
+        #[n(1)]
+        at: u32,
+    },
+    /// Removes a DCA group or a mute group, and every reference to it in
+    /// scenes, the MIDI map and the layers.
+    #[n(50)]
+    RemoveGroup(#[n(0)] GroupRef),
+    /// Moves a group to position `to` of the order of its kind.
+    #[n(51)]
+    MoveGroup {
+        /// The group.
+        #[n(0)]
+        group: GroupRef,
+        /// The new position, below the count of its kind.
+        #[n(1)]
+        to: u32,
+    },
+    /// Makes a strip a member of a group, or not. A strip that already is
+    /// (or is not) a member stays so.
+    #[n(52)]
+    SetMember {
+        /// The group.
+        #[n(0)]
+        group: GroupRef,
+        /// The strip.
+        #[n(1)]
+        strip: StripRef,
+        /// True to add, false to remove.
+        #[n(2)]
+        member: bool,
+    },
+    /// Renames a group.
+    #[n(53)]
+    RenameGroup {
+        /// The group.
+        #[n(0)]
+        group: GroupRef,
+        /// The new name.
+        #[n(1)]
+        name: String,
+    },
+    /// Sets the colour of a DCA group.
+    #[n(54)]
+    SetDcaColour {
+        /// The group.
+        #[n(0)]
+        dca: DcaId,
+        /// The new colour.
+        #[n(1)]
+        colour: Colour,
+    },
+    /// Sets the solo mode of the cue bus.
+    #[n(55)]
+    SetSoloMode(#[n(0)] SoloMode),
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -324,6 +397,7 @@ enum Gone {
     Scene(SceneId),
     /// The stereo-only parameters of a strip that became mono.
     StereoParams(StripRef),
+    Group(GroupRef),
 }
 
 /// True for a parameter that only a stereo channel has.
@@ -369,6 +443,10 @@ impl Gone {
             (Self::Send(gone_from, gone_to), ParamRef::Send { from, to, .. }) => {
                 gone_from == from && gone_to == to
             }
+            (Self::Group(GroupRef::Dca(gone)), ParamRef::DcaFader(id) | ParamRef::DcaMute(id)) => {
+                gone == id
+            }
+            (Self::Group(GroupRef::Mute(gone)), ParamRef::MuteGroup(id)) => gone == id,
             _ => false,
         }
     }
@@ -629,7 +707,96 @@ impl Show {
                 self.buses[index].pre_point = *point;
                 Ok(())
             }
+            Edit::AddDca { dca, at } => insert_at(&mut self.dcas, *at, dca.clone()),
+            Edit::AddMuteGroup { group, at } => {
+                insert_at(&mut self.mute_groups, *at, group.clone())
+            }
+            Edit::RemoveGroup(group) => {
+                match *group {
+                    GroupRef::Dca(id) => {
+                        let index = self.dca_index(id)?;
+                        self.dcas.remove(index);
+                    }
+                    GroupRef::Mute(id) => {
+                        let index = self.mute_group_index(id)?;
+                        self.mute_groups.remove(index);
+                    }
+                }
+                self.purge_all(&[Gone::Group(*group)]);
+                Ok(())
+            }
+            Edit::MoveGroup { group, to } => match *group {
+                GroupRef::Dca(id) => {
+                    let from = self.dca_index(id)?;
+                    move_to(&mut self.dcas, from, *to)
+                }
+                GroupRef::Mute(id) => {
+                    let from = self.mute_group_index(id)?;
+                    move_to(&mut self.mute_groups, from, *to)
+                }
+            },
+            Edit::SetMember {
+                group,
+                strip,
+                member,
+            } => {
+                self.strip(*strip)?;
+                let members = match *group {
+                    GroupRef::Dca(id) => {
+                        let index = self.dca_index(id)?;
+                        &mut self.dcas[index].members
+                    }
+                    GroupRef::Mute(id) => {
+                        let index = self.mute_group_index(id)?;
+                        &mut self.mute_groups[index].members
+                    }
+                };
+                let present = members.contains(strip);
+                if *member && !present {
+                    members.push(*strip);
+                } else if !*member {
+                    members.retain(|listed| listed != strip);
+                }
+                Ok(())
+            }
+            Edit::RenameGroup { group, name } => {
+                let slot = match *group {
+                    GroupRef::Dca(id) => {
+                        let index = self.dca_index(id)?;
+                        &mut self.dcas[index].name
+                    }
+                    GroupRef::Mute(id) => {
+                        let index = self.mute_group_index(id)?;
+                        &mut self.mute_groups[index].name
+                    }
+                };
+                name.clone_into(slot);
+                Ok(())
+            }
+            Edit::SetDcaColour { dca, colour } => {
+                let index = self.dca_index(*dca)?;
+                self.dcas[index].colour = *colour;
+                Ok(())
+            }
+            Edit::SetSoloMode(mode) => {
+                self.cue.solo_mode = *mode;
+                Ok(())
+            }
         }
+    }
+
+    fn dca_index(&self, id: DcaId) -> Result<usize, ModelError> {
+        self.dcas
+            .iter()
+            .position(|dca| dca.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::Dca(id)))
+    }
+
+    fn mute_group_index(&self, id: MuteGroupId) -> Result<usize, ModelError> {
+        self.mute_groups
+            .iter()
+            .position(|group| group.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::MuteGroup(id)))
     }
 
     /// Sets the width of a strip and of its FX instances. Validation checks
@@ -788,8 +955,9 @@ impl Show {
             .ok_or(ModelError::NotFound(ObjectRef::Layer(id)))
     }
 
-    /// Removes every reference to `gone` from scenes, safes, the MIDI map
-    /// and the layers. A layer keeps the column of a removed strip, empty.
+    /// Removes every reference to `gone` from scenes, safes, the MIDI map,
+    /// the group members and the layers. A layer keeps the column of a
+    /// removed strip or group, empty.
     fn purge_all(&mut self, gone: &[Gone]) {
         let hit = |target: &ParamRef| gone.iter().any(|g| g.hits(target));
         let strip_gone = |strip: &StripRef| {
@@ -811,13 +979,26 @@ impl Show {
         self.midi
             .0
             .retain(|binding| !gone.iter().any(|g| g.hits_action(&binding.action)));
+        let members = (self.dcas.iter_mut().map(|dca| &mut dca.members))
+            .chain(self.mute_groups.iter_mut().map(|group| &mut group.members));
+        for members in members {
+            members.retain(|strip| !strip_gone(strip));
+        }
+        let group_gone = |group: GroupRef| {
+            gone.iter()
+                .any(|g| matches!(g, Gone::Group(gone) if *gone == group))
+        };
+        let item_gone = |item: &LayerItem| {
+            item.strip().is_some_and(|strip| strip_gone(&strip))
+                || item.group().is_some_and(group_gone)
+        };
         for column in self
             .layers
             .layers
             .iter_mut()
             .flat_map(|layer| layer.columns.iter_mut())
         {
-            if column.as_ref().is_some_and(strip_gone) {
+            if column.as_ref().is_some_and(item_gone) {
                 *column = None;
             }
         }

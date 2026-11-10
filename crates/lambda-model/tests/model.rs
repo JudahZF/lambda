@@ -14,12 +14,12 @@ use lambda_model::cbor::{self, CborError};
 use lambda_model::{
     Aes67, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId,
     ChannelParam, ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertCount,
-    InsertSlot, IoChannel, Layer, LayerId, LayerSize, Layers, LoadError, MAX_LATENCY_RESERVE,
-    MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MidiAction, ModelError, ObjectRef,
-    OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind, ParamRef, ParamSet,
-    ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay, STANDARD_TEMPLATE,
-    SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo, SourceSide, Starter,
-    StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
+    InsertSlot, IoChannel, Layer, LayerId, LayerItem, LayerSize, Layers, LoadError,
+    MAX_LATENCY_RESERVE, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MidiAction,
+    ModelError, ObjectRef, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind,
+    ParamRef, ParamSet, ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay,
+    STANDARD_TEMPLATE, SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo,
+    SourceSide, Starter, StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
 };
 use uuid::Uuid;
 
@@ -84,7 +84,7 @@ fn layer_edits_and_strip_removal() {
     let mut show = example_show();
     let extra = Layer {
         id: LayerId(Uuid::from_u128(0x83)),
-        columns: vec![None, Some(StripRef::Channel(KEYS))],
+        columns: vec![None, Some(LayerItem::Channel(KEYS))],
     };
     show.apply(&[
         Edit::PutLayer(extra.clone()),
@@ -105,8 +105,8 @@ fn layer_edits_and_strip_removal() {
         [
             None,
             None,
-            Some(StripRef::Channel(VOX)),
-            Some(StripRef::Bus(MAIN))
+            Some(LayerItem::Channel(VOX)),
+            Some(LayerItem::Bus(MAIN))
         ]
     );
     assert_eq!(
@@ -123,7 +123,7 @@ fn layer_validation_names_each_fault() {
     let cases: [(&str, Mutation, ModelError); 3] = [
         (
             "a column with a missing strip",
-            Box::new(move |s| s.layers.layers[0].columns[1] = Some(StripRef::Channel(missing))),
+            Box::new(move |s| s.layers.layers[0].columns[1] = Some(LayerItem::Channel(missing))),
             ModelError::Dangling {
                 from: ObjectRef::Layer(FRONT),
                 to: ObjectRef::Channel(missing),

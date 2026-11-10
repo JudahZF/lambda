@@ -1516,3 +1516,147 @@ mod presets {
         assert!(cbor::encode(&message).len() < MAX_MESSAGE / 4);
     }
 }
+
+// ------------------------------------------- DCA and mute groups, monitor
+
+/// Every edit, parameter, error, document key and request of the DCA and
+/// mute groups and of the cue bus monitor round-trips and matches the
+/// schema. `ClearSolo` is request 10.
+#[test]
+fn groups_and_monitor_round_trip_and_match_the_schema() {
+    use lambda_model::{
+        CueParam, Dca, DcaId, GroupRef, LayerItem, MuteGroup, MuteGroupId, Setting, SoloMode,
+    };
+
+    let drums = DcaId(Uuid::from_u128(0x91));
+    let band = MuteGroupId(Uuid::from_u128(0x93));
+    let mut dca = Dca::new(drums, "Drums");
+    dca.members = vec![StripRef::Channel(KICK), StripRef::Bus(MAIN)];
+    dca.fader_db = -10.0;
+    dca.mute = true;
+    dca.colour = Colour { r: 9, g: 8, b: 7 };
+    let mut mute = MuteGroup::new(band, "Band");
+    mute.members = vec![StripRef::Channel(VOX)];
+    mute.on = true;
+    let (dca_ref, mute_ref) = (GroupRef::Dca(drums), GroupRef::Mute(band));
+    let edits = vec![
+        Edit::AddDca {
+            dca: dca.clone(),
+            at: 0,
+        },
+        Edit::AddMuteGroup {
+            group: mute.clone(),
+            at: 0,
+        },
+        Edit::RemoveGroup(dca_ref),
+        Edit::RemoveGroup(mute_ref),
+        Edit::MoveGroup {
+            group: dca_ref,
+            to: 3,
+        },
+        Edit::SetMember {
+            group: mute_ref,
+            strip: StripRef::Bus(MAIN),
+            member: true,
+        },
+        Edit::SetMember {
+            group: dca_ref,
+            strip: StripRef::Channel(KICK),
+            member: false,
+        },
+        Edit::RenameGroup {
+            group: mute_ref,
+            name: "Stage".into(),
+        },
+        Edit::SetDcaColour {
+            dca: drums,
+            colour: Colour { r: 1, g: 2, b: 3 },
+        },
+        Edit::SetSoloMode(SoloMode::Exclusive),
+        Edit::SetSoloMode(SoloMode::Additive),
+    ];
+    let set = |target, value, ramp| ParamSet {
+        target,
+        value,
+        ramp,
+    };
+    let sets = vec![
+        set(
+            ParamRef::DcaFader(drums),
+            ParamValue::Number(-10.0),
+            Ramp::from_ms(500),
+        ),
+        set(ParamRef::DcaMute(drums), ParamValue::Switch(true), None),
+        set(ParamRef::MuteGroup(band), ParamValue::Switch(true), None),
+        set(ParamRef::Cue(CueParam::Dim), ParamValue::Switch(true), None),
+        set(
+            ParamRef::Cue(CueParam::DimLevel),
+            ParamValue::Number(-40.0),
+            None,
+        ),
+        set(
+            ParamRef::Cue(CueParam::Mono),
+            ParamValue::Switch(true),
+            None,
+        ),
+        set(
+            ParamRef::Cue(CueParam::PflTrim),
+            ParamValue::Number(-24.0),
+            Ramp::from_ms(20),
+        ),
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    let changes = vec![Change::Edits(edits), Change::Sets(sets)];
+    for change in &changes {
+        round_trip(change);
+    }
+    assert_matches_schema("[* change]", &cbor::encode(&changes), "group changes");
+
+    let errors = vec![
+        ModelError::TooManyDcas(25),
+        ModelError::TooManyMuteGroups(17),
+        ModelError::DuplicateMember {
+            group: mute_ref,
+            strip: StripRef::Channel(VOX),
+        },
+        ModelError::NotFound(ObjectRef::Dca(drums)),
+        ModelError::Dangling {
+            from: ObjectRef::Layer(FRONT),
+            to: ObjectRef::MuteGroup(band),
+        },
+    ];
+    for error in &errors {
+        round_trip(error);
+    }
+    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "group errors");
+
+    let clear = ClientMessage::Request(RequestId(7), Request::ClearSolo);
+    round_trip(&clear);
+    // array(3), 1 (Request), the ID 7, then array(1) with the index 10.
+    assert_eq!(cbor::encode(&clear), [0x83, 0x01, 0x07, 0x81, 0x0a]);
+    assert_matches_schema("client-message", &cbor::encode(&clear), "ClearSolo");
+
+    let mut show = example_show();
+    show.dcas.push(dca);
+    show.mute_groups.push(mute);
+    show.cue.solo_mode = SoloMode::Exclusive;
+    show.cue.dim = true;
+    show.cue.dim_db = -30.0;
+    show.cue.mono = true;
+    show.cue.pfl_trim_db = -6.0;
+    let columns = &mut show.layers.layers[0].columns;
+    columns.push(Some(LayerItem::Dca(drums)));
+    columns.push(Some(LayerItem::MuteGroup(band)));
+    show.scenes[0].scope = RecallScope::everything();
+    show.scenes[0].values.push(Setting {
+        target: ParamRef::DcaFader(drums),
+        value: ParamValue::Number(-10.0),
+    });
+    show.validate().expect("the show with groups is valid");
+    let bytes = cbor::encode(&show);
+    assert_deterministic(&bytes);
+    assert_eq!(lambda_model::load_show(&bytes), Ok(show));
+    assert_matches_schema("show", &bytes, "the show with groups");
+}

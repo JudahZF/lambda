@@ -143,6 +143,7 @@ request = [0, subscribe]
         / [7, peer-request]                   ; between the two engines of a protected group
         / [8, host-request]                   ; Host: the host answers it, also while following
         / [9, preset-request]                 ; Preset: never changes the show; also while following
+        / [10]                                ; ClearSolo: every solo off in one delta; Committed
 
 state-mode = [0]                              ; Off
            / [1]                              ; Snapshot
@@ -574,11 +575,15 @@ scene-id    = uuid
 template-id = uuid
 stream-id   = uuid                            ; an AES67 receive or send
 layer-id    = uuid
+dca-id      = uuid
+mute-group-id = uuid
 preset-id   = uuid                            ; factory: 6c616d62-6461-8000-8000-00000000xxxx
 
 strip-ref  = [0, channel-id] / [1, bus-id]
 object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
-           / [4, template-id] / [5, stream-id] / [6, layer-id]
+           / [4, template-id] / [5, stream-id] / [6, layer-id] / [7, dca-id]
+           / [8, mute-group-id]
+group-ref  = [0, dca-id] / [1, mute-group-id]    ; GroupRef: Dca, Mute
 
 ; ---------------------------------------------------------------- values
 
@@ -622,6 +627,28 @@ show = {
   14 => osc,
   ? 15 => aes67,                              ; absent: no AES67 streams, default delay
   ? 16 => layers,                             ; absent: no layers, size 12
+  ? 17 => [* dca],                            ; operator order, at most 24; absent: none
+  ? 18 => [* mute-group],                     ; operator order, at most 16; absent: none
+}
+
+; A DCA group and a mute group control the fader and the mute of their
+; members; they have no audio path (spec/dsp/base.md, "DCA groups and mute
+; groups"). Members are strips, each at most once; a strip may be in several
+; groups. Membership is structure: edits change it, scenes never do.
+dca = {
+  0 => dca-id,
+  1 => tstr,                                  ; name
+  2 => colour,
+  3 => [* strip-ref],                         ; members
+  4 => f32,                                   ; fader, dB, -inf..10
+  5 => bool,                                  ; mute
+}
+
+mute-group = {
+  0 => mute-group-id,
+  1 => tstr,                                  ; name
+  2 => [* strip-ref],                         ; members
+  3 => bool,                                  ; on: mutes every member
 }
 
 clock-source = [0, tstr]                      ; Local: device name
@@ -726,10 +753,22 @@ plugin-fx = {
 cue-source = [0]                              ; Silent
            / [1, bus-id]
 
+; Order (spec/dsp/base.md): the PFL trim acts on each PFL source as it
+; enters the bus; then mono, the level and dim act on the bus. Encoders
+; leave keys 2 to 6 out at their defaults.
 cue-bus = {
   0 => cue-source,                            ; when no strip is soloed
   1 => f32,                                   ; level, dB, -inf..10
+  ? 2 => solo-mode,                           ; absent: additive
+  ? 3 => bool,                                ; dim on; absent: false
+  ? 4 => f32,                                 ; dim level, dB, -40..0; absent: -20
+  ? 5 => bool,                                ; mono: both sides the mean; absent: false
+  ? 6 => f32,                                 ; PFL trim, dB, -24..0; absent: 0
 }
+
+; exclusive: the engine turns every other solo off in the same delta as a
+; set that turns a solo on, for every client, MIDI and OSC.
+solo-mode = &( additive: 0, exclusive: 1 )
 
 input-patch = {
   0 => channel-id,
@@ -796,9 +835,13 @@ layers = {
 
 layer = {
   0 => layer-id,
-  1 => [* strip-ref / null],                  ; columns from the left; at most 16;
+  1 => [* layer-item / null],                 ; columns from the left; at most 16;
                                               ; columns past the size do not show
 }
+
+; Codes 0 and 1 are those of strip-ref. A removed group, like a removed
+; strip, leaves its columns empty.
+layer-item = [0, channel-id] / [1, bus-id] / [2, dca-id] / [3, mute-group-id]
 
 template = {
   0 => template-id,
@@ -864,6 +907,8 @@ bus-param     = &( mute: 0, fader: 1, pan: 2, trim: 3, invert-left: 4,
                    invert-right: 5, delay: 6,
                    follow-pan: 7 )            ; invert-right, follow-pan: stereo bus only
 send-param    = &( level: 0, pan: 1, tap: 2, on: 3 )
+; Cue bus monitor values; scenes do not store them.
+cue-param     = &( dim: 0, dim-level: 1, mono: 2, pfl-trim: 3 )
 
 param-ref = [0, channel-id, channel-param]
           / [1, bus-id, bus-param]
@@ -873,6 +918,10 @@ param-ref = [0, channel-id, channel-param]
           / [5, strip-ref]                       ; Solo
           / [6]                                  ; CueLevel
           / [7, fx-id, plugin-param-id]          ; Plugin: normalized value, 0..1
+          / [8, dca-id]                          ; DcaFader: dB, -inf..10
+          / [9, dca-id]                          ; DcaMute
+          / [10, mute-group-id]                  ; MuteGroup: the on switch
+          / [11, cue-param]                      ; Cue: dim-level -40..0 dB, pfl-trim -24..0 dB
 
 param-value = [0, f32]                        ; Number
             / [1, bool]                       ; Switch
@@ -888,8 +937,10 @@ param-set = {
 
 ; ---------------------------------------------------------------- scenes
 
-param-group  = &( input: 0, inserts: 1, fader-mute: 2, sends: 3, pan: 4 )
-group-set    = 0..31                          ; bit n is the group with code n
+; groups: the DCA faders and mutes and the mute group switches. They belong
+; to no strip: only a scope rule with strip-set All holds them.
+param-group  = &( input: 0, inserts: 1, fader-mute: 2, sends: 3, pan: 4, groups: 5 )
+group-set    = 0..63                          ; bit n is the group with code n
 strip-set    = [0]                            ; All
              / [1, [* strip-ref]]             ; Only
 scope-rule   = [strips: strip-set, groups: group-set]
@@ -974,6 +1025,15 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [38, layer-size]                       ; SetLayerSize
      / [39, strip-ref, width]                 ; SetWidth: the strip keeps its ID
      / [40, bus-id, pre-fader-point]          ; SetPreFaderPoint
+     / [48, dca, u32]                         ; AddDca: group, at
+     / [49, mute-group, u32]                  ; AddMuteGroup: group, at
+     / [50, group-ref]                        ; RemoveGroup: also its scene values, MIDI
+                                              ; bindings and layer columns
+     / [51, group-ref, u32]                   ; MoveGroup: group, to (in the order of its kind)
+     / [52, group-ref, strip-ref, bool]       ; SetMember: true adds, false removes; no plan
+     / [53, group-ref, tstr]                  ; RenameGroup
+     / [54, dca-id, colour]                   ; SetDcaColour
+     / [55, solo-mode]                        ; SetSoloMode
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -1020,3 +1080,6 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [36, template-id, u8]                   ; TemplatePlugin: position
             / [37, layer-id, u32]                     ; LayerColumns: columns
             / [38, u32]                               ; TooManyLayers: count
+            / [46, u32]                               ; TooManyDcas: count
+            / [47, u32]                               ; TooManyMuteGroups: count
+            / [48, group-ref, strip-ref]              ; DuplicateMember

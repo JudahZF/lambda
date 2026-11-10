@@ -92,6 +92,14 @@ object_id!(
     /// The ID of a layer. CDDL `layer-id`.
     LayerId
 );
+object_id!(
+    /// The ID of a DCA group. CDDL `dca-id`.
+    DcaId
+);
+object_id!(
+    /// The ID of a mute group. CDDL `mute-group-id`.
+    MuteGroupId
+);
 
 /// A channel or a bus. CDDL `strip-ref`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
@@ -131,6 +139,12 @@ pub enum ObjectRef {
     /// A layer.
     #[n(6)]
     Layer(#[n(0)] LayerId),
+    /// A DCA group.
+    #[n(7)]
+    Dca(#[n(0)] DcaId),
+    /// A mute group.
+    #[n(8)]
+    MuteGroup(#[n(0)] MuteGroupId),
 }
 
 impl ObjectRef {
@@ -143,7 +157,30 @@ impl ObjectRef {
             | Self::Scene(SceneId(id))
             | Self::Template(TemplateId(id))
             | Self::Stream(StreamId(id))
-            | Self::Layer(LayerId(id)) => id,
+            | Self::Layer(LayerId(id))
+            | Self::Dca(DcaId(id))
+            | Self::MuteGroup(MuteGroupId(id)) => id,
+        }
+    }
+}
+
+/// A DCA group or a mute group. CDDL `group-ref`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[cbor(flat)]
+pub enum GroupRef {
+    /// A DCA group.
+    #[n(0)]
+    Dca(#[n(0)] DcaId),
+    /// A mute group.
+    #[n(1)]
+    Mute(#[n(0)] MuteGroupId),
+}
+
+impl From<GroupRef> for ObjectRef {
+    fn from(group: GroupRef) -> Self {
+        match group {
+            GroupRef::Dca(id) => Self::Dca(id),
+            GroupRef::Mute(id) => Self::MuteGroup(id),
         }
     }
 }

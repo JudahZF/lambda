@@ -14,8 +14,8 @@ use minicbor::{Decode, Encode};
 
 use crate::error::ModelError;
 use crate::fx::PluginParamId;
-use crate::id::{BusId, ChannelId, FxId, StripRef};
-use crate::show::Show;
+use crate::id::{BusId, ChannelId, DcaId, FxId, MuteGroupId, StripRef};
+use crate::show::{CueBus, Show};
 use crate::strip::{Solo, SourceSide, Tap};
 
 /// The value ranges of the base strip, sends and the cue bus. The model
@@ -44,6 +44,12 @@ pub mod range {
     pub const CUE_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
     /// A normalized plug-in parameter value.
     pub const NORMALIZED: RangeInclusive<f32> = 0.0..=1.0;
+    /// Cue bus dim level, dB.
+    pub const DIM_DB: RangeInclusive<f32> = -40.0..=0.0;
+    /// The default cue bus dim level, dB.
+    pub const DIM_DEFAULT_DB: f32 = -20.0;
+    /// Cue bus PFL trim, dB.
+    pub const PFL_TRIM_DB: RangeInclusive<f32> = -24.0..=0.0;
 }
 
 /// A parameter of a channel's base strip. CDDL `channel-param`.
@@ -131,6 +137,25 @@ pub enum SendParam {
     On,
 }
 
+/// A monitor parameter of the cue bus. Scenes do not store them. CDDL
+/// `cue-param`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum CueParam {
+    /// Dim on or off.
+    #[n(0)]
+    Dim,
+    /// The dim level.
+    #[n(1)]
+    DimLevel,
+    /// Mono on or off.
+    #[n(2)]
+    Mono,
+    /// The PFL trim.
+    #[n(3)]
+    PflTrim,
+}
+
 /// A typed reference to one value of a show. CDDL `param-ref`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(flat)]
@@ -174,6 +199,18 @@ pub enum ParamRef {
     /// plug-in's parameter list.
     #[n(7)]
     Plugin(#[n(0)] FxId, #[n(1)] PluginParamId),
+    /// The fader of a DCA group.
+    #[n(8)]
+    DcaFader(#[n(0)] DcaId),
+    /// The mute of a DCA group.
+    #[n(9)]
+    DcaMute(#[n(0)] DcaId),
+    /// The switch of a mute group.
+    #[n(10)]
+    MuteGroup(#[n(0)] MuteGroupId),
+    /// A monitor parameter of the cue bus.
+    #[n(11)]
+    Cue(#[n(0)] CueParam),
 }
 
 /// A parameter group, for scene scope and recall safes. CDDL
@@ -197,22 +234,27 @@ pub enum ParamGroup {
     /// Pan or balance.
     #[n(4)]
     Pan,
+    /// DCA fader and mute, and the mute group switches. They belong to no
+    /// strip: only a scope rule for every strip holds them.
+    #[n(5)]
+    Groups,
 }
 
 impl ParamGroup {
     /// Every group.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Input,
         Self::Inserts,
         Self::FaderMute,
         Self::Sends,
         Self::Pan,
+        Self::Groups,
     ];
 }
 
 impl ParamRef {
     /// The group of the parameter, or `None` for a parameter that scenes do
-    /// not store (solo and cue level).
+    /// not store (solo and the cue bus).
     pub const fn group(&self) -> Option<ParamGroup> {
         Some(match self {
             Self::Channel(
@@ -234,7 +276,8 @@ impl ParamRef {
             Self::Channel(_, ChannelParam::Pan) | Self::Bus(_, BusParam::Pan) => ParamGroup::Pan,
             Self::Send { .. } | Self::Bus(_, BusParam::FollowPan) => ParamGroup::Sends,
             Self::Fx(..) | Self::FxBypass(_) | Self::Plugin(..) => ParamGroup::Inserts,
-            Self::Solo(_) | Self::CueLevel => return None,
+            Self::DcaFader(_) | Self::DcaMute(_) | Self::MuteGroup(_) => ParamGroup::Groups,
+            Self::Solo(_) | Self::CueLevel | Self::Cue(_) => return None,
         })
     }
 }
@@ -334,6 +377,21 @@ impl ValueSpec {
             }
             _ => Err(ModelError::WrongValueKind(target)),
         }
+    }
+}
+
+/// The current value of a cue bus monitor parameter and the values that it
+/// accepts.
+fn cue_param(cue: &CueBus, param: CueParam) -> (ParamValue, ValueSpec) {
+    use ParamValue::{Number, Switch};
+    match param {
+        CueParam::Dim => (Switch(cue.dim), ValueSpec::Switch),
+        CueParam::DimLevel => (Number(cue.dim_db), ValueSpec::number(range::DIM_DB)),
+        CueParam::Mono => (Switch(cue.mono), ValueSpec::Switch),
+        CueParam::PflTrim => (
+            Number(cue.pfl_trim_db),
+            ValueSpec::number(range::PFL_TRIM_DB),
+        ),
     }
 }
 
@@ -510,6 +568,10 @@ impl Show {
                 (ParamValue::Solo(solo), ValueSpec::Solo)
             }
             ParamRef::CueLevel => (Number(self.cue.level_db), ValueSpec::number(range::CUE_DB)),
+            ParamRef::DcaFader(_) | ParamRef::DcaMute(_) | ParamRef::MuteGroup(_) => {
+                self.group_param(target)?
+            }
+            ParamRef::Cue(param) => cue_param(&self.cue, param),
         })
     }
 
@@ -627,8 +689,17 @@ impl Show {
         params
     }
 
+    /// The parameters of the groups in a fixed order: each DCA group's fader
+    /// and mute, then each mute group's switch, in show order.
+    pub fn group_params(&self) -> Vec<ParamRef> {
+        let dcas = (self.dcas.iter())
+            .flat_map(|dca| [ParamRef::DcaFader(dca.id), ParamRef::DcaMute(dca.id)]);
+        let groups = (self.mute_groups.iter()).map(|group| ParamRef::MuteGroup(group.id));
+        dcas.chain(groups).collect()
+    }
+
     /// The strip that holds the parameter `target`, or `None` for the cue
-    /// level and for an FX instance that no strip holds.
+    /// bus, a group and an FX instance that no strip holds.
     pub fn owner(&self, target: &ParamRef) -> Option<StripRef> {
         match *target {
             ParamRef::Channel(id, _) => Some(StripRef::Channel(id)),
@@ -637,7 +708,11 @@ impl Show {
             ParamRef::Fx(fx, _) | ParamRef::FxBypass(fx) | ParamRef::Plugin(fx, _) => {
                 self.fx_owner(fx)
             }
-            ParamRef::CueLevel => None,
+            ParamRef::CueLevel
+            | ParamRef::Cue(_)
+            | ParamRef::DcaFader(_)
+            | ParamRef::DcaMute(_)
+            | ParamRef::MuteGroup(_) => None,
         }
     }
 
@@ -722,6 +797,21 @@ impl Show {
                 Slot::Solo(&mut self.buses.iter_mut().find(|bus| bus.id == id)?.solo)
             }
             ParamRef::CueLevel => Slot::Number(&mut self.cue.level_db),
+            ParamRef::DcaFader(id) => {
+                Slot::Number(&mut self.dcas.iter_mut().find(|dca| dca.id == id)?.fader_db)
+            }
+            ParamRef::DcaMute(id) => {
+                Slot::Switch(&mut self.dcas.iter_mut().find(|dca| dca.id == id)?.mute)
+            }
+            ParamRef::MuteGroup(id) => {
+                Slot::Switch(&mut self.mute_groups.iter_mut().find(|g| g.id == id)?.on)
+            }
+            ParamRef::Cue(param) => match param {
+                CueParam::Dim => Slot::Switch(&mut self.cue.dim),
+                CueParam::DimLevel => Slot::Number(&mut self.cue.dim_db),
+                CueParam::Mono => Slot::Switch(&mut self.cue.mono),
+                CueParam::PflTrim => Slot::Number(&mut self.cue.pfl_trim_db),
+            },
         })
     }
 }

@@ -74,8 +74,9 @@ The engine's channel order is:
    ([Stereo mode and width](#stereo-mode-and-width)).
 5. Alignment delay, independently per side, with a common delay setting.
 6. Ordered inserts (engine-owned).
-7. Mute gain.
-8. Fader gain.
+7. Mute gain, with the strip's groups ([DCA groups and mute
+   groups](#dca-groups-and-mute-groups)).
+8. Fader gain, with the strip's DCA groups.
 9. Pan for mono to stereo, or balance for stereo to stereo.
 10. Bus contributions, with each send reading its engine-selected pre/post-fader
    tap and applying its own gain and pan/balance. The strip's mute also
@@ -90,8 +91,8 @@ The engine's bus order is:
 5. Delay, independently per side, with a common delay setting: the
    alignment delay of [Alignment delay](#alignment-delay) with a 680 ms
    ring, 0 to 680 ms, default 0.
-6. Mute gain.
-7. Fader gain.
+6. Mute gain, with the bus's groups.
+7. Fader gain, with the bus's DCA groups.
 8. Pan for a mono bus (it has no effect on the bus output), or balance for
    a stereo bus.
 9. Bus contributions, as for a channel.
@@ -477,8 +478,74 @@ soloed strips, in strip order, with `sum_into` at unity gain:
 
 With no solo, the cue bus is a copy of its idle source (a bus output
 signal, mono to both sides) or silence. Each cue source passes through its
-own cue compensation delay first. The cue level (a stereo-linked
-`GainStage`) applies last. A solo never changes a bus or a bus output.
+own cue compensation delay first. A solo never changes a bus or a bus
+output.
+
+The monitor section acts in this order:
+
+1. **PFL trim**, on each PFL source after its cue compensation delay and
+   before `sum_into`: a stereo-linked `GainStage` (−24 to 0 dB, default
+   0 dB, the 10 ms gain ramp), `y = F(x*G[n])`. One ramp serves every PFL
+   source: it advances once per frame, also while no strip is soloed. AFL
+   sources and the idle source do not pass it. While it is settled at
+   unity, the step does nothing.
+2. **Mono**, on the summed cue bus: the stereo width of [Stereo mode and
+   width](#stereo-mode-and-width) in L/R mode, width 1 when off and 0 when
+   on, with its 20 ms width ramp. On, both sides carry
+   `F(round_f32(round_f32(L * 0.5) + round_f32(R * 0.5)))`. Off and
+   settled, it passes the samples unchanged.
+3. **Cue level**: a stereo-linked `GainStage` (−inf to +10 dB).
+4. **Dim**: a stereo-linked `GainStage` at the dim level (−40 to 0 dB,
+   default −20 dB) while dim is on and 0 dB while off, with the 10 ms gain
+   ramp. A change of the dim level while dim is on ramps to the new level.
+   While it is settled at unity, the step does nothing.
+
+So a show with every monitor value at its default gives the cue bus of
+the rules above, bit for bit.
+
+The solo mode is the engine's rule, not a DSP stage. In additive mode
+solos add up. In exclusive mode, when a parameter set turns a solo on,
+the engine also turns every other solo off in the same commit, for every
+sender (a client, MIDI, OSC). A clear request turns every solo off in one
+commit.
+
+## DCA groups and mute groups
+
+A DCA group has a fader `d` (dB, −inf to +10, default 0) and a mute. A
+mute group has one switch. Each holds a set of member strips (channels and
+buses); a strip may be in several groups. A group has no audio path, no
+meter and no state in a plan: it changes the fader and mute targets of
+its members.
+
+The fader target of a strip `s` with its own fader `d_s` and DCA faders
+`d_1 … d_k` (its DCA groups in show order) is
+
+```text
+d = round_f32(d_s + d_1 + ... + d_k)        (the sum in f64, in that order)
+```
+
+and the fader stage runs on `d` with the rule of [Trim, fader and send
+gain](#trim-fader-and-send-gain): `G = F(round_f32(10^(d/20)))`, clamped
+to +24 dB, and the 10 ms gain ramp. A dB sum is the product of the linear
+gains, rounded once. With no DCA, `d = d_s` exactly. With one DCA, the
+strip gives the samples of a strip whose own fader holds
+`round_f32(d_s + d_1)`, bit for bit. A −inf term makes `d` −inf (off).
+
+The mute target of a strip is on when its own mute is on, or any of its
+DCA groups is muted, or any mute group that holds it is on. The mute
+stage runs on it with the 5 ms mute ramp. So a group mute stops every send
+of the member, pre-fader and post-fader, as the strip's own mute does
+([Engine signal widths](#engine-signal-widths)), and PFL, the pre-fader
+meter and direct outputs before the mute still play.
+
+A DCA fader acts where the strip's fader acts: post-fader sends, AFL and
+post-fader direct outputs follow it; pre-fader sends, PFL and pre-fader
+or pre-insert direct outputs do not.
+
+A change of a group value, or of membership, is a change of these targets,
+with the ramps of the fader and mute stages; it needs no new plan. A ramp
+of a DCA fader (a set with a ramp, or a scene recall) steps `d_1` on the
+control side, as a ramp of a strip fader steps `d_s`.
 
 ## Engine meters
 
@@ -494,7 +561,7 @@ two reads, and a meter frame gives it in dBFS, `20 log10(P)`; a zero peak is
 | Strip pre-fader | After the inserts, before mute: the pre-fader tap | Strip width |
 | Strip post-fader | After mute and fader: before pan on a mono strip, after balance on a stereo strip | Strip width |
 | Insert input and output | Before and after one insert. A bypassed insert's output is its delayed dry signal. A plug-in insert reads the input and output of its rack | Strip width |
-| Cue | The cue bus, after the cue level | Stereo |
+| Cue | The cue bus, after mono, the cue level and dim | Stereo |
 | Output | Each I/O output channel, as the engine writes it (after the output patch) | One per channel |
 
 The engine computes the cue bus only while an output plays it; otherwise the

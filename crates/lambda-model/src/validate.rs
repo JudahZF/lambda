@@ -12,7 +12,7 @@ use crate::error::ModelError;
 use crate::fx::{MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES};
 use crate::id::{BusId, FxId, ObjectRef, StripRef};
 use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
-use crate::param::{BusParam, ChannelParam, ParamRef, ParamValue, ValueSpec};
+use crate::param::{BusParam, ChannelParam, CueParam, ParamRef, ParamValue, ValueSpec};
 use crate::scene::{RecallScope, StripSet};
 use crate::show::{CueSource, Show};
 use crate::strip::{BUS_INSERTS, Bus, InsertCount, channel_count};
@@ -54,6 +54,7 @@ impl Show {
         self.check_bus_graph()?;
         self.check_patch()?;
         self.check_aes67()?;
+        self.check_groups()?;
         self.check_layers()?;
         if let CueSource::Bus(id) = self.cue.idle {
             self.bus(id)?;
@@ -81,7 +82,9 @@ impl Show {
             .chain(self.templates.iter().map(|t| ObjectRef::Template(t.id)))
             .chain(self.aes67.receives.iter().map(|r| ObjectRef::Stream(r.id)))
             .chain(self.aes67.sends.iter().map(|s| ObjectRef::Stream(s.id)))
-            .chain(self.layers.layers.iter().map(|l| ObjectRef::Layer(l.id)));
+            .chain(self.layers.layers.iter().map(|l| ObjectRef::Layer(l.id)))
+            .chain(self.dcas.iter().map(|dca| ObjectRef::Dca(dca.id)))
+            .chain(self.mute_groups.iter().map(|g| ObjectRef::MuteGroup(g.id)));
         let mut seen = HashSet::new();
         for object in objects {
             if !seen.insert(object.uuid()) {
@@ -159,8 +162,16 @@ impl Show {
                 return Err(ModelError::NoSuchParam(ParamRef::Bus(bus.id, param)));
             }
         }
-        let (value, spec) = self.param(&ParamRef::CueLevel)?;
-        spec.check(ParamRef::CueLevel, value)
+        let cue = [
+            ParamRef::CueLevel,
+            ParamRef::Cue(CueParam::DimLevel),
+            ParamRef::Cue(CueParam::PflTrim),
+        ];
+        for target in cue {
+            let (value, spec) = self.param(&target)?;
+            spec.check(target, value)?;
+        }
+        Ok(())
     }
 
     fn check_fx(&self) -> Result<(), ModelError> {
@@ -280,11 +291,16 @@ impl Show {
                     columns: u32::try_from(layer.columns.len()).unwrap_or(u32::MAX),
                 });
             }
-            for strip in layer.columns.iter().flatten() {
-                if self.strip(*strip).is_err() {
+            for item in layer.columns.iter().flatten() {
+                let (exists, to) = match (item.strip(), item.group()) {
+                    (Some(strip), _) => (self.strip(strip).is_ok(), strip.into()),
+                    (None, Some(group)) => (self.members(group).is_ok(), group.into()),
+                    (None, None) => continue,
+                };
+                if !exists {
                     return Err(ModelError::Dangling {
                         from: ObjectRef::Layer(layer.id),
-                        to: (*strip).into(),
+                        to,
                     });
                 }
             }
