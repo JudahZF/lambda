@@ -176,11 +176,15 @@ pub enum MidiAction {
     /// shows nothing on a controller.
     #[n(5)]
     Scene(#[n(0)] SceneStep),
+    /// Clears every solo on each trigger (`Request::ClearSolo`). It has no
+    /// target and shows nothing on a controller.
+    #[n(6)]
+    ClearSolo,
 }
 
 impl MidiAction {
-    /// The parameter that the action changes, or `None` for a recall and a
-    /// scene step.
+    /// The parameter that the action changes, or `None` for a recall, a
+    /// scene step and a clear solo.
     pub const fn target(&self) -> Option<ParamRef> {
         match *self {
             Self::SetParam { target, .. } | Self::Toggle(target) | Self::SetTo { target, .. } => {
@@ -190,15 +194,16 @@ impl MidiAction {
                 Some(ParamRef::Channel(id, ChannelParam::Mute))
             }
             Self::ToggleMute(StripRef::Bus(id)) => Some(ParamRef::Bus(id, BusParam::Mute)),
-            Self::RecallScene(_) | Self::Scene(_) => None,
+            Self::RecallScene(_) | Self::Scene(_) | Self::ClearSolo => None,
         }
     }
 
     /// The value that the action sets for `data` when the target holds
-    /// `current` and accepts `spec`. `None` for a recall and a scene step,
-    /// for a toggle or a fixed value that `data` does not trigger, and for
-    /// a value of the wrong kind. `SetParam` stays in the range, and on a target with
-    /// whole numbers it rounds to the nearest one.
+    /// `current` and accepts `spec`. `None` for a recall, a scene step and
+    /// a clear solo, for a toggle or a fixed value that `data` does not
+    /// trigger, and for a value of the wrong kind. `SetParam` stays in the
+    /// range, and on a target with whole numbers it rounds to the nearest
+    /// one.
     pub fn value(
         &self,
         trigger: bool,
@@ -229,8 +234,8 @@ impl MidiAction {
     /// The data that shows `current` on a controller: the inverse of
     /// [`MidiAction::value`] for `SetParam`, and for a toggle or a fixed
     /// value 127 when the target has the bound state (on, or `value`) and 0
-    /// when not. `None` for a recall, a scene step and a value of the wrong
-    /// kind.
+    /// when not. `None` for a recall, a scene step, a clear solo and a
+    /// value of the wrong kind.
     pub fn data(&self, current: ParamValue) -> Option<U7> {
         let full = |on: bool| U7::new(if on { U7::MAX } else { 0 });
         match (*self, current) {
@@ -304,8 +309,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, FxId,
-        FxInstance, InsertCount, ModelError, SendParam, Show, ShowId, Solo, SourceSide, Tap,
+        Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueParam, Dca,
+        DcaId, FxId, FxInstance, InsertCount, ModelError, MuteGroup, MuteGroupId, SendParam, Show,
+        ShowId, SoftKey, SoftKeyAction, SoftKeyId, Solo, SourceSide, Tap,
     };
 
     /// A channel with a send to a bus and a reverb on its first insert.
@@ -440,10 +446,13 @@ mod tests {
                 value: ParamValue::Solo(Solo::Afl),
             },
             MidiAction::Scene(SceneStep::Previous),
+            MidiAction::ClearSolo,
         ] {
             let bytes = crate::cbor::encode(&action);
             assert_eq!(crate::cbor::decode::<MidiAction>(&bytes), Ok(action));
         }
+        // [6]: ClearSolo, with no data.
+        assert_eq!(crate::cbor::encode(&MidiAction::ClearSolo), [0x81, 0x06]);
         // Shows stored before indices 3 and 4 hold these arrays.
         let old = |index: u8, rest: &dyn Fn(&mut Encoder<Vec<u8>>)| {
             let mut e = Encoder::new(Vec::new());
@@ -481,6 +490,53 @@ mod tests {
             }),
             MidiAction::RecallScene(scene)
         );
+    }
+
+    /// A DCA fader and the cue values take a range; a DCA mute, a mute
+    /// group and the cue switches take a toggle. `ClearSolo` needs no
+    /// object. A soft key refuses a wrapped `ClearSolo`: it has its own.
+    #[test]
+    fn groups_and_the_cue_monitor_bind_and_clear_solo_needs_no_target() {
+        let mut show = show();
+        let dca = DcaId::generate();
+        let group = MuteGroupId::generate();
+        show.dcas.push(Dca::new(dca, "Drums"));
+        show.mute_groups.push(MuteGroup::new(group, "Band"));
+        for target in [
+            ParamRef::DcaMute(dca),
+            ParamRef::MuteGroup(group),
+            ParamRef::Cue(CueParam::Dim),
+            ParamRef::Cue(CueParam::Mono),
+        ] {
+            assert_eq!(bind(&mut show, MidiAction::Toggle(target)), Ok(()));
+        }
+        for (target, min, max) in [
+            (ParamRef::DcaFader(dca), -80.0, 10.0),
+            (ParamRef::Cue(CueParam::DimLevel), -40.0, 0.0),
+            (ParamRef::Cue(CueParam::PflTrim), -24.0, 0.0),
+        ] {
+            let step = MidiAction::SetParam { target, min, max };
+            assert_eq!(bind(&mut show, step), Ok(()));
+            assert_eq!(
+                bind(&mut show, MidiAction::Toggle(target)),
+                Err(ModelError::MidiTarget(target))
+            );
+        }
+        assert_eq!(bind(&mut show, MidiAction::ClearSolo), Ok(()));
+        assert_eq!(MidiAction::ClearSolo.target(), None);
+
+        show.midi.0.clear();
+        let key = |action| SoftKey {
+            id: SoftKeyId::generate(),
+            label: String::new(),
+            colour: None,
+            action,
+        };
+        show.soft_keys = vec![key(SoftKeyAction::ClearSolo)];
+        assert_eq!(show.validate(), Ok(()));
+        let wrapped = key(SoftKeyAction::Control(MidiAction::ClearSolo));
+        show.soft_keys = vec![wrapped.clone()];
+        assert_eq!(show.validate(), Err(ModelError::SoftKeyAction(wrapped.id)));
     }
 
     #[test]

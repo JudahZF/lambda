@@ -1903,3 +1903,24 @@ fn soft_key_messages_round_trip_and_match_the_schema() {
     assert_eq!(lambda_model::load_show(&bytes), Ok(show));
     assert_matches_schema("show", &bytes, "the show with soft keys");
 }
+
+// ------------------------------------------------- MIDI clear solo action
+
+/// The `ClearSolo` MIDI action (index 6) is valid in a show, round-trips and
+/// matches the schema as `[6]`.
+#[test]
+fn the_clear_solo_midi_action_round_trips_and_matches_the_schema() {
+    use lambda_model::{MidiAction, MidiBinding};
+    let mut show = example_show();
+    show.midi.0.push(MidiBinding {
+        pattern: MidiPattern {
+            channel: MidiChannel::new(0).unwrap(),
+            message: MidiMessage::Note(U7::new(70).unwrap()),
+        },
+        action: MidiAction::ClearSolo,
+    });
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with ClearSolo");
+    assert_eq!(cbor::encode(&MidiAction::ClearSolo), [0x81, 0x06]);
+}
