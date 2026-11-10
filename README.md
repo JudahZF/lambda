@@ -85,6 +85,7 @@ on macOS the paced tests, which need no audio device:
 
 ```sh
 nix develop .#plugins -c cargo test -p lambda-host --test plugins_jack -- --include-ignored
+nix develop .#plugins -c cargo test -p lambda-host --test plugins_editor -- --include-ignored
 nix develop .#plugins -c cargo test -p lambda-host --test plugins_paced -- --include-ignored
 ```
 
@@ -94,6 +95,7 @@ Some tests are `#[ignore]` because they need more than the build:
 | --- | --- |
 | `lambda-host` `host_jack`, `e2e_remote_jack` | `jackd` from the dev shell. Each test starts a private server with the dummy driver. |
 | `lambda-host` `plugins_jack` (JACK tests) | The `plugins` dev shell: `jackd`, the plug-in helpers, the test plug-ins (built from source), the pinned Wine and Xvfb. The Wine prefix is kept in `LAMBDA_TEST_WINE_PREFIX` (default `$TMPDIR/lambda-test-wine`); the first run makes it, which takes a minute. |
+| `lambda-host` `plugins_editor` (Linux) | The `plugins` dev shell: the native plug-in helpers, the native test plug-ins and Xvfb. No audio and no Wine. The window opens on the supervisor's private display, never on the desktop. |
 | `lambda-host` `plugins_paced` (macOS) | The `plugins` dev shell on macOS: the native plug-in helpers and the native test plug-ins (built from source). No audio device. The scan visits only `LAMBDA_TEST_VST3`. |
 | `lambda-host` `midi_osc_control` (ALSA test) | Access to `/dev/snd/seq`. Without it, the test prints a skip message. |
 | `lambda-host` `server_control` (DNS-SD test) | A network interface with multicast. |
@@ -456,6 +458,16 @@ Verified by tests on Linux (x86_64):
   Superposition does, other outputs stay bit-identical, and admission
   refuses rack shows with the reason. The real-time side does not
   allocate.
+- Plug-in inserts show the plug-in's name. The generic page hides hidden
+  parameters, shows the plug-in's own display text with the unit, a toggle
+  for an on/off parameter, a snapping slider for a stepped one, and the
+  rack's reported and declared latency. On macOS, "Open editor" opens the
+  plug-in's own window on the engine's screen; a value changed there is a
+  show value (scenes and other clients see it), and the close stores the
+  plug-in's state when the show holds one. Linux workers get a private Xvfb
+  display, so the tests open and close a real window there
+  (`plugins_editor`); the capability stays off on Linux until the window
+  stream shows it in the UI.
 - VST3 racks in the real host on Linux, through Superposition's workers
   (`plugins_jack`, private dummy JACK at 48 kHz, 128 frames): a native rack
   (ZamComp), a Windows rack under Wine (Lambda Test FX, built with
