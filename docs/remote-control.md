@@ -518,6 +518,18 @@ engine sends each result to every client as deltas.
 - A locked scene (`Scene::locked`) refuses `Update`, `Scope` and
   `RemoveScene` with `Invalid(SceneLocked)`. Change its name, number,
   ramp, notes (`Scene::notes`) and lock with `Edit::PutScene`.
+- A scope rule can name one FX instance: `StripSet::Fx(fx)` with the
+  Inserts group (`GroupSet::INSERTS`) puts the instance's bypass,
+  parameters and plug-in values in the scope; with no group it takes them
+  out, whatever the strip rules say. In the recall safes (`Safes`), the
+  first makes the instance safe from every recall. A scope names an
+  instance in at most one rule, with no other group; else
+  `Invalid(FxRule)`. Removing the instance removes its rules.
+- `Edit::UpdateFxInScenes { fx, scenes }` (index 69), in a transaction,
+  copies the instance's current values into the listed scenes, or into
+  every scene that is not locked when the list is empty. A named locked
+  scene refuses the edit with `Invalid(SceneLocked)`. Scopes do not
+  change.
 
 ### Engines that are not in control
 
@@ -593,6 +605,16 @@ subscription without it, or the client's disconnect, ends it, so a client
 that goes away cannot leave key listen on. It changes no other output. An
 engine without a cue output, or an instance that the engine does not run,
 plays nothing for it.
+
+### Disabled FX
+
+`Edit::SetFxDisabled { fx, disabled }` (index 68), in a transaction,
+disables or enables an FX instance (`FxInstance::disabled`, key 7). A
+disabled instance keeps its position and settings and stays in scenes,
+but the engine does not run it: no cost, no latency, no rack slot. The
+edit needs a new plan, so enabling can be `Rejected` (a DSP budget reason
+names the instance). Scenes do not hold the state. Show an insert as
+disabled from this flag, before placeholder and bypass.
 
 ### Signal generator and talkback
 

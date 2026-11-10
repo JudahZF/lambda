@@ -1000,6 +1000,9 @@ when it loses focus, the Locked switch, and the ramp times.
 The scope editor shows the selected scene's scope or the recall safes. For
 a locked scene, a line says that the scope is locked, and the grid does not
 react and gives the reason on hover.
+Under the grid, each FX rule is a row: the FX as `Kick · Insert 2 ·
+Compressor` (a plug-in's own name), what it does (`Safe`, `Not safe`,
+`Recalled`, `Not recalled`) and "Remove rule". The insert menu adds rules.
 
 ## 7. Not done
 
