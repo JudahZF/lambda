@@ -453,22 +453,53 @@ the static catalogue: the engine gives them.
   frames hold the texts that changed. The engine reads a text after the
   value changes, so it lags the value by up to about 100 ms. With no text,
   show the normalized value.
-- `Capabilities::plugin_editors` is true when the engine opens plug-in
-  editors on its own screen (macOS). Then
+- `Capabilities::plugin_editors` says how the engine shows plug-in
+  editors: `Screen` (macOS: the plug-in's own window on the engine's
+  screen) or `Stream` (Linux: the engine sends the window's picture to the
+  clients and takes their input). Absent: no editors (a Linux engine
+  without Xvfb or the window streamer). With either mode,
   `Request::Plugin(PluginRequest::OpenEditor(fx))` opens the plug-in's own
   window, or brings it to the front when it is open, and
-  `PluginRequest::CloseEditor(fx)` closes it. Each answers `Done` when the
-  engine sent the request to the plug-in, else `Failed(Unsupported)` (no
-  capability, the plug-in has no editor, or it does not run). The result
-  is in `PluginLive::editor`: `None` (no editor, or the engine cannot show
-  it), `Closed`, `Opening`, `Open`, or `Failed` with the reason. The window
-  closes when the plug-in's worker ends (a new worker, a changed rack). It
-  opens on the engine's screen, also for a remote client.
+  `PluginRequest::CloseEditor(fx)` closes it for every client. Each answers
+  `Done` when the engine sent the request to the plug-in, else
+  `Failed(Unsupported)` (no capability, the plug-in has no editor, or it
+  does not run). The result is in `PluginLive::editor`: `None` (no editor,
+  or the engine cannot show it), `Closed`, `Opening`, `Open`, or `Failed`
+  with the reason. The window closes when the plug-in's worker ends (a new
+  worker, a changed rack).
 - A value that the operator changes in the plug-in's window comes as a
-  parameter set in a `Delta`, as from any client. When the window closes
-  and the show holds a state for the instance, the engine stores the new
-  state (`Edit::SetPluginState` in a `Delta`). Linux engines open no
-  editors yet: the window stream that shows them in a client comes later.
+  parameter set in a `Delta`, as from any client, and
+  `PluginLive::touched` names the parameter of the newest such change (a
+  client can give it a large control: "touch and slide"). When the window
+  closes and the show holds a state for the instance, the engine stores the
+  new state (`Edit::SetPluginState` in a `Delta`).
+- **Streamed editors** (`Stream`). A client asks for the picture of one
+  instance's window with `PluginRequest::Picture { fx, full }` and keeps
+  one such request in flight. The engine answers `Response::Picture` when
+  the window changed since the client's last picture, and holds the
+  request until then (also while the window is not open, and after it
+  closes); a new picture request answers the one that waits with `Done`,
+  and `PluginRequest::StopPicture` ends them (answer `Done`; the window
+  stays open). A `Picture` lists the editor window and its pop-ups (menus,
+  drop-downs), each with its place relative to the editor window, and the
+  new pixels: rectangles of RGB rows, compressed with raw DEFLATE
+  (RFC 1951). A window that is new to the client, or has a new size, comes
+  whole (start it black); a window that is not in the list is gone; `full`
+  asks for every pixel again (after a decode error). Bounds: at most one
+  picture every 33 ms (30 a second) for each client; at most 768 KiB of
+  pixel data in one picture, so it stays below the 1 MiB message limit (a
+  large change comes in parts: the next picture follows at once); a slow
+  client gets the latest pixels of each changed tile, never a queue of
+  pictures. Measured with ZamComp (800 × 107 pixels): the whole window is
+  about 40 KB, one turned knob about 5.5 KB.
+- **Input.** `PluginRequest::Input(fx, EditorInput)` sends a pointer move,
+  a button, wheel notches, a key (by X keysym, modifiers as keys) or typed
+  text to the window. Positions are pixels from the editor window's
+  top-left corner; a position over a pop-up reaches the pop-up. Only the
+  client that holds the editor may send input: the client that opened it
+  last (`OpenEditor`; open it again to take it over). `Picture::control`
+  says whether this client holds it. Input from another client answers
+  `Failed(NotInControl)`; a client that goes holds nothing.
 - `Request::Plugin(PluginRequest::State(fx))` saves the plug-in's current
   state blob into the show (as a committed `Edit::SetPluginState` delta when
   it changed) and answers `Response::PluginState`. `Edit::SetPluginState`

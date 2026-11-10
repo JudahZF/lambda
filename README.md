@@ -95,7 +95,7 @@ Some tests are `#[ignore]` because they need more than the build:
 | --- | --- |
 | `lambda-host` `host_jack`, `e2e_remote_jack` | `jackd` from the dev shell. Each test starts a private server with the dummy driver. |
 | `lambda-host` `plugins_jack` (JACK tests) | The `plugins` dev shell: `jackd`, the plug-in helpers, the test plug-ins (built from source), the pinned Wine and Xvfb. The Wine prefix is kept in `LAMBDA_TEST_WINE_PREFIX` (default `$TMPDIR/lambda-test-wine`); the first run makes it, which takes a minute. |
-| `lambda-host` `plugins_editor` (Linux) | The `plugins` dev shell: the native plug-in helpers, the native test plug-ins and Xvfb. No audio and no Wine. The window opens on the supervisor's private display, never on the desktop. |
+| `lambda-host` `plugins_editor` (Linux) | The `plugins` dev shell: the native plug-in helpers with the window streamer, the native test plug-ins, Xvfb, and `jackd` for the streamed-editor test. No Wine. The window opens on the private display, never on the desktop. |
 | `lambda-host` `plugins_paced` (macOS) | The `plugins` dev shell on macOS: the native plug-in helpers and the native test plug-ins (built from source). No audio device. The scan visits only `LAMBDA_TEST_VST3`. |
 | `lambda-host` `midi_osc_control` (ALSA test) | Access to `/dev/snd/seq`. Without it, the test prints a skip message. |
 | `lambda-host` `server_control` (DNS-SD test) | A network interface with multicast. |
@@ -323,6 +323,14 @@ the engine's user. Then press Setup → Plug-ins → Scan again (or restart
 the engine, which scans at start). Running racks keep playing during the
 scan. Licence managers such as iLok may not run under Wine.
 
+On Linux a plug-in's own window (its editor) shows inside the Lambda UI,
+in the plug-in page, also on a remote UI and in the browser. For that the
+engine needs Xvfb (`SUPERPOSITION_XVFB`, or `Xvfb` on `PATH`) and
+Superposition's `sp-window-streamer` beside the worker in the helper
+directory (the Nix package and `nix build .#plugin-helpers` have both).
+Without them the engine runs plug-ins as before, shows no editors, and the
+host notes say why.
+
 On macOS the engine scans `/Library/Audio/Plug-Ins/VST3` and
 `~/Library/Audio/Plug-Ins/VST3` (`VST3_PATH` has no effect), and runs
 native VST3 plug-ins only: a Windows plug-in in a show is a placeholder
@@ -464,10 +472,16 @@ Verified by tests on Linux (x86_64):
   rack's reported and declared latency. On macOS, "Open editor" opens the
   plug-in's own window on the engine's screen; a value changed there is a
   show value (scenes and other clients see it), and the close stores the
-  plug-in's state when the show holds one. Linux workers get a private Xvfb
-  display, so the tests open and close a real window there
-  (`plugins_editor`); the capability stays off on Linux until the window
-  stream shows it in the UI.
+  plug-in's state when the show holds one. On Linux the editor shows
+  inside the UI: the host streams it from the private Xvfb display
+  (Superposition's window streamer), the client that opens it works it
+  with the pointer, the wheel and the keys, and "Editor | Parameters"
+  switches the page. Under the editor, one large fader follows the
+  parameter touched last ("touch and slide"). Tested on Linux with ZamComp
+  in the real host (`plugins_editor`): the whole window comes first, a
+  drag on a knob comes back as a window edit in the show and as the
+  touched parameter, then only the changed rectangles come (about 40 KB
+  for the whole 800 × 107 window, about 5.5 KB for one knob).
 - VST3 racks in the real host on Linux, through Superposition's workers
   (`plugins_jack`, private dummy JACK at 48 kHz, 128 frames): a native rack
   (ZamComp), a Windows rack under Wine (Lambda Test FX, built with

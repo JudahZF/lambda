@@ -393,8 +393,8 @@ code.
   ramp step), states (`set_state`) and state saves (`save_state`) on the
   control thread. Values are not per-block events.
 - **Live state.** The engine reads the live state of each running plug-in
-  from the host (`RackHost::live`): its editor window and its own display
-  texts. It puts them in the detail meters of a client that subscribes to
+  from the host (`RackHost::live`): its editor window, its own display
+  texts and the parameter of its newest window edit (`PluginLive::touched`). It puts them in the detail meters of a client that subscribes to
   the instance (`FxMeters::plugin`): every text in the first frame, then
   the texts that changed. At each meter interval it takes what the
   plug-ins did on their own (`RackHost::take_news`): a value changed in a
@@ -403,8 +403,10 @@ code.
   closed replaces the show's state, if the show holds one, as
   `SetPluginState` with no sync back to the plug-in. Editor requests
   (`PluginRequest::OpenEditor`, `CloseEditor`) go to `RackHost::editor`
-  when the host shows editors (`RackConfig::editors`,
-  `Capabilities::plugin_editors`) and the plan runs the plug-in. A rack carries over a
+  when the host shows editors (`RackConfig::editors`, the editor mode,
+  which is `Capabilities::plugin_editors`) and the plan runs the plug-in.
+  The pictures and the input of a streamed editor never reach the engine:
+  the host answers them (section 8.9, "Streamed editors"). A rack carries over a
   recompile (same strip, width and plug-in IDs) with its lane and counters;
   the lane gets the new plan's window (`RackLane::set_window`, at plan
   install). A dropped lane ends the rack.
@@ -726,6 +728,7 @@ loop and its inputs. Both applications use it (section 9).
 | `lambda-calibrate` | at the helpers' level | Measures a cost table, then ends. |
 | `lambda-devices` | normal | Lists the audio devices for a `HostRequest::Devices` (section 8.2), then ends. |
 | `lambda-plugins` | normal | The plug-in supervisor (Linux and macOS, section 8.9): scans, starts and replaces worker processes, sends values and states. |
+| `lambda-editors`, `lambda-editors-read` | normal | Linux: the relay of the streamed editor (section 8.9): reads the window streamer's socket, keeps the windows' pixels, makes each client's pictures, sends input. |
 | `lambda-midi`, `lambda-osc` | normal | The MIDI and OSC workers: input, and feedback to MIDI outputs and OSC subscribers (section 8.5). Each is a hub client. |
 | `lambda-websocket` | normal | The server's single-thread Tokio runtime (section 8.7). |
 
@@ -1491,10 +1494,11 @@ direct `.vst3` children), or by default the system's standard folders:
 Linux; `/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/VST3`
 on macOS (`VST3_PATH` has no effect there). Tests and measurement runs
 give their own folders.
-On Linux the supervisor starts a private Xvfb display (`SUPERPOSITION_XVFB`
-or `Xvfb` on `PATH`) before the first scan. Windows scans, Windows workers
-and native workers (`ProcessSupervisor::set_display`) use it; no child
-gets the user's display. The catalogue holds the classes with a main audio input and output
+On Linux `PluginHost::start` starts a private Xvfb display
+(`SUPERPOSITION_XVFB` or `Xvfb` on `PATH`) before the supervisor thread,
+and the window streamer on it ("Streamed editors"). Windows scans, Windows
+workers and native workers (`ProcessSupervisor::set_display`) use it; no
+child gets the user's display. The catalogue holds the classes with a main audio input and output
 of one or two channels. A bundle that does not load is a note
 (`Plugins::notes`, which `serve` prints). Plug-ins are installed on the
 appliance from the console or over SSH; then a client asks for a new scan
@@ -1592,7 +1596,8 @@ a display text lags its value by up to about 100 ms.
 that the plug-in changes itself (an edit in its window, its output
 parameters, a controller refresh after a restart) in the bank's parameter
 feedback table (`ParameterFeedbackBank`), as Superposition's own app reads
-it. Every 50 ms (`FEEDBACK_POLL`) the supervisor reads the table of each
+it. The parameter of the newest window edit is the touched one
+(`PluginLive::touched`). Every 50 ms (`FEEDBACK_POLL`) the supervisor reads the table of each
 slot. A new value of a writable, visible parameter that differs from the
 value that Lambda knows (the show's, else the live read's) is a window edit:
 the supervisor keeps it as the plug-in's value and gives it to the engine
@@ -1622,10 +1627,58 @@ new worker, a replacement or a new rack (an insert removed or added) reads
 closed. A bypass does not touch the window.
 
 On macOS the window is the worker's own window on the engine's screen, so
-the host shows editors there. On Linux the window opens on the private
-Xvfb display, which nobody sees until the window stream exists, so the
-host does not show editors there (`RackConfig::editors` is off); the
-display lets the tests open, check and close a real window.
+the host shows editors there (`EditorMode::Screen`). On Linux the window
+opens on the private Xvfb display, and the host streams it to the clients
+(`EditorMode::Stream`).
+
+**Streamed editors** (Linux, `plugins::stream` and `plugins::picture`).
+
+- *Processes.* `PluginHost::start` starts `sp-window-streamer` (beside the
+  worker in the helper directory) on the private display: `--listen` a
+  socket in the temporary directory, `--max-fps 60`, the display's
+  `XAUTHORITY`. It is ready when it prints `listening`; closing its stdin
+  stops it (a kill after 1 s covers a hung one). The relay connects as its
+  one controller. With no streamer binary, or a streamer or display that
+  does not start, there is no stream: the capability is absent, a note
+  says why, and audio is not affected. A streamer that goes later makes
+  every picture request answer `Failed(Unsupported)` and a note; the
+  capability stays until the next start (it is not restarted).
+- *Threads.* The relay thread (`lambda-editors`) owns the socket's write
+  side, the windows' pixels (Superposition's `WindowStreamClient` decodes
+  the zstd tiles) and each client's picture state; a reader thread
+  (`lambda-editors-read`) reads the socket. The control loop gives the
+  relay the clients' `Picture`, `StopPicture` and `Input` requests and the
+  `OpenEditor` requests (for the holder), and sends the answers that the
+  relay made at each pass; it never waits for the relay. No real-time
+  thread touches any of it.
+- *Windows.* A normal window belongs to the instance whose worker
+  (`_NET_WM_PID`) and zero-based slot (`_SUPERPOSITION_SLOT`) it carries
+  (`Shared::owners`, which the supervisor updates when a worker starts or
+  stops); with no matching worker, the rack index and slot decide when only
+  one instance matches. A pop-up belongs to the window that it is
+  transient for, else to the instance that got the latest input. A
+  picture holds the editor window first, then its pop-ups with their place
+  relative to it. Input goes to the editor window at its own pixel
+  positions; the streamer injects it with XTEST at screen positions, so a
+  position over a pop-up reaches the pop-up. Untitled thin windows and
+  plug-in dialogs without a slot are not shown.
+- *Pictures.* Each window is a grid of 64 × 64 tiles, each with the
+  sequence of its last change. A client's picture has the tiles that
+  changed after the sequence that it saw, and the tiles that it is owed;
+  a window that is new to it, a new size, or `full` give every tile. A run
+  of changed tiles in one tile row (at most 16) is one rectangle of RGB
+  rows, raw DEFLATE at level 1 (`miniz_oxide`: pure Rust, so every UI
+  target, the web client included, decodes it). Bounds: one picture per
+  client every 33 ms at most; at most 768 KiB of pixel data per picture
+  (the rest is owed to the next one); one picture request per client in
+  flight, so a slow client gets the latest pixels once, never a queue, and
+  the hub's backlog of 128 messages never fills with pictures. A window
+  shows once its first pixels came. ZamComp (800 × 107): about 40 KB for
+  the whole window, about 5.5 KB for one turned knob.
+- *Control.* The client that sent `OpenEditor` last holds the editor; only
+  its input reaches the window (`Failed(NotInControl)` for another), and
+  `Picture::control` tells each client. A client that goes holds nothing.
+  `CloseEditor` from any client closes the window for every client.
 
 **Qualification table.** `plugins/settings` holds the plug-in cores
 (Linux), the worker cap (16 by default) and the table that `RackRules`
@@ -1867,12 +1920,26 @@ a unit file and a README; it needs the glibc version that the README names.
 - Plug-in editor windows are in (10 November 2026): native windows on the
   engine's screen first, the streamed window in the UI later. The audit
   plan had editors as later, not in v1. On macOS an editor is the worker's
-  own window on the engine's screen; a UI on another machine says so. On
-  Linux the workers get the private display, but the capability stays off
-  until Superposition's window stream shows the window in the UI. Edits in
-  the window are show values (section 8.9, "Window edits"). Not done: the
-  streamed window, the window's position, reopening a window after a new
-  worker.
+  own window on the engine's screen; a UI on another machine says so.
+  Edits in the window are show values (section 8.9, "Window edits"). Not
+  done: the window's position, reopening a window after a new worker.
+- Streamed editors on Linux (10 November 2026, section 8.9, "Streamed
+  editors"). The capability is the editor mode, `Screen` or `Stream`,
+  changed in place. The host, not the engine, relays the pictures:
+  Superposition's streamer sends zstd tiles over a Unix socket, and the
+  host re-encodes changed tiles as RGB rectangles in raw DEFLATE, because
+  the UI also builds for the web, where a C zstd does not build; RGB and
+  DEFLATE were chosen over raw RGBA (about six times smaller on ZamComp).
+  A picture is the answer to a request, so a client has one picture in
+  flight and the engine never queues them. Pop-ups come as more windows
+  with their place, not composited, so a menu can reach past the editor
+  window. Control: the client that opened the editor last holds it.
+  "Touch and slide" (after Waves eMotion LV1): `PluginLive::touched` names
+  the parameter of the newest window edit, and the UI gives it one large
+  fader. Not done: the macOS streamed mode (Superposition streams from the
+  worker there, not verified on a Mac), restarting a streamer that went,
+  plug-in dialog windows without a slot, a picture of more than one
+  editor at a time per client.
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. A plug-in state blob is at most 256 KiB; a show snapshot is one
   WebSocket message of at most 1 MiB, so a show with large states needs a
