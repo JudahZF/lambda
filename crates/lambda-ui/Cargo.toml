@@ -13,6 +13,7 @@ egui.workspace = true
 lambda-dsp.workspace = true
 lambda-model.workspace = true
 lambda-protocol.workspace = true
+miniz_oxide.workspace = true
 uuid.workspace = true
 
 [lints]

@@ -1702,6 +1702,7 @@ fn preset_requests_are_answered_with_and_without_a_store() {
             params: ParamValues::defaults(FxKind::Compressor),
             bypass: false,
             plugin: None,
+            disabled: false,
         }),
     };
     let factory = factory_presets().next().unwrap();
@@ -2354,4 +2355,53 @@ fn a_show_load_clears_the_generator_and_talkback() {
     assert!(!engine.control.show().generator.on);
     assert!(!engine.control.show().talkback.on);
     let _ = std::fs::remove_dir_all(path);
+}
+
+/// A disabled FX costs nothing, so a show over budget with it enabled
+/// starts. Enabling it is a recompile with admission: the refusal names the
+/// instance, and the show and the running plan do not change.
+#[test]
+fn enabling_an_fx_over_budget_is_refused_and_names_it() {
+    let mut show = show_with_channel(channel("Vox"));
+    let fx = lambda_model::FxInstance {
+        disabled: true,
+        ..lambda_model::FxInstance::new(
+            lambda_model::FxId::generate(),
+            lambda_dsp::FxKind::Compressor,
+            Width::Mono,
+        )
+    };
+    let id = fx.id;
+    show.channels[0].inserts[0] = Some(id);
+    show.fx.push(fx);
+    let mut config = config(8, None);
+    config.costs = CostModel::measured(
+        config.plan.rate,
+        config.plan.block,
+        HashMap::from([(
+            Op::Fx(lambda_dsp::FxKind::Compressor, Width::Mono),
+            1_000_000_000,
+        )]),
+        vec![0],
+    );
+    let mut engine = start(config, show.clone(), ()).expect("a disabled FX costs nothing");
+    let response = request(
+        &mut engine.control,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::SetFxDisabled {
+                fx: id,
+                disabled: false,
+            }],
+        }),
+        Instant::now(),
+    );
+    let Response::Rejected(rejected) = response else {
+        panic!("expected a budget rejection: {response:?}");
+    };
+    assert_eq!(rejected.reasons.len(), 1);
+    assert_eq!(rejected.reasons[0].limit, Limit::DspBudget);
+    assert_eq!(rejected.reasons[0].objects, [ObjectRef::Fx(id)]);
+    assert_eq!(engine.control.show(), &show);
+    assert_eq!(engine.control.plans.len(), 1, "the running plan stays");
 }

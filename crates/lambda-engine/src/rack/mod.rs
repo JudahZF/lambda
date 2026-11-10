@@ -62,7 +62,7 @@ use std::time::Duration;
 
 use lambda_dsp::{SampleRate, Width};
 use lambda_model::{FxId, FxInstance, PluginParamId, PluginPlatform, PluginRef, StripRef};
-use lambda_protocol::PluginParam;
+use lambda_protocol::{PluginLive, PluginParam};
 
 use crate::plan::{BlockFrames, Planar};
 
@@ -200,9 +200,10 @@ pub trait RackHost: Send + 'static {
     /// The plug-ins that the host can load.
     fn catalog(&mut self) -> Vec<PluginRef>;
 
-    /// The parameter list of `plugin`, or `None` if the host does not know
-    /// it.
-    fn params(&mut self, plugin: &PluginRef) -> Option<Vec<PluginParam>>;
+    /// The parameter list of instance `fx` of `plugin`: as the running
+    /// plug-in reports it, else as the catalogue has it. `None` if the host
+    /// does not know the plug-in.
+    fn params(&mut self, fx: FxId, plugin: &PluginRef) -> Option<Vec<PluginParam>>;
 
     /// Makes the lane of a new rack and starts its workers with the state
     /// and values of each plug-in. It returns at once: the lane reports
@@ -220,6 +221,31 @@ pub trait RackHost: Send + 'static {
     /// The current state of a running plug-in, or `None` if no worker runs
     /// it.
     fn save_state(&mut self, fx: FxId) -> Option<Vec<u8>>;
+
+    /// Opens the window of plug-in `fx` (or brings it to the front), or
+    /// closes it. It returns at once; [`RackHost::live`] gives the result.
+    /// False if the plug-in has no editor or does not run.
+    fn editor(&mut self, fx: FxId, open: bool) -> bool;
+
+    /// The live state of running plug-in `fx`: its window and the display
+    /// texts newer than mark `since` (0: all). Also the mark to give next
+    /// time. `None` if the host has no rack for it.
+    fn live(&mut self, fx: FxId, since: u64) -> Option<(PluginLive, u64)>;
+
+    /// What the plug-ins did on their own since the last call.
+    fn take_news(&mut self) -> PluginNews;
+}
+
+/// What running plug-ins did on their own ([`RackHost::take_news`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginNews {
+    /// Values that a plug-in changed, in its window: the latest of each
+    /// parameter. The engine commits them as parameter sets. The host does
+    /// not send them back to the plug-in ([`RackHost::set_value`]).
+    pub values: Vec<(FxId, PluginParamId, f32)>,
+    /// The state of a plug-in when its window closed, for an instance
+    /// whose show holds a state. The engine commits it when it changed.
+    pub states: Vec<(FxId, Vec<u8>)>,
 }
 
 /// One qualified plug-in platform at one block size, with its measured
@@ -297,12 +323,16 @@ pub struct RackConfig {
     pub host: Box<dyn RackHost>,
     /// The admission rules.
     pub rules: RackRules,
+    /// How the host shows plug-in editors, if it does
+    /// ([`lambda_protocol::Capabilities::plugin_editors`]).
+    pub editors: Option<lambda_protocol::EditorMode>,
 }
 
 impl fmt::Debug for RackConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RackConfig")
             .field("rules", &self.rules)
+            .field("editors", &self.editors)
             .finish_non_exhaustive()
     }
 }

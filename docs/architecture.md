@@ -245,6 +245,27 @@ call. They match Tunnel `docs/architecture.md` section 10.
   parameter and bypass slots, so edits and recompiles keep them.
   Admission does not reject it. `Capabilities::fx` lists the kinds that
   run; a client derives "placeholder" from that list.
+- An FX instance can be **disabled** (`FxInstance::disabled`, key 7, left
+  out while false; `Edit::SetFxDisabled`). Bypass and disable are
+  different states:
+  - A bypassed instance stays in the plan, with its cost and latency; a
+    bypass change is a parameter (click-free, in scenes).
+  - A disabled instance keeps its position and every setting (values,
+    plug-in state, latency reserve, key), and stays in scenes and presets.
+    The compiler leaves it out of the layout, as an empty position: no
+    kernel, no latency, no cost, no parameter slot and no rack slot, so
+    admission, the load report and the declared latency do not count it.
+    A side-chain key that another instance takes from a strip's tap does
+    not change, but a tap after the inserts loses the disabled instance's
+    latency.
+  - Disable is structure, as the key is: an edit and a new plan, so
+    enabling can be refused (a DSP budget refusal names the instance).
+    Scenes do not hold it, so a recall never changes the structure. A
+    recall still sets the values of a disabled instance in the show; the
+    plan has no slot for them, and the instance runs them when it is
+    enabled. A placeholder can be disabled and enabled as any instance.
+  - Clients read the state from the show: disabled first, then
+    placeholder (`Capabilities::fx`), then bypass.
 - An engine runs AES67 shows only if `EngineConfig::aes67` is true; then
   `Capabilities::aes67` gives its packet times and channel limit. The PC
   engine sets it on Linux. An engine without AES67, such as the Qubit role,
@@ -377,9 +398,17 @@ code.
   vendor, version, native or Windows), a state blob, normalized parameter
   values by VST3 parameter ID, and a latency reserve in frames. Its
   parameters are not in the static catalogue: the host gives them
-  (`PluginRequest::Params`).
+  (`PluginRequest::Params`), from the running plug-in when it runs, else
+  from the scan. Every label of the instance is the plug-in's name
+  (`FxInstance::name`); `FxKind::name` stays the name of the kind.
 - A **rack** is each contiguous run of plug-in inserts on one strip. Empty
-  insert positions do not split a run; another FX kind does. The strip
+  insert positions do not split a run; another FX kind does, also a
+  placeholder. A disabled instance is an empty position (section 5): a
+  disabled plug-in is not in a rack, and a disabled instance of any kind
+  does not split a run, so the plug-ins on both sides of it make one rack.
+  Its reserve is not in the rack's latency. A change of the disabled state
+  in a rack changes the rack's plug-in IDs, so the rack starts again (the
+  carry-over rule below). The strip
   task runs the rack at its insert position: it reads the rack output of
   the last block (`RackLane::read`), then publishes this block's input
   (`RackLane::publish`) with the bypass of each plug-in. It touches only
@@ -389,7 +418,22 @@ code.
 - The host supplies each rack's lane (bank pair and wake) through
   `RackHost::open`, and receives plug-in values (`set_value`, also each
   ramp step), states (`set_state`) and state saves (`save_state`) on the
-  control thread. Values are not per-block events. A rack carries over a
+  control thread. Values are not per-block events.
+- **Live state.** The engine reads the live state of each running plug-in
+  from the host (`RackHost::live`): its editor window, its own display
+  texts and the parameter of its newest window edit (`PluginLive::touched`). It puts them in the detail meters of a client that subscribes to
+  the instance (`FxMeters::plugin`): every text in the first frame, then
+  the texts that changed. At each meter interval it takes what the
+  plug-ins did on their own (`RackHost::take_news`): a value changed in a
+  plug-in's window is a parameter set with no client, like a MIDI set, so
+  sliders, scenes and every client see it; the state saved when a window
+  closed replaces the show's state, if the show holds one, as
+  `SetPluginState` with no sync back to the plug-in. Editor requests
+  (`PluginRequest::OpenEditor`, `CloseEditor`) go to `RackHost::editor`
+  when the host shows editors (`RackConfig::editors`, the editor mode,
+  which is `Capabilities::plugin_editors`) and the plan runs the plug-in.
+  The pictures and the input of a streamed editor never reach the engine:
+  the host answers them (section 8.9, "Streamed editors"). A rack carries over a
   recompile (same strip, width and plug-in IDs) with its lane and counters;
   the lane gets the new plan's window (`RackLane::set_window`, at plan
   install). A dropped lane ends the rack.
@@ -543,6 +587,28 @@ are atomics in the plan; the control thread reads them about every 33 ms
   group; a removed group takes its scene values, its MIDI bindings and its
   layer columns with it. `Show::muted_by` lists the groups that mute a
   strip, for clients.
+- A scope rule (`ScopeRule`) selects every strip, listed strips, or one FX
+  instance (`StripSet::Fx`, `[2, fx-id]`). An FX rule decides for its
+  instance before the strip rules: with the Inserts group the scope holds
+  the instance's bypass, parameters and plug-in values; with no group it
+  holds none of them, whatever the strip rules say. So one rule puts one
+  instance in or out of a scene's scope, and in the recall safes one rule
+  makes one instance safe from every recall (or not safe in a strip whose
+  inserts are safe). A scope names an instance in at most one rule, with
+  no other group (`ModelError::FxRule`, 58). The rule follows the
+  instance when it moves; removing the instance removes the rule. The
+  edits are the usual ones: `SetSafes` and the scene's scope.
+- `Edit::UpdateFxInScenes { fx, scenes }` copies the current values of one
+  instance (the set that an FX rule holds) into the listed scenes, or into
+  every scene that is not locked when the list is empty. A named scene
+  that is locked refuses the whole edit (`SceneLocked`); with the empty
+  list a locked scene is skipped, and a client counts the skipped scenes
+  from its own show. In each scene the values replace the instance's old
+  values; a scene that did not hold them gets them at their place in
+  capture order, so each parameter stays at most once and in order. The
+  edit does not change a scope: a scene whose scope does not hold the
+  instance keeps the values and does not recall them. It needs no new
+  plan.
 - Scenes (show key 11) store values, never structure. A scene has notes
   (key 6) and a lock (key 7), each left out of the document at its
   default. A locked scene keeps its scope and its stored values and cannot
@@ -587,8 +653,10 @@ are atomics in the plan; the control thread reads them about every 33 ms
   those 4, then 4 empty (`cbor::inserts`), so the rest of the code sees 8
   and the format stays 1. Validation refuses any other length.
 - A channel template fills a new channel's inserts. Each position holds an
-  FX kind, its values and a bypass flag (`TemplateFx` key 2, left out
-  while false, so older templates load unchanged).
+  FX kind, its values, a bypass flag (`TemplateFx` key 2) and a disabled
+  flag (key 4), each left out while false, so older templates load
+  unchanged. A preset FX (`PresetFx`) has the disabled flag at key 4 too,
+  so a strip preset keeps the structure of its inserts.
 - A new show starts from a `Starter` (`Starter::edits`): Empty, Main only,
   Front of house or Monitors. Every starter holds the Standard template:
   HP/LP, gate, 4-band EQ and compressor, all at catalogue defaults, with
@@ -711,6 +779,7 @@ loop and its inputs. Both applications use it (section 9).
 | `lambda-calibrate` | at the helpers' level | Measures a cost table, then ends. |
 | `lambda-devices` | normal | Lists the audio devices for a `HostRequest::Devices` (section 8.2), then ends. |
 | `lambda-plugins` | normal | The plug-in supervisor (Linux and macOS, section 8.9): scans, starts and replaces worker processes, sends values and states. |
+| `lambda-editors`, `lambda-editors-read` | normal | Linux: the relay of the streamed editor (section 8.9): reads the window streamer's socket, keeps the windows' pixels, makes each client's pictures, sends input. |
 | `lambda-midi`, `lambda-osc` | normal | The MIDI and OSC workers: input, and feedback to MIDI outputs and OSC subscribers (section 8.5). Each is a hub client. |
 | `lambda-websocket` | normal | The server's single-thread Tokio runtime (section 8.7). |
 
@@ -1495,8 +1564,9 @@ adds.
 segment's bank pair and the lane (both mappings), touches every page of
 both banks that the real-time path uses, and hands the rack to the
 supervisor thread (`lambda-plugins`); it does not wait for a worker. Every
-other call is a command on a channel. Only `save_state` waits for an
-answer (5 s at most). The supervisor thread scans first, then serves
+other call is a command on a channel, except `catalog`, `params`, `live`
+and `take_news`, which read the supervisor's shared state under its lock.
+Only `save_state` waits for an answer (5 s at most). The supervisor thread scans first, then serves
 commands and checks its racks every 2 ms. Bank creation and bank reset run
 only on the control and the supervisor threads, never on a DSP thread.
 
@@ -1510,8 +1580,11 @@ direct `.vst3` children), or by default the system's standard folders:
 Linux; `/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/VST3`
 on macOS (`VST3_PATH` has no effect there). Tests and measurement runs
 give their own folders.
-Windows scans get a private Xvfb display (`SUPERPOSITION_XVFB` or `Xvfb` on
-`PATH`). The catalogue holds the classes with a main audio input and output
+On Linux `PluginHost::start` starts a private Xvfb display
+(`SUPERPOSITION_XVFB` or `Xvfb` on `PATH`) before the supervisor thread,
+and the window streamer on it ("Streamed editors"). Windows scans, Windows
+workers and native workers (`ProcessSupervisor::set_display`) use it; no
+child gets the user's display. The catalogue holds the classes with a main audio input and output
 of one or two channels. A bundle that does not load is a note
 (`Plugins::notes`, which `serve` prints). Plug-ins are installed on the
 appliance from the console or over SSH; then a client asks for a new scan
@@ -1591,6 +1664,107 @@ the re-activation can click. Above it the rack plays its fallback.
 (`DeactivateSlot`, the state transfer, `ActivateSlot`). `save_state`
 captures both VST3 streams. The blob is CBOR `[1, component, controller]`.
 The supervisor keeps each plug-in's last state and values for a new worker.
+
+**Live state** (`plugins::live`). After a worker starts, the supervisor
+reads each parameter's live metadata from the running instance
+(`ParameterMetadata`): the flags that the scan does not have (hidden, list,
+bypass, read-only), the value and the plug-in's display text of it (without
+the unit). It spends at most 1 ms per pass on these reads
+(`METADATA_BUDGET`), so a plug-in with thousands of parameters takes a
+fraction of a second and never holds the thread. When every parameter was
+read, `RackHost::params` gives the live list instead of the scan's. After a
+value changes (a write, a state, or a change that the plug-in reports), the
+supervisor reads that parameter again: a written value at the next pass, a
+change that the plug-in reports within 50 ms. With the meter frame (33 ms),
+a display text lags its value by up to about 100 ms.
+
+**Window edits.** The worker publishes the latest value of each parameter
+that the plug-in changes itself (an edit in its window, its output
+parameters, a controller refresh after a restart) in the bank's parameter
+feedback table (`ParameterFeedbackBank`), as Superposition's own app reads
+it. The parameter of the newest window edit is the touched one
+(`PluginLive::touched`). Every 50 ms (`FEEDBACK_POLL`) the supervisor reads the table of each
+slot. A new value of a writable, visible parameter that differs from the
+value that Lambda knows (the show's, else the live read's) is a window edit:
+the supervisor keeps it as the plug-in's value and gives it to the engine
+(`take_news`), which commits it as a parameter set. The engine then sends
+the set back (`set_value`); the supervisor drops that one write, because
+the plug-in has the value already (the echo filter). A value that Lambda
+does not know yet is not an edit, so a worker start does not fill the show
+with defaults. Hidden and read-only parameters never become show values;
+the state that the window close saves holds them.
+
+**Editors.** An editor request runs on the worker's control pipe with the
+non-blocking pair (`begin_request`, `poll_request`): `OpenNativeEditor`,
+or `FocusNativeEditor` when the window is open, and `CloseNativeEditor`.
+Open and close have Superposition's 30 s timeout. While a request runs,
+the pipe is busy: values and states for that worker wait and go when it
+ends; a state save answers nothing. An open waits until every parameter
+was read once, so a window edit always has a known value. Every 250 ms
+(`EDITOR_POLL`) the supervisor asks the worker whether an open window is
+still open (the preview poll, with no picture moved), so a window that the
+operator closes reads closed. When a window closes and the plug-in has a
+state in the show, the supervisor saves the state for the engine. A
+refusal is the reason in the editor state (`EditorState::Failed`). A
+request that the worker does not answer leaves its pipe closed: the
+supervisor stops that worker, without blame in the quarantine, and the
+rack gets a new worker as after a fault. A window dies with its worker: a
+new worker, a replacement or a new rack (an insert removed or added) reads
+closed. A bypass does not touch the window.
+
+On macOS the window is the worker's own window on the engine's screen, so
+the host shows editors there (`EditorMode::Screen`). On Linux the window
+opens on the private Xvfb display, and the host streams it to the clients
+(`EditorMode::Stream`).
+
+**Streamed editors** (Linux, `plugins::stream` and `plugins::picture`).
+
+- *Processes.* `PluginHost::start` starts `sp-window-streamer` (beside the
+  worker in the helper directory) on the private display: `--listen` a
+  socket in the temporary directory, `--max-fps 60`, the display's
+  `XAUTHORITY`. It is ready when it prints `listening`; closing its stdin
+  stops it (a kill after 1 s covers a hung one). The relay connects as its
+  one controller. With no streamer binary, or a streamer or display that
+  does not start, there is no stream: the capability is absent, a note
+  says why, and audio is not affected. A streamer that goes later makes
+  every picture request answer `Failed(Unsupported)` and a note; the
+  capability stays until the next start (it is not restarted).
+- *Threads.* The relay thread (`lambda-editors`) owns the socket's write
+  side, the windows' pixels (Superposition's `WindowStreamClient` decodes
+  the zstd tiles) and each client's picture state; a reader thread
+  (`lambda-editors-read`) reads the socket. The control loop gives the
+  relay the clients' `Picture`, `StopPicture` and `Input` requests and the
+  `OpenEditor` requests (for the holder), and sends the answers that the
+  relay made at each pass; it never waits for the relay. No real-time
+  thread touches any of it.
+- *Windows.* A normal window belongs to the instance whose worker
+  (`_NET_WM_PID`) and zero-based slot (`_SUPERPOSITION_SLOT`) it carries
+  (`Shared::owners`, which the supervisor updates when a worker starts or
+  stops); with no matching worker, the rack index and slot decide when only
+  one instance matches. A pop-up belongs to the window that it is
+  transient for, else to the instance that got the latest input. A
+  picture holds the editor window first, then its pop-ups with their place
+  relative to it. Input goes to the editor window at its own pixel
+  positions; the streamer injects it with XTEST at screen positions, so a
+  position over a pop-up reaches the pop-up. Untitled thin windows and
+  plug-in dialogs without a slot are not shown.
+- *Pictures.* Each window is a grid of 64 × 64 tiles, each with the
+  sequence of its last change. A client's picture has the tiles that
+  changed after the sequence that it saw, and the tiles that it is owed;
+  a window that is new to it, a new size, or `full` give every tile. A run
+  of changed tiles in one tile row (at most 16) is one rectangle of RGB
+  rows, raw DEFLATE at level 1 (`miniz_oxide`: pure Rust, so every UI
+  target, the web client included, decodes it). Bounds: one picture per
+  client every 33 ms at most; at most 768 KiB of pixel data per picture
+  (the rest is owed to the next one); one picture request per client in
+  flight, so a slow client gets the latest pixels once, never a queue, and
+  the hub's backlog of 128 messages never fills with pictures. A window
+  shows once its first pixels came. ZamComp (800 × 107): about 40 KB for
+  the whole window, 5.4 to 7.4 KB for one turned knob (two tile rectangles).
+- *Control.* The client that sent `OpenEditor` last holds the editor; only
+  its input reaches the window (`Failed(NotInControl)` for another), and
+  `Picture::control` tells each client. A client that goes holds nothing.
+  `CloseEditor` from any client closes the window for every client.
 
 **Qualification table.** `plugins/settings` holds the plug-in cores
 (Linux), the worker cap (16 by default) and the table that `RackRules`
@@ -1843,6 +2017,29 @@ a unit file and a README; it needs the glibc version that the README names.
   structure. Not done: keys for plug-ins, the de-esser and the multiband
   kinds, a key from an I/O input that is not a strip (make a channel for
   it), the automatic mic mixer.
+- Plug-in editor windows are in (10 November 2026): native windows on the
+  engine's screen first, the streamed window in the UI later. The audit
+  plan had editors as later, not in v1. On macOS an editor is the worker's
+  own window on the engine's screen; a UI on another machine says so.
+  Edits in the window are show values (section 8.9, "Window edits"). Not
+  done: the window's position, reopening a window after a new worker.
+- Streamed editors on Linux (10 November 2026, section 8.9, "Streamed
+  editors"). The capability is the editor mode, `Screen` or `Stream`,
+  changed in place. The host, not the engine, relays the pictures:
+  Superposition's streamer sends zstd tiles over a Unix socket, and the
+  host re-encodes changed tiles as RGB rectangles in raw DEFLATE, because
+  the UI also builds for the web, where a C zstd does not build; RGB and
+  DEFLATE were chosen over raw RGBA (about six times smaller on ZamComp).
+  A picture is the answer to a request, so a client has one picture in
+  flight and the engine never queues them. Pop-ups come as more windows
+  with their place, not composited, so a menu can reach past the editor
+  window. Control: the client that opened the editor last holds it.
+  "Touch and slide" (after Waves eMotion LV1): `PluginLive::touched` names
+  the parameter of the newest window edit, and the UI gives it one large
+  fader. Not done: the macOS streamed mode (Superposition streams from the
+  worker there, not verified on a Mac), restarting a streamer that went,
+  plug-in dialog windows without a slot, a picture of more than one
+  editor at a time per client.
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. A plug-in state blob is at most 256 KiB; a show snapshot is one
   WebSocket message of at most 1 MiB, so a show with large states needs a
@@ -1862,6 +2059,22 @@ a unit file and a README; it needs the glibc version that the README names.
   missing or reports other counts (section 8.3). An entry keeps its counts
   until the operator removes it and adds it again. Multi-device JACK is
   not planned: one JACK server is one device.
+- Disable, FX scope rules and the FX update (10 November 2026), after a
+  look at the Waves eMotion LV1. Disable is a second state beside bypass:
+  the instance keeps its settings and its place, and the plan treats the
+  position as empty, so it costs nothing. It is structure, as on LV1,
+  where scenes never change rack structure. A disabled plug-in leaves its
+  rack, and the plug-ins on both sides join one rack: this keeps the rack
+  rule of section 5.1 ("empty positions do not split a run") without a
+  new case, and a disabled plug-in needs no worker slot. A recall-safe or
+  scoped instance is a scope rule (`StripSet::Fx`) that decides before the
+  strip rules, not a second mechanism. `UpdateFxInScenes` refuses a named
+  locked scene and skips locked scenes only for "every scene", because an
+  edit has no partial result to report. Templates and presets keep the
+  disabled flag; scenes do not. Document keys: fx 7, template-fx 4,
+  preset-fx 4; edits 68 and 69 and model error 58 (a gap after 63 and 54
+  for parallel work). The format stays 1. The insert menu sends these edits
+  (`docs/ui-design.md` §5.3).
 - Every channel and every bus has 8 insert positions (10 November 2026).
   This replaces the product plan's choice of four or eight positions per
   channel and the four positions of a bus. Older shows load (section 6).

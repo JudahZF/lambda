@@ -34,7 +34,7 @@ use crate::screens::patch::{
 };
 use crate::screens::plugin::plugin_detail;
 use crate::screens::strip::{rail_colour, width_name};
-use crate::screens::{signals, softkeys};
+use crate::screens::{inserts, signals, softkeys};
 use crate::theme::widgets::{
     action, inline_slider, list_row, modal, note, number, popover, popover_title, text, text_field,
     toggle, two_step,
@@ -124,6 +124,12 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             }
             (Overlay::SoftKeys, Some(show)) => kept(softkeys::editor(ui, cx, show)),
             (Overlay::Signal(signal), Some(show)) => kept(signals::popover(ui, cx, show, *signal)),
+            (Overlay::SlotMenu(slot), Some(show)) => {
+                inserts::menu(ui, cx, show, *slot).map_or(Outcome::Close, Outcome::Next)
+            }
+            (Overlay::UpdateInScenes(pick), Some(show)) => {
+                kept(inserts::update_in_scenes(ui, cx, show, pick))
+            }
         },
     )
     .inner;

@@ -36,6 +36,9 @@ use lambda_protocol::{
     StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed,
     Telemetry, Transaction, TunnelCounters,
 };
+use lambda_protocol::{
+    EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,
+};
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
 
@@ -182,6 +185,8 @@ fn client_messages() -> Vec<ClientMessage> {
         request(16, Request::Plugin(PluginRequest::Catalog)),
         request(17, Request::Plugin(PluginRequest::Params(PLUGIN))),
         request(18, Request::Plugin(PluginRequest::State(PLUGIN))),
+        request(22, Request::Plugin(PluginRequest::OpenEditor(PLUGIN))),
+        request(23, Request::Plugin(PluginRequest::CloseEditor(PLUGIN))),
         request(
             19,
             Request::Set(vec![ParamSet {
@@ -301,6 +306,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             }),
             meters: None,
             key_lags: Vec::new(),
+            plugin_editors: None,
         })),
         EngineMessage::Capabilities(Box::new(Capabilities {
             kind: EngineKind::Qubit,
@@ -319,6 +325,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             aes67: None,
             meters: None,
             key_lags: Vec::new(),
+            plugin_editors: None,
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -397,6 +404,9 @@ fn engine_messages() -> Vec<EngineMessage> {
                     default: 0.5,
                     steps: 0,
                     read_only: false,
+                    hidden: false,
+                    list: false,
+                    bypass: false,
                 },
                 PluginParam {
                     id: PluginParamId(u32::MAX),
@@ -405,6 +415,9 @@ fn engine_messages() -> Vec<EngineMessage> {
                     default: 0.0,
                     steps: 1,
                     read_only: true,
+                    hidden: true,
+                    list: true,
+                    bypass: true,
                 },
             ]),
         ),
@@ -1116,6 +1129,7 @@ fn meter_views_round_trip_and_match_the_schema() {
                     id: 1,
                     value: -10.03,
                 }],
+                plugin: None,
             }],
             spectrum: Some(Spectrum {
                 tap: SpectrumTap::Strip(StripRef::Channel(KICK), MeterTap::Input),
@@ -1158,6 +1172,7 @@ fn meter_views_round_trip_and_match_the_schema() {
                 spectrum_taps: 4,
             }),
             key_lags: Vec::new(),
+            plugin_editors: None,
         })),
     ];
     for message in &clients {
@@ -1175,6 +1190,210 @@ fn meter_views_round_trip_and_match_the_schema() {
         "[* engine-message]",
         &cbor::encode(&engines),
         "meter view frames",
+    );
+}
+
+/// The plug-in editor capability and the live state of a plug-in in the
+/// detail meters round-trip and match the schema, in every editor state.
+#[test]
+fn plugin_live_state_round_trips_and_matches_the_schema() {
+    use lambda_protocol::{EditorState, FxMeters, ParamText, PluginLive};
+    let states = [
+        EditorState::None,
+        EditorState::Closed,
+        EditorState::Opening,
+        EditorState::Open,
+        EditorState::Failed("the plug-in did not open its window in 30 s".into()),
+    ];
+    let mut engines: Vec<EngineMessage> = states
+        .into_iter()
+        .map(|editor| {
+            EngineMessage::Meters(MeterFrame {
+                fx: vec![FxMeters {
+                    fx: PLUGIN,
+                    input: vec![-6.0],
+                    output: vec![-7.5],
+                    values: vec![],
+                    plugin: Some(PluginLive {
+                        editor,
+                        texts: vec![
+                            ParamText {
+                                id: PluginParamId(7),
+                                value: 0.25,
+                                text: "3.5".into(),
+                            },
+                            ParamText {
+                                id: PluginParamId(u32::MAX),
+                                value: 1.0,
+                                text: "On".into(),
+                            },
+                        ],
+                        params: true,
+                        touched: Some(PluginParamId(7)),
+                    }),
+                }],
+                ..MeterFrame::default()
+            })
+        })
+        .collect();
+    engines.push(EngineMessage::Meters(MeterFrame {
+        fx: vec![FxMeters {
+            fx: PLUGIN,
+            input: vec![],
+            output: vec![],
+            values: vec![],
+            plugin: Some(PluginLive {
+                editor: EditorState::Closed,
+                texts: vec![],
+                params: false,
+                touched: None,
+            }),
+        }],
+        ..MeterFrame::default()
+    }));
+    let EngineMessage::Capabilities(mut capabilities) = engine_messages()
+        .into_iter()
+        .find(|message| matches!(message, EngineMessage::Capabilities(_)))
+        .expect("capabilities")
+    else {
+        unreachable!()
+    };
+    for mode in [EditorMode::Screen, EditorMode::Stream] {
+        capabilities.plugin_editors = Some(mode);
+        engines.push(EngineMessage::Capabilities(capabilities.clone()));
+    }
+    for message in &engines {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* engine-message]",
+        &cbor::encode(&engines),
+        "plug-in live state",
+    );
+}
+
+/// The streamed editor's requests, every input event and the picture
+/// answer round-trip and match the schema, at the limits of their fields.
+#[test]
+fn streamed_editor_messages_round_trip_and_match_the_schema() {
+    let inputs = [
+        EditorInput::Move { x: -40, y: 12 },
+        EditorInput::Button {
+            x: 300,
+            y: 1,
+            button: EditorButton::Left,
+            pressed: true,
+        },
+        EditorInput::Button {
+            x: i16::MIN,
+            y: i16::MAX,
+            button: EditorButton::Right,
+            pressed: false,
+        },
+        EditorInput::Scroll {
+            x: 5,
+            y: 6,
+            dx: 0,
+            dy: -3,
+        },
+        EditorInput::Key {
+            keysym: 0xffe1,
+            pressed: true,
+        },
+        EditorInput::Text("Kick ±".into()),
+    ];
+    let mut requests: Vec<ClientMessage> = inputs
+        .into_iter()
+        .map(|input| {
+            ClientMessage::Request(
+                RequestId(70),
+                Request::Plugin(PluginRequest::Input(PLUGIN, input)),
+            )
+        })
+        .collect();
+    requests.extend([
+        ClientMessage::Request(
+            RequestId(71),
+            Request::Plugin(PluginRequest::Picture {
+                fx: PLUGIN,
+                full: true,
+            }),
+        ),
+        ClientMessage::Request(RequestId(72), Request::Plugin(PluginRequest::StopPicture)),
+    ]);
+    let editor = PictureWindow {
+        id: 0x0040_0003,
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 400,
+    };
+    let menu = PictureWindow {
+        id: 0x0040_0011,
+        x: -20,
+        y: 380,
+        width: 120,
+        height: 200,
+    };
+    let answers = vec![
+        EngineMessage::Response(
+            RequestId(71),
+            Box::new(Response::Picture(Box::new(Picture {
+                fx: PLUGIN,
+                windows: vec![editor, menu],
+                rects: vec![PictureRect {
+                    window: menu.id,
+                    x: 0,
+                    y: 0,
+                    width: 120,
+                    height: 200,
+                    pixels: [0x63, 0x60].repeat(100),
+                }],
+                control: true,
+            }))),
+        ),
+        EngineMessage::Response(
+            RequestId(71),
+            Box::new(Response::Picture(Box::new(Picture {
+                fx: PLUGIN,
+                windows: vec![editor],
+                rects: vec![],
+                control: false,
+            }))),
+        ),
+    ];
+    for message in &requests {
+        round_trip(message);
+    }
+    for message in &answers {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* client-message]",
+        &cbor::encode(&requests),
+        "editor requests",
+    );
+    assert_matches_schema(
+        "[* engine-message]",
+        &cbor::encode(&answers),
+        "editor pictures",
+    );
+    let large = Picture {
+        fx: PLUGIN,
+        windows: vec![editor],
+        rects: vec![PictureRect {
+            window: editor.id,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            pixels: vec![0; MAX_PICTURE_BYTES + 1],
+        }],
+        control: false,
+    };
+    assert!(
+        cbor::decode::<Picture>(&cbor::encode(&large)).is_err(),
+        "pixel data above the limit"
     );
 }
 
@@ -1354,6 +1573,7 @@ mod presets {
             params,
             bypass: true,
             plugin: None,
+            disabled: false,
         }
     }
 
@@ -2149,4 +2369,66 @@ fn generator_and_talkback_round_trip_and_match_the_schema() {
     let bytes = cbor::encode(&show);
     assert_eq!(lambda_model::load_show(&bytes), Ok(show));
     assert_matches_schema("show", &bytes, "talkback without an input");
+}
+
+// --------------------------------- disabled FX, FX scope rules, FX update
+
+/// The disabled flag of an instance, a template position and a preset, an
+/// FX rule in a scene scope and in the recall safes, the two edits and the
+/// FX rule error round-trip and match the schema.
+#[test]
+fn disabled_fx_and_fx_scope_rules_round_trip_and_match_the_schema() {
+    use lambda_model::{
+        GroupSet, PresetBody, PresetFx, ScopeRule, StripPreset, StripSet, TemplateFx,
+    };
+
+    let fx_rule = |groups| ScopeRule {
+        strips: StripSet::Fx(COMP),
+        groups,
+    };
+    let mut show = example_show();
+    show.apply(&[Edit::SetFxDisabled {
+        fx: COMP,
+        disabled: true,
+    }])
+    .unwrap();
+    show.safes.0.push(fx_rule(GroupSet::INSERTS));
+    show.scenes[0].scope.0.push(fx_rule(GroupSet::EMPTY));
+    show.templates[0].inserts[0] = Some(TemplateFx {
+        disabled: true,
+        ..show.templates[0].inserts[0].clone().unwrap()
+    });
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with a disabled FX");
+
+    let strip = PresetBody::Strip(StripPreset {
+        inserts: vec![Some(PresetFx::of(show.fx(COMP).unwrap())), None],
+        input: None,
+        label: None,
+    });
+    round_trip(&strip);
+    assert_matches_schema("preset-body", &cbor::encode(&strip), "a disabled preset FX");
+
+    let edits = vec![
+        Edit::SetFxDisabled {
+            fx: COMP,
+            disabled: false,
+        },
+        Edit::UpdateFxInScenes {
+            fx: COMP,
+            scenes: Vec::new(),
+        },
+        Edit::UpdateFxInScenes {
+            fx: COMP,
+            scenes: vec![VERSE],
+        },
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "FX state edits");
+    let error = ModelError::FxRule(COMP);
+    round_trip(&error);
+    assert_matches_schema("model-error", &cbor::encode(&error), "the FX rule error");
 }

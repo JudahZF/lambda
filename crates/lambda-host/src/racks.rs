@@ -1,12 +1,16 @@
 //! The host's plug-in side on every system: on Linux and macOS the plug-in
 //! supervisor ([`crate::plugins`]) and its settings; elsewhere nothing, so
-//! plug-ins are placeholders.
+//! plug-ins are placeholders. Also the control loop's side of the
+//! streamed editor ([`Editors`], Linux).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lambda_engine::control::ClientId;
 use lambda_engine::rack::RackConfig;
+use lambda_model::FxId;
+use lambda_protocol::{EditorMode, Failure, PluginRequest, RequestId, Response};
 
 use crate::paths::{Paths, PathsError};
 use crate::plugin_settings::PluginSettings;
@@ -130,13 +134,23 @@ impl PluginSide {
             return Some(RackConfig {
                 host: Box::new(fake.clone()),
                 rules,
+                editors: None,
             });
         }
         #[cfg(unix)]
         if let Some(supervisor) = &self.supervisor {
+            let handle = supervisor.handle();
+            // On macOS a plug-in window is a window on the engine's screen.
+            // On Linux it opens on a private display, and the window stream
+            // shows it in the clients.
+            #[cfg(target_os = "linux")]
+            let editors = handle.stream().map(|_| EditorMode::Stream);
+            #[cfg(not(target_os = "linux"))]
+            let editors = cfg!(target_os = "macos").then_some(EditorMode::Screen);
             return Some(RackConfig {
-                host: Box::new(supervisor.handle()),
+                host: Box::new(handle),
                 rules,
+                editors,
             });
         }
         None
@@ -181,5 +195,91 @@ impl PluginSide {
         self.supervisor
             .as_ref()
             .map(crate::plugins::PluginHost::handle)
+    }
+
+    /// The control loop's side of the streamed editor.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only Linux streams editors")
+    )]
+    pub(crate) fn editors(&self) -> Editors {
+        Editors {
+            #[cfg(target_os = "linux")]
+            stream: (self.supervisor.as_ref())
+                .and_then(|supervisor| supervisor.handle().stream().cloned()),
+        }
+    }
+}
+
+/// The control loop's side of the streamed editor (architecture section
+/// 8.9, "Streamed editors"): it gives the window stream's relay the
+/// picture and input requests and the editor holders, and takes its
+/// answers. Without a stream (macOS, or no streamer) it refuses them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Editors {
+    #[cfg(target_os = "linux")]
+    stream: Option<crate::plugins::StreamHandle>,
+}
+
+impl Editors {
+    /// Takes a `Picture`, `StopPicture` or `Input` request of `client`.
+    /// Returns the answer to send now, or `None` when it comes from
+    /// [`Editors::take`].
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only Linux streams editors")
+    )]
+    pub(crate) fn request(
+        &self,
+        client: ClientId,
+        id: RequestId,
+        request: PluginRequest,
+    ) -> Option<Response> {
+        #[cfg(target_os = "linux")]
+        if let Some(stream) = &self.stream {
+            stream.request(client, id, request);
+            return None;
+        }
+        let _ = (client, id, request);
+        Some(Response::Failed(Failure::Unsupported))
+    }
+
+    /// `client` opened the editor of `fx`: it holds it now.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only Linux streams editors")
+    )]
+    pub(crate) fn hold(&self, client: ClientId, fx: FxId) {
+        #[cfg(target_os = "linux")]
+        if let Some(stream) = &self.stream {
+            stream.hold(client, fx);
+        }
+        let _ = (client, fx);
+    }
+
+    /// `client` went.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only Linux streams editors")
+    )]
+    pub(crate) fn detached(&self, client: ClientId) {
+        #[cfg(target_os = "linux")]
+        if let Some(stream) = &self.stream {
+            stream.detached(client);
+        }
+        let _ = client;
+    }
+
+    /// The answers that are ready: the client, its request and the answer.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only Linux streams editors")
+    )]
+    pub(crate) fn take(&self) -> Vec<(ClientId, RequestId, Response)> {
+        #[cfg(target_os = "linux")]
+        if let Some(stream) = &self.stream {
+            return stream.take();
+        }
+        Vec::new()
     }
 }

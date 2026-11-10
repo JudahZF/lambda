@@ -79,8 +79,8 @@ use lambda_model::{
 use lambda_protocol::{
     Aes67Report, BudgetBasis, ClientMessage, ClockReport, EngineMessage, Failure, HostChange,
     HostEffect, HostFault, HostReport, HostRequest, HostSettings, InputReport, PROTOCOL_VERSION,
-    PtpState, Refusal, RefusalReason, Request, RequestId, Response, RunId, StreamReport,
-    StreamState,
+    PluginRequest, PtpState, Refusal, RefusalReason, Request, RequestId, Response, RunId,
+    StreamReport, StreamState,
 };
 use quanta_audio_io::{DeviceInfo, MAX_CHANNELS, Workgroup};
 
@@ -89,7 +89,7 @@ use crate::clients::{ClientHandle, Hub, Inbound, Inbox};
 use crate::midi::{LEARN_CAPACITY, MidiError, MidiEvent, MidiPorts, RECONNECT_INTERVAL};
 use crate::osc::{OscError, OscServer};
 use crate::paths::{self, DataDir, Paths, PathsError, Settings};
-use crate::racks::PluginSide;
+use crate::racks::{Editors, PluginSide};
 use crate::redundancy::{Health, Redundancy};
 use crate::tunnel::clock::TunnelClock;
 use crate::tunnel::{TunnelConfig, TunnelControl, TunnelIo};
@@ -400,6 +400,7 @@ impl Host {
         };
         #[cfg(unix)]
         let plugins = context.plugins.handle();
+        let editors = context.plugins.editors();
         let clock = context.open_clock(&show);
         let session = Session::start(&mut context, show, clock, 0)?;
         let (hub, inbox) = Inbox::new();
@@ -424,6 +425,7 @@ impl Host {
                 retry: None,
                 pending: Vec::new(),
                 out: Vec::new(),
+                editors,
             },
             status: Arc::clone(&status),
             stop: Arc::clone(&stop),
@@ -1099,6 +1101,9 @@ struct Clients {
     /// Requests received while the engine is down, in arrival order.
     pending: Vec<Inbound>,
     out: Vec<Outgoing>,
+    /// The streamed editor: picture and input requests, and who holds an
+    /// editor (architecture section 8.9).
+    editors: Editors,
 }
 
 /// A host request that waits for the control loop: the client, the request
@@ -1145,6 +1150,22 @@ impl Clients {
                 if let Request::Host(host) = body {
                     return Some((id, request, host));
                 }
+                // The window stream answers these; they do not reach the
+                // engine and do not change the show.
+                if let Request::Plugin(
+                    plugin @ (PluginRequest::Picture { .. }
+                    | PluginRequest::StopPicture
+                    | PluginRequest::Input(..)),
+                ) = body
+                {
+                    if let Some(answer) = self.editors.request(id, request, plugin) {
+                        self.answer((id, request), answer);
+                    }
+                    return None;
+                }
+                if let Request::Plugin(PluginRequest::OpenEditor(fx)) = &body {
+                    self.editors.hold(id, *fx);
+                }
                 let answer = redundancy
                     .answer(id, &body, control, Instant::now())
                     .or_else(|| {
@@ -1175,6 +1196,7 @@ impl Clients {
             Inbound::Detached(id) => {
                 self.greeted.remove(&id);
                 self.midi.remove(&id);
+                self.editors.detached(id);
                 redundancy.detached(id);
                 control.disconnect(id);
             }
@@ -1216,6 +1238,7 @@ impl Clients {
                 Inbound::Detached(id) => {
                     self.greeted.remove(&id);
                     self.midi.remove(&id);
+                    self.editors.detached(id);
                     self.pending.retain(
                         |event| !matches!(event, Inbound::Message(client, _) if *client == id),
                     );
@@ -1479,6 +1502,9 @@ impl ControlLoop {
                         self.redundancy
                             .poll(None, down, Instant::now(), &mut self.clients.out);
                 }
+            }
+            for (to, request, answer) in self.clients.editors.take() {
+                self.clients.answer((to, request), answer);
             }
             // A change of control reaches the other engine at once.
             if role_changed {
@@ -2344,6 +2370,7 @@ mod tests {
                 retry: None,
                 pending: Vec::new(),
                 out: Vec::new(),
+                editors: Editors::default(),
             },
             stop: Arc::new(AtomicBool::new(false)),
             manual: Arc::new(AtomicBool::new(false)),
@@ -2632,6 +2659,7 @@ mod tests {
             retry: None,
             pending: Vec::new(),
             out: Vec::new(),
+            editors: Editors::default(),
         };
         let client = hub.attach();
         client.send(subscribe_midi(true)).unwrap();
@@ -2718,6 +2746,7 @@ mod tests {
             retry: Some(start + Duration::from_secs(2)),
             pending: Vec::new(),
             out: Vec::new(),
+            editors: Editors::default(),
         };
         let halfway = start + Duration::from_secs(1);
         clients.publish(report.clone(), clients.retry, halfway);

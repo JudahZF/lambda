@@ -112,6 +112,7 @@ impl FxCells {
             input: peaks(&self.peaks[0]),
             output: peaks(&self.peaks[1]),
             values,
+            plugin: None,
         }
     }
 

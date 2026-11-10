@@ -165,6 +165,10 @@ pub enum Overlay {
     SoftKeys,
     /// The popover of the generator or of talkback.
     Signal(lambda_model::Signal),
+    /// The insert menu of an insert position.
+    SlotMenu(InsertSlot),
+    /// The scenes that an FX's values go into.
+    UpdateInScenes(screens::inserts::ScenePick),
 }
 
 /// A change that cannot be undone, after the first click on its action and
@@ -177,6 +181,8 @@ pub enum Armed {
     UpdateScene(SceneId),
     /// Remove an FX instance and its settings.
     RemoveFx(FxId),
+    /// Paste an FX in place of the FX in this position and its settings.
+    ReplaceFx(InsertSlot),
     /// Remove a send and its level.
     RemoveSend(StripRef, BusId),
     /// Load a stored show in place of the running show.
@@ -431,7 +437,7 @@ fn fx_in(show: &Show, slot: InsertSlot) -> Option<FxId> {
 }
 
 /// Copies `target` into the clipboard. Returns the line to show.
-fn copy(view: &mut View, show: &Show, target: Target) -> Result<String, String> {
+pub(crate) fn copy(view: &mut View, show: &Show, target: Target) -> Result<String, String> {
     let error = |error: ModelError| model_error_text(&error, Some(show));
     let name = |strip: StripRef| object_name(Some(show), &[], strip.into());
     let (copied, label) = match target {
@@ -644,18 +650,20 @@ impl Default for View {
 
 impl View {
     /// Selects one strip: it is the primary, and no other strip stays
-    /// selected. A new primary forgets the insert and rename of the old one.
+    /// selected. A new primary forgets the rename of the old one and keeps
+    /// the selected insert position, so a step to the next strip opens the
+    /// same insert there.
     pub fn select(&mut self, strip: StripRef) {
         self.extra.clear();
         self.set_primary(Some(strip));
     }
 
-    /// Makes `strip` the primary and forgets the insert and rename of the
-    /// old one when it changes.
+    /// Makes `strip` the primary and forgets the rename of the old one when
+    /// it changes. The selected insert position stays: every strip has the
+    /// same positions.
     fn set_primary(&mut self, strip: Option<StripRef>) {
         if self.selected != strip {
             self.selected = strip;
-            self.insert = None;
             self.rename = None;
             self.title_edit = None;
         }
@@ -818,6 +826,9 @@ pub struct Cx<'a> {
     /// The first MIDI message that the engine's inputs received this
     /// frame, for MIDI learn.
     pub midi: Option<MidiPattern>,
+    /// True if this process hosts the engine ([`EngineLink::is_local`]), so
+    /// the engine's screen is this screen.
+    pub local: bool,
 }
 
 impl Cx<'_> {
@@ -1049,7 +1060,9 @@ impl LambdaApp {
         // place, disarms a change, disarms the verb, ends the spill, keeps
         // only the primary of a selection of many, ends the mix, or
         // dismisses the notice: the first that applies.
+        // While a plug-in's editor has the keys, Esc only takes them back.
         if host.pairing.is_none()
+            && !screens::plugin::holds_keys(ui.ctx())
             && ui.input(|input| input.key_pressed(egui::Key::Escape))
             && !cancel_typing(ui.ctx())
             && self.view.overlay.take().is_none()
@@ -1072,6 +1085,7 @@ impl LambdaApp {
             now,
             online: link == LinkState::Connected && self.session.mirror().is_live(),
             midi,
+            local: self.session.is_local(),
         };
         settle_mix(&mut cx, pointer_down);
         if host.pairing.is_none() {
@@ -1216,10 +1230,12 @@ impl LambdaApp {
                         .request(Request::Show(request))
                         .inspect(|id| self.view.setup.library.sent(*id, &asked))
                 }
-                Command::Plugin(request) => self
-                    .session
-                    .request(Request::Plugin(request))
-                    .inspect(|id| self.view.plugins.sent(*id, request)),
+                Command::Plugin(request) => {
+                    let asked = request.clone();
+                    self.session
+                        .request(Request::Plugin(request))
+                        .inspect(|id| self.view.plugins.sent(*id, &asked))
+                }
                 Command::Preset(request) => {
                     let asked = request.clone();
                     self.session
@@ -1329,7 +1345,10 @@ const F_KEYS: [egui::Key; 12] = [
 /// pointer does on the same control, through the same code.
 fn keyboard(ui: &Ui, cx: &mut Cx<'_>) {
     use egui::Key;
-    if cx.view.overlay.is_some() || ui.ctx().text_edit_focused() {
+    if cx.view.overlay.is_some()
+        || ui.ctx().text_edit_focused()
+        || screens::plugin::holds_keys(ui.ctx())
+    {
         return;
     }
     let Some(show) = cx.mirror.show() else {

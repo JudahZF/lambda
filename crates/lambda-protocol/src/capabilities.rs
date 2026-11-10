@@ -3,6 +3,8 @@
 use lambda_model::{BusProfile, DirectTap, FxId, FxKind, PacketTime, SampleRate};
 use minicbor::{Decode, Encode};
 
+use crate::editor::EditorMode;
+
 /// The kind of engine. CDDL `engine-kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(index_only)]
@@ -200,6 +202,10 @@ pub struct Capabilities {
     /// key is aligned.
     #[cbor(n(13), default, skip_if = "Vec::is_empty")]
     pub key_lags: Vec<KeyLag>,
+    /// Key 14: how the engine shows plug-in editors
+    /// ([`crate::PluginRequest::OpenEditor`]). Absent: it does not.
+    #[n(14)]
+    pub plugin_editors: Option<EditorMode>,
 }
 
 /// A side-chain key that arrives late at its instance. CDDL `key-lag`.

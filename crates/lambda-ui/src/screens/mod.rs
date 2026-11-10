@@ -4,11 +4,13 @@
 //! [`overlay`] draws the open popover; [`library`] the preset library
 //! popovers; [`notice`] the banners; [`names`] the name bar under every
 //! screen; [`softkeys`] the soft key bar over it and its editor;
-//! [`signals`] the generator and talkback controls, popovers and states.
+//! [`signals`] the generator and talkback controls, popovers and states;
+//! [`inserts`] the insert menu and the drag of an FX.
 
 pub mod connect;
 pub mod editor;
 pub mod fx;
+pub mod inserts;
 pub mod library;
 pub mod meters;
 pub mod mixer;

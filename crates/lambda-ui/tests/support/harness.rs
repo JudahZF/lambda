@@ -17,6 +17,9 @@ pub struct Harness {
     pub modifiers: egui::Modifiers,
     pub host: HostState,
     pub action: Option<HostAction>,
+    /// The images (not text) that the last frame painted: their texture
+    /// and rectangle.
+    pub images: Vec<(egui::TextureId, Rect)>,
 }
 
 /// One painted line of text and where it is.
@@ -36,6 +39,7 @@ impl Harness {
             modifiers: egui::Modifiers::NONE,
             host: HostState::default(),
             action: None,
+            images: Vec::new(),
         }
     }
 
@@ -89,8 +93,17 @@ impl Harness {
             }
         });
         let mut painted = Vec::new();
+        self.images.clear();
         for clipped in output.shapes {
             collect(&clipped.shape, &mut painted);
+            if let Shape::Mesh(mesh) = &clipped.shape
+                && mesh.texture_id != egui::TextureId::default()
+            {
+                let rect = (mesh.vertices.iter()).fold(Rect::NOTHING, |rect, vertex| {
+                    rect.union(Rect::from_min_max(vertex.pos, vertex.pos))
+                });
+                self.images.push((mesh.texture_id, rect));
+            }
         }
         painted
     }

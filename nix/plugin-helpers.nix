@@ -4,10 +4,13 @@
 #   $out/libexec/lambda/sp-plugin-worker, sp-plugin-scanner         native helpers
 #   $out/libexec/lambda/windows/sp-plugin-worker.exe, ...scanner.exe   Windows helpers (Wine)
 #   $out/libexec/lambda/wine-bridge/x86_64-{windows,unix}/sp_wine_bridge.*   the Wine bridge
+#   $out/libexec/lambda/sp-window-streamer                              Linux: the editor window stream
 #
 # The layout is the one Superposition's `cargo xtask windows-helpers` writes; lambda-host finds it
 # beside the binary (`plugins::helper_dir`). The bridge is built against the pinned Wine, which
-# must be the Wine that runs it. On macOS only the native helpers are built (no Wine).
+# must be the Wine that runs it. On macOS only the native helpers are built (no Wine, no
+# streamer: a macOS editor is the worker's own window). The streamer speaks X11 through x11rb's
+# pure-Rust connection, so it needs no library beyond what the worker already links.
 {
   lib,
   stdenv,
@@ -35,6 +38,11 @@ let
     "-p"
     "sp-plugin-scanner"
   ];
+  # The native build also has the window streamer on Linux.
+  native = helpers ++ lib.optionals linux [
+    "-p"
+    "sp-window-streamer"
+  ];
 in
 stdenv.mkDerivation {
   pname = "superposition-plugin-helpers";
@@ -57,7 +65,7 @@ stdenv.mkDerivation {
   buildPhase = ''
     runHook preBuild
     export CARGO_HOME=$PWD/.cargo-home
-    cargo build --offline --release ${lib.escapeShellArgs helpers}
+    cargo build --offline --release ${lib.escapeShellArgs native}
   ''
   + lib.optionalString linux ''
     export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=${mingw.stdenv.cc}/bin/x86_64-w64-mingw32-gcc
@@ -87,7 +95,8 @@ stdenv.mkDerivation {
     if linux then
       ''
         mkdir -p $dir/windows $dir/wine-bridge
-        install -m755 target/release/sp-plugin-worker target/release/sp-plugin-scanner $dir/
+        install -m755 target/release/sp-plugin-worker target/release/sp-plugin-scanner \
+          target/release/sp-window-streamer $dir/
         install -m755 target/x86_64-pc-windows-gnu/release/sp-plugin-worker.exe \
           target/x86_64-pc-windows-gnu/release/sp-plugin-scanner.exe $dir/windows/
         cp -r bridge/x86_64-windows bridge/x86_64-unix $dir/wine-bridge/

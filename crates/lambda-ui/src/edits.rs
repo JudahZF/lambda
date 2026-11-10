@@ -13,13 +13,13 @@ use std::num::NonZeroU8;
 use lambda_dsp::FxFamily;
 use lambda_model::{
     AES67_CHANNELS, Aes67Send, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel,
-    ChannelId, ChannelParam, ChannelTemplate, Dca, DcaId, Edit, FxId, FxInstance, FxKind,
+    ChannelId, ChannelParam, ChannelTemplate, Dca, DcaId, Edit, FxId, FxInstance, FxKind, GroupSet,
     InputPatch, InsertSlot, IoChannel, Layer, LayerId, LayerItem, MidiAction, MidiBinding,
     MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup, MuteGroup,
     MuteGroupId, OutputPatch, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, PluginRef,
-    PresetFx, PresetInput, PresetLabel, STANDARD_TEMPLATE, SceneId, SendParam, Show, Solo,
-    SoloMode, SourceSide, StreamId, StripPreset, StripRef, Tap, TemplateFx, TemplateId, U7,
-    ValueSpec, Width, channel_count, range,
+    PresetFx, PresetInput, PresetLabel, RecallScope, STANDARD_TEMPLATE, SceneId, ScopeRule,
+    SendParam, Show, Solo, SoloMode, SourceSide, StreamId, StripPreset, StripRef, StripSet, Tap,
+    TemplateFx, TemplateId, U7, ValueSpec, Width, channel_count, range,
 };
 
 use crate::screens::mixer::automatic_layers;
@@ -993,6 +993,7 @@ pub fn template_of(
                 kind: fx.kind,
                 params: fx.params.clone(),
                 bypass: fx.bypass,
+                disabled: fx.disabled,
             }))
         })
         .collect::<Result<Vec<_>, ModelError>>()?;
@@ -1115,11 +1116,7 @@ impl Changes {
         match (current, copy) {
             (None, None) => {}
             (Some(fx), Some(copy)) if fx.kind == copy.kind && copy.kind != FxKind::Plugin => {
-                for desc in copy.kind.params() {
-                    let value = ParamValue::Number(copy.params.value(desc));
-                    self.set(ParamRef::Fx(fx.id, desc.id), value);
-                }
-                self.set(ParamRef::FxBypass(fx.id), ParamValue::Switch(copy.bypass));
+                self.set_values(fx.id, copy);
             }
             (current, copy) => {
                 if let Some(fx) = current {
@@ -1135,6 +1132,19 @@ impl Changes {
             }
         }
         Ok(())
+    }
+
+    /// Sets the catalogue values, the plug-in values and the bypass of
+    /// `copy` on the FX `fx`.
+    fn set_values(&mut self, fx: FxId, copy: &PresetFx) {
+        for desc in copy.kind.params() {
+            let value = ParamValue::Number(copy.params.value(desc));
+            self.set(ParamRef::Fx(fx, desc.id), value);
+        }
+        for (id, value) in copy.plugin.iter().flat_map(|data| &data.values.0) {
+            self.set(ParamRef::Plugin(fx, *id), ParamValue::Number(*value));
+        }
+        self.set(ParamRef::FxBypass(fx), ParamValue::Switch(copy.bypass));
     }
 
     /// Sets the FX `fx` to the catalogue defaults of its kind, bypass off.
@@ -1195,6 +1205,110 @@ pub fn paste_insert(show: &Show, slot: InsertSlot, copy: &PresetFx) -> Result<Ch
     let mut changes = Changes::default();
     changes.put_insert(show, slot, current, Some(copy))?;
     Ok(changes)
+}
+
+/// The changes that put a new FX with the settings of `copy` in `slot`,
+/// in place of the FX there (Paste FX of the insert menu). The FX there
+/// goes with its settings. The copy takes the strip's width.
+///
+/// # Errors
+///
+/// [`ModelError::NoSuchSlot`] when the strip does not have the position,
+/// and [`ModelError::NotFound`] when the strip does not exist.
+pub fn replace_insert(
+    show: &Show,
+    slot: InsertSlot,
+    copy: &PresetFx,
+) -> Result<Changes, ModelError> {
+    let strip = show.strip(slot.strip)?;
+    let current = *strip
+        .inserts()
+        .get(usize::from(slot.index))
+        .ok_or(ModelError::NoSuchSlot(slot))?;
+    let mut edits: Vec<Edit> = current.map(Edit::RemoveFx).into_iter().collect();
+    edits.push(Edit::CreateFx {
+        fx: copy.instance(FxId::generate(), strip.width()),
+        slot,
+    });
+    Ok(Changes {
+        edits,
+        sets: Vec::new(),
+    })
+}
+
+/// True if the settings of `copy` fit `fx`: the same kind, and for a
+/// plug-in the same plug-in class on the same platform. The name does not
+/// count: a plug-in can change its name between versions.
+pub fn settings_fit(fx: &FxInstance, copy: &PresetFx) -> bool {
+    fx.kind == copy.kind
+        && match (&fx.plugin, &copy.plugin) {
+            (Some(own), Some(copied)) => {
+                own.plugin.class_id == copied.plugin.class_id
+                    && own.plugin.platform == copied.plugin.platform
+            }
+            (own, copied) => own.is_none() && copied.is_none(),
+        }
+}
+
+/// The changes that put the settings of `copy` on `fx` (Paste settings):
+/// the values, the bypass, a plug-in's values and, when the copy holds
+/// one, its stored state (`SetPluginState`). The structure stays: no FX
+/// is made or removed. `None` when the settings do not fit
+/// ([`settings_fit`]).
+pub fn paste_settings(fx: &FxInstance, copy: &PresetFx) -> Option<Changes> {
+    if !settings_fit(fx, copy) {
+        return None;
+    }
+    let mut changes = Changes::default();
+    if let (Some(own), Some(copied)) = (&fx.plugin, &copy.plugin)
+        && !copied.state.is_empty()
+        && copied.state != own.state
+    {
+        changes.edits.push(Edit::SetPluginState {
+            fx: fx.id,
+            state: copied.state.clone(),
+        });
+    }
+    changes.set_values(fx.id, copy);
+    Some(changes)
+}
+
+/// The edit that moves the FX in `from` to `to`: one `MoveFx`. To an empty
+/// position of the same strip, or of a strip of the same width, it moves.
+/// Onto an FX of the same strip, the two swap. `None` when no move fits: no
+/// FX in `from`, the same position, another width, or an FX of another
+/// strip.
+pub fn move_insert(show: &Show, from: InsertSlot, to: InsertSlot) -> Option<Vec<Edit>> {
+    let source = show.strip(from.strip).ok()?;
+    let target = show.strip(to.strip).ok()?;
+    let fx = (*source.inserts().get(usize::from(from.index))?)?;
+    let filled = target.inserts().get(usize::from(to.index))?.is_some();
+    let fits =
+        from != to && source.width() == target.width() && (!filled || from.strip == to.strip);
+    fits.then(|| vec![Edit::MoveFx { fx, slot: to }])
+}
+
+/// True if the recall safes keep `fx` safe through its own FX rule.
+pub fn fx_safe(safes: &RecallScope, fx: FxId) -> bool {
+    safes
+        .fx_rule(fx)
+        .is_some_and(|rule| rule.groups == GroupSet::INSERTS)
+}
+
+/// The recall safes with the FX rule of `fx` set: safe, or no rule (the
+/// strip rules decide for it again). The other rules stay as they are.
+pub fn with_fx_safe(safes: &RecallScope, fx: FxId, safe: bool) -> RecallScope {
+    let mut rules: Vec<ScopeRule> = (safes.0.iter())
+        .filter(|rule| rule.strips != StripSet::Fx(fx))
+        .cloned()
+        .collect();
+    if safe {
+        rules.push(ScopeRule {
+            strips: StripSet::Fx(fx),
+            groups: GroupSet::INSERTS,
+        });
+    }
+    RecallScope(rules)
 }
 
 /// The changes that paste a strip's processing onto `strip`, or recall a
@@ -1515,12 +1629,14 @@ mod tests {
                     kind: FxKind::HpLp,
                     params: ParamValues::default(),
                     bypass: false,
+                    disabled: false,
                 }),
                 None,
                 Some(TemplateFx {
                     kind: FxKind::Compressor,
                     params: ParamValues::default(),
                     bypass: false,
+                    disabled: false,
                 }),
             ],
         };
@@ -1729,6 +1845,7 @@ mod tests {
                     kind: FxKind::Eq4,
                     params: eq.params,
                     bypass: true,
+                    disabled: false,
                 })
             ],
             "the plug-in's position and the empty ones after it go"

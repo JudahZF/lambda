@@ -200,6 +200,7 @@ fn detail_meters_arrive_only_when_subscribed_and_agree_with_the_audio() {
             input,
             output: after,
             values,
+            ..
         },
     ] = frame.fx.as_slice()
     else {

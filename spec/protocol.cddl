@@ -118,7 +118,12 @@ capabilities = {
   ? 11 => aes67-support,                      ; absent: the engine does not run AES67
   ? 12 => meter-support,                      ; absent: strip meters only (the Qubit role)
   ? 13 => [* key-lag],                        ; keys used late; absent: none
+  ? 14 => editor-mode,                        ; how it shows plug-in editors; absent: it does not
 }
+
+; Screen: the editor is a window on the engine's screen. Stream: the engine
+; sends the editor's picture to clients and takes their input.
+editor-mode = &( screen: 0, stream: 1 )
 
 ; A side-chain key whose tap has more latency than the audio at its
 ; instance: the key is used late by `frames` (architecture section 5).
@@ -197,6 +202,52 @@ starter = &( empty: 0, main-only: 1, front-of-house: 2, monitors: 3 )
 plugin-request = [0]                          ; Catalog: answer Plugins
                / [1, fx-id]                   ; Params of a plug-in instance: answer PluginParams
                / [2, fx-id]                   ; State: saves it in the show, answer PluginState
+               / [3, fx-id]                   ; OpenEditor: open or bring to front; answer Done;
+                                              ; a streamed editor: this client holds it
+               / [4, fx-id]                   ; CloseEditor: for every client; answer Done
+               / [5, fx-id, bool]             ; Picture: the next picture of the window, true:
+                                              ; every pixel; answer picture when it changed,
+                                              ; at most 30 a second; one per client at a time
+               / [6]                          ; StopPicture: a waiting Picture answers Done
+               / [7, fx-id, editor-input]     ; Input: from the client that holds the window;
+                                              ; else failed not-in-control
+
+; Positions are pixels from the top-left corner of the editor window; over a
+; pop-up they reach the pop-up.
+editor-input = [0, i16, i16]                  ; Move: x, y
+             / [1, i16, i16, editor-button, bool]  ; Button: x, y, button, pressed
+             / [2, i16, i16, i16, i16]        ; Scroll: x, y, notches right, notches down
+             / [3, u32, bool]                 ; Key: X keysym, pressed
+             / [4, tstr]                      ; Text: typed; the engine types 256 bytes at most
+
+editor-button = &( left: 0, middle: 1, right: 2 )
+
+; The picture of a plug-in's window since the client's last picture. A window
+; that is new to the client or has a new size comes with rects that cover it;
+; a window that is not in the list is gone.
+picture = {
+  0 => fx-id,
+  1 => [* picture-window],                    ; the editor first, then its pop-ups, bottom to top
+  ? 2 => [* picture-rect],                    ; new pixels; absent: none
+  ? 3 => true,                                ; this client holds the window; absent: it does not
+}
+
+picture-window = {
+  0 => u32,                                   ; the engine's window ID
+  1 => i16,                                   ; left edge, pixels from the editor's left edge
+  2 => i16,                                   ; top edge, pixels from the editor's top edge
+  3 => u16,                                   ; width, pixels
+  4 => u16,                                   ; height, pixels
+}
+
+picture-rect = {
+  0 => u32,                                   ; the window
+  1 => u16,                                   ; left edge in the window, pixels
+  2 => u16,                                   ; top edge
+  3 => u16,                                   ; width
+  4 => u16,                                   ; height
+  5 => bstr .size (0..786432),                ; RGB rows, raw DEFLATE; MAX_PICTURE_BYTES
+}
 
 ; The engine that follows sends Status after each change. Claim: the Tunnel
 ; master switched the group to it; answer released, peer-not-ready or
@@ -287,6 +338,7 @@ response = [0]                                ; Done
          / [16, tstr]                         ; HostRefused: why; nothing changed
          / [17, preset-page]                  ; PresetList
          / [18, preset]                       ; Preset: one preset, its export
+         / [19, picture]                      ; Picture: a plug-in window's new pixels
 
 accepted = {
   0 => revision,
@@ -349,6 +401,9 @@ plugin-param = {
   3 => f32,                                   ; default, normalized 0..1
   4 => u32,                                   ; steps; 0: continuous
   5 => bool,                                  ; read only
+  6 => bool,                                  ; hidden from a generic page
+  7 => bool,                                  ; a list of named choices
+  8 => bool,                                  ; the plug-in's own bypass
 }
 
 ; not-in-control: the engine follows; it refuses requests that change the
@@ -392,7 +447,28 @@ fx-meters = {
   3 => [* fx-meter],                          ; the kind's meter values, in list order; a
                                               ; value with no block since the last frame
                                               ; is left out
+  ? 4 => plugin-live,                         ; a plug-in instance only
 }
+
+; A running plug-in. Texts: those that changed since the client's last
+; frame; all of them in the first frame after the subscription.
+plugin-live = {
+  0 => editor-state,
+  ? 1 => [* param-text],
+  ? 2 => true,                                ; the parameter list comes from the running
+                                              ; plug-in; absent: from the catalogue
+  ? 3 => plugin-param-id,                     ; the parameter changed last in the plug-in's
+                                              ; window; absent: none yet
+}
+
+editor-state = [0]                            ; None: no editor, or the engine cannot show it
+             / [1]                            ; Closed
+             / [2]                            ; Opening
+             / [3]                            ; Open
+             / [4, tstr]                      ; Failed: why; the window is closed
+
+; The plug-in's display text of a value, without the unit.
+param-text = [id: plugin-param-id, value: f32, text: tstr]
 
 spectrum-tap = [0, strip-ref, meter-tap]      ; a strip; stereo: the mean of its sides
              / [1]                            ; the cue bus, after the cue level
@@ -613,6 +689,7 @@ u8  = uint .size 1
 u16 = uint .size 2
 u32 = uint .size 4
 u64 = uint .size 8
+i16 = -32768..32767
 f32 = float16-32                              ; shortest exact form
 uuid = bstr .size 16                          ; UUIDv7
 
@@ -809,7 +886,13 @@ fx = {
   4 => bool,                                  ; bypass
   ? 5 => plugin-fx,                           ; present exactly when fx-kind is 12
   ? 6 => key-source,                          ; side-chain key; absent: the instance's own input
+  ? 7 => bool,                                ; disabled; absent: false (encoders leave out false)
 }
+
+; A disabled instance keeps its position and every setting, and stays in
+; scenes and presets. The plan treats its position as empty: no DSP, no
+; latency, no rack slot. It is structure: edit 68 sets it; scenes do not
+; hold it.
 
 ; A side-chain key: a strip at one of its taps. Only the kinds that take a
 ; key (FxKind::takes_key: 5, 6, 7, 17, 18) may hold one. A key from the
@@ -891,6 +974,7 @@ template-fx = {
   0 => fx-kind,
   1 => param-values,
   ? 2 => bool,                                ; bypass; absent: false (encoders leave out false)
+  ? 4 => bool,                                ; disabled; absent: false (key 3 is the plug-in of preset-fx)
 }
 
 ; AES67 streams run only with the AES67 clock. The engine has 128 AES67
@@ -983,13 +1067,14 @@ preset-body = [0, preset-fx]                  ; Fx: one FX, for any insert posit
 preset-kind = [0, fx-kind]                    ; Fx
             / [1]                             ; Strip
 
-; Keys 0 to 2 are those of template-fx. No ID and no width: a recall makes
-; a new FX at the width of the strip.
+; Keys 0 to 2 and 4 are those of template-fx. No ID and no width: a recall
+; makes a new FX at the width of the strip.
 preset-fx = {
   0 => fx-kind,
   1 => param-values,                          ; empty for a plug-in
   ? 2 => bool,                                ; bypass; absent: false
   ? 3 => plugin-fx,                           ; present exactly when fx-kind is 12
+  ? 4 => bool,                                ; disabled; absent: false
 }
 
 ; No sends: they name the buses of one show.
@@ -1065,10 +1150,16 @@ param-set = {
 ; to no strip: only a scope rule with strip-set All holds them.
 param-group  = &( input: 0, inserts: 1, fader-mute: 2, sends: 3, pan: 4, groups: 5 )
 group-set    = 0..63                          ; bit n is the group with code n
+; An FX rule ([2, fx-id]) decides for its instance before the strip rules:
+; groups 2 (inserts only) holds the instance's bypass, parameters and
+; plug-in values; groups 0 holds none of them. Other groups are invalid.
+; A scope names an instance in at most one rule; removing the instance
+; removes the rule.
 strip-set    = [0]                            ; All
              / [1, [* strip-ref]]             ; Only
+             / [2, fx-id]                     ; Fx: one FX instance
 scope-rule   = [strips: strip-set, groups: group-set]
-recall-scope = [* scope-rule]                 ; union of the rules
+recall-scope = [* scope-rule]                 ; union of the rules, after the FX rules
 setting      = [target: param-ref, value: param-value]
 
 scene = {
@@ -1136,7 +1227,7 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [8, tstr]                              ; RenameShow
      / [9, fx, insert-slot]                   ; CreateFx
      / [10, fx-id]                            ; RemoveFx
-     / [11, fx-id, insert-slot]               ; MoveFx
+     / [11, fx-id, insert-slot]               ; MoveFx: onto an FX, the two swap
      / [12, strip-ref, send]                  ; AddSend
      / [13, strip-ref, bus-id]                ; RemoveSend
      / [14, bus-id, bus-profile]              ; SetBusProfile
@@ -1186,6 +1277,11 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
                                               ; new plan
      / [62, ? io-channel]                     ; SetTalkbackInput: without it, none; new plan
      / [63, bool]                             ; SetTalkbackDim; no plan
+     / [68, fx-id, bool]                      ; SetFxDisabled: true disables; new plan
+     / [69, fx-id, [* scene-id]]              ; UpdateFxInScenes: copies the FX's current
+                                              ; values into the scenes; [] is every scene
+                                              ; that is not locked; a named locked scene
+                                              ; refuses the edit; no plan
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -1242,3 +1338,5 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [52, soft-key-id]                       ; SoftKeyAction: does not fit its target
             / [53, signal, bus-id]                    ; SignalBus: the destination does not exist
             / [54, signal, bus-id]                    ; DuplicateSignalBus
+            / [58, fx-id]                             ; FxRule: an FX twice in a scope, or a group
+                                                      ; other than inserts

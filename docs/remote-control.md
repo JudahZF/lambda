@@ -463,11 +463,68 @@ the static catalogue: the engine gives them.
   `FxInstance::plugin`.
 - `Request::Plugin(PluginRequest::Params(fx))` answers
   `Response::PluginParams` with the parameter list of that instance's
-  plug-in: VST3 parameter ID, name, unit, normalized default, steps and
-  read-only flag.
+  plug-in: VST3 parameter ID, name, unit, normalized default, steps, and
+  the read-only, hidden, list and bypass flags. While the plug-in runs, the
+  list comes from the running plug-in; else from the scan, which has no
+  hidden or list flag. Ask again when `PluginLive::params` turns true.
 - Change a value with `Request::Set` and `ParamRef::Plugin(fx, id)`. Values
   are normalized, 0 to 1. The show keeps every value that a client sets;
   scenes and MIDI bindings use them like other FX parameters.
+- A subscription to the detail meters of a running plug-in instance
+  (`Subscribe::fx`) also gives its live state, `FxMeters::plugin`
+  (`PluginLive`): the editor state, and the plug-in's own display text of
+  each value (`ParamText`: ID, the value that it shows, the text without
+  the unit). The first frame after the subscription holds every text; later
+  frames hold the texts that changed. The engine reads a text after the
+  value changes, so it lags the value by up to about 100 ms. With no text,
+  show the normalized value.
+- `Capabilities::plugin_editors` says how the engine shows plug-in
+  editors: `Screen` (macOS: the plug-in's own window on the engine's
+  screen) or `Stream` (Linux: the engine sends the window's picture to the
+  clients and takes their input). Absent: no editors (a Linux engine
+  without Xvfb or the window streamer). With either mode,
+  `Request::Plugin(PluginRequest::OpenEditor(fx))` opens the plug-in's own
+  window, or brings it to the front when it is open, and
+  `PluginRequest::CloseEditor(fx)` closes it for every client. Each answers
+  `Done` when the engine sent the request to the plug-in, else
+  `Failed(Unsupported)` (no capability, the plug-in has no editor, or it
+  does not run). The result is in `PluginLive::editor`: `None` (no editor,
+  or the engine cannot show it), `Closed`, `Opening`, `Open`, or `Failed`
+  with the reason. The window closes when the plug-in's worker ends (a new
+  worker, a changed rack).
+- A value that the operator changes in the plug-in's window comes as a
+  parameter set in a `Delta`, as from any client, and
+  `PluginLive::touched` names the parameter of the newest such change (a
+  client can give it a large control: "touch and slide"). When the window
+  closes and the show holds a state for the instance, the engine stores the
+  new state (`Edit::SetPluginState` in a `Delta`).
+- **Streamed editors** (`Stream`). A client asks for the picture of one
+  instance's window with `PluginRequest::Picture { fx, full }` and keeps
+  one such request in flight. The engine answers `Response::Picture` when
+  the window changed since the client's last picture, and holds the
+  request until then (also while the window is not open, and after it
+  closes); a new picture request answers the one that waits with `Done`,
+  and `PluginRequest::StopPicture` ends them (answer `Done`; the window
+  stays open). A `Picture` lists the editor window and its pop-ups (menus,
+  drop-downs), each with its place relative to the editor window, and the
+  new pixels: rectangles of RGB rows, compressed with raw DEFLATE
+  (RFC 1951). A window that is new to the client, or has a new size, comes
+  whole (start it black); a window that is not in the list is gone; `full`
+  asks for every pixel again (after a decode error). Bounds: at most one
+  picture every 33 ms (30 a second) for each client; at most 768 KiB of
+  pixel data in one picture, so it stays below the 1 MiB message limit (a
+  large change comes in parts: the next picture follows at once); a slow
+  client gets the latest pixels of each changed tile, never a queue of
+  pictures. Measured with ZamComp (800 × 107 pixels): the whole window is
+  about 40 KB, one turned knob 5.4 to 7.4 KB.
+- **Input.** `PluginRequest::Input(fx, EditorInput)` sends a pointer move,
+  a button, wheel notches, a key (by X keysym, modifiers as keys) or typed
+  text to the window. Positions are pixels from the editor window's
+  top-left corner; a position over a pop-up reaches the pop-up. Only the
+  client that holds the editor may send input: the client that opened it
+  last (`OpenEditor`; open it again to take it over). `Picture::control`
+  says whether this client holds it. Input from another client answers
+  `Failed(NotInControl)`; a client that goes holds nothing.
 - `Request::Plugin(PluginRequest::State(fx))` saves the plug-in's current
   state blob into the show (as a committed `Edit::SetPluginState` delta when
   it changed) and answers `Response::PluginState`. `Edit::SetPluginState`
@@ -544,6 +601,18 @@ engine sends each result to every client as deltas.
 - A locked scene (`Scene::locked`) refuses `Update`, `Scope` and
   `RemoveScene` with `Invalid(SceneLocked)`. Change its name, number,
   ramp, notes (`Scene::notes`) and lock with `Edit::PutScene`.
+- A scope rule can name one FX instance: `StripSet::Fx(fx)` with the
+  Inserts group (`GroupSet::INSERTS`) puts the instance's bypass,
+  parameters and plug-in values in the scope; with no group it takes them
+  out, whatever the strip rules say. In the recall safes (`Safes`), the
+  first makes the instance safe from every recall. A scope names an
+  instance in at most one rule, with no other group; else
+  `Invalid(FxRule)`. Removing the instance removes its rules.
+- `Edit::UpdateFxInScenes { fx, scenes }` (index 69), in a transaction,
+  copies the instance's current values into the listed scenes, or into
+  every scene that is not locked when the list is empty. A named locked
+  scene refuses the edit with `Invalid(SceneLocked)`. Scopes do not
+  change.
 
 ### Engines that are not in control
 
@@ -619,6 +688,16 @@ subscription without it, or the client's disconnect, ends it, so a client
 that goes away cannot leave key listen on. It changes no other output. An
 engine without a cue output, or an instance that the engine does not run,
 plays nothing for it.
+
+### Disabled FX
+
+`Edit::SetFxDisabled { fx, disabled }` (index 68), in a transaction,
+disables or enables an FX instance (`FxInstance::disabled`, key 7). A
+disabled instance keeps its position and settings and stays in scenes,
+but the engine does not run it: no cost, no latency, no rack slot. The
+edit needs a new plan, so enabling can be `Rejected` (a DSP budget reason
+names the instance). Scenes do not hold the state. Show an insert as
+disabled from this flag, before placeholder and bypass.
 
 ### Signal generator and talkback
 

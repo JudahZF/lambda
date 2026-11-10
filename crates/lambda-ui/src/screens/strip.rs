@@ -28,21 +28,21 @@
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     Bus, BusId, BusParam, BusSend, Channel, ChannelParam, Colour, DcaId, Edit, FxId, FxInstance,
-    FxKind, GroupRef, InsertSlot, LayerItem, ParamRef, ParamSet, ParamValue, SendParam, Show, Solo,
+    GroupRef, InsertSlot, LayerItem, ParamRef, ParamSet, ParamValue, SendParam, Show, Solo,
     SourceSide, StripRef, Tap, Width, channel_count, range,
 };
 use lambda_protocol::Request;
 
 use crate::app::{Armed, Command, Cx, Overlay, Screen, SendDraft, Target, View, act};
 use crate::edits::{
-    Gang, MIDI_FLOOR_DB, can_send, ganged_level, ganged_mute, ganged_solo, set_send_levels,
+    Gang, MIDI_FLOOR_DB, can_send, fx_safe, ganged_level, ganged_mute, ganged_solo, set_send_levels,
 };
 use crate::meters::{MeterId, Peak, fraction};
 use crate::mirror::Mirror;
 use crate::scale::{Scale, fader_label};
 use crate::screens::mixer::click_select;
 use crate::screens::patch::io_label;
-use crate::screens::{fx, meters};
+use crate::screens::{fx, inserts, meters, plugin};
 use crate::theme::widgets::{
     ChipTone, Typed, card, chip_at, chip_width, dashed_rect, dot, drag_position, focus_outline,
     galley, horizontal_meter, inline_slider, keep_drag, paint_state, paint_text, parse_value,
@@ -233,8 +233,11 @@ pub enum SlotState {
     Empty,
     /// The FX runs.
     Ready,
-    /// The FX is bypassed.
+    /// The FX is bypassed: it stays in the chain and keeps its latency.
     Bypassed,
+    /// The FX is disabled: it keeps its settings, but has no DSP, no
+    /// latency and no rack slot.
+    Disabled,
     /// The engine does not run the FX kind: a placeholder.
     NotRunning,
     /// The latest rejection names the position.
@@ -245,7 +248,8 @@ pub enum SlotState {
 
 impl SlotState {
     /// The state of position `index` of `strip`, which holds `position`,
-    /// and its FX.
+    /// and its FX. A rejection comes first, then disabled, then a
+    /// placeholder, then bypass.
     pub fn of<'a>(
         cx: &Cx<'_>,
         show: &'a Show,
@@ -270,6 +274,8 @@ impl SlotState {
         };
         let state = if rejected {
             Self::Rejected
+        } else if instance.disabled {
+            Self::Disabled
         } else if !cx.mirror.runs_fx(instance.kind) {
             Self::NotRunning
         } else if instance.bypass {
@@ -286,6 +292,7 @@ impl SlotState {
             Self::Empty => (Token::Faint, "Empty"),
             Self::Ready => (Token::Success, "Ready"),
             Self::Bypassed => (Token::Faint, "Bypassed"),
+            Self::Disabled => (Token::Faint, "Disabled"),
             Self::NotRunning => (Token::Faint, "Not running"),
             Self::Rejected => (Token::Fault, "Rejected"),
             Self::Missing => (Token::Fault, "Missing"),
@@ -298,7 +305,7 @@ impl SlotState {
             Self::Ready => Token::Text,
             Self::Bypassed => Token::Dim,
             Self::Missing | Self::Rejected => Token::Fault,
-            Self::Empty | Self::NotRunning => Token::Faint,
+            Self::Empty | Self::Disabled | Self::NotRunning => Token::Faint,
         }
     }
 }
@@ -1356,7 +1363,9 @@ fn input_meter(ui: &mut Ui, cx: &Cx<'_>, input: &[Peak]) {
 }
 
 /// The eight insert slots. Click a filled slot to open it on the strip
-/// page; click an empty one to pick an FX.
+/// page; click an empty one to pick an FX. A secondary click or a long
+/// press opens the insert menu; a filled slot drags onto another slot
+/// ([`inserts::gestures`]).
 fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
     let first_empty = view.inserts.iter().position(Option::is_none);
     let width = ui.available_width();
@@ -1370,23 +1379,28 @@ fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
             };
             let target = Target::Insert(slot);
             let interactive = state != SlotState::Empty || cx.online || target.armed(cx, show);
-            let sense = if interactive {
-                Sense::click()
-            } else {
-                Sense::hover()
+            let sense = match (interactive, instance.is_some() && cx.online) {
+                (true, true) => Sense::click_and_drag(),
+                (true, false) => Sense::click(),
+                (false, _) => Sense::hover(),
             };
             let (rect, response) = ui.allocate_exact_size(Vec2::new(width, SLOT), sense);
             let add = first_empty == Some(usize::from(index));
             paint_slot(ui, cx, rect, &response, index, state, instance, add);
-            if verb_target(ui, cx, show, target, &response, radius::CONTROL) {
+            if verb_target(ui, cx, show, target, &response, radius::CONTROL)
+                || inserts::gestures(ui, cx, show, &response, (slot, radius::CONTROL))
+            {
                 continue;
             }
             let response = match (state, instance) {
-                (SlotState::NotRunning, Some(fx)) => {
-                    response.on_hover_text(placeholder_text(fx.kind))
-                }
+                (SlotState::NotRunning, Some(fx)) => response.on_hover_text(placeholder_text(fx)),
                 _ => response,
             };
+            if response.double_clicked()
+                && let Some(fx) = instance
+            {
+                plugin::open_editor(cx, fx);
+            }
             if !response.clicked() {
                 continue;
             }
@@ -1417,27 +1431,7 @@ fn paint_slot(
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let painter = ui.painter();
-    let hovered = response.hovered();
-    if state == SlotState::Empty {
-        if hovered && cx.online {
-            painter.rect_filled(rect, radius::CONTROL, Token::HoverFill.color());
-        }
-        dashed_rect(ui, rect, Token::Hairline, radius::CONTROL);
-    } else {
-        let fill = if hovered {
-            Token::HoverFill
-        } else {
-            Token::Base
-        };
-        painter.rect_filled(rect, radius::CONTROL, fill.color());
-        painter.rect_stroke(
-            rect,
-            radius::CONTROL,
-            Token::Hairline.hairline(),
-            egui::StrokeKind::Inside,
-        );
-    }
+    slot_background(ui, rect, state, response.hovered(), cx.online);
     let number = paint_text(
         ui,
         Pos2::new(rect.left() + space::S6, rect.center().y),
@@ -1467,6 +1461,11 @@ fn paint_slot(
         dot(ui, Pos2::new(right - 3.0, rect.center().y), token);
         right -= 3.0 * 2.0 + space::S4;
     }
+    if let (Some(fx), Some(show)) = (instance, cx.mirror.show())
+        && fx_safe(&show.safes, fx.id)
+    {
+        right = safe_mark(ui, Pos2::new(right, rect.center().y), "S").left() - space::S4;
+    }
     // A wide slot draws the curve of an EQ or dynamics FX before its
     // reading; the name takes the rest.
     if let (Some(fx), Some(show)) = (instance, cx.mirror.show())
@@ -1488,7 +1487,7 @@ fn paint_slot(
     }
     let name = match (state, instance) {
         (SlotState::Missing, _) => "Missing".to_owned(),
-        (_, Some(fx)) => fx.kind.name().to_owned(),
+        (_, Some(fx)) => fx.name().to_owned(),
         (SlotState::Empty | SlotState::Rejected, None) if add && rect.width() < NARROW => {
             "+ FX".to_owned()
         }
@@ -1512,11 +1511,53 @@ fn paint_slot(
     focus_outline(ui, response, rect);
 }
 
+/// The background of an insert slot: a dashed outline for an empty
+/// position and for a disabled FX (faint), else a filled slot.
+fn slot_background(ui: &Ui, rect: Rect, state: SlotState, hovered: bool, online: bool) {
+    let painter = ui.painter();
+    if matches!(state, SlotState::Empty | SlotState::Disabled) {
+        if hovered && online {
+            painter.rect_filled(rect, radius::CONTROL, Token::HoverFill.color());
+        }
+        let outline = if state == SlotState::Disabled {
+            Token::Faint
+        } else {
+            Token::Hairline
+        };
+        dashed_rect(ui, rect, outline, radius::CONTROL);
+        return;
+    }
+    let fill = if hovered {
+        Token::HoverFill
+    } else {
+        Token::Base
+    };
+    painter.rect_filled(rect, radius::CONTROL, fill.color());
+    painter.rect_stroke(
+        rect,
+        radius::CONTROL,
+        Token::Hairline.hairline(),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// The mark of an FX that the recall safes keep safe: `text` (`S` or
+/// `Safe`) in a warn chip, its right end at `right_center`. Its hover says
+/// what it means. Returns its rectangle.
+pub fn safe_mark(ui: &Ui, right_center: Pos2, text: &str) -> Rect {
+    let size = Vec2::new(chip_width(ui, text), CHIP - space::S2);
+    let rect = Align2::RIGHT_CENTER.anchor_size(right_center, size);
+    let id = Id::new(("safe-mark", rect.min.x.to_bits(), rect.min.y.to_bits()));
+    chip_at(ui, rect, id, text, ChipTone::Warn, false)
+        .on_hover_text("Recall safe: no scene recall changes this FX");
+    rect
+}
+
 /// Why a placeholder does nothing, for operators.
-pub fn placeholder_text(kind: FxKind) -> String {
+pub fn placeholder_text(fx: &FxInstance) -> String {
     format!(
         "This engine does not run {}. Audio passes through; the settings are kept.",
-        kind.name()
+        fx.name()
     )
 }
 

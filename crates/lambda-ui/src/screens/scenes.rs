@@ -1,13 +1,14 @@
 //! Scenes: Go, Previous, Next and Undo recall; the scene list with the
 //! last and the next scene; store, update and recall; notes, the lock and
 //! the ramp time; and the recall scope editor for a scene's scope and the
-//! show's recall safes.
+//! show's recall safes, with their FX rules (shown and removed here, added
+//! from an insert).
 //!
 //! The engine runs every scene request and sends the result back as a
 //! delta, so the screen always shows the engine's state.
 
 use egui::{Rect, Sense, StrokeKind, Ui, Vec2};
-use lambda_model::{Edit, ParamGroup, Ramp, RecallScope, Scene, SceneId, Show, StripRef};
+use lambda_model::{Edit, FxId, ParamGroup, Ramp, RecallScope, Scene, SceneId, Show, StripRef};
 use lambda_protocol::{Request, SceneRequest};
 
 use crate::app::{Armed, Command, Cx};
@@ -547,7 +548,11 @@ fn scope_editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: Option<&Scene>
         }
     };
     ui.add_space(space::S8);
-    let changed = grid_rows(ui, show, &ScopeGrid::new(scope), lit, !locked).filter(|_| cx.online);
+    let grid = ScopeGrid::new(scope);
+    let changed = grid_rows(ui, show, &grid, lit, !locked);
+    let changed = fx_rules(ui, show, &grid, cx.view.scenes.scope, !locked)
+        .or(changed)
+        .filter(|_| cx.online);
     if let Some(next) = changed {
         let scope = next.scope();
         let scene_request = match (cx.view.scenes.scope, scene) {
@@ -559,6 +564,69 @@ fn scope_editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: Option<&Scene>
         };
         request(cx, scene_request);
     }
+}
+
+/// An FX instance as the operator finds it: its strip, its insert number
+/// and its name (a plug-in's own name).
+fn fx_label(show: &Show, fx: FxId) -> String {
+    let Ok(instance) = show.fx(fx) else {
+        return "Missing FX".to_owned();
+    };
+    let name = instance
+        .plugin
+        .as_ref()
+        .map_or(instance.kind.name(), |data| data.plugin.name.as_str());
+    let place = show.fx_owner(fx).and_then(|strip| {
+        let view = show.strip(strip).ok()?;
+        let index = view.inserts().iter().position(|slot| *slot == Some(fx))?;
+        Some(format!("{} · Insert {}", view.name(), index + 1))
+    });
+    place.map_or_else(|| name.to_owned(), |place| format!("{place} · {name}"))
+}
+
+/// The FX rules of the scope, one row each: the FX, what the rule does,
+/// and Remove rule. Returns the grid without the rule after a click. The
+/// insert menu adds rules. A list that is not `enabled` does not react.
+fn fx_rules(
+    ui: &mut Ui,
+    show: &Show,
+    grid: &ScopeGrid,
+    of: ScopeOf,
+    enabled: bool,
+) -> Option<ScopeGrid> {
+    if grid.fx_rules().is_empty() {
+        return None;
+    }
+    let mut changed = None;
+    ui.add_space(space::S8);
+    cell(ui, "FX", NAME, Role::Label, Token::Dim);
+    for &(fx, holds) in grid.fx_rules() {
+        let effect = match (of, holds) {
+            (ScopeOf::Safes, true) => "Safe",
+            (ScopeOf::Safes, false) => "Not safe",
+            (ScopeOf::Scene, true) => "Recalled",
+            (ScopeOf::Scene, false) => "Not recalled",
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            cell(ui, &fx_label(show, fx), 2.0 * NAME, Role::Body, Token::Text);
+            cell(ui, effect, 2.0 * GROUP, Role::Body, Token::Dim);
+            let hint = if enabled {
+                "The strip's rules decide for this FX again."
+            } else {
+                LOCKED
+            };
+            if action(ui, "Remove rule", enabled, false)
+                .on_hover_text(hint)
+                .clicked()
+            {
+                let mut next = grid.clone();
+                next.remove_fx(fx);
+                changed = Some(next);
+            }
+        });
+    }
+    changed
 }
 
 /// The grid of the scope editor. Returns the grid after a click. A grid

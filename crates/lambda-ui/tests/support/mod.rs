@@ -75,11 +75,13 @@ pub fn demo_show() -> Show {
                 kind: FxKind::HpLp,
                 params: ParamValues::default(),
                 bypass: false,
+                disabled: false,
             }),
             Some(TemplateFx {
                 kind: FxKind::Compressor,
                 params: ParamValues::default(),
                 bypass: false,
+                disabled: false,
             }),
         ],
     }];

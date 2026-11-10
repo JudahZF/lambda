@@ -129,8 +129,10 @@ pub enum Edit {
     /// MIDI map.
     #[n(10)]
     RemoveFx(#[n(0)] FxId),
-    /// Moves an FX instance to an empty insert position, on the same strip
-    /// or another strip of the same width. It keeps its state.
+    /// Moves an FX instance to an insert position, on the same strip or
+    /// another strip of the same width. It keeps its state. If the position
+    /// holds an FX, the two swap: that FX takes the position that the moved
+    /// one leaves.
     #[n(11)]
     MoveFx {
         /// The instance.
@@ -435,6 +437,31 @@ pub enum Edit {
     /// plan.
     #[n(63)]
     SetTalkbackDim(#[n(0)] bool),
+    /// Disables an FX instance, or enables it. A disabled instance keeps
+    /// its position and every setting; the plan treats its position as
+    /// empty. A new plan: enabling can be refused by admission.
+    #[n(68)]
+    SetFxDisabled {
+        /// The FX instance.
+        #[n(0)]
+        fx: FxId,
+        /// True to disable, false to enable.
+        #[n(1)]
+        disabled: bool,
+    },
+    /// Copies the current values of an FX instance (bypass, parameters,
+    /// plug-in values) into scenes. An empty list means every scene that
+    /// is not locked; a named scene that is locked refuses the edit
+    /// ([`ModelError::SceneLocked`]). Scopes do not change. No new plan.
+    #[n(69)]
+    UpdateFxInScenes {
+        /// The FX instance.
+        #[n(0)]
+        fx: FxId,
+        /// The scenes, or none for every scene that is not locked.
+        #[n(1)]
+        scenes: Vec<SceneId>,
+    },
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -624,7 +651,24 @@ impl Show {
             }
             Edit::MoveFx { fx, slot } => {
                 self.fx_index(*fx)?;
+                let from = self.fx_owner(*fx).and_then(|strip| {
+                    let inserts = self.strip(strip).ok()?.inserts();
+                    let index = inserts.iter().position(|held| *held == Some(*fx))?;
+                    Some(InsertSlot {
+                        strip,
+                        index: u8::try_from(index).ok()?,
+                    })
+                });
+                let other = *self
+                    .strip(slot.strip)?
+                    .inserts()
+                    .get(usize::from(slot.index))
+                    .ok_or(ModelError::NoSuchSlot(*slot))?;
                 self.clear_fx_slot(*fx);
+                if let (Some(other), Some(from)) = (other.filter(|other| other != fx), from) {
+                    self.clear_fx_slot(other);
+                    self.fill_slot(from, other)?;
+                }
                 self.fill_slot(*slot, *fx)
             }
             Edit::AddSend { from, send } => {
@@ -879,6 +923,12 @@ impl Show {
                 self.talkback.dim_cue = *on;
                 Ok(())
             }
+            Edit::SetFxDisabled { fx, disabled } => {
+                let index = self.fx_index(*fx)?;
+                self.fx[index].disabled = *disabled;
+                Ok(())
+            }
+            Edit::UpdateFxInScenes { fx, scenes } => self.update_fx_in_scenes(*fx, scenes),
         }
     }
 
@@ -1060,9 +1110,9 @@ impl Show {
             .ok_or(ModelError::NotFound(ObjectRef::Layer(id)))
     }
 
-    /// Removes every reference to `gone` from scenes, safes, the scene
-    /// pointers, the MIDI map, the group members, the side-chain keys, the
-    /// layers and the soft keys. A layer keeps the column of a removed strip
+    /// Removes every reference to `gone` from scenes, scopes and safes (an
+    /// FX rule goes with its instance), the scene pointers, the MIDI map,
+    /// the group members, the side-chain keys, the layers and the soft keys. A layer keeps the column of a removed strip
     /// or group, empty; an instance keyed from a removed strip keys from
     /// itself; a soft key that names a removed object goes.
     fn purge_all(&mut self, gone: &[Gone]) {
@@ -1071,7 +1121,11 @@ impl Show {
             gone.iter()
                 .any(|g| matches!(g, Gone::Strip(s) if s == strip))
         };
+        let fx_gone = |fx: FxId| gone.iter().any(|g| matches!(g, Gone::Fx(id) if *id == fx));
         let prune_scope = |scope: &mut RecallScope| {
+            scope
+                .0
+                .retain(|rule| !matches!(rule.strips, StripSet::Fx(fx) if fx_gone(fx)));
             for rule in &mut scope.0 {
                 if let StripSet::Only(strips) = &mut rule.strips {
                     strips.retain(|strip| !strip_gone(strip));

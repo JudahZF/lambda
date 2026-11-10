@@ -190,6 +190,7 @@ mod tests {
             params: ParamValues::defaults(kind),
             bypass: false,
             plugin: None,
+            disabled: false,
         })
     }
 

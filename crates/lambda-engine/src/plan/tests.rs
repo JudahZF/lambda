@@ -1020,3 +1020,95 @@ fn racks_are_contiguous_plugin_runs_with_one_block_plus_reserve() {
     assert!(layout.racks.is_empty());
     assert_eq!(layout.latency(), 0);
 }
+
+/// Spec: the compiler treats the position of a disabled FX as empty. The
+/// layout has the cost and latency of the same show without the instance,
+/// the plan renders the same bits, and the instance has no parameter slot.
+/// Enabled, the instance has its latency again.
+#[test]
+fn a_disabled_fx_is_an_empty_position() {
+    let build = |limiter: Option<bool>| {
+        let mut show = new_show();
+        let channel = add_channel(&mut show, Width::Mono, 0);
+        let bus = add_bus(&mut show, Width::Mono, Some(0));
+        add_send(&mut show, channel, bus, Tap::PostFader, 0.0, 0.0);
+        let limiter = limiter.map(|disabled| {
+            let id = add_fx(&mut show, channel, FxKind::Limiter, &[]);
+            show.fx.last_mut().expect("the limiter").disabled = disabled;
+            id
+        });
+        add_fx(&mut show, channel, FxKind::Eq4, &[]);
+        show.validate().expect("valid");
+        (show, limiter)
+    };
+    let (disabled, limiter) = build(Some(true));
+    let (without, _) = build(None);
+    let (enabled, _) = build(Some(false));
+    let config = plan_config(1, 1);
+    let layout = |show: &Show| Layout::new(show, config, crate::FxKinds::ALL);
+    assert_eq!(layout(&disabled).costs(), layout(&without).costs());
+    assert_eq!(layout(&disabled).latency(), 0);
+    assert_eq!(
+        layout(&enabled).latency(),
+        FxKind::Limiter.latency(SampleRate::Hz48000)
+    );
+
+    let limiter = limiter.expect("the limiter");
+    let plan = compile(1, &disabled, config, 1, None);
+    assert_eq!(
+        plan.param_slot(&lambda_model::ParamRef::FxBypass(limiter)),
+        None
+    );
+    let mut input = Planar::new(1, usize::from(FRAMES));
+    for (i, sample) in input.iter_mut().flatten().enumerate() {
+        *sample = f32::from(u8::try_from(i % 17).unwrap()) / 20.0 - 0.4;
+    }
+    let mut rigs = [disabled, without].map(|show| Rig::new(compile(1, &show, config, 1, None), 1));
+    let renders = rigs
+        .each_mut()
+        .map(|rig| (0..4).map(|_| rig.block(&input)).collect::<Vec<_>>());
+    assert_eq!(bits(&renders[0]), bits(&renders[1]));
+}
+
+/// Spec (architecture 5.1): a disabled instance is not in a rack, and its
+/// position does not split a run, whatever its kind: the plug-ins on both
+/// sides make one rack, without the disabled plug-in's reserve.
+#[test]
+fn a_disabled_insert_between_two_plugins_does_not_split_their_rack() {
+    use lambda_model::{PluginPlatform, PluginRef};
+
+    for middle in [FxKind::Plugin, FxKind::Eq4] {
+        let mut show = new_show();
+        add_channel(&mut show, Width::Mono, 0);
+        let mut ids = Vec::new();
+        for (index, kind) in [FxKind::Plugin, middle, FxKind::Plugin]
+            .into_iter()
+            .enumerate()
+        {
+            let mut fx = if kind == FxKind::Plugin {
+                let reference = PluginRef {
+                    class_id: "C1".into(),
+                    name: "P".into(),
+                    platform: PluginPlatform::Native,
+                    ..PluginRef::default()
+                };
+                FxInstance::plugin(FxId::generate(), Width::Mono, reference)
+            } else {
+                FxInstance::new(FxId::generate(), kind, Width::Mono)
+            };
+            if let Some(plugin) = fx.plugin.as_mut() {
+                plugin.reserve = 1 << index;
+            }
+            fx.disabled = index == 1;
+            show.channels[0].inserts[index] = Some(fx.id);
+            ids.push(fx.id);
+            show.fx.push(fx);
+        }
+        show.validate().expect("valid");
+        let layout = Layout::new(&show, plan_config(1, 1), crate::FxKinds::ALL);
+        let racks: Vec<_> = (layout.racks.iter())
+            .map(|rack| (rack.ids.clone(), rack.reserve))
+            .collect();
+        assert_eq!(racks, [(vec![ids[0], ids[2]], 1 + 4)], "{middle:?}");
+    }
+}
