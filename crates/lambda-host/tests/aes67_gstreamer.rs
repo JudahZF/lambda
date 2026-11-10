@@ -685,7 +685,7 @@ fn passthrough(grandmaster: Grandmaster) -> Run {
     let host = Host::start(HostConfig {
         data: DataDir::At(data),
         calibration: Calibration::Never,
-        plugins: None,
+        ..HostConfig::default()
     })
     .unwrap();
     let mut watch = Watch::new(&host);

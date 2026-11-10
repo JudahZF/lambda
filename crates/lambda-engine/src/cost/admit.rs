@@ -275,7 +275,7 @@ fn check_racks(
             objects: all.clone(),
         });
     }
-    if rules.cores.is_empty() {
+    if !rules.worker_cores {
         reasons.push(Reason {
             limit: Limit::PluginCores,
             needed: 1,

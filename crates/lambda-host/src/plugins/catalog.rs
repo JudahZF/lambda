@@ -30,21 +30,26 @@ impl Entry {
     /// The bundle path as the worker sees it: through Wine's `Z:` drive for
     /// a Windows worker.
     pub(super) fn bundle_argument(&self) -> String {
-        match self.plugin.platform {
-            PluginPlatform::Native => self.bundle.display().to_string(),
-            PluginPlatform::Windows => sp_wine::WineEnvironment::windows_path(&self.bundle),
+        #[cfg(target_os = "linux")]
+        if self.plugin.platform == PluginPlatform::Windows {
+            return sp_wine::WineEnvironment::windows_path(&self.bundle);
         }
+        self.bundle.display().to_string()
     }
 }
 
 /// The insert-capable classes of every supported scan: a main audio input
-/// and output of one or two channels.
+/// and output of one or two channels. Windows classes only on Linux, which
+/// runs them under Wine.
 pub(super) fn entries(catalog: &PluginCatalog) -> Vec<Entry> {
     let mut entries = Vec::new();
     for scan in catalog.entries().filter(|scan| scan.is_supported()) {
         let platform = match scan.platform {
             sp_supervisor::PluginPlatform::Native => PluginPlatform::Native,
-            sp_supervisor::PluginPlatform::Windows => PluginPlatform::Windows,
+            sp_supervisor::PluginPlatform::Windows if cfg!(target_os = "linux") => {
+                PluginPlatform::Windows
+            }
+            sp_supervisor::PluginPlatform::Windows => continue,
         };
         for class in &scan.metadata.classes {
             let inputs = (class.buses.inputs.iter())

@@ -315,7 +315,7 @@ fn a_width_change_ends_the_rack_and_opens_one_at_the_new_width() {
         }],
         mixed: Vec::new(),
         max_workers: 16,
-        cores: vec![2],
+        worker_cores: true,
     };
     let racks = RackConfig {
         host: Box::new(fake.clone()),

@@ -1,6 +1,6 @@
-//! Plug-in hosting (Linux): VST3 plug-ins in Superposition's worker
-//! processes, native and Windows under Wine (product plan section 04;
-//! architecture section 5.1).
+//! Plug-in hosting (Linux and macOS): VST3 plug-ins in Superposition's
+//! worker processes, native, and on Linux also Windows under Wine (product
+//! plan section 04; architecture sections 5.1 and 8.9).
 //!
 //! [`PluginHost`] owns the supervisor thread ([`supervisor`]) and gives
 //! each engine session a [`Plugins`] handle, the engine's
@@ -8,14 +8,16 @@
 //! crate.
 //!
 //! - **Scanning**: at start, the supervisor scans the native VST3 folders
-//!   (`VST3_PATH`, `~/.vst3`, `/usr/lib/vst3`, `/usr/local/lib/vst3`) and the
-//!   Wine prefix's VST3 folder, each bundle in an isolated scanner process,
-//!   with the persistent quarantine. Windows scans get a private Xvfb
-//!   display. Install plug-ins on the appliance from the console or over
-//!   SSH, then ask for a new scan ([`Plugins::rescan`]). The scan runs on
-//!   the supervisor thread: running workers keep playing, and a rack that
-//!   needs a new worker, a value or a state waits until the scan ends.
-//! - **Workers**: one process per segment, pinned to the plug-in cores.
+//!   ([`SupervisorConfig::folders`]; by default the system's standard
+//!   folders) and, on Linux, the Wine prefix's VST3 folder, each bundle in
+//!   an isolated scanner process, with the persistent quarantine. Windows
+//!   scans get a private Xvfb display. Install plug-ins from the console or
+//!   over SSH, then ask for a new scan ([`Plugins::rescan`]). The scan runs
+//!   on the supervisor thread: running workers keep playing, and a rack
+//!   that needs a new worker, a value or a state waits until the scan ends.
+//! - **Workers**: one process per segment. On Linux they are pinned to the
+//!   plug-in cores; on macOS the system places them, and each worker gives
+//!   its audio thread a real-time time constraint.
 //! - **Replacement**: on the lane's second bank, after a miss or a fault.
 //! - **Values and states**: `set_value`, `set_state` and `save_state` reach
 //!   the worker through its control pipes, on the supervisor thread.
@@ -25,7 +27,6 @@ mod lane;
 mod state;
 mod supervisor;
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -251,6 +252,7 @@ impl RackLane for NoLane {
 
 /// The CPU set of `cores`, or `None` if it has none that this system can
 /// name.
+#[cfg(target_os = "linux")]
 fn cpu_set(cores: &[usize]) -> Option<rustix::thread::CpuSet> {
     let mut set = rustix::thread::CpuSet::new();
     let mut any = false;
@@ -267,6 +269,7 @@ fn cpu_set(cores: &[usize]) -> Option<rustix::thread::CpuSet> {
 /// Keeps the calling thread off the plug-in cores: a DSP thread runs on
 /// every core that it may use except those. Does nothing if that leaves no
 /// core.
+#[cfg(target_os = "linux")]
 pub fn avoid_cores(cores: &[usize]) {
     if cores.is_empty() {
         return;
@@ -279,19 +282,5 @@ pub fn avoid_cores(cores: &[usize]) {
         .collect();
     if let Some(set) = cpu_set(&allowed) {
         let _ = rustix::thread::sched_setaffinity(None, &set);
-    }
-}
-
-/// The plug-in configuration of a host: where the helpers are, and the
-/// plug-in directory of the data directory.
-pub fn config(
-    helpers: PathBuf,
-    paths: &crate::Paths,
-    settings: &PluginSettings,
-) -> SupervisorConfig {
-    SupervisorConfig {
-        helpers,
-        dir: paths.plugins().to_owned(),
-        cores: settings.cores.clone(),
     }
 }

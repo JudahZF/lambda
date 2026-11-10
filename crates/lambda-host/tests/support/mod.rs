@@ -145,7 +145,7 @@ impl DataRoot {
         HostConfig {
             data: DataDir::At(self.0.clone()),
             calibration,
-            plugins: None,
+            ..HostConfig::default()
         }
     }
 }

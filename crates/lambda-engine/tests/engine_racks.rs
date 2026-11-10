@@ -125,7 +125,7 @@ fn rules(block: u16) -> RackRules {
             floor: Duration::ZERO,
         }],
         max_workers: 16,
-        cores: vec![2],
+        worker_cores: true,
     }
 }
 
@@ -440,7 +440,7 @@ fn refused_rack_shows_give_the_reason_and_the_plugins() {
     assert_eq!((reasons[0].needed, reasons[0].available), (2, 1));
 
     let mut no_cores = rules(BLOCK);
-    no_cores.cores.clear();
+    no_cores.worker_cores = false;
     assert_eq!(
         limits(&refusal(&[NATIVE], no_cores, BLOCK)),
         [Limit::PluginCores]
@@ -517,6 +517,48 @@ fn a_transaction_with_an_unqualified_rack_is_rejected() {
 /// Spec: an engine that does not run plug-ins keeps them as placeholders:
 /// settings kept, audio passed through bit-exactly, no latency. The Qubit
 /// role relies on this.
+/// Spec (model rule): on an engine whose host does not run Windows
+/// plug-ins (macOS), a Windows plug-in is a placeholder. The show is not
+/// refused although Windows racks are not qualified; the plug-in makes no
+/// rack and no latency, passes audio and keeps its settings. A native
+/// plug-in on the same strip still runs in a rack.
+#[test]
+fn plugins_of_a_platform_that_does_not_run_are_placeholders() {
+    let windows = Plug {
+        platform: PluginPlatform::Windows,
+        reserve: 64,
+        gain: Some(0.1),
+    };
+    let (show, ids) = show(&[NATIVE, windows]);
+    let mut rules = rules(BLOCK);
+    rules
+        .qualified
+        .retain(|row| row.platform == PluginPlatform::Native);
+    rules.mixed.clear();
+    let fake = FakeRacks::new();
+    let racks = RackConfig {
+        host: Box::new(fake.clone()),
+        rules,
+    };
+    let config = OfflineConfig {
+        fx: FxKinds::default().with_platform(PluginPlatform::Windows, false),
+        ..config(2, BLOCK)
+    };
+    let offline = Offline::with_racks(show, config, Some(racks)).expect("not refused");
+    let mut rig = Rig { offline, frame: 0 };
+    assert_eq!(rig.offline.control().latency(), 2 * u32::from(BLOCK));
+    assert_eq!(rig.report().fx, [ids[0]], "one rack, of the native plug-in");
+    assert_eq!(fake.opened(), 1);
+    assert!(
+        all(&rig.render(10, dc)[9][0], 1.0),
+        "the placeholder passes audio"
+    );
+    let data = (rig.offline.control().show().fx(ids[1]).unwrap().plugin)
+        .clone()
+        .unwrap();
+    assert_eq!((data.reserve, data.values.0[&FAKE_GAIN]), (64, 0.1));
+}
+
 #[test]
 fn without_racks_a_plugin_is_a_pass_through_placeholder() {
     let plugins = [Plug {

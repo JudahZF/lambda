@@ -465,7 +465,10 @@ fn strip_plans(
             .filter_map(|id| show.fx(*id).ok())
         {
             let index = fx.len();
-            let active = supported.contains(instance.kind);
+            let active = match instance.plugin.as_deref() {
+                Some(data) => supported.runs_plugins(data.plugin.platform),
+                None => supported.contains(instance.kind),
+            };
             fx.push(FxPlan {
                 id: instance.id,
                 kind: instance.kind,

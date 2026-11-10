@@ -47,7 +47,7 @@ fn serve(data: PathBuf, web: PathBuf, port: u16) -> Result<(), Box<dyn std::erro
     let host = Host::start(HostConfig {
         data: DataDir::At(data),
         calibration: Calibration::Never,
-        plugins: None,
+        ..HostConfig::default()
     })?;
     let server = Server::start(
         host.hub(),

@@ -1,4 +1,4 @@
-//! The plug-in settings: the plug-in cores, the worker cap and the
+//! The plug-in settings: the plug-in cores (Linux), the worker cap and the
 //! qualification table (product plan sections 04 and 09, P1).
 //!
 //! They live in their own file, `plugins/settings`, in the data directory,
@@ -55,9 +55,11 @@ pub struct QualifiedBlock {
     pub floor: Duration,
 }
 
-/// The default qualification table: the P1 smoke runs on a Ryzen 5 9600X at
-/// 96 kHz (2-minute runs under load). These are smoke values; the 8-hour
-/// soaks replace them.
+/// The default qualification table of this system, as (platform, block,
+/// floor in µs).
+///
+/// Linux: the P1 smoke runs on a Ryzen 5 9600X at 96 kHz (2-minute runs
+/// under load). These are smoke values; the 8-hour soaks replace them.
 ///
 /// - Native: clean from 100 µs at 32 frames, 200 µs at 64, 267 µs at 128.
 ///   Not clean at 12; at 24 only with a whole block.
@@ -65,31 +67,61 @@ pub struct QualifiedBlock {
 ///   whole block (333 µs), so not qualified there.
 /// - Mixed: clean only at 128 frames, at 533 µs. The floor is that window
 ///   less one hop margin (167 µs at 128 frames and 96 kHz).
+#[cfg(target_os = "linux")]
+const TABLE: &[(QualifiedPlatform, u16, u64)] = &[
+    (QualifiedPlatform::Native, 32, 100),
+    (QualifiedPlatform::Native, 64, 200),
+    (QualifiedPlatform::Native, 128, 267),
+    (QualifiedPlatform::Windows, 64, 200),
+    (QualifiedPlatform::Windows, 128, 133),
+    (QualifiedPlatform::Mixed, 128, 367),
+];
+
+/// macOS: smoke runs on 10 November 2026 on a `MacBook` Pro (M4 Pro,
+/// macOS 27.2), `best_path` with Lambda Test FX in a native rack, 48 kHz on
+/// the loopback device `BlackHole 64ch`, 60 s at each block size. No miss,
+/// fault, deadline miss or underrun; every impulse at the declared latency.
+/// The windows of those runs were 662 µs at 32 frames, 1324 µs at 64 and
+/// 2648 µs at 128, almost a whole block. Shorter windows are not measured,
+/// so each floor is that window, rounded down to 10 µs. macOS runs no
+/// Windows plug-ins, so it has no Windows or mixed rows.
+#[cfg(target_os = "macos")]
+const TABLE: &[(QualifiedPlatform, u16, u64)] = &[
+    (QualifiedPlatform::Native, 32, 660),
+    (QualifiedPlatform::Native, 64, 1320),
+    (QualifiedPlatform::Native, 128, 2640),
+];
+
+/// Other systems run no plug-ins.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const TABLE: &[(QualifiedPlatform, u16, u64)] = &[];
+
+/// What the default table is, for `lambda-engine serve`.
+#[cfg(target_os = "linux")]
+const TABLE_SOURCE: &str = "P1 smoke values, 96 kHz, until the 8-hour soaks";
+#[cfg(not(target_os = "linux"))]
+const TABLE_SOURCE: &str = "macOS smoke values, 48 kHz, 10 November 2026";
+
+/// The default qualification table ([`TABLE`]).
 pub fn default_table() -> Vec<QualifiedBlock> {
-    [
-        (QualifiedPlatform::Native, 32, 100),
-        (QualifiedPlatform::Native, 64, 200),
-        (QualifiedPlatform::Native, 128, 267),
-        (QualifiedPlatform::Windows, 64, 200),
-        (QualifiedPlatform::Windows, 128, 133),
-        (QualifiedPlatform::Mixed, 128, 367),
-    ]
-    .into_iter()
-    .filter_map(|(platform, block, micros)| {
-        Some(QualifiedBlock {
-            platform,
-            block: BlockFrames::new(block)?,
-            floor: Duration::from_micros(micros),
+    TABLE
+        .iter()
+        .filter_map(|&(platform, block, micros)| {
+            Some(QualifiedBlock {
+                platform,
+                block: BlockFrames::new(block)?,
+                floor: Duration::from_micros(micros),
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 /// The plug-in settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginSettings {
-    /// The CPU cores for plug-in workers. The DSP pool does not use them.
-    /// Empty: racks are refused (`PluginCores`).
+    /// The CPU cores for plug-in workers (Linux). The DSP pool does not use
+    /// them. Empty on Linux: racks are refused (`PluginCores`). macOS has
+    /// no core pinning and ignores them.
     pub cores: Vec<usize>,
     /// The most worker processes for one show.
     pub max_workers: u16,
@@ -216,7 +248,8 @@ impl PluginSettings {
                 })
                 .collect(),
             max_workers: self.max_workers,
-            cores: self.cores.clone(),
+            // macOS has no core pinning: the system places the workers.
+            worker_cores: !self.cores.is_empty() || !cfg!(target_os = "linux"),
         }
     }
 }
@@ -233,10 +266,7 @@ pub struct TableText<'a> {
 impl fmt::Display for TableText<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.default {
-            writeln!(
-                f,
-                "Plug-in qualification (P1 smoke values, 96 kHz, until the 8-hour soaks):"
-            )?;
+            writeln!(f, "Plug-in qualification ({TABLE_SOURCE}):")?;
         } else {
             writeln!(f, "Plug-in qualification (from the plug-in settings):")?;
         }
@@ -326,6 +356,7 @@ mod tests {
 
     /// Spec (P1 defaults): native at 32, 64 and 128 frames, Windows at 64
     /// and 128 only, mixed racks at 128 only, with the measured floors.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_default_table_gives_the_p1_rules() {
         let rules = PluginSettings::default().rules();
@@ -343,7 +374,37 @@ mod tests {
         );
         assert_eq!(rules.mixed_floor(block(64)), None);
         assert_eq!(rules.mixed_floor(block(128)), Some(us(367)));
-        assert!(rules.cores.is_empty(), "no plug-in cores until configured");
+        assert!(!rules.worker_cores, "no plug-in cores until configured");
+    }
+
+    /// Spec (macOS defaults, measured on 10 November 2026): native racks at
+    /// 32, 64 and 128 frames with the measured windows as floors, nothing
+    /// else. Racks need no plug-in cores.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_default_macos_table_qualifies_only_the_measured_native_blocks() {
+        let rules = PluginSettings::default().rules();
+        let block = |frames| BlockFrames::new(frames).unwrap();
+        let native = |frames| rules.floor(PluginPlatform::Native, block(frames));
+        let us = Duration::from_micros;
+        assert_eq!(
+            [12, 24, 32, 64, 128, 256].map(native),
+            [
+                None,
+                None,
+                Some(us(660)),
+                Some(us(1320)),
+                Some(us(2640)),
+                None
+            ]
+        );
+        assert!([32, 64, 128].into_iter().all(|frames| {
+            rules
+                .floor(PluginPlatform::Windows, block(frames))
+                .is_none()
+        }));
+        assert!(rules.mixed.is_empty());
+        assert!(rules.worker_cores);
     }
 
     /// The settings survive a restart, and the options parse.

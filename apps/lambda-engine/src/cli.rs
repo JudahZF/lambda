@@ -48,13 +48,16 @@ the backup by itself. Pair each engine with the other once: lambda-engine pair o
 then lambda-engine pair-peer --code on the other, as that engine's user. hand-over,
 on the engine in control, asks the Tunnel master to switch the group to the other
 engine; it is refused while the other engine is not ready.
-Plug-ins (Linux): --plugin-cores (for example 6-11) are the cores for plug-in workers;
-the DSP threads keep off them, and racks are refused until they are set. --plugin-workers
-caps the worker processes of a show (16 by default). Each --qualify row qualifies native,
-windows or mixed racks at a block size with a window floor in microseconds; the rows
-replace the default table (P1 smoke values). serve prints the table in use. Install
-plug-ins from the console or over SSH, into ~/.vst3 of the engine's user or the Wine
-prefix in the data directory, then restart serve. These options are saved too.
+Plug-ins (Linux and macOS; Windows plug-ins under Wine on Linux only): --plugin-cores
+(Linux only, for example 6-11) are the cores for plug-in workers; the DSP threads keep
+off them, and racks are refused until they are set. macOS has no core pinning: the
+system places the workers, and the default DSP pool leaves one more core for them.
+--plugin-workers caps the worker processes of a show (16 by default). Each --qualify
+row qualifies native, windows or mixed racks at a block size with a window floor in
+microseconds; the rows replace the default table. serve prints the table in use.
+Install plug-ins from the console or over SSH: on Linux into ~/.vst3 of the engine's
+user or the Wine prefix in the data directory, on macOS into /Library/Audio/Plug-Ins/VST3
+or ~/Library/Audio/Plug-Ins/VST3. Then restart serve. These options are saved too.
 --web DIR serves the web client (a directory with index.html and its WebAssembly build)
 on the control port: open https://HOST:PORT/ in a browser. It is not saved.
 protect sets the group on the Tunnel master once, from either engine, as that engine's

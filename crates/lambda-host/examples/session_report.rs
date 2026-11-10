@@ -61,7 +61,7 @@ fn run() -> Result<(), String> {
     let host = Host::start(HostConfig {
         data: DataDir::At(data),
         calibration: Calibration::IfMissing,
-        plugins: None,
+        ..HostConfig::default()
     })
     .map_err(|e| e.to_string())?;
     let client = host.attach();

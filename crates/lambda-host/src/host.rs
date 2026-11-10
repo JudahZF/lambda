@@ -73,7 +73,9 @@ use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
 use lambda_engine::runtime::Lead;
 use lambda_engine::store::{ShowStore, StoreError};
 use lambda_engine::{DEFAULT_HISTORY, EngineConfig, EngineControl, StartError};
-use lambda_model::{ClockSource, MidiPattern, OscSettings, SampleRate, Show, ShowId, Starter};
+use lambda_model::{
+    ClockSource, MidiPattern, OscSettings, PluginPlatform, SampleRate, Show, ShowId, Starter,
+};
 use lambda_protocol::{
     Aes67Report, BudgetBasis, ClientMessage, ClockReport, EngineMessage, Failure, HostChange,
     HostEffect, HostFault, HostReport, HostRequest, HostSettings, InputReport, PROTOCOL_VERSION,
@@ -147,10 +149,15 @@ pub struct HostConfig {
     pub data: DataDir,
     /// When to measure the cost model.
     pub calibration: Calibration,
-    /// The plug-in helper directory (`plugins::helper_dir`, Linux). With it
-    /// the host starts the plug-in supervisor and runs racks; without it a
-    /// plug-in is a placeholder. Ignored on other systems.
+    /// The plug-in helper directory (`plugins::helper_dir`, Linux and
+    /// macOS). With it the host starts the plug-in supervisor and runs
+    /// racks; without it a plug-in is a placeholder. Ignored on other
+    /// systems.
     pub plugins: Option<std::path::PathBuf>,
+    /// The native VST3 folders that the plug-in scan visits. `None`: the
+    /// system's standard folders. Tests and measurement runs set it, so
+    /// that a scan sees only their plug-ins.
+    pub vst3_folders: Option<Vec<std::path::PathBuf>>,
 }
 
 /// Where the cost model of the running engine comes from.
@@ -325,7 +332,7 @@ pub struct Host {
     paths: Paths,
     settings: Settings,
     tunnel: Arc<Mutex<Option<Arc<Mutex<TunnelIo>>>>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     plugins: Option<crate::plugins::Plugins>,
 }
 
@@ -349,10 +356,11 @@ impl Host {
             data,
             calibration,
             plugins,
+            vst3_folders,
         } = config;
         let paths = Paths::open(&data)?;
         let settings = Settings::load(&paths)?;
-        let plugins = PluginSide::start(plugins, &paths)?;
+        let plugins = PluginSide::start(plugins, vst3_folders, &paths)?;
         let store = ShowStore::open(paths.shows())?;
         let show = store.load_running()?.unwrap_or_else(new_show);
         let tunnel = Arc::new(Mutex::new(None));
@@ -372,7 +380,9 @@ impl Host {
             settings: settings.clone(),
             store,
             calibration,
-            pool: settings.workers.unwrap_or_else(pool_size),
+            pool: settings
+                .workers
+                .unwrap_or_else(|| pool_size(plugins.running())),
             last_live: None,
             tunnel: Arc::clone(&tunnel),
             send,
@@ -380,7 +390,7 @@ impl Host {
             plugins,
             devices: Vec::new(),
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let plugins = context.plugins.handle();
         let clock = context.open_clock(&show);
         let session = Session::start(&mut context, show, clock, 0)?;
@@ -432,13 +442,13 @@ impl Host {
             paths,
             settings,
             tunnel,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             plugins,
         })
     }
 
     /// The plug-in supervisor, if [`HostConfig::plugins`] started one.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub fn plugins(&self) -> Option<&crate::plugins::Plugins> {
         self.plugins.as_ref()
     }
@@ -857,7 +867,10 @@ impl Session {
         let config = EngineConfig {
             engine: context.settings.engine,
             plan,
-            fx: lambda_engine::FxKinds::default(),
+            // Windows plug-ins run under Wine, on Linux only. Elsewhere they
+            // are placeholders.
+            fx: lambda_engine::FxKinds::default()
+                .with_platform(PluginPlatform::Windows, cfg!(target_os = "linux")),
             aes67: cfg!(target_os = "linux"),
             policy: Policy {
                 pool: context.pool,
@@ -1912,9 +1925,11 @@ fn new_show() -> Show {
 }
 
 /// The default pool size: the cores that this thread may use, less one for
-/// the I/O thread and the OS. [`PluginSide::start`] has removed the plug-in
-/// cores.
-fn pool_size() -> NonZeroU16 {
+/// the I/O thread and the OS. On Linux, [`PluginSide::start`] has removed
+/// the plug-in cores. macOS has no plug-in cores: with `plugins` (the
+/// supervisor runs), one more performance core stays free for the plug-in
+/// workers.
+fn pool_size(plugins: bool) -> NonZeroU16 {
     let cores = quanta_audio_io::performance_cores()
         .map(usize::from)
         .or_else(|| {
@@ -1923,7 +1938,8 @@ fn pool_size() -> NonZeroU16 {
                 .map(std::num::NonZeroUsize::get)
         })
         .unwrap_or(1);
-    u16::try_from(cores.saturating_sub(1))
+    let workers = usize::from(plugins && cfg!(target_os = "macos"));
+    u16::try_from(cores.saturating_sub(1 + workers))
         .ok()
         .and_then(NonZeroU16::new)
         .unwrap_or(NonZeroU16::MIN)
@@ -1952,8 +1968,12 @@ mod tests {
             tunnel: Arc::new(Mutex::new(None)),
             send: Arc::new(AtomicBool::new(false)),
             aes67: None,
-            plugins: PluginSide::start(None, &Paths::open(&DataDir::At(root.to_owned())).unwrap())
-                .unwrap(),
+            plugins: PluginSide::start(
+                None,
+                None,
+                &Paths::open(&DataDir::At(root.to_owned())).unwrap(),
+            )
+            .unwrap(),
             devices: Vec::new(),
         }
     }
@@ -2016,7 +2036,7 @@ mod tests {
                 let config = HostConfig {
                     data: DataDir::At(root.clone()),
                     calibration: Calibration::Never,
-                    plugins: None,
+                    ..HostConfig::default()
                 };
                 let request = |host: &Host, request: Request| {
                     let client = host.attach();
@@ -2945,7 +2965,7 @@ mod tests {
                 let host = Host::start(HostConfig {
                     data: DataDir::At(root.clone()),
                     calibration: Calibration::Never,
-                    plugins: None,
+                    ..HostConfig::default()
                 })
                 .unwrap();
                 let client = host.attach();

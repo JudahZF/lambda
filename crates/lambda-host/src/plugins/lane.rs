@@ -12,7 +12,8 @@
 //! - `read` is the lane's consume at that read: a completion is
 //!   [`Read::Ready`], a miss is [`Read::Late`], and a malformed completion or
 //!   a worker that the supervisor saw exit is [`Read::Fault`].
-//! - `wake` is the lane's futex wake.
+//! - `wake` is the lane's wake: a futex wake on Linux,
+//!   `os_sync_wake_by_address_any` on macOS.
 //! - `fresh_worker` advances the bank handoff that the supervisor drives and
 //!   reports each worker that it installed once.
 //!
@@ -101,8 +102,12 @@ impl Lane {
                 prefault(region.bank());
             }
         }
+        let inner = Mutex::new(Box::new(lane));
+        // On macOS std's `Mutex` allocates its pthread mutex at the first
+        // lock. Lock it here, so that `wake` on a DSP thread does not.
+        drop(inner.try_lock());
         Self {
-            inner: Mutex::new(Box::new(lane)),
+            inner,
             shared,
             clock,
             channels,

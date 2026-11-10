@@ -6,6 +6,10 @@
 //! The control thread sends it [`Command`]s and never waits for a worker,
 //! except for a state save.
 //!
+//! Wine, the Windows scanner, the private Xvfb display and the pinning to
+//! the plug-in cores are Linux only. On macOS the supervisor runs native
+//! workers only, and the system places them.
+//!
 //! # A rack
 //!
 //! A rack's plug-ins split into segments: runs of one platform. Each
@@ -53,9 +57,11 @@ use sp_shared_memory_os::{
 };
 use sp_supervisor::{
     HelperKind, HelperLaunch, HelperStatus, PersistentQuarantine, PluginCatalog, PluginFailureKind,
-    PrivateDisplay, ProcessSupervisor, Scanner, WorkerControlLaunch, WorkerControlSession,
-    discover_vst3_bundles, discover_windows_vst3_bundles,
+    ProcessSupervisor, Scanner, WorkerControlLaunch, WorkerControlSession, discover_vst3_bundles,
 };
+#[cfg(target_os = "linux")]
+use sp_supervisor::{PrivateDisplay, discover_windows_vst3_bundles};
+#[cfg(target_os = "linux")]
 use sp_wine::WineEnvironment;
 
 use super::catalog::{self, Entry};
@@ -121,14 +127,21 @@ pub(super) struct OpenRack {
 /// Where the helpers are, and what the supervisor runs with.
 #[derive(Clone, Debug)]
 pub struct SupervisorConfig {
-    /// The helper directory: `sp-plugin-worker`, `sp-plugin-scanner`,
-    /// `windows/sp-plugin-worker.exe`, `windows/sp-plugin-scanner.exe` and
-    /// `wine-bridge/`.
+    /// The helper directory: `sp-plugin-worker`, `sp-plugin-scanner`, and
+    /// on Linux `windows/sp-plugin-worker.exe`,
+    /// `windows/sp-plugin-scanner.exe` and `wine-bridge/`.
     pub helpers: PathBuf,
+    /// The native VST3 folders to scan, or `None` for the system's standard
+    /// folders. Linux: `VST3_PATH`, `~/.vst3`, `/usr/lib/vst3` and
+    /// `/usr/local/lib/vst3`. macOS: `/Library/Audio/Plug-Ins/VST3` and
+    /// `~/Library/Audio/Plug-Ins/VST3`. A scan of `Some` folders visits only
+    /// their direct `.vst3` children.
+    pub folders: Option<Vec<PathBuf>>,
     /// The data directory's plug-in directory: the catalogue, the
-    /// quarantine and the Wine prefix.
+    /// quarantine and, on Linux, the Wine prefix.
     pub dir: PathBuf,
     /// The plug-in cores. Workers are pinned to them.
+    #[cfg(target_os = "linux")]
     pub cores: Vec<usize>,
 }
 
@@ -219,7 +232,9 @@ pub(super) struct Supervisor {
     shared: Arc<Mutex<Shared>>,
     processes: ProcessSupervisor,
     scanner: Option<Scanner>,
+    #[cfg(target_os = "linux")]
     wine: Option<WineEnvironment>,
+    #[cfg(target_os = "linux")]
     display: Option<PrivateDisplay>,
     racks: Vec<Rack>,
     /// Bank generations, shared with the control thread, which makes the
@@ -229,8 +244,8 @@ pub(super) struct Supervisor {
 }
 
 impl Supervisor {
-    /// Opens the catalogue and the quarantine, finds Wine and the Windows
-    /// helpers. Starts no process.
+    /// Opens the catalogue and the quarantine, and on Linux finds Wine and
+    /// the Windows helpers. Starts no process.
     pub(super) fn new(
         config: SupervisorConfig,
         shared: Arc<Mutex<Shared>>,
@@ -252,32 +267,19 @@ impl Supervisor {
         })()
         .map_err(|error| notes.push(format!("plug-ins unavailable: {error}")))
         .ok();
-        let windows = config.helpers.join("windows");
-        let wine = if windows.join("sp-plugin-worker.exe").is_file() {
-            WineEnvironment::new(&config.dir, config.helpers.join("wine-bridge"))
-                .map_err(|error| notes.push(format!("Windows plug-ins unavailable: {error}")))
-                .ok()
-        } else {
-            notes.push(format!(
-                "Windows plug-ins unavailable: no Windows worker in {}",
-                windows.display()
-            ));
-            None
-        };
-        let scanner = match (scanner, &wine) {
-            (Some(scanner), Some(wine)) => Some(scanner.with_windows_scanner(
-                windows.join("sp-plugin-scanner.exe"),
-                wine.launcher().clone(),
-            )),
-            (scanner, _) => scanner,
-        };
+        #[cfg(target_os = "linux")]
+        let (scanner, wine) = windows_side(&config, scanner, &mut notes);
+        #[cfg(not(target_os = "linux"))]
+        notes.push("Windows plug-ins do not run on this system: they are placeholders".to_owned());
         lock(&shared).notes.extend(notes);
         Self {
             config,
             shared,
             processes: ProcessSupervisor::new(),
             scanner,
+            #[cfg(target_os = "linux")]
             wine,
+            #[cfg(target_os = "linux")]
             display: None,
             racks: Vec::new(),
             generations,
@@ -314,9 +316,10 @@ impl Supervisor {
         lock(&self.shared).notes.push(note);
     }
 
-    /// Prepares Wine (with the private display for Windows scans) once,
-    /// then scans the native and Windows VST3 folders, with quarantine. A
-    /// later scan keeps the display: running Windows workers use it.
+    /// On Linux, prepares Wine (with the private display for Windows scans)
+    /// once. Then scans the native and, on Linux, the Windows VST3 folders,
+    /// with quarantine. A later scan keeps the display: running Windows
+    /// workers use it.
     fn scan(&mut self) {
         let Some(scanner) = self.scanner.as_mut() else {
             let mut shared = lock(&self.shared);
@@ -325,6 +328,7 @@ impl Supervisor {
             return;
         };
         let mut notes = Vec::new();
+        #[cfg(target_os = "linux")]
         if let Some(wine) = self.wine.as_mut().filter(|_| self.display.is_none()) {
             match PrivateDisplay::start() {
                 Ok(display) => {
@@ -345,17 +349,21 @@ impl Supervisor {
                 self.wine = None;
             }
         }
-        let native = discover_vst3_bundles(None);
+        let native = native_bundles(self.config.folders.as_deref());
+        #[cfg(target_os = "linux")]
         let windows = self
             .wine
             .as_ref()
             .map(|wine| discover_windows_vst3_bundles(&wine.launcher().vst3_dirs()))
             .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let windows: Vec<PathBuf> = Vec::new();
         for bundle in &native {
             if let Err(error) = scanner.scan(bundle) {
                 notes.push(format!("scan of {} failed: {error}", bundle.display()));
             }
         }
+        #[cfg(target_os = "linux")]
         if self.wine.is_some() {
             for bundle in &windows {
                 if let Err(error) = scanner.scan_windows(bundle) {
@@ -846,6 +854,7 @@ impl Supervisor {
                     .join(HelperKind::PluginWorker.executable_name()),
                 arguments,
             ),
+            #[cfg(target_os = "linux")]
             PluginPlatform::Windows => {
                 let environment = self
                     .wine
@@ -859,6 +868,9 @@ impl Supervisor {
                     wine: Some(environment.launcher().clone()),
                 }
             }
+            // The engine keeps them as placeholders (`FxKinds::with_platform`).
+            #[cfg(not(target_os = "linux"))]
+            PluginPlatform::Windows => return Err("Windows plug-ins run on Linux only".to_owned()),
         };
         let mut session = WorkerControlSession::launch(
             &mut self.processes,
@@ -869,6 +881,7 @@ impl Supervisor {
             },
         )
         .map_err(|error| format!("the worker did not start: {error}"))?;
+        #[cfg(target_os = "linux")]
         pin(session.process_id(), &self.config.cores);
         let configured = configure(&mut session, plugins).and_then(|()| match next {
             Some((name, start)) => rechain(&mut session, &name, start - segment.slots.start),
@@ -877,6 +890,7 @@ impl Supervisor {
         match configured {
             Ok(()) => {
                 // Activation may start more worker threads.
+                #[cfg(target_os = "linux")]
                 pin(session.process_id(), &self.config.cores);
                 Ok(session)
             }
@@ -970,6 +984,7 @@ impl Supervisor {
 /// every core, where the DSP helpers preempt it. Threads that a pinned
 /// thread starts later inherit the set. A failure leaves a thread on any
 /// core; admission already refused racks without cores.
+#[cfg(target_os = "linux")]
 fn pin(process: u64, cores: &[usize]) {
     let Some(set) = super::cpu_set(cores) else {
         return;
@@ -987,6 +1002,60 @@ fn pin(process: u64, cores: &[usize]) {
             let _ = rustix::thread::sched_setaffinity(Some(tid), &set);
         }
     }
+}
+
+/// Linux: Wine for the Windows plug-ins, if the Windows helpers are there,
+/// and the scanner with the Windows scanner added.
+#[cfg(target_os = "linux")]
+fn windows_side(
+    config: &SupervisorConfig,
+    scanner: Option<Scanner>,
+    notes: &mut Vec<String>,
+) -> (Option<Scanner>, Option<WineEnvironment>) {
+    let windows = config.helpers.join("windows");
+    let wine = if windows.join("sp-plugin-worker.exe").is_file() {
+        WineEnvironment::new(&config.dir, config.helpers.join("wine-bridge"))
+            .map_err(|error| notes.push(format!("Windows plug-ins unavailable: {error}")))
+            .ok()
+    } else {
+        notes.push(format!(
+            "Windows plug-ins unavailable: no Windows worker in {}",
+            windows.display()
+        ));
+        None
+    };
+    let scanner = match (scanner, &wine) {
+        (Some(scanner), Some(wine)) => Some(scanner.with_windows_scanner(
+            windows.join("sp-plugin-scanner.exe"),
+            wine.launcher().clone(),
+        )),
+        (scanner, _) => scanner,
+    };
+    (scanner, wine)
+}
+
+/// The `.vst3` bundles in `folders` (direct children, canonical, sorted), or
+/// in the system's standard folders when there are none.
+fn native_bundles(folders: Option<&[PathBuf]>) -> Vec<PathBuf> {
+    let Some(folders) = folders else {
+        return discover_vst3_bundles(None);
+    };
+    let mut bundles: Vec<PathBuf> = (folders.iter())
+        .filter_map(|folder| std::fs::read_dir(folder).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("vst3"))
+        })
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .collect();
+    bundles.sort();
+    bundles.dedup();
+    bundles
 }
 
 fn worker_arguments(

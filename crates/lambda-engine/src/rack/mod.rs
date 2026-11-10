@@ -193,8 +193,9 @@ pub struct RackSpec {
 ///
 /// The plug-in supervisor implements it: it scans plug-ins (with
 /// quarantine), starts one worker process per segment (a run of plug-ins of
-/// one platform in a rack) on the plug-in cores, and replaces a worker
-/// after a fault on the second bank of the lane.
+/// one platform in a rack), on the plug-in cores where the host pins
+/// workers, and replaces a worker after a fault on the second bank of the
+/// lane.
 pub trait RackHost: Send + 'static {
     /// The plug-ins that the host can load.
     fn catalog(&mut self) -> Vec<PluginRef>;
@@ -256,9 +257,11 @@ pub struct RackRules {
     pub mixed: Vec<MixedQualification>,
     /// The most worker processes (segments) for the whole show.
     pub max_workers: u16,
-    /// The CPU cores for plug-in workers, apart from the DSP pool. The host
-    /// pins workers to them. Racks need at least one.
-    pub cores: Vec<usize>,
+    /// True when the host has a place for the plug-in workers apart from
+    /// the DSP pool: a host that pins workers sets it once its plug-in
+    /// cores are set; a host whose system places them sets it always.
+    /// False: racks are refused ([`lambda_protocol::Limit::PluginCores`]).
+    pub worker_cores: bool,
 }
 
 impl RackRules {
