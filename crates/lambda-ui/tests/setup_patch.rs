@@ -51,8 +51,8 @@ fn local_show() -> Show {
     show
 }
 
-/// Setup reads the host settings once, lists the MIDI inputs that exist,
-/// and a switch sends the new input list as a host settings change. The
+/// Setup reads the host settings once, lists the MIDI inputs and outputs
+/// that exist, and a switch sends the new input list as a host settings change. The
 /// host's answer shows.
 #[test]
 fn setup_sends_a_host_change_for_a_changed_setting() {
@@ -66,6 +66,8 @@ fn setup_sends_a_host_change_for_a_changed_setting() {
         "Audio and I/O",
         "MIDI inputs",
         "X-Touch",
+        "MIDI outputs",
+        "Lamps",
         "Network audio",
         "Scan again",
     ] {

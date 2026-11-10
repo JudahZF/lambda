@@ -14,8 +14,8 @@ use lambda_model::{
     InsertCount, InsertSlot, IoChannel, Layer, LayerId, MidiAction, MidiBinding, MidiChannel,
     MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup, OutputPatch, OutputSource,
     PacketTime, ParamRef, ParamSet, ParamValue, ParamValues, PluginFx, PluginRef,
-    STANDARD_TEMPLATE, SceneId, SendParam, Show, SourceSide, StreamId, StripRef, TemplateFx,
-    TemplateId, U7, Width, channel_count, range,
+    STANDARD_TEMPLATE, SceneId, SendParam, Show, Solo, SourceSide, StreamId, StripRef, Tap,
+    TemplateFx, TemplateId, U7, ValueSpec, Width, channel_count, range,
 };
 
 use crate::screens::mixer::automatic_layers;
@@ -420,17 +420,94 @@ pub enum MidiControl {
     Scene(SceneId),
     /// The cue level, [`MIDI_FLOOR_DB`] to the top.
     CueLevel,
+    /// Any parameter of a strip, and how the binding changes it.
+    Param(ParamRef, ParamUse),
+}
+
+/// How a binding changes a parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamUse {
+    /// Sets a number across its range; a whole number steps
+    /// (`MidiAction::SetParam`).
+    Range,
+    /// Toggles a switch on each press (`MidiAction::Toggle`).
+    Toggle,
+    /// Sets one value on each press (`MidiAction::SetTo`).
+    SetTo(Fixed),
+}
+
+/// A value that a binding sets. It holds no float, so the form can
+/// compare it exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fixed {
+    /// On or off.
+    Switch(bool),
+    /// Source A or B.
+    Source(SourceSide),
+    /// A send tap.
+    Tap(Tap),
+    /// A solo state.
+    Solo(Solo),
+    /// A whole number: an FX toggle or choice.
+    Whole(u16),
+}
+
+impl Fixed {
+    /// The parameter value.
+    pub fn value(self) -> ParamValue {
+        match self {
+            Self::Switch(on) => ParamValue::Switch(on),
+            Self::Source(side) => ParamValue::Source(side),
+            Self::Tap(tap) => ParamValue::Tap(tap),
+            Self::Solo(solo) => ParamValue::Solo(solo),
+            Self::Whole(n) => ParamValue::Number(f32::from(n)),
+        }
+    }
+}
+
+/// The uses that a parameter with the values `spec` offers, the default
+/// first: a number sets its range (a whole number can also be set to each
+/// value), a switch toggles or is set on or off, and the other kinds are
+/// set to each of their values.
+pub fn uses(spec: &ValueSpec) -> Vec<ParamUse> {
+    let set = |values: &[Fixed]| values.iter().copied().map(ParamUse::SetTo).collect();
+    match spec {
+        ValueSpec::Number { whole: false, .. } => vec![ParamUse::Range],
+        ValueSpec::Number { range, whole: true } => std::iter::once(ParamUse::Range)
+            .chain(
+                (0..=u16::MAX)
+                    .take_while(|n| f32::from(*n) <= *range.end())
+                    .filter(|n| range.contains(&f32::from(*n)))
+                    .map(|n| ParamUse::SetTo(Fixed::Whole(n))),
+            )
+            .collect(),
+        ValueSpec::Switch => [
+            ParamUse::Toggle,
+            ParamUse::SetTo(Fixed::Switch(true)),
+            ParamUse::SetTo(Fixed::Switch(false)),
+        ]
+        .into(),
+        ValueSpec::Source => set(&[Fixed::Source(SourceSide::A), Fixed::Source(SourceSide::B)]),
+        ValueSpec::Tap => set(&[Fixed::Tap(Tap::PreFader), Fixed::Tap(Tap::PostFader)]),
+        ValueSpec::Solo => set(&[
+            Fixed::Solo(Solo::Off),
+            Fixed::Solo(Solo::Pfl),
+            Fixed::Solo(Solo::Afl),
+        ]),
+    }
 }
 
 impl MidiControl {
-    /// The action of a binding for this control.
-    pub fn action(self) -> MidiAction {
+    /// The action of a binding for this control, or `None` for a
+    /// parameter that the show does not have, or a use that does not fit
+    /// it.
+    pub fn action(self, show: &Show) -> Option<MidiAction> {
         let level = |target| MidiAction::SetParam {
             target,
             min: MIDI_FLOOR_DB,
             max: *range::FADER_DB.end(),
         };
-        match self {
+        Some(match self {
             Self::Fader(strip) => level(base_param(strip, Base::Fader)),
             Self::Pan(strip) => MidiAction::SetParam {
                 target: base_param(strip, Base::Pan),
@@ -440,7 +517,31 @@ impl MidiControl {
             Self::Mute(strip) => MidiAction::ToggleMute(strip),
             Self::Scene(scene) => MidiAction::RecallScene(scene),
             Self::CueLevel => level(ParamRef::CueLevel),
-        }
+            Self::Param(target, how) => {
+                let (_, spec) = show.param(&target).ok()?;
+                if !uses(&spec).contains(&how) {
+                    return None;
+                }
+                match (how, spec) {
+                    (ParamUse::Range, ValueSpec::Number { range, .. }) => MidiAction::SetParam {
+                        target,
+                        // MIDI cannot set "Off": a binding's range is finite.
+                        min: if range.start().is_finite() {
+                            *range.start()
+                        } else {
+                            MIDI_FLOOR_DB
+                        },
+                        max: *range.end(),
+                    },
+                    (ParamUse::Toggle, _) => MidiAction::Toggle(target),
+                    (ParamUse::SetTo(value), _) => MidiAction::SetTo {
+                        target,
+                        value: value.value(),
+                    },
+                    (ParamUse::Range, _) => return None,
+                }
+            }
+        })
     }
 }
 
@@ -504,9 +605,10 @@ impl NewBinding {
     }
 }
 
-/// The edit that binds `pattern` to `control`. An earlier binding of the
-/// same pattern goes, so the new one is the binding that matches.
-pub fn bind(show: &Show, pattern: MidiPattern, control: MidiControl) -> Edit {
+/// The edit that binds `pattern` to `control`, or `None` when the control
+/// has no action in `show`. An earlier binding of the same pattern goes,
+/// so the new one is the binding that matches.
+pub fn bind(show: &Show, pattern: MidiPattern, control: MidiControl) -> Option<Edit> {
     let mut map: Vec<MidiBinding> = show
         .midi
         .0
@@ -516,9 +618,9 @@ pub fn bind(show: &Show, pattern: MidiPattern, control: MidiControl) -> Edit {
         .collect();
     map.push(MidiBinding {
         pattern,
-        action: control.action(),
+        action: control.action(show)?,
     });
-    Edit::SetMidiMap(MidiMap(map))
+    Some(Edit::SetMidiMap(MidiMap(map)))
 }
 
 /// What the AES67 send form asks for: a new send, or a change to the send

@@ -8,7 +8,7 @@
 //! sources, with the rate, the block size and the channels; with the AES67
 //! clock it shows the PTP state, the grandmaster and the offset from it.
 //! The host settings ([`host`]) are host requests: the engine name,
-//! workers and budget, the block size, the MIDI inputs, the network audio
+//! workers and budget, the block size, the MIDI inputs and outputs, the network audio
 //! interfaces, a new plug-in scan and a new session. The show library uses show
 //! requests: list, save, save as, load, rename and delete. New show makes a
 //! show from a starter in place of the running show; like Load and Delete,
@@ -20,9 +20,11 @@ mod host;
 use std::num::NonZeroU16;
 
 use egui::{Rect, Sense, Ui, Vec2};
+use lambda_dsp::{ParamDesc, ParamId, ParamKind};
 use lambda_model::{
-    BusParam, ChannelParam, ClockSource, Edit, MidiAction, MidiMessage, MidiPattern, OscSettings,
-    ParamRef, PtpDomain, Show, ShowId, Starter, Strip, StripRef,
+    BusParam, ChannelParam, ClockSource, Edit, FxId, MidiAction, MidiMessage, MidiPattern,
+    ObjectRef, OscSettings, ParamRef, ParamValue, PtpDomain, SendParam, Show, ShowId, Solo,
+    SourceSide, Starter, Strip, StripRef, Tap, ValueSpec,
 };
 use lambda_protocol::{
     BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, InputReport, RequestId, Response,
@@ -30,7 +32,7 @@ use lambda_protocol::{
 };
 
 use crate::app::{Armed, Command, Cx};
-use crate::edits::{MessageKind, MidiControl, NewBinding, bind};
+use crate::edits::{MessageKind, MidiControl, NewBinding, ParamUse, bind, uses};
 use crate::screens::notice::object_name;
 use crate::screens::patch::{backend_kind, clock_identity, ptp_state};
 use crate::theme::widgets::{
@@ -211,7 +213,8 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                     ui.set_width(MIDI_COLUMN);
                     midi_map(ui, cx, show);
                     new_binding(ui, cx, show);
-                    host::midi_inputs(ui, cx);
+                    host::midi_ports(ui, cx, host::Direction::Inputs);
+                    host::midi_ports(ui, cx, host::Direction::Outputs);
                 });
                 ui.vertical(|ui| {
                     ui.set_width(COLUMN);
@@ -232,8 +235,12 @@ fn learn(cx: &mut Cx<'_>, show: &Show) {
     };
     setup.binding.learn(pattern);
     setup.learning = false;
-    if let Some(control) = setup.binding.control {
-        cx.transact(vec![bind(show, pattern, control)]);
+    if let Some(edit) = setup
+        .binding
+        .control
+        .and_then(|control| bind(show, pattern, control))
+    {
+        cx.transact(vec![edit]);
     }
 }
 
@@ -844,31 +851,131 @@ pub fn pattern_text(pattern: MidiPattern) -> String {
     format!("Ch {}  {kind} {}", pattern.channel.get() + 1, number.get())
 }
 
-/// What a MIDI action does, in words: `Kick fader`, `Recall 3 Verse`.
+/// A parameter as the MIDI map names it: what it is, then whose it is:
+/// `bypass`, `Compressor on Vox insert 1`.
+fn param_text(show: &Show, target: ParamRef) -> (String, String) {
+    let name = |object: ObjectRef| object_name(Some(show), &[], object);
+    let what = match target {
+        ParamRef::Channel(_, param) => match param {
+            ChannelParam::Source => "source",
+            ChannelParam::Trim => "trim",
+            ChannelParam::InvertLeft => "polarity",
+            ChannelParam::InvertRight => "right polarity",
+            ChannelParam::Align => "alignment",
+            ChannelParam::Mute => "mute",
+            ChannelParam::Fader => "fader",
+            ChannelParam::Pan => "pan",
+        }
+        .to_owned(),
+        ParamRef::Bus(_, param) => match param {
+            BusParam::Mute => "mute",
+            BusParam::Fader => "fader",
+            BusParam::Pan => "pan",
+        }
+        .to_owned(),
+        ParamRef::Send { to, param, .. } => {
+            let what = match param {
+                SendParam::Level => "level",
+                SendParam::Pan => "pan",
+                SendParam::Tap => "tap",
+                SendParam::On => "on",
+            };
+            format!("send to {} {what}", name(ObjectRef::Bus(to)))
+        }
+        ParamRef::Fx(id, param) => fx_desc(show, id, param).map_or_else(
+            || format!("parameter {}", param.0),
+            |desc| desc.name.to_owned(),
+        ),
+        ParamRef::FxBypass(_) => "bypass".to_owned(),
+        ParamRef::Solo(_) => "solo".to_owned(),
+        ParamRef::CueLevel => "cue level".to_owned(),
+        ParamRef::Plugin(_, param) => format!("parameter {}", param.0),
+    };
+    let whose = match target {
+        ParamRef::Fx(id, _) | ParamRef::FxBypass(id) | ParamRef::Plugin(id, _) => {
+            name(ObjectRef::Fx(id))
+        }
+        ParamRef::CueLevel => "cue".to_owned(),
+        _ => show
+            .owner(&target)
+            .map_or_else(|| "a removed strip".to_owned(), |strip| name(strip.into())),
+    };
+    (what, whose)
+}
+
+/// The catalogue descriptor of an FX parameter.
+fn fx_desc(show: &Show, fx: FxId, param: ParamId) -> Option<&'static ParamDesc> {
+    show.fx(fx)
+        .ok()?
+        .kind
+        .params()
+        .iter()
+        .find(|desc| desc.id == param)
+}
+
+/// A fixed value in words: `on`, `B`, `PFL`, or the label of an FX choice.
+fn value_text(show: &Show, target: ParamRef, value: ParamValue) -> String {
+    match value {
+        ParamValue::Switch(on) => if on { "on" } else { "off" }.to_owned(),
+        ParamValue::Source(SourceSide::A) => "A".to_owned(),
+        ParamValue::Source(SourceSide::B) => "B".to_owned(),
+        ParamValue::Tap(Tap::PreFader) => "pre-fader".to_owned(),
+        ParamValue::Tap(Tap::PostFader) => "post-fader".to_owned(),
+        ParamValue::Solo(Solo::Off) => "off".to_owned(),
+        ParamValue::Solo(Solo::Pfl) => "PFL".to_owned(),
+        ParamValue::Solo(Solo::Afl) => "AFL".to_owned(),
+        ParamValue::Number(n) => {
+            let desc = match target {
+                ParamRef::Fx(fx, param) => fx_desc(show, fx, param),
+                _ => None,
+            };
+            match desc.map(|desc| desc.kind) {
+                Some(ParamKind::Toggle) => if n > 0.0 { "on" } else { "off" }.to_owned(),
+                Some(ParamKind::Choice(labels)) => labels
+                    .iter()
+                    .zip(0_u16..)
+                    .find(|(_, index)| ParamValue::Number(f32::from(*index)) == value)
+                    .map_or_else(|| n.to_string(), |(label, _)| (*label).to_owned()),
+                _ => n.to_string(),
+            }
+        }
+    }
+}
+
+/// What a MIDI action does, in words: `Kick fader`, `Recall 3 Verse`,
+/// `toggle bypass, Compressor on Vox insert 1`, `set source to B, Vox`.
 pub fn action_text(show: &Show, action: &MidiAction) -> String {
     let strip = |strip: StripRef| object_name(Some(show), &[], strip.into());
     match *action {
-        MidiAction::SetParam { target, .. } => {
-            let what = match target {
-                ParamRef::Channel(_, ChannelParam::Fader) | ParamRef::Bus(_, BusParam::Fader) => {
-                    "fader"
-                }
-                ParamRef::Channel(_, ChannelParam::Pan) | ParamRef::Bus(_, BusParam::Pan) => "pan",
-                _ => "parameter",
-            };
-            match (target, show.owner(&target)) {
-                (ParamRef::CueLevel, _) => "Cue level".to_owned(),
-                (_, Some(owner)) => format!("{} {what}", strip(owner)),
-                (_, None) => "A removed parameter".to_owned(),
+        MidiAction::SetParam {
+            target: ParamRef::CueLevel,
+            ..
+        } => "Cue level".to_owned(),
+        MidiAction::SetParam { target, .. } => match (target, show.owner(&target)) {
+            (
+                ParamRef::Channel(_, ChannelParam::Fader | ChannelParam::Pan)
+                | ParamRef::Bus(_, BusParam::Fader | BusParam::Pan),
+                Some(owner),
+            ) => format!("{} {}", strip(owner), param_text(show, target).0),
+            (_, None) => "A removed parameter".to_owned(),
+            _ => {
+                let (what, whose) = param_text(show, target);
+                format!("{what}, {whose}")
             }
-        }
+        },
         MidiAction::ToggleMute(target) => format!("{} mute", strip(target)),
         MidiAction::RecallScene(id) => show.scene(id).map_or_else(
             |_| "Recall a removed scene".to_owned(),
             |scene| format!("Recall {} {}", scene.number, scene.name),
         ),
-        MidiAction::Toggle(_) => "Toggle a switch".to_owned(),
-        MidiAction::SetTo { .. } => "Set a value".to_owned(),
+        MidiAction::Toggle(target) => {
+            let (what, whose) = param_text(show, target);
+            format!("toggle {what}, {whose}")
+        }
+        MidiAction::SetTo { target, value } => {
+            let (what, whose) = param_text(show, target);
+            format!("set {what} to {}, {whose}", value_text(show, target, value))
+        }
     }
 }
 
@@ -884,14 +991,14 @@ fn midi_map(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             cell(
                 ui,
                 &pattern_text(binding.pattern),
-                120.0,
+                112.0,
                 Role::Body,
                 Token::Text,
             );
             cell(
                 ui,
-                &action_text(show, &binding.action),
-                240.0,
+                &format!("→ {}", action_text(show, &binding.action)),
+                248.0,
                 Role::Body,
                 Token::Text,
             );
@@ -913,15 +1020,17 @@ enum ControlKind {
     Mute,
     Scene,
     CueLevel,
+    Param,
 }
 
 impl ControlKind {
-    const ALL: [(Self, &'static str); 5] = [
+    const ALL: [(Self, &'static str); 6] = [
         (Self::Fader, "Fader"),
         (Self::Pan, "Pan"),
         (Self::Mute, "Mute"),
         (Self::Scene, "Scene"),
         (Self::CueLevel, "Cue level"),
+        (Self::Param, "Parameter"),
     ];
 
     const fn of(control: MidiControl) -> Self {
@@ -931,10 +1040,12 @@ impl ControlKind {
             MidiControl::Mute(_) => Self::Mute,
             MidiControl::Scene(_) => Self::Scene,
             MidiControl::CueLevel => Self::CueLevel,
+            MidiControl::Param(..) => Self::Param,
         }
     }
 
-    /// The control of this kind on `strip`, or on the first scene.
+    /// The control of this kind on `strip`, or on the first scene. For
+    /// `Param`, the first parameter of the strip with its default use.
     fn control(self, show: &Show, strip: Option<StripRef>) -> Option<MidiControl> {
         let strip = strip.or_else(|| show.strips().next().map(Strip::strip_ref));
         match self {
@@ -946,17 +1057,37 @@ impl ControlKind {
                 .first()
                 .map(|scene| MidiControl::Scene(scene.id)),
             Self::CueLevel => Some(MidiControl::CueLevel),
+            Self::Param => param_control(show, *show.strip_params(strip?).first()?),
         }
     }
 }
 
+/// `target` with the first use that it offers.
+fn param_control(show: &Show, target: ParamRef) -> Option<MidiControl> {
+    let (_, spec) = show.param(&target).ok()?;
+    Some(MidiControl::Param(target, *uses(&spec).first()?))
+}
+
 /// The strip of a strip control.
-const fn control_strip(control: Option<MidiControl>) -> Option<StripRef> {
+fn control_strip(show: &Show, control: Option<MidiControl>) -> Option<StripRef> {
     match control {
         Some(MidiControl::Fader(strip) | MidiControl::Pan(strip) | MidiControl::Mute(strip)) => {
             Some(strip)
         }
+        Some(MidiControl::Param(target, _)) => show.owner(&target),
         _ => None,
+    }
+}
+
+/// A use in words, for its toggle: `Range`, `Toggle`, `Set to B`.
+fn use_text(show: &Show, target: ParamRef, how: ParamUse, spec: &ValueSpec) -> String {
+    match how {
+        ParamUse::Range if matches!(spec, ValueSpec::Number { whole: true, .. }) => {
+            "Step".to_owned()
+        }
+        ParamUse::Range => "Range".to_owned(),
+        ParamUse::Toggle => "Toggle".to_owned(),
+        ParamUse::SetTo(value) => format!("Set to {}", value_text(show, target, value.value())),
     }
 }
 
@@ -965,7 +1096,7 @@ const fn control_strip(control: Option<MidiControl>) -> Option<StripRef> {
 fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "New binding");
     let form = &mut cx.view.setup.binding;
-    let strip = control_strip(form.control);
+    let strip = control_strip(show, form.control);
     let kind = form.control.map(ControlKind::of);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
@@ -982,7 +1113,12 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match form.control {
-                Some(MidiControl::Fader(_) | MidiControl::Pan(_) | MidiControl::Mute(_)) => {
+                Some(
+                    MidiControl::Fader(_)
+                    | MidiControl::Pan(_)
+                    | MidiControl::Mute(_)
+                    | MidiControl::Param(..),
+                ) => {
                     let Some(kind) = kind else { return };
                     for target in show.strips() {
                         let target = target.strip_ref();
@@ -1009,6 +1145,9 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                 ),
             }
         });
+    if let (Some(MidiControl::Param(current, how)), Some(strip)) = (form.control, strip) {
+        param_picker(ui, form, show, strip, current, how);
+    }
     ui.add_space(space::S8);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S4;
@@ -1031,6 +1170,50 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     let pattern = form.pattern();
     let control = form.control;
     learn_and_add(ui, cx, show, pattern, control);
+}
+
+/// The parameters of `strip`, then what the binding does to the one picked:
+/// a range or a step for a number, Toggle or Set to for the other values.
+fn param_picker(
+    ui: &mut Ui,
+    form: &mut NewBinding,
+    show: &Show,
+    strip: StripRef,
+    current: ParamRef,
+    how: ParamUse,
+) {
+    ui.add_space(space::S8);
+    egui::ScrollArea::vertical()
+        .id_salt("midi-params")
+        .max_height(LINE * 8.0)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for target in show.strip_params(strip) {
+                let (what, whose) = param_text(show, target);
+                let label = match target {
+                    ParamRef::Fx(..) | ParamRef::FxBypass(_) | ParamRef::Plugin(..) => {
+                        format!("{what}, {whose}")
+                    }
+                    _ => what,
+                };
+                if list_row(ui, &label, "", current == target, true).clicked() {
+                    form.control = param_control(show, target);
+                }
+            }
+        });
+    let Ok((_, spec)) = show.param(&current) else {
+        return;
+    };
+    ui.add_space(space::S8);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
+        for choice in uses(&spec) {
+            let label = use_text(show, current, choice, &spec);
+            if toggle(ui, &label, true, how == choice, Token::Text, None).clicked() {
+                form.control = Some(MidiControl::Param(current, choice));
+            }
+        }
+    });
 }
 
 /// Learn, Add binding, and a hint that says what Learn can hear.
@@ -1062,11 +1245,13 @@ fn learn_and_add(
         {
             cx.view.setup.learning = !learning && can_learn;
         }
-        let ready = online && control.is_some() && pattern.is_some();
-        if action(ui, "Add binding", ready, false).clicked()
-            && let (Some(pattern), Some(control)) = (pattern, control)
+        let edit = pattern
+            .zip(control)
+            .and_then(|(pattern, control)| bind(show, pattern, control));
+        if action(ui, "Add binding", online && edit.is_some(), false).clicked()
+            && let Some(edit) = edit
         {
-            cx.transact(vec![bind(show, pattern, control)]);
+            cx.transact(vec![edit]);
         }
     });
     ui.add_space(space::S4);
@@ -1074,9 +1259,7 @@ fn learn_and_add(
     if let Some(InputReport::Failed(reason)) = midi {
         note(
             ui,
-            &format!(
-                "An engine MIDI input failed: {reason}. Learn hears only the inputs that run."
-            ),
+            &format!("An engine MIDI port failed: {reason}. Learn hears only the inputs that run."),
             Token::Warn,
         );
     }

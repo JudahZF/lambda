@@ -1,7 +1,7 @@
 //! The host settings on the Setup screen: the engine name, workers and
 //! budget; the rate, block size and channels of the audio I/O; the MIDI
-//! inputs; the network audio interfaces; a new plug-in scan; and a new
-//! session.
+//! inputs and outputs; the network audio interfaces; a new plug-in scan;
+//! and a new session.
 //!
 //! Each change is a `HostRequest::Change`. The host saves it and says when
 //! it takes effect. A change that starts a new session
@@ -73,6 +73,8 @@ pub enum Group {
     Audio,
     /// The MIDI inputs.
     Midi,
+    /// The MIDI outputs.
+    MidiOutputs,
     /// Tunnel and AES67 interfaces.
     Network,
 }
@@ -375,48 +377,57 @@ fn channels(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
         });
 }
 
-/// The MIDI inputs that exist, as switches; an input that is set and
-/// missing shows as missing.
-pub(super) fn midi_inputs(ui: &mut Ui, cx: &mut Cx<'_>) {
-    section(ui, "MIDI inputs");
+/// The MIDI inputs, or the MIDI outputs that get feedback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Direction {
+    /// The inputs, for the MIDI map and MIDI learn.
+    Inputs,
+    /// The outputs, for feedback to motor faders and lamps.
+    Outputs,
+}
+
+/// The MIDI ports of `direction` that exist, as switches; a port that is
+/// set and missing shows as missing.
+pub(super) fn midi_ports(ui: &mut Ui, cx: &mut Cx<'_>, direction: Direction) {
+    let (title, group) = match direction {
+        Direction::Inputs => ("MIDI inputs", Group::Midi),
+        Direction::Outputs => ("MIDI outputs", Group::MidiOutputs),
+    };
+    section(ui, title);
     let Some(settings) = cx.mirror.host_settings().cloned() else {
         text(ui, "Reading the host settings.", Role::Body, Token::Dim);
         return;
     };
-    let available = settings.midi_available.clone().unwrap_or_default();
+    let (set, listed) = match direction {
+        Direction::Inputs => (&settings.midi_inputs, &settings.midi_available),
+        Direction::Outputs => (&settings.midi_outputs, &settings.midi_outputs_available),
+    };
+    let available = listed.clone().unwrap_or_default();
     let mut names = available.clone();
-    names.extend(
-        settings
-            .midi_inputs
-            .iter()
-            .filter(|name| !available.contains(name))
-            .cloned(),
-    );
+    names.extend(set.iter().filter(|name| !available.contains(name)).cloned());
     if names.is_empty() {
-        text(ui, "No MIDI inputs found.", Role::Body, Token::Dim);
+        let none = match direction {
+            Direction::Inputs => "No MIDI inputs found.",
+            Direction::Outputs => "No MIDI outputs found.",
+        };
+        text(ui, none, Role::Body, Token::Dim);
     }
     for name in &names {
-        let on = settings.midi_inputs.contains(name);
+        let on = set.contains(name);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S8;
             let label = if on { "On" } else { "Off" };
             if toggle(ui, label, cx.online, on, Token::Text, Some(40.0)).clicked() {
-                let inputs: Vec<String> = if on {
-                    settings
-                        .midi_inputs
-                        .iter()
-                        .filter(|input| *input != name)
-                        .cloned()
-                        .collect()
+                let ports: Vec<String> = if on {
+                    set.iter().filter(|port| *port != name).cloned().collect()
                 } else {
-                    settings
-                        .midi_inputs
-                        .iter()
-                        .cloned()
-                        .chain([name.clone()])
-                        .collect()
+                    set.iter().cloned().chain([name.clone()]).collect()
                 };
-                send(cx, Group::Midi, vec![HostChange::MidiInputs(inputs)]);
+                let change = match direction {
+                    Direction::Inputs => HostChange::MidiInputs(ports),
+                    Direction::Outputs => HostChange::MidiOutputs(ports),
+                };
+                send(cx, group, vec![change]);
             }
             cell(ui, name, COLUMN - 48.0, Role::Body, Token::Text);
         });
@@ -425,10 +436,21 @@ pub(super) fn midi_inputs(ui: &mut Ui, cx: &mut Cx<'_>) {
         }
         ui.add_space(space::S4);
     }
-    if settings.midi_available.is_none() {
-        note(ui, "The engine cannot list its MIDI inputs.", Token::Warn);
+    match (direction, listed) {
+        (Direction::Inputs, None) => {
+            note(ui, "The engine cannot list its MIDI inputs.", Token::Warn);
+        }
+        (Direction::Outputs, None) => {
+            note(ui, "The engine cannot list its MIDI outputs.", Token::Warn);
+        }
+        (Direction::Outputs, Some(_)) => note(
+            ui,
+            "An output gets the value of each binding, for motor faders and lamps.",
+            Token::Dim,
+        ),
+        (Direction::Inputs, Some(_)) => {}
     }
-    outcome(ui, cx, Group::Midi);
+    outcome(ui, cx, group);
 }
 
 /// A text field for an interface. The draft holds the text while it
