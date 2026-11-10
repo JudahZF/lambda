@@ -16,6 +16,7 @@ use crate::fx::{
     dynamics::{Compressor, DualExpander, Expander, Gate},
     eq::{Eq4, Eq8, EqBand, HpLp},
     graphic_eq::GraphicEq,
+    limiter::Limiter,
     multiband::{DynamicEq, Multiband},
 };
 use crate::{FxKind, Kernel, KernelConfig, ParamId, SampleRate, Width};
@@ -214,15 +215,16 @@ impl Response {
 ///
 /// It covers [`FxKind::Compressor`] (every type), [`FxKind::Gate`],
 /// [`FxKind::Expander`], [`FxKind::DualExpander`],
-/// [`FxKind::CharacterCompressor`] (every model), [`FxKind::DeEsser`] and
-/// each band of [`FxKind::Multiband`].
+/// [`FxKind::CharacterCompressor`] (every model), [`FxKind::DeEsser`],
+/// [`FxKind::Limiter`] and each band of [`FxKind::Multiband`].
 ///
 /// The input level is the level that the kind's detector reads, in dBFS:
 /// the key after any key filter, as a peak, RMS or VU level as the type or
 /// model says. For a constant (DC) input with no key filter, it is the input
 /// level. For the de-esser it is the RMS level of the band-passed key; for a
-/// multiband band it is that band's level. The output level includes
-/// make-up, mix, band gain and output trim.
+/// multiband band it is that band's level. For the limiter it is the input
+/// sample peak before the drive. The output level includes make-up, mix,
+/// band gain, output trim and the limiter's drive.
 ///
 /// The gate curve is for a closed gate: it opens at the threshold. With
 /// hysteresis, an open gate closes only below `threshold - hysteresis`. The
@@ -242,6 +244,7 @@ enum Law {
     Character(crate::fx::character::CharacterCurve),
     DeEsser(crate::fx::deesser::DeEsserCurve),
     Multiband(crate::fx::multiband::MultibandCurve),
+    Limiter(crate::fx::limiter::LimiterCurve),
 }
 
 impl Transfer {
@@ -265,6 +268,7 @@ impl Transfer {
             }
             FxKind::DeEsser => Law::DeEsser(settle::<DeEsser>(params, rate)?.transfer()),
             FxKind::Multiband => Law::Multiband(settle::<Multiband>(params, rate)?.transfer()),
+            FxKind::Limiter => Law::Limiter(settle::<Limiter>(params, rate)?.transfer()),
             _ => return None,
         };
         Some(Self { law })
@@ -291,6 +295,7 @@ impl Transfer {
             Law::DualExpander(curve) => Some(curve.output_db(input_db)),
             Law::Character(curve) => Some(curve.output_db(input_db)),
             Law::DeEsser(curve) => Some(curve.output_db(input_db)),
+            Law::Limiter(curve) => Some(curve.output_db(input_db)),
         }
     }
 
@@ -503,8 +508,9 @@ mod tests {
 
     /// Each transfer curve agrees with its kernel's settled output level for
     /// constant levels around the threshold, within the spec tolerances:
-    /// 0.02 dB for the dynamics kinds, 0.05 dB for the character compressor
-    /// and 0.5 dB for the de-esser, which reads the RMS of a sine.
+    /// 0.02 dB for the dynamics kinds, 0.001 dB for the limiter, 0.05 dB
+    /// for the character compressor and 0.5 dB for the de-esser, which
+    /// reads the RMS of a sine.
     #[test]
     fn transfer_curves_match_settled_kernel_levels() {
         // Kind, parameters, band, levels in dBFS, tolerance in dB.
@@ -573,6 +579,11 @@ mod tests {
                 levels,
                 0.05,
             ));
+        }
+        for (drive, ceiling) in [(0.0, -1.0), (6.0, -1.0), (0.0, -6.0), (6.0, -6.0)] {
+            let levels: &[f32] = &[-20.0, -10.0, -7.0, -1.0, 0.0, 6.0];
+            let limiter = vec![(1, drive), (2, ceiling)];
+            cases.push((FxKind::Limiter, limiter, 0, levels, 0.001));
         }
         for band in [0, 3] {
             let mut multiband = vec![(4, 6.0), (5, -2.0)];
@@ -722,6 +733,7 @@ mod tests {
             K::CharacterCompressor,
             K::DeEsser,
             K::Multiband,
+            K::Limiter,
         ];
         for kind in FxKind::ALL {
             for odd in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -1e30] {
