@@ -1,16 +1,16 @@
 //! The MIDI map form of the Setup screen against the fake engine, on an
 //! `egui::Context` without a window: bindings for parameters that are not
-//! numbers.
+//! numbers, and scene steps.
 
 mod support;
 
 use lambda_model::{
-    ChannelParam, MidiAction, MidiBinding, MidiChannel, MidiMessage, MidiPattern, ParamRef,
-    ParamValue, SourceSide, U7,
+    BusParam, ChannelParam, MidiAction, MidiBinding, MidiChannel, MidiMessage, MidiPattern,
+    ParamRef, ParamValue, SceneStep, SourceSide, U7,
 };
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, contains, shows};
-use support::{KICK, demo_show};
+use support::{KICK, MAIN, demo_show};
 
 fn pattern(message: MidiMessage) -> MidiPattern {
     MidiPattern {
@@ -66,4 +66,56 @@ fn the_form_offers_toggle_for_a_switch_and_the_row_names_the_action() {
         }
     );
     assert!(contains(&painted, "→ set source to B, Kick"));
+}
+
+/// The form offers each scene step beside the recall; Learn binds the one
+/// picked, and the row names it.
+#[test]
+fn the_form_binds_a_scene_step_and_the_row_names_it() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.open(Screen::Setup);
+    let painted = ui.click_text("Scene step");
+    for words in ["Recall scene", "Go", "Next", "Previous", "Undo"] {
+        assert!(shows(&painted, words), "the form lacks {words:?}");
+    }
+    ui.click_text("Previous");
+    let note = pattern(MidiMessage::Note(U7::new(60).expect("a note")));
+    ui.click_text("Learn");
+    fake.send_midi(note);
+    let painted = ui.frames(3);
+    assert_eq!(
+        fake.show().midi.0,
+        [MidiBinding {
+            pattern: note,
+            action: MidiAction::Scene(SceneStep::Previous),
+        }]
+    );
+    assert!(contains(&painted, "→ Scene: Previous"));
+}
+
+/// The parameters come from the model: a stereo bus offers its trim,
+/// polarities and delay, and Toggle binds its right polarity.
+#[test]
+fn the_form_offers_the_bus_parameters_of_the_model() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.open(Screen::Setup);
+    ui.click_text("Parameter");
+    let painted = ui.click_text("Main");
+    for words in ["trim", "polarity", "right polarity", "delay"] {
+        assert!(shows(&painted, words), "the form lacks {words:?}");
+    }
+    let painted = ui.click_text("right polarity");
+    assert!(shows(&painted, "Toggle"));
+    let cc = pattern(MidiMessage::ControlChange(
+        U7::new(21).expect("a CC number"),
+    ));
+    ui.click_text("Learn");
+    fake.send_midi(cc);
+    ui.frames(3);
+    assert_eq!(
+        fake.show().midi.0[0].action,
+        MidiAction::Toggle(ParamRef::Bus(MAIN, BusParam::InvertRight))
+    );
 }
