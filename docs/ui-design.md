@@ -899,9 +899,14 @@ the host lists; a set port that is missing says so. A MIDI output gets the
 value of each binding (feedback for motor faders and lamps). Network audio has text fields for
 Tunnel paths A and B and the AES67 interface (`IPv4[/PREFIX]`, checked
 before Apply) and the PTP master switch with priority1. Plug-ins has "Scan
-again" and a Scanning state. The session has "Restart the engine". A
+again" and a Scanning state. On a host that runs plug-ins it then has one
+row per qualified platform and block size ("Native, 64 frames: rack time
+[300] µs", with "changed" on a row that the operator changed), the worker
+cap, Apply, "Reset to measured values" (only while a row is changed) and
+one line of help: a rack is refused when it has less time than this in a
+block; a lower value admits more plug-ins and can cause drop-outs. The session has "Restart the engine". A
 change that starts a new session (workers, budget, a new rate, the block
-size, the extra devices or an interface of the running clock, a restart) needs a second
+size, the extra devices, a rack time, the plug-in worker cap, a reset of the rack times or an interface of the running clock, a restart) needs a second
 click and says that audio stops for a moment; Esc cancels. Under each
 group, the host's answer: "Saved.", or "Not saved" with the reason.
 

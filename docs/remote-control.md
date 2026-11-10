@@ -393,7 +393,10 @@ may send it.
   count (absent: the machine default), the budget in percent (absent:
   70) and the extra Core Audio devices (key 12, absent: none): for each,
   in channel order, the UID, the name, the input and output counts that
-  it has in the channel layout and whether the host lists it now. The choices that the host knows: the MIDI inputs and the MIDI
+  it has in the channel layout and whether the host lists it now; and the
+  plug-in rack limits (key 13, only on a host that runs plug-ins): the
+  qualification rows of the platforms that it runs (platform, block size,
+  floor in µs, and whether the operator changed it) and the worker cap. The choices that the host knows: the MIDI inputs and the MIDI
   outputs (key 11) that exist now (each absent when it cannot list them),
   and the smallest and largest block size of the show's local device, when
   the device reports them.
@@ -423,6 +426,12 @@ may send it.
   the extra devices follow the clock device's, so a client adds a device
   at the end of the list. The host report (key 8, `devices`) says why
   connected extra devices are silent in the running session.
+- `HostChange::RackFloor { platform, block, floor_us }` (index 10) sets
+  the rack time floor of one row, or adds a row for a new block size:
+  floor 1 to 100 000 µs, block 1 to 256 frames. `ResetRackFloors` (11)
+  puts the default rows back. `PluginWorkers` (12) sets the worker cap, 1
+  to 64. Each starts a new session; a host that runs no plug-ins refuses
+  them. A lower floor admits more plug-ins and can cause drop-outs.
 - `Devices` lists the audio devices again. When the backends changed,
   every client gets new `Capabilities` before the answer, `Done`. The host
   lists devices only when a client asks.
@@ -473,7 +482,8 @@ A show that cannot run its racks is not admitted; `Rejected` or the host
 report's `unadmitted` gives the reason: `Racks` (more than 64),
 `RackPlugins` (more than 8 in one rack), `RackBlock` (block over 256
 frames), `PluginPlatform` (the platform is not qualified at this block
-size), `RackWindow` (too little worker time in the block), `PluginWorkers`
+size), `RackWindow` (too little worker time in the block: the floor of the
+host setting, `HostChange::RackFloor`), `PluginWorkers`
 (more worker processes than the cap) or `PluginCores` (no plug-in core
 set; Linux only, macOS has no plug-in cores).
 

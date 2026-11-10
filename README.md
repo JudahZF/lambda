@@ -287,7 +287,9 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   `--qualify PLATFORM:BLOCK:FLOOR_US` (repeat; replaces the default
   qualification table: on Linux the P1 smoke values, on macOS the values
   measured on 10 November 2026). `serve` prints the qualification table
-  and the plug-in notes.
+  and the plug-in notes. The Setup screen, "Plug-ins", changes the rack
+  time of each row and the worker cap too, and "Reset to measured values"
+  puts the default rows back; both write the same plug-in settings file.
   The host saves these options in
   the data directory settings. The desktop accepts the same MIDI, Tunnel,
   AES67, worker and budget options (but not `--name`).

@@ -790,7 +790,8 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
   value, and nothing is saved. The answer has one `HostEffect` per change
   (`HostChange::effect`): MIDI inputs and outputs open again at once; the block size,
   the extra devices, the Tunnel interfaces and the AES67 settings start a new session when the
-  running clock uses them, and the worker count and the budget always do;
+  running clock uses them, and the worker count, the budget and the
+  plug-in rack limits always do (a host without plug-ins refuses those);
   the engine name shows in DNS-SD and Tunnel from the next start of the
   program. A new session takes the path of `Host::restart`, after the
   answer. A new Tunnel interface stops the Tunnel device, and a new AES67
@@ -1612,6 +1613,19 @@ later in the block is refused (`RackWindow`).
 | native | 32 (660 µs), 64 (1320 µs), 128 (2640 µs) | 12, 24, 256 (not measured) |
 | Windows, mixed | none: macOS runs no Windows plug-ins | every size |
 
+**Rack limits are host settings.** A paired client reads the table in
+use and the worker cap (`HostSettings::plugins`, only on a host that runs
+plug-ins) and changes them (`HostChange::RackFloor`, `ResetRackFloors`,
+`PluginWorkers`; section 8.2). The host checks the values (floor 1 to
+100 000 µs, block 1 to 256 frames, cap 1 to 64), saves `plugins/settings`
+and starts a new session: the next engine admits racks with the new
+rules. A changed row stores the whole table in use with that row; a row
+for a new block size qualifies that size at the operator's risk. Reset
+stores no table, and so does a table that equals the default: a machine
+keeps the defaults of a newer Lambda until its operator changes a row.
+`--qualify` and `--plugin-workers` write the same file. A lower floor
+admits more plug-ins and can cause drop-outs.
+
 **Real-time risk.** In P1, a worker replacement after a miss stalled the
 driver thread for up to 32 ms. Superposition's soak already ran its
 supervision on another thread, so supervision on the driver thread was not
@@ -1687,7 +1701,8 @@ interfaces are set, it attaches the Network screen once
 - `devices` lists audio devices; `midi` lists MIDI input and output names.
 - The engine name, the MIDI inputs and outputs, the Tunnel and AES67 interfaces, AES67
   master mode, the worker count, the budget, the block size of a local
-  device and the extra Core Audio devices can also change from a paired client (`HostRequest::Change`,
+  device, the extra Core Audio devices and the plug-in rack times and
+  worker cap can also change from a paired client (`HostRequest::Change`,
   section 8.2), so a headless engine needs SSH only for the control port,
   the data directory, the redundancy role and the plug-in cores. Those
   stay command-line options: a wrong value can cut the operator off, or
@@ -1820,6 +1835,12 @@ a unit file and a README; it needs the glibc version that the README names.
   WebSocket message of at most 1 MiB, so a show with large states needs a
   chunked snapshot later. On Linux the host runs racks through the plug-in
   supervisor (section 8.9) and gives them to each session.
+- The plug-in rack limits are host settings with measured defaults
+  (10 November 2026). The operator changes the rack time floor of a row
+  and the worker cap on the Setup screen, or resets the rows to the
+  defaults, without `serve --qualify`. The defaults stay in the code, and
+  an unchanged machine stores no table, so it gets new measured defaults
+  with a new Lambda version (section 8.9).
 - Extra devices are a host setting; the layout uses stored counts
   (10 November 2026). A show on a local device keeps one clock device
   (`ClockSource::Local`), and the show format does not change: the extra
