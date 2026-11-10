@@ -1508,7 +1508,7 @@ a unit file and a README; it needs the glibc version that the README names.
 - An FX kind that the engine does not run is a placeholder (section 5):
   the show keeps it with all its settings and admission does not reject
   it. A new nested wire-enum value, including a new FX kind, requires a
-  protocol major version. `FxKind::Plugin` (12) and the kinds 13 to 26
+  protocol major version. `FxKind::Plugin` (12) and the kinds 13 to 27
   were added before the first release.
 - The native FX library covers the Allen & Heath Avantis set, DEEP models
   included, by function and circuit family, not by product emulation
@@ -1522,6 +1522,15 @@ a unit file and a README; it needs the glibc version that the README names.
   Compressor and Gate additions change the Qubit baseline contract.
   Avantis features that are not FX (the automatic mic mixer, duckers) are
   not in this set.
+- A look-ahead peak limiter, `FxKind::Limiter` (code 27, 10 November
+  2026), protects the main bus and in-ear mixes: no output sample is above
+  its ceiling, for any input (`spec/dsp/limiter.md`). It is PC only, an
+  insert like any other kind, in the Dynamics family. Its look-ahead is
+  fixed at 1.5 ms (72 frames at 48 kHz, 144 at 96 kHz), because a kernel's
+  latency is fixed and the compiler compensates it at plan time. The limit
+  is on sample peaks; true-peak (oversampled) limiting is not in it. A
+  stored calibration table of format 2 has no cost for it and does not
+  load (format 3); the host measures again.
 - A mute stops every send (9 November 2026). Before, a pre-fader send was
   taken before the mute, so a muted channel still played in every monitor
   mix. Now the mute applies to pre-fader sends too, as on the reference

@@ -12,6 +12,7 @@ pub mod enhancer;
 pub mod eq;
 pub mod gated_reverb;
 pub mod graphic_eq;
+pub mod limiter;
 pub mod modulation;
 pub mod multiband;
 pub mod pitch;
@@ -168,6 +169,7 @@ kernels! {
     PitchShift => pitch::PitchShift,
     Rotary => rotary::Rotary,
     BassEnhancer => enhancer::BassEnhancer,
+    Limiter => limiter::Limiter,
 }
 
 impl Fx {

@@ -68,6 +68,8 @@ pub enum FxKind {
     Rotary = 25,
     /// Sub-harmonic and harmonic bass enhancer.
     BassEnhancer = 26,
+    /// A look-ahead peak limiter: no output sample above the ceiling.
+    Limiter = 27,
 }
 
 /// A family of FX kinds: kinds that an operator finds together and that a
@@ -79,8 +81,8 @@ pub enum FxFamily {
     Eq,
     /// The graphic EQ: a fader for each band.
     GraphicEq,
-    /// Single-band dynamics: compressors, gates, expanders, the de-esser
-    /// and the transient shaper.
+    /// Single-band dynamics: compressors, gates, expanders, the de-esser,
+    /// the transient shaper and the limiter.
     Dynamics,
     /// The multiband compressor.
     Multiband,
@@ -125,7 +127,7 @@ impl FxFamily {
 
 impl FxKind {
     /// Every kind, in wire-code order.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::EqBand,
         Self::HpLp,
         Self::Eq4,
@@ -152,11 +154,12 @@ impl FxKind {
         Self::PitchShift,
         Self::Rotary,
         Self::BassEnhancer,
+        Self::Limiter,
     ];
 
     /// Every kind with a kernel in this crate, in wire-code order: all
     /// kinds but [`FxKind::Plugin`].
-    pub const KERNELS: [Self; 25] = [
+    pub const KERNELS: [Self; 26] = [
         Self::EqBand,
         Self::HpLp,
         Self::Eq4,
@@ -182,6 +185,7 @@ impl FxKind {
         Self::PitchShift,
         Self::Rotary,
         Self::BassEnhancer,
+        Self::Limiter,
     ];
 
     /// The name shown to operators.
@@ -213,6 +217,7 @@ impl FxKind {
             Self::PitchShift => "Pitch shifter",
             Self::Rotary => "Rotary speaker",
             Self::BassEnhancer => "Bass enhancer",
+            Self::Limiter => "Limiter",
         }
     }
 
@@ -232,7 +237,8 @@ impl FxKind {
             | Self::DualExpander
             | Self::DeEsser
             | Self::CharacterCompressor
-            | Self::TransientShaper => FxFamily::Dynamics,
+            | Self::TransientShaper
+            | Self::Limiter => FxFamily::Dynamics,
             Self::Multiband => FxFamily::Multiband,
             Self::Reverb | Self::GatedReverb | Self::Delay => FxFamily::Time,
             Self::Chorus | Self::Flanger | Self::Phaser | Self::PitchShift | Self::Rotary => {
@@ -263,6 +269,7 @@ impl FxKind {
                 | Self::CharacterCompressor
                 | Self::DualExpander
                 | Self::TransientShaper
+                | Self::Limiter
         )
     }
 

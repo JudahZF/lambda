@@ -11,9 +11,10 @@ use crate::plan::BlockFrames;
 
 /// The table format. Version 2 (9 November 2026): a strip op includes the
 /// mute gain that its pre-fader sends read, a source op applies it, and the
-/// bus input and stereo image ops are new. A table of an older version does not decode, so the
-/// host measures again.
-const FORMAT_VERSION: u16 = 2;
+/// bus input and stereo image ops are new. Version 3 (10 November 2026):
+/// the limiter kind (27) is new; an older table has no cost for it. A table
+/// of an older version does not decode, so the host measures again.
+const FORMAT_VERSION: u16 = 3;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -97,6 +98,9 @@ impl CostModel {
                     FxKind::PitchShift => [240, 270],
                     FxKind::Rotary => [400, 450],
                     FxKind::BassEnhancer => [120, 130],
+                    // 1.17 times the compressor, timed side by side at
+                    // 48 kHz and 256 frames.
+                    FxKind::Limiter => [85, 95],
                     // Plug-ins run in worker processes; v1 does not cost them.
                     FxKind::Plugin => [0, 0],
                 });
