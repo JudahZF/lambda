@@ -1,7 +1,9 @@
 # Lambda UI design
 
 Status: implemented 6 November 2026; mix mode (§4.1), the verbs (§3.1),
-names, the layer drag and the effect views (§5.1) 9 November 2026. It
+names, the layer drag and the effect views (§5.1) 9 November 2026; the
+Meters screen, the clip latch and the cue and output meters (§5a) 10
+November 2026. It
 replaces the Quanta Bench style (one monospace face, hairline columns,
 inverted selection). The style is
 Superposition's (`../superposition/docs/ui-design.md`), after T3 Code's
@@ -83,7 +85,9 @@ or dismisses the notice.
 
 The name bar sits at the bottom of every screen. Each strip has a 112 px
 tile in the mixer's layer: the strip colour as a top bar and a faint wash,
-the number in mono, the name, the post-fader level, and flags: `M` (warn)
+the number in mono, the name, the post-fader level (in its place, `Clip`
+beside a fault dot while the strip's clip latch is set; a click on it
+clears it, §5a), and flags: `M` (warn)
 when muted, `PFL` or `AFL` (info) when soloed, a fault dot when a rejection
 names it. A tile 96 px wide or more has a `Mix` chip at the right of its
 name, which makes the strip the active mix (§4.1). The tiles line up with
@@ -183,7 +187,11 @@ The layer's columns share the width between the rail and the main section,
 so a layer never scrolls. Columns past a layer's strips are empty and
 dashed. The main buses and the cue column stay at the right, after a
 divider; a layer may also hold a main bus. Over them, "+ Add bus" is always
-there.
+there. The cue column has the solo state, "When no solo" and the idle
+source, Clear solo, "Clear clips" (it clears every clip latch, §5a), then
+the cue level. When the engine sends the cue meter, the level has the cue
+bus meter beside it (left and right, after the cue level), with its clip
+latch over it.
 
 When the show has no bus, or no bus is patched to an output, a state
 line over the strips says so: a warn dot and `No main bus` or `No output`,
@@ -213,8 +221,10 @@ input picker) and the source side; the input meter; eight insert slots;
 Mute; PFL and AFL; Mix; pan; the fader with its post-fader meter and
 scales; `fader` and the level, or `Rejected`. The selected strip has the
 accent ring. A click on the card's free space selects it; a double-click
-opens it. A column narrower than 96 px (16 columns on a laptop) puts PFL
-and AFL on a row each, leaves out the fader and meter scales and the pan
+opens it. Over the fader, a line holds the clip latch: `Clip` beside a
+fault dot at the right, over the meter, while it is set; a click on it
+clears that strip (§5a). A column narrower than 96 px (16 columns on a
+laptop) puts PFL and AFL on a row each, leaves out the fader and meter scales and the pan
 reading, and shortens "No input" to "None" and "+ Add FX" to "+ FX".
 
 An insert slot shows its number, the FX name, and at the right the gain
@@ -438,10 +448,58 @@ While a view shows, it asks the mirror for its meters in each frame
 (`Mirror::watch`): the detail meters of its FX, and for the EQ and graphic
 EQ views the spectrum. The session subscribes again when that changes, and
 after a frame with no view it subscribes without them. A subscription
-replaces the last one, so each one also holds the strips, telemetry and
-MIDI. It asks only for what `Capabilities::meters` offers; without it, the
+replaces the last one, so each one also holds the strips, the cue and
+output meters (§5a), telemetry and MIDI. It asks only for what `Capabilities::meters` offers; without it, the
 views have no Input, Output, Detector or analyser. A detail value that is
 older than 0.5 s shows as none.
+
+## 5a. Meters
+
+The Meters screen (`screens/meters.rs`, the tab after Strip) shows every
+meter at once, in sections: Channels, Buses, Outputs and Cue. Each section
+is a row of cells that wraps to the window width; the screen scrolls when
+the show is large, and only the cells in view are drawn. A cell is 48 px
+wide: the latch line, a vertical meter 132 px tall (one bar per audio
+channel), then the number in mono 10 px and the name, cut to fit.
+
+- Channels and Buses, in show order, numbered as on the mixer (`01`, `M1`,
+  `B1`). A strip's meter reads the tap of the tap choice over the
+  sections: Input, Pre fader or Post fader (the default; `View::meters`,
+  UI state). Beside it, a 3 px bar falls from the top in warn: the
+  largest gain reduction of the strip's running inserts, 0 to 24 dB. A
+  click on a strip's cell selects it; a double-click opens it on the strip
+  page.
+- Outputs: each I/O output channel that has a patch, in channel order,
+  `Out 3` with the name of its source. Cue: the cue bus, left and right.
+  Both only when the engine sends the cue and output meters
+  (`Capabilities::meters`).
+- A show with no channels and no buses shows one line: `Nothing to meter:
+  the show has no channels and no buses.`
+
+Every meter shows the level with the held peak (1.5 s, then 20 dB/s). The
+segments over -3 dBFS are in the fault colour when lit. The top segment
+is the peak lamp: warn while the held peak is within 3 dB of full scale,
+with no word.
+
+A meter latches clip when a sample peak at any of its taps reaches -0.1
+dBFS (the engine's peak is the largest of its meter interval, so no over
+is missed). The latch is `Clip` beside a fault dot: in the cell's latch
+line, on the mixer column over the fader, on the name bar tile in place
+of the level (not while the tile shows its send in a mix), and on the cue
+column. It stays until the operator clears
+it: a click on it clears that meter, and "Clear clips" (here and in the
+cue column) clears all. The latches are UI state (`View::meters`): each
+client has its own. The mirror keeps the time of each meter's latest over
+and the view the time of each clear, so a meter is latched while its
+latest over is after its latest clear.
+
+The session subscribes to the meters of every strip on every screen, so
+the latch sees strips that are not on the shown layer. The engine meters
+every strip on the DSP side anyway (architecture §5.2); a subscription
+only adds the strips to the 30 Hz frame. When `Capabilities::meters` says
+so, it also subscribes to the cue and output meters, on every screen; an
+engine without them gets no such request, and the UI shows no cue or
+output meter.
 
 ## 6. Setup
 
@@ -486,6 +544,11 @@ after the number, `In 3 · capture_3`, cut at its start when long.
 Over the input list, "All to A" and "All to B" put every channel on one
 source in one request: a virtual soundcheck plays the recording on source
 B.
+
+In the list, each output that a bus, the cue bus or a direct output feeds
+has a small vertical meter after its picker, one bar per channel, of the
+signal as it leaves the engine, when the engine sends the output meters.
+The matrix has no meters.
 
 The matrix has two grids in scroll areas: channels against backend inputs
 (Source A or B, chosen over the grid), and output sources (buses, the cue
