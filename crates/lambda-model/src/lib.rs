@@ -46,7 +46,7 @@ pub use aes67::{
 };
 pub use control::{
     DEFAULT_OSC_PORT, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern,
-    OscSettings, U7,
+    OscSettings, SceneStep, U7,
 };
 pub use edit::{Change, Edit, InsertSlot};
 pub use error::ModelError;

@@ -23,8 +23,8 @@ use egui::{Rect, Sense, Ui, Vec2};
 use lambda_dsp::{ParamDesc, ParamId, ParamKind};
 use lambda_model::{
     BusParam, ChannelParam, ClockSource, Edit, FxId, MidiAction, MidiMessage, MidiPattern,
-    ObjectRef, OscSettings, ParamRef, ParamValue, PtpDomain, SendParam, Show, ShowId, Solo,
-    SourceSide, Starter, Strip, StripRef, Tap, ValueSpec,
+    ObjectRef, OscSettings, ParamRef, ParamValue, PtpDomain, SceneStep, SendParam, Show, ShowId,
+    Solo, SourceSide, Starter, StereoMode, Strip, StripRef, Tap, ValueSpec,
 };
 use lambda_protocol::{
     BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, InputReport, RequestId, Response,
@@ -33,6 +33,7 @@ use lambda_protocol::{
 
 use crate::app::{Armed, Command, Cx};
 use crate::edits::{MessageKind, MidiControl, NewBinding, ParamUse, bind, uses};
+use crate::screens::editor::mode_name;
 use crate::screens::notice::object_name;
 use crate::screens::patch::{backend_kind, clock_identity, ptp_state};
 use crate::theme::widgets::{
@@ -931,6 +932,12 @@ fn value_text(show: &Show, target: ParamRef, value: ParamValue) -> String {
         ParamValue::Solo(Solo::Off) => "off".to_owned(),
         ParamValue::Solo(Solo::Pfl) => "PFL".to_owned(),
         ParamValue::Solo(Solo::Afl) => "AFL".to_owned(),
+        ParamValue::Number(n)
+            if matches!(target, ParamRef::Channel(_, ChannelParam::StereoMode)) =>
+        {
+            StereoMode::from_number(n)
+                .map_or_else(|| n.to_string(), |mode| mode_name(mode).to_owned())
+        }
         ParamValue::Number(n) => {
             let desc = match target {
                 ParamRef::Fx(fx, param) => fx_desc(show, fx, param),
@@ -950,7 +957,8 @@ fn value_text(show: &Show, target: ParamRef, value: ParamValue) -> String {
 }
 
 /// What a MIDI action does, in words: `Kick fader`, `Recall 3 Verse`,
-/// `toggle bypass, Compressor on Vox insert 1`, `set source to B, Vox`.
+/// `toggle bypass, Compressor on Vox insert 1`, `set source to B, Vox`,
+/// `Scene: Go`.
 pub fn action_text(show: &Show, action: &MidiAction) -> String {
     let strip = |strip: StripRef| object_name(Some(show), &[], strip.into());
     match *action {
@@ -983,6 +991,17 @@ pub fn action_text(show: &Show, action: &MidiAction) -> String {
             let (what, whose) = param_text(show, target);
             format!("set {what} to {}, {whose}", value_text(show, target, value))
         }
+        MidiAction::Scene(step) => format!("Scene: {}", step_text(step)),
+    }
+}
+
+/// A scene step in words.
+const fn step_text(step: SceneStep) -> &'static str {
+    match step {
+        SceneStep::Go => "Go",
+        SceneStep::Next => "Next",
+        SceneStep::Previous => "Previous",
+        SceneStep::Undo => "Undo",
     }
 }
 
@@ -1026,16 +1045,18 @@ enum ControlKind {
     Pan,
     Mute,
     Scene,
+    Step,
     CueLevel,
     Param,
 }
 
 impl ControlKind {
-    const ALL: [(Self, &'static str); 6] = [
+    const ALL: [(Self, &'static str); 7] = [
         (Self::Fader, "Fader"),
         (Self::Pan, "Pan"),
         (Self::Mute, "Mute"),
-        (Self::Scene, "Scene"),
+        (Self::Scene, "Recall scene"),
+        (Self::Step, "Scene step"),
         (Self::CueLevel, "Cue level"),
         (Self::Param, "Parameter"),
     ];
@@ -1046,13 +1067,14 @@ impl ControlKind {
             MidiControl::Pan(_) => Self::Pan,
             MidiControl::Mute(_) => Self::Mute,
             MidiControl::Scene(_) => Self::Scene,
+            MidiControl::Step(_) => Self::Step,
             MidiControl::CueLevel => Self::CueLevel,
             MidiControl::Param(..) => Self::Param,
         }
     }
 
-    /// The control of this kind on `strip`, or on the first scene. For
-    /// `Param`, the first parameter of the strip with its default use.
+    /// The control of this kind on `strip`, or on the first scene, or Go.
+    /// For `Param`, the first parameter of the strip with its default use.
     fn control(self, show: &Show, strip: Option<StripRef>) -> Option<MidiControl> {
         let strip = strip.or_else(|| show.strips().next().map(Strip::strip_ref));
         match self {
@@ -1063,6 +1085,7 @@ impl ControlKind {
                 .scenes
                 .first()
                 .map(|scene| MidiControl::Scene(scene.id)),
+            Self::Step => Some(MidiControl::Step(SceneStep::Go)),
             Self::CueLevel => Some(MidiControl::CueLevel),
             Self::Param => param_control(show, *show.strip_params(strip?).first()?),
         }
@@ -1140,6 +1163,13 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                         let label = format!("{:>3}  {}", scene.number, scene.name);
                         if list_row(ui, &label, "", current == scene.id, true).clicked() {
                             form.control = Some(MidiControl::Scene(scene.id));
+                        }
+                    }
+                }
+                Some(MidiControl::Step(current)) => {
+                    for step in SceneStep::ALL {
+                        if list_row(ui, step_text(step), "", current == step, true).clicked() {
+                            form.control = Some(MidiControl::Step(step));
                         }
                     }
                 }

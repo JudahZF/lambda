@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lambda_model::{Change, ParamRef, Show};
 use lambda_protocol::{
-    ClientHello, ClientMessage, EngineMessage, PROTOCOL_VERSION, Request, RequestId, Response,
-    Revision, StateMode, Subscribe,
+    ClientHello, ClientMessage, EngineMessage, Failure, PROTOCOL_VERSION, Request, RequestId,
+    Response, Revision, StateMode, Subscribe,
 };
 
 use crate::clients::{ClientHandle, Disconnected, Hub};
@@ -181,7 +181,12 @@ impl ControlLink {
             (Some(Pending::Request(expected)), Response::Committed(revision)) if id == expected => {
                 self.pending = Some(Pending::Commit(revision));
             }
-            (Some(Pending::Request(expected)), Response::Done) if id == expected => {
+            // Go with no next scene, or Undo with no recall to take back:
+            // a press that does nothing, not a rejected request.
+            (
+                Some(Pending::Request(expected)),
+                Response::Done | Response::Failed(Failure::NothingToRecall),
+            ) if id == expected => {
                 self.pending = None;
             }
             (Some(Pending::Request(expected)), _) if id == expected => {
@@ -207,7 +212,7 @@ mod tests {
         Change, Channel, ChannelId, ChannelParam, ClockSource, InsertCount, ParamRef, ParamSet,
         ParamValue, ShowId,
     };
-    use lambda_protocol::{Delta, EngineHello, EngineId, RunId, Subscribed};
+    use lambda_protocol::{Delta, EngineHello, EngineId, RunId, SceneRequest, Subscribed};
 
     use crate::clients::{Inbound, Inbox};
 
@@ -317,5 +322,38 @@ mod tests {
         );
         assert!(!link.ready().unwrap().channels[0].mute);
         assert_eq!(link.ready().unwrap().channels[0].fader_db, -20.0);
+    }
+
+    /// Go with no next scene and Undo with nothing to take back do
+    /// nothing: the link is ready again and counts no rejection. Another
+    /// failure is a rejection.
+    #[test]
+    fn nothing_to_recall_is_not_a_rejection() {
+        let (hub, mut inbox) = Inbox::new();
+        let rejected = Arc::new(AtomicU64::new(0));
+        let mut link = ControlLink::new(&hub, Arc::clone(&rejected)).unwrap();
+        inbox.drain();
+        let show = Show::new(
+            ShowId::generate(),
+            "Scenes",
+            SampleRate::Hz48000,
+            ClockSource::Local(String::new()),
+        );
+        snapshot(&mut link, &mut inbox, &show, Revision(0));
+        for (failure, count) in [(Failure::NothingToRecall, 0), (Failure::NotInControl, 1)] {
+            link.send(Request::Scene(SceneRequest::Go)).unwrap();
+            let events = inbox.drain();
+            let [Inbound::Message(client, ClientMessage::Request(id, _))] = events.as_slice()
+            else {
+                panic!("missing scene request")
+            };
+            inbox.send(
+                *client,
+                EngineMessage::Response(*id, Box::new(Response::Failed(failure))),
+            );
+            link.poll().unwrap();
+            assert!(link.ready().is_some(), "{failure:?} ends the request");
+            assert_eq!(rejected.load(Ordering::Relaxed), count, "{failure:?}");
+        }
     }
 }

@@ -455,6 +455,7 @@ impl Show {
                 MidiAction::RecallScene(scene) => {
                     self.scene(scene)?;
                 }
+                MidiAction::Scene(_) => {}
                 MidiAction::Toggle(target) => {
                     if self.param(&target)?.1 != ValueSpec::Switch {
                         return Err(ModelError::MidiTarget(target));

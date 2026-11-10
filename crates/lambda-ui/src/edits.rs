@@ -423,6 +423,8 @@ pub enum MidiControl {
     Mute(StripRef),
     /// Recalls a scene.
     Scene(SceneId),
+    /// Steps through the scenes: Go, Next, Previous or Undo.
+    Step(lambda_model::SceneStep),
     /// The cue level, [`MIDI_FLOOR_DB`] to the top.
     CueLevel,
     /// Any parameter of a strip, and how the binding changes it.
@@ -521,6 +523,7 @@ impl MidiControl {
             },
             Self::Mute(strip) => MidiAction::ToggleMute(strip),
             Self::Scene(scene) => MidiAction::RecallScene(scene),
+            Self::Step(step) => MidiAction::Scene(step),
             Self::CueLevel => level(ParamRef::CueLevel),
             Self::Param(target, how) => {
                 let (_, spec) = show.param(&target).ok()?;

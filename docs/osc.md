@@ -18,44 +18,76 @@ listener sends datagrams only to subscribers (see "Feedback").
 ## Addresses
 
 Each datagram contains one OSC message. A set message has exactly one
-argument; `/lambda/subscribe` and `/lambda/unsubscribe` have none or one.
-Addresses and parameter keys are case-sensitive. Wildcards do not match.
+argument. A scene trigger and `/lambda/subscribe` and `/lambda/unsubscribe`
+have none or one. Addresses and parameter keys are case-sensitive.
+Wildcards do not match.
+
+### Scenes
 
 | Address | OSC type | Value | Feedback |
 | --- | --- | --- | --- |
 | `/lambda/scene/recall` | `i` (int32) | The stored scene number, 0 to 65535. This is `Scene.number`, not the scene's list position. | no |
-| `/lambda/channel/<n>/fader` | `f` (float32) | Fader level in dB, at most +10. Negative infinity means off. | yes |
-| `/lambda/channel/<n>/mute` | `i` | 0: unmute; 1: mute. | yes |
-| `/lambda/channel/<n>/pan` | `f` | -1: left; 0: centre; +1: right. Stereo strips use balance. | yes |
-| `/lambda/channel/<n>/trim` | `f` | Channel trim in dB, -24 to +24. | yes |
-| `/lambda/channel/<n>/solo` | `i` | 0: off; 1: PFL; 2: AFL. | yes |
-| `/lambda/channel/<n>/send/<b>/level` | `f` | The level of the send to bus `<b>` in dB, at most +10. Negative infinity means off. | yes |
-| `/lambda/channel/<n>/send/<b>/on` | `i` | The send to bus `<b>`: 0 off; 1 on. | yes |
-| `/lambda/bus/<n>/fader` | `f` | Bus fader level in dB, with the same range as a channel. | yes |
-| `/lambda/bus/<n>/mute` | `i` | 0: unmute; 1: mute. | yes |
-| `/lambda/bus/<n>/pan` | `f` | Pan or balance, -1 to +1. | yes |
-| `/lambda/bus/<n>/solo` | `i` | 0: off; 1: PFL; 2: AFL. | yes |
-| `/lambda/bus/<n>/send/<b>/level` | `f` | The level of the bus's send to bus `<b>`, in dB. | yes |
-| `/lambda/bus/<n>/send/<b>/on` | `i` | The bus's send to bus `<b>`, 0 or 1. | yes |
-| `/lambda/id/<uuid>/fader` | `f` | Channel or bus fader level in dB. | as the numbered form |
-| `/lambda/id/<uuid>/mute` | `i` | Channel or bus mute, 0 or 1. | as the numbered form |
-| `/lambda/id/<uuid>/pan` | `f` | Channel or bus pan or balance, -1 to +1. | as the numbered form |
-| `/lambda/id/<uuid>/trim` | `f` | Channel trim in dB. A bus has no trim. | as the numbered form |
-| `/lambda/id/<uuid>/solo` | `i` | Channel or bus solo, 0 to 2. | as the numbered form |
-| `/lambda/id/<uuid>/send/<bus uuid>/level` | `f` | The level of the send to that bus, in dB. | as the numbered form |
-| `/lambda/id/<uuid>/send/<bus uuid>/on` | `i` | The send to that bus, 0 or 1. | as the numbered form |
-| `/lambda/fx/<instance uuid>/<param key>` | `f` | An FX parameter, in its catalogue units and range. | yes |
-| `/lambda/fx/<instance uuid>/bypass` | `i` | FX bypass: 0 in; 1 bypassed. | yes |
-| `/lambda/subscribe` | none, or `i` | Starts or renews feedback. The optional int32 is the reply port, 1 to 65535. | — |
-| `/lambda/unsubscribe` | none, or `i` | Ends feedback to the sender's IP address and that port. | — |
+| `/lambda/scene/go` | none, `i` or `f` | Recalls the next scene (`SceneRequest::Go`). | no |
+| `/lambda/scene/next` | none, `i` or `f` | Moves the next scene one scene up, with no recall (`SceneRequest::Next`). | no |
+| `/lambda/scene/previous` | none, `i` or `f` | Moves the next scene one scene down, with no recall (`SceneRequest::Previous`). | no |
+| `/lambda/scene/undo` | none, `i` or `f` | Takes back the last recall (`SceneRequest::Undo`). | no |
+| `/lambda/scene/pointer/next` | `i` | Feedback only: the number of the next scene, the one that Go recalls; -1 for none. | yes |
+| `/lambda/scene/pointer/last` | `i` | Feedback only: the number of the scene that was recalled last; -1 for none. | yes |
+
+A scene trigger acts on a message with no argument, or with one int32 or
+float32 that is not 0 (control surfaces send a button as a float32). A
+value of 0 is a button's release: it does nothing and counts as ignored.
+Any other argument is ignored. Go with no next scene
+and Undo with no recall to take back do nothing; the engine answers
+`Failed(NothingToRecall)`, and the listener does not count that as
+rejected. The pointer numbers use -1 for none because 0 is a valid scene
+number. The listener ignores a message to a pointer address.
+
+### Strips
+
+`<s>` is `channel/<n>`, `bus/<n>` or `id/<uuid>` (see below). Each address
+has feedback, in the numbered form.
+
+| Address | OSC type | Value | Strips |
+| --- | --- | --- | --- |
+| `/lambda/<s>/fader` | `f` (float32) | Fader level in dB, at most +10. Negative infinity means off. | all |
+| `/lambda/<s>/mute` | `i` | 0: unmute; 1: mute. | all |
+| `/lambda/<s>/pan` | `f` | -1: left; 0: centre; +1: right. Stereo strips use balance. | all |
+| `/lambda/<s>/trim` | `f` | Trim in dB, -24 to +24. On a bus, the trim of the summed sources. | all |
+| `/lambda/<s>/polarity` | `i` | Polarity invert of the left (or mono) side: 0 normal; 1 inverted. | all |
+| `/lambda/<s>/polarity/right` | `i` | Polarity invert of the right side, 0 or 1. | stereo |
+| `/lambda/<s>/solo` | `i` | 0: off; 1: PFL; 2: AFL. | all |
+| `/lambda/<s>/align` | `f` | Alignment delay in ms, 0 to 10. | channels |
+| `/lambda/<s>/source` | `i` | The active source: 0 A; 1 B. | channels |
+| `/lambda/<s>/stereo/mode` | `i` | The stereo mode code, 0 to 5 (`StereoMode::code`). | stereo channels |
+| `/lambda/<s>/stereo/width` | `f` | The stereo width in percent, 0 to 100. | stereo channels |
+| `/lambda/<s>/delay` | `f` | Bus delay in ms, 0 to 680. | buses |
+| `/lambda/<s>/followpan` | `i` | 1: a post-fader source arrives through the sending strip's pan; 0: not. | stereo buses |
+| `/lambda/<s>/send/<b>/level` | `f` | The level of the send to bus `<b>` in dB, at most +10. Negative infinity means off. | all |
+| `/lambda/<s>/send/<b>/on` | `i` | The send to bus `<b>`: 0 off; 1 on. | all |
+
+A strip that does not have the parameter (a stereo-only value on a mono
+strip, a channel value on a bus) ignores the message and sends no
+feedback for it.
 
 `<n>` is the **1-based operator order** in the current show's channel or bus
 list, and `<b>` is the 1-based order of the bus that receives the send.
-Reordering a strip changes its numbered address. The ID form uses the
-strip's stable UUID and does not change when the strip moves or is renamed.
-The ID must name a channel or a bus; it cannot name an FX instance or scene.
-In the ID form, the bus of a send is its UUID too. A send address works only
-for a send that exists.
+Reordering a strip changes its numbered address. The ID form
+`/lambda/id/<uuid>` uses the strip's stable UUID and does not change when
+the strip moves or is renamed. The ID must name a channel or a bus; it
+cannot name an FX instance or scene. In the ID form, the bus of a send is
+its UUID too: `/lambda/id/<uuid>/send/<bus uuid>/level`. A send address
+works only for a send that exists.
+
+### FX, cue and subscriptions
+
+| Address | OSC type | Value | Feedback |
+| --- | --- | --- | --- |
+| `/lambda/fx/<instance uuid>/<param key>` | `f` | An FX parameter, in its catalogue units and range. | yes |
+| `/lambda/fx/<instance uuid>/bypass` | `i` | FX bypass: 0 in; 1 bypassed. | yes |
+| `/lambda/cue/level` | `f` | The cue bus level in dB, at most +10. Negative infinity means off. | yes |
+| `/lambda/subscribe` | none, or `i` | Starts or renews feedback. The optional int32 is the reply port, 1 to 65535. | — |
+| `/lambda/unsubscribe` | none, or `i` | Ends feedback to the sender's IP address and that port. | — |
 
 `<instance uuid>` is the stable UUID of an allocated FX instance, not its
 insert position. `<param key>` is the exact `ParamDesc.key` from that FX
@@ -65,9 +97,12 @@ switches and choices also use float32 arguments, but their values must be
 whole numbers accepted by the catalogue. OSC pan values are converted to the
 model's -100 to +100 scale.
 
-OSC cannot address the active source, polarity, the alignment delay, a
-send's pan and tap, the cue level or plug-in parameters. MIDI and the
-WebSocket protocol can.
+OSC cannot address a send's pan and tap or plug-in parameters. MIDI and
+the WebSocket protocol can.
+
+The strip keys are one table in `lambda-host` (`osc::KEYS`): key, channel
+parameter, bus parameter and argument type. Both the parsing of an address
+and the feedback use it, so a new strip parameter needs one row there.
 
 ## Feedback
 
@@ -78,9 +113,10 @@ source port when it names none.
 - **First burst.** Each subscribe message queues the current value of every
   address that has feedback, for every strip in order (the channels, then
   the buses; each with its base parameters, its sends, the FX in insert
-  order and its solo).
+  order and its solo), then the cue level and the two scene pointers.
 - **Changes.** Then the listener sends every change of those values, from
-  any cause: an OSC sender, MIDI, a client, a scene recall. A scene recall
+  any cause: an OSC sender, MIDI, a client, a scene recall. A recall, Go,
+  Next, Previous or Undo sends the scene pointers that changed. A scene recall
   with a ramp sends each target value once: the numbers and a mute that
   turns on when the recall starts, the other switches when the ramp ends
   (the engine commits them then). After a
@@ -89,9 +125,10 @@ source port when it names none.
   subscriber; a reordered strip so gets the values of its new number.
 - **Form.** Each feedback message is the message that sets that value: the
   numbered form for strips and sends, the UUID form for FX, with the
-  argument type of the table above. A fader that is off sends negative
-  infinity; pan sends -1 to +1; mute, send on and bypass send 0 or 1; solo
-  sends 0, 1 or 2.
+  argument type of the tables above. A fader that is off sends negative
+  infinity; pan sends -1 to +1; mute, polarity, follow pan, send on and
+  bypass send 0 or 1; the source sends 0 or 1; the stereo mode sends 0 to
+  5; solo sends 0, 1 or 2. The scene pointers are feedback only.
 - **Time.** A subscription lasts 60 seconds (`osc::SUBSCRIPTION`) after its
   last subscribe message. Send `/lambda/subscribe` again before then, for
   example every 30 seconds; each one also queues the first burst again.
@@ -115,7 +152,7 @@ again.
 The listener attaches its own `ClientHandle` to the host's client hub. It
 sends a protocol hello, requests a show snapshot, and follows committed
 deltas. It subscribes again after a new engine hello. It sends parameter
-sets and scene recall requests through that handle, not directly to the DSP
+sets and scene requests through that handle, not directly to the DSP
 or to a copy of the model. Feedback comes from the same deltas, on the
 listener's own thread.
 
@@ -136,17 +173,21 @@ messages in a datagram, additional arguments, trailing bytes and types other
 than the exact int32 or float32 type above are not supported. They are
 ignored. Malformed packets, unknown addresses or IDs, missing scene numbers,
 NaN, positive infinity and out-of-range values are also ignored, and so is a
-set message with no argument. Negative infinity is valid only for a fader
-and a send level.
+set message with no argument. Negative infinity is valid only for a fader,
+a send level and the cue level. A whole number (the source, the stereo
+mode) must be an int32, not a float32.
 
 `OscServer::stats()` reports counters since the listener started:
 
 - `received`: UDP datagrams received.
 - `sent`: requests sent to the engine, not acknowledgements or guaranteed commits.
-- `ignored`: malformed, unsupported, unknown or out-of-range datagrams, and
-  subscribe messages beyond the 8 subscribers.
+- `ignored`: malformed, unsupported, unknown or out-of-range datagrams, scene
+  triggers with a value of 0, and subscribe messages beyond the 8
+  subscribers.
 - `rejected`: requests that the engine rejected after local validation, for
-  example if another client removed the target before the request arrived.
+  example if another client removed the target before the request arrived,
+  or a scene request while the engine follows in a protected group. Go and
+  Undo with nothing to recall are not rejections.
 - `subscriptions`: subscribe and unsubscribe messages that the listener took.
 - `replies`: feedback datagrams sent.
 
@@ -162,7 +203,11 @@ stops its worker, releases the socket and detaches its engine client.
 /lambda/channel/2/pan           ,f 0.25
 /lambda/channel/2/send/3/level  ,f -10.0
 /lambda/channel/2/solo          ,i 1
+/lambda/channel/3/stereo/mode   ,i 2
+/lambda/bus/2/polarity/right    ,i 1
 /lambda/scene/recall            ,i 42
+/lambda/scene/go
+/lambda/scene/next              ,i 1
 /lambda/subscribe               ,i 9001
 /lambda/unsubscribe             ,i 9001
 ```

@@ -1651,3 +1651,28 @@ fn midi_actions_and_outputs_round_trip_and_match_the_schema() {
     round_trip(&request);
     assert_matches_schema("client-message", &cbor::encode(&request), "MidiOutputs");
 }
+
+/// Each scene step (MIDI action 5) is valid in a show, round-trips and
+/// matches the schema with its CBOR codes.
+#[test]
+fn scene_step_actions_round_trip_and_match_the_schema() {
+    use lambda_model::{MidiAction, MidiBinding, SceneStep};
+    let mut show = example_show();
+    for (n, step) in (40..).zip(SceneStep::ALL) {
+        show.midi.0.push(MidiBinding {
+            pattern: MidiPattern {
+                channel: MidiChannel::new(0).unwrap(),
+                message: MidiMessage::Note(U7::new(n).unwrap()),
+            },
+            action: MidiAction::Scene(step),
+        });
+    }
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with scene steps");
+    // [5, 3]: the Undo step.
+    assert_eq!(
+        cbor::encode(&MidiAction::Scene(SceneStep::Undo)),
+        [0x82, 0x05, 0x03]
+    );
+}

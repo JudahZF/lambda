@@ -968,7 +968,7 @@ fn stereo_image(ui: &mut Ui, cx: &mut Cx<'_>, channel: &lambda_model::Channel, i
 }
 
 /// The short name of a stereo mode.
-const fn mode_name(mode: StereoMode) -> &'static str {
+pub(crate) const fn mode_name(mode: StereoMode) -> &'static str {
     match mode {
         StereoMode::LeftRight => "L/R",
         StereoMode::RightLeft => "R/L",

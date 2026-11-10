@@ -581,14 +581,18 @@ network audio, plug-ins and the session.
 
 A MIDI map row says what the binding does in words: "Ch 1  CC 7 → Kick
 fader", "Ch 1  CC 20 → toggle bypass, Compressor on Vox insert 2", "Ch 1
-Note 36 → set source to B, Vox". The new binding picks Fader, Pan, Mute,
-Scene, Cue level or Parameter. Parameter lists the strips, then the
-parameters of the strip (base, sends, FX, solo), then what the binding
-does, as the parameter's values allow: a continuous number has Range; an
-FX toggle or choice has Step (a knob steps through the values) and "Set
-to" each value, with its label; a switch (mute, polarity, send on, FX
-bypass) has Toggle, "Set to on" and "Set to off"; the source, a send tap
-and solo have "Set to" each value. Learn then binds the next message, or
+Note 36 → set source to B, Vox", "Ch 1  Note 60 → Scene: Go". The new
+binding picks Fader, Pan, Mute, Recall scene, Scene step, Cue level or
+Parameter. Recall scene lists the scenes. Scene step lists Go, Next,
+Previous and Undo: each press steps through the scenes as the Scenes
+screen's buttons do. Parameter lists the strips, then the parameters of
+the strip (base, sends, FX, solo), then what the binding does, as the
+parameter's values allow: a continuous number has Range; an FX toggle or
+choice has Step (a knob steps through the values) and "Set to" each value,
+with its label; a stereo mode has Step and "Set to" each code, 0 to 5; a
+switch (mute, polarity, follow pan, send on, FX bypass) has Toggle, "Set
+to on" and "Set to off"; the source, a send tap and solo have "Set to"
+each value. Learn then binds the next message, or
 Add binding the message entered by hand.
 
 The Show card has the running show's name, Rename, Save, "Save as…" and
