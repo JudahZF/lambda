@@ -34,6 +34,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 | [pitch.md](pitch.md) | Pitch shifter and doubler (PC only) | `PitchShift` (24) |
 | [rotary.md](rotary.md) | Rotary speaker (PC only) | `Rotary` (25) |
 | [limiter.md](limiter.md) | Look-ahead peak limiter (PC only) | `Limiter` (27) |
+| [generator.md](generator.md) | Signal generator (sine, white and pink noise) and talkback, sources of buses | none |
 
 ## Document format
 

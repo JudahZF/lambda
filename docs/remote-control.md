@@ -592,6 +592,29 @@ that goes away cannot leave key listen on. It changes no other output. An
 engine without a cue output, or an instance that the engine does not run,
 plays nothing for it.
 
+### Signal generator and talkback
+
+The show holds one generator (`Show` key 21) and one talkback (key 22),
+each with destination buses (`spec/dsp/generator.md`). Their values are
+parameters that scenes never store: `ParamRef::Generator` (12: on, kind,
+frequency, level) and `ParamRef::Talkback` (13: on, level). The structure
+is edits: `SetSignalBus` (61, a destination on or off, a new plan),
+`SetTalkbackInput` (62, a backend input or none, a new plan) and
+`SetTalkbackDim` (63, no plan). The model refuses a destination that is
+not a bus (`ModelError::SignalBus`, 53) and a repeated one
+(`DuplicateSignalBus`, 54).
+
+- The engine clears both on switches in a show that it starts with or
+  loads, so a stored show never starts a tone.
+- The client whose `Set` turns talkback on holds it. When that client
+  disconnects, the engine turns talkback off in the next control tick, in
+  one commit that every client sees. A client that stays connected may
+  leave it latched. Talkback from the host (MIDI, OSC) has no holder.
+- While talkback is on and its dim option is set (the default), the cue
+  bus plays at its dim level; the `CueBus` Dim switch does not change.
+- An engine that follows in a protected group refuses these sets as it
+  refuses every parameter set.
+
 ### Not in version 1
 
 - Per-client permissions. Every paired client has full control.

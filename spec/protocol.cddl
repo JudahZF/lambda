@@ -652,6 +652,35 @@ show = {
   ? 18 => [* mute-group],                     ; operator order, at most 16; absent: none
   ? 19 => scene-pointers,                     ; absent: no pointers, no undo
   ? 20 => [* soft-key],                       ; operator order, at most 24; absent: none
+  ? 21 => generator,                          ; absent: the default generator
+  ? 22 => talkback,                           ; absent: the default talkback
+}
+
+; The signal generator and talkback (spec/dsp/generator.md). Each is one
+; part of the show, with no ID. Each is a source of its destination buses,
+; summed before the bus trim. The destinations, the talkback input and dim
+; on talkback are structure (edits 61 to 63); the other values are
+; parameters (param-ref 12 and 13) that scenes never store. The engine
+; clears both on switches in a show that it loads or starts with, and
+; turns talkback off when the client that turned it on detaches.
+signal         = &( generator: 0, talkback: 1 )
+generator-kind = &( sine: 0, white: 1, pink: 2 )
+
+generator = {
+  0 => generator-kind,                        ; default sine
+  1 => f32,                                   ; sine frequency, Hz, 20..20000; default 1000
+  2 => f32,                                   ; level, dBFS, -60..-18: sine peak, noise RMS;
+                                              ; default -20
+  3 => bool,                                  ; on; default false
+  4 => [* bus-id],                            ; destinations, each once
+}
+
+talkback = {
+  ? 0 => io-channel,                          ; the backend input; absent: none
+  1 => f32,                                   ; level, dB, -inf..10; default 0
+  2 => bool,                                  ; on; default false
+  3 => [* bus-id],                            ; destinations, each once
+  4 => bool,                                  ; dim the cue bus while on; default true
 }
 
 ; A DCA group and a mute group control the fader and the mute of their
@@ -966,6 +995,10 @@ bus-param     = &( mute: 0, fader: 1, pan: 2, trim: 3, invert-left: 4,
 send-param    = &( level: 0, pan: 1, tap: 2, on: 3 )
 ; Cue bus monitor values; scenes do not store them.
 cue-param     = &( dim: 0, dim-level: 1, mono: 2, pfl-trim: 3 )
+; Generator and talkback values; scenes do not store them.
+generator-param = &( on: 0, kind: 1,          ; kind: a Number, the generator-kind code
+                     frequency: 2, level: 3 )
+talkback-param  = &( on: 0, level: 1 )
 
 param-ref = [0, channel-id, channel-param]
           / [1, bus-id, bus-param]
@@ -979,6 +1012,8 @@ param-ref = [0, channel-id, channel-param]
           / [9, dca-id]                          ; DcaMute
           / [10, mute-group-id]                  ; MuteGroup: the on switch
           / [11, cue-param]                      ; Cue: dim-level -40..0 dB, pfl-trim -24..0 dB
+          / [12, generator-param]                ; Generator
+          / [13, talkback-param]                 ; Talkback
 
 param-value = [0, f32]                        ; Number
             / [1, bool]                       ; Switch
@@ -1115,6 +1150,10 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
                                               ; ID leaves its old place; no plan
      / [59, soft-key-id]                      ; RemoveSoftKey; no plan
      / [60, soft-key-id, u32]                 ; MoveSoftKey: key, to; no plan
+     / [61, signal, bus-id, bool]             ; SetSignalBus: true adds, false removes;
+                                              ; new plan
+     / [62, ? io-channel]                     ; SetTalkbackInput: without it, none; new plan
+     / [63, bool]                             ; SetTalkbackDim; no plan
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -1169,3 +1208,5 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [50, fx-id]                             ; KeyCycle: the key makes a cycle
             / [51, u32]                               ; TooManySoftKeys: count
             / [52, soft-key-id]                       ; SoftKeyAction: does not fit its target
+            / [53, signal, bus-id]                    ; SignalBus: the destination does not exist
+            / [54, signal, bus-id]                    ; DuplicateSignalBus

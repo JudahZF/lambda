@@ -199,6 +199,41 @@ call. They match Tunnel `docs/architecture.md` section 10.
   (`Show::solo_rule`), for every sender. `Request::ClearSolo` turns every
   solo off in one commit; an engine that follows in a protected group
   refuses it, as it refuses parameter sets.
+- The **signal generator** and **talkback** (`Show` keys 21 and 22,
+  `spec/dsp/generator.md`) are sources of their destination buses, summed
+  after the strip sources and before the bus trim, at unity into every
+  side, with no compensation delay (they need no alignment with
+  programme). So they pass the bus's inserts, delay, mute, fader and pan
+  to wherever the bus goes. The generator plays a sine (a 64-bit phase
+  accumulator), white noise (xorshift32 from a fixed seed) or pink noise
+  (Kellet's filter), at −60 to −18 dBFS, where no kind reaches full scale.
+  Talkback takes one backend input (not a show channel) through a level
+  and an on ramp; an input that the backend does not have reads silence.
+  - **Tasks.** While a bus of the plan reads either, the first layer has
+    one signals task (`Job::Signals`), beside the channel batches. It owns
+    the generator and the talkback stages and writes one mono buffer of
+    each per block; the bus tasks of later layers read them. A silent
+    signal (off, its ramp at zero) writes nothing and costs one check; a
+    bus skips it. A show that uses neither has no signals task and renders
+    as before.
+  - **State.** Every plan holds the signals state and a new plan takes it
+    over at install, so a recompile does not click a running tone or
+    restart the noise. A plan built with no plan before it (an engine
+    start) starts both off, whatever the show holds.
+  - **Parameters** (`ParamRef::Generator`, `ParamRef::Talkback`) need no
+    new plan; scenes and recall safes never hold them, so a recall never
+    starts a tone. The destinations and the talkback input are edits with
+    a new plan; dim on talkback is an edit with none.
+  - **Safety.** The control thread clears both on switches in a show that
+    the engine starts with or loads (as it clears the undo flag; a show
+    that it follows from its main keeps them). The client whose set turned
+    talkback on holds it; its disconnect makes the next tick turn talkback
+    off in one commit. Dim on talkback folds into the cue dim target as a
+    group folds into a fader: the dim acts while Dim is on or talkback is
+    on with its option.
+  - **Cost.** `Op::Generator` (its costliest kind) and `Op::Talkback` in
+    the signals task, and one `Op::Source(Mono)` per destination bus of
+    each. The calibration measures both; the table format is 4.
 - An FX instance whose kind the engine does not run is a **placeholder**.
   `EngineConfig::fx` (and `OfflineConfig::fx`) selects the kinds that run;
   the default (`FxKinds::ALL`) runs the whole catalogue, and the host uses
@@ -535,7 +570,8 @@ are atomics in the plan; the control thread reads them about every 33 ms
 - The show format version is 1. A show section that holds only defaults is
   left out of the document (the AES67 section, key 15, the layers,
   key 16, the DCA and mute groups, keys 17 and 18, the scene pointers,
-  key 19, and the cue bus monitor keys 2 to 6), so a document written
+  key 19, the soft keys, key 20, the generator and talkback, keys 21 and
+  22, and the cue bus monitor keys 2 to 6), so a document written
   before the section existed loads unchanged. A change that an
   older document cannot express gets a new format version and a migration
   in `migrate.rs`.
@@ -1647,6 +1683,20 @@ a unit file and a README; it needs the glibc version that the README names.
   dim with its level, mono and a PFL trim (parameters, not in scenes).
   Not done: DCA spill, soft keys, solo in place (decided against on
   3 October), a second cue bus, talkback, listen points.
+- The signal generator and talkback (10 November 2026, plan P7 "Signals",
+  section 5). The generator's top level is −18 dBFS for every kind,
+  because pink noise peaks 15.1 dB over its RMS (measured over the noise
+  source's full period); a per-kind top would make a kind change refuse or
+  clamp a level. The level is the peak of a sine and the RMS of noise. A
+  kind change goes through off (5 ms down, 5 ms up) rather than
+  crossfading two kinds. Talkback is momentary on the client that holds it
+  and ends when that client detaches. A stored calibration table of format
+  3 has no cost for the new ops and does not load (format 4); the host
+  measures again. Not done: band-pass noise, a sweep, a second generator,
+  the generator as a channel source, a talkback high-pass filter,
+  talkback to the cue bus, OSC and MIDI addresses of their own (a MIDI
+  `Toggle` or `SetParam` binding and a soft key toggle can target them
+  already).
 - Side-chain keys (10 November 2026, plan P7 "Side-chain key"): a key
   from any strip at its pre-insert, pre-fader or post-fader tap, in the
   same block, by moving the keyed strip to a later layer (section 5). This

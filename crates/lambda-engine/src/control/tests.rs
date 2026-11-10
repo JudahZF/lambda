@@ -2283,3 +2283,75 @@ fn key_listen_plays_the_filtered_key_on_the_cue_bus_until_the_client_goes() {
     listening.control.disconnect(client);
     assert_eq!(cue_after(&mut listening, 14), Some(true));
 }
+
+/// Talkback is held by the client whose set turned it on: when that client
+/// detaches, the next tick turns it off in one commit, also seen by the
+/// other clients. A detach of another client, or talkback from the host
+/// (MIDI, OSC), leaves it on.
+#[test]
+fn talkback_ends_when_the_client_that_turned_it_on_detaches() {
+    use lambda_model::TalkbackParam;
+
+    let mut engine = engine(empty_show(), 8);
+    let now = Instant::now();
+    let talk = |on| {
+        Request::Set(vec![set(
+            ParamRef::Talkback(TalkbackParam::On),
+            ParamValue::Switch(on),
+        )])
+    };
+    let (talker, watcher) = (ClientId(1), ClientId(2));
+    let mut out = Vec::new();
+    let subscribe = Request::Subscribe(Subscribe {
+        state: StateMode::Snapshot,
+        ..Subscribe::default()
+    });
+    engine
+        .control
+        .handle(Origin::Client(watcher), subscribe, now, &mut out);
+    let response = engine
+        .control
+        .handle(Origin::Client(talker), talk(true), now, &mut out);
+    assert!(matches!(response, Response::Committed(_)));
+
+    engine.control.disconnect(watcher);
+    engine.control.tick(now, &mut out);
+    assert!(engine.control.show().talkback.on, "another client went");
+
+    let revision = engine.control.revision();
+    engine.control.disconnect(talker);
+    out.clear();
+    engine.control.tick(now, &mut out);
+    assert!(!engine.control.show().talkback.on);
+    assert_eq!(engine.control.revision(), revision.next());
+
+    request(&mut engine.control, talk(true), now);
+    engine.control.disconnect(talker);
+    engine.control.tick(now, &mut out);
+    assert!(engine.control.show().talkback.on, "a host talkback stays");
+}
+
+/// A show load clears both on switches, as a start does: a stored show
+/// never plays a tone or opens talkback when it loads.
+#[test]
+fn a_show_load_clears_the_generator_and_talkback() {
+    let path = std::env::temp_dir().join(format!("lambda-control-signals-{}", ShowId::generate()));
+    let store = ShowStore::open(&path).unwrap();
+    let mut stored = empty_show();
+    stored.generator.on = true;
+    stored.talkback.on = true;
+    let id = stored.id;
+    store.save(&stored).unwrap();
+    let mut engine = start(config(8, Some(store)), empty_show(), ()).unwrap();
+    let now = Instant::now();
+    let response = request(
+        &mut engine.control,
+        Request::Show(ShowRequest::Load(id)),
+        now,
+    );
+    assert!(matches!(response, Response::Committed(_)), "{response:?}");
+    assert_eq!(engine.control.show().id, id);
+    assert!(!engine.control.show().generator.on);
+    assert!(!engine.control.show().talkback.on);
+    let _ = std::fs::remove_dir_all(path);
+}

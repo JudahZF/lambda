@@ -84,7 +84,9 @@ The engine's channel order is:
 
 The engine's bus order is:
 
-1. The sum of the bus sources (engine-owned, [Engine signal widths](#engine-signal-widths)).
+1. The sum of the bus sources (engine-owned, [Engine signal widths](#engine-signal-widths)),
+   then the signal generator and talkback where the bus is their
+   destination ([generator.md](generator.md), "Where they enter").
 2. Trim gain, -24 to +24 dB, default 0 dB, with the 10 ms gain ramp.
 3. Polarity, independently per side.
 4. Ordered inserts (engine-owned).
@@ -443,7 +445,10 @@ destination width applies:
 
 `G` is the send gain. Into a mono bus, the send pan has no effect. A bus sums
 its sources in the compiled source order: the show order of the sending
-strips, channels first, then buses.
+strips, channels first, then buses; then the generator and talkback, each
+with `sum_into` at unity into every side and with no compensation delay
+([generator.md](generator.md)). They are not sends: they have no gain, pan,
+tap or on/off of their own in the bus.
 
 The compensation delay of a source aligns the sources of a bus. The
 arrival latency of a bus is the largest fixed FX latency up to the
@@ -496,9 +501,11 @@ The monitor section acts in this order:
    settled, it passes the samples unchanged.
 3. **Cue level**: a stereo-linked `GainStage` (−inf to +10 dB).
 4. **Dim**: a stereo-linked `GainStage` at the dim level (−40 to 0 dB,
-   default −20 dB) while dim is on and 0 dB while off, with the 10 ms gain
-   ramp. A change of the dim level while dim is on ramps to the new level.
-   While it is settled at unity, the step does nothing.
+   default −20 dB) while dim acts and 0 dB while not, with the 10 ms gain
+   ramp. Dim acts while the Dim switch is on, or while talkback is on with
+   its dim option set ([generator.md](generator.md), "Dim on talkback").
+   A change of the dim level while dim acts ramps to the new level. While
+   it is settled at unity, the step does nothing.
 
 So a show with every monitor value at its default gives the cue bus of
 the rules above, bit for bit.

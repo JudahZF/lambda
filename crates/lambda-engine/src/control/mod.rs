@@ -29,6 +29,11 @@
 //! - Solo: in exclusive mode, a set that turns a solo on also turns every
 //!   other solo off, in the same commit. `ClearSolo` turns every solo off
 //!   in one commit.
+//! - Signals: a start and a show load clear the generator's and
+//!   talkback's on switches. The client whose set turned talkback on holds
+//!   it; when that client detaches, the next tick turns talkback off in one
+//!   commit. The cue dim target is the acting dim, with dim on talkback
+//!   folded in, as a group folds into the fader and mute targets.
 //! - A rejected transaction names, in its `dsp-budget` reason, the strips
 //!   and FX instances that it adds.
 //! - Parameter sets: apply to the show

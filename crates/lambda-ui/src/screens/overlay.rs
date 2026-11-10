@@ -33,8 +33,8 @@ use crate::screens::patch::{
     starts, tap_name,
 };
 use crate::screens::plugin::plugin_detail;
-use crate::screens::softkeys;
 use crate::screens::strip::{rail_colour, width_name};
+use crate::screens::{signals, softkeys};
 use crate::theme::widgets::{
     action, inline_slider, list_row, modal, note, number, popover, popover_title, text, text_field,
     toggle, two_step,
@@ -123,6 +123,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
                 kept(library::strip_library(ui, cx, show, *strip))
             }
             (Overlay::SoftKeys, Some(show)) => kept(softkeys::editor(ui, cx, show)),
+            (Overlay::Signal(signal), Some(show)) => kept(signals::popover(ui, cx, show, *signal)),
         },
     )
     .inner;

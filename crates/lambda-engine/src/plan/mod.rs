@@ -12,7 +12,10 @@
 //!
 //! The plan implements [`Program`](crate::exec::Program):
 //!
-//! - Layer 0: channel batches of [`BATCH_CHANNELS`] channels per task. A
+//! - Layer 0: channel batches of [`BATCH_CHANNELS`] channels per task, and
+//!   the signals task while a bus reads the generator or talkback: it
+//!   renders the generator and takes the talkback input through its level
+//!   and on stages, once per block, into buffers that it owns. A
 //!   channel task runs: patch input (source A or B), trim, polarity,
 //!   alignment delay, inserts in order (bypass selects the delayed dry path), the
 //!   pre-fader tap, mute, fader, post-fader tap, pan or balance, meters.
@@ -25,8 +28,9 @@
 //!   instance reads its key tap with a compensation delay of its own (see
 //!   Latency). A bus task gathers its own sources in a fixed
 //!   order: each channel or bus send at its tap, with its level and pan,
-//!   through a compensation delay so that all sources arrive aligned. Then
-//!   inserts, mute, fader, pan, taps and meters.
+//!   through a compensation delay so that all sources arrive aligned; then
+//!   the generator and talkback where it is their destination, at unity
+//!   with no delay. Then inserts, mute, fader, pan, taps and meters.
 //! - The last layer: parallel tasks. The cue task sums the cue bus (PFL or
 //!   AFL of the soloed strips, or its idle source; a PFL source after the
 //!   PFL trim), then runs mono, the cue level and dim; it exists only if
@@ -120,6 +124,7 @@ mod build;
 mod layout;
 mod meters;
 mod rack;
+mod signals;
 mod state;
 #[cfg(test)]
 mod tests;

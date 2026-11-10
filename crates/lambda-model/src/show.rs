@@ -14,6 +14,7 @@ use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StripRef};
 use crate::layer::Layers;
 use crate::patch::Patch;
 use crate::scene::{RecallScope, Scene, ScenePointers};
+use crate::signals::{Generator, Talkback};
 use crate::softkey::SoftKey;
 use crate::strip::{Bus, Channel, Strip};
 use crate::template::ChannelTemplate;
@@ -207,6 +208,13 @@ pub struct Show {
     /// [`crate::MAX_SOFT_KEYS`]. Absent in the document while empty.
     #[cbor(n(20), default, skip_if = "Vec::is_empty")]
     pub soft_keys: Vec<SoftKey>,
+    /// Key 21: the signal generator. Absent in the document at its
+    /// default.
+    #[cbor(n(21), default, skip_if = "crate::cbor::is_default")]
+    pub generator: Generator,
+    /// Key 22: talkback. Absent in the document at its default.
+    #[cbor(n(22), default, skip_if = "crate::cbor::is_default")]
+    pub talkback: Talkback,
 }
 
 impl Show {
@@ -234,6 +242,8 @@ impl Show {
             mute_groups: Vec::new(),
             pointers: ScenePointers::default(),
             soft_keys: Vec::new(),
+            generator: Generator::default(),
+            talkback: Talkback::default(),
         }
     }
 

@@ -10,6 +10,8 @@
 //!   for views ([`Fx::meters`]).
 //! - Shared helpers: [`SampleRate`], [`Width`], [`KernelConfig`],
 //!   [`Smoother`], [`db_to_gain`], [`gain_to_db`], [`flush_subnormal`].
+//! - [`generator::Generator`] is the signal generator: sine, white or pink
+//!   noise.
 //!
 //! `spec/dsp/` is the written contract for every kernel. Units, buffers and
 //! real-time rules follow `docs/architecture.md` sections 3 and 4.
@@ -18,6 +20,7 @@ pub mod base;
 mod catalog;
 mod curve;
 pub mod fx;
+pub mod generator;
 mod kernel;
 mod math;
 mod meter;

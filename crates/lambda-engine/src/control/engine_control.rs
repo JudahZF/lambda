@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use lambda_model::{
     Change, ClockSource, DirectTap, Edit, FxId, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, ModelError,
     ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, Ramp, Show, ShowId,
-    Starter, StripRef,
+    Starter, StripRef, TalkbackParam,
 };
 use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, ClientHello, Delta,
@@ -59,6 +59,17 @@ impl Client {
             || self.outputs
             || self.spectrum.is_some()
     }
+}
+
+/// Who holds talkback on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Talker {
+    /// No client: talkback is off, or the host turned it on.
+    Nobody,
+    /// The client whose set turned it on.
+    Client(ClientId),
+    /// That client detached: the next tick turns talkback off.
+    Gone,
 }
 
 /// The engine's control side. It owns the show and may allocate and do storage I/O.
@@ -117,6 +128,8 @@ pub struct EngineControl {
     analyser: Analyser,
     /// The key listen of the first client in client order that asks.
     listen: Option<FxId>,
+    /// Who holds talkback on. The holder's disconnect turns it off.
+    talker: Talker,
 }
 
 impl EngineControl {
@@ -139,8 +152,11 @@ impl EngineControl {
             None => (None, 0),
         };
         let next_plan = PlanId(plan.id().0 + 1);
-        // The undo record does not survive a restart.
+        // The undo record does not survive a restart, and a start never
+        // plays a tone or opens talkback (the first plan starts both off).
         show.pointers.undo = false;
+        show.generator.on = false;
+        show.talkback.on = false;
         Self {
             engine: config.engine,
             run: RunId::generate(),
@@ -190,6 +206,7 @@ impl EngineControl {
             spectrum_wanted: 0,
             analyser: Analyser::new(config.plan.rate),
             listen: None,
+            talker: Talker::Nobody,
         }
     }
 
@@ -350,7 +367,23 @@ impl EngineControl {
                 }
                 self.edits(transaction.edits, now, out, true)
             }
-            Request::Set(sets) => self.sets(sets, now, out),
+            Request::Set(sets) => {
+                let talk = sets
+                    .iter()
+                    .rev()
+                    .find_map(|set| match (set.target, set.value) {
+                        (ParamRef::Talkback(TalkbackParam::On), ParamValue::Switch(on)) => Some(on),
+                        _ => None,
+                    });
+                let response = self.sets(sets, now, out);
+                if let (Some(on), Response::Committed(_)) = (talk, &response) {
+                    self.talker = match from {
+                        Origin::Client(client) if on => Talker::Client(client),
+                        _ => Talker::Nobody,
+                    };
+                }
+                response
+            }
             Request::Show(request) => self.show_request(from, request, now, out),
             Request::Scene(request) => self.scene_request(request, now, out),
             Request::Plugin(request) => self.plugin_request(request, now, out),
@@ -384,15 +417,32 @@ impl EngineControl {
         }
     }
 
-    /// Removes a client's subscriptions and upload.
+    /// Removes a client's subscriptions and upload. If the client turned
+    /// talkback on, the next [`EngineControl::tick`] turns it off: a lost
+    /// link never leaves talkback open.
     pub fn disconnect(&mut self, client: ClientId) {
         if self.clients.remove(&client).is_some() {
             self.request_meters();
         }
+        if self.talker == Talker::Client(client) {
+            self.talker = Talker::Gone;
+        }
     }
 
-    /// Retries rings, steps recalls, reads meters and telemetry, and polls autosave.
+    /// Retries rings, steps recalls, turns talkback off after its client
+    /// detached, reads meters and telemetry, and polls autosave.
     pub fn tick(&mut self, now: Instant, out: &mut Vec<Outgoing>) {
+        if self.talker == Talker::Gone {
+            self.talker = Talker::Nobody;
+            if self.show.talkback.on {
+                let off = ParamSet {
+                    target: ParamRef::Talkback(TalkbackParam::On),
+                    value: ParamValue::Switch(false),
+                    ramp: None,
+                };
+                self.sets(vec![off], now, out);
+            }
+        }
         let returned = self.link.collect_returned();
         for _ in 0..returned {
             self.plans.pop_front();
@@ -951,6 +1001,8 @@ impl EngineControl {
             ShowRequest::Load(id) => match store.load(id) {
                 Ok(mut show) => {
                     show.pointers.undo = false;
+                    show.generator.on = false;
+                    show.talkback.on = false;
                     self.install_show(show, now, out)
                 }
                 Err(error) => Response::Failed(error.failure()),
@@ -1048,6 +1100,7 @@ impl EngineControl {
         }
         self.recall_ends.clear();
         self.undo = None;
+        self.talker = Talker::Nobody;
         let before = std::mem::replace(&mut self.show, candidate);
         self.sync_plugins(&before);
         self.commit(Change::Show(Box::new(self.show.clone())), now, out);
@@ -1305,6 +1358,7 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::PutSoftKey { .. }
             | Edit::RemoveSoftKey(_)
             | Edit::MoveSoftKey { .. }
+            | Edit::SetTalkbackDim(_)
     )
 }
 
@@ -1346,6 +1400,7 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
             Edit::SetBusProfile { bus, .. }
             | Edit::MoveBus { bus, .. }
             | Edit::RemoveBus(bus)
+            | Edit::SetSignalBus { bus, .. }
             | Edit::SetCueSource(lambda_model::CueSource::Bus(bus)) => {
                 objects.push(ObjectRef::Bus(*bus));
             }

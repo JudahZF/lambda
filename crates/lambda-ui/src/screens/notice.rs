@@ -2,9 +2,10 @@
 
 use egui::{Align2, Pos2, Sense, Ui};
 use lambda_model::{
-    BusId, BusParam, ChannelParam, CueParam, Edit, FxId, FxKind, InsertSlot, IoChannel, MAX_DCAS,
-    MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS, ModelError, ObjectRef, ParamRef,
-    SceneId, SendParam, Show, SourceSide, StreamId, StripRef, TemplateId,
+    BusId, BusParam, ChannelParam, CueParam, Edit, FxId, FxKind, GeneratorParam, InsertSlot,
+    IoChannel, MAX_DCAS, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS, ModelError,
+    ObjectRef, ParamRef, SceneId, SendParam, Show, Signal, SourceSide, StreamId, StripRef,
+    TalkbackParam, TemplateId,
 };
 use lambda_protocol::{
     ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, ProtectSide,
@@ -192,6 +193,18 @@ pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
             CueParam::DimLevel => "the cue dim level",
             CueParam::Mono => "the cue mono",
             CueParam::PflTrim => "the PFL trim",
+        }
+        .to_owned(),
+        ParamRef::Generator(param) => match param {
+            GeneratorParam::On => "the generator switch",
+            GeneratorParam::Kind => "the generator kind",
+            GeneratorParam::Frequency => "the generator frequency",
+            GeneratorParam::Level => "the generator level",
+        }
+        .to_owned(),
+        ParamRef::Talkback(param) => match param {
+            TalkbackParam::On => "the talkback switch",
+            TalkbackParam::Level => "the talkback level",
         }
         .to_owned(),
     }
@@ -404,8 +417,26 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             "the action of {} does not fit its target",
             name(ObjectRef::SoftKey(*id))
         ),
+        ModelError::SignalBus { signal, bus } => format!(
+            "{} feeds {}, which does not exist",
+            signal_name(*signal),
+            name(ObjectRef::Bus(*bus))
+        ),
+        ModelError::DuplicateSignalBus { signal, bus } => format!(
+            "{} lists {} twice",
+            signal_name(*signal),
+            name(ObjectRef::Bus(*bus))
+        ),
     };
     capitalized(text)
+}
+
+/// The generator or talkback in words, in a sentence.
+fn signal_name(signal: Signal) -> &'static str {
+    match signal {
+        Signal::Generator => "the generator",
+        Signal::Talkback => "talkback",
+    }
 }
 
 /// `text` with its first letter in upper case, as a sentence starts.

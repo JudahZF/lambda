@@ -58,6 +58,13 @@ pub enum Op {
     Source(Width),
     /// One I/O channel copied in (patch input) or out (output patch).
     IoChannel,
+    /// The signal generator: one block of its costliest kind, with its
+    /// level and on ramps. The sum into each destination bus is one mono
+    /// [`Op::Source`].
+    Generator,
+    /// Talkback: one block of its input through its level and on ramps.
+    /// The sum into each destination bus is one mono [`Op::Source`].
+    Talkback,
 }
 
 /// `count` times one op.

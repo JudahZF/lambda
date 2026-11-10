@@ -123,6 +123,8 @@ pub(crate) enum Operation {
     BusDelay,
     #[n(11)]
     StereoImage,
+    #[n(12)]
+    Generator,
 }
 
 #[derive(Clone, Debug, Encode, Decode)]

@@ -110,6 +110,12 @@ their own feedback.
 | `/lambda/cue/dim/level` | `f` | The dim level in dB, -40 to 0. | yes |
 | `/lambda/cue/mono` | `i` | Cue mono: 0 off; 1 on. | yes |
 | `/lambda/cue/pfltrim` | `f` | The PFL trim in dB, -24 to 0. | yes |
+| `/lambda/generator/on` | `i` | The signal generator: 0 off; 1 on. It is off when the engine starts or loads a show. | yes |
+| `/lambda/generator/kind` | `i` | The signal: 0 sine; 1 white noise; 2 pink noise. | yes |
+| `/lambda/generator/freq` | `f` | The sine frequency in Hz, 20 to 20000. | yes |
+| `/lambda/generator/level` | `f` | The level in dBFS, -60 to -18: the peak of the sine, the RMS of noise. | yes |
+| `/lambda/talkback/on` | `i` | Talkback: 0 off; 1 on. It stays on until a message turns it off, or the OSC input stops. | yes |
+| `/lambda/talkback/level` | `f` | The talkback level in dB, at most +10. Negative infinity means off. | yes |
 | `/lambda/solo/clear` | none, `i` or `f` | A trigger: clears every solo (`Request::ClearSolo`). The solos' own feedback shows the result. | no |
 | `/lambda/subscribe` | none, or `i` | Starts or renews feedback. The optional int32 is the reply port, 1 to 65535. | — |
 | `/lambda/unsubscribe` | none, or `i` | Ends feedback to the sender's IP address and that port. | — |
@@ -142,7 +148,8 @@ source port when it names none.
   the buses; each with its base parameters, its sends, the FX in insert
   order and its solo), then each DCA's fader and mute and each mute
   group's switch (in show order), then the cue level, dim, dim level, mono
-  and PFL trim, and the two scene pointers.
+  and PFL trim, the generator's and talkback's values, and the two scene
+  pointers.
 - **Changes.** Then the listener sends every change of those values, from
   any cause: an OSC sender, MIDI, a client, a scene recall. A recall, Go,
   Next, Previous or Undo sends the scene pointers that changed. A scene recall

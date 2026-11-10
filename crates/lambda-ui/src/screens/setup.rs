@@ -22,9 +22,10 @@ use std::num::NonZeroU16;
 use egui::{Rect, Sense, Ui, Vec2};
 use lambda_dsp::{ParamDesc, ParamId, ParamKind};
 use lambda_model::{
-    BusParam, ChannelParam, ClockSource, CueParam, Edit, FxId, MidiAction, MidiMessage,
-    MidiPattern, ObjectRef, OscSettings, ParamRef, ParamValue, PtpDomain, SceneStep, SendParam,
-    Show, ShowId, Solo, SourceSide, Starter, StereoMode, Strip, StripRef, Tap, ValueSpec,
+    BusParam, ChannelParam, ClockSource, CueParam, Edit, FxId, GeneratorParam, MidiAction,
+    MidiMessage, MidiPattern, ObjectRef, OscSettings, ParamRef, ParamValue, PtpDomain, SceneStep,
+    SendParam, Show, ShowId, Solo, SourceSide, Starter, StereoMode, Strip, StripRef, TalkbackParam,
+    Tap, ValueSpec,
 };
 use lambda_protocol::{
     BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, InputReport, RequestId, Response,
@@ -908,12 +909,26 @@ fn param_text(show: &Show, target: ParamRef) -> (String, String) {
             CueParam::PflTrim => "PFL trim",
         }
         .to_owned(),
+        ParamRef::Generator(param) => match param {
+            GeneratorParam::On => "on",
+            GeneratorParam::Kind => "kind",
+            GeneratorParam::Frequency => "frequency",
+            GeneratorParam::Level => "level",
+        }
+        .to_owned(),
+        ParamRef::Talkback(param) => match param {
+            TalkbackParam::On => "on",
+            TalkbackParam::Level => "level",
+        }
+        .to_owned(),
     };
     let whose = match target {
         ParamRef::Fx(id, _) | ParamRef::FxBypass(id) | ParamRef::Plugin(id, _) => {
             name(ObjectRef::Fx(id))
         }
         ParamRef::CueLevel | ParamRef::Cue(_) => "cue".to_owned(),
+        ParamRef::Generator(_) => "generator".to_owned(),
+        ParamRef::Talkback(_) => "talkback".to_owned(),
         ParamRef::DcaFader(id) | ParamRef::DcaMute(id) => name(ObjectRef::Dca(id)),
         ParamRef::MuteGroup(id) => name(ObjectRef::MuteGroup(id)),
         _ => show

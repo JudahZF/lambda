@@ -21,6 +21,7 @@ use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
 use crate::scene::{RecallScope, Scene, ScenePointers, StripSet};
 use crate::show::{ClockSource, CueSource, Show};
+use crate::signals::Signal;
 use crate::softkey::{SoftKey, SoftKeyAction};
 use crate::strip::{
     Bus, BusProfile, BusSend, Channel, Colour, PreFaderPoint, SourceSide, Strip, channel_count,
@@ -77,8 +78,8 @@ pub enum Edit {
         at: u32,
     },
     /// Removes a bus, its FX instances, every send to it, its patch, and
-    /// every reference to them in the cue bus, scenes, safes and the MIDI
-    /// map.
+    /// every reference to them in the cue bus, scenes, safes, the MIDI
+    /// map and the destinations of the generator and talkback.
     #[n(4)]
     RemoveBus(#[n(0)] BusId),
     /// Moves a bus to position `to` of the bus order.
@@ -413,6 +414,27 @@ pub enum Edit {
         #[n(1)]
         to: u32,
     },
+    /// Makes a bus a destination of the generator or of talkback, or not.
+    /// A bus that already is (or is not) one stays so. A new plan.
+    #[n(61)]
+    SetSignalBus {
+        /// The generator or talkback.
+        #[n(0)]
+        signal: Signal,
+        /// The bus.
+        #[n(1)]
+        bus: BusId,
+        /// True to add, false to remove.
+        #[n(2)]
+        on: bool,
+    },
+    /// Sets the backend input of talkback, or none. A new plan.
+    #[n(62)]
+    SetTalkbackInput(#[n(0)] Option<IoChannel>),
+    /// Sets whether the cue bus is dimmed while talkback is on. No new
+    /// plan.
+    #[n(63)]
+    SetTalkbackDim(#[n(0)] bool),
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -848,6 +870,15 @@ impl Show {
                 let from = self.soft_key_index(*key)?;
                 move_to(&mut self.soft_keys, from, *to)
             }
+            Edit::SetSignalBus { signal, bus, on } => self.set_signal_bus(*signal, *bus, *on),
+            Edit::SetTalkbackInput(input) => {
+                self.talkback.input = *input;
+                Ok(())
+            }
+            Edit::SetTalkbackDim(on) => {
+                self.talkback.dim_cue = *on;
+                Ok(())
+            }
         }
     }
 
@@ -940,6 +971,7 @@ impl Show {
         if self.cue.idle == CueSource::Bus(id) {
             self.cue.idle = CueSource::Silent;
         }
+        self.remove_signal_bus(id);
         self.remove_strip_fx(&bus.inserts);
         self.purge(StripRef::Bus(id), &bus.inserts);
         Ok(())

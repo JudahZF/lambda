@@ -11,8 +11,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use lambda_model::{
-    BusId, BusParam, ChannelParam, CueParam, DcaId, FxId, GroupRef, MuteGroupId, OscSettings,
-    ParamRef, ParamSet, ParamValue, SceneId, SendParam, Show, Solo, SourceSide, StripRef,
+    BusId, BusParam, ChannelParam, CueParam, DcaId, FxId, GeneratorParam, GroupRef, MuteGroupId,
+    OscSettings, ParamRef, ParamSet, ParamValue, SceneId, SendParam, Show, Solo, SourceSide,
+    StripRef, TalkbackParam,
 };
 use lambda_protocol::{Request, SceneRequest};
 use rosc::{OscMessage, OscPacket, OscType};
@@ -126,6 +127,41 @@ const CUE_KEYS: [(&str, ParamRef); 5] = [
     ("pfltrim", ParamRef::Cue(CueParam::PflTrim)),
 ];
 
+/// The generator and talkback values by address after `/lambda/`, with
+/// their arguments. Both directions use this table.
+const SIGNAL_KEYS: [(&str, ParamRef, Arg); 6] = [
+    (
+        "generator/on",
+        ParamRef::Generator(GeneratorParam::On),
+        Arg::Switch,
+    ),
+    (
+        "generator/kind",
+        ParamRef::Generator(GeneratorParam::Kind),
+        Arg::Whole,
+    ),
+    (
+        "generator/freq",
+        ParamRef::Generator(GeneratorParam::Frequency),
+        Arg::Float,
+    ),
+    (
+        "generator/level",
+        ParamRef::Generator(GeneratorParam::Level),
+        Arg::Float,
+    ),
+    (
+        "talkback/on",
+        ParamRef::Talkback(TalkbackParam::On),
+        Arg::Switch,
+    ),
+    (
+        "talkback/level",
+        ParamRef::Talkback(TalkbackParam::Level),
+        Arg::Float,
+    ),
+];
+
 /// The argument of `target`, or `None` if OSC cannot address it.
 fn arg(target: &ParamRef) -> Option<Arg> {
     match target {
@@ -148,6 +184,10 @@ fn arg(target: &ParamRef) -> Option<Arg> {
         | ParamRef::Cue(CueParam::Dim | CueParam::Mono) => Some(Arg::Switch),
         ParamRef::Solo(_) => Some(Arg::Solo),
         ParamRef::Send { .. } | ParamRef::Plugin(..) => None,
+        ParamRef::Generator(_) | ParamRef::Talkback(_) => SIGNAL_KEYS
+            .iter()
+            .find(|(_, other, _)| other == target)
+            .map(|(_, _, arg)| *arg),
     }
 }
 
@@ -263,6 +303,7 @@ pub fn request(show: &Show, message: &OscMessage) -> Option<Request> {
             return Some(Request::Scene(SceneRequest::Recall(scene.id)));
         }
         ("cue", key) => CUE_KEYS.iter().find(|(other, _)| *other == key)?.1,
+        ("generator" | "talkback", _) => SIGNAL_KEYS.iter().find(|(other, ..)| *other == path)?.1,
         ("fx", rest) => {
             let (id, key) = rest.split_once('/')?;
             let fx = show.fx(FxId(Uuid::parse_str(id).ok()?)).ok()?;
@@ -470,6 +511,10 @@ pub fn feedback(show: &Show, target: ParamRef) -> Option<OscMessage> {
             group_address(show, target)?
         }
         ParamRef::Plugin(..) => return None,
+        ParamRef::Generator(_) | ParamRef::Talkback(_) => {
+            let (key, ..) = SIGNAL_KEYS.iter().find(|(_, other, _)| *other == target)?;
+            format!("/lambda/{key}")
+        }
     };
     let (current, _) = show.param(&target).ok()?;
     Some(OscMessage {
@@ -504,6 +549,7 @@ pub fn every_value(show: &Show) -> Vec<OscMessage> {
         .flat_map(|strip| show.strip_params(strip.strip_ref()))
         .chain(show.group_params())
         .chain(CUE_KEYS.map(|(_, target)| target))
+        .chain(SIGNAL_KEYS.map(|(_, target, _)| target))
         .filter_map(|target| feedback(show, target))
         .chain(pointers(show))
         .collect()
@@ -1262,9 +1308,18 @@ mod tests {
         let cue = (0..24_u8)
             .filter_map(|code| lambda_model::cbor::decode(&[code]).ok())
             .map(ParamRef::Cue);
+        let codes = || (0..24_u8).map(|code| [code]);
+        let generator = codes()
+            .filter_map(|code| lambda_model::cbor::decode(&code).ok())
+            .map(ParamRef::Generator);
+        let talkback = codes()
+            .filter_map(|code| lambda_model::cbor::decode(&code).ok())
+            .map(ParamRef::Talkback);
         targets.extend(
             std::iter::once(ParamRef::CueLevel)
                 .chain(cue)
+                .chain(generator)
+                .chain(talkback)
                 .map(|target| (target, None)),
         );
         targets
@@ -1274,7 +1329,7 @@ mod tests {
     /// group and cue parameter has an address that sets it (strips and
     /// groups in both forms), and its feedback is that address with the new
     /// value. A parameter that the model adds later without a row in
-    /// `KEYS`, `GROUP_KEYS` or `CUE_KEYS` fails here.
+    /// `KEYS`, `GROUP_KEYS`, `CUE_KEYS` or `SIGNAL_KEYS` fails here.
     #[test]
     fn every_parameter_has_its_addresses_and_feedback() {
         let show = with_groups();
@@ -1355,6 +1410,12 @@ mod tests {
                 "/lambda/cue/dim/level",
                 "/lambda/cue/mono",
                 "/lambda/cue/pfltrim",
+                "/lambda/generator/on",
+                "/lambda/generator/kind",
+                "/lambda/generator/freq",
+                "/lambda/generator/level",
+                "/lambda/talkback/on",
+                "/lambda/talkback/level",
             ]
         );
     }

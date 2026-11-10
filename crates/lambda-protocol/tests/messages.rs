@@ -1984,3 +1984,133 @@ fn the_clear_solo_midi_action_round_trips_and_matches_the_schema() {
     assert_matches_schema("show", &cbor::encode(&show), "a show with ClearSolo");
     assert_eq!(cbor::encode(&MidiAction::ClearSolo), [0x81, 0x06]);
 }
+
+/// The signal generator and talkback: show keys 21 and 22, the parameters
+/// (param-ref 12 and 13), the edits 61 to 63 and the errors 53 and 54
+/// round trip and match the schema. A show at their defaults leaves both
+/// keys out; a show without them loads with the defaults.
+#[test]
+fn generator_and_talkback_round_trip_and_match_the_schema() {
+    use example::MON;
+    use lambda_model::{Generator, GeneratorKind, GeneratorParam, Signal, Talkback, TalkbackParam};
+
+    let edits = vec![
+        Edit::SetSignalBus {
+            signal: Signal::Generator,
+            bus: MON,
+            on: true,
+        },
+        Edit::SetSignalBus {
+            signal: Signal::Talkback,
+            bus: MAIN,
+            on: false,
+        },
+        Edit::SetTalkbackInput(Some(IoChannel(3))),
+        Edit::SetTalkbackInput(None),
+        Edit::SetTalkbackDim(false),
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    let set = |target, value, ramp| ParamSet {
+        target,
+        value,
+        ramp,
+    };
+    let sets = vec![
+        set(
+            ParamRef::Generator(GeneratorParam::On),
+            ParamValue::Switch(true),
+            None,
+        ),
+        set(
+            ParamRef::Generator(GeneratorParam::Kind),
+            ParamValue::Number(2.0),
+            None,
+        ),
+        set(
+            ParamRef::Generator(GeneratorParam::Frequency),
+            ParamValue::Number(440.0),
+            Ramp::from_ms(100),
+        ),
+        set(
+            ParamRef::Generator(GeneratorParam::Level),
+            ParamValue::Number(-30.0),
+            None,
+        ),
+        set(
+            ParamRef::Talkback(TalkbackParam::On),
+            ParamValue::Switch(true),
+            None,
+        ),
+        set(
+            ParamRef::Talkback(TalkbackParam::Level),
+            ParamValue::Number(f32::NEG_INFINITY),
+            None,
+        ),
+    ];
+    let changes = vec![Change::Edits(edits), Change::Sets(sets)];
+    for change in &changes {
+        round_trip(change);
+    }
+    assert_matches_schema("[* change]", &cbor::encode(&changes), "signal changes");
+
+    let errors = vec![
+        ModelError::SignalBus {
+            signal: Signal::Talkback,
+            bus: MON,
+        },
+        ModelError::DuplicateSignalBus {
+            signal: Signal::Generator,
+            bus: MAIN,
+        },
+    ];
+    for error in &errors {
+        round_trip(error);
+    }
+    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "signal errors");
+
+    // At the defaults neither key is in the document.
+    let plain = example_show();
+    let bytes = cbor::encode(&plain);
+    let keys = |bytes: &[u8]| {
+        let mut decoder = minicbor::Decoder::new(bytes);
+        let len = decoder.map().expect("a map").expect("a definite map");
+        (0..len)
+            .map(|_| {
+                let key = decoder.u32().expect("an integer key");
+                decoder.skip().expect("a value");
+                key
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(!keys(&bytes).contains(&21) && !keys(&bytes).contains(&22));
+    assert_eq!(lambda_model::load_show(&bytes), Ok(plain.clone()));
+
+    let mut show = plain;
+    show.generator = Generator {
+        kind: GeneratorKind::Pink,
+        freq_hz: 100.0,
+        level_db: -18.0,
+        on: true,
+        buses: vec![MON, MAIN],
+    };
+    show.talkback = Talkback {
+        input: Some(IoChannel(7)),
+        level_db: 6.0,
+        on: true,
+        buses: vec![MON],
+        dim_cue: false,
+    };
+    show.validate().expect("the show with signals is valid");
+    let bytes = cbor::encode(&show);
+    assert!(keys(&bytes).ends_with(&[21, 22]));
+    assert_deterministic(&bytes);
+    assert_eq!(lambda_model::load_show(&bytes), Ok(show.clone()));
+    assert_matches_schema("show", &bytes, "the show with signals");
+
+    show.talkback.input = None;
+    let bytes = cbor::encode(&show);
+    assert_eq!(lambda_model::load_show(&bytes), Ok(show));
+    assert_matches_schema("show", &bytes, "talkback without an input");
+}
