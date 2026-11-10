@@ -443,6 +443,8 @@ pub enum MidiControl {
     Step(lambda_model::SceneStep),
     /// The cue level, [`MIDI_FLOOR_DB`] to the top.
     CueLevel,
+    /// Clears every solo on each press.
+    ClearSolo,
     /// Any parameter of a strip, and how the binding changes it.
     Param(ParamRef, ParamUse),
 }
@@ -541,6 +543,7 @@ impl MidiControl {
             Self::Scene(scene) => MidiAction::RecallScene(scene),
             Self::Step(step) => MidiAction::Scene(step),
             Self::CueLevel => level(ParamRef::CueLevel),
+            Self::ClearSolo => MidiAction::ClearSolo,
             Self::Param(target, how) => {
                 let (_, spec) = show.param(&target).ok()?;
                 if !uses(&spec).contains(&how) {
