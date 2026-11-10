@@ -126,7 +126,8 @@ fn the_picture_comes_from_the_engine_and_a_click_maps_to_window_pixels() {
 }
 
 /// Spec: a click gives the picture the keys: typed text goes to the
-/// plug-in, not to Lambda's shortcuts; Esc takes the keys back.
+/// plug-in, not to Lambda's shortcuts; Esc takes the keys back, and so
+/// does leaving the page.
 #[test]
 fn the_picture_takes_the_keys_after_a_click() {
     let (fake, _, mut ui) = streamed();
@@ -139,10 +140,18 @@ fn the_picture_takes_the_keys_after_a_click() {
         "{:?}",
         fake.editor_inputs()
     );
+    assert!(lambda_ui::screens::plugin::holds_keys(&ui.ctx));
     ui.key(egui::Key::Escape);
     let before = fake.editor_inputs().len();
     ui.type_text("w");
     assert_eq!(fake.editor_inputs().len(), before, "Esc took the keys back");
+    assert!(!lambda_ui::screens::plugin::holds_keys(&ui.ctx));
+
+    // A page that goes while the picture has the keys gives them back.
+    ui.click(rect.center());
+    assert!(lambda_ui::screens::plugin::holds_keys(&ui.ctx));
+    ui.open(Screen::Mixer);
+    assert!(!lambda_ui::screens::plugin::holds_keys(&ui.ctx));
 }
 
 /// Spec: "Editor | Parameters" switches the page between the docked

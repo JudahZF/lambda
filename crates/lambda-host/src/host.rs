@@ -1218,6 +1218,7 @@ impl Clients {
                 Inbound::Detached(id) => {
                     self.greeted.remove(&id);
                     self.midi.remove(&id);
+                    self.editors.detached(id);
                     self.pending.retain(
                         |event| !matches!(event, Inbound::Message(client, _) if *client == id),
                     );

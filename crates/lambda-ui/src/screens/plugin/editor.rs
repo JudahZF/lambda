@@ -56,10 +56,11 @@ fn keys_id() -> Id {
 }
 
 /// True while a streamed editor has the keyboard focus: Lambda's own
-/// shortcuts do not fire then.
+/// shortcuts do not fire then. The flag holds for the pass after the one
+/// that drew the editor, so a page that closed does not keep it.
 pub fn holds_keys(ctx: &egui::Context) -> bool {
-    ctx.data(|data| data.get_temp::<bool>(keys_id()))
-        .unwrap_or(false)
+    ctx.data(|data| data.get_temp::<(bool, u64)>(keys_id()))
+        .is_some_and(|(focused, pass)| focused && pass + 1 >= ctx.cumulative_pass_nr())
 }
 
 /// The texture of one window and the picture version that it holds.
@@ -137,33 +138,7 @@ pub(super) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId) {
     let linear = (scale - sharp).abs() > f32::EPSILON;
     let id = Id::new(("plugin-editor", fx));
     let response = ui.interact(rect, id, Sense::click_and_drag());
-    if let Some(texture) = upload(&ctx, editor, picture.version, linear) {
-        ui.painter().image(
-            texture.id(),
-            rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-    }
-    let mut popups = Vec::new();
-    for window in picture.windows.iter().skip(1) {
-        let Some(texture) = upload(&ctx, window, picture.version, linear) else {
-            continue;
-        };
-        let at =
-            rect.min + Vec2::new(f32::from(window.window.x), f32::from(window.window.y)) * scale;
-        let popup = Vec2::new(
-            f32::from(window.window.width),
-            f32::from(window.window.height),
-        );
-        let shown = egui::Area::new(id.with(("popup", window.window.id)))
-            .order(egui::Order::Foreground)
-            .fixed_pos(at)
-            .show(&ctx, |ui| {
-                ui.add(egui::Image::new((texture.id(), popup * scale)).sense(Sense::hover()))
-            });
-        popups.push((shown.inner.rect, shown.response.layer_id));
-    }
+    let popups = paint_windows(ui, picture, rect, scale, linear, id.with("textures"));
     let placed = Placed {
         editor: rect,
         scale,
@@ -174,7 +149,8 @@ pub(super) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId) {
         forward(ui, cx, fx, &response, &placed);
     }
     let focused = control && response.has_focus();
-    ctx.data_mut(|data| data.insert_temp(keys_id(), focused));
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| data.insert_temp(keys_id(), (focused, pass)));
     if !picture.control {
         text(
             ui,
@@ -185,13 +161,78 @@ pub(super) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId) {
     }
 }
 
-/// The texture of `window`, with the changes since its last upload.
+/// Paints the windows of `picture`: the editor in `rect`, at `scale`
+/// points per window pixel, and its pop-ups over it in areas of their own.
+/// Keeps one texture per window under `textures_id`; those of closed
+/// windows go. Returns each pop-up's rectangle and layer.
+fn paint_windows(
+    ui: &Ui,
+    picture: &crate::picture::EditorPicture,
+    rect: Rect,
+    scale: f32,
+    linear: bool,
+    textures_id: Id,
+) -> Vec<(Rect, egui::LayerId)> {
+    let ctx = ui.ctx().clone();
+    // One texture per window of this picture; those of closed windows go.
+    let mut kept: Vec<(u32, Uploaded)> = ctx
+        .data(|data| data.get_temp(textures_id))
+        .unwrap_or_default();
+    let textures: Vec<(u32, Uploaded)> = (picture.windows.iter())
+        .filter_map(|window| {
+            let old = (kept.iter().position(|(id, _)| *id == window.window.id))
+                .map(|index| kept.swap_remove(index).1);
+            Some((
+                window.window.id,
+                upload(&ctx, window, old, picture.version, linear)?,
+            ))
+        })
+        .collect();
+    let texture = |window: &WindowPixels| {
+        (textures.iter())
+            .find(|(id, _)| *id == window.window.id)
+            .map(|(_, uploaded)| uploaded.texture.id())
+    };
+    if let Some(texture) = picture.editor().and_then(texture) {
+        ui.painter().image(
+            texture,
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+    let mut popups = Vec::new();
+    for window in picture.windows.iter().skip(1) {
+        let Some(texture) = texture(window) else {
+            continue;
+        };
+        let at =
+            rect.min + Vec2::new(f32::from(window.window.x), f32::from(window.window.y)) * scale;
+        let popup = Vec2::new(
+            f32::from(window.window.width),
+            f32::from(window.window.height),
+        );
+        let shown = egui::Area::new(textures_id.with(("popup", window.window.id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(at)
+            .show(&ctx, |ui| {
+                ui.add(egui::Image::new((texture, popup * scale)).sense(Sense::hover()))
+            });
+        popups.push((shown.inner.rect, shown.response.layer_id));
+    }
+    ctx.data_mut(|data| data.insert_temp(textures_id, textures));
+    popups
+}
+
+/// The texture of `window`: `kept` with the changes since its last upload,
+/// or a new one.
 fn upload(
     ctx: &egui::Context,
     window: &WindowPixels,
+    kept: Option<Uploaded>,
     version: u64,
     linear: bool,
-) -> Option<TextureHandle> {
+) -> Option<Uploaded> {
     let (width, height) = (
         usize::from(window.window.width),
         usize::from(window.window.height),
@@ -199,13 +240,11 @@ fn upload(
     if width == 0 || height == 0 {
         return None;
     }
-    let id = Id::new(("plugin-editor-texture", window.window.id));
     let options = if linear {
         TextureOptions::LINEAR
     } else {
         TextureOptions::NEAREST
     };
-    let kept: Option<Uploaded> = ctx.data(|data| data.get_temp(id));
     let areas = kept
         .as_ref()
         .filter(|kept| kept.linear == linear && kept.texture.size() == [width, height])
@@ -240,13 +279,11 @@ fn upload(
             options,
         ),
     };
-    let uploaded = Uploaded {
-        texture: texture.clone(),
+    Some(Uploaded {
+        texture,
         seen: version,
         linear,
-    };
-    ctx.data_mut(|data| data.insert_temp(id, uploaded));
-    Some(texture)
+    })
 }
 
 /// Sends this frame's pointer, wheel and keys to the plug-in, as far as

@@ -16,8 +16,9 @@
 //!   worker (`_NET_WM_PID`) and slot (`_SUPERPOSITION_SLOT`) it carries
 //!   ([`Owner`]); without a matching worker, the rack index and the slot
 //!   decide when only one instance matches. A pop-up (a menu, a drop-down)
-//!   belongs to the window that it is transient for, else to the instance
-//!   that got the latest input. A picture holds the editor window and its
+//!   belongs to the window that it is transient for, else to the editor of
+//!   its process (the one that got the latest input, when that process
+//!   has two), else to the instance that got the latest input. A picture holds the editor window and its
 //!   pop-ups at their place relative to it.
 //! - **Pictures.** A client asks for one picture at a time
 //!   (`PluginRequest::Picture`). The relay answers when something changed,
@@ -621,13 +622,25 @@ fn windows(
             .map(sp_window_stream::StreamedWindow::info)
             .filter(|info| {
                 info.kind == WindowKind::Popup
-                    && match info.transient_for {
-                        Some(parent) => {
+                    && match (info.transient_for, info.pid) {
+                        (Some(parent), _) => {
                             parent == editor.id
                                 || (frames.window(parent))
                                     .is_some_and(|parent| owner(parent.info(), owners) == Some(fx))
                         }
-                        None => last_input == Some(fx),
+                        // The editor's own process opened it; a worker
+                        // with two open editors gives it to the one that
+                        // got the latest input.
+                        (None, Some(pid)) if Some(pid) == editor.pid => {
+                            last_input.is_none_or(|last| last == fx)
+                                || !(frames.windows()).any(|other| {
+                                    let other = other.info();
+                                    other.kind == WindowKind::Normal
+                                        && other.pid == Some(pid)
+                                        && owner(other, owners) == last_input
+                                })
+                        }
+                        (None, _) => last_input == Some(fx),
                     }
             })
             .map(place),
