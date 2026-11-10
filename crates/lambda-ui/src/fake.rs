@@ -1144,15 +1144,18 @@ fn fake_change(settings: &mut HostSettings, change: &HostChange) -> Result<(), &
     Ok(())
 }
 
-/// The fake DSP cost of a show, in nanoseconds per block.
+/// The fake DSP cost of a show, in nanoseconds per block. A disabled FX
+/// costs nothing.
 pub fn cost(show: &Show) -> u64 {
-    let objects = show.channels.len() + show.buses.len() + show.fx.len();
+    let fx = show.fx.iter().filter(|fx| !fx.disabled).count();
+    let objects = show.channels.len() + show.buses.len() + fx;
     u64::try_from(objects)
         .unwrap_or(u64::MAX)
         .saturating_mul(OBJECT_COST_NS)
 }
 
-/// The channels, buses and FX instances in `after` that `before` lacks.
+/// The channels, buses and FX instances in `after` that `before` lacks or
+/// had disabled: what a refusal names.
 fn added(before: &Show, after: &Show) -> Vec<ObjectRef> {
     let channels = after
         .channels
@@ -1167,7 +1170,7 @@ fn added(before: &Show, after: &Show) -> Vec<ObjectRef> {
     let fx = after
         .fx
         .iter()
-        .filter(|fx| before.fx(fx.id).is_err())
+        .filter(|fx| !fx.disabled && before.fx(fx.id).map_or(true, |was| was.disabled))
         .map(|fx| ObjectRef::Fx(fx.id));
     channels.chain(buses).chain(fx).collect()
 }

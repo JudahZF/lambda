@@ -291,7 +291,12 @@ fn assign_target(
                 cx.transact(edits);
             }
         } else if let Some(to) = to {
-            drop_target(ui, mixer::column_rect(strips, size, to), radius::TILE);
+            drop_target(
+                ui,
+                mixer::column_rect(strips, size, to),
+                radius::TILE,
+                "Move here",
+            );
         }
         return;
     }

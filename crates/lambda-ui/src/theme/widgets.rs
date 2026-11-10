@@ -1150,8 +1150,9 @@ fn horizontal_target(
 }
 
 /// Where a drag drops, under the pointer: an accent wash and ring over
-/// everything else, and the words "Move here".
-pub fn drop_target(ui: &Ui, rect: Rect, corner: egui::CornerRadius) {
+/// everything else, and `words` that say what the drop does, such as
+/// "Move here".
+pub fn drop_target(ui: &Ui, rect: Rect, corner: egui::CornerRadius, words: &str) {
     let painter = ui.ctx().layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
         Id::new("drop-target"),
@@ -1163,7 +1164,7 @@ pub fn drop_target(ui: &Ui, rect: Rect, corner: egui::CornerRadius) {
         Stroke::new(space::S2, Token::Accent.color()),
         StrokeKind::Inside,
     );
-    let words = galley(ui, "Move here", Role::Label, Token::Text, rect.width());
+    let words = galley(ui, words, Role::Label, Token::Text, rect.width());
     painter.galley(
         Align2::CENTER_CENTER
             .anchor_size(rect.center(), words.size())

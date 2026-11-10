@@ -17,24 +17,24 @@
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    BusId, BusParam, BusProfile, BusSend, ChannelParam, Colour, Edit, FxInstance, InsertSlot,
-    ObjectRef, ParamRef, ParamValue, PreFaderPoint, STRIP_INSERTS, SendParam, Show, Solo,
-    SourceSide, StereoMode, Strip, StripRef, Tap, Width, range,
+    BusId, BusParam, BusProfile, BusSend, ChannelParam, Colour, Edit, FxInstance, FxKind,
+    InsertSlot, ObjectRef, ParamRef, ParamValue, PreFaderPoint, STRIP_INSERTS, SendParam, Show,
+    Solo, SourceSide, StereoMode, Strip, StripRef, Tap, Width, range,
 };
 
 use crate::app::{Armed, Cx, Overlay, Target};
-use crate::edits::{can_send, sources};
+use crate::edits::{can_send, fx_safe, sources};
 use crate::scale::{Curve, Format, Scale, fader_label};
 use crate::screens::mixer::{self, strip_label};
 use crate::screens::notice::reason_text;
 use crate::screens::strip::{
     Base, FaderLook, SlotState, base_param, fader, find_send, input_label, paint_rail, peaks,
-    placeholder_text, rail_colour, reduction, rejected, verb_target, width_name,
+    placeholder_text, rail_colour, reduction, rejected, safe_mark, verb_target, width_name,
 };
-use crate::screens::{fx, plugin};
+use crate::screens::{fx, inserts, plugin};
 use crate::theme::widgets::{
-    ButtonKind, ChipTone, button, card, chip, dashed_rect, drop_target, galley, inline_slider,
-    note, paint_state, paint_text, slider, text, text_field, toggle, toggle_at, two_step,
+    ButtonKind, ChipTone, button, card, chip, dashed_rect, galley, inline_slider, note,
+    paint_state, paint_text, slider, text, text_field, toggle, toggle_at, two_step,
 };
 use crate::theme::{CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, radius, shadow, space};
 
@@ -409,10 +409,22 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
         if selected {
             caret = rect.center().x;
         }
-        let add = first_empty == Some(usize::from(index));
-        let response = insert_block(ui, cx, strip, rect, index, state, instance, selected, add);
-        let target = Target::Insert(InsertSlot { strip, index });
-        if verb_target(ui, cx, show, target, &response, radius::CARD) {
+        let slot = InsertSlot { strip, index };
+        let look = BlockLook {
+            state,
+            selected,
+            add: first_empty == Some(usize::from(index)),
+            safe: instance.is_some_and(|fx| fx_safe(&show.safes, fx.id)),
+        };
+        let response = insert_block(ui, cx, slot, rect, instance, look);
+        // The buttons come after the block, so they take their own clicks.
+        if let Some(fx) = instance {
+            block_buttons(ui, cx, slot, rect, fx, look);
+        }
+        let target = Target::Insert(slot);
+        if verb_target(ui, cx, show, target, &response, radius::CARD)
+            || inserts::gestures(ui, cx, show, &response, (slot, radius::CARD))
+        {
             continue;
         }
         if response.double_clicked()
@@ -420,35 +432,11 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
         {
             plugin::open_editor(cx, fx);
         }
-        if let Some(fx) = instance
-            && (response.dragged() || response.drag_stopped())
-        {
-            // A move goes to an empty position only: `MoveFx` needs one, so
-            // two moves cannot swap two FX.
-            let to = ui.ctx().pointer_latest_pos().and_then(|pos| {
-                (0..STRIP_INSERTS).find(|to| {
-                    *to != index
-                        && tile(f32::from(*to) + 1.0).contains(pos)
-                        && matches!(view.inserts().get(usize::from(*to)), Some(None))
-                })
-            });
-            match to {
-                Some(to) if response.drag_stopped() => {
-                    let slot = InsertSlot { strip, index: to };
-                    cx.transact(vec![Edit::MoveFx { fx: fx.id, slot }]);
-                    cx.view.insert = Some(to);
-                }
-                Some(to) => drop_target(ui, tile(f32::from(to) + 1.0), radius::CARD),
-                None => {}
-            }
-            continue;
-        }
         if !response.clicked() {
             continue;
         }
         cx.view.insert = Some(index);
         if instance.is_none() && cx.online {
-            let slot = InsertSlot { strip, index };
             cx.view.overlay = Some((Overlay::FxPicker(slot), response.rect.left_bottom()));
         }
     }
@@ -522,48 +510,89 @@ fn input_block(ui: &Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, rect: Rect) -
     response
 }
 
-/// One insert block: the position, the state dot, the FX name, and the
-/// gain reduction or the state in words. A block with an FX also drags,
-/// onto an empty position of the strip.
-#[allow(clippy::too_many_arguments, reason = "one block's facts")]
+/// The width of a block's IN button.
+const IN_WIDTH: f32 = 28.0;
+
+/// How an insert block draws: its state, whether it is the selected
+/// block, whether it is the first empty position (which says "+ Add FX"),
+/// and whether the recall safes keep its FX safe.
+#[derive(Clone, Copy, Debug)]
+struct BlockLook {
+    state: SlotState,
+    selected: bool,
+    add: bool,
+    safe: bool,
+}
+
+impl BlockLook {
+    /// True if the block has an IN button: an FX that is not disabled.
+    fn has_in(self) -> bool {
+        !matches!(
+            self.state,
+            SlotState::Empty | SlotState::Disabled | SlotState::Missing
+        )
+    }
+}
+
+/// The IN button of a block in `rect`: at the bottom right, in the
+/// padding, a row high so that a finger hits it.
+fn in_rect(rect: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(
+            rect.right() - space::S4 - IN_WIDTH,
+            rect.bottom() - space::S6 - ROW,
+        ),
+        Vec2::new(IN_WIDTH, ROW),
+    )
+}
+
+/// The menu button of the selected block in `rect`: at the top right.
+fn menu_rect(rect: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(rect.right() - space::S4 - ROW, rect.top() + space::S4),
+        Vec2::splat(ROW),
+    )
+}
+
+/// One insert block: the position, the safe mark and the state dot, the
+/// FX name, and the gain reduction or the state in words. A disabled FX
+/// has a dashed outline. A block with an FX also drags
+/// ([`inserts::gestures`]).
 fn insert_block(
     ui: &Ui,
     cx: &Cx<'_>,
-    strip: StripRef,
+    slot: InsertSlot,
     rect: Rect,
-    index: u8,
-    state: SlotState,
     instance: Option<&FxInstance>,
-    selected: bool,
-    add: bool,
+    look: BlockLook,
 ) -> egui::Response {
     let sense = if instance.is_some() && cx.online && cx.view.verb.is_none() {
         Sense::click_and_drag()
     } else {
         Sense::click()
     };
-    let response = ui.interact(rect, Id::new(("block-insert", strip, index)), sense);
+    let id = Id::new(("block-insert", slot.strip, slot.index));
+    let response = ui.interact(rect, id, sense);
     let hovered = response.hovered();
+    let state = look.state;
+    let outline = if look.selected {
+        Token::Accent
+    } else if state == SlotState::Disabled {
+        Token::Faint
+    } else {
+        Token::Hairline
+    };
     match (state, instance) {
-        (_, None) if state != SlotState::Missing => {
+        (SlotState::Disabled, _) | (SlotState::Empty | SlotState::Rejected, None) => {
             if hovered {
                 ui.painter()
                     .rect_filled(rect, radius::CARD, Token::HoverFill.color());
             }
-            dashed_rect(
-                ui,
-                rect,
-                if selected {
-                    Token::Accent
-                } else {
-                    Token::Hairline
-                },
-                radius::CARD,
-            );
+            dashed_rect(ui, rect, outline, radius::CARD);
         }
         _ => {
-            card(ui, rect, selected);
-            if hovered && !selected {
+            card(ui, rect, look.selected);
+            if hovered && !look.selected {
                 ui.painter().rect_stroke(
                     rect,
                     radius::CARD,
@@ -574,35 +603,120 @@ fn insert_block(
         }
     }
     let inner = rect.shrink2(Vec2::new(space::S10, space::S10));
+    let row_y = inner.top() + LINE / 2.0;
+    // The top row from the right: the menu button's place, the state dot,
+    // the safe mark; the position takes what is left.
+    let mut right = if look.selected && instance.is_some() {
+        menu_rect(rect).left() - space::S4
+    } else {
+        inner.right()
+    };
+    if instance.is_some() || state == SlotState::Missing {
+        let (dot, _) = state.look();
+        ui.painter()
+            .circle_filled(Pos2::new(right - 3.0, row_y), 3.0, dot.color());
+        right -= DOT + space::S4;
+    }
+    let wide = inner.width() >= BLOCK_CURVE_MIN;
+    if look.safe {
+        let mark = if wide { "Safe" } else { "S" };
+        right = safe_mark(ui, Pos2::new(right, row_y), mark).left() - space::S4;
+    }
+    let number = u16::from(slot.index) + 1;
+    let label = format!("Insert {number}");
+    let room = right - inner.left();
+    let label = if galley(ui, &label, Role::Label, Token::Dim, f32::INFINITY)
+        .size()
+        .x
+        <= room
+    {
+        label
+    } else {
+        number.to_string()
+    };
     paint_text(
         ui,
-        Pos2::new(inner.left(), inner.top() + LINE / 2.0),
+        Pos2::new(inner.left(), row_y),
         Align2::LEFT_CENTER,
-        format!("Insert {}", index + 1),
+        label,
         Role::Label,
         Token::Dim,
-        inner.width(),
+        room.max(0.0),
     );
-    block_content(ui, cx, inner, state, instance, add);
+    let bottom = if look.has_in() {
+        in_rect(rect).left() - space::S4
+    } else {
+        inner.right()
+    };
+    block_content(ui, cx, inner, bottom, instance, look);
     match (state, instance) {
         (SlotState::NotRunning, Some(fx)) => response.on_hover_text(placeholder_text(fx)),
+        (SlotState::Disabled, Some(_)) => {
+            response.on_hover_text("Disabled: it uses no DSP and adds no latency")
+        }
         _ => response,
     }
 }
 
+/// The IN button of a block with an FX that is not disabled: lit while
+/// the FX processes; one click bypasses it, or puts it back in. A
+/// parameter set, as Bypass on the page. A placeholder's is off: the
+/// operator cannot hear it. On the selected block, the menu button.
+fn block_buttons(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    slot: InsertSlot,
+    rect: Rect,
+    fx: &FxInstance,
+    look: BlockLook,
+) {
+    let id = Id::new(("block-buttons", slot.strip, slot.index));
+    if look.has_in() {
+        let enabled = cx.online && look.state != SlotState::NotRunning;
+        let hint = if fx.bypass {
+            "Bypassed: click to put it in"
+        } else {
+            "In: click to bypass"
+        };
+        let button = toggle_at(
+            ui,
+            in_rect(rect),
+            id.with("in"),
+            "IN",
+            enabled,
+            !fx.bypass,
+            Token::Text,
+        );
+        if button.on_hover_text(hint).clicked() {
+            cx.set(ParamRef::FxBypass(fx.id), ParamValue::Switch(!fx.bypass));
+        }
+    }
+    if look.selected {
+        let open = matches!(cx.view.overlay, Some((Overlay::SlotMenu(at), _)) if at == slot);
+        let at = menu_rect(rect);
+        let menu = toggle_at(ui, at, id.with("menu"), "…", true, open, Token::Accent);
+        if menu.on_hover_text("Insert menu").clicked() {
+            inserts::open_menu(cx, slot, at.left_bottom());
+        }
+    }
+}
+
 /// The lower part of an insert block: the FX name and its reading, the
-/// state, or Add FX.
+/// state, or Add FX. The last row ends at `bottom`, before the IN button.
+/// A reading that does not fit there is left out: the dot still says the
+/// state.
 fn block_content(
     ui: &Ui,
     cx: &Cx<'_>,
     inner: Rect,
-    state: SlotState,
+    bottom: f32,
     instance: Option<&FxInstance>,
-    add: bool,
+    look: BlockLook,
 ) {
+    let state = look.state;
     let (dot, word) = state.look();
-    match (state, instance) {
-        (SlotState::Missing, _) => {
+    let Some(fx) = instance else {
+        if state == SlotState::Missing {
             paint_state(
                 ui,
                 inner.left(),
@@ -612,96 +726,105 @@ fn block_content(
                 Token::Fault,
                 inner.width(),
             );
-        }
-        (_, None) => {
-            if add {
-                paint_text(
-                    ui,
-                    Pos2::new(inner.center().x, inner.center().y + space::S6),
-                    Align2::CENTER_CENTER,
-                    "+ Add FX",
-                    Role::Body,
-                    Token::Dim,
-                    inner.width(),
-                );
-            }
-        }
-        (_, Some(fx)) => {
-            ui.painter().circle_filled(
-                Pos2::new(inner.right() - 3.0, inner.top() + LINE / 2.0),
-                3.0,
-                dot.color(),
-            );
-            let (reading, token) = match reduction(cx, fx).filter(|_| state == SlotState::Ready) {
-                Some(db) => (format!("GR {db:.1} dB"), Token::Warn),
-                None => (word.to_owned(), Token::Dim),
-            };
-            if let Some(show) = cx.mirror.show()
-                && inner.width() >= BLOCK_CURVE_MIN
-                && fx::small::has_curve(fx.kind)
-            {
-                curve_content(ui, inner, fx, show, state, (&reading, token));
-                return;
-            }
+        } else if look.add {
             paint_text(
                 ui,
-                Pos2::new(inner.left(), inner.center().y + space::S4),
-                Align2::LEFT_CENTER,
-                fx.name(),
-                Role::Strong,
-                state.name_token(),
-                inner.width(),
-            );
-            paint_text(
-                ui,
-                Pos2::new(inner.left(), inner.bottom() - LINE / 2.0),
-                Align2::LEFT_CENTER,
-                reading,
-                Role::Mono,
-                token,
+                Pos2::new(inner.center().x, inner.center().y + space::S6),
+                Align2::CENTER_CENTER,
+                "+ Add FX",
+                Role::Body,
+                Token::Dim,
                 inner.width(),
             );
         }
+        return;
+    };
+    let (reading, role, token) = match reduction(cx, fx).filter(|_| state == SlotState::Ready) {
+        Some(db) => (format!("GR {db:.1} dB"), Role::Mono, Token::Warn),
+        None => (word.to_owned(), Role::Label, Token::Dim),
+    };
+    let last_row = Rect::from_min_max(
+        Pos2::new(inner.left(), inner.bottom() - LINE),
+        Pos2::new(bottom, inner.bottom()),
+    );
+    // A curve only for an FX that runs: the word of any other state needs
+    // the last row.
+    if let Some(show) = cx.mirror.show()
+        && state == SlotState::Ready
+        && inner.width() >= BLOCK_CURVE_MIN
+        && fx::small::has_curve(fx.kind)
+    {
+        curve_content(ui, inner, last_row, fx, show, (&reading, role, token));
+        return;
+    }
+    paint_text(
+        ui,
+        Pos2::new(inner.left(), inner.center().y + space::S4),
+        Align2::LEFT_CENTER,
+        fx.name(),
+        Role::Strong,
+        state.name_token(),
+        inner.width(),
+    );
+    if fits(ui, &reading, role, last_row.width()) {
+        paint_text(
+            ui,
+            last_row.left_center(),
+            Align2::LEFT_CENTER,
+            reading,
+            role,
+            token,
+            last_row.width(),
+        );
     }
 }
 
-/// The lower part of a wide insert block with an EQ or dynamics FX: its
-/// small curve, then a last row of the name and the reading.
+/// True if `text` in `role` is at most `width` wide.
+fn fits(ui: &Ui, text: &str, role: Role, width: f32) -> bool {
+    galley(ui, text, role, Token::Text, f32::INFINITY).size().x <= width
+}
+
+/// The lower part of a wide insert block with an EQ or dynamics FX that
+/// runs: its small curve, then `last_row` with the name and the reading.
+/// The reading gives way to the name.
 fn curve_content(
     ui: &Ui,
     inner: Rect,
+    last_row: Rect,
     fx: &FxInstance,
     show: &Show,
-    state: SlotState,
-    (reading, token): (&str, Token),
+    (reading, role, token): (&str, Role, Token),
 ) {
     let curve = Rect::from_min_max(
         Pos2::new(inner.left(), inner.top() + LINE + space::S2),
         Pos2::new(inner.right(), inner.bottom() - LINE - space::S2),
     );
-    let line = if state == SlotState::Ready {
-        Token::Text
-    } else {
-        Token::Faint
-    };
-    fx::small::paint(ui, curve, fx, show.rate, line);
-    let reading = paint_text(
-        ui,
-        Pos2::new(inner.right(), inner.bottom() - LINE / 2.0),
-        Align2::RIGHT_CENTER,
-        reading.trim_end_matches(" dB"),
-        Role::Mono,
-        token,
-        inner.width() / 2.0,
-    );
+    fx::small::paint(ui, curve, fx, show.rate, Token::Text);
+    let reading = reading.trim_end_matches(" dB");
+    let name = galley(ui, fx.name(), Role::Strong, Token::Text, f32::INFINITY)
+        .size()
+        .x;
+    let mut name_room = last_row.width();
+    if fits(ui, reading, role, last_row.width() - name - space::S4) {
+        let drawn = paint_text(
+            ui,
+            last_row.right_center(),
+            Align2::RIGHT_CENTER,
+            reading,
+            role,
+            token,
+            last_row.width(),
+        );
+        name_room = drawn.left() - last_row.left() - space::S4;
+    }
     paint_text(
         ui,
-        Pos2::new(inner.left(), inner.bottom() - LINE / 2.0),
+        last_row.left_center(),
         Align2::LEFT_CENTER,
         fx.name(),
         Role::Strong,
-        state.name_token(),
-        (reading.left() - inner.left() - space::S4).max(0.0),
+        Token::Text,
+        name_room.max(0.0),
     );
 }
 
@@ -1102,6 +1225,27 @@ fn fx_page(
         &format!("Insert {} · {name}", index + 1),
         Some(state.look()),
     );
+    if instance.disabled && instance.kind != FxKind::Plugin {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S12;
+            text(
+                ui,
+                "Disabled: it uses no DSP and adds no latency.",
+                Role::Body,
+                Token::Text,
+            );
+            if button(ui, "Enable", ButtonKind::Primary, cx.online)
+                .on_hover_text("The engine admits it again, or says why not")
+                .clicked()
+            {
+                cx.transact(vec![Edit::SetFxDisabled {
+                    fx: instance.id,
+                    disabled: false,
+                }]);
+            }
+        });
+        ui.add_space(space::S12);
+    }
     let running = cx.mirror.runs_fx(instance.kind);
     if !running {
         note(

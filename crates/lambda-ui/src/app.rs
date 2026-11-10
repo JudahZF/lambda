@@ -165,6 +165,10 @@ pub enum Overlay {
     SoftKeys,
     /// The popover of the generator or of talkback.
     Signal(lambda_model::Signal),
+    /// The insert menu of an insert position.
+    SlotMenu(InsertSlot),
+    /// The scenes that an FX's values go into.
+    UpdateInScenes(screens::inserts::ScenePick),
 }
 
 /// A change that cannot be undone, after the first click on its action and
@@ -177,6 +181,8 @@ pub enum Armed {
     UpdateScene(SceneId),
     /// Remove an FX instance and its settings.
     RemoveFx(FxId),
+    /// Paste an FX in place of the FX in this position and its settings.
+    ReplaceFx(InsertSlot),
     /// Remove a send and its level.
     RemoveSend(StripRef, BusId),
     /// Load a stored show in place of the running show.
@@ -431,7 +437,7 @@ fn fx_in(show: &Show, slot: InsertSlot) -> Option<FxId> {
 }
 
 /// Copies `target` into the clipboard. Returns the line to show.
-fn copy(view: &mut View, show: &Show, target: Target) -> Result<String, String> {
+pub(crate) fn copy(view: &mut View, show: &Show, target: Target) -> Result<String, String> {
     let error = |error: ModelError| model_error_text(&error, Some(show));
     let name = |strip: StripRef| object_name(Some(show), &[], strip.into());
     let (copied, label) = match target {
@@ -644,18 +650,20 @@ impl Default for View {
 
 impl View {
     /// Selects one strip: it is the primary, and no other strip stays
-    /// selected. A new primary forgets the insert and rename of the old one.
+    /// selected. A new primary forgets the rename of the old one and keeps
+    /// the selected insert position, so a step to the next strip opens the
+    /// same insert there.
     pub fn select(&mut self, strip: StripRef) {
         self.extra.clear();
         self.set_primary(Some(strip));
     }
 
-    /// Makes `strip` the primary and forgets the insert and rename of the
-    /// old one when it changes.
+    /// Makes `strip` the primary and forgets the rename of the old one when
+    /// it changes. The selected insert position stays: every strip has the
+    /// same positions.
     fn set_primary(&mut self, strip: Option<StripRef>) {
         if self.selected != strip {
             self.selected = strip;
-            self.insert = None;
             self.rename = None;
             self.title_edit = None;
         }
