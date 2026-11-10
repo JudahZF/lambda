@@ -16,6 +16,10 @@
 //! ([`crate::screens::strip::group_column`]). Its Mix makes it the active
 //! group mix: the strip columns then show a Member switch.
 //!
+//! A DCA spill ([`crate::app::Spill`]) shows the DCA's members in place
+//! of the shown layer, page by page ([`spill_pages`]); the layer stepper
+//! and Page Up and Page Down walk the pages ([`step_layer`]).
+//!
 //! The strip names are in the name bar ([`super::names`]), which shows the
 //! same layer and lines up with these columns through [`split`] and
 //! [`column_rect`].

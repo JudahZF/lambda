@@ -20,7 +20,12 @@
 //! A strip that a group mutes says so over its fader: `Muted` and the
 //! group's name beside a warn dot. Its own Mute stays as it is.
 //!
-//! A DCA or mute group has a column of its own kind ([`group_column`]).
+//! A DCA or mute group has a column of its own kind ([`group_column`]);
+//! a DCA's has Spill beside Mix.
+//!
+//! A fader drag, a typed level ([`level_reading`]) and the Up and Down
+//! keys ([`nudge`]) all set what the fader is bound to ([`Bound`]) through
+//! [`move_fader`].
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
@@ -765,7 +770,7 @@ pub fn bound_fader(show: &Show, view: &View, strip: StripRef) -> Option<(Bound, 
 
 /// Sets what a fader is bound to to `db`: the one path of a fader drag, a
 /// typed level and a key nudge. A send that is missing is added
-/// ([`move_send`]).
+/// (`move_send`).
 pub fn move_fader(cx: &mut Cx<'_>, show: &Show, bound: Bound, db: f32) {
     match bound {
         Bound::Param(target) => cx.set(target, ParamValue::Number(db)),
