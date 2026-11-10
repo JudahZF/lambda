@@ -19,7 +19,7 @@
 ; reference encoding. Each rule names its Rust type in a comment where the
 ; names differ. The tests validate encoded examples against this file.
 
-lambda = client-message / engine-message / show
+lambda = client-message / engine-message / show / preset   ; a preset document is an export
 
 ; ================================================================ messages
 
@@ -538,6 +538,7 @@ scene-id    = uuid
 template-id = uuid
 stream-id   = uuid                            ; an AES67 receive or send
 layer-id    = uuid
+preset-id   = uuid                            ; factory: 6c616d62-6461-8000-8000-00000000xxxx
 
 strip-ref  = [0, channel-id] / [1, bus-id]
 object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
@@ -750,6 +751,54 @@ template = {
   0 => template-id,
   1 => tstr,                                  ; name
   2 => [* template-fx / null],                ; at most 8 positions
+}
+
+; ---------------------------------------------------------------- presets
+
+; A preset is the settings of one FX or of a strip's processing, kept by
+; the engine outside every show. It holds values, not show references: a
+; recall copies them into the show. Validation refuses a value out of its
+; catalogue range, as for a template. The whole encoded preset is at most
+; MAX_PRESET_BYTES = 983040, so it fits one 1 MiB message.
+preset = {
+  0 => preset-id,
+  1 => tstr .size (1..64),                    ; name, not blank
+  ? 2 => bool,                                ; factory: read-only; absent: false (user)
+  3 => preset-body,
+}
+
+preset-body = [0, preset-fx]                  ; Fx: one FX, for any insert position
+            / [1, strip-preset]               ; Strip: a strip's processing
+
+preset-kind = [0, fx-kind]                    ; Fx
+            / [1]                             ; Strip
+
+; Keys 0 to 2 are those of template-fx. No ID and no width: a recall makes
+; a new FX at the width of the strip.
+preset-fx = {
+  0 => fx-kind,
+  1 => param-values,                          ; empty for a plug-in
+  ? 2 => bool,                                ; bypass; absent: false
+  ? 3 => plugin-fx,                           ; present exactly when fx-kind is 12
+}
+
+; No sends: they name the buses of one show.
+strip-preset = {
+  0 => [* preset-fx / null],                  ; inserts; at most 8 positions
+  ? 1 => preset-input,                        ; a channel's input values; absent: none
+  ? 2 => preset-label,                        ; name and colour; absent: none
+}
+
+preset-input = {
+  0 => f32,                                   ; trim, dB, -24..24
+  1 => [bool, bool],                          ; polarity invert: left, right
+  2 => f32,                                   ; alignment delay, ms, 0..10
+  3 => f32,                                   ; pan or balance, -100..100
+}
+
+preset-label = {
+  0 => tstr,                                  ; strip name
+  1 => colour,
 }
 
 ; ---------------------------------------------------------------- parameters

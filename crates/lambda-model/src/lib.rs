@@ -10,6 +10,8 @@
 //! - [`Show::validate`] checks every model rule and returns a typed
 //!   [`ModelError`] that names the objects at fault.
 //! - [`Show::capture`] and [`Show::plan_recall`] store and recall scenes.
+//! - [`Preset`] holds the settings of one FX or of a strip's processing,
+//!   outside any show; [`factory_presets`] are the read-only ones.
 //! - [`Starter::edits`] fills a new show: the Standard channel template,
 //!   and for most starters a main bus, channels and monitor buses.
 //!
@@ -24,11 +26,13 @@ mod control;
 mod edit;
 mod error;
 mod fx;
+#[macro_use]
 mod id;
 mod layer;
 mod migrate;
 mod param;
 mod patch;
+mod preset;
 mod scene;
 mod show;
 mod starter;
@@ -60,6 +64,10 @@ pub use param::{
     SendParam, ValueSpec, range,
 };
 pub use patch::{DirectTap, InputPatch, IoChannel, OutputPatch, OutputSource, Patch};
+pub use preset::{
+    MAX_PRESET_BYTES, MAX_PRESET_NAME_BYTES, Preset, PresetBody, PresetError, PresetFx, PresetId,
+    PresetInput, PresetKind, PresetLabel, StripPreset, factory_preset, factory_presets,
+};
 pub use scene::{GroupSet, RecallPlan, RecallScope, Scene, ScopeRule, Setting, StripSet};
 pub use show::{ClockSource, CueBus, CueSource, FORMAT_VERSION, Format, Show};
 pub use starter::{STANDARD_TEMPLATE, Starter, standard_template};
