@@ -349,6 +349,149 @@ fn drawn(rgb: &[u8]) -> bool {
     rgb.chunks_exact(3).filter(|pixel| *pixel != first).count() > rgb.len() / 3 / 30
 }
 
+/// A host on the private JACK server `server`, with a channel that runs
+/// `ZamComp`, and a client that subscribes to its live state. Returns the
+/// host, the data directory and server, the client and the instance.
+fn editor_host(server: &str) -> (Host, (DataRoot, Jackd), Client, FxId) {
+    let (jack, device) = Jackd::start_with(server, SampleRate::Hz48000, 128);
+    let data = DataRoot::new();
+    let paths = Paths::open(&lambda_host::DataDir::At(data.0.clone())).unwrap();
+    let cores = thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    PluginSettings {
+        cores: vec![cores - 1],
+        ..PluginSettings::default()
+    }
+    .save(&paths)
+    .unwrap();
+    let show = Show::new(
+        ShowId::generate(),
+        "Editor",
+        SampleRate::Hz48000,
+        ClockSource::Local(device),
+    );
+    lambda_engine::store::ShowStore::open(paths.shows())
+        .unwrap()
+        .write_running(&lambda_model::cbor::encode(&show))
+        .unwrap();
+    let host = Host::start(HostConfig {
+        plugins: Some(native_helpers(&data.0)),
+        vst3_folders: Some(vec![var("LAMBDA_TEST_VST3")]),
+        ..data.config(Calibration::Never)
+    })
+    .unwrap();
+    let plugins = host.plugins().expect("the host runs plug-ins").clone();
+    let mut client = Client::new(host.attach());
+    let capabilities = client
+        .take(EVENT, |message| match message {
+            EngineMessage::Capabilities(capabilities) => Some(capabilities.clone()),
+            _ => None,
+        })
+        .expect("capabilities");
+    assert_eq!(
+        capabilities.plugin_editors,
+        Some(EditorMode::Stream),
+        "notes {:?}",
+        plugins.notes(0)
+    );
+    wait_long("the plug-in scan", EVENT, || {
+        plugins.scanned().then_some(())
+    });
+    let Response::Plugins(catalog) = client.request(Request::Plugin(PluginRequest::Catalog)) else {
+        panic!("no catalogue");
+    };
+    let zam = (catalog.iter())
+        .find(|plugin| plugin.name == "ZamComp" && plugin.platform == PluginPlatform::Native)
+        .expect("ZamComp")
+        .clone();
+    let fx = FxInstance::plugin(FxId::generate(), Width::Mono, zam);
+    let id = fx.id;
+    let channel = Channel::new(ChannelId::generate(), "Comp", Width::Mono);
+    let Response::Subscribed(subscribed) = client.request(Request::Subscribe(Subscribe {
+        state: StateMode::Snapshot,
+        fx: vec![id],
+        ..Subscribe::default()
+    })) else {
+        panic!("no subscription");
+    };
+    let edits = vec![
+        Edit::AddChannel {
+            channel: channel.clone(),
+            at: 0,
+        },
+        Edit::CreateFx {
+            fx,
+            slot: InsertSlot {
+                strip: StripRef::Channel(channel.id),
+                index: 0,
+            },
+        },
+    ];
+    let accepted = client.request(Request::Transaction(Transaction {
+        base: subscribed.revision,
+        edits,
+    }));
+    assert!(matches!(accepted, Response::Accepted(_)), "{accepted:?}");
+    wait_long("the rack", EVENT, || {
+        (host.status().racks.iter())
+            .any(|rack| rack.state == RackState::Running)
+            .then_some(())
+    });
+    client.live(id, "the live parameters", |live| live.params);
+    (host, (data, jack), client, id)
+}
+
+/// Drags up from points of a grid over the editor window until a knob
+/// turns: the window edit that the show commits. The rows near the middle
+/// come first: `ZamComp`'s knobs are there.
+fn turn_a_knob(
+    client: &mut Client,
+    id: FxId,
+    editor: lambda_protocol::PictureWindow,
+) -> Option<(PluginParamId, f32)> {
+    let (width, height) = (
+        i16::try_from(editor.width).unwrap(),
+        i16::try_from(editor.height).unwrap(),
+    );
+    for row in [3, 4, 5, 2] {
+        for column in 1..20 {
+            let (x, y) = (width * column / 20, height * row / 6);
+            client.input(id, EditorInput::Move { x, y });
+            let button = |pressed| EditorInput::Button {
+                x,
+                y,
+                button: EditorButton::Left,
+                pressed,
+            };
+            client.input(id, button(true));
+            // The plug-in reads each move in its own pass.
+            for step in 1..=6 {
+                thread::sleep(Duration::from_millis(30));
+                client.input(
+                    id,
+                    EditorInput::Move {
+                        x,
+                        y: y - step * 10,
+                    },
+                );
+            }
+            client.input(
+                id,
+                EditorInput::Button {
+                    x,
+                    y: y - 60,
+                    button: EditorButton::Left,
+                    pressed: false,
+                },
+            );
+            if let Some(found) = client.window_edit(id, Duration::from_secs(1)) {
+                eprintln!("a drag at ({x}, {y}) set {found:?}");
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Spec: on Linux the host streams a plug-in's editor to its clients. The
 /// engine declares streamed editors; the client that opens the editor gets
 /// its picture (the whole window first: not blank, the window's size), and
@@ -367,94 +510,8 @@ fn a_streamed_editor_shows_its_picture_and_takes_a_drag() {
         "editor",
         &vars,
         |server| {
-            let (_jack, device) = Jackd::start_with(server, SampleRate::Hz48000, 128);
-            let data = DataRoot::new();
-            let paths = Paths::open(&lambda_host::DataDir::At(data.0.clone())).unwrap();
-            let cores = thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
-            PluginSettings {
-                cores: vec![cores - 1],
-                ..PluginSettings::default()
-            }
-            .save(&paths)
-            .unwrap();
-            let show = Show::new(
-                ShowId::generate(),
-                "Editor",
-                SampleRate::Hz48000,
-                ClockSource::Local(device),
-            );
-            lambda_engine::store::ShowStore::open(paths.shows())
-                .unwrap()
-                .write_running(&lambda_model::cbor::encode(&show))
-                .unwrap();
-            let host = Host::start(HostConfig {
-                plugins: Some(native_helpers(&data.0)),
-                vst3_folders: Some(vec![var("LAMBDA_TEST_VST3")]),
-                ..data.config(Calibration::Never)
-            })
-            .unwrap();
+            let (host, _keep, mut client, id) = editor_host(server);
             let plugins = host.plugins().expect("the host runs plug-ins").clone();
-            let mut client = Client::new(host.attach());
-            let capabilities = client
-                .take(EVENT, |message| match message {
-                    EngineMessage::Capabilities(capabilities) => Some(capabilities.clone()),
-                    _ => None,
-                })
-                .expect("capabilities");
-            assert_eq!(
-                capabilities.plugin_editors,
-                Some(EditorMode::Stream),
-                "notes {:?}",
-                plugins.notes(0)
-            );
-            wait_long("the plug-in scan", EVENT, || {
-                plugins.scanned().then_some(())
-            });
-            let Response::Plugins(catalog) =
-                client.request(Request::Plugin(PluginRequest::Catalog))
-            else {
-                panic!("no catalogue");
-            };
-            let zam = (catalog.iter())
-                .find(|plugin| {
-                    plugin.name == "ZamComp" && plugin.platform == PluginPlatform::Native
-                })
-                .expect("ZamComp")
-                .clone();
-            let fx = FxInstance::plugin(FxId::generate(), Width::Mono, zam);
-            let id = fx.id;
-            let channel = Channel::new(ChannelId::generate(), "Comp", Width::Mono);
-            let Response::Subscribed(subscribed) = client.request(Request::Subscribe(Subscribe {
-                state: StateMode::Snapshot,
-                fx: vec![id],
-                ..Subscribe::default()
-            })) else {
-                panic!("no subscription");
-            };
-            let edits = vec![
-                Edit::AddChannel {
-                    channel: channel.clone(),
-                    at: 0,
-                },
-                Edit::CreateFx {
-                    fx,
-                    slot: InsertSlot {
-                        strip: StripRef::Channel(channel.id),
-                        index: 0,
-                    },
-                },
-            ];
-            let accepted = client.request(Request::Transaction(Transaction {
-                base: subscribed.revision,
-                edits,
-            }));
-            assert!(matches!(accepted, Response::Accepted(_)), "{accepted:?}");
-            wait_long("the rack", EVENT, || {
-                (host.status().racks.iter())
-                    .any(|rack| rack.state == RackState::Running)
-                    .then_some(())
-            });
-            client.live(id, "the live parameters", |live| live.params);
 
             // The whole window first, after the open.
             assert_eq!(
@@ -493,49 +550,8 @@ fn a_streamed_editor_shows_its_picture_and_takes_a_drag() {
             assert_eq!(area, usize::from(editor.width) * usize::from(editor.height));
             eprintln!("full picture, drawn: {bytes} bytes of pixels");
 
-            // Drag up from points of a grid until a knob turns.
-            let (width, height) = (
-                i16::try_from(editor.width).unwrap(),
-                i16::try_from(editor.height).unwrap(),
-            );
-            let mut edit = None;
-            'grid: for row in 1..6 {
-                for column in 1..10 {
-                    let (x, y) = (width * column / 10, height * row / 6);
-                    client.input(id, EditorInput::Move { x, y });
-                    let button = |pressed| EditorInput::Button {
-                        x,
-                        y,
-                        button: EditorButton::Left,
-                        pressed,
-                    };
-                    client.input(id, button(true));
-                    for step in 1..=6 {
-                        client.input(
-                            id,
-                            EditorInput::Move {
-                                x,
-                                y: y - step * 10,
-                            },
-                        );
-                    }
-                    client.input(
-                        id,
-                        EditorInput::Button {
-                            x,
-                            y: y - 60,
-                            button: EditorButton::Left,
-                            pressed: false,
-                        },
-                    );
-                    if let Some(found) = client.window_edit(id, Duration::from_millis(600)) {
-                        eprintln!("a drag at ({x}, {y}) set {found:?}");
-                        edit = Some(found);
-                        break 'grid;
-                    }
-                }
-            }
-            let (param, _) = edit.expect("a drag on the window turns a knob");
+            let (param, _) =
+                turn_a_knob(&mut client, id, editor).expect("a drag on the window turns a knob");
             client.live(id, "the touched parameter", |live| {
                 live.touched == Some(param)
             });
