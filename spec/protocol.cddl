@@ -229,6 +229,9 @@ host-change = [0, 1..1024]                    ; Block: frames to ask a local dev
             / [7, tstr]                       ; Name: the engine name that clients see
             / [8, [* tstr]]                   ; MidiOutputs: port names, for feedback
             / [9, [* tstr]]                   ; Devices: extra local device UIDs, in channel order
+            / [10, rack-platform, 1..256, 1..100000]  ; RackFloor: platform, block, floor in us
+            / [11]                            ; ResetRackFloors: the default table again
+            / [12, 1..64]                     ; PluginWorkers: worker processes per show
 
 ; now: at once. new-session: the host starts one after the answer.
 ; next-start: when the engine program starts again.
@@ -533,7 +536,23 @@ host-settings = {
   ? 10 => [* tstr],                           ; MIDI outputs for feedback; absent: none
   ? 11 => [* tstr],                           ; MIDI outputs that exist now; absent: unknown
   ? 12 => [+ extra-device],                   ; extra local devices, in channel order; absent: none
+  ? 13 => plugin-limits,                      ; absent: the host runs no plug-ins
 }
+
+; A rack is refused when it has less time in a block than its row's floor.
+plugin-limits = {
+  0 => [* rack-floor],                        ; rows of the platforms the host runs
+  1 => u16,                                   ; most worker processes for one show
+}
+
+rack-floor = {
+  0 => rack-platform,
+  1 => u16,                                   ; block size, frames
+  2 => u32,                                   ; floor, microseconds
+  3 => bool,                                  ; changed by the operator; false: default
+}
+
+rack-platform = &( native: 0, windows: 1, mixed: 2 )
 
 ; Channels follow the clock device's, in list order. The counts are the
 ; counts when the device was added, so the layout does not move.

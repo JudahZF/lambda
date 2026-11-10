@@ -253,6 +253,42 @@ pub struct HostSettings {
     /// channel order. Absent: none.
     #[cbor(n(12), default, skip_if = "Vec::is_empty")]
     pub devices: Vec<ExtraDevice>,
+    /// Key 13: the plug-in rack limits. Absent: the host runs no plug-ins.
+    #[n(13)]
+    pub plugins: Option<PluginLimits>,
+}
+
+/// The plug-in rack limits of a host: the qualification table in use and
+/// the worker cap. Admission refuses a rack that has less time in a block
+/// than the floor of its row. CDDL `plugin-limits`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct PluginLimits {
+    /// Key 0: the rows of the platforms that the host runs, by platform and
+    /// block size.
+    #[n(0)]
+    pub rows: Vec<RackFloor>,
+    /// Key 1: the most plug-in worker processes for one show.
+    #[n(1)]
+    pub max_workers: u16,
+}
+
+/// One row of the qualification table. CDDL `rack-floor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct RackFloor {
+    /// Key 0: the platform.
+    #[n(0)]
+    pub platform: crate::RackPlatform,
+    /// Key 1: the block size, in frames.
+    #[n(1)]
+    pub block: u16,
+    /// Key 2: the least rack time in a block, in microseconds.
+    #[n(2)]
+    pub floor_us: u32,
+    /// Key 3: true if the operator changed it; false: the measured default.
+    #[n(3)]
+    pub changed: bool,
 }
 
 /// One extra local device of the host settings. Its channels follow the

@@ -29,11 +29,12 @@ use lambda_protocol::{
     Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, ExtraDevice,
     Failure, FoundStream, FxReduction, FxSupport, HostChange, HostEffect, HostFault, HostReport,
     HostRequest, HostSettings, InputReport, Limit, MeterFrame, NotReady, PROTOCOL_VERSION,
-    PeerRequest, PeerStatus, PluginParam, PluginRequest, ProtectSide, ProtocolVersion, PtpState,
-    RackFault, RackReport, RackState, Reason, RedundancyReport, RedundancyState, RefClock, Refusal,
-    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
-    ShowEntry, ShowRequest, StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState,
-    StripMeters, Subscribe, Subscribed, Telemetry, Transaction, TunnelCounters,
+    PeerRequest, PeerStatus, PluginLimits, PluginParam, PluginRequest, ProtectSide,
+    ProtocolVersion, PtpState, RackFault, RackFloor, RackPlatform, RackReport, RackState, Reason,
+    RedundancyReport, RedundancyState, RefClock, Refusal, RefusalReason, Rejected, Request,
+    RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
+    StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed,
+    Telemetry, Transaction, TunnelCounters,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
@@ -222,6 +223,13 @@ fn client_messages() -> Vec<ClientMessage> {
                 HostChange::Name("FOH rack".into()),
                 HostChange::Devices(vec!["BuiltInMicrophoneDevice".into()]),
                 HostChange::Devices(vec![]),
+                HostChange::RackFloor {
+                    platform: RackPlatform::Mixed,
+                    block: 256,
+                    floor_us: 100_000,
+                },
+                HostChange::ResetRackFloors,
+                HostChange::PluginWorkers(64),
             ])),
         ),
         request(26, Request::Host(HostRequest::Devices)),
@@ -432,6 +440,23 @@ fn engine_messages() -> Vec<EngineMessage> {
                         outputs: 0,
                         present: false,
                     }],
+                    plugins: Some(PluginLimits {
+                        rows: vec![
+                            RackFloor {
+                                platform: RackPlatform::Native,
+                                block: 64,
+                                floor_us: 300,
+                                changed: false,
+                            },
+                            RackFloor {
+                                platform: RackPlatform::Windows,
+                                block: 32,
+                                floor_us: 333,
+                                changed: true,
+                            },
+                        ],
+                        max_workers: 16,
+                    }),
                 }),
                 effects: vec![
                     HostEffect::Now,
@@ -457,6 +482,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     midi_outputs: vec![],
                     midi_outputs_available: None,
                     devices: vec![],
+                    plugins: None,
                 }),
                 effects: vec![],
             },
