@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use lambda_model::{
-    MidiAction, MidiBinding, MidiChannel, MidiMessage, MidiPattern, ParamSet, Show, U7,
+    MidiAction, MidiBinding, MidiChannel, MidiMessage, MidiPattern, ParamSet, SceneStep, Show, U7,
 };
 use lambda_protocol::{Request, SceneRequest};
 use midir::{MidiInput, MidiInputConnection, MidiInputPort, MidiOutput, MidiOutputConnection};
@@ -139,15 +139,26 @@ pub fn binding(show: &Show, event: MidiEvent) -> Option<(usize, &MidiBinding)> {
 
 /// Matches the first binding and makes an engine request from the current
 /// show ([`MidiAction::value`]). Only a trigger
-/// ([`MidiMessage::triggers`]) toggles, sets a fixed value or recalls.
-/// Invalid targets return `None`.
+/// ([`MidiMessage::triggers`]) toggles, sets a fixed value, recalls or
+/// steps through the scenes. Invalid targets return `None`.
 pub fn request(show: &Show, event: MidiEvent) -> Option<Request> {
     let data = event.value();
     let (_, binding) = binding(show, event)?;
     let trigger = binding.pattern.message.triggers(data);
-    if let MidiAction::RecallScene(scene) = binding.action {
-        show.scene(scene).ok()?;
-        return trigger.then_some(Request::Scene(SceneRequest::Recall(scene)));
+    match binding.action {
+        MidiAction::RecallScene(scene) => {
+            show.scene(scene).ok()?;
+            return trigger.then_some(Request::Scene(SceneRequest::Recall(scene)));
+        }
+        MidiAction::Scene(step) => {
+            return trigger.then_some(Request::Scene(match step {
+                SceneStep::Go => SceneRequest::Go,
+                SceneStep::Next => SceneRequest::Next,
+                SceneStep::Previous => SceneRequest::Previous,
+                SceneStep::Undo => SceneRequest::Undo,
+            }));
+        }
+        _ => {}
     }
     let target = binding.action.target()?;
     let (current, spec) = show.param(&target).ok()?;
@@ -628,9 +639,9 @@ impl Worker {
 mod tests {
     use lambda_dsp::{FxKind, ParamKind, SampleRate, Width};
     use lambda_model::{
-        Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam, ClockSource,
-        FxId, FxInstance, InsertCount, ParamRef, ParamValue, Ramp, RecallScope, Scene, SceneId,
-        SendParam, ShowId, Solo, SourceSide, StripRef, Tap,
+        Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
+        ClockSource, FxId, FxInstance, InsertCount, ParamRef, ParamValue, Ramp, RecallScope, Scene,
+        SceneId, SendParam, ShowId, Solo, SourceSide, StripRef, Tap,
     };
 
     use super::*;
@@ -859,6 +870,125 @@ mod tests {
             None,
             "note off is a release"
         );
+    }
+
+    /// A foot switch or a pad steps through the scenes: each press sends
+    /// its step, a release sends nothing.
+    #[test]
+    fn scene_steps_send_their_request_on_a_trigger_only() {
+        let mut show = show();
+        for (note, step) in (40..).zip(SceneStep::ALL) {
+            bind(&mut show, &[0x90, note, 1], MidiAction::Scene(step));
+        }
+        bind(&mut show, &[0xb0, 64, 0], MidiAction::Scene(SceneStep::Go));
+        show.validate().unwrap();
+        let steps = [
+            SceneRequest::Go,
+            SceneRequest::Next,
+            SceneRequest::Previous,
+            SceneRequest::Undo,
+        ];
+        for (note, step) in (40..).zip(steps) {
+            assert_eq!(
+                request(&show, parse(&[0x90, note, 100]).unwrap()),
+                Some(Request::Scene(step))
+            );
+            for release in [[0x90, note, 0], [0x80, note, 100]] {
+                assert_eq!(request(&show, parse(&release).unwrap()), None);
+            }
+        }
+        // A sustain pedal on CC 64: down at 127, up at 0.
+        assert_eq!(
+            request(&show, parse(&[0xb0, 64, 127]).unwrap()),
+            Some(Request::Scene(SceneRequest::Go))
+        );
+        assert_eq!(request(&show, parse(&[0xb0, 64, 0]).unwrap()), None);
+        // A scene step shows nothing on a controller.
+        assert_eq!(feedback::shown(&show), vec![None; 5]);
+    }
+
+    /// A step binding over the six stereo modes sends each mode once, in
+    /// order, never a value between; the feedback of each mode is data
+    /// that sets that mode again.
+    #[test]
+    fn set_param_on_a_stereo_mode_steps_through_each_mode() {
+        let mut show = show();
+        let keys = ChannelId::generate();
+        show.channels
+            .push(Channel::new(keys, "Keys", Width::Stereo, InsertCount::Four));
+        let target = ParamRef::Channel(keys, ChannelParam::StereoMode);
+        bind(
+            &mut show,
+            &[0xb0, 30, 0],
+            MidiAction::SetParam {
+                target,
+                min: 0.0,
+                max: 5.0,
+            },
+        );
+        show.validate().unwrap();
+        let mut seen = Vec::new();
+        for data in 0..=127 {
+            let Some(Request::Set(sets)) = request(&show, parse(&[0xb0, 30, data]).unwrap()) else {
+                panic!("data {data} sent nothing");
+            };
+            show.check_set(&sets[0]).unwrap();
+            if seen.last() != Some(&sets[0].value) {
+                seen.push(sets[0].value);
+            }
+        }
+        let modes: Vec<_> = (0..=5_u8)
+            .map(|n| ParamValue::Number(f32::from(n)))
+            .collect();
+        assert_eq!(seen, modes);
+        for mode in modes {
+            show.apply_sets(&[ParamSet {
+                target,
+                value: mode,
+                ramp: None,
+            }])
+            .unwrap();
+            let data = feedback::shown(&show)[0].unwrap();
+            assert_eq!(press(&mut show, &[0xb0, 30, data.get()]), Some(mode));
+        }
+    }
+
+    /// Toggle works on each switch of a stereo bus, and its feedback shows
+    /// the new state.
+    #[test]
+    fn toggles_flip_bus_polarity_and_follow_pan() {
+        let mut show = show();
+        let bus = show.buses[0].id;
+        let switches = [
+            BusParam::InvertLeft,
+            BusParam::InvertRight,
+            BusParam::FollowPan,
+        ];
+        for (note, param) in (50..).zip(switches) {
+            bind(
+                &mut show,
+                &[0x90, note, 1],
+                MidiAction::Toggle(ParamRef::Bus(bus, param)),
+            );
+        }
+        show.validate().unwrap();
+        for (index, note) in (50..53).enumerate() {
+            let before = show
+                .param(&show.midi.0[index].action.target().unwrap())
+                .unwrap()
+                .0;
+            let ParamValue::Switch(on) = before else {
+                panic!("not a switch")
+            };
+            let shown = |on: bool| U7::new(if on { 127 } else { 0 });
+            assert_eq!(feedback::shown(&show)[index], shown(on));
+            assert_eq!(
+                press(&mut show, &[0x90, note, 100]),
+                Some(ParamValue::Switch(!on))
+            );
+            assert_eq!(feedback::shown(&show)[index], shown(!on));
+        }
+        assert!(show.buses[0].invert[0] && show.buses[0].invert[1]);
     }
 
     #[test]
