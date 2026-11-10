@@ -95,7 +95,10 @@ fn a_native_plugin_gives_live_texts_and_its_window_opens_and_closes() {
     let mut handle = host.handle();
     wait_long("the plug-in scan", EVENT, || handle.scanned().then_some(()));
     assert!(
-        !handle.notes(0).iter().any(|note| note.contains("no private display")),
+        !handle
+            .notes(0)
+            .iter()
+            .any(|note| note.contains("no private display")),
         "{:?}",
         handle.notes(0)
     );
@@ -145,24 +148,35 @@ fn a_native_plugin_gives_live_texts_and_its_window_opens_and_closes() {
 
     // The window, on the private display.
     assert_ne!(live.editor, EditorState::None, "ZamComp has an editor");
-    assert!(handle.save_state(fx.id).is_some(), "the instance has a state");
+    assert!(
+        handle.save_state(fx.id).is_some(),
+        "the instance has a state"
+    );
     assert!(handle.editor(fx.id, true));
     live_when(&mut handle, fx.id, u64::MAX, "the open window", |live| {
         live.editor == EditorState::Open
     });
     // Several preview polls: the worker says that the window is open.
     thread::sleep(Duration::from_secs(1));
-    assert_eq!(handle.live(fx.id, u64::MAX).unwrap().0.editor, EditorState::Open);
+    assert_eq!(
+        handle.live(fx.id, u64::MAX).unwrap().0.editor,
+        EditorState::Open
+    );
     assert!(handle.editor(fx.id, true), "to the front");
     thread::sleep(Duration::from_millis(500));
-    assert_eq!(handle.live(fx.id, u64::MAX).unwrap().0.editor, EditorState::Open);
+    assert_eq!(
+        handle.live(fx.id, u64::MAX).unwrap().0.editor,
+        EditorState::Open
+    );
     assert!(handle.editor(fx.id, false));
     live_when(&mut handle, fx.id, u64::MAX, "the closed window", |live| {
         live.editor == EditorState::Closed
     });
     let news = handle.take_news();
     assert!(
-        news.states.iter().any(|(id, state)| *id == fx.id && !state.is_empty()),
+        news.states
+            .iter()
+            .any(|(id, state)| *id == fx.id && !state.is_empty()),
         "the close saved the state"
     );
     assert!(news.values.is_empty(), "no edit in the window: {news:?}");
