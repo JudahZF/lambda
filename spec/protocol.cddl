@@ -1087,7 +1087,8 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [53, group-ref, tstr]                  ; RenameGroup
      / [54, dca-id, colour]                   ; SetDcaColour
      / [55, solo-mode]                        ; SetSoloMode
-     / [56, fx-id, key-source / null]         ; SetKey: sets or clears (null) the key; new plan
+     / [56, fx-id, ? key-source]              ; SetKey: sets the key; without it, clears it;
+                                              ; new plan
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets

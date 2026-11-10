@@ -106,6 +106,24 @@ const FACTORY: &[Factory] = &[
         kind: FxKind::Compressor,
         values: &[(1, -6.0), (2, 10.0), (3, 1.0), (4, 80.0), (5, 0.0)],
     },
+    // A compressor with a side-chain key is a ducker: key it from the
+    // announcer. Ratio 20 over a low threshold, with mix 80 %, holds the
+    // depth at about 14 dB; the key high-pass ignores rumble and plosives.
+    Factory {
+        code: 0x0506,
+        name: "Ducker",
+        kind: FxKind::Compressor,
+        values: &[
+            (1, -40.0),
+            (2, 20.0),
+            (3, 5.0),
+            (4, 500.0),
+            (5, 6.0),
+            (7, 80.0),
+            (8, 1.0),
+            (9, 150.0),
+        ],
+    },
     Factory {
         code: 0x0601,
         name: "Kick",

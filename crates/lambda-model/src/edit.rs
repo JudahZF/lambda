@@ -10,7 +10,7 @@ use minicbor::{Decode, Encode};
 use crate::aes67::{Aes67Receive, Aes67Send, ReceiveDelay};
 use crate::control::{MidiAction, MidiMap, OscSettings};
 use crate::error::ModelError;
-use crate::fx::{FxInstance, PluginFx};
+use crate::fx::{FxInstance, KeySource, PluginFx};
 use crate::groups::{Dca, MuteGroup, SoloMode};
 use crate::id::{
     BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, SceneId, StreamId,
@@ -377,6 +377,17 @@ pub enum Edit {
     /// Sets the solo mode of the cue bus.
     #[n(55)]
     SetSoloMode(#[n(0)] SoloMode),
+    /// Sets the side-chain key of an FX instance, or clears it (`None`:
+    /// the instance keys from its own input). A new plan.
+    #[n(56)]
+    SetKey {
+        /// The FX instance.
+        #[n(0)]
+        fx: FxId,
+        /// The key.
+        #[n(1)]
+        key: Option<KeySource>,
+    },
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -794,6 +805,11 @@ impl Show {
                 self.cue.solo_mode = *mode;
                 Ok(())
             }
+            Edit::SetKey { fx, key } => {
+                let index = self.fx_index(*fx)?;
+                self.fx[index].key = *key;
+                Ok(())
+            }
         }
     }
 
@@ -968,8 +984,9 @@ impl Show {
     }
 
     /// Removes every reference to `gone` from scenes, safes, the scene
-    /// pointers, the MIDI map, the group members and the layers. A layer
-    /// keeps the column of a removed strip or group, empty.
+    /// pointers, the MIDI map, the group members, the side-chain keys and
+    /// the layers. A layer keeps the column of a removed strip or group,
+    /// empty; an instance keyed from a removed strip keys from itself.
     fn purge_all(&mut self, gone: &[Gone]) {
         let hit = |target: &ParamRef| gone.iter().any(|g| g.hits(target));
         let strip_gone = |strip: &StripRef| {
@@ -1002,6 +1019,11 @@ impl Show {
             .chain(self.mute_groups.iter_mut().map(|group| &mut group.members));
         for members in members {
             members.retain(|strip| !strip_gone(strip));
+        }
+        for fx in &mut self.fx {
+            if fx.key.is_some_and(|key| strip_gone(&key.strip)) {
+                fx.key = None;
+            }
         }
         let group_gone = |group: GroupRef| {
             gone.iter()

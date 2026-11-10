@@ -264,6 +264,7 @@ impl EngineControl {
                 cue_and_outputs: true,
                 spectrum_taps: u8::try_from(SPECTRUM_TAPS).unwrap_or(u8::MAX),
             }),
+            key_lags: Vec::new(),
         }
     }
 
@@ -1334,7 +1335,9 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
             | Edit::SetCueSource(lambda_model::CueSource::Bus(bus)) => {
                 objects.push(ObjectRef::Bus(*bus));
             }
-            Edit::MoveFx { fx, .. } | Edit::RemoveFx(fx) => objects.push(ObjectRef::Fx(*fx)),
+            Edit::MoveFx { fx, .. } | Edit::RemoveFx(fx) | Edit::SetKey { fx, .. } => {
+                objects.push(ObjectRef::Fx(*fx));
+            }
             Edit::PatchOutput(patch) => match patch.source {
                 OutputSource::Bus(bus) => objects.push(ObjectRef::Bus(bus)),
                 OutputSource::Direct { channel, .. } => objects.push(ObjectRef::Channel(channel)),

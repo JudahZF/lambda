@@ -202,6 +202,7 @@ impl Session {
             cue: metered.cue_and_outputs,
             outputs: metered.cue_and_outputs,
             spectrum: metered.spectrum,
+            listen: None,
         };
         if self.request(Request::Subscribe(subscribe)).is_ok() {
             self.metered = Some(metered);

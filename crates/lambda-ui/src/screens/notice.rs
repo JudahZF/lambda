@@ -387,6 +387,10 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             name(ObjectRef::from(*group)),
             name((*strip).into())
         ),
+        ModelError::KeyKind(id) => format!("{} cannot take a side-chain key", fx(*id)),
+        ModelError::KeyCycle(id) => {
+            format!("The side-chain key of {} makes a loop", fx(*id))
+        }
     };
     capitalized(text)
 }

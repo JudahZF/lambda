@@ -291,6 +291,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 max_channels: MAX_STREAM_CHANNELS,
             }),
             meters: None,
+            key_lags: Vec::new(),
         })),
         EngineMessage::Capabilities(Box::new(Capabilities {
             kind: EngineKind::Qubit,
@@ -309,6 +310,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             direct_taps: vec![],
             aes67: None,
             meters: None,
+            key_lags: Vec::new(),
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -1119,6 +1121,7 @@ fn meter_views_round_trip_and_match_the_schema() {
                 cue_and_outputs: true,
                 spectrum_taps: 4,
             }),
+            key_lags: Vec::new(),
         })),
     ];
     for message in &clients {
@@ -1819,4 +1822,61 @@ fn groups_and_monitor_round_trip_and_match_the_schema() {
     assert_deterministic(&bytes);
     assert_eq!(lambda_model::load_show(&bytes), Ok(show));
     assert_matches_schema("show", &bytes, "the show with groups");
+}
+
+/// Side-chain keys: the edit that sets and clears a key, its two errors,
+/// key listen in a subscription and the key lags of the capabilities. The
+/// example show holds a key, so `example_show_matches_the_schema` covers
+/// the instance's key 6.
+#[test]
+fn side_chain_key_messages_match_the_schema() {
+    let key = lambda_model::KeySource {
+        strip: StripRef::Channel(VOX),
+        tap: DirectTap::PostFader,
+    };
+    let edits = vec![
+        Edit::SetKey {
+            fx: COMP,
+            key: Some(key),
+        },
+        Edit::SetKey {
+            fx: COMP,
+            key: None,
+        },
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "key edits");
+
+    let errors = vec![ModelError::KeyKind(COMP), ModelError::KeyCycle(COMP)];
+    for error in &errors {
+        round_trip(error);
+    }
+    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "key errors");
+
+    let listen = ClientMessage::Request(
+        RequestId(8),
+        Request::Subscribe(Subscribe {
+            fx: vec![COMP],
+            listen: Some(COMP),
+            ..Subscribe::default()
+        }),
+    );
+    round_trip(&listen);
+    assert_matches_schema("client-message", &cbor::encode(&listen), "key listen");
+
+    let Some(mut capabilities) = engine_messages().into_iter().find_map(|m| match m {
+        EngineMessage::Capabilities(capabilities) => Some(capabilities),
+        _ => None,
+    }) else {
+        panic!("the engine messages hold capabilities");
+    };
+    capabilities.key_lags = vec![lambda_protocol::KeyLag {
+        fx: COMP,
+        frames: 72,
+    }];
+    let message = EngineMessage::Capabilities(capabilities);
+    round_trip(&message);
+    assert_matches_schema("engine-message", &cbor::encode(&message), "key lags");
 }

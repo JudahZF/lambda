@@ -7,12 +7,12 @@ use std::num::NonZeroU8;
 use lambda_model::{
     Aes67, Aes67Receive, Aes67Send, Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId,
     ChannelParam, ChannelTemplate, ClockSource, CueSource, DirectTap, FxId, FxInstance, FxKind,
-    GroupSet, InputPatch, InsertCount, IoChannel, Layer, LayerId, LayerItem, LayerSize, Layers,
-    MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, MulticastGroup,
-    OutputPatch, OutputSource, PacketTime, ParamGroup, ParamRef, ParamValues, PluginParamId,
-    PluginPlatform, PluginRef, Ramp, RecallScope, ReceiveDelay, SampleRate, Scene, SceneId,
-    ScopeRule, Show, ShowId, Solo, SourceSide, StreamId, StripRef, StripSet, Tap, TemplateFx,
-    TemplateId, U7, Width,
+    GroupSet, InputPatch, InsertCount, IoChannel, KeySource, Layer, LayerId, LayerItem, LayerSize,
+    Layers, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern,
+    MulticastGroup, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamRef, ParamValues,
+    PluginParamId, PluginPlatform, PluginRef, Ramp, RecallScope, ReceiveDelay, SampleRate, Scene,
+    SceneId, ScopeRule, Show, ShowId, Solo, SourceSide, StreamId, StripRef, StripSet, Tap,
+    TemplateFx, TemplateId, U7, Width,
 };
 use uuid::Uuid;
 
@@ -101,6 +101,11 @@ pub fn example_show() -> Show {
     let mut comp = FxInstance::new(COMP, FxKind::Compressor, Width::Mono);
     let first = FxKind::Compressor.params()[0];
     comp.params.0.insert(first.id, first.max);
+    // A stereo key on a mono compressor.
+    comp.key = Some(KeySource {
+        strip: StripRef::Channel(KEYS),
+        tap: DirectTap::PreFader,
+    });
     show.fx = vec![
         FxInstance::new(HPF, FxKind::HpLp, Width::Mono),
         comp,

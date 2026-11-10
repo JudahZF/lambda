@@ -9,7 +9,8 @@ use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
 
 use crate::cbor::float;
-use crate::id::FxId;
+use crate::id::{FxId, StripRef};
+use crate::patch::DirectTap;
 
 /// Parameter values by parameter ID. A parameter that the map does not
 /// hold has its catalogue default. CDDL `param-values`: a map from
@@ -209,6 +210,27 @@ pub struct FxInstance {
     /// [`FxKind::Plugin`].
     #[n(5)]
     pub plugin: Option<Box<PluginFx>>,
+    /// Key 6: the side-chain key, or `None`: the detector reads the
+    /// instance's own input. Only a kind that takes a key
+    /// ([`FxKind::takes_key`]) holds one. It is structure: scenes,
+    /// templates and presets do not hold it.
+    #[n(6)]
+    pub key: Option<KeySource>,
+}
+
+/// Where a side-chain key comes from: a strip at one of its taps. CDDL
+/// `key-source`. A key from the instance's own strip is at
+/// [`DirectTap::PreInsert`] only: the other taps come after the instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(map)]
+pub struct KeySource {
+    /// Key 0: the strip, by ID.
+    #[n(0)]
+    pub strip: StripRef,
+    /// Key 1: the tap: before the inserts, after them (pre-fader), or after
+    /// mute and fader (post-fader, before pan).
+    #[n(1)]
+    pub tap: DirectTap,
 }
 
 impl FxInstance {
@@ -223,6 +245,7 @@ impl FxInstance {
             params: ParamValues::defaults(kind),
             bypass: false,
             plugin: (kind == FxKind::Plugin).then(Box::default),
+            key: None,
         }
     }
 

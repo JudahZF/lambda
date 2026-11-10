@@ -13,6 +13,7 @@ use crate::fx::{MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES};
 use crate::id::{BusId, FxId, ObjectRef, StripRef};
 use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
 use crate::param::{BusParam, ChannelParam, CueParam, ParamRef, ParamValue, ValueSpec};
+use crate::patch::DirectTap;
 use crate::scene::{RecallScope, StripSet};
 use crate::show::{CueSource, Show};
 use crate::strip::{BUS_INSERTS, Bus, InsertCount, channel_count};
@@ -33,7 +34,9 @@ impl Show {
     /// 0 to 1), plug-in data matches the kind and is in its limits, insert counts
     /// and widths match, each FX instance sits in exactly one insert
     /// position, the bus graph has no cycle, no bus needs more input
-    /// connections than its profile has, the AES67 streams fit the AES67
+    /// connections than its profile has, each side-chain key is on a kind
+    /// that takes one, names a strip that exists and makes no cycle through
+    /// sends and keys, the AES67 streams fit the AES67
     /// channels without overlap, the layers are in their limits and name
     /// only strips that exist, and the scene pointers name scenes that
     /// exist.
@@ -53,6 +56,7 @@ impl Show {
         self.check_strips()?;
         self.check_fx()?;
         self.check_bus_graph()?;
+        self.check_keys()?;
         self.check_patch()?;
         self.check_aes67()?;
         self.check_groups()?;
@@ -240,6 +244,58 @@ impl Show {
                     needed,
                     available,
                 });
+            }
+        }
+        Ok(())
+    }
+
+    /// Each side-chain key: its kind takes a key, its strip exists, and it
+    /// makes no cycle. The key of an instance on strip T from strip S is an
+    /// edge S to T; a send is an edge from its strip to its bus. An edge is
+    /// on a cycle when T reaches S. A key from T itself is a cycle unless it
+    /// is at the pre-insert tap, which comes before the inserts.
+    fn check_keys(&self) -> Result<(), ModelError> {
+        let mut after: HashMap<StripRef, Vec<StripRef>> = HashMap::new();
+        for strip in self.strips() {
+            let from = strip.strip_ref();
+            for send in strip.sends() {
+                after.entry(from).or_default().push(StripRef::Bus(send.bus));
+            }
+        }
+        let mut keys = Vec::new();
+        for fx in &self.fx {
+            let Some(key) = fx.key else { continue };
+            if !fx.kind.takes_key() {
+                return Err(ModelError::KeyKind(fx.id));
+            }
+            self.strip(key.strip).map_err(|_| ModelError::Dangling {
+                from: ObjectRef::Fx(fx.id),
+                to: key.strip.into(),
+            })?;
+            let Some(owner) = self.fx_owner(fx.id) else {
+                continue;
+            };
+            if owner == key.strip {
+                if key.tap != DirectTap::PreInsert {
+                    return Err(ModelError::KeyCycle(fx.id));
+                }
+                continue;
+            }
+            after.entry(key.strip).or_default().push(owner);
+            keys.push((fx.id, key.strip, owner));
+        }
+        for (fx, source, owner) in keys {
+            let mut seen = HashSet::from([owner]);
+            let mut next = vec![owner];
+            while let Some(strip) = next.pop() {
+                if strip == source {
+                    return Err(ModelError::KeyCycle(fx));
+                }
+                for &to in after.get(&strip).into_iter().flatten() {
+                    if seen.insert(to) {
+                        next.push(to);
+                    }
+                }
             }
         }
         Ok(())
