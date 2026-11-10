@@ -384,17 +384,20 @@ may send it.
 
 - `Read` answers `Response::HostSettings` with no effects. The settings:
   the engine name, the block size that the host asks a local device for,
-  the MIDI inputs to open, the Tunnel interfaces of paths A and B, the
-  AES67 interface, the AES67 master priority1 (absent: only follows), the
-  worker count (absent: the machine default) and the budget in percent
-  (absent: 70). The choices that the host knows: the MIDI inputs that
-  exist now (absent when it cannot list them), and the smallest and largest
-  block size of the show's local device, when the device reports them.
+  the MIDI inputs to open, the MIDI outputs that get feedback (key 10,
+  absent: none), the Tunnel interfaces of paths A and B, the AES67
+  interface, the AES67 master priority1 (absent: only follows), the worker
+  count (absent: the machine default) and the budget in percent (absent:
+  70). The choices that the host knows: the MIDI inputs and the MIDI
+  outputs (key 11) that exist now (each absent when it cannot list them),
+  and the smallest and largest block size of the show's local device, when
+  the device reports them.
 - `Change(changes)` checks every value as the command line does, all or
   none. A bad value answers `Response::HostRefused` with the reason, and
   nothing is saved. Else the host saves the settings and answers
   `HostSettings` with one `HostEffect` per change, in order: `Now` (MIDI
-  inputs, or a setting of a clock that does not run now), `NewSession`
+  inputs, MIDI outputs (`HostChange::MidiOutputs`, index 8: exact port
+  names, as the inputs), or a setting of a clock that does not run now), `NewSession`
   (the worker count and the budget; the block size, the Tunnel interfaces
   and the AES67 settings while the running clock uses them) or `NextStart`
   (the engine name, which DNS-SD and Tunnel show from the next start of the
@@ -496,6 +499,17 @@ the value. Only clients whose current subscription has `midi` set get these
 messages. Each new subscription replaces the setting, and an engine restart
 clears it. The host sends each pattern at most once per 250 ms and drops repeats
 in that time. Bind a pattern with `Edit::SetMidiMap`.
+
+A binding (`MidiAction`) sets a number across a range (`SetParam`; on an
+FX toggle or choice it gives the nearest whole number), toggles a mute
+(`ToggleMute`) or any switch (`Toggle`), sets one value (`SetTo`: a switch
+state, a source side, a tap, a solo state or a whole number), or recalls a
+scene. A note on, or a control change at 64 or above, triggers a toggle, a
+fixed value and a recall. The model refuses an action that does not fit
+the value type of its target (`ModelError::MidiTarget`). The host report's
+`midi` field covers the MIDI inputs and outputs: a missing port of either
+kind fails it, with the port name. Feedback to MIDI outputs is in
+architecture section 8.5.
 
 ### Not in version 1
 
