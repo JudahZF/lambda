@@ -1617,16 +1617,17 @@ pub enum FaderLook {
     /// A send level in mix mode: a thumb in the mix's colour.
     Send(Color32),
     /// A send that does not exist: an outlined thumb in the mix's colour.
-    /// The first move adds the send; a modifier click does not reset it.
+    /// The first move adds the send; a double-click or a modifier click
+    /// does not reset it.
     NoSend(Color32),
 }
 
 /// A vertical fader in `area` with its scale at the left and a segmented
 /// meter of `peaks` at the right, with the meter's dBFS scale beside it
-/// (no meter when `peaks` is empty). Drag moves it (Shift: finely);
-/// Ctrl-click (Cmd-click on macOS) sets 0 dB. Offline, it is faint and does
-/// not react. Returns the level to show, and the new level while the
-/// operator moves it.
+/// (no meter when `peaks` is empty). Drag moves it (Shift: finely); a
+/// double-click, or Ctrl-click (Cmd-click on macOS), sets 0 dB. Offline, it
+/// is faint and does not react. Returns the level to show, and the new
+/// level while the operator moves it.
 pub fn fader(
     ui: &Ui,
     cx: &Cx<'_>,
@@ -1711,10 +1712,9 @@ pub fn fader(
     focus_outline(ui, &response, travel);
     response.widget_info(|| egui::WidgetInfo::slider(enabled, f64::from(shown), "Fader"));
     let (command, fine) = ui.input(|input| (input.modifiers.command, input.modifiers.shift));
-    // A reset needs the modifier, so a stray double-click on a pulled-down
-    // channel cannot jump it to unity.
     let resets = !matches!(look, FaderLook::NoSend(_));
-    let new = if response.clicked() && command && resets {
+    let reset = response.double_clicked() || (response.clicked() && command);
+    let new = if reset && resets {
         Some(scale.position(0.0))
     } else if response.dragged() {
         let fine = if fine { 0.1 } else { 1.0 };

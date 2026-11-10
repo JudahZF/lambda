@@ -276,8 +276,8 @@ reading as the hint. The operator types a number; the unit is optional
 `L30`, `C` or `R30` for pan, and `off` or `-inf` for the bottom of a
 fader. Enter sets it, in the control's range, as the same parameter set
 as a drag; Esc or a click elsewhere closes the field with no change. A
-double-click on the fader's track still does nothing: only Ctrl-click or
-Cmd-click resets.
+double-click on the fader's track sets the fader to 0 dB, as Ctrl-click
+or Cmd-click does. A send that does not exist yet does not react to it.
 
 ### 3.4 Selection of many strips
 

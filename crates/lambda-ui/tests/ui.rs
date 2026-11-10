@@ -758,12 +758,12 @@ fn kick_fader(painted: &[Painted]) -> Pos2 {
     Pos2::new(bottom.right() + 12.0, bottom.center().y - 20.0)
 }
 
-/// A fader or a send level resets to 0 dB only on Ctrl-click (Cmd-click
-/// on macOS). A click or a double-click, which an operator can make by
-/// accident, does nothing: a send level must not jump to the click.
+/// A fader resets to 0 dB on a double-click, or on Ctrl-click (Cmd-click
+/// on macOS); one click does nothing. A send level slider resets only on
+/// the modifier click: it must not jump to a click or a double-click.
 #[test]
 #[allow(clippy::float_cmp, reason = "-30 and 0 dB are exact in f32")]
-fn only_a_modifier_click_resets_a_fader() {
+fn a_double_click_or_a_modifier_click_resets_a_fader() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
@@ -777,18 +777,30 @@ fn only_a_modifier_click_resets_a_fader() {
         .expect("the link is open");
     let painted = ui.frames(2);
     let pos = kick_fader(&painted);
-    ui.click(pos);
+    let fader = || fake.show().channels[0].fader_db;
+    let pull_down = |ui: &mut Harness| {
+        ui.app
+            .session_mut()
+            .request(Request::Set(vec![ParamSet {
+                target: ParamRef::Channel(KICK, ChannelParam::Fader),
+                value: ParamValue::Number(-30.0),
+                ramp: None,
+            }]))
+            .expect("the link is open");
+        ui.frames(2);
+    };
     ui.click(pos);
     ui.frames(2);
-    assert_eq!(
-        fake.show().channels[0].fader_db,
-        -30.0,
-        "a double-click resets"
-    );
+    assert_eq!(fader(), -30.0, "one click does nothing");
+    ui.double_click(pos);
+    ui.frames(2);
+    assert_eq!(fader(), 0.0, "a double-click resets");
+    pull_down(&mut ui);
+    assert_eq!(fader(), -30.0);
     ui.modifiers = egui::Modifiers::COMMAND;
     ui.click(pos);
     ui.frames(2);
-    assert_eq!(fake.show().channels[0].fader_db, 0.0);
+    assert_eq!(fader(), 0.0, "a modifier click resets");
 
     // Kick's send to Main, in the strip page: the first Level track.
     let level = ParamRef::Send {
@@ -814,7 +826,7 @@ fn only_a_modifier_click_resets_a_fader() {
     ui.click(track);
     ui.click(track);
     ui.frames(2);
-    assert_eq!(send_level(), -30.0, "a click moves a send level");
+    assert_eq!(send_level(), -30.0, "a double-click moves a send level");
     ui.modifiers = egui::Modifiers::COMMAND;
     ui.click(track);
     ui.frames(2);

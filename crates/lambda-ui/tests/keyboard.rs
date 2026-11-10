@@ -178,16 +178,17 @@ fn esc_cancels_the_typed_level_and_keeps_the_mix() {
     assert_eq!(ui.app.view_mut().mix, None);
 }
 
-/// The typed level opens only on the reading: a double-click on the
-/// fader track neither resets the fader nor opens a field.
+/// A double-click on the fader track sets the fader to 0 dB. The typed
+/// level opens only on the reading, so no field opens here.
 #[test]
-fn a_double_click_on_the_fader_track_does_nothing() {
+fn a_double_click_on_the_fader_track_sets_0_db() {
     let fake = fake();
     let mut ui = Harness::new(&fake);
     let painted = ui.open(Screen::Mixer);
     ui.app.view_mut().select(StripRef::Channel(KICK));
     ui.key(Key::ArrowDown);
-    ui.double_click(kick_track(&painted));
     assert_eq!(kick(&fake).fader_db, -0.5);
+    ui.double_click(kick_track(&painted));
+    assert_eq!(kick(&fake).fader_db, 0.0);
     assert!(!ui.ctx.text_edit_focused());
 }
