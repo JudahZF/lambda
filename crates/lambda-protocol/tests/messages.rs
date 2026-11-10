@@ -181,6 +181,8 @@ fn client_messages() -> Vec<ClientMessage> {
         request(16, Request::Plugin(PluginRequest::Catalog)),
         request(17, Request::Plugin(PluginRequest::Params(PLUGIN))),
         request(18, Request::Plugin(PluginRequest::State(PLUGIN))),
+        request(22, Request::Plugin(PluginRequest::OpenEditor(PLUGIN))),
+        request(23, Request::Plugin(PluginRequest::CloseEditor(PLUGIN))),
         request(
             19,
             Request::Set(vec![ParamSet {
@@ -291,6 +293,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             }),
             meters: None,
             key_lags: Vec::new(),
+            plugin_editors: false,
         })),
         EngineMessage::Capabilities(Box::new(Capabilities {
             kind: EngineKind::Qubit,
@@ -309,6 +312,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             aes67: None,
             meters: None,
             key_lags: Vec::new(),
+            plugin_editors: false,
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -387,6 +391,9 @@ fn engine_messages() -> Vec<EngineMessage> {
                     default: 0.5,
                     steps: 0,
                     read_only: false,
+                    hidden: false,
+                    list: false,
+                    bypass: false,
                 },
                 PluginParam {
                     id: PluginParamId(u32::MAX),
@@ -395,6 +402,9 @@ fn engine_messages() -> Vec<EngineMessage> {
                     default: 0.0,
                     steps: 1,
                     read_only: true,
+                    hidden: true,
+                    list: true,
+                    bypass: true,
                 },
             ]),
         ),
@@ -1077,6 +1087,7 @@ fn meter_views_round_trip_and_match_the_schema() {
                     id: 1,
                     value: -10.03,
                 }],
+                plugin: None,
             }],
             spectrum: Some(Spectrum {
                 tap: SpectrumTap::Strip(StripRef::Channel(KICK), MeterTap::Input),
@@ -1119,6 +1130,7 @@ fn meter_views_round_trip_and_match_the_schema() {
                 spectrum_taps: 4,
             }),
             key_lags: Vec::new(),
+            plugin_editors: false,
         })),
     ];
     for message in &clients {
@@ -1136,6 +1148,81 @@ fn meter_views_round_trip_and_match_the_schema() {
         "[* engine-message]",
         &cbor::encode(&engines),
         "meter view frames",
+    );
+}
+
+/// The plug-in editor capability and the live state of a plug-in in the
+/// detail meters round-trip and match the schema, in every editor state.
+#[test]
+fn plugin_live_state_round_trips_and_matches_the_schema() {
+    use lambda_protocol::{EditorState, FxMeters, ParamText, PluginLive};
+    let states = [
+        EditorState::None,
+        EditorState::Closed,
+        EditorState::Opening,
+        EditorState::Open,
+        EditorState::Failed("the plug-in did not open its window in 30 s".into()),
+    ];
+    let mut engines: Vec<EngineMessage> = states
+        .into_iter()
+        .map(|editor| {
+            EngineMessage::Meters(MeterFrame {
+                fx: vec![FxMeters {
+                    fx: PLUGIN,
+                    input: vec![-6.0],
+                    output: vec![-7.5],
+                    values: vec![],
+                    plugin: Some(PluginLive {
+                        editor,
+                        texts: vec![
+                            ParamText {
+                                id: PluginParamId(7),
+                                value: 0.25,
+                                text: "3.5".into(),
+                            },
+                            ParamText {
+                                id: PluginParamId(u32::MAX),
+                                value: 1.0,
+                                text: "On".into(),
+                            },
+                        ],
+                        params: true,
+                    }),
+                }],
+                ..MeterFrame::default()
+            })
+        })
+        .collect();
+    engines.push(EngineMessage::Meters(MeterFrame {
+        fx: vec![FxMeters {
+            fx: PLUGIN,
+            input: vec![],
+            output: vec![],
+            values: vec![],
+            plugin: Some(PluginLive {
+                editor: EditorState::Closed,
+                texts: vec![],
+                params: false,
+            }),
+        }],
+        ..MeterFrame::default()
+    }));
+    let EngineMessage::Capabilities(mut capabilities) = engine_messages()
+        .into_iter()
+        .find(|message| matches!(message, EngineMessage::Capabilities(_)))
+        .expect("capabilities")
+    else {
+        unreachable!()
+    };
+    capabilities.plugin_editors = true;
+    engines.push(EngineMessage::Capabilities(capabilities));
+    for message in &engines {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* engine-message]",
+        &cbor::encode(&engines),
+        "plug-in live state",
     );
 }
 

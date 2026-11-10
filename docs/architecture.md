@@ -377,7 +377,9 @@ code.
   vendor, version, native or Windows), a state blob, normalized parameter
   values by VST3 parameter ID, and a latency reserve in frames. Its
   parameters are not in the static catalogue: the host gives them
-  (`PluginRequest::Params`).
+  (`PluginRequest::Params`), from the running plug-in when it runs, else
+  from the scan. Every label of the instance is the plug-in's name
+  (`FxInstance::name`); `FxKind::name` stays the name of the kind.
 - A **rack** is each contiguous run of plug-in inserts on one strip. Empty
   insert positions do not split a run; another FX kind does. The strip
   task runs the rack at its insert position: it reads the rack output of
@@ -389,7 +391,20 @@ code.
 - The host supplies each rack's lane (bank pair and wake) through
   `RackHost::open`, and receives plug-in values (`set_value`, also each
   ramp step), states (`set_state`) and state saves (`save_state`) on the
-  control thread. Values are not per-block events. A rack carries over a
+  control thread. Values are not per-block events.
+- **Live state.** The engine reads the live state of each running plug-in
+  from the host (`RackHost::live`): its editor window and its own display
+  texts. It puts them in the detail meters of a client that subscribes to
+  the instance (`FxMeters::plugin`): every text in the first frame, then
+  the texts that changed. At each meter interval it takes what the
+  plug-ins did on their own (`RackHost::take_news`): a value changed in a
+  plug-in's window is a parameter set with no client, like a MIDI set, so
+  sliders, scenes and every client see it; the state saved when a window
+  closed replaces the show's state, if the show holds one, as
+  `SetPluginState` with no sync back to the plug-in. Editor requests
+  (`PluginRequest::OpenEditor`, `CloseEditor`) go to `RackHost::editor`
+  when the host shows editors (`RackConfig::editors`,
+  `Capabilities::plugin_editors`) and the plan runs the plug-in. A rack carries over a
   recompile (same strip, width and plug-in IDs) with its lane and counters;
   the lane gets the new plan's window (`RackLane::set_window`, at plan
   install). A dropped lane ends the rack.
@@ -1460,8 +1475,9 @@ adds.
 segment's bank pair and the lane (both mappings), touches every page of
 both banks that the real-time path uses, and hands the rack to the
 supervisor thread (`lambda-plugins`); it does not wait for a worker. Every
-other call is a command on a channel. Only `save_state` waits for an
-answer (5 s at most). The supervisor thread scans first, then serves
+other call is a command on a channel, except `catalog`, `params`, `live`
+and `take_news`, which read the supervisor's shared state under its lock.
+Only `save_state` waits for an answer (5 s at most). The supervisor thread scans first, then serves
 commands and checks its racks every 2 ms. Bank creation and bank reset run
 only on the control and the supervisor threads, never on a DSP thread.
 
@@ -1475,8 +1491,10 @@ direct `.vst3` children), or by default the system's standard folders:
 Linux; `/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/VST3`
 on macOS (`VST3_PATH` has no effect there). Tests and measurement runs
 give their own folders.
-Windows scans get a private Xvfb display (`SUPERPOSITION_XVFB` or `Xvfb` on
-`PATH`). The catalogue holds the classes with a main audio input and output
+On Linux the supervisor starts a private Xvfb display (`SUPERPOSITION_XVFB`
+or `Xvfb` on `PATH`) before the first scan. Windows scans, Windows workers
+and native workers (`ProcessSupervisor::set_display`) use it; no child
+gets the user's display. The catalogue holds the classes with a main audio input and output
 of one or two channels. A bundle that does not load is a note
 (`Plugins::notes`, which `serve` prints). Plug-ins are installed on the
 appliance from the console or over SSH; then a client asks for a new scan
@@ -1556,6 +1574,58 @@ the re-activation can click. Above it the rack plays its fallback.
 (`DeactivateSlot`, the state transfer, `ActivateSlot`). `save_state`
 captures both VST3 streams. The blob is CBOR `[1, component, controller]`.
 The supervisor keeps each plug-in's last state and values for a new worker.
+
+**Live state** (`plugins::live`). After a worker starts, the supervisor
+reads each parameter's live metadata from the running instance
+(`ParameterMetadata`): the flags that the scan does not have (hidden, list,
+bypass, read-only), the value and the plug-in's display text of it (without
+the unit). It spends at most 1 ms per pass on these reads
+(`METADATA_BUDGET`), so a plug-in with thousands of parameters takes a
+fraction of a second and never holds the thread. When every parameter was
+read, `RackHost::params` gives the live list instead of the scan's. After a
+value changes (a write, a state, or a change that the plug-in reports), the
+supervisor reads that parameter again: a written value at the next pass, a
+change that the plug-in reports within 50 ms. With the meter frame (33 ms),
+a display text lags its value by up to about 100 ms.
+
+**Window edits.** The worker publishes the latest value of each parameter
+that the plug-in changes itself (an edit in its window, its output
+parameters, a controller refresh after a restart) in the bank's parameter
+feedback table (`ParameterFeedbackBank`), as Superposition's own app reads
+it. Every 50 ms (`FEEDBACK_POLL`) the supervisor reads the table of each
+slot. A new value of a writable, visible parameter that differs from the
+value that Lambda knows (the show's, else the live read's) is a window edit:
+the supervisor keeps it as the plug-in's value and gives it to the engine
+(`take_news`), which commits it as a parameter set. The engine then sends
+the set back (`set_value`); the supervisor drops that one write, because
+the plug-in has the value already (the echo filter). A value that Lambda
+does not know yet is not an edit, so a worker start does not fill the show
+with defaults. Hidden and read-only parameters never become show values;
+the state that the window close saves holds them.
+
+**Editors.** An editor request runs on the worker's control pipe with the
+non-blocking pair (`begin_request`, `poll_request`): `OpenNativeEditor`,
+or `FocusNativeEditor` when the window is open, and `CloseNativeEditor`.
+Open and close have Superposition's 30 s timeout. While a request runs,
+the pipe is busy: values and states for that worker wait and go when it
+ends; a state save answers nothing. An open waits until every parameter
+was read once, so a window edit always has a known value. Every 250 ms
+(`EDITOR_POLL`) the supervisor asks the worker whether an open window is
+still open (the preview poll, with no picture moved), so a window that the
+operator closes reads closed. When a window closes and the plug-in has a
+state in the show, the supervisor saves the state for the engine. A
+refusal is the reason in the editor state (`EditorState::Failed`). A
+request that the worker does not answer leaves its pipe closed: the
+supervisor stops that worker, without blame in the quarantine, and the
+rack gets a new worker as after a fault. A window dies with its worker: a
+new worker, a replacement or a new rack (an insert removed or added) reads
+closed. A bypass does not touch the window.
+
+On macOS the window is the worker's own window on the engine's screen, so
+the host shows editors there. On Linux the window opens on the private
+Xvfb display, which nobody sees until the window stream exists, so the
+host does not show editors there (`RackConfig::editors` is off); the
+display lets the tests open, check and close a real window.
 
 **Qualification table.** `plugins/settings` holds the plug-in cores
 (Linux), the worker cap (16 by default) and the table that `RackRules`
@@ -1794,6 +1864,15 @@ a unit file and a README; it needs the glibc version that the README names.
   structure. Not done: keys for plug-ins, the de-esser and the multiband
   kinds, a key from an I/O input that is not a strip (make a channel for
   it), the automatic mic mixer.
+- Plug-in editor windows are in (10 November 2026): native windows on the
+  engine's screen first, the streamed window in the UI later. The audit
+  plan had editors as later, not in v1. On macOS an editor is the worker's
+  own window on the engine's screen; a UI on another machine says so. On
+  Linux the workers get the private display, but the capability stays off
+  until Superposition's window stream shows the window in the UI. Edits in
+  the window are show values (section 8.9, "Window edits"). Not done: the
+  streamed window, the window's position, reopening a window after a new
+  worker.
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. A plug-in state blob is at most 256 KiB; a show snapshot is one
   WebSocket message of at most 1 MiB, so a show with large states needs a

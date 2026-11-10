@@ -134,6 +134,7 @@ fn start(show: Show, workers: u16, rules: RackRules) -> (Offline, FakeRacks) {
     let racks = RackConfig {
         host: Box::new(fake.clone()),
         rules,
+        editors: true,
     };
     let offline =
         Offline::with_racks(show, config(workers, BLOCK), Some(racks)).expect("the engine starts");
@@ -386,6 +387,7 @@ fn refusal(plugins: &[Plug], rules: RackRules, block: u16) -> Vec<Reason> {
     let racks = RackConfig {
         host: Box::new(FakeRacks::new()),
         rules,
+        editors: true,
     };
     match Offline::with_racks(show, config(1, block), Some(racks)) {
         Err(StartError::Rejected(reasons)) => reasons,
@@ -464,6 +466,7 @@ fn refused_rack_shows_give_the_reason_and_the_plugins() {
     let racks = RackConfig {
         host: Box::new(FakeRacks::new()),
         rules: many,
+        editors: true,
     };
     let Err(StartError::Rejected(reasons)) =
         Offline::with_racks(many_racks.clone(), config(1, BLOCK), Some(racks))
@@ -539,6 +542,7 @@ fn plugins_of_a_platform_that_does_not_run_are_placeholders() {
     let racks = RackConfig {
         host: Box::new(fake.clone()),
         rules,
+        editors: true,
     };
     let config = OfflineConfig {
         fx: FxKinds::default().with_platform(PluginPlatform::Windows, false),
@@ -669,4 +673,114 @@ fn plugin_requests_reach_the_host_and_values_reach_the_worker() {
     assert!(matches!(response, Response::Accepted(_)), "{response:?}");
     assert_eq!(fake.states(), [(ids[0], b"preset".to_vec())]);
     assert_eq!(fake.opened(), 1);
+}
+
+/// The detail meters of `fx` in the meter frames to `client`, in order.
+fn plugin_frames(
+    messages: Vec<lambda_engine::control::Outgoing>,
+    client: lambda_engine::control::ClientId,
+    fx: FxId,
+) -> Vec<lambda_protocol::PluginLive> {
+    messages
+        .into_iter()
+        .filter(|message| message.to == client)
+        .filter_map(|message| match message.message {
+            lambda_protocol::EngineMessage::Meters(frame) => frame
+                .fx
+                .into_iter()
+                .find(|meters| meters.fx == fx)
+                .and_then(|meters| meters.plugin),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Spec (architecture section 8.9, "Editors"): an editor request reaches
+/// the host; the live state in the detail meters says whether the window
+/// is open, and a new worker closes it. A value changed in the window
+/// becomes a show value, and the state saved when the window closes
+/// replaces the show's state when the show holds one. Display texts come
+/// once, then only when they change.
+#[test]
+fn plugin_editor_state_and_window_edits_reach_the_show() {
+    use lambda_engine::control::ClientId;
+    use lambda_protocol::{EditorState, Subscribe};
+
+    let (mut show, ids) = show(&[NATIVE]);
+    show.fx[0].plugin.as_mut().unwrap().state = b"stored".to_vec();
+    let (offline, fake) = start(show, 2, rules(BLOCK));
+    let mut rig = Rig { offline, frame: 0 };
+    let client = ClientId(1);
+    let subscribed = rig.offline.client(
+        client,
+        Request::Subscribe(Subscribe {
+            fx: vec![ids[0]],
+            ..Subscribe::default()
+        }),
+    );
+    assert!(matches!(subscribed, Response::Subscribed(_)));
+    assert!(rig.offline.control().capabilities().plugin_editors);
+    // About two meter frames.
+    let frames = |rig: &mut Rig| {
+        rig.render(110, dc);
+        plugin_frames(rig.offline.take_messages(), client, ids[0])
+    };
+
+    let live = frames(&mut rig);
+    assert_eq!(live[0].editor, EditorState::Closed);
+    assert_eq!(live[0].texts.len(), 1, "every text in the first frame");
+    assert_eq!(live[0].texts[0].text, "0.50");
+    assert!(live[1].texts.is_empty(), "no change, no text");
+
+    assert_eq!(
+        rig.offline
+            .request(Request::Plugin(PluginRequest::OpenEditor(ids[0]))),
+        Response::Done
+    );
+    assert_eq!(frames(&mut rig)[0].editor, EditorState::Open);
+
+    fake_rack(&fake, &ids).window_edit(ids[0], 0.25);
+    let live = frames(&mut rig);
+    let value = rig.offline.control().show().fx(ids[0]).unwrap();
+    assert_eq!(value.plugin.as_ref().unwrap().values.0[&FAKE_GAIN], 0.25);
+    assert_eq!(live[0].texts[0].text, "0.25");
+    assert!(all(&rig.render(4, dc)[3][0], 0.5), "the plug-in plays it");
+
+    fake_rack(&fake, &ids).edit_state(ids[0], b"edited");
+    assert_eq!(
+        rig.offline
+            .request(Request::Plugin(PluginRequest::CloseEditor(ids[0]))),
+        Response::Done
+    );
+    assert_eq!(frames(&mut rig)[0].editor, EditorState::Closed);
+    let saved = rig.offline.control().show().fx(ids[0]).unwrap();
+    assert_eq!(saved.plugin.as_ref().unwrap().state, b"edited");
+    assert!(fake.states().is_empty(), "a saved state is not sent back");
+
+    rig.offline
+        .request(Request::Plugin(PluginRequest::OpenEditor(ids[0])));
+    assert!(fake_rack(&fake, &ids).editor_open(ids[0]));
+    fake_rack(&fake, &ids).replace();
+    assert_eq!(frames(&mut rig)[0].editor, EditorState::Closed);
+}
+
+/// Spec: an engine whose host cannot show editors refuses an editor
+/// request, and says so in its capabilities.
+#[test]
+fn plugin_editor_needs_the_capability() {
+    let (show, ids) = show(&[NATIVE]);
+    let fake = FakeRacks::new();
+    let racks = RackConfig {
+        host: Box::new(fake.clone()),
+        rules: rules(BLOCK),
+        editors: false,
+    };
+    let mut offline =
+        Offline::with_racks(show, config(2, BLOCK), Some(racks)).expect("the engine starts");
+    assert!(!offline.control().capabilities().plugin_editors);
+    assert_eq!(
+        offline.request(Request::Plugin(PluginRequest::OpenEditor(ids[0]))),
+        Response::Failed(Failure::Unsupported)
+    );
+    assert!(!fake_rack(&fake, &ids).editor_open(ids[0]));
 }

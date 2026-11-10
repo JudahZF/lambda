@@ -200,6 +200,10 @@ pub struct Capabilities {
     /// key is aligned.
     #[cbor(n(13), default, skip_if = "Vec::is_empty")]
     pub key_lags: Vec<KeyLag>,
+    /// Key 14: true if the engine opens plug-in editors on its own screen
+    /// ([`crate::PluginRequest::OpenEditor`]). Absent: it does not.
+    #[cbor(n(14), default, skip_if = "std::ops::Not::not")]
+    pub plugin_editors: bool,
 }
 
 /// A side-chain key that arrives late at its instance. CDDL `key-lag`.

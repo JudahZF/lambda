@@ -104,6 +104,10 @@ impl PluginSide {
             return Some(RackConfig {
                 host: Box::new(supervisor.handle()),
                 rules: settings.rules(),
+                // On macOS a plug-in window is a window on the engine's
+                // screen. On Linux it opens on a private display that
+                // nobody sees until the window stream exists.
+                editors: cfg!(target_os = "macos"),
             });
         }
         None

@@ -438,11 +438,37 @@ the static catalogue: the engine gives them.
   `FxInstance::plugin`.
 - `Request::Plugin(PluginRequest::Params(fx))` answers
   `Response::PluginParams` with the parameter list of that instance's
-  plug-in: VST3 parameter ID, name, unit, normalized default, steps and
-  read-only flag.
+  plug-in: VST3 parameter ID, name, unit, normalized default, steps, and
+  the read-only, hidden, list and bypass flags. While the plug-in runs, the
+  list comes from the running plug-in; else from the scan, which has no
+  hidden or list flag. Ask again when `PluginLive::params` turns true.
 - Change a value with `Request::Set` and `ParamRef::Plugin(fx, id)`. Values
   are normalized, 0 to 1. The show keeps every value that a client sets;
   scenes and MIDI bindings use them like other FX parameters.
+- A subscription to the detail meters of a running plug-in instance
+  (`Subscribe::fx`) also gives its live state, `FxMeters::plugin`
+  (`PluginLive`): the editor state, and the plug-in's own display text of
+  each value (`ParamText`: ID, the value that it shows, the text without
+  the unit). The first frame after the subscription holds every text; later
+  frames hold the texts that changed. The engine reads a text after the
+  value changes, so it lags the value by up to about 100 ms. With no text,
+  show the normalized value.
+- `Capabilities::plugin_editors` is true when the engine opens plug-in
+  editors on its own screen (macOS). Then
+  `Request::Plugin(PluginRequest::OpenEditor(fx))` opens the plug-in's own
+  window, or brings it to the front when it is open, and
+  `PluginRequest::CloseEditor(fx)` closes it. Each answers `Done` when the
+  engine sent the request to the plug-in, else `Failed(Unsupported)` (no
+  capability, the plug-in has no editor, or it does not run). The result
+  is in `PluginLive::editor`: `None` (no editor, or the engine cannot show
+  it), `Closed`, `Opening`, `Open`, or `Failed` with the reason. The window
+  closes when the plug-in's worker ends (a new worker, a changed rack). It
+  opens on the engine's screen, also for a remote client.
+- A value that the operator changes in the plug-in's window comes as a
+  parameter set in a `Delta`, as from any client. When the window closes
+  and the show holds a state for the instance, the engine stores the new
+  state (`Edit::SetPluginState` in a `Delta`). Linux engines open no
+  editors yet: the window stream that shows them in a client comes later.
 - `Request::Plugin(PluginRequest::State(fx))` saves the plug-in's current
   state blob into the show (as a committed `Edit::SetPluginState` delta when
   it changed) and answers `Response::PluginState`. `Edit::SetPluginState`

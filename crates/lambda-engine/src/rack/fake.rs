@@ -12,6 +12,11 @@
 //! read or publish faults), hang ([`FakeRack::hang`]: the next read is
 //! late), or change its latency, and then replace the worker
 //! ([`FakeRack::replace`]).
+//!
+//! Every fake plug-in has an editor. It opens at once; a new worker closes
+//! it, as a real window dies with its worker. A test turns a knob in it
+//! with [`FakeRack::window_edit`]. The display text of the gain is its
+//! value in two decimals.
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
@@ -20,9 +25,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use atomic_refcell::AtomicRefCell;
 use lambda_dsp::Width;
 use lambda_model::{FxId, PluginParamId, PluginPlatform, PluginRef};
-use lambda_protocol::PluginParam;
+use lambda_protocol::{EditorState, ParamText, PluginLive, PluginParam};
 
-use super::{Publish, RackHost, RackLane, RackSpec, Read};
+use super::{PluginNews, Publish, RackHost, RackLane, RackSpec, Read};
 use crate::plan::Planar;
 
 /// The gain parameter of every fake plug-in.
@@ -104,7 +109,7 @@ impl RackHost for FakeRacks {
         fake_catalog()
     }
 
-    fn params(&mut self, plugin: &PluginRef) -> Option<Vec<PluginParam>> {
+    fn params(&mut self, _fx: FxId, plugin: &PluginRef) -> Option<Vec<PluginParam>> {
         fake_catalog().contains(plugin).then(|| {
             vec![PluginParam {
                 id: FAKE_GAIN,
@@ -113,6 +118,9 @@ impl RackHost for FakeRacks {
                 default: 0.5,
                 steps: 0,
                 read_only: false,
+                hidden: false,
+                list: false,
+                bypass: false,
             }]
         })
     }
@@ -141,6 +149,13 @@ impl RackHost for FakeRacks {
         let control = Arc::new(FakeRack {
             ids: rack.plugins.iter().map(|fx| fx.id).collect(),
             width: rack.width,
+            editors: rack
+                .plugins
+                .iter()
+                .map(|_| AtomicBool::new(false))
+                .collect(),
+            texts: rack.plugins.iter().map(|_| AtomicU64::new(1)).collect(),
+            news: Mutex::new(PluginNews::default()),
             gains,
             states: Mutex::new(states),
             latency: AtomicU32::new(0),
@@ -171,9 +186,8 @@ impl RackHost for FakeRacks {
     fn set_value(&mut self, fx: FxId, param: PluginParamId, value: f32) {
         if param == FAKE_GAIN
             && let Some(rack) = self.rack(fx)
-            && let Some(position) = rack.ids.iter().position(|id| *id == fx)
         {
-            rack.gains[position].store((2.0 * value).to_bits(), Relaxed);
+            rack.set_gain(fx, value);
         }
         self.shared().values.push((fx, param, value));
     }
@@ -192,6 +206,60 @@ impl RackHost for FakeRacks {
         let position = rack.ids.iter().position(|id| *id == fx)?;
         Some(rack.lock_states()[position].clone())
     }
+
+    fn editor(&mut self, fx: FxId, open: bool) -> bool {
+        let Some(rack) = self.rack(fx) else {
+            return false;
+        };
+        let Some(position) = rack.ids.iter().position(|id| *id == fx) else {
+            return false;
+        };
+        let was_open = rack.editors[position].swap(open, Relaxed);
+        if was_open && !open {
+            let state = rack.lock_states()[position].clone();
+            rack.lock_news().states.push((fx, state));
+        }
+        true
+    }
+
+    fn live(&mut self, fx: FxId, since: u64) -> Option<(PluginLive, u64)> {
+        let rack = self.rack(fx)?;
+        let position = rack.ids.iter().position(|id| *id == fx)?;
+        let editor = if rack.editors[position].load(Relaxed) {
+            EditorState::Open
+        } else {
+            EditorState::Closed
+        };
+        let mark = rack.texts[position].load(Relaxed);
+        let value = f32::from_bits(rack.gains[position].load(Relaxed)) / 2.0;
+        let texts = (mark > since)
+            .then(|| ParamText {
+                id: FAKE_GAIN,
+                value,
+                text: format!("{value:.2}"),
+            })
+            .into_iter()
+            .collect();
+        Some((
+            PluginLive {
+                editor,
+                texts,
+                params: true,
+            },
+            mark,
+        ))
+    }
+
+    fn take_news(&mut self) -> PluginNews {
+        let racks = self.shared().racks.clone();
+        let mut news = PluginNews::default();
+        for rack in racks {
+            let mut taken = std::mem::take(&mut *rack.lock_news());
+            news.values.append(&mut taken.values);
+            news.states.append(&mut taken.states);
+        }
+        news
+    }
 }
 
 /// The control of one fake rack: what its worker does next.
@@ -200,6 +268,12 @@ pub struct FakeRack {
     ids: Vec<FxId>,
     /// The width that the engine opened the rack at.
     width: Width,
+    /// True while the editor of each plug-in is open.
+    editors: Box<[AtomicBool]>,
+    /// The display text mark of each plug-in: +1 for each gain change.
+    texts: Box<[AtomicU64]>,
+    /// Window edits and states that the engine did not take yet.
+    news: Mutex<PluginNews>,
     /// The linear gain of each plug-in, as `f32` bits.
     gains: Box<[AtomicU32]>,
     /// The state of each plug-in, as the worker holds it.
@@ -244,7 +318,34 @@ impl FakeRack {
     pub fn replace(&self) {
         self.crashed.store(false, Relaxed);
         self.hung.store(false, Relaxed);
+        for editor in &self.editors {
+            editor.store(false, Relaxed);
+        }
         self.workers.fetch_add(1, Relaxed);
+    }
+
+    /// The operator turns the gain of plug-in `fx` to `value` in its
+    /// window: the worker takes it and reports it to the engine.
+    pub fn window_edit(&self, fx: FxId, value: f32) {
+        self.set_gain(fx, value);
+        self.lock_news().values.push((fx, FAKE_GAIN, value));
+    }
+
+    /// True while the editor of plug-in `fx` is open.
+    pub fn editor_open(&self, fx: FxId) -> bool {
+        (self.ids.iter().position(|id| *id == fx))
+            .is_some_and(|position| self.editors[position].load(Relaxed))
+    }
+
+    fn set_gain(&self, fx: FxId, value: f32) {
+        if let Some(position) = self.ids.iter().position(|id| *id == fx) {
+            self.gains[position].store((2.0 * value).to_bits(), Relaxed);
+            self.texts[position].fetch_add(1, Relaxed);
+        }
+    }
+
+    fn lock_news(&self) -> std::sync::MutexGuard<'_, PluginNews> {
+        self.news.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Changes the state that the worker holds for plug-in `fx`, as a user

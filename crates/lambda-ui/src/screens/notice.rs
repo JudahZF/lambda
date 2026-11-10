@@ -2,10 +2,10 @@
 
 use egui::{Align2, Pos2, Sense, Ui};
 use lambda_model::{
-    BusId, BusParam, ChannelParam, CueParam, Edit, FxId, FxKind, GeneratorParam, InsertSlot,
-    IoChannel, MAX_DCAS, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS, ModelError,
-    ObjectRef, ParamRef, STRIP_INSERTS, SceneId, SendParam, Show, Signal, SourceSide, StreamId,
-    StripRef, TalkbackParam, TemplateId,
+    BusId, BusParam, ChannelParam, CueParam, Edit, FxId, GeneratorParam, InsertSlot, IoChannel,
+    MAX_DCAS, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS, ModelError, ObjectRef,
+    ParamRef, STRIP_INSERTS, SceneId, SendParam, Show, Signal, SourceSide, StreamId, StripRef,
+    TalkbackParam, TemplateId,
 };
 use lambda_protocol::{
     ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, ProtectSide,
@@ -54,9 +54,8 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
         ObjectRef::Channel(id) => strip_name(StripRef::Channel(id)),
         ObjectRef::Bus(id) => strip_name(StripRef::Bus(id)),
         ObjectRef::Fx(id) => match fx_place(show, edits, id) {
-            Some((kind, slot)) => format!(
-                "{} on {} insert {}",
-                kind.name(),
+            Some((name, slot)) => format!(
+                "{name} on {} insert {}",
                 strip_name(slot.strip),
                 u16::from(slot.index) + 1
             ),
@@ -104,20 +103,20 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
     }
 }
 
-/// The kind and insert position of an FX instance: from the show, or from
+/// The name and insert position of an FX instance: from the show, or from
 /// the edits that were to create it.
-fn fx_place(show: Option<&Show>, edits: &[Edit], id: FxId) -> Option<(FxKind, InsertSlot)> {
+fn fx_place(show: Option<&Show>, edits: &[Edit], id: FxId) -> Option<(String, InsertSlot)> {
     let existing = show.and_then(|show| {
-        let kind = show.fx(id).ok()?.kind;
+        let name = show.fx(id).ok()?.name().to_owned();
         let strip = show.fx_owner(id)?;
         let inserts = show.strip(strip).ok()?.inserts();
         let index = inserts.iter().position(|fx| *fx == Some(id))?;
         let index = u8::try_from(index).ok()?;
-        Some((kind, InsertSlot { strip, index }))
+        Some((name, InsertSlot { strip, index }))
     });
     existing.or_else(|| {
         edits.iter().find_map(|edit| match edit {
-            Edit::CreateFx { fx, slot } if fx.id == id => Some((fx.kind, *slot)),
+            Edit::CreateFx { fx, slot } if fx.id == id => Some((fx.name().to_owned(), *slot)),
             _ => None,
         })
     })

@@ -14,6 +14,8 @@
 //!
 //! An open effect view asks for its detail meters and spectrum with
 //! [`Mirror::watch`] in each frame; the session subscribes to them. The
+//! detail meters of a plug-in also carry its live state: its window and
+//! the display texts of its values ([`Mirror::plugin`]). The
 //! meters of every strip, the cue bus and the outputs keep the time of
 //! their latest over, for the clip latches ([`crate::meters::Clips`]).
 //!
@@ -23,12 +25,14 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use lambda_model::{Edit, FxId, FxKind, InsertSlot, ModelError, ObjectRef, Show, StripRef};
+use lambda_model::{
+    Edit, FxId, FxKind, InsertSlot, ModelError, ObjectRef, PluginParamId, Show, StripRef,
+};
 use lambda_protocol::{
-    Aes67Report, Capabilities, Delta, DspLoad, EngineHello, EngineMessage, Failure, HostEffect,
-    HostReport, HostRequest, HostSettings, MeterFrame, NotReady, Reason, RefusalReason, Rejected,
-    Request, RequestId, Response, Revision, RunId, Spectrum, SpectrumTap, StateMode, TapLimit,
-    Telemetry,
+    Aes67Report, Capabilities, Delta, DspLoad, EditorState, EngineHello, EngineMessage, Failure,
+    HostEffect, HostReport, HostRequest, HostSettings, MeterFrame, NotReady, Reason, RefusalReason,
+    Rejected, Request, RequestId, Response, Revision, RunId, Spectrum, SpectrumTap, StateMode,
+    TapLimit, Telemetry,
 };
 
 use crate::meters::{FxLevels, Levels, MeterId, Peak, StripLevels};
@@ -213,6 +217,7 @@ pub struct Mirror {
     host_settings: Option<HostSettings>,
     host_outcome: Option<HostOutcome>,
     fx_levels: HashMap<FxId, FxLevels>,
+    plugins: HashMap<FxId, PluginState>,
     spectrum: Option<SpectrumLevels>,
     /// What an effect view asked to meter in the frame since the session
     /// last took it.
@@ -230,6 +235,18 @@ pub struct Watch {
     pub fx: FxId,
     /// The tap to analyse, if the view shows an analyser.
     pub spectrum: Option<SpectrumTap>,
+}
+
+/// The live state of a running plug-in instance that a view watches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginState {
+    /// Its window on the engine's screen.
+    pub editor: EditorState,
+    /// The latest display text of each value that came, with the value it
+    /// shows.
+    pub texts: HashMap<PluginParamId, (f32, String)>,
+    /// True if the engine's parameter list comes from the running plug-in.
+    pub params: bool,
 }
 
 /// The latest spectrum of one tap.
@@ -397,6 +414,12 @@ impl Mirror {
         self.fx_levels.get(&fx)
     }
 
+    /// The live state of plug-in instance `fx`, once a frame of its detail
+    /// meters came.
+    pub fn plugin(&self, fx: FxId) -> Option<&PluginState> {
+        self.plugins.get(&fx)
+    }
+
     /// The latest spectrum of `tap`.
     pub fn spectrum(&self, tap: SpectrumTap) -> Option<&SpectrumLevels> {
         self.spectrum
@@ -464,6 +487,8 @@ impl Mirror {
             EngineMessage::Hello(hello) => {
                 self.hello = Some(hello);
                 self.subscribed = false;
+                // The engine sends every text again after the subscription.
+                self.plugins.clear();
                 if matches!(self.notice, Some(Notice::Refused(_))) {
                     self.notice = None;
                 }
@@ -605,6 +630,21 @@ impl Mirror {
                 .entry(meters.fx)
                 .or_default()
                 .update(meters, now);
+            if let Some(live) = &meters.plugin {
+                let state = self
+                    .plugins
+                    .entry(meters.fx)
+                    .or_insert_with(|| PluginState {
+                        editor: EditorState::None,
+                        texts: HashMap::new(),
+                        params: false,
+                    });
+                state.editor = live.editor.clone();
+                state.params = live.params;
+                for text in &live.texts {
+                    state.texts.insert(text.id, (text.value, text.text.clone()));
+                }
+            }
         }
         if let Some(spectrum) = &frame.spectrum {
             self.spectrum_frame(spectrum, now);

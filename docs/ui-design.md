@@ -617,12 +617,38 @@ sources: each strip that sends to it, with On, Pre fader, Remove (two
 steps), the level, and the pan when the bus is stereo. A click on a
 source's name selects that strip. An insert
 popout has the FX state and the effect view of the FX (§5.1). An
-empty insert's popout offers Add FX. A plug-in's page has its latency
-reserve as a number field with Apply, then "Confirm: recompiles" (a new
-reserve recompiles the show), and "Store state in show": the engine keeps a
-plug-in's state in the show only when a client asks
-(`PluginRequest::State`; it commits `SetPluginState` when the state
-changed).
+empty insert's popout offers Add FX. A plug-in insert's tile, block and
+popout title show the plug-in's name, not "Plug-in"; a long name ends in
+an ellipsis. A plug-in's page (`screens/plugin.rs`) has, in order:
+
+- the plug-in's name, then vendor, version and platform in the dim token;
+- when the engine shows editors and the plug-in has one, "Open editor"
+  (the primary button of the page); while the window is open, "Show
+  editor" (to the front) and "Close editor" beside it; a failed open's
+  reason in the warning token; when the UI is not the engine's own
+  (`EngineLink::is_local` is false), one dim line: "The window opens on the
+  engine's screen." A double-click on a plug-in's insert tile or block
+  opens the window too. With no editor, there is no button: the page is the
+  way to work;
+- its latency reserve as a number field with Apply, then "Confirm:
+  recompiles" (a new reserve recompiles the show), and under it one line:
+  the latency that the rack's plug-ins report and the latency that the rack
+  declares (one block and the reserves), in frames and ms, in the warning
+  token with a note when the report is above the reserve;
+- "Store state in show": the engine keeps a plug-in's state in the show
+  only when a client asks (`PluginRequest::State`; it commits
+  `SetPluginState` when the state changed), and when the plug-in's window
+  closes;
+- one row per parameter: the name at the left and, at the right, the
+  plug-in's own text with the unit (`3.5 dB`, `4:1`, `On`), else the
+  normalized value. A continuous parameter is a slider; a stepped or list
+  parameter a slider that snaps to its steps; a 1-step parameter a toggle
+  that reads the plug-in's text; a read-only parameter its reading and a
+  thin bar, not a control. Hidden parameters have no row. The plug-in's
+  own bypass parameter has no row either: the page's Bypass (the header
+  row, the worker's bypass of the slot, with the latency kept) is the one
+  bypass. When the plug-in's own bypass is on, a warning note says so, with
+  "Turn off".
 
 At the right: the sends card (on, pre fader, remove, level and pan of each
 send, and Add send) and the output card (pan, fader and meter, Mute, PFL,
@@ -1003,7 +1029,9 @@ react and gives the reason on hover.
 
 ## 7. Not done
 
-- Views for plug-ins: a plug-in has the generic parameter page.
+- Views for plug-ins: a plug-in has the generic parameter page, and on
+  macOS its own window on the engine's screen. The plug-in's window inside
+  the UI (Superposition's window stream) comes later.
 - Export and import of presets. The UI has no file dialogs, as it also
   runs in a browser and on a remote link. The engine's `Get` and `Save`
   are the export and the import for other tools.

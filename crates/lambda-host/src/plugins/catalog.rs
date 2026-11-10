@@ -22,7 +22,10 @@ pub(super) struct Entry {
     pub(super) outputs: u8,
     /// True if the class has an event input.
     pub(super) events: bool,
-    /// The parameters.
+    /// True if the class has its own editor window.
+    pub(super) editor: bool,
+    /// The parameters, as the scan saw them. The scan has no hidden or list
+    /// flag; the running plug-in gives them ([`super::live`]).
     pub(super) params: Vec<PluginParam>,
 }
 
@@ -78,6 +81,7 @@ pub(super) fn entries(catalog: &PluginCatalog) -> Vec<Entry> {
                 inputs,
                 outputs,
                 events: class.buses.inputs.iter().any(|bus| bus.event),
+                editor: class.editor_supported,
                 params: class
                     .parameters
                     .iter()
@@ -89,6 +93,9 @@ pub(super) fn entries(catalog: &PluginCatalog) -> Vec<Entry> {
                         default: param.default_normalized.unwrap_or(0.0) as f32,
                         steps: param.step_count,
                         read_only: param.read_only,
+                        hidden: false,
+                        list: false,
+                        bypass: param.bypass,
                     })
                     .collect(),
             });

@@ -494,6 +494,7 @@ fn param(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, desc: &ParamDesc, editab
                 Scale::fx(desc),
                 desc.default,
                 editable,
+                None,
             ) {
                 cx.set(target, ParamValue::Number(new));
             }

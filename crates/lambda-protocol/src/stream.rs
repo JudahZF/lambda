@@ -5,6 +5,7 @@ use minicbor::{Decode, Encode};
 
 use crate::Revision;
 use crate::aes67::Aes67Telemetry;
+use crate::plugin::PluginLive;
 
 /// A committed change and the new revision, from any client, MIDI, OSC or
 /// a scene recall. Every client applies it to its copy of the show. CDDL
@@ -104,6 +105,9 @@ pub struct FxMeters {
     /// since the last frame is left out.
     #[n(3)]
     pub values: Vec<FxMeter>,
+    /// Key 4: the live state of a plug-in instance. Absent for other kinds.
+    #[n(4)]
+    pub plugin: Option<PluginLive>,
 }
 
 /// The signal that a spectrum analyses. CDDL `spectrum-tap`.

@@ -11,7 +11,7 @@ use lambda_model::{
 };
 use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, ClientHello, Delta,
-    DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxSupport, Limit,
+    DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxMeters, FxSupport, Limit,
     MeterFrame, MeterSupport, PROTOCOL_VERSION, PluginRequest, PresetRequest, RackReport, Reason,
     Refusal, RefusalReason, Rejected, Request, Response, Revision, RunId, SPECTRUM_BANDS,
     ShowRequest, Spectrum, SpectrumTap, StateMode, Subscribe, Subscribed, TapLimit, Telemetry,
@@ -48,6 +48,9 @@ struct Client {
     spectrum: Option<SpectrumTap>,
     /// The instance whose key the client listens to.
     listen: Option<FxId>,
+    /// The display text mark of each subscribed plug-in instance
+    /// ([`crate::rack::RackHost::live`]).
+    texts: HashMap<FxId, u64>,
 }
 
 impl Client {
@@ -289,6 +292,7 @@ impl EngineControl {
                 .plans
                 .back()
                 .map_or_else(Vec::new, |plan| plan.key_lags()),
+            plugin_editors: self.racks.as_ref().is_some_and(|racks| racks.editors),
         }
     }
 
@@ -472,6 +476,7 @@ impl EngineControl {
         self.send_params();
         if interval_due(self.last_meters, now, METER_INTERVAL) {
             self.last_meters = Some(now);
+            self.follow_plugins(now, out);
             self.publish_meters(out);
         }
         if interval_due(self.last_telemetry, now, TELEMETRY_INTERVAL) {
@@ -522,6 +527,7 @@ impl EngineControl {
         entry.state = !matches!(subscribe.state, StateMode::Off);
         entry.meters = meters;
         entry.telemetry = subscribe.telemetry;
+        entry.texts.retain(|id, _| fx.binary_search(id).is_ok());
         entry.fx = fx;
         entry.cue = subscribe.cue;
         entry.outputs = subscribe.outputs;
@@ -878,7 +884,10 @@ impl EngineControl {
                         .map_or_else(Vec::new, |racks| racks.host.catalog()),
                 );
             }
-            PluginRequest::Params(fx) | PluginRequest::State(fx) => fx,
+            PluginRequest::Params(fx)
+            | PluginRequest::State(fx)
+            | PluginRequest::OpenEditor(fx)
+            | PluginRequest::CloseEditor(fx) => fx,
         };
         let data = match self.show.fx(fx) {
             Ok(instance) => instance.plugin.as_deref().cloned(),
@@ -889,10 +898,24 @@ impl EngineControl {
         };
         match request {
             PluginRequest::Catalog => Response::Failed(Failure::Unsupported),
+            PluginRequest::OpenEditor(_) | PluginRequest::CloseEditor(_) => {
+                let open = matches!(request, PluginRequest::OpenEditor(_));
+                let running = self.plans.back().is_some_and(|plan| plan.runs_plugin(fx));
+                let sent = self
+                    .racks
+                    .as_mut()
+                    .filter(|racks| racks.editors && running)
+                    .is_some_and(|racks| racks.host.editor(fx, open));
+                if sent {
+                    Response::Done
+                } else {
+                    Response::Failed(Failure::Unsupported)
+                }
+            }
             PluginRequest::Params(_) => self
                 .racks
                 .as_mut()
-                .and_then(|racks| racks.host.params(&data.plugin))
+                .and_then(|racks| racks.host.params(fx, &data.plugin))
                 .map_or(
                     Response::Failed(Failure::Unsupported),
                     Response::PluginParams,
@@ -918,6 +941,46 @@ impl EngineControl {
                     _ => Response::PluginState(data.state),
                 }
             }
+        }
+    }
+
+    /// Commits what the plug-ins did on their own: a value changed in a
+    /// plug-in's window becomes a parameter set from no client, and the
+    /// state saved when a window closed replaces the show's state when the
+    /// show holds one. Neither goes back to the plug-in.
+    fn follow_plugins(&mut self, now: Instant, out: &mut Vec<Outgoing>) {
+        let Some(racks) = &mut self.racks else { return };
+        let news = racks.host.take_news();
+        let sets: Vec<ParamSet> = (news.values.into_iter())
+            .map(|(fx, param, value)| ParamSet {
+                target: ParamRef::Plugin(fx, param),
+                value: ParamValue::Number(value),
+                ramp: None,
+            })
+            .filter(|set| {
+                let ParamValue::Number(value) = set.value else {
+                    return false;
+                };
+                self.show.check_set(set).is_ok()
+                    && !matches!(self.show.param(&set.target),
+                        Ok((ParamValue::Number(old), _)) if old.to_bits() == value.to_bits())
+            })
+            .collect();
+        if !sets.is_empty() {
+            self.sets(sets, now, out);
+        }
+        let edits: Vec<Edit> = (news.states.into_iter())
+            .filter(|(fx, state)| {
+                self.show
+                    .fx(*fx)
+                    .ok()
+                    .and_then(|instance| instance.plugin.as_deref())
+                    .is_some_and(|data| !data.state.is_empty() && data.state != *state)
+            })
+            .map(|(fx, state)| Edit::SetPluginState { fx, state })
+            .collect();
+        if !edits.is_empty() {
+            self.edits(edits, now, out, false);
         }
     }
 
@@ -1196,6 +1259,23 @@ impl EngineControl {
                     },
                 }
             });
+            let mut fx: Vec<FxMeters> = (fx.iter())
+                .filter(|meter| client.fx.binary_search(&meter.fx).is_ok())
+                .cloned()
+                .collect();
+            if let Some(racks) = &mut self.racks {
+                let Some(client) = self.clients.get_mut(&to) else {
+                    continue;
+                };
+                for meter in &mut fx {
+                    let since = client.texts.get(&meter.fx).copied().unwrap_or(0);
+                    if let Some((live, mark)) = racks.host.live(meter.fx, since) {
+                        client.texts.insert(meter.fx, mark);
+                        meter.plugin = Some(live);
+                    }
+                }
+            }
+            let client = &self.clients[&to];
             let frame = MeterFrame {
                 strips: (strips.iter())
                     .filter(|meter| client.meters.contains(&meter.strip))
@@ -1207,10 +1287,7 @@ impl EngineControl {
                 } else {
                     Vec::new()
                 },
-                fx: (fx.iter())
-                    .filter(|meter| client.fx.binary_search(&meter.fx).is_ok())
-                    .cloned()
-                    .collect(),
+                fx,
                 spectrum,
             };
             out.push(Outgoing {

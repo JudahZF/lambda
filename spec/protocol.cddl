@@ -118,6 +118,8 @@ capabilities = {
   ? 11 => aes67-support,                      ; absent: the engine does not run AES67
   ? 12 => meter-support,                      ; absent: strip meters only (the Qubit role)
   ? 13 => [* key-lag],                        ; keys used late; absent: none
+  ? 14 => true,                               ; opens plug-in editors on its own screen;
+                                              ; absent: it does not
 }
 
 ; A side-chain key whose tap has more latency than the audio at its
@@ -197,6 +199,8 @@ starter = &( empty: 0, main-only: 1, front-of-house: 2, monitors: 3 )
 plugin-request = [0]                          ; Catalog: answer Plugins
                / [1, fx-id]                   ; Params of a plug-in instance: answer PluginParams
                / [2, fx-id]                   ; State: saves it in the show, answer PluginState
+               / [3, fx-id]                   ; OpenEditor: open or bring to front; answer Done
+               / [4, fx-id]                   ; CloseEditor: answer Done
 
 ; The engine that follows sends Status after each change. Claim: the Tunnel
 ; master switched the group to it; answer released, peer-not-ready or
@@ -345,6 +349,9 @@ plugin-param = {
   3 => f32,                                   ; default, normalized 0..1
   4 => u32,                                   ; steps; 0: continuous
   5 => bool,                                  ; read only
+  6 => bool,                                  ; hidden from a generic page
+  7 => bool,                                  ; a list of named choices
+  8 => bool,                                  ; the plug-in's own bypass
 }
 
 ; not-in-control: the engine follows; it refuses requests that change the
@@ -388,7 +395,26 @@ fx-meters = {
   3 => [* fx-meter],                          ; the kind's meter values, in list order; a
                                               ; value with no block since the last frame
                                               ; is left out
+  ? 4 => plugin-live,                         ; a plug-in instance only
 }
+
+; A running plug-in. Texts: those that changed since the client's last
+; frame; all of them in the first frame after the subscription.
+plugin-live = {
+  0 => editor-state,
+  ? 1 => [* param-text],
+  ? 2 => true,                                ; the parameter list comes from the running
+                                              ; plug-in; absent: from the catalogue
+}
+
+editor-state = [0]                            ; None: no editor, or the engine cannot show it
+             / [1]                            ; Closed
+             / [2]                            ; Opening
+             / [3]                            ; Open
+             / [4, tstr]                      ; Failed: why; the window is closed
+
+; The plug-in's display text of a value, without the unit.
+param-text = [id: plugin-param-id, value: f32, text: tstr]
 
 spectrum-tap = [0, strip-ref, meter-tap]      ; a strip; stereo: the mean of its sides
              / [1]                            ; the cue bus, after the cue level

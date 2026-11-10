@@ -18,8 +18,14 @@
 //! [`MAX_PRESET_PAGE`]), get, save, rename, delete and their failures.
 //!
 //! Plug-in requests answer from a fixed catalogue of two plug-ins
-//! ([`fake_plugins`]), each with three parameters; a state request returns
-//! the state that the show holds.
+//! ([`fake_plugins`]), each with six parameters (a hidden one, a read-only
+//! one and the plug-in's own bypass among them); a state request returns
+//! the state that the show holds. Tests can declare plug-in editors in the
+//! capabilities ([`FakeLink::set_editors`]); then an editor request of a
+//! plug-in instance answers `Done`, else `Failed(Unsupported)`. The fake
+//! keeps every plug-in request ([`FakeLink::plugin_requests`]). The live
+//! state of a plug-in comes in the detail meters that a test sends
+//! ([`FakeLink::send_meters`]).
 //!
 //! Host requests read and change host settings in memory, with the
 //! effects of [`HostChange::effect`]. A change refuses a block size of 0,
@@ -81,6 +87,10 @@ pub const GRANDMASTER: ClockIdentity =
 #[derive(Clone)]
 pub struct FakeLink(Rc<RefCell<FakeEngine>>);
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one independent switch of the fake"
+)]
 struct FakeEngine {
     state: LinkState,
     engine: EngineId,
@@ -109,6 +119,10 @@ struct FakeEngine {
     host_requests: Vec<HostRequest>,
     port_names: (Vec<String>, Vec<String>),
     meters: Option<MeterSupport>,
+    /// True if the capabilities declare plug-in editors.
+    editors: bool,
+    /// Every plug-in request, in order.
+    plugin_requests: Vec<PluginRequest>,
     /// The sets that take back the last recall, and the pointers before it.
     undo: Option<(Vec<ParamSet>, ScenePointers)>,
 }
@@ -166,6 +180,8 @@ impl FakeLink {
             host_requests: Vec::new(),
             port_names: (Vec::new(), Vec::new()),
             meters: None,
+            editors: false,
+            plugin_requests: Vec::new(),
             undo: None,
         })))
     }
@@ -327,6 +343,17 @@ impl FakeLink {
         }
     }
 
+    /// Declares plug-in editors in the capabilities, or not, from the next
+    /// hello.
+    pub fn set_editors(&self, editors: bool) {
+        self.0.borrow_mut().editors = editors;
+    }
+
+    /// Every plug-in request so far, in order.
+    pub fn plugin_requests(&self) -> Vec<PluginRequest> {
+        self.0.borrow().plugin_requests.clone()
+    }
+
     /// Marks the link as local: this process hosts the engine.
     pub fn set_local(&self, local: bool) {
         self.0.borrow_mut().local = local;
@@ -410,6 +437,7 @@ impl FakeLink {
             }),
             meters: None,
             key_lags: Vec::new(),
+            plugin_editors: false,
         }
     }
 }
@@ -500,6 +528,7 @@ impl FakeEngine {
     fn capabilities_message(&self) -> EngineMessage {
         let mut capabilities = FakeLink::capabilities(&self.show, &self.fx, self.aes67);
         capabilities.meters = self.meters;
+        capabilities.plugin_editors = self.editors;
         if let Some(local) = capabilities
             .backends
             .iter_mut()
@@ -788,8 +817,9 @@ impl FakeEngine {
         }
     }
 
-    /// Runs a show request on the library in memory.
-    fn plugin_request(&self, request: PluginRequest) -> Response {
+    /// Answers a plug-in request from the fake catalogue.
+    fn plugin_request(&mut self, request: PluginRequest) -> Response {
+        self.plugin_requests.push(request);
         let plugin_of = |fx| {
             let instance = self.show.fx(fx).ok()?;
             instance.plugin.as_deref()
@@ -814,6 +844,13 @@ impl FakeEngine {
                 .map_or(Response::Failed(Failure::Unsupported), |data| {
                     Response::PluginState(data.state.clone())
                 }),
+            PluginRequest::OpenEditor(fx) | PluginRequest::CloseEditor(fx) => {
+                if self.editors && plugin_of(fx).is_some() {
+                    Response::Done
+                } else {
+                    Response::Failed(Failure::Unsupported)
+                }
+            }
         }
     }
 
@@ -1136,33 +1173,37 @@ fn added(before: &Show, after: &Show) -> Vec<ObjectRef> {
 }
 
 /// The fake's plug-in catalogue: a native compressor and a Windows
-/// reverb, each with a gain, a mix and a two-step mode parameter.
+/// reverb, each with a gain (1), a mix (2), a two-step mode (3), a hidden
+/// oversampling switch (4), a read-only gain reduction (5) and the
+/// plug-in's own bypass (6).
 pub fn fake_plugins() -> Vec<(PluginRef, Vec<PluginParam>)> {
     let params = |first: &str| {
+        let param = |id, name: &str, unit: &str, default, steps| PluginParam {
+            id: PluginParamId(id),
+            name: name.to_owned(),
+            unit: unit.to_owned(),
+            default,
+            steps,
+            read_only: false,
+            hidden: false,
+            list: false,
+            bypass: false,
+        };
         vec![
+            param(1, first, "dB", 0.5, 0),
+            param(2, "Mix", "%", 1.0, 0),
+            param(3, "Mode", "", 0.0, 1),
             PluginParam {
-                id: PluginParamId(1),
-                name: first.to_owned(),
-                unit: "dB".to_owned(),
-                default: 0.5,
-                steps: 0,
-                read_only: false,
+                hidden: true,
+                ..param(4, "Oversampling", "", 0.0, 1)
             },
             PluginParam {
-                id: PluginParamId(2),
-                name: "Mix".to_owned(),
-                unit: "%".to_owned(),
-                default: 1.0,
-                steps: 0,
-                read_only: false,
+                read_only: true,
+                ..param(5, "Gain reduction", "dB", 0.0, 0)
             },
             PluginParam {
-                id: PluginParamId(3),
-                name: "Mode".to_owned(),
-                unit: String::new(),
-                default: 0.0,
-                steps: 1,
-                read_only: false,
+                bypass: true,
+                ..param(6, "Bypass", "", 0.0, 1)
             },
         ]
     };

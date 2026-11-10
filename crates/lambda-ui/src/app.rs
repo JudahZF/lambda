@@ -818,6 +818,9 @@ pub struct Cx<'a> {
     /// The first MIDI message that the engine's inputs received this
     /// frame, for MIDI learn.
     pub midi: Option<MidiPattern>,
+    /// True if this process hosts the engine ([`EngineLink::is_local`]), so
+    /// the engine's screen is this screen.
+    pub local: bool,
 }
 
 impl Cx<'_> {
@@ -1072,6 +1075,7 @@ impl LambdaApp {
             now,
             online: link == LinkState::Connected && self.session.mirror().is_live(),
             midi,
+            local: self.session.is_local(),
         };
         settle_mix(&mut cx, pointer_down);
         if host.pairing.is_none() {
