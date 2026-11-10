@@ -32,6 +32,10 @@ impl PluginSide {
     /// # Errors
     ///
     /// The plug-in settings cannot be read, or the thread did not start.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unnecessary_wraps, reason = "only Linux can fail to start")
+    )]
     pub(crate) fn start(helpers: Option<PathBuf>, paths: &Paths) -> Result<Self, PathsError> {
         #[cfg(target_os = "linux")]
         if let Some(helpers) = helpers {
@@ -57,6 +61,10 @@ impl PluginSide {
     }
 
     /// The engine's rack configuration for a new session, or `None`.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only Linux has a supervisor")
+    )]
     pub(crate) fn racks(&self) -> Option<RackConfig> {
         #[cfg(target_os = "linux")]
         if let Some((supervisor, settings)) = &self.supervisor {
@@ -75,6 +83,10 @@ impl PluginSide {
 
     /// Asks for a new plug-in scan. Returns the scan count at which it
     /// ended, or `None` when the host runs no plug-ins.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only Linux has a supervisor")
+    )]
     pub(crate) fn rescan(&self) -> Option<u64> {
         #[cfg(target_os = "linux")]
         if let Some((supervisor, _)) = &self.supervisor {
@@ -84,6 +96,10 @@ impl PluginSide {
     }
 
     /// The plug-in scans that ended. 0 when the host runs no plug-ins.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only Linux has a supervisor")
+    )]
     pub(crate) fn scans(&self) -> u64 {
         #[cfg(target_os = "linux")]
         if let Some((supervisor, _)) = &self.supervisor {

@@ -654,13 +654,18 @@ Tests never touch the user's audio server, MIDI devices or network:
   `/dev/snd/seq` cannot be opened.
 - Host unit tests that start a host without JACK run in a child process
   with a JACK server name that does not exist, so they never connect to the
-  user's server.
+  user's server. A test that starts a host first writes a running show on
+  a device UID that does not exist (or a Tunnel show without interfaces):
+  the first show of a new data directory is on the default device, which
+  exists on macOS.
 - The Tunnel test runs a simulated Tunnel system in virtual time, routing all
   128 inputs and outputs at 96 kHz.
 - WebSocket tests listen on loopback with DNS-SD disabled. The ignored DNS-SD
   test alone advertises on network interfaces; run it only on a test network.
 - `lambda-vectors` tests compare the committed reference files with fresh
-  renders. A kernel change must regenerate them.
+  renders. A kernel change must regenerate them. The bytes are exact only on
+  x86_64 Linux, so the byte comparison runs only there; the check of the
+  traces against their declared measurements runs on every platform.
 - The plug-in tests (`lambda-host` `plugins_jack`) run real workers on a
   private JACK server, with the test plug-ins that the `plugins` dev shell
   builds from source: ZamComp (zam-plugins), and Lambda Test FX
@@ -718,7 +723,9 @@ DSP priority comes from the clock (`ClockInfo::worker_realtime`):
 
 On Linux, without `RLIMIT_RTPRIO` or `CAP_SYS_NICE`, the OS refuses the
 promotion and the DSP threads run at normal priority. `HostStatus::lead` and
-`HostStatus::helpers` report the priority that each thread got.
+`HostStatus::helpers` report the priority that each thread got. On macOS
+they report real time without a level, and the status does not say if a
+thread joined the workgroup.
 
 ### 8.2 Control loop and client hub
 

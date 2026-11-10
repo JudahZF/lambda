@@ -53,14 +53,18 @@ use lambda_host::host::ClockStatus;
 use lambda_host::plugin_settings::{PluginSettings, parse_cores};
 use lambda_host::{Calibration, DataDir, Host, HostConfig, Paths};
 use lambda_model::{
-    Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, FxKind, InputPatch,
-    InsertCount, InsertSlot, IoChannel, OutputPatch, OutputSource, PluginPlatform, SampleRate,
-    Show, ShowId, SourceSide, StripRef, Width, cbor,
+    Channel, ChannelId, ClockSource, DirectTap, FxId, FxInstance, FxKind, InputPatch, InsertCount,
+    IoChannel, OutputPatch, OutputSource, PluginPlatform, SampleRate, Show, ShowId, SourceSide,
+    Width, cbor,
 };
+#[cfg(target_os = "linux")]
+use lambda_model::{Edit, InsertSlot, StripRef};
 use lambda_protocol::{
-    ClientHello, ClientMessage, EngineMessage, PROTOCOL_VERSION, PluginRequest, RackState, Request,
-    RequestId, Response, StateMode, Subscribe, Transaction,
+    ClientHello, ClientMessage, EngineMessage, PROTOCOL_VERSION, Request, RequestId, StateMode,
+    Subscribe,
 };
+#[cfg(target_os = "linux")]
+use lambda_protocol::{PluginRequest, RackState, Response, Transaction};
 use quanta_audio_io::{AudioBlock, Callback, Stream, StreamConfig};
 
 const NONE: u64 = u64::MAX;
@@ -162,6 +166,7 @@ fn options(args: &[String]) -> Result<Options, String> {
 }
 
 /// Sends `request` and waits for its response; drops other messages.
+#[cfg(target_os = "linux")]
 fn request(client: &ClientHandle, id: u32, request: Request) -> Result<Response, String> {
     client
         .send(ClientMessage::Request(RequestId(id), request))

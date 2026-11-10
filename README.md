@@ -96,6 +96,7 @@ Some tests are `#[ignore]` because they need more than the build:
 | `lambda-host` `server_control` (DNS-SD test) | A network interface with multicast. |
 | `lambda-host` `aes67_gstreamer` | Unprivileged user namespaces (`unshare`) and the `aes67` dev shell: GStreamer with its Python bindings, and `ptp4l`. |
 | `lambda-host` `aes67_gstreamer` `every_sample_arrives_within_the_declared_latency` | As above, and real-time priority (`RLIMIT_RTPRIO`). It fails on this rig: see Status. |
+| `lambda-vectors` `committed_vectors_match_the_kernels` | x86_64 Linux. The committed bytes are exact only there; the test is ignored on other platforms. |
 
 Run them with:
 
@@ -148,6 +149,33 @@ latency, set a smaller block for the whole desktop, and reset it after:
 pw-metadata -n settings 0 clock.force-quantum 128
 pw-metadata -n settings 0 clock.force-quantum 0
 ```
+
+### Audio on macOS
+
+On macOS, Lambda's audio device is a Core Audio device. A show names its
+device by the device UID, which `lambda-engine devices` prints in brackets
+(for example `MacBook Pro Speakers [BuiltInSpeakerDevice]`). Lambda asks
+the device for the show's rate and for the block size of the settings (64
+frames by default; Setup or `HostChange::Block` changes it, 1 to 1024
+frames). Other apps that use the same device can be affected while Lambda
+runs (not measured). A new data directory starts with a Front of house show on the
+default output device; to start with another show, write it to
+`<data directory>/shows/running.show` first. The `starter_show` example
+writes a starter show:
+
+```sh
+mkdir -p /tmp/lambda-data/shows
+nix develop -c cargo run -p lambda-model --example starter_show -- \
+    main-only 0 2 BuiltInSpeakerDevice /tmp/lambda-data/shows/running.show
+nix develop -c cargo run --release -p lambda-engine-bin -- serve --data-dir /tmp/lambda-data
+```
+
+Use a release build for audio. The first start at a new rate, block size
+or pool size measures a cost table before audio starts: 10 to 25 s in a
+release build on an Apple Silicon laptop, minutes in a debug build. The
+`session_report` example of `lambda-host` runs the running show of a data
+directory for a time and prints the device format, the thread priorities,
+the misses and the underruns; it has no network listener.
 
 ### AES67 (Linux)
 
@@ -496,11 +524,39 @@ restarts the engine. The data directory is on its own disk, and systemd runs
 QEMU's hardware watchdog with a 30 s timeout. A remote client that pairs with
 a code from the local socket is tested on loopback (`server_control`).
 
-macOS: from Linux, `cargo check --target aarch64-apple-darwin` passes for
-`lambda-dsp`, `lambda-model`, `lambda-protocol`, `lambda-engine`, `lambda-ui`
-and `quanta-audio-io` (Rust only; the AUHAL C shim is skipped).
-`lambda-host` and the apps do not type-check this way, because `ring` (used
-by rustls) needs an Apple C toolchain. Nothing has run on a Mac yet.
+Checked on macOS on 10 November 2026, on a MacBook Pro (Apple Silicon,
+10 performance cores, macOS 27.2), in the Nix dev shell:
+
+- The workspace builds, clippy has no warnings, and `cargo test
+  --workspace` passes: 785 tests, 2 ignored (the DNS-SD test, and the byte
+  comparison of the reference vectors, which is exact only on x86_64
+  Linux; on the Mac 15 of the 28 CBOR files differ in the last bits). The
+  golden render is bit-identical with 1, 2 and 8 workers and has its own
+  macOS hash. `lambda-web` checks for `wasm32-unknown-unknown`.
+- `devices` lists the Core Audio devices with their UID, channel counts,
+  rates and block range (15 to 4096 frames for most devices). `midi` lists
+  the CoreMIDI ports (IAC Driver buses, Network Session 1).
+- `render`: Front of house with the fader of channel 1 at 0 dB plays a
+  −12.04 dBFS sine on input 1 at −15.05 dBFS on outputs 1 and 2, 64 frames
+  late. With the fader off the output is silent.
+- A live session on the built-in speakers, with a silent show (Main only:
+  no channel, no input), release build: the clock opened at 48 kHz with
+  64-frame blocks; Core Audio reported an output latency of 798 frames. The
+  DSP lead and its 8 helpers ran at real-time priority (the report gives no
+  level on macOS). In 30 s: 0 deadline misses, 0 underruns, 0 xruns. The
+  block size setting (`HostChange::Block` 128) started a new session at
+  128 frames; 30 s more with 0 misses, 0 underruns and 0 xruns. The first
+  start at each block size measured a cost table: about 10 s at 64 frames
+  and 25 s at 128 frames (about 4 minutes at 64 frames in a debug build).
+- `serve` ran 30 s with the same show in a new data directory, `pair`
+  printed a code over the local socket, and SIGTERM stopped `serve` with
+  exit code 0 in 0.13 s.
+
+Not checked on macOS: any audible audio or listening test, device inputs
+and the microphone permission, a device that runs at another rate than the
+show, a real interface at 96 kHz, membership of the device's audio
+workgroup (the host report does not show it), the default data directory,
+the desktop app and the web client in a browser.
 
 Not done:
 
@@ -528,6 +584,8 @@ Not done:
   today), a full plug-in show through a cycle change, the real session
   start time after a cycle change, and a client that reconnects to the
   backup. The simulated checks above stand in for them until then.
+- macOS: plug-in racks (plug-ins are placeholders there), AES67 and
+  Tunnel on macOS.
 - Distribution: a signed macOS app. The Linux tarball needs a new glibc
   (2.43); a build against an older glibc is not done.
 - The appliance on its hardware (plan phase P3): the disk image, the BIOS and
