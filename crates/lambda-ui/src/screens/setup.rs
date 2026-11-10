@@ -221,7 +221,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                 ui.vertical(|ui| {
                     ui.set_width(COLUMN);
                     host::network(ui, cx, show);
-                    host::plugins(ui, cx);
+                    host::plugins(ui, cx, show);
                     host::restart(ui, cx);
                 });
             });

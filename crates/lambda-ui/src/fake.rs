@@ -53,10 +53,11 @@ use lambda_protocol::{
     ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EngineHello, EngineId,
     EngineKind, EngineMessage, ExtraDevice, Failure, FoundStream, FxSupport, HostChange,
     HostReport, HostRequest, HostSettings, InputReport, Limit, MAX_PRESET_PAGE, MeterFrame,
-    MeterSupport, PROTOCOL_VERSION, PluginParam, PluginRequest, PresetEntry, PresetPage,
-    PresetRequest, PtpState, Reason, RefClock, Refusal, RefusalReason, Rejected, Request,
-    RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
-    StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
+    MeterSupport, PROTOCOL_VERSION, PluginLimits, PluginParam, PluginRequest, PresetEntry,
+    PresetPage, PresetRequest, PtpState, RackFloor, RackPlatform, Reason, RefClock, Refusal,
+    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
+    ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport, StreamState, Subscribe,
+    Subscribed, Transaction,
 };
 use uuid::Uuid;
 
@@ -166,6 +167,7 @@ impl FakeLink {
                 midi_outputs: Vec::new(),
                 midi_outputs_available: Some(vec!["X-Touch".to_owned(), "Lamps".to_owned()]),
                 devices: Vec::new(),
+                plugins: Some(fake_plugin_limits()),
             },
             host_requests: Vec::new(),
             port_names: (Vec::new(), Vec::new()),
@@ -1091,6 +1093,21 @@ impl FakeEngine {
     }
 }
 
+/// The fake host's plug-in limits by default: native racks at 64 and
+/// 128 frames, 16 workers.
+pub fn fake_plugin_limits() -> PluginLimits {
+    let row = |block, floor_us| RackFloor {
+        platform: RackPlatform::Native,
+        block,
+        floor_us,
+        changed: false,
+    };
+    PluginLimits {
+        rows: vec![row(64, 300), row(128, 600)],
+        max_workers: 16,
+    }
+}
+
 /// Applies one settings change as the fake host checks it. A new extra
 /// device takes its name and counts from the `local` backends.
 fn fake_change(
@@ -1153,6 +1170,48 @@ fn fake_change(
                 });
             }
             settings.devices = devices;
+        }
+        HostChange::RackFloor {
+            platform,
+            block,
+            floor_us,
+        } => {
+            let limits = settings
+                .plugins
+                .as_mut()
+                .ok_or("this engine runs no plug-ins")?;
+            if !(1..=256).contains(block) || !(1..=100_000).contains(floor_us) {
+                return Err("the rack time must be 1 to 100000 µs");
+            }
+            let row = RackFloor {
+                platform: *platform,
+                block: *block,
+                floor_us: *floor_us,
+                changed: true,
+            };
+            match (limits.rows.iter_mut())
+                .find(|other| (other.platform, other.block) == (*platform, *block))
+            {
+                Some(other) => *other = row,
+                None => limits.rows.push(row),
+            }
+        }
+        HostChange::ResetRackFloors => {
+            let limits = settings
+                .plugins
+                .as_mut()
+                .ok_or("this engine runs no plug-ins")?;
+            limits.rows = fake_plugin_limits().rows;
+        }
+        HostChange::PluginWorkers(workers) => {
+            let limits = settings
+                .plugins
+                .as_mut()
+                .ok_or("this engine runs no plug-ins")?;
+            if !(1..=64).contains(workers) {
+                return Err("the plug-in worker cap must be 1 to 64");
+            }
+            limits.max_workers = *workers;
         }
     }
     Ok(())

@@ -9,7 +9,7 @@ use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, Channel, ChannelId, ClockSource, Edit, InputPatch,
     IoChannel, SampleRate, Show, ShowId, SourceSide, Width,
 };
-use lambda_protocol::{Backend, BackendKind, ExtraDevice, HostChange, HostRequest};
+use lambda_protocol::{Backend, BackendKind, ExtraDevice, HostChange, HostRequest, RackPlatform};
 use lambda_ui::fake::LOCAL_DEVICE;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, find};
@@ -314,4 +314,59 @@ fn the_patch_screen_offers_the_channels_of_extra_devices() {
     );
     let painted = ui.click_text("List");
     assert!(contains(&painted, "In 5 · Loopback 2"));
+}
+
+/// Setup shows the rack time of each qualified block size and marks none
+/// as changed by default; a new value goes to the host only after the
+/// second click, because racks are admitted again in a new session.
+#[test]
+fn the_rack_times_show_and_an_edit_sends_the_change() {
+    let fake = FakeLink::new(local_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.open(Screen::Setup);
+    let painted = ui.frames(2);
+    for words in [
+        "Native, 64 frames",
+        "Native, 128 frames",
+        "Reset to measured values",
+    ] {
+        assert!(contains(&painted, words), "Setup lacks {words:?}");
+    }
+    assert!(!painted.iter().any(|line| line.text == "changed"));
+    let field = switch(&painted, "Native, 64 frames", "300");
+    ui.click(field);
+    ui.frames(1);
+    ui.modifiers = egui::Modifiers::COMMAND;
+    ui.key(egui::Key::A);
+    ui.modifiers = egui::Modifiers::NONE;
+    ui.type_text("250");
+    ui.key(egui::Key::Enter);
+    let painted = ui.frames(2);
+    let below = find(&painted, "Native, 128 frames");
+    let apply = painted
+        .iter()
+        .filter(|line| line.text == "Apply" && line.rect.top() > below.top())
+        .min_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
+        .expect("the Apply of the plug-in limits")
+        .rect
+        .center();
+    ui.click(apply);
+    let painted = ui.frames(2);
+    assert!(contains(
+        &painted,
+        "A new rack time or worker cap starts a new session"
+    ));
+    assert_eq!(fake.host_requests(), [HostRequest::Read], "one click asks");
+    ui.click_text("Confirm apply");
+    assert_eq!(
+        fake.host_requests().last(),
+        Some(&HostRequest::Change(vec![HostChange::RackFloor {
+            platform: RackPlatform::Native,
+            block: 64,
+            floor_us: 250,
+        }]))
+    );
+    let painted = ui.frames(2);
+    assert!(painted.iter().any(|line| line.text == "changed"));
 }

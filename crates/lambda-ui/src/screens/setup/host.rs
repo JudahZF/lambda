@@ -1,8 +1,8 @@
 //! The host settings on the Setup screen: the engine name, workers and
 //! budget; the extra Core Audio devices, the rate, block size and channels
 //! of the audio I/O; the MIDI
-//! inputs and outputs; the network audio interfaces; a new plug-in scan;
-//! and a new session.
+//! inputs and outputs; the network audio interfaces; a new plug-in scan
+//! and the plug-in rack limits; and a new session.
 //!
 //! Each change is a `HostRequest::Change`. The host saves it and says when
 //! it takes effect. A change that starts a new session
@@ -11,6 +11,7 @@
 //! last change are in the mirror; the screen reads the settings once per
 //! engine and again on Refresh.
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 
@@ -18,7 +19,7 @@ use egui::Ui;
 use lambda_model::{ClockSource, Edit, SampleRate, Show};
 use lambda_protocol::{
     BackendKind, Capabilities, ExtraDevice, HostChange, HostEffect, HostRequest, HostSettings,
-    Request,
+    PluginLimits, RackPlatform, Request,
 };
 
 use super::{COLUMN, LABEL, status};
@@ -52,6 +53,10 @@ pub struct HostView {
     pub block: Option<u16>,
     /// The draft of the extra devices, by UID, in the order of use.
     pub devices: Option<Vec<String>>,
+    /// The rack time drafts, in µs, by platform and block size.
+    pub floors: BTreeMap<(RackPlatform, u16), u32>,
+    /// The plug-in worker cap draft.
+    pub plugin_workers: Option<u16>,
     /// The drafts of Tunnel paths A and B.
     pub tunnel: [Option<String>; 2],
     /// The AES67 interface draft.
@@ -83,6 +88,8 @@ pub enum Group {
     MidiOutputs,
     /// Tunnel and AES67 interfaces.
     Network,
+    /// The plug-in rack limits.
+    Plugins,
 }
 
 /// A change that waits for its second click.
@@ -92,6 +99,8 @@ pub enum Armed {
     Rate(SampleRate),
     /// The changes of a group.
     Apply(Group),
+    /// The default rack times again.
+    ResetFloors,
     /// A new session.
     Restart,
 }
@@ -696,8 +705,9 @@ fn aes67_fields(ui: &mut Ui, view: &mut HostView, settings: &HostSettings) {
     });
 }
 
-/// A new plug-in scan, with its state.
-pub(super) fn plugins(ui: &mut Ui, cx: &mut Cx<'_>) {
+/// A new plug-in scan, with its state, and the rack limits of a host that
+/// runs plug-ins.
+pub(super) fn plugins(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Plug-ins");
     let scanning = cx
         .mirror
@@ -715,6 +725,93 @@ pub(super) fn plugins(ui: &mut Ui, cx: &mut Cx<'_>) {
             state(ui, Token::Warn, "Scanning", Token::Text);
         }
     });
+    if let Some(limits) = cx
+        .mirror
+        .host_settings()
+        .and_then(|settings| settings.plugins.clone())
+    {
+        ui.add_space(space::S8);
+        rack_limits(ui, cx, show, &limits);
+    }
+}
+
+/// The rack time of each qualified platform and block size, and the worker
+/// cap, with Apply and a reset to the defaults. Each starts a new session.
+fn rack_limits(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, limits: &PluginLimits) {
+    let view = &mut cx.view.setup.host;
+    for row in &limits.rows {
+        let key = (row.platform, row.block);
+        let platform = match row.platform {
+            RackPlatform::Native => "Native",
+            RackPlatform::Windows => "Windows",
+            RackPlatform::Mixed => "Mixed",
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
+            let label = format!("{platform}, {} frames", row.block);
+            cell(ui, &label, LABEL + FIELD, Role::Body, Token::Dim);
+            text(ui, "rack time", Role::Body, Token::Dim);
+            let mut floor = view.floors.get(&key).copied().unwrap_or(row.floor_us);
+            number(ui, &mut floor, 1..=100_000, FIELD);
+            text(ui, "µs", Role::Body, Token::Dim);
+            if row.changed {
+                text(ui, "changed", Role::Body, Token::Warn);
+            }
+            if floor == row.floor_us {
+                view.floors.remove(&key);
+            } else {
+                view.floors.insert(key, floor);
+            }
+        });
+        ui.add_space(space::S4);
+    }
+    row(ui, "Workers", |ui| {
+        let mut workers = view.plugin_workers.unwrap_or(limits.max_workers);
+        number(ui, &mut workers, 1..=64, FIELD);
+        view.plugin_workers = (workers != limits.max_workers).then_some(workers);
+        text(ui, "plug-in processes per show", Role::Body, Token::Dim);
+    });
+    let mut changes: Vec<HostChange> = (view.floors.iter())
+        .map(|(&(platform, block), &floor_us)| HostChange::RackFloor {
+            platform,
+            block,
+            floor_us,
+        })
+        .collect();
+    changes.extend(view.plugin_workers.map(HostChange::PluginWorkers));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        if apply(ui, cx, show, Group::Plugins, &changes) {
+            let view = &mut cx.view.setup.host;
+            view.floors.clear();
+            view.plugin_workers = None;
+        }
+        let edited = limits.rows.iter().any(|row| row.changed);
+        if two_step(
+            ui,
+            &mut cx.view.setup.host.armed,
+            Armed::ResetFloors,
+            "Reset to measured values",
+            "Confirm reset",
+            cx.online && edited,
+        ) {
+            cx.view.setup.host.floors.clear();
+            send(cx, Group::Plugins, vec![HostChange::ResetRackFloors]);
+        }
+    });
+    armed_note(
+        ui,
+        cx,
+        Armed::Apply(Group::Plugins),
+        "A new rack time or worker cap",
+    );
+    armed_note(ui, cx, Armed::ResetFloors, "The reset");
+    note(
+        ui,
+        "A rack is refused when it has less time than this in a block. A lower value admits more plug-ins and can cause drop-outs.",
+        Token::Dim,
+    );
+    outcome(ui, cx, Group::Plugins);
 }
 
 /// A new session of the engine, on a second click.
