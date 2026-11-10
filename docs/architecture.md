@@ -220,7 +220,8 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - The compiler turns the model into a plan of **task layers**. Layer 0 holds
   channel batches (`BATCH_CHANNELS`, 8 channels per task). Then there is one
   layer per bus depth: buses fed only by channels, then buses fed by those
-  buses. The last layer holds parallel tasks: the cue bus task (only if an
+  buses. A strip with a side-chain key moves to a later layer than its key
+  strip ("Side-chain keys" below). The last layer holds parallel tasks: the cue bus task (only if an
   output plays the cue bus) and the output tasks (`OUTPUT_BATCH`, up to 8
   bus or direct output patch entries per task). After the pool run, the
   lead builds the output block in output patch order (`Plan::output`).
@@ -246,6 +247,73 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - A task writes only buffers that it owns. A bus task gathers its own sources
   from the tap buffers of earlier layers, in a fixed order. So the output is
   bit-identical for any worker count.
+- **Side-chain keys** (`FxInstance::key`, `KeySource`, `Edit::SetKey`).
+  An instance of a kind that takes a key (`FxKind::takes_key`: Compressor,
+  Gate, Expander, DualExpander, CharacterCompressor) may read its detector
+  key from a strip at one of that strip's taps, pre-insert, pre-fader or
+  post-fader (`DirectTap`), in the same block. Without a key it reads its
+  own input, as before (`spec/dsp/dynamics.md`, "External key").
+  - **Scheduling.** The compiler gives each strip a level: a channel is at
+    level 0, a bus at level 1 or more and one more than each strip that
+    sends to it, and a strip with a keyed instance one more than each key
+    strip. Layer L holds the channels of level L (runs of channels in show
+    order, in batches of `BATCH_CHANNELS`) and the buses of level L; an
+    empty level has no layer. So a key strip's task ends in an earlier
+    layer, and the keyed strip's task reads the key tap as a bus task reads
+    its sources. A channel keyed from a channel runs in a second channel
+    layer; a bus keyed from a strip is at least one layer after it. A show
+    without keys has the layers it had before. The model refuses a key that
+    makes a cycle through sends and keys (`ModelError::KeyCycle`, which
+    names the instance), including a key from the instance's own strip at
+    the pre-fader or post-fader tap: those taps come after the instance. A
+    key from its own strip's pre-insert tap is allowed: the strip task
+    keeps that tap before its inserts.
+  - **Alignment.** Let A be the latency of the audio at the instance: the
+    strip's input latency (0 for a channel, the arrival latency for a bus)
+    plus the fixed latency of every insert before it (also when bypassed;
+    a rack has one block plus its reserve). Let K be the latency of the key
+    tap: the key strip's input latency at pre-insert, its strip latency at
+    pre-fader and post-fader. If A is at least K, the instance delays the
+    key by A − K frames, sized at plan time, so key and audio are aligned.
+    The audio is never delayed for a key, so the declared latency does not
+    grow. If K is more than A, the key arrives K − A frames late and is
+    used late by that amount; `Capabilities::key_lags` lists each such
+    instance with its lag, and publishes again when it changes. For
+    example, a channel keyed from another channel's pre-fader tap after a
+    limiter (72 frames at 48 kHz) opens a gate 72 frames (1.5 ms) late;
+    the pre-insert tap of that channel has no lag. An operator's alignment
+    delay or bus delay is part of the tap, not of the compensation.
+  - **Width.** The key has its strip's width. A mono key drives both sides
+    of a stereo instance; a stereo key reaches a mono instance as the
+    larger side, as the detector's stereo link does.
+  - **Buffers and state.** A strip keeps its pre-insert tap buffer also
+    when a key reads it. A keyed instance owns its key copy and
+    compensation delay (one per key channel), in its strip's task. They
+    carry over a recompile with the instance when the key strip, tap,
+    width and delay stages are the same. A key edit makes a new plan.
+  - **Cost.** A keyed instance adds one `Op::Source` at the key width (the
+    copy and the compensation delay, which the calibration already
+    measures) to its strip's task, and a pre-insert key tap adds the tap
+    copy (`Op::IoChannel` per channel) to the key strip, as a direct output
+    does. The calibration format does not change.
+  - **Placeholders.** An instance whose kind the engine does not run has no
+    key path and adds no level. An engine that does not run keys (the
+    Qubit role, for now) keeps the key in the show and runs the instance
+    on its own input.
+  - **Key listen** (`Subscribe::listen`, key 8): a client asks to hear the
+    key of one instance after its key filter, while its effect view is
+    open. The engine takes the listen of the first client in client order
+    that asks. The cue bus then plays that key in place of the solos and
+    its idle source (a mono key on both sides), with no compensation
+    delay, then mono, the cue level and dim. A new subscription without
+    it, or the client's disconnect, ends it. It never changes another
+    output. The lead latches the request before each block (as the
+    analyser taps); the instance's strip task writes the filtered key into
+    the plan's listen buffer, and the cue task reads it in the last layer.
+    Off, it costs one relaxed load per keyed-kind insert and one in the cue
+    task. It is not in admission: one instance at a time listens. An
+    instance that the plan does not run, or a plan with no cue task,
+    leaves the cue bus as it was.
 - Shared buffers and FX state are borrowed through `AtomicRefCell`. The
   layer schedule guarantees that a borrow never conflicts; a conflict is a
   bug and panics in tests.
@@ -1562,6 +1630,17 @@ a unit file and a README; it needs the glibc version that the README names.
   dim with its level, mono and a PFL trim (parameters, not in scenes).
   Not done: DCA spill, soft keys, solo in place (decided against on
   3 October), a second cue bus, talkback, listen points.
+- Side-chain keys (10 November 2026, plan P7 "Side-chain key"): a key
+  from any strip at its pre-insert, pre-fader or post-fader tap, in the
+  same block, by moving the keyed strip to a later layer (section 5). This
+  was chosen over a key one block late (1.3 ms for 64 frames at 48 kHz),
+  which would open a fast gate too late on every hit. A key with more
+  latency than the audio is used late and reported, not compensated by
+  delaying the audio. A compressor with a key is the ducker (factory
+  preset "Ducker"). Scenes, templates and presets do not hold a key: it is
+  structure. Not done: keys for plug-ins, the de-esser and the multiband
+  kinds, a key from an I/O input that is not a strip (make a channel for
+  it), the automatic mic mixer.
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. A plug-in state blob is at most 256 KiB; a show snapshot is one
   WebSocket message of at most 1 MiB, so a show with large states needs a

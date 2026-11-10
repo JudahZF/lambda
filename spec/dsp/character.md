@@ -123,6 +123,19 @@ For each frame n:
 The detector path is steps 2 to 5. The gain path is steps 6 to 8. The key
 high-pass never changes the audio.
 
+### External key
+
+*Added 10 November 2026* (PC only). The character compressor takes an
+external key (`FxKind::takes_key`) under the rules of
+[dynamics.md](dynamics.md), "External key": with key channels, step 2 reads
+the key channels in place of the audio `x`, with one key high-pass state per
+key channel, and `p` is the largest key magnitude over the key channels.
+Steps 6 to 8 act on the audio as before. The gain of key frame n acts on
+audio frame n, which reaches the output 32 frames later, as for its own key.
+Without key channels the kernel is bit-identical to `process`. Listen writes
+the blended key of step 2, one listen channel per key channel. The latency
+stays 32 frames.
+
 ## Equations
 
 ### Numbers and flush
@@ -341,7 +354,8 @@ not change it or the audio.
 
 `detector_db` is `max(L[n])` over the frames of the last block: the level of
 the model's detector in dBFS (step 3 of the signal flow), before a feedback
-model subtracts `R[n-1]`. Silence reads the detector floor. A view places
+model subtracts `R[n-1]`. With an external key it reads the key in use.
+Silence reads the detector floor. A view places
 this level on the static transfer curve. After creation and after reset it
 reads -inf until the next block. The reference vectors do not hold meter values; the `lambda-dsp` tests
 check them.

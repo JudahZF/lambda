@@ -64,6 +64,17 @@ These follow `docs/architecture.md` section 3.
 - Meter values (`Kernel::METERS`, `FxKind::meters`) describe what a kernel does, for views. Each has an ID and a key, stable as parameter IDs and keys are, a unit from the parameter units, and a read mode. After each block the kernel gives one value per entry (`Kernel::meters`). The engine combines the blocks between two reads: `max` keeps the largest value, `last` keeps the value of the last block. A meter value MUST NOT change the audio: a kernel computes it from state that the audio path already has, at most one comparison or copy per frame. A kind has at most `MAX_METERS` (4) values. A kind with none has no Meters section.
 - Unless the spec says otherwise, a continuous parameter change ramps linearly over 20 ms (`PARAM_RAMP_MS`), per sample, and the ramp ends exactly on the target.
 
+## External key
+
+*Added 10 November 2026.* A dynamics kind may take an external key: its
+detector reads key channels that the engine gives (read only, 1 or 2
+channels) in place of its own input, and its gain acts on its own input.
+`FxKind::takes_key` names the kinds: Compressor, Gate, Expander, DualExpander
+and CharacterCompressor. The kernel spec of each says what its key filter
+does with the key; [dynamics.md](dynamics.md), "External key", has the common
+rules. A kernel that takes no key has no keyed call, and the keyed call
+without key channels is bit-identical to `process`.
+
 ## Real-time rules
 
 Kernels follow `docs/architecture.md` section 4. A kernel allocates only when it is created. Processing, parameter changes and reset do not allocate, lock, do I/O, block or panic on valid input.
