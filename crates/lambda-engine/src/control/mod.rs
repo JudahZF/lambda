@@ -20,7 +20,15 @@
 //!   hard caps at the new rate, without a plan. The old plan runs on, and
 //!   [`EngineControl::restart`] tells the host to start a new engine.
 //! - Edits that do not change the DSP graph (names, colours, scenes, safes,
-//!   templates, MIDI and OSC settings) commit without a new plan.
+//!   templates, MIDI and OSC settings, groups and their members, the solo
+//!   mode) commit without a new plan.
+//! - Groups: a plan has no DCA or mute group. Every fader and mute target
+//!   that goes to a plan is the acting value of its strip: its own value
+//!   with the values of its groups folded in. A group value, or a member
+//!   edit, becomes new fader and mute targets of the strips it touches.
+//! - Solo: in exclusive mode, a set that turns a solo on also turns every
+//!   other solo off, in the same commit. `ClearSolo` turns every solo off
+//!   in one commit.
 //! - A rejected transaction names, in its `dsp-budget` reason, the strips
 //!   and FX instances that it adds.
 //! - Parameter sets: apply to the show
@@ -51,6 +59,7 @@
 //! - Telemetry: about every [`TELEMETRY_INTERVAL`], from the pool telemetry
 //!   and the runtime counters.
 
+mod groups;
 mod history;
 mod ramp;
 mod spectrum;

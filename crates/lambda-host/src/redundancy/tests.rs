@@ -635,6 +635,7 @@ fn edits_wait_for_the_switch_and_link_loss_is_not_one() {
     {
         let backup = pair.backup();
         assert!(backup.role.refuses(&edit()));
+        assert!(backup.role.refuses(&Request::ClearSolo), "it changes solos");
         let id = ShowId::generate();
         for changes in [
             ShowRequest::Load(id),

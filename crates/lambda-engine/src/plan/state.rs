@@ -7,7 +7,9 @@ use lambda_dsp::base::{
     StereoImage, delay_samples, sum_into,
 };
 use lambda_dsp::{Fx, KernelConfig, ParamId, SampleRate, Width, flush_subnormal};
-use lambda_model::{Bus, BusSend, Channel, FxInstance, Solo, SourceSide, Tap};
+use lambda_model::{
+    Bus, BusSend, Channel, CueBus, FxInstance, Show, Solo, SourceSide, StripRef, Tap,
+};
 
 use super::Planar;
 use super::layout::SourcePlan;
@@ -203,10 +205,29 @@ pub(super) struct StripState {
     pub(super) follow_pan: bool,
 }
 
+/// The fader dB and the mute that act on a strip: its own values with its
+/// DCA and mute groups folded in ([`Show::acting_fader_db`],
+/// [`Show::acting_mute`]).
+#[derive(Clone, Copy, Debug)]
+struct Acting {
+    fader_db: f32,
+    muted: bool,
+}
+
+impl Acting {
+    fn of(show: &Show, strip: StripRef) -> Self {
+        Self {
+            fader_db: show.acting_fader_db(strip).unwrap_or(f32::NEG_INFINITY),
+            muted: show.acting_mute(strip),
+        }
+    }
+}
+
 impl StripState {
-    /// The state of `channel`, settled at its show values. With `fade`, the
-    /// fader ramps up from off.
-    pub(super) fn channel(rate: SampleRate, channel: &Channel, fade: bool) -> Self {
+    /// The state of `channel`, settled at its show values and the acting
+    /// fader and mute. With `fade`, the fader ramps up from off.
+    pub(super) fn channel(rate: SampleRate, channel: &Channel, show: &Show, fade: bool) -> Self {
+        let acting = Acting::of(show, StripRef::Channel(channel.id));
         let mut input = InputStage::new(
             rate,
             channel.width,
@@ -222,21 +243,15 @@ impl StripState {
             image.reset();
             input.image = Some(image);
         }
-        let mut state = Self::base(
-            rate,
-            input,
-            channel.mute,
-            channel.fader_db,
-            channel.pan,
-            fade,
-        );
+        let mut state = Self::base(rate, input, acting, channel.pan, fade);
         state.source = channel.source;
         state
     }
 
-    /// The state of `bus`, settled at its show values. With `fade`, the
-    /// fader ramps up from off.
-    pub(super) fn bus(rate: SampleRate, bus: &Bus, fade: bool) -> Self {
+    /// The state of `bus`, settled at its show values and the acting fader
+    /// and mute. With `fade`, the fader ramps up from off.
+    pub(super) fn bus(rate: SampleRate, bus: &Bus, show: &Show, fade: bool) -> Self {
+        let acting = Acting::of(show, StripRef::Bus(bus.id));
         let input = InputStage::new(
             rate,
             bus.width,
@@ -245,21 +260,14 @@ impl StripState {
             bus.delay_ms,
             MAX_BUS_DELAY_MS,
         );
-        let mut state = Self::base(rate, input, bus.mute, bus.fader_db, bus.pan, fade);
+        let mut state = Self::base(rate, input, acting, bus.pan, fade);
         state.follow_pan = bus.follow_pan;
         state
     }
 
-    fn base(
-        rate: SampleRate,
-        input: InputStage,
-        muted: bool,
-        fader_db: f32,
-        pan: f32,
-        fade: bool,
-    ) -> Self {
+    fn base(rate: SampleRate, input: InputStage, acting: Acting, pan: f32, fade: bool) -> Self {
         let mut mute = Mute::new(rate);
-        mute.set_muted(muted);
+        mute.set_muted(acting.muted);
         mute.reset();
         let mut panner = Pan::new(rate);
         panner.set_position(pan / 100.0);
@@ -268,7 +276,7 @@ impl StripState {
             source: SourceSide::A,
             input,
             mute,
-            fader: faded_gain(rate, fader_db, fade),
+            fader: faded_gain(rate, acting.fader_db, fade),
             pan: panner,
             follow_pan: true,
         }
@@ -528,13 +536,14 @@ impl Source {
     }
 }
 
-/// The cue bus: the solo state of every strip, the level, the bus and the
-/// compensation of each cue source.
+/// The cue bus: the solo state of every strip, the monitor stages, the bus
+/// and the compensation of each cue source.
 #[derive(Debug)]
 pub(super) struct Cue {
     /// By strip index.
     pub(super) solos: Box<[Solo]>,
     pub(super) level: GainStage,
+    pub(super) monitor: Monitor,
     /// Stereo.
     pub(super) bus: Planar,
     /// Stereo work buffer for one delayed source.
@@ -545,6 +554,117 @@ pub(super) struct Cue {
     /// The compensation of the idle source. It runs every block, so its
     /// history is ready when the last solo ends.
     pub(super) idle: CueDelay,
+}
+
+/// The monitor stages of the cue bus (`spec/dsp/base.md`, "Engine signal
+/// widths"): the PFL trim on each PFL source, then mono and dim on the bus
+/// around the cue level. Each stage passes samples unchanged while settled
+/// at its default. It carries over to the next plan.
+#[derive(Debug)]
+pub(super) struct Monitor {
+    pfl_trim: GainStage,
+    /// The PFL trim gain of each frame of the block, while it ramps.
+    pfl_gains: Box<[f32]>,
+    /// The PFL trim gain of the whole block while settled, `None` while it
+    /// ramps.
+    pfl_settled: Option<f32>,
+    mono: StereoImage,
+    dim: GainStage,
+    dim_on: bool,
+    dim_db: f32,
+}
+
+impl Monitor {
+    /// The stages of `cue`, settled. Allocates.
+    pub(super) fn new(rate: SampleRate, frames: usize, cue: &CueBus) -> Self {
+        let mut mono = StereoImage::new(rate);
+        mono.set_width(if cue.mono { 0.0 } else { 1.0 });
+        mono.reset();
+        Self {
+            pfl_trim: GainStage::new(rate, cue.pfl_trim_db),
+            pfl_gains: vec![1.0; frames].into_boxed_slice(),
+            pfl_settled: Some(1.0),
+            mono,
+            dim: GainStage::new(rate, if cue.dim { cue.dim_db } else { 0.0 }),
+            dim_on: cue.dim,
+            dim_db: cue.dim_db,
+        }
+    }
+
+    /// Turns dim on or off. The gain ramps over 10 ms.
+    pub(super) fn set_dim(&mut self, on: bool) {
+        self.dim_on = on;
+        self.dim.set_gain_db(if on { self.dim_db } else { 0.0 });
+    }
+
+    /// Sets the dim level; it acts while dim is on.
+    pub(super) fn set_dim_db(&mut self, db: f32) {
+        self.dim_db = db;
+        if self.dim_on {
+            self.dim.set_gain_db(db);
+        }
+    }
+
+    /// Turns mono on or off: the stereo width goes to 0 or 1 over 20 ms.
+    pub(super) fn set_mono(&mut self, on: bool) {
+        self.mono.set_width(if on { 0.0 } else { 1.0 });
+    }
+
+    /// Sets the PFL trim. The gain ramps over 10 ms.
+    pub(super) fn set_pfl_trim(&mut self, db: f32) {
+        self.pfl_trim.set_gain_db(db);
+    }
+
+    /// Advances the PFL trim over one block of `frames`, so the PFL
+    /// sources of the block read its gains.
+    pub(super) fn start_block(&mut self, frames: usize) {
+        self.pfl_settled = self.pfl_trim.settled();
+        if self.pfl_settled.is_none() {
+            for gain in self.pfl_gains.iter_mut().take(frames) {
+                *gain = self.pfl_trim.next_gain();
+            }
+        }
+    }
+
+    /// Applies the PFL trim of the block to one PFL source (stereo), in
+    /// place: nothing while it is settled at unity.
+    pub(super) fn trim_pfl(&self, source: &mut Planar) {
+        for side in source.iter_mut() {
+            match self.pfl_settled {
+                Some(gain) if gain.to_bits() == 1.0_f32.to_bits() => {}
+                Some(gain) => {
+                    for sample in side {
+                        *sample = flush_subnormal(*sample * gain);
+                    }
+                }
+                None => {
+                    for (sample, gain) in side.iter_mut().zip(&self.pfl_gains) {
+                        *sample = flush_subnormal(*sample * gain);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Mono, before the cue level, in place on the stereo `bus`.
+    pub(super) fn mono(&mut self, bus: &mut Planar) {
+        let mut sides = bus.iter_mut();
+        if let (Some(left), Some(right)) = (sides.next(), sides.next()) {
+            self.mono.process(left, right);
+        }
+    }
+
+    /// Dim, after the cue level, in place: nothing while settled at unity.
+    pub(super) fn dim(&mut self, bus: &mut Planar) {
+        if self
+            .dim
+            .settled()
+            .is_some_and(|gain| gain.to_bits() == 1.0_f32.to_bits())
+        {
+            return;
+        }
+        linked_gain(bus, || self.dim.next_gain());
+    }
 }
 
 /// The stereo compensation delay of one cue source.
