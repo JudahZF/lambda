@@ -28,8 +28,8 @@ use lambda_model::{
     PluginPlatform, Show, ShowId, SourceSide,
 };
 use lambda_protocol::{
-    Failure, Limit, PluginRequest, RackFault, RackReport, RackState, Reason, Request, Response,
-    Transaction,
+    EditorMode, Failure, Limit, PluginRequest, RackFault, RackReport, RackState, Reason, Request,
+    Response, Transaction,
 };
 
 const BLOCK: u16 = 32;
@@ -134,7 +134,7 @@ fn start(show: Show, workers: u16, rules: RackRules) -> (Offline, FakeRacks) {
     let racks = RackConfig {
         host: Box::new(fake.clone()),
         rules,
-        editors: true,
+        editors: Some(EditorMode::Screen),
     };
     let offline =
         Offline::with_racks(show, config(workers, BLOCK), Some(racks)).expect("the engine starts");
@@ -387,7 +387,7 @@ fn refusal(plugins: &[Plug], rules: RackRules, block: u16) -> Vec<Reason> {
     let racks = RackConfig {
         host: Box::new(FakeRacks::new()),
         rules,
-        editors: true,
+        editors: Some(EditorMode::Screen),
     };
     match Offline::with_racks(show, config(1, block), Some(racks)) {
         Err(StartError::Rejected(reasons)) => reasons,
@@ -466,7 +466,7 @@ fn refused_rack_shows_give_the_reason_and_the_plugins() {
     let racks = RackConfig {
         host: Box::new(FakeRacks::new()),
         rules: many,
-        editors: true,
+        editors: Some(EditorMode::Screen),
     };
     let Err(StartError::Rejected(reasons)) =
         Offline::with_racks(many_racks.clone(), config(1, BLOCK), Some(racks))
@@ -542,7 +542,7 @@ fn plugins_of_a_platform_that_does_not_run_are_placeholders() {
     let racks = RackConfig {
         host: Box::new(fake.clone()),
         rules,
-        editors: true,
+        editors: Some(EditorMode::Screen),
     };
     let config = OfflineConfig {
         fx: FxKinds::default().with_platform(PluginPlatform::Windows, false),
@@ -719,7 +719,10 @@ fn plugin_editor_state_and_window_edits_reach_the_show() {
         }),
     );
     assert!(matches!(subscribed, Response::Subscribed(_)));
-    assert!(rig.offline.control().capabilities().plugin_editors);
+    assert_eq!(
+        rig.offline.control().capabilities().plugin_editors,
+        Some(EditorMode::Screen)
+    );
     // About two meter frames.
     let frames = |rig: &mut Rig| {
         rig.render(110, dc);
@@ -773,11 +776,11 @@ fn plugin_editor_needs_the_capability() {
     let racks = RackConfig {
         host: Box::new(fake.clone()),
         rules: rules(BLOCK),
-        editors: false,
+        editors: None,
     };
     let mut offline =
         Offline::with_racks(show, config(2, BLOCK), Some(racks)).expect("the engine starts");
-    assert!(!offline.control().capabilities().plugin_editors);
+    assert_eq!(offline.control().capabilities().plugin_editors, None);
     assert_eq!(
         offline.request(Request::Plugin(PluginRequest::OpenEditor(ids[0]))),
         Response::Failed(Failure::Unsupported)

@@ -139,7 +139,7 @@ fn start() -> Rig {
         Some(RackConfig {
             host: Box::new(host.handle()),
             rules,
-            editors: false,
+            editors: None,
         }),
     )
     .expect("the rack show is admitted");

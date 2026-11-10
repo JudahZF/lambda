@@ -12,6 +12,7 @@
 
 mod aes67;
 mod capabilities;
+mod editor;
 mod hello;
 mod host;
 mod message;
@@ -28,6 +29,9 @@ pub use aes67::{
 pub use capabilities::{
     Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities, DspLoad, EngineKind,
     FxSupport, KeyLag, MeterSupport,
+};
+pub use editor::{
+    EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,
 };
 pub use hello::{
     ClientHello, ClientToken, EngineHello, EngineId, PROTOCOL_VERSION, ProtocolVersion, Refusal,

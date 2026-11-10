@@ -35,6 +35,9 @@ use lambda_protocol::{
     ShowEntry, ShowRequest, StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState,
     StripMeters, Subscribe, Subscribed, Telemetry, Transaction, TunnelCounters,
 };
+use lambda_protocol::{
+    EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,
+};
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
 
@@ -293,7 +296,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             }),
             meters: None,
             key_lags: Vec::new(),
-            plugin_editors: false,
+            plugin_editors: None,
         })),
         EngineMessage::Capabilities(Box::new(Capabilities {
             kind: EngineKind::Qubit,
@@ -312,7 +315,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             aes67: None,
             meters: None,
             key_lags: Vec::new(),
-            plugin_editors: false,
+            plugin_editors: None,
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -1130,7 +1133,7 @@ fn meter_views_round_trip_and_match_the_schema() {
                 spectrum_taps: 4,
             }),
             key_lags: Vec::new(),
-            plugin_editors: false,
+            plugin_editors: None,
         })),
     ];
     for message in &clients {
@@ -1187,6 +1190,7 @@ fn plugin_live_state_round_trips_and_matches_the_schema() {
                             },
                         ],
                         params: true,
+                        touched: Some(PluginParamId(7)),
                     }),
                 }],
                 ..MeterFrame::default()
@@ -1203,6 +1207,7 @@ fn plugin_live_state_round_trips_and_matches_the_schema() {
                 editor: EditorState::Closed,
                 texts: vec![],
                 params: false,
+                touched: None,
             }),
         }],
         ..MeterFrame::default()
@@ -1214,8 +1219,10 @@ fn plugin_live_state_round_trips_and_matches_the_schema() {
     else {
         unreachable!()
     };
-    capabilities.plugin_editors = true;
-    engines.push(EngineMessage::Capabilities(capabilities));
+    for mode in [EditorMode::Screen, EditorMode::Stream] {
+        capabilities.plugin_editors = Some(mode);
+        engines.push(EngineMessage::Capabilities(capabilities.clone()));
+    }
     for message in &engines {
         round_trip(message);
     }
@@ -1223,6 +1230,131 @@ fn plugin_live_state_round_trips_and_matches_the_schema() {
         "[* engine-message]",
         &cbor::encode(&engines),
         "plug-in live state",
+    );
+}
+
+/// The streamed editor's requests, every input event and the picture
+/// answer round-trip and match the schema, at the limits of their fields.
+#[test]
+fn streamed_editor_messages_round_trip_and_match_the_schema() {
+    let inputs = [
+        EditorInput::Move { x: -40, y: 12 },
+        EditorInput::Button {
+            x: 300,
+            y: 1,
+            button: EditorButton::Left,
+            pressed: true,
+        },
+        EditorInput::Button {
+            x: i16::MIN,
+            y: i16::MAX,
+            button: EditorButton::Right,
+            pressed: false,
+        },
+        EditorInput::Scroll {
+            x: 5,
+            y: 6,
+            dx: 0,
+            dy: -3,
+        },
+        EditorInput::Key {
+            keysym: 0xffe1,
+            pressed: true,
+        },
+        EditorInput::Text("Kick ±".into()),
+    ];
+    let mut requests: Vec<ClientMessage> = inputs
+        .into_iter()
+        .map(|input| {
+            ClientMessage::Request(
+                RequestId(70),
+                Request::Plugin(PluginRequest::Input(PLUGIN, input)),
+            )
+        })
+        .collect();
+    requests.extend([
+        ClientMessage::Request(
+            RequestId(71),
+            Request::Plugin(PluginRequest::Picture {
+                fx: PLUGIN,
+                full: true,
+            }),
+        ),
+        ClientMessage::Request(RequestId(72), Request::Plugin(PluginRequest::StopPicture)),
+    ]);
+    let editor = PictureWindow {
+        id: 0x0040_0003,
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 400,
+    };
+    let menu = PictureWindow {
+        id: 0x0040_0011,
+        x: -20,
+        y: 380,
+        width: 120,
+        height: 200,
+    };
+    let answers = vec![
+        EngineMessage::Response(
+            RequestId(71),
+            Box::new(Response::Picture(Box::new(Picture {
+                fx: PLUGIN,
+                windows: vec![editor, menu],
+                rects: vec![PictureRect {
+                    window: menu.id,
+                    x: 0,
+                    y: 0,
+                    width: 120,
+                    height: 200,
+                    pixels: [0x63, 0x60].repeat(100),
+                }],
+                control: true,
+            }))),
+        ),
+        EngineMessage::Response(
+            RequestId(71),
+            Box::new(Response::Picture(Box::new(Picture {
+                fx: PLUGIN,
+                windows: vec![editor],
+                rects: vec![],
+                control: false,
+            }))),
+        ),
+    ];
+    for message in &requests {
+        round_trip(message);
+    }
+    for message in &answers {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* client-message]",
+        &cbor::encode(&requests),
+        "editor requests",
+    );
+    assert_matches_schema(
+        "[* engine-message]",
+        &cbor::encode(&answers),
+        "editor pictures",
+    );
+    let large = Picture {
+        fx: PLUGIN,
+        windows: vec![editor],
+        rects: vec![PictureRect {
+            window: editor.id,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            pixels: vec![0; MAX_PICTURE_BYTES + 1],
+        }],
+        control: false,
+    };
+    assert!(
+        cbor::decode::<Picture>(&cbor::encode(&large)).is_err(),
+        "pixel data above the limit"
     );
 }
 

@@ -320,7 +320,7 @@ fn a_width_change_ends_the_rack_and_opens_one_at_the_new_width() {
     let racks = RackConfig {
         host: Box::new(fake.clone()),
         rules,
-        editors: false,
+        editors: None,
     };
     let offline = Offline::with_racks(show, config(1, 2), Some(racks)).unwrap();
     let mut run = Run { offline, frame: 0 };

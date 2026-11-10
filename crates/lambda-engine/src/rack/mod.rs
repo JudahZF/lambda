@@ -323,9 +323,9 @@ pub struct RackConfig {
     pub host: Box<dyn RackHost>,
     /// The admission rules.
     pub rules: RackRules,
-    /// True if the host opens plug-in editors on the engine's screen
+    /// How the host shows plug-in editors, if it does
     /// ([`lambda_protocol::Capabilities::plugin_editors`]).
-    pub editors: bool,
+    pub editors: Option<lambda_protocol::EditorMode>,
 }
 
 impl fmt::Debug for RackConfig {
