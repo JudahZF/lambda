@@ -17,6 +17,7 @@ pub mod notice;
 pub mod overlay;
 pub mod patch;
 pub mod plugin;
+pub mod routing;
 pub mod scenes;
 pub mod setup;
 pub mod softkeys;

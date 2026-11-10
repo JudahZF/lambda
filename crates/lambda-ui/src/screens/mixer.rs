@@ -37,8 +37,8 @@ use crate::edits::{NewBus, NewChannels, new_dca, new_layer, new_mute_group};
 use crate::meters::{MeterId, Peak};
 use crate::screens::meters;
 use crate::screens::strip::{
-    Bound, FaderLook, STRIP_WIDTH, StripView, column, fader, group_column, level_reading,
-    move_fader, rail_colour,
+    Bound, FaderLook, STRIP_WIDTH, StripView, column, fader, fader_move, group_column,
+    level_reading, move_fader, rail_colour,
 };
 use crate::theme::widgets::{
     ChipTone, card, chip_at, chip_width, dashed_rect, galley, paint_state, paint_text, picker,
@@ -273,6 +273,36 @@ pub fn select_next(show: &Show, view: &mut View, forward: bool) {
     };
     if let Some(strip) = next {
         view.select(*strip);
+    }
+}
+
+/// The strips and groups in the order that the mixer and the name bar show
+/// them: the shown layer's columns, then the main section.
+pub fn shown_order(show: &Show, view: &View) -> Vec<LayerItem> {
+    let mut order: Vec<LayerItem> = current(show, view)
+        .map(|layer| layer.columns.into_iter().flatten().collect())
+        .unwrap_or_default();
+    for (strip, _) in mains(show) {
+        if !order.contains(&strip.into()) {
+            order.push(strip.into());
+        }
+    }
+    order
+}
+
+/// A click that selects on the tile or the column of `item`. With Ctrl or
+/// Cmd held it adds `item` to the selection or removes it; with Shift it
+/// selects the range from the primary to `item` in [`shown_order`]; else
+/// it selects a strip alone (a group needs a modifier).
+pub fn click_select(ui: &Ui, show: &Show, view: &mut View, item: LayerItem) {
+    let modifiers = ui.input(|input| input.modifiers);
+    if modifiers.command || modifiers.ctrl {
+        view.toggle_selected(item);
+    } else if modifiers.shift {
+        let order = shown_order(show, view);
+        view.select_range(&order, item);
+    } else if let Some(strip) = item.strip() {
+        view.select(strip);
     }
 }
 
@@ -1012,8 +1042,8 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         inner.width() / 2.0,
         shown,
     );
-    if let Some(db) = moved.or(typed) {
-        move_fader(cx, show, Bound::Param(ParamRef::CueLevel), db);
+    if let Some((db, gang)) = fader_move(moved, typed) {
+        move_fader(cx, show, Bound::Param(ParamRef::CueLevel), db, gang);
     }
 }
 

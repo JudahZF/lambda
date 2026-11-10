@@ -3,7 +3,9 @@
 //! outputs, an FX return with its effect), new FX instances, MIDI bindings,
 //! AES67 sends and layers. Also the facts that mix mode needs: which strips
 //! can send to a bus, and which strips feed it; and what a width change does
-//! to the patch. Pure: the engine admits and commits the edits.
+//! to the patch. Also the changes that a selection of many strips makes at
+//! once: the ganged fader level, mute, solo and send levels. Pure: the
+//! engine admits and commits the edits.
 
 use std::net::Ipv4Addr;
 use std::num::NonZeroU8;
@@ -16,8 +18,8 @@ use lambda_model::{
     MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup,
     MuteGroup, MuteGroupId, OutputPatch, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue,
     PluginRef, PresetFx, PresetInput, PresetLabel, STANDARD_TEMPLATE, SceneId, SendParam, Show,
-    Solo, SourceSide, StreamId, StripPreset, StripRef, Tap, TemplateFx, TemplateId, U7, ValueSpec,
-    Width, channel_count, range,
+    Solo, SoloMode, SourceSide, StreamId, StripPreset, StripRef, Tap, TemplateFx, TemplateId, U7,
+    ValueSpec, Width, channel_count, range,
 };
 
 use crate::screens::mixer::automatic_layers;
@@ -1352,6 +1354,139 @@ pub fn reset_strip(show: &Show, strip: StripRef) -> Result<Vec<ParamSet>, ModelE
     Ok(changes.sets)
 }
 
+/// How a fader move goes to the other selected strips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gang {
+    /// A drag or a key: each fader moves by the same change in dB.
+    Relative,
+    /// A typed value: each fader takes the same level.
+    Absolute,
+}
+
+/// The level that a ganged fader at `level` takes when the moved fader goes
+/// from `old` to `new`. A relative move adds the same change in dB and
+/// stops at the limits: the top of the fader, and Off under
+/// [`MIDI_FLOOR_DB`], as the Down key does. A move to Off takes every fader
+/// to Off. A move from Off has no change in dB: the faders at Off take the
+/// new level, and the others stay.
+pub fn ganged_level(level: f32, old: f32, new: f32, gang: Gang) -> f32 {
+    if gang == Gang::Absolute || new == f32::NEG_INFINITY {
+        return new;
+    }
+    if old == f32::NEG_INFINITY || level == f32::NEG_INFINITY {
+        return if level == f32::NEG_INFINITY && old == f32::NEG_INFINITY {
+            new
+        } else {
+            level
+        };
+    }
+    let moved = level + (new - old);
+    if moved < MIDI_FLOOR_DB {
+        f32::NEG_INFINITY
+    } else {
+        moved.min(*range::FADER_DB.end())
+    }
+}
+
+/// The mute switch of a strip or a group: a strip's Mute, a DCA's Mute, or
+/// a mute group's On.
+pub const fn mute_param(item: LayerItem) -> ParamRef {
+    match item {
+        LayerItem::Channel(id) => base_param(StripRef::Channel(id), Base::Mute),
+        LayerItem::Bus(id) => base_param(StripRef::Bus(id), Base::Mute),
+        LayerItem::Dca(id) => ParamRef::DcaMute(id),
+        LayerItem::MuteGroup(id) => ParamRef::MuteGroup(id),
+    }
+}
+
+/// The sets of a press on the mute of `pressed`: every item of `gang` (the
+/// selection that holds `pressed`, or `pressed` alone) takes the new state
+/// of `pressed`. Items that the show does not hold, or that are in that
+/// state already, get no set. Empty when the show does not hold `pressed`.
+pub fn ganged_mute(show: &Show, pressed: LayerItem, gang: &[LayerItem]) -> Vec<ParamSet> {
+    let switch = |item: LayerItem| match show.param(&mute_param(item)) {
+        Ok((ParamValue::Switch(on), _)) => Some(on),
+        _ => None,
+    };
+    let Some(on) = switch(pressed).map(|on| !on) else {
+        return Vec::new();
+    };
+    gang.iter()
+        .filter(|item| switch(**item).is_some_and(|now| now != on))
+        .map(|item| ParamSet {
+            target: mute_param(*item),
+            value: ParamValue::Switch(on),
+            ramp: None,
+        })
+        .collect()
+}
+
+/// The sets of a press on the `solo` switch (PFL or AFL) of `pressed`:
+/// every strip of `gang` takes the new solo state of `pressed`, off when
+/// `pressed` had that solo. Groups have no solo. In the exclusive solo
+/// mode one strip is soloed at a time, so a solo that turns on goes to
+/// `pressed` alone; turning off still goes to the whole gang.
+pub fn ganged_solo(
+    show: &Show,
+    pressed: StripRef,
+    solo: Solo,
+    gang: &[LayerItem],
+) -> Vec<ParamSet> {
+    let state = |strip: StripRef| match show.param(&ParamRef::Solo(strip)) {
+        Ok((ParamValue::Solo(state), _)) => Some(state),
+        _ => None,
+    };
+    let Some(next) = state(pressed).map(|now| if now == solo { Solo::Off } else { solo }) else {
+        return Vec::new();
+    };
+    let alone = [LayerItem::from(pressed)];
+    let gang = if show.cue.solo_mode == SoloMode::Exclusive && next != Solo::Off {
+        &alone[..]
+    } else {
+        gang
+    };
+    gang.iter()
+        .filter_map(|item| item.strip())
+        .filter(|strip| state(*strip).is_some_and(|now| now != next))
+        .map(|strip| ParamSet {
+            target: ParamRef::Solo(strip),
+            value: ParamValue::Solo(next),
+            ramp: None,
+        })
+        .collect()
+}
+
+/// The changes that set the send levels in `levels` (from, to, dB): a set
+/// for each send that the show holds, and for the others one transaction
+/// that adds each send at its bus's default tap and at its level. A send to
+/// a bus that is gone, or that would make a loop, is left out.
+pub fn set_send_levels(show: &Show, levels: &[(StripRef, BusId, f32)]) -> Changes {
+    let mut changes = Changes::default();
+    for &(from, to, level_db) in levels {
+        let Ok(bus) = show.bus(to) else {
+            continue;
+        };
+        let exists = show
+            .strip(from)
+            .is_ok_and(|strip| strip.sends().iter().any(|send| send.bus == to));
+        if exists {
+            let target = ParamRef::Send {
+                from,
+                to,
+                param: SendParam::Level,
+            };
+            changes.set(target, ParamValue::Number(level_db));
+        } else if show.strip(from).is_ok() && can_send(show, from, to) {
+            let send = BusSend {
+                level_db,
+                ..BusSend::new(to, bus.preset.default_tap())
+            };
+            changes.edits.push(Edit::AddSend { from, send });
+        }
+    }
+    changes
+}
+
 #[cfg(test)]
 mod tests {
     use lambda_model::{
@@ -2001,5 +2136,98 @@ mod tests {
             copy.channels[2].stereo_mode,
             lambda_model::StereoMode::MidSide
         );
+    }
+
+    /// A ganged drag moves each fader by the same dB and stops at the top
+    /// and at Off; a move to Off takes all to Off; a move from Off moves
+    /// only the faders at Off; a typed value sets every fader to it.
+    #[test]
+    #[allow(clippy::float_cmp, reason = "the levels are exact in f32")]
+    fn a_ganged_fader_moves_by_the_same_db_and_a_typed_value_is_absolute() {
+        let off = f32::NEG_INFINITY;
+        let relative = |level| ganged_level(level, -10.0, -4.0, Gang::Relative);
+        assert_eq!(relative(-20.0), -14.0, "the same 6 dB");
+        assert_eq!(relative(8.0), 10.0, "stops at the top");
+        assert_eq!(relative(off), off, "a fader at Off stays");
+        assert_eq!(ganged_level(-76.0, 0.0, -6.0, Gang::Relative), off);
+        assert_eq!(ganged_level(-3.0, 0.0, off, Gang::Relative), off);
+        assert_eq!(ganged_level(off, off, -40.0, Gang::Relative), -40.0);
+        assert_eq!(ganged_level(-3.0, off, -40.0, Gang::Relative), -3.0);
+        assert_eq!(ganged_level(-20.0, -10.0, -4.0, Gang::Absolute), -4.0);
+        assert_eq!(ganged_level(off, 0.0, 2.0, Gang::Absolute), 2.0);
+    }
+
+    /// A press on one selected mute gives every selected strip and group
+    /// the new state of the one pressed, in one batch; an item that is in
+    /// that state already gets no set; out of the selection it acts alone.
+    #[test]
+    fn a_ganged_mute_gives_all_the_new_state_of_the_one_pressed() {
+        let mut show = mix_show();
+        show.apply(&[new_dca(&show)]).expect("the DCA adds");
+        let [kick, vox, keys] = [0, 1, 2].map(|index| LayerItem::from(strip(&show, index)));
+        let dca = LayerItem::Dca(show.dcas[0].id);
+        show.channels[2].mute = true;
+        let gang = [kick, vox, keys, dca];
+        let sets = ganged_mute(&show, kick, &gang);
+        assert_eq!(
+            sets.iter().map(|set| set.target).collect::<Vec<_>>(),
+            [kick, vox, dca].map(mute_param),
+            "Keys is muted already"
+        );
+        assert!(sets.iter().all(|set| set.value == ParamValue::Switch(true)));
+        show.apply_sets(&sets).expect("the sets apply");
+        let sets = ganged_mute(&show, dca, &gang);
+        assert_eq!(sets.len(), 4, "all unmute");
+        assert_eq!(ganged_mute(&show, vox, &[vox]).len(), 1);
+    }
+
+    /// A ganged solo gives every selected strip the new state. In the
+    /// exclusive solo mode the engine keeps one solo, so a solo that turns
+    /// on goes to the pressed strip alone, and off goes to all.
+    #[test]
+    fn a_ganged_solo_respects_the_exclusive_mode() {
+        let mut show = mix_show();
+        let strips = [0, 1, 2].map(|index| strip(&show, index));
+        let gang = strips.map(LayerItem::from);
+        let targets = |sets: &[ParamSet]| sets.iter().map(|set| set.target).collect::<Vec<_>>();
+        let all = strips.map(ParamRef::Solo);
+        let on = ganged_solo(&show, strips[0], Solo::Pfl, &gang);
+        assert_eq!(targets(&on), all, "additive: all three");
+        show.apply_sets(&on).expect("the sets apply");
+        show.cue.solo_mode = SoloMode::Exclusive;
+        let off = ganged_solo(&show, strips[1], Solo::Pfl, &gang);
+        assert_eq!(targets(&off), all, "off goes to the whole gang");
+        show.apply_sets(&off).expect("the sets apply");
+        let one = ganged_solo(&show, strips[1], Solo::Afl, &gang);
+        assert_eq!(targets(&one), [ParamRef::Solo(strips[1])], "one at a time");
+    }
+
+    /// A ganged send move sets the sends that exist and adds the missing
+    /// ones in one transaction, at each bus's default tap and at the level;
+    /// a send that would make a loop is left out.
+    #[test]
+    fn a_ganged_send_move_adds_the_missing_sends_in_one_transaction() {
+        let mut show = mix_show();
+        let (a, b) = (show.buses[0].id, show.buses[1].id);
+        show.channels[0].sends.push(BusSend::new(a, Tap::PostFader));
+        show.buses[0].sends.push(BusSend::new(b, Tap::PostFader));
+        let changes = set_send_levels(
+            &show,
+            &[
+                (strip(&show, 0), a, -6.0),
+                (strip(&show, 1), a, -6.0),
+                (strip(&show, 2), a, -12.0),
+                (StripRef::Bus(b), a, -6.0),
+            ],
+        );
+        assert_eq!(changes.sets.len(), 1, "Kick's send exists");
+        assert_eq!(changes.edits.len(), 2, "Vox and Keys, in one transaction");
+        let Edit::AddSend { send, .. } = changes.edits[1] else {
+            panic!("an AddSend: {:?}", changes.edits);
+        };
+        assert_eq!(send.tap, BusPreset::Group.default_tap());
+        assert_eq!(send.level_db.to_bits(), (-12.0_f32).to_bits());
+        apply(&mut show, &changes);
+        assert_eq!(sources(&show, a).len(), 3);
     }
 }

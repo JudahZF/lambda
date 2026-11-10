@@ -25,20 +25,26 @@
 //!
 //! A fader drag, a typed level ([`level_reading`]) and the Up and Down
 //! keys ([`nudge`]) all set what the fader is bound to ([`Bound`]) through
-//! [`move_fader`].
+//! [`move_fader`]. While many strips are selected, it, [`press_mute`], the
+//! solo switches and a send's On act on every selected column in one
+//! request (`docs/ui-design.md`, §3.4).
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     Bus, BusId, BusParam, BusSend, Channel, ChannelParam, Colour, DcaId, Edit, FxId, FxInstance,
-    FxKind, GroupRef, InsertSlot, ParamRef, ParamValue, SendParam, Show, Solo, SourceSide,
-    StripRef, Tap, Width, channel_count, range,
+    FxKind, GroupRef, InsertSlot, LayerItem, ParamRef, ParamSet, ParamValue, SendParam, Show, Solo,
+    SourceSide, StripRef, Tap, Width, channel_count, range,
 };
+use lambda_protocol::Request;
 
-use crate::app::{Armed, Cx, Overlay, Screen, SendDraft, Target, View, act};
-use crate::edits::{MIDI_FLOOR_DB, can_send};
+use crate::app::{Armed, Command, Cx, Overlay, Screen, SendDraft, Target, View, act};
+use crate::edits::{
+    Gang, MIDI_FLOOR_DB, can_send, ganged_level, ganged_mute, ganged_solo, set_send_levels,
+};
 use crate::meters::{MeterId, Peak, fraction};
 use crate::mirror::Mirror;
 use crate::scale::{Scale, fader_label};
+use crate::screens::mixer::click_select;
 use crate::screens::patch::io_label;
 use crate::screens::{fx, meters};
 use crate::theme::widgets::{
@@ -383,16 +389,17 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
     // The parent's ID is in it: a main bus may show on a layer as well.
     let id = ui.id().with(("strip", view.strip));
     // Under the controls: a click on the card's free space selects the
-    // strip, a double-click opens it.
+    // strip (Ctrl, Cmd or Shift: as [`click_select`]), a double-click
+    // opens it.
     let background = ui.interact(rect, id.with("card"), Sense::click());
     if background.clicked() {
-        cx.view.select(view.strip);
+        click_select(ui, show, cx.view, view.strip.into());
     }
     if background.double_clicked() {
         cx.view.select(view.strip);
         cx.view.screen = Screen::Strip;
     }
-    card(ui, rect, cx.view.selected == Some(view.strip));
+    card(ui, rect, cx.view.is_selected(view.strip.into()));
     paint_rail(ui, rect, view.colour);
     let inner = rect.shrink(space::S8);
     let mut body = ui.new_child(
@@ -487,7 +494,12 @@ pub fn group_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, 
     let height = ui.available_height();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let id = ui.id().with(("group", group));
-    card(ui, rect, false);
+    // A group joins the selection by Ctrl, Cmd or Shift and a click on the
+    // card's free space; it is never the primary.
+    if ui.interact(rect, id.with("card"), Sense::click()).clicked() {
+        click_select(ui, show, cx.view, group.into());
+    }
+    card(ui, rect, cx.view.is_selected(group.into()));
     rail_bar(ui, rect, crate::screens::mixer::group_colour(show, group));
     let inner = rect.shrink(space::S8);
     let mut body = ui.new_child(
@@ -540,27 +552,20 @@ fn group_switches(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, id
         ui.allocate_exact_size(size, Sense::hover()).0
     };
     // A DCA's Mute, or a mute group's large On switch.
-    let (target, on, rows, label, hint) = match group {
+    let (on, rows, label, hint) = match group {
         GroupRef::Dca(dca) => {
             let muted = show.dca(dca).is_ok_and(|dca| dca.mute);
-            let hint = "Mutes every member";
-            (ParamRef::DcaMute(dca), muted, 1.0, "Mute", hint)
+            (muted, 1.0, "Mute", "Mutes every member")
         }
         GroupRef::Mute(mute) => {
             let on = show.mute_group(mute).is_ok_and(|group| group.on);
-            (
-                ParamRef::MuteGroup(mute),
-                on,
-                3.0,
-                "On",
-                "On mutes every member",
-            )
+            (on, 3.0, "On", "On mutes every member")
         }
     };
     let rect = row(ui, rows);
     let switch = toggle_at(ui, rect, id.with(label), label, cx.online, on, Token::Warn);
     if switch.on_hover_text(hint).clicked() {
-        cx.set(target, ParamValue::Switch(!on));
+        press_mute(cx, show, group.into());
     }
     let mixing = cx.view.group_mix == Some(group);
     let rect = row(ui, 1.0);
@@ -642,8 +647,8 @@ fn dca_fader(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, dca: DcaId, id: Id, inne
         half,
     );
     let typed = level_reading(ui, cx, id.with("level"), inner.right(), at.y, half, shown);
-    if let Some(db) = moved.or(typed) {
-        move_fader(cx, show, Bound::Param(ParamRef::DcaFader(dca)), db);
+    if let Some((db, gang)) = fader_move(moved, typed) {
+        move_fader(cx, show, Bound::Param(ParamRef::DcaFader(dca)), db, gang);
     }
 }
 
@@ -718,10 +723,18 @@ fn own_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>,
         lower.post,
     );
     let typed = footer(ui, cx, show, view.strip, lower, "fader", shown);
-    if let Some(db) = moved.or(typed) {
+    if let Some((db, gang)) = fader_move(moved, typed) {
         let bound = Bound::Param(base_param(view.strip, Base::Fader));
-        move_fader(cx, show, bound, db);
+        move_fader(cx, show, bound, db, gang);
     }
+}
+
+/// The move of a fader in one frame: a drag goes by the same change to
+/// the other selected faders, a typed level sets them all to it.
+pub fn fader_move(moved: Option<f32>, typed: Option<f32>) -> Option<(f32, Gang)> {
+    moved
+        .map(|db| (db, Gang::Relative))
+        .or_else(|| typed.map(|db| (db, Gang::Absolute)))
 }
 
 /// What a column's fader sets: a parameter (a strip's fader, a DCA's
@@ -737,6 +750,16 @@ pub enum Bound {
         /// The bus.
         to: BusId,
     },
+}
+
+/// The draft of the send from `from` to `to`, of the moved fader or of a
+/// ganged one, while the show does not hold the send yet.
+pub fn send_draft(view: &View, from: StripRef, to: BusId) -> Option<SendDraft> {
+    view.send_draft
+        .iter()
+        .chain(&view.gang_drafts)
+        .find(|draft| draft.from == from && draft.to == to)
+        .copied()
 }
 
 /// What the fader of `strip`'s column sets now, and its level: the
@@ -755,9 +778,7 @@ pub fn bound_fader(show: &Show, view: &View, strip: StripRef) -> Option<(Bound, 
             }
         }
         MixRole::Send { from, to } => {
-            let draft = view
-                .send_draft
-                .filter(|draft| draft.from == from && draft.to == to);
+            let draft = send_draft(view, from, to);
             let level = find_send(show, from, to).map_or_else(
                 || draft.map_or(f32::NEG_INFINITY, |draft| draft.level_db),
                 |send| send.level_db,
@@ -768,17 +789,112 @@ pub fn bound_fader(show: &Show, view: &View, strip: StripRef) -> Option<(Bound, 
     }
 }
 
-/// Sets what a fader is bound to to `db`: the one path of a fader drag, a
-/// typed level and a key nudge. A send that is missing is added
-/// (`move_send`).
-pub fn move_fader(cx: &mut Cx<'_>, show: &Show, bound: Bound, db: f32) {
+/// The strip or group of the column whose fader is `bound`: the strip or
+/// DCA of a level parameter; the sending strip in a bus's mix, the bus in
+/// a channel's mix. `None` for the cue level.
+fn bound_item(view: &View, bound: Bound) -> Option<LayerItem> {
     match bound {
-        Bound::Param(target) => cx.set(target, ParamValue::Number(db)),
-        Bound::Send { from, to } => {
-            if let Ok(bus) = show.bus(to) {
-                move_send(cx, bus, from, find_send(show, from, to).is_some(), db);
+        Bound::Param(ParamRef::Channel(id, ChannelParam::Fader)) => Some(LayerItem::Channel(id)),
+        Bound::Param(ParamRef::Bus(id, BusParam::Fader)) => Some(LayerItem::Bus(id)),
+        Bound::Param(ParamRef::DcaFader(id)) => Some(LayerItem::Dca(id)),
+        Bound::Param(_) => None,
+        Bound::Send { from, to } if view.mix == Some(StripRef::Bus(to)) => Some(from.into()),
+        Bound::Send { to, .. } => Some(LayerItem::Bus(to)),
+    }
+}
+
+/// What the fader of `item`'s column sets now, and its level: a strip's
+/// [`bound_fader`], or a DCA's fader while no mix is active. `None` for a
+/// mute group.
+fn item_fader(show: &Show, view: &View, item: LayerItem) -> Option<(Bound, f32)> {
+    match item {
+        LayerItem::Dca(id) if view.mix.is_none() && view.group_mix.is_none() => {
+            let dca = show.dca(id).ok()?;
+            Some((Bound::Param(ParamRef::DcaFader(id)), dca.fader_db))
+        }
+        _ => bound_fader(show, view, item.strip()?),
+    }
+}
+
+/// Sets what a fader is bound to to `db`: the one path of a fader drag, a
+/// typed level and a key nudge. When its column is selected with others,
+/// the fader of each other selected column of the same kind (a level, or
+/// a send in a mix) moves too, as `gang` says ([`ganged_level`]), in one
+/// request. A send that is missing is added, all in one transaction, and
+/// a [`SendDraft`] keeps its level until the show holds it.
+pub fn move_fader(cx: &mut Cx<'_>, show: &Show, bound: Bound, db: f32, gang: Gang) {
+    let is_send = |bound: &Bound| matches!(bound, Bound::Send { .. });
+    let mut moves = vec![(bound, db)];
+    let column = bound_item(cx.view, bound);
+    let old = column.and_then(|item| item_fader(show, cx.view, item));
+    if let (Some(item), Some((_, old))) = (column, old) {
+        for other in cx
+            .view
+            .gang(item)
+            .into_iter()
+            .filter(|other| *other != item)
+        {
+            if let Some((other, level)) = item_fader(show, cx.view, other)
+                && is_send(&other) == is_send(&bound)
+            {
+                moves.push((other, ganged_level(level, old, db, gang)));
             }
         }
+    }
+    let mut sets = Vec::new();
+    let mut levels = Vec::new();
+    for (bound, db) in moves {
+        match bound {
+            Bound::Param(target) => sets.push(ParamSet {
+                target,
+                value: ParamValue::Number(db),
+                ramp: None,
+            }),
+            Bound::Send { from, to } => levels.push((from, to, db)),
+        }
+    }
+    // A send on its way takes the level in its draft; none is added twice.
+    levels.retain(|&(from, to, db)| {
+        if find_send(show, from, to).is_some() {
+            return true;
+        }
+        let mut drafts = cx
+            .view
+            .send_draft
+            .iter_mut()
+            .chain(&mut cx.view.gang_drafts);
+        if let Some(draft) = drafts.find(|draft| draft.from == from && draft.to == to) {
+            draft.level_db = db;
+            return false;
+        }
+        !adding_send(cx.mirror, from, to)
+    });
+    let changes = set_send_levels(show, &levels);
+    for edit in &changes.edits {
+        if let Edit::AddSend { from, send } = edit {
+            let draft = SendDraft {
+                from: *from,
+                to: send.bus,
+                level_db: send.level_db,
+            };
+            if bound
+                == (Bound::Send {
+                    from: *from,
+                    to: send.bus,
+                })
+            {
+                cx.view.send_draft = Some(draft);
+            } else {
+                cx.view.gang_drafts.push(draft);
+            }
+        }
+    }
+    sets.extend(changes.sets);
+    if !changes.edits.is_empty() {
+        cx.transact(changes.edits);
+    }
+    if !sets.is_empty() {
+        cx.commands.push(Command::Request(Request::Set(sets)));
     }
 }
 
@@ -800,16 +916,60 @@ pub fn nudge(cx: &mut Cx<'_>, show: &Show, strip: StripRef, step: f32) {
         (level + step).min(*range::FADER_DB.end())
     };
     if db.total_cmp(&level).is_ne() {
-        move_fader(cx, show, bound, db);
+        move_fader(cx, show, bound, db, Gang::Relative);
     }
 }
 
-/// Toggles the mute of `strip`: the Mute switch of its column and the M
-/// key.
-pub fn press_mute(cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
-    let target = base_param(strip, Base::Mute);
-    if let (true, Ok((ParamValue::Switch(muted), _))) = (cx.online, show.param(&target)) {
-        cx.set(target, ParamValue::Switch(!muted));
+/// Toggles the mute of `item`, and of every selected strip and group when
+/// `item` is selected, to the new state of `item` ([`ganged_mute`]): the
+/// Mute switch of a column, a DCA's Mute, a mute group's On, and the M key.
+pub fn press_mute(cx: &mut Cx<'_>, show: &Show, item: LayerItem) {
+    let sets = ganged_mute(show, item, &cx.view.gang(item));
+    if cx.online && !sets.is_empty() {
+        cx.commands.push(Command::Request(Request::Set(sets)));
+    }
+}
+
+/// Toggles `solo` (PFL or AFL) of `strip`, and of every selected strip
+/// when `strip` is selected, to the new state of `strip` ([`ganged_solo`]).
+fn press_solo(cx: &mut Cx<'_>, show: &Show, strip: StripRef, solo: Solo) {
+    let sets = ganged_solo(show, strip, solo, &cx.view.gang(strip.into()));
+    if cx.online && !sets.is_empty() {
+        cx.commands.push(Command::Request(Request::Set(sets)));
+    }
+}
+
+/// Turns the send from `from` to `to` on or off (`on`), and in the same
+/// request the send that each other selected column shows in this mix,
+/// when the column is selected. A column with no send gets no set.
+fn press_send_on(cx: &mut Cx<'_>, show: &Show, from: StripRef, to: BusId, on: bool) {
+    let bound = Bound::Send { from, to };
+    let gang = bound_item(cx.view, bound).map_or_else(Vec::new, |item| cx.view.gang(item));
+    let sends = gang
+        .into_iter()
+        .filter_map(|item| item_fader(show, cx.view, item))
+        .filter_map(|(bound, _)| match bound {
+            Bound::Send { from, to } => Some((from, to)),
+            Bound::Param(_) => None,
+        })
+        .chain([(from, to)]);
+    let mut sets: Vec<ParamSet> = Vec::new();
+    for (from, to) in sends {
+        let target = ParamRef::Send {
+            from,
+            to,
+            param: SendParam::On,
+        };
+        if find_send(show, from, to).is_some() && !sets.iter().any(|set| set.target == target) {
+            sets.push(ParamSet {
+                target,
+                value: ParamValue::Switch(on),
+                ramp: None,
+            });
+        }
+    }
+    if cx.online && !sets.is_empty() {
+        cx.commands.push(Command::Request(Request::Set(sets)));
     }
 }
 
@@ -1019,7 +1179,7 @@ fn send_controls(
     )
     .clicked()
     {
-        cx.set(target(SendParam::On), ParamValue::Switch(!on));
+        press_send_on(cx, show, from, to, !on);
     }
     if toggle_at(
         ui,
@@ -1062,8 +1222,8 @@ fn send_controls(
     let (shown, moved) = send_fader(ui, cx, lower, bus, from, send, colour);
     let label = if send.is_some() { "send" } else { "no send" };
     let typed = footer(ui, cx, show, view.strip, lower, label, shown);
-    if let Some(db) = moved.or(typed) {
-        move_fader(cx, show, Bound::Send { from, to }, db);
+    if let Some((db, gang)) = fader_move(moved, typed) {
+        move_fader(cx, show, Bound::Send { from, to }, db, gang);
     }
 }
 
@@ -1080,11 +1240,7 @@ fn send_fader(
     send: Option<BusSend>,
     colour: Color32,
 ) -> (f32, Option<f32>) {
-    let to = bus.id;
-    let draft = cx
-        .view
-        .send_draft
-        .filter(|draft| draft.from == from && draft.to == to);
+    let draft = send_draft(cx.view, from, bus.id);
     let (value, look) = match (send, draft) {
         (Some(send), _) => (send.level_db, FaderLook::Send(colour)),
         (None, Some(draft)) => (draft.level_db, FaderLook::NoSend(colour)),
@@ -1100,45 +1256,6 @@ fn send_fader(
         look,
         lower.post,
     )
-}
-
-/// A move of a send fader to `db`. An existing send takes the level. For a
-/// send that does not exist, the first move adds it at the bus's default tap
-/// and at `db`, and starts a [`SendDraft`]; later moves update the draft
-/// until the show holds the send.
-fn move_send(cx: &mut Cx<'_>, bus: &Bus, from: StripRef, exists: bool, db: f32) {
-    let to = bus.id;
-    if exists {
-        let target = ParamRef::Send {
-            from,
-            to,
-            param: SendParam::Level,
-        };
-        cx.set(target, ParamValue::Number(db));
-        return;
-    }
-    if let Some(draft) = cx
-        .view
-        .send_draft
-        .as_mut()
-        .filter(|draft| draft.from == from && draft.to == to)
-    {
-        draft.level_db = db;
-        return;
-    }
-    if adding_send(cx.mirror, from, to) {
-        return;
-    }
-    let send = BusSend {
-        level_db: db,
-        ..BusSend::new(to, bus.preset.default_tap())
-    };
-    cx.transact(vec![Edit::AddSend { from, send }]);
-    cx.view.send_draft = Some(SendDraft {
-        from,
-        to,
-        level_db: db,
-    });
 }
 
 /// A strip that is not in the mix: the column is dim, with no pan and no
@@ -1442,14 +1559,13 @@ fn toggles(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
     )
     .clicked()
     {
-        press_mute(cx, show, view.strip);
+        press_mute(cx, show, view.strip.into());
     }
     let solos = [("PFL", Solo::Pfl), ("AFL", Solo::Afl)];
     for (rect, (label, solo)) in pair(ui).into_iter().zip(solos) {
         let on = view.solo == solo;
         if toggle_at(ui, rect, id.with(label), label, cx.online, on, Token::Info).clicked() {
-            let next = if on { Solo::Off } else { solo };
-            cx.set(ParamRef::Solo(view.strip), ParamValue::Solo(next));
+            press_solo(cx, show, view.strip, solo);
         }
     }
 }

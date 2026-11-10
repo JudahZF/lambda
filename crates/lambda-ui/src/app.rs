@@ -10,8 +10,9 @@ use std::time::Duration;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     BusId, ChannelId, DcaId, DirectTap, Edit, FxId, FxKind, GroupRef, InsertSlot, IoChannel,
-    MidiPattern, ModelError, OutputSource, ParamRef, ParamSet, ParamValue, PresetFx, PresetId,
-    SceneId, SendParam, Show, ShowId, SoftKeyId, SourceSide, StreamId, StripRef, TemplateId,
+    LayerItem, MidiPattern, ModelError, OutputSource, ParamRef, ParamSet, ParamValue, PresetFx,
+    PresetId, SceneId, SendParam, Show, ShowId, SoftKeyId, SourceSide, StreamId, StripRef,
+    TemplateId,
 };
 use lambda_protocol::{
     ClientToken, EngineKind, PluginRequest, PresetRequest, Request, RequestId, ShowRequest,
@@ -212,8 +213,13 @@ pub enum Armed {
 pub struct View {
     /// The screen that shows.
     pub screen: Screen,
-    /// The selected strip.
+    /// The selected strip, the primary of the selection: the strip page,
+    /// the effect views and the keyboard use it.
     pub selected: Option<StripRef>,
+    /// The other selected strips and groups, apart from the primary, in
+    /// the order that they joined. A change to one selected strip through
+    /// the shared paths goes to all of them (`docs/ui-design.md`, §3.4).
+    pub extra: Vec<LayerItem>,
     /// The selected insert position of the selected strip.
     pub insert: Option<u8>,
     /// The open overlay and where it opens.
@@ -262,6 +268,8 @@ pub struct View {
     pub group_mix: Option<GroupRef>,
     /// The send that a fader move adds in mix mode, until the show holds it.
     pub send_draft: Option<SendDraft>,
+    /// The sends that the same move adds for the other selected strips.
+    pub gang_drafts: Vec<SendDraft>,
     /// The armed verb of the top bar: the next click on a target acts.
     pub verb: Option<Verb>,
     /// What Copy copied, for Paste.
@@ -477,16 +485,29 @@ fn paste(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String>
             format!("Pasted {label} to {}", slot_name(show, slot)),
         ),
         (Copied::Strip(copy), Target::Strip(strip)) => {
-            let changes =
-                paste_strip(show, strip, copy, Recall::PASTE).map_err(|error| match error {
-                    ModelError::NoSuchSlot(slot) => format!(
-                        "{} has no insert {}, which the copy fills. Nothing is pasted",
-                        name(strip),
-                        u16::from(slot.index) + 1
-                    ),
-                    error => model_error_text(&error, Some(show)),
-                })?;
-            (Ok(changes), format!("Pasted {label} to {}", name(strip)))
+            // Onto every selected strip when the tile is one of them, in
+            // one transaction: all or nothing.
+            let strips = gang_strips(cx.view, strip);
+            let mut changes = Changes::default();
+            for strip in &strips {
+                let one =
+                    paste_strip(show, *strip, copy, Recall::PASTE).map_err(
+                        |error| match error {
+                            ModelError::NoSuchSlot(slot) => format!(
+                                "{} has no insert {}, which the copy fills. Nothing is pasted",
+                                name(*strip),
+                                u16::from(slot.index) + 1
+                            ),
+                            error => model_error_text(&error, Some(show)),
+                        },
+                    )?;
+                changes.edits.extend(one.edits);
+                changes.sets.extend(one.sets);
+            }
+            (
+                Ok(changes),
+                format!("Pasted {label} to {}", strips_name(show, &strips)),
+            )
         }
         (Copied::Sends(sends), Target::Sends(strip)) => {
             let (changes, left_out) =
@@ -512,6 +533,23 @@ fn paste(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String>
     Ok(line)
 }
 
+/// The strips that a verb on the name tile of `strip` acts on: every
+/// selected strip when `strip` is one of them, else `strip` alone.
+fn gang_strips(view: &View, strip: StripRef) -> Vec<StripRef> {
+    view.gang(strip.into())
+        .into_iter()
+        .filter_map(LayerItem::strip)
+        .collect()
+}
+
+/// The name of one strip, or the count of many: `Kick`, `3 strips`.
+fn strips_name(show: &Show, strips: &[StripRef]) -> String {
+    match strips {
+        [strip] => object_name(Some(show), &[], (*strip).into()),
+        strips => format!("{} strips", strips.len()),
+    }
+}
+
 /// Resets `target` to its defaults. Returns the line to show.
 fn reset(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String> {
     let error = |error: ModelError| model_error_text(&error, Some(show));
@@ -530,13 +568,17 @@ fn reset(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String>
             };
             (reset_insert(show, fx).map_err(error)?, line)
         }
-        Target::Strip(strip) => (
-            reset_strip(show, strip).map_err(error)?,
-            format!(
-                "Reset the processing of {}",
-                object_name(Some(show), &[], strip.into())
-            ),
-        ),
+        Target::Strip(strip) => {
+            let strips = gang_strips(cx.view, strip);
+            let mut sets = Vec::new();
+            for strip in &strips {
+                sets.extend(reset_strip(show, *strip).map_err(error)?);
+            }
+            (
+                sets,
+                format!("Reset the processing of {}", strips_name(show, &strips)),
+            )
+        }
         Target::Sends(_) => return Err("Reset does not act on sends".to_owned()),
     };
     send_changes(
@@ -568,6 +610,7 @@ impl Default for View {
         Self {
             screen: Screen::Mixer,
             selected: None,
+            extra: Vec::new(),
             insert: None,
             overlay: None,
             rename: None,
@@ -588,6 +631,7 @@ impl Default for View {
             mix: None,
             group_mix: None,
             send_draft: None,
+            gang_drafts: Vec::new(),
             verb: None,
             clipboard: None,
             spill: None,
@@ -597,14 +641,93 @@ impl Default for View {
 }
 
 impl View {
-    /// Selects a strip and forgets the insert and rename of the old one.
+    /// Selects one strip: it is the primary, and no other strip stays
+    /// selected. A new primary forgets the insert and rename of the old one.
     pub fn select(&mut self, strip: StripRef) {
-        if self.selected != Some(strip) {
-            self.selected = Some(strip);
+        self.extra.clear();
+        self.set_primary(Some(strip));
+    }
+
+    /// Makes `strip` the primary and forgets the insert and rename of the
+    /// old one when it changes.
+    fn set_primary(&mut self, strip: Option<StripRef>) {
+        if self.selected != strip {
+            self.selected = strip;
             self.insert = None;
             self.rename = None;
             self.title_edit = None;
         }
+    }
+
+    /// Every selected strip and group: the primary first, then the others.
+    pub fn selection(&self) -> Vec<LayerItem> {
+        self.selected
+            .map(LayerItem::from)
+            .into_iter()
+            .chain(self.extra.iter().copied())
+            .collect()
+    }
+
+    /// True if `item` is selected.
+    pub fn is_selected(&self, item: LayerItem) -> bool {
+        self.selected.map(LayerItem::from) == Some(item) || self.extra.contains(&item)
+    }
+
+    /// What a change to `item` acts on: the whole selection when it holds
+    /// `item`, else `item` alone.
+    pub fn gang(&self, item: LayerItem) -> Vec<LayerItem> {
+        if self.is_selected(item) {
+            self.selection()
+        } else {
+            vec![item]
+        }
+    }
+
+    /// Ctrl-click or Cmd-click: adds `item` to the selection or removes it.
+    /// A strip that joins with no primary becomes the primary; when the
+    /// primary leaves, the first other strip takes its place. A group is
+    /// never the primary.
+    pub fn toggle_selected(&mut self, item: LayerItem) {
+        if self.selected.map(LayerItem::from) == Some(item) {
+            let next = self.extra.iter().position(|item| item.strip().is_some());
+            let next = next.and_then(|at| self.extra.remove(at).strip());
+            self.set_primary(next);
+        } else if let Some(at) = self.extra.iter().position(|other| *other == item) {
+            self.extra.remove(at);
+        } else if let (None, Some(strip)) = (self.selected, item.strip()) {
+            self.set_primary(Some(strip));
+        } else {
+            self.extra.push(item);
+        }
+    }
+
+    /// Shift-click: selects the items of `order` from the primary to `to`,
+    /// both in, and the primary stays. With no primary in `order`, it adds
+    /// `to` as [`Self::toggle_selected`] does.
+    pub fn select_range(&mut self, order: &[LayerItem], to: LayerItem) {
+        let from = self
+            .selected
+            .and_then(|strip| order.iter().position(|item| *item == strip.into()));
+        let (Some(from), Some(at)) = (from, order.iter().position(|item| *item == to)) else {
+            if !self.is_selected(to) {
+                self.toggle_selected(to);
+            }
+            return;
+        };
+        let primary = order[from];
+        self.extra = order[from.min(at)..=from.max(at)]
+            .iter()
+            .copied()
+            .filter(|item| *item != primary)
+            .collect();
+    }
+
+    /// Esc: keeps only the primary. Returns false when nothing else was
+    /// selected.
+    pub fn clear_extra(&mut self) -> bool {
+        let cleared = !self.extra.is_empty();
+        self.extra.clear();
+        cleared
     }
 
     /// Makes `strip` the active mix and shows the mixer, where the mix
@@ -839,6 +962,7 @@ impl LambdaApp {
     pub fn replace_link(&mut self, link: Box<dyn EngineLink>, token: Option<ClientToken>) {
         self.session = Session::new(link, token);
         self.view.selected = None;
+        self.view.extra.clear();
         self.view.insert = None;
         self.view.overlay = None;
         self.view.rename = None;
@@ -847,6 +971,7 @@ impl LambdaApp {
         self.view.mix = None;
         self.view.group_mix = None;
         self.view.send_draft = None;
+        self.view.gang_drafts.clear();
         self.view.verb = None;
         self.view.clipboard = None;
         self.view.end_spill();
@@ -919,8 +1044,9 @@ impl LambdaApp {
         let engine_notices = self.report_notices(link, now);
         // While the pairing modal shows, Esc is for it alone. Else it
         // cancels a typed value, closes the overlay, cancels a rename in
-        // place, disarms a change, disarms the verb, ends the spill, ends
-        // the mix, or dismisses the notice: the first that applies.
+        // place, disarms a change, disarms the verb, ends the spill, keeps
+        // only the primary of a selection of many, ends the mix, or
+        // dismisses the notice: the first that applies.
         if host.pairing.is_none()
             && ui.input(|input| input.key_pressed(egui::Key::Escape))
             && !cancel_typing(ui.ctx())
@@ -929,6 +1055,7 @@ impl LambdaApp {
             && self.view.armed.take().is_none()
             && self.view.verb.take().is_none()
             && !self.view.end_spill()
+            && !self.view.clear_extra()
             && self.view.mix.take().is_none()
             && self.view.group_mix.take().is_none()
         {
@@ -1108,7 +1235,8 @@ impl eframe::App for LambdaApp {
     }
 }
 
-/// Keeps mix mode true to the show. Ends a mix whose strip is gone, unless
+/// Keeps mix mode and the selection true to the show. The selection loses
+/// the strips and groups that are gone. Ends a mix whose strip is gone, unless
 /// a transaction in flight adds it (an FX return that its form put in mix
 /// mode). Finishes a [`SendDraft`]: once the show holds the send, sets the
 /// level of the latest move. A draft whose send the engine did not admit
@@ -1117,6 +1245,13 @@ fn settle_mix(cx: &mut Cx<'_>, pointer_down: bool) {
     let Some(show) = cx.mirror.show() else {
         return;
     };
+    cx.view
+        .extra
+        .retain(|item| match (item.strip(), item.group()) {
+            (Some(strip), _) => show.strip(strip).is_ok(),
+            (None, Some(group)) => show.members(group).is_ok(),
+            (None, None) => false,
+        });
     if let Some(mix) = cx.view.mix
         && show.strip(mix).is_err()
         && !cx.mirror.in_flight().any(|edit| {
@@ -1137,32 +1272,37 @@ fn settle_mix(cx: &mut Cx<'_>, pointer_down: bool) {
     {
         cx.view.end_spill();
     }
-    let Some(draft) = cx.view.send_draft else {
-        return;
-    };
-    let send = show.strip(draft.from).ok().and_then(|strip| {
-        strip
-            .sends()
-            .iter()
-            .find(|send| send.bus == draft.to)
-            .copied()
-    });
-    match send {
-        Some(send) => {
-            if send.level_db.total_cmp(&draft.level_db).is_ne() {
-                let target = ParamRef::Send {
-                    from: draft.from,
-                    to: draft.to,
-                    param: SendParam::Level,
-                };
-                cx.set(target, ParamValue::Number(draft.level_db));
+    let mut sets = Vec::new();
+    let mut keep = |draft: &SendDraft| {
+        let send = show.strip(draft.from).ok().and_then(|strip| {
+            strip
+                .sends()
+                .iter()
+                .find(|send| send.bus == draft.to)
+                .copied()
+        });
+        match send {
+            Some(send) => {
+                if send.level_db.total_cmp(&draft.level_db).is_ne() {
+                    sets.push(ParamSet {
+                        target: ParamRef::Send {
+                            from: draft.from,
+                            to: draft.to,
+                            param: SendParam::Level,
+                        },
+                        value: ParamValue::Number(draft.level_db),
+                        ramp: None,
+                    });
+                }
+                false
             }
-            cx.view.send_draft = None;
+            None => pointer_down || adding_send(cx.mirror, draft.from, draft.to),
         }
-        None if !pointer_down && !adding_send(cx.mirror, draft.from, draft.to) => {
-            cx.view.send_draft = None;
-        }
-        None => {}
+    };
+    cx.view.send_draft = cx.view.send_draft.filter(&mut keep);
+    cx.view.gang_drafts.retain(keep);
+    if !sets.is_empty() {
+        cx.commands.push(Command::Request(Request::Set(sets)));
     }
 }
 
@@ -1233,7 +1373,7 @@ fn keyboard(ui: &Ui, cx: &mut Cx<'_>) {
         match key {
             Key::ArrowUp => screens::strip::nudge(cx, show, strip, step),
             Key::ArrowDown => screens::strip::nudge(cx, show, strip, -step),
-            Key::M => screens::strip::press_mute(cx, show, strip),
+            Key::M => screens::strip::press_mute(cx, show, strip.into()),
             _ => {}
         }
     }
@@ -1347,8 +1487,36 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
     ui.allocate_rect(rect, Sense::hover());
 }
 
-/// The active mix or group mix in the top bar, if any (see [`mix_state`]).
+/// The count of a selection of many, then the active mix or group mix and
+/// the spill in the top bar, if any (see [`mix_state`]).
 fn mix_states(left: &mut Ui, cx: &mut Cx<'_>) {
+    let selection = cx.view.selection();
+    if selection.len() > 1 {
+        let groups = selection
+            .iter()
+            .filter(|item| item.group().is_some())
+            .count();
+        let strips = selection.len() - groups;
+        let count = |count: usize, one: &str, many: &str| match count {
+            1 => format!("1 {one}"),
+            count => format!("{count} {many}"),
+        };
+        let label = match (strips, groups) {
+            (_, 0) => count(strips, "strip", "strips"),
+            (0, _) => count(groups, "group", "groups"),
+            _ => format!(
+                "{} · {}",
+                count(strips, "strip", "strips"),
+                count(groups, "group", "groups")
+            ),
+        };
+        left.add_space(space::S12);
+        let hint = "A fader, Mute, solo or send change on one selected strip goes to all \
+                    of them. Esc or Clear keeps only the primary strip.";
+        if mix_state(left, &label, hint, Token::Accent.color(), "Clear") {
+            cx.view.clear_extra();
+        }
+    }
     let mix = cx
         .view
         .mix

@@ -14,9 +14,10 @@
 //! The AES67 streams run only with the AES67 clock. A show with another
 //! clock keeps them, so the screen shows them while the show has any.
 //!
-//! A switch at the top shows the patch as lists or as a matrix
-//! ([`matrix`]). Where the backend names its channels, every label of an
-//! I/O channel has the name after the number: `In 3 · capture_3`.
+//! A switch at the top shows the patch as lists, as a matrix
+//! ([`matrix`]), or as the routing overview ([`super::routing`]). Where
+//! the backend names its channels, every label of an I/O channel has the
+//! name after the number: `In 3 · capture_3`.
 
 pub mod matrix;
 
@@ -56,10 +57,45 @@ const PORT_CHARS: usize = 20;
 /// The state of the Patch screen.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PatchView {
-    /// True when the matrix shows, not the lists.
-    pub shows_matrix: bool,
+    /// The view that shows.
+    pub mode: PatchMode,
     /// The state of the matrix.
     pub matrix: matrix::MatrixView,
+    /// The state of the routing overview.
+    pub routing: super::routing::RoutingView,
+}
+
+/// A view of the Patch screen, chosen at its top.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PatchMode {
+    /// The lists of inputs, outputs and streams.
+    #[default]
+    List,
+    /// The cross point grids of inputs and outputs.
+    Matrix,
+    /// The sends of every strip and the bus outputs ([`super::routing`]).
+    Routing,
+}
+
+impl PatchMode {
+    /// Every view, in the order of the switch.
+    const ALL: [Self; 3] = [Self::List, Self::Matrix, Self::Routing];
+
+    /// The switch at the top of the screen: List, Matrix and Routing.
+    fn switch(ui: &mut Ui, view: &mut PatchView) {
+        ui.horizontal(|ui| {
+            ui.add_space(space::S16);
+            let selected = Self::ALL
+                .iter()
+                .position(|mode| *mode == view.mode)
+                .unwrap_or(0);
+            if let Some(index) = tabs(ui, &["List", "Matrix", "Routing"], selected)
+                && let Some(mode) = Self::ALL.get(index)
+            {
+                view.mode = *mode;
+            }
+        });
+    }
 }
 /// The width of a stream state cell.
 const STATE: f32 = 64.0;
@@ -242,18 +278,20 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     };
     let (names, _) = port_names(show, cx.mirror.capabilities());
     let patch = if names.is_empty() { PATCH } else { NAMED_PATCH };
+    // The routing grid scrolls on its own, so it is not in the screen's
+    // scroll area.
+    if cx.view.patch.mode == PatchMode::Routing {
+        ui.add_space(space::S8);
+        PatchMode::switch(ui, &mut cx.view.patch);
+        super::routing::show(ui, cx, show);
+        return;
+    }
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
             ui.add_space(space::S8);
-            ui.horizontal(|ui| {
-                ui.add_space(space::S16);
-                let selected = usize::from(cx.view.patch.shows_matrix);
-                if let Some(index) = tabs(ui, &["List", "Matrix"], selected) {
-                    cx.view.patch.shows_matrix = index == 1;
-                }
-            });
-            if cx.view.patch.shows_matrix {
+            PatchMode::switch(ui, &mut cx.view.patch);
+            if cx.view.patch.mode == PatchMode::Matrix {
                 ui.horizontal_top(|ui| {
                     ui.add_space(space::S16);
                     ui.vertical(|ui| {
