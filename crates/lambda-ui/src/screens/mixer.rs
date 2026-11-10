@@ -16,15 +16,19 @@
 //! ([`crate::screens::strip::group_column`]). Its Mix makes it the active
 //! group mix: the strip columns then show a Member switch.
 //!
+//! A DCA spill ([`crate::app::Spill`]) shows the DCA's members in place
+//! of the shown layer, page by page ([`spill_pages`]); the layer stepper
+//! and Page Up and Page Down walk the pages ([`step_layer`]).
+//!
 //! The strip names are in the name bar ([`super::names`]), which shows the
 //! same layer and lines up with these columns through [`split`] and
 //! [`column_rect`].
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    Bus, BusPreset, CueParam, CueSource, Edit, GroupRef, LayerId, LayerItem, LayerSize, MAX_DCAS,
-    MAX_LAYERS, MAX_MUTE_GROUPS, OutputSource, ParamRef, ParamValue, Show, Solo, SoloMode, Strip,
-    StripRef,
+    Bus, BusPreset, CueParam, CueSource, DcaId, Edit, GroupRef, LayerId, LayerItem, LayerSize,
+    MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, OutputSource, ParamRef, ParamValue, Show, Solo,
+    SoloMode, Strip, StripRef,
 };
 use lambda_protocol::Request;
 
@@ -33,7 +37,8 @@ use crate::edits::{NewBus, NewChannels, new_dca, new_layer, new_mute_group};
 use crate::meters::{MeterId, Peak};
 use crate::screens::meters;
 use crate::screens::strip::{
-    FaderLook, STRIP_WIDTH, StripView, column, fader, group_column, rail_colour,
+    Bound, FaderLook, STRIP_WIDTH, StripView, column, fader, group_column, level_reading,
+    move_fader, rail_colour,
 };
 use crate::theme::widgets::{
     ChipTone, card, chip_at, chip_width, dashed_rect, galley, paint_state, paint_text, picker,
@@ -168,15 +173,107 @@ pub fn layers(show: &Show) -> Vec<ShownLayer> {
         .collect()
 }
 
-/// The index of the shown layer: the view's, or the last layer when the
-/// show has fewer.
-pub fn current_index(show: &Show, view: &View) -> usize {
-    view.layer.min(layers(show).len().saturating_sub(1))
+/// The pages of a DCA spill: the DCA's members in show order (channels,
+/// then buses), the layer size of them per page. A DCA with no member has
+/// one empty page.
+pub fn spill_pages(show: &Show, dca: DcaId) -> Vec<ShownLayer> {
+    let size = show.layers.size.columns();
+    let members = show
+        .dca(dca)
+        .map(|dca| &dca.members[..])
+        .unwrap_or_default();
+    let items: Vec<LayerItem> = show
+        .strips()
+        .map(Strip::strip_ref)
+        .filter(|strip| members.contains(strip))
+        .map(LayerItem::from)
+        .collect();
+    let pages = items.len().div_ceil(size).max(1);
+    (0..pages)
+        .map(|page| ShownLayer {
+            id: None,
+            columns: (page * size..(page + 1) * size)
+                .map(|index| items.get(index).copied())
+                .collect(),
+            add: None,
+        })
+        .collect()
 }
 
-/// The shown layer.
+/// What the mixer and the name bar show: the pages of the spill while one
+/// is on, else the layers.
+fn shown_layers(show: &Show, view: &View) -> Vec<ShownLayer> {
+    match view.spill {
+        Some(spill) => spill_pages(show, spill.dca),
+        None => layers(show),
+    }
+}
+
+/// The index of the shown layer, or of the shown page of a spill: the
+/// view's, or the last one when there are fewer.
+pub fn current_index(show: &Show, view: &View) -> usize {
+    view.layer
+        .min(shown_layers(show, view).len().saturating_sub(1))
+}
+
+/// The shown layer, or the shown page of a spill.
 pub fn current(show: &Show, view: &View) -> Option<ShownLayer> {
-    layers(show).into_iter().nth(current_index(show, view))
+    shown_layers(show, view)
+        .into_iter()
+        .nth(current_index(show, view))
+}
+
+/// The layer stepper's place: the shown index, the count, and the label
+/// (the layer's letter, or the page of a spill, `1/2`).
+pub fn layer_position(show: &Show, view: &View) -> (usize, usize, String) {
+    let count = shown_layers(show, view).len();
+    let shown = current_index(show, view);
+    let label = if view.spill.is_some() {
+        format!("{}/{count}", shown + 1)
+    } else {
+        letter(shown)
+    };
+    (shown, count, label)
+}
+
+/// Steps the shown layer, or the page of a spill, to the next one
+/// (`forward`) or the previous one; it stays at the ends. The layer
+/// stepper and Page Up and Page Down.
+pub fn step_layer(show: &Show, view: &mut View, forward: bool) {
+    let (shown, count, _) = layer_position(show, view);
+    view.layer = if forward {
+        (shown + 1).min(count.saturating_sub(1))
+    } else {
+        shown.saturating_sub(1)
+    };
+}
+
+/// Selects the next strip (`forward`) or the previous strip of the shown
+/// layer, after or before the selected one. With no selected strip on
+/// the layer, it selects the first or the last. The arrow keys.
+pub fn select_next(show: &Show, view: &mut View, forward: bool) {
+    let strips: Vec<StripRef> = current(show, view)
+        .map(|layer| {
+            layer
+                .columns
+                .iter()
+                .flatten()
+                .filter_map(|item| item.strip())
+                .collect()
+        })
+        .unwrap_or_default();
+    let at = view
+        .selected
+        .and_then(|selected| strips.iter().position(|strip| *strip == selected));
+    let next = match (at, forward) {
+        (Some(at), true) => strips.get(at + 1),
+        (Some(at), false) => at.checked_sub(1).and_then(|at| strips.get(at)),
+        (None, true) => strips.first(),
+        (None, false) => strips.last(),
+    };
+    if let Some(strip) = next {
+        view.select(*strip);
+    }
 }
 
 /// The columns of `layer`.
@@ -536,6 +633,10 @@ fn centred(ui: &mut Ui, message: &str) {
 /// An empty column: dashed. A click opens the strip picker for it;
 /// "+ Assign" shows on hover and in edit mode.
 fn empty_column(ui: &Ui, cx: &mut Cx<'_>, rect: Rect, index: usize) {
+    if cx.view.spill.is_some() {
+        dashed_rect(ui, rect, Token::HoverFill, radius::CARD);
+        return;
+    }
     let sense = if cx.online {
         Sense::click()
     } else {
@@ -616,10 +717,17 @@ fn rail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
                     "Automatic layers: the first change makes them this show's own.",
                 );
             }
-            let shown = current_index(show, cx.view);
+            // A spill is not a layer: no layer is lit, and a click on one
+            // ends the spill and shows that layer.
+            let shown = cx
+                .view
+                .spill
+                .is_none()
+                .then(|| current_index(show, cx.view));
             let count = layers(show).len();
             for index in 0..count {
-                if layer_button(ui, &letter(index), index == shown).clicked() {
+                if layer_button(ui, &letter(index), Some(index) == shown).clicked() {
+                    cx.view.spill = None;
                     cx.view.layer = index;
                 }
             }
@@ -675,6 +783,9 @@ fn rail_foot(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rail: Rect, foot: Rect) {
     .clicked()
     {
         cx.view.layer_edit = !edit;
+        if !edit {
+            cx.view.end_spill();
+        }
     }
     y += ROW + space::S6;
     paint_text(
@@ -882,9 +993,6 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         FaderLook::Plain,
         peaks,
     );
-    if let Some(db) = moved {
-        cx.set(ParamRef::CueLevel, ParamValue::Number(db));
-    }
     let footer = Pos2::new(inner.left(), inner.bottom() - LINE / 2.0);
     paint_text(
         ui,
@@ -895,15 +1003,18 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         Token::Dim,
         inner.width(),
     );
-    paint_text(
+    let typed = level_reading(
         ui,
-        Pos2::new(inner.right(), footer.y),
-        Align2::RIGHT_CENTER,
-        crate::scale::fader_label(shown),
-        Role::Mono,
-        Token::Text,
-        inner.width(),
+        cx,
+        Id::new("cue-level-reading"),
+        inner.right(),
+        footer.y,
+        inner.width() / 2.0,
+        shown,
     );
+    if let Some(db) = moved.or(typed) {
+        move_fader(cx, show, Bound::Param(ParamRef::CueLevel), db);
+    }
 }
 
 /// The monitor controls of the cue bus from `top` in `inner`: "One solo"

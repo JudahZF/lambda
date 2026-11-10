@@ -100,6 +100,10 @@ object_id!(
     /// The ID of a mute group. CDDL `mute-group-id`.
     MuteGroupId
 );
+object_id!(
+    /// The ID of a soft key. CDDL `soft-key-id`.
+    SoftKeyId
+);
 
 /// A channel or a bus. CDDL `strip-ref`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
@@ -145,6 +149,9 @@ pub enum ObjectRef {
     /// A mute group.
     #[n(8)]
     MuteGroup(#[n(0)] MuteGroupId),
+    /// A soft key.
+    #[n(9)]
+    SoftKey(#[n(0)] SoftKeyId),
 }
 
 impl ObjectRef {
@@ -159,7 +166,8 @@ impl ObjectRef {
             | Self::Stream(StreamId(id))
             | Self::Layer(LayerId(id))
             | Self::Dca(DcaId(id))
-            | Self::MuteGroup(MuteGroupId(id)) => id,
+            | Self::MuteGroup(MuteGroupId(id))
+            | Self::SoftKey(SoftKeyId(id)) => id,
         }
     }
 }

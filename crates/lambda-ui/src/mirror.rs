@@ -109,7 +109,8 @@ impl Rejection {
                 | ObjectRef::Stream(_)
                 | ObjectRef::Layer(_)
                 | ObjectRef::Dca(_)
-                | ObjectRef::MuteGroup(_) => None,
+                | ObjectRef::MuteGroup(_)
+                | ObjectRef::SoftKey(_) => None,
             })
             .collect()
     }

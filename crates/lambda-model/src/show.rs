@@ -14,6 +14,7 @@ use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StripRef};
 use crate::layer::Layers;
 use crate::patch::Patch;
 use crate::scene::{RecallScope, Scene, ScenePointers};
+use crate::softkey::SoftKey;
 use crate::strip::{Bus, Channel, Strip};
 use crate::template::ChannelTemplate;
 
@@ -202,6 +203,10 @@ pub struct Show {
     /// only defaults, so older shows load unchanged.
     #[cbor(n(19), default, skip_if = "ScenePointers::is_default")]
     pub pointers: ScenePointers,
+    /// Key 20: the soft keys, in operator order. At most
+    /// [`crate::MAX_SOFT_KEYS`]. Absent in the document while empty.
+    #[cbor(n(20), default, skip_if = "Vec::is_empty")]
+    pub soft_keys: Vec<SoftKey>,
 }
 
 impl Show {
@@ -228,6 +233,7 @@ impl Show {
             dcas: Vec::new(),
             mute_groups: Vec::new(),
             pointers: ScenePointers::default(),
+            soft_keys: Vec::new(),
         }
     }
 

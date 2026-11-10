@@ -4,8 +4,9 @@ Status: implemented 6 November 2026; mix mode (§4.1), the verbs (§3.1),
 names, the layer drag and the effect views (§5.1) 9 November 2026; the
 Meters screen, the clip latch and the cue and output meters (§5a), DCA and
 mute groups (§4.2), the cue monitor controls (§4), the preset library
-(§5.2), and Go, Undo recall, scene notes and the scene lock (§6b) 10
-November 2026. It
+(§5.2), Go, Undo recall, scene notes and the scene lock (§6b), and soft
+keys, the keyboard map, typed values (§3.2, §3.3) and the DCA spill (§4.3)
+10 November 2026. It
 replaces the Quanta Bench style (one monospace face, hairline columns,
 inverted selection). The style is
 Superposition's (`../superposition/docs/ui-design.md`), after T3 Code's
@@ -61,15 +62,16 @@ Type (12 px text on a 16 px line):
 | MonoSmall | Plex Mono 400 | 10 | fader and meter scales, slot numbers |
 
 Heights: top bar 52 px, banner 42 px (a 36 px card), name bar 64 px, the
-Go button 44 px, buttons and tabs 26 px, toggles, pickers and rows 22 px,
-chips 18 px.
+soft key bar 52 px (keys 40 px), the Go button 44 px, buttons and tabs 26
+px, toggles, pickers and rows 22 px, chips 18 px.
 
 ## 3. Frame
 
 Top bar, left to right: `λ Lambda`, the show name with its channel and bus
 counts, the screen tabs, the verbs Copy, Paste and Reset with the armed
-verb and the clipboard in words (§3.1), and while a mix or a group mix is
-active, the mix state (§4.1, §4.2).
+verb and the clipboard in words (§3.1), "Soft keys…" while the show has no
+soft key (§3.2), while a mix or a group mix is active, the mix state (§4.1,
+§4.2), and while a spill is on, the spill state (§4.3).
 At the right: the engine readouts in mono (DSP,
 misses, underruns, a waiting transaction, rate, block, latency, workers),
 then the engine pill (`PC · Online`, `Connecting`, `Offline`). Readouts
@@ -82,9 +84,10 @@ same banner as the engine's notice and replaces it: the title is the verb,
 in the info colour, or in the warn colour when the UI refused. It stays
 until Dismiss, Esc or the next notice.
 
-Esc does the first of these that applies: it closes the overlay, cancels a
-rename in place, disarms a two-step action, disarms the verb, ends the mix,
-or dismisses the notice.
+Esc does the first of these that applies: it cancels a typed value
+(§3.3), closes the overlay, cancels a rename in place, disarms a two-step
+action, disarms the verb, ends the spill, ends the mix, or dismisses the
+notice.
 
 The name bar sits at the bottom of every screen. Each strip has a 112 px
 tile in the mixer's layer: the strip colour as a top bar and a faint wash,
@@ -101,7 +104,8 @@ opens it on the strip page.
 
 Under the layer rail, the layer cell shows the shown layer's letter and
 steps to the previous (‹) or next (›) layer, so the layer changes from
-every screen. In
+every screen. During a spill it shows the page, `1/2`, and steps the
+pages. In
 edit mode the tiles and empty columns have a dashed accent outline, and a
 click on one opens the strip picker for its column. A tile also drags onto
 another column of the layer: the column under the pointer has an accent
@@ -164,6 +168,107 @@ removes nothing, and it is not on the Mix button.
 
 Each action shows one line as the notice: `Copied EQ 4 from Vox insert 2`,
 `Pasted the processing of Vox to Kick`, or why it did not.
+
+### 3.2 Soft keys
+
+The code is in `screens/softkeys.rs`. The show keeps up to 24 soft keys
+(`Show::soft_keys`, architecture §6), so every UI on the engine has the
+same ones. A key has a label, an optional colour and one action:
+
+- Toggle a switch: a mute group, a DCA's or a strip's mute, an FX bypass,
+  a send's on, the cue dim or mono, a polarity or follow pan.
+- Set a parameter to a fixed value, as the MIDI map's "Set to" (§6).
+- A scene step (Go, Next, Previous, Undo recall), or recall one scene.
+- Clear solo (one `ClearSolo` request).
+- Mix: makes a bus, a channel, a DCA or a mute group the active mix (§4.1,
+  §4.2), or ends it.
+- Spill: spills a DCA (§4.3), or ends the spill.
+- All channels to source A, or to source B (the virtual soundcheck switch
+  of the Patch screen, §6a).
+
+The soft key bar sits over the name bar on every screen, while the show
+has a key. At its left, over the layer rail, "Soft keys…" opens the
+editor; the keys follow from the first column, in order, each at most a
+column (112 px) wide, so the bar does not move the columns or the name
+bar. A key has its colour as a top bar, its name (its label, or one made
+from its action: `Band`, `Kick mute`, `Go`, `Recall 12`, `Mix Mon`,
+`Spill Drums`, `All to B`) with its keyboard key at the right (`F1`,
+`⇧F1`), and under it its state in words:
+
+- A toggle: `On` or `Off` beside a dot. While on, the key fills with the
+  warn tint (a mute, a DCA mute, a mute group) or the info tint.
+- A fixed value: `Set` while the target holds the value, else `Not set`.
+- Go: the next scene, `12 Interval`; with no next scene it says so and is
+  off. Next and Previous: `Next: 12 Interval`. Undo recall: `Can undo`, or
+  `Nothing to undo` and off.
+- A recall: the scene's name, or `Last` (success) after it was recalled.
+- Clear solo: `Solo · 2`, or `No solo` and off.
+- Mix, Spill and All to A or B: `On` while active (Mix and Spill in the
+  accent).
+
+A click on a key, or its key on the keyboard (§3.3), does its action: one
+request (a parameter set, as one MIDI trigger of the same action; a scene
+request; `ClearSolo`), or the change of UI state. A key that is off does
+nothing. With no soft key the bar hides, and "Soft keys…" sits in the top
+bar.
+
+The editor is a popover: the keys as rows (`F1  Band`), "+ Add key", and
+the form of the key picked or added. The form has the label (empty: the
+name from the action, shown as the hint), the colour (the strip palette;
+the first swatch is no colour), the kind of action (Toggle, Set to, Scene
+step, Recall scene, Clear solo, Mix, Spill, Sources), and its target,
+picked from the show: for Toggle and Set to, the object (mute groups,
+DCAs, strips, Cue), then its switches, or its fixed values as the MIDI map
+offers them (`Toggle mute, Kick`, `Set source to B, Vox`); a step; a
+scene; a strip or group; a DCA; A or B. A kind that the show has nothing
+for (no scene, no DCA) is off. "Add key" (a new key, at the end) or
+"Save" sends one `PutSoftKey`; it is off while the key would not
+validate, and the reason shows under it. A key of the show also has Move
+left, Move right and Remove, then Confirm remove. The popover stays open
+until Esc or a click outside.
+
+### 3.3 Keyboard and typed values
+
+Every key does what the pointer does on the same control, through the
+same code. No key acts while a text field has focus, or while an overlay
+or the pairing request is open; with Ctrl, Cmd or Alt held, no key acts
+(those belong to the system and the browser).
+
+| Key | Action |
+| --- | --- |
+| F1 to F12 | Press soft keys 1 to 12 |
+| Shift + F1 to F12 | Press soft keys 13 to 24 |
+| Up, Down | Move the selected column's fader by 0.5 dB |
+| Shift + Up, Down | Move it by 0.1 dB |
+| M | Mute or unmute the selected strip |
+| Left, Right | Select the previous or next strip of the shown layer (with none on the layer, the last or the first) |
+| Page Up, Page Down | Show the previous or next layer, or page of a spill |
+| Esc | The first that applies of the Esc order (§3) |
+| Enter | In a typed value: set it |
+
+Up and Down act on what the selected column's fader is bound to: the
+strip's fader, or in a mix the send that the fader shows (a first move
+adds a missing send, as a drag does). In a group mix, and for a strip out
+of the mix, they do nothing. Down past -80 dB goes to Off; Up from Off
+goes to -80 dB. The keys act on every screen, also where the column does
+not show.
+
+Space does nothing: a stray press must not change the show.
+
+In a browser (`apps/lambda-web`), the browser can keep some function keys
+for itself: F5 reloads the page, F11 is full screen and F12 opens the
+developer tools, and Shift with them can do the same. Every soft key is on
+the bar, so the pointer reaches each one.
+
+A double-click on a fader's level (a strip, send, DCA or cue column) or on
+a slider's reading opens a small text field in its place, with the
+reading as the hint. The operator types a number; the unit is optional
+(`-6`, `-6 dB`; `2k` or `2 kHz` for hertz; `1.5 s` for milliseconds),
+`L30`, `C` or `R30` for pan, and `off` or `-inf` for the bottom of a
+fader. Enter sets it, in the control's range, as the same parameter set
+as a drag; Esc or a click elsewhere closes the field with no change. A
+double-click on the fader's track still does nothing: only Ctrl-click or
+Cmd-click resets.
 
 ## 4. Mixer
 
@@ -235,8 +340,9 @@ A column is a card, 112 px in the main section. Top to bottom: the colour
 rail; the input chip (`In 3`, or `No input` in warn; a click opens the
 input picker) and the source side; the input meter; eight insert slots;
 Mute; PFL and AFL; Mix; pan; the fader with its post-fader meter and
-scales; `fader` and the level, or `Rejected`. The selected strip has the
-accent ring. A click on the card's free space selects it; a double-click
+scales; `fader` and the level, or `Rejected`. A double-click on the level
+types one (§3.3). The selected strip has the accent ring; the keyboard's
+fader, mute and selection keys act on it. A click on the card's free space selects it; a double-click
 opens it. Over the fader, a line holds the clip latch: `Clip` beside a
 fault dot at the right, over the meter, while it is set; a click on it
 clears that strip (§5a). A column narrower than 96 px (16 columns on a
@@ -319,8 +425,8 @@ show has any, without an Add column. Their numbers are `D1` on for DCAs
 and `MG1` on for mute groups.
 
 - A DCA column: the colour rail, the name, `DCA` and the member count,
-  Mute, Mix, Settings…, and the fader with `fader` and the level. It has no
-  meter.
+  Mute, Mix and Spill (§4.3) on one row, Settings…, and the fader with
+  `fader` and the level. It has no meter.
 - A mute group column: the warn rail, the name, `Mute group` and the
   member count, one large On switch, Mix and Settings….
 - Settings… opens the group's settings: Rename, the colour (a DCA), and
@@ -338,6 +444,19 @@ the strip or removes it, one `SetMember` edit each. There is no fader.
 
 The Scenes screen's scope grid has a Groups column. The groups belong to
 no strip, so only its "Every strip" row has a mark there.
+
+### 4.3 DCA spill
+
+Spill on a DCA's column, or a Spill soft key, shows the DCA's members on
+the mixer and the name bar in place of the shown layer: in show order
+(channels, then buses), the layer size of them per page. Page Up and Page
+Down, and the layer cell, step the pages. Empty columns of a spill are
+dashed and inert. The top bar says `Spill · Drums` in the DCA's colour,
+then "End spill". Esc ends it (after the verb, before the mix, §3), as do
+End spill, Spill again, a layer button of the rail (which then shows), and
+Edit. The layer that showed before comes back. A spill is UI state
+(`View::spill`), not show state; it ends when its DCA is removed. Mix
+mode works on the spilled columns as on a layer.
 
 ## 5. Strip page
 
@@ -443,7 +562,8 @@ What a graph does not drag is a labelled control under it: the whole
 kind's controls first, then each parameter group under its title (`Key
 filter`, `Voice A`, `Horn`), choices first. Under a title a name leaves
 out the group's name: `Band 2 frequency` reads `Frequency`. Controls act
-as the sliders do: drag (Shift: finely), Ctrl-click or Cmd-click resets.
+as the sliders do: drag (Shift: finely), Ctrl-click or Cmd-click resets,
+a double-click on the reading types a value (§3.3).
 A handle or a fader sends the same parameter set as its control. A drag in
 progress, of a handle or a control, shows over the show's value and the
 curve follows it; else the view follows the show, so a change from another
@@ -728,3 +848,7 @@ react and gives the reason on hover.
 - One shared token crate for Lambda and Superposition. Until then, a change
   to Superposition's tokens is copied here.
 - Undo, and Copy and Paste through the system clipboard.
+- Talkback and tap tempo soft keys (the features do not exist yet), and
+  soft keys on MIDI controllers (the MIDI map binds the same actions).
+- A keyboard map of the operator's own, more than one selected strip, and
+  a routing overview.

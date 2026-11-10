@@ -12,7 +12,7 @@ use egui::{
 
 use super::{CHIP, CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, fit, radius, shadow, space};
 use crate::meters::{Peak, fraction};
-use crate::scale::Scale;
+use crate::scale::{Format, Scale};
 
 /// Lays out one line of text, cut with an ellipsis at `max_width`.
 pub fn galley(
@@ -887,15 +887,12 @@ pub fn slider(
         Token::Dim,
         width / 2.0,
     );
-    paint_text(
-        ui,
-        label_row.right_center(),
-        Align2::RIGHT_CENTER,
-        scale.label(shown),
-        Role::Mono,
-        if enabled { Token::Text } else { Token::Dim },
-        width / 2.0,
+    let reading = Rect::from_min_max(
+        Pos2::new(label_row.center().x, label_row.top()),
+        label_row.max,
     );
+    let token = if enabled { Token::Text } else { Token::Dim };
+    let typed = typed_reading(ui, id.with("typed"), reading, enabled, &scale, shown, token);
     let track = paint_track(ui, track_rect, position, enabled);
     focus_outline(ui, &response, track_rect);
     response.widget_info(|| WidgetInfo::slider(enabled, f64::from(shown), name));
@@ -903,6 +900,7 @@ pub fn slider(
     keep_drag(ui, &response, id, target);
     target
         .map(|position| scale.value(position))
+        .or(typed)
         .filter(|target| target.total_cmp(&shown).is_ne())
 }
 
@@ -939,19 +937,20 @@ pub fn inline_slider(
     let position = drag_position(ui, &response, id, scale.position(value));
     let shown = scale.value(position);
     let track = paint_track(ui, track_rect, position, enabled);
-    let response = if width >= 80.0 {
-        paint_text(
+    let (response, typed) = if width >= 80.0 {
+        let reading = Rect::from_min_max(Pos2::new(rect.right() - READING, rect.top()), rect.max);
+        let typed = typed_reading(
             ui,
-            rect.right_center(),
-            Align2::RIGHT_CENTER,
-            scale.label(shown),
-            Role::Mono,
+            id.with("typed"),
+            reading,
+            enabled,
+            &scale,
+            shown,
             Token::Dim,
-            READING,
         );
-        response
+        (response, typed)
     } else {
-        response.on_hover_text(scale.label(shown))
+        (response.on_hover_text(scale.label(shown)), None)
     };
     focus_outline(ui, &response, track_rect);
     response.widget_info(|| WidgetInfo::slider(enabled, f64::from(shown), name));
@@ -959,7 +958,146 @@ pub fn inline_slider(
     keep_drag(ui, &response, id, target);
     target
         .map(|position| scale.value(position))
+        .or(typed)
         .filter(|target| target.total_cmp(&shown).is_ne())
+}
+
+/// The egui memory key of the open typed value: the ID of its reading,
+/// the text so far, and whether the field had its first focus. One typed
+/// value is open at a time.
+fn typing_key() -> Id {
+    Id::new("typed-value")
+}
+
+/// What a typed value did in one frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Typed {
+    /// No field: the caller paints the reading.
+    Closed,
+    /// The field is open in place of the reading.
+    Open,
+    /// The operator pressed Enter on this text. The field is closed.
+    Entered(String),
+}
+
+/// A reading in `rect` that a double-click turns into a text field in its
+/// place, with the reading as the hint. Enter gives the text; Esc
+/// ([`cancel_typing`]) or a click elsewhere closes the field with no
+/// change. A disabled reading does not open.
+pub fn typed(ui: &mut Ui, id: Id, rect: Rect, enabled: bool, hint: &str) -> Typed {
+    let open = ui
+        .data(|data| data.get_temp::<(Id, String, bool)>(typing_key()))
+        .filter(|(owner, ..)| *owner == id);
+    let Some((_, mut text, focused)) = open else {
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let response = ui.interact(rect, id.with("reading"), sense);
+        if response.double_clicked() {
+            ui.data_mut(|data| data.insert_temp(typing_key(), (id, String::new(), false)));
+        }
+        return Typed::Closed;
+    };
+    let field = egui::TextEdit::singleline(&mut text)
+        .id(id.with("field"))
+        .font(Role::Mono.font())
+        .hint_text(
+            egui::RichText::new(hint)
+                .font(Role::Mono.font())
+                .color(Token::Dim.color()),
+        )
+        .margin(egui::Margin::symmetric(4, 0))
+        .desired_width(rect.width());
+    let response = ui.put(rect, field);
+    if !focused {
+        response.request_focus();
+    } else if !response.has_focus() {
+        ui.data_mut(|data| data.remove::<(Id, String, bool)>(typing_key()));
+        let entered =
+            response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        return if entered {
+            Typed::Entered(text)
+        } else {
+            Typed::Closed
+        };
+    }
+    ui.data_mut(|data| data.insert_temp(typing_key(), (id, text, true)));
+    Typed::Open
+}
+
+/// Closes the open typed value, if any, with no change. Returns true when
+/// one was open: Esc then does nothing else.
+pub fn cancel_typing(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|data| {
+        let open = data.get_temp::<(Id, String, bool)>(typing_key()).is_some();
+        data.remove::<(Id, String, bool)>(typing_key());
+        open
+    })
+}
+
+/// The reading of `shown` on `scale` at the right of `rect`, which a
+/// double-click turns into a typed value ([`typed`]). Returns the typed
+/// value, in the scale's range, when the operator presses Enter on one
+/// that reads ([`parse_value`]).
+pub fn typed_reading(
+    ui: &mut Ui,
+    id: Id,
+    rect: Rect,
+    enabled: bool,
+    scale: &Scale,
+    shown: f32,
+    token: Token,
+) -> Option<f32> {
+    let reading = scale.label(shown);
+    match typed(ui, id, rect, enabled, &reading) {
+        Typed::Closed => {
+            paint_text(
+                ui,
+                rect.right_center(),
+                Align2::RIGHT_CENTER,
+                reading,
+                Role::Mono,
+                token,
+                rect.width(),
+            );
+            None
+        }
+        Typed::Open => None,
+        Typed::Entered(text) => parse_value(scale, &text),
+    }
+}
+
+/// The value that `text` gives on `scale`, in its range: a number with an
+/// optional unit (`-6`, `-6 dB`, `2k` or `2 kHz` for hertz, `1.5 s` for
+/// milliseconds), `L30`, `C` or `R30` for pan, and `off` or `-inf` for
+/// the bottom of a scale that goes to off. `None` when it does not read.
+pub fn parse_value(scale: &Scale, text: &str) -> Option<f32> {
+    let text = text.trim().to_lowercase();
+    if scale.min == f32::NEG_INFINITY && matches!(text.as_str(), "off" | "-inf" | "-∞") {
+        return Some(f32::NEG_INFINITY);
+    }
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '+' | '-' | '.')))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let unit = unit.trim();
+    let value = match (scale.format, unit) {
+        (Format::Pan, "c") if number.is_empty() => 0.0,
+        (Format::Pan, side) if number.is_empty() && !side.is_empty() => {
+            let (side, amount) = side.split_at(1);
+            let amount: f32 = amount.trim().parse().ok()?;
+            match side {
+                "l" => -amount,
+                "r" => amount,
+                _ => return None,
+            }
+        }
+        (Format::Hz, "k" | "khz") | (Format::Ms, "s") => number.parse::<f32>().ok()? * 1000.0,
+        _ => number.parse().ok()?,
+    };
+    value.is_finite().then(|| value.clamp(scale.min, scale.max))
 }
 
 /// The position that a horizontal track gives for this frame's input. The
@@ -1203,5 +1341,44 @@ pub fn reduction_meter(ui: &Ui, rect: Rect, db: f32) {
             0.0,
             token.color(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_value;
+    use crate::scale::{Curve, Format, Scale};
+
+    /// A typed value reads with or without its unit, in the scale's own
+    /// words (off, L and R, k, s), and stays in the range.
+    #[test]
+    #[allow(clippy::float_cmp, reason = "the parsed values are exact")]
+    fn typed_values_read_with_or_without_a_unit_and_clamp() {
+        let fader = Scale::FADER;
+        for (text, db) in [("-6", -6.0), ("-6 dB", -6.0), ("+3db", 3.0), ("20", 10.0)] {
+            assert_eq!(parse_value(&fader, text), Some(db), "{text}");
+        }
+        for text in ["off", "Off", "-inf"] {
+            assert_eq!(parse_value(&fader, text), Some(f32::NEG_INFINITY), "{text}");
+        }
+        assert_eq!(parse_value(&Scale::TRIM, "off"), None, "trim has no off");
+        for (text, pan) in [("L30", -30.0), ("r 20", 20.0), ("C", 0.0), ("-15", -15.0)] {
+            assert_eq!(parse_value(&Scale::PAN, text), Some(pan), "{text}");
+        }
+        let hz = Scale {
+            min: 20.0,
+            max: 20_000.0,
+            curve: Curve::Log,
+            format: Format::Hz,
+        };
+        assert_eq!(parse_value(&hz, "2k"), Some(2000.0));
+        assert_eq!(parse_value(&hz, "2.5 kHz"), Some(2500.0));
+        assert_eq!(
+            parse_value(&Scale::ALIGN, "0.5 s"),
+            parse_value(&Scale::ALIGN, "500")
+        );
+        for text in ["", "loud", "x1"] {
+            assert_eq!(parse_value(&fader, text), None, "{text:?}");
+        }
     }
 }

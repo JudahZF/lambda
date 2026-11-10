@@ -412,6 +412,16 @@ are atomics in the plan; the control thread reads them about every 33 ms
   No engine runs them; every engine keeps them with the show, so every UI
   on that engine sees the same layers. A removed strip or group leaves its
   columns empty. Layer edits need no new DSP plan.
+- Soft keys (`Show::soft_keys`, key 20, at most 24, absent while empty)
+  are the operator's own keys for a show: a stable ID (`SoftKeyId`), a
+  label, an optional colour and one `SoftKeyAction`: a MIDI map action as
+  one trigger (toggle, set to, recall, scene step; not `SetParam`), clear
+  solo, all channels to source A or B, or the surface actions Mix and Spill.
+  As for layers, no engine runs them; every engine keeps them with the
+  show, and a UI turns a press into a request or a change of its own state.
+  `PutSoftKey`, `RemoveSoftKey` and `MoveSoftKey` need no new DSP plan. A
+  removed object removes the keys that name it, as it removes MIDI
+  bindings.
 - DCA groups (key 17, at most 24) and mute groups (key 18, at most 16)
   have stable IDs (`DcaId`, `MuteGroupId`; `GroupRef` names either). A
   group's members are strips, each at most once; a strip may be in several

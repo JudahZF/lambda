@@ -13,14 +13,15 @@ use crate::error::ModelError;
 use crate::fx::{FxInstance, PluginFx};
 use crate::groups::{Dca, MuteGroup, SoloMode};
 use crate::id::{
-    BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, SceneId, StreamId,
-    StripRef, TemplateId,
+    BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, SceneId, SoftKeyId,
+    StreamId, StripRef, TemplateId,
 };
 use crate::layer::{Layer, LayerItem, LayerSize};
 use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
 use crate::scene::{RecallScope, Scene, ScenePointers, StripSet};
 use crate::show::{ClockSource, CueSource, Show};
+use crate::softkey::{SoftKey, SoftKeyAction};
 use crate::strip::{
     Bus, BusProfile, BusSend, Channel, Colour, PreFaderPoint, SourceSide, Strip, channel_count,
 };
@@ -377,6 +378,30 @@ pub enum Edit {
     /// Sets the solo mode of the cue bus.
     #[n(55)]
     SetSoloMode(#[n(0)] SoloMode),
+    /// Puts a soft key at position `at` of the soft key order: a new key,
+    /// or the key with the same ID, which leaves its old place.
+    #[n(58)]
+    PutSoftKey {
+        /// The key.
+        #[n(0)]
+        key: SoftKey,
+        /// The position, 0 to the count of the other keys.
+        #[n(1)]
+        at: u32,
+    },
+    /// Removes a soft key.
+    #[n(59)]
+    RemoveSoftKey(#[n(0)] SoftKeyId),
+    /// Moves a soft key to position `to` of the soft key order.
+    #[n(60)]
+    MoveSoftKey {
+        /// The key.
+        #[n(0)]
+        key: SoftKeyId,
+        /// The new position, below the soft key count.
+        #[n(1)]
+        to: u32,
+    },
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -794,7 +819,27 @@ impl Show {
                 self.cue.solo_mode = *mode;
                 Ok(())
             }
+            Edit::PutSoftKey { key, at } => {
+                self.soft_keys.retain(|old| old.id != key.id);
+                insert_at(&mut self.soft_keys, *at, key.clone())
+            }
+            Edit::RemoveSoftKey(id) => {
+                let index = self.soft_key_index(*id)?;
+                self.soft_keys.remove(index);
+                Ok(())
+            }
+            Edit::MoveSoftKey { key, to } => {
+                let from = self.soft_key_index(*key)?;
+                move_to(&mut self.soft_keys, from, *to)
+            }
         }
+    }
+
+    fn soft_key_index(&self, id: SoftKeyId) -> Result<usize, ModelError> {
+        self.soft_keys
+            .iter()
+            .position(|key| key.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::SoftKey(id)))
     }
 
     fn dca_index(&self, id: DcaId) -> Result<usize, ModelError> {
@@ -968,8 +1013,9 @@ impl Show {
     }
 
     /// Removes every reference to `gone` from scenes, safes, the scene
-    /// pointers, the MIDI map, the group members and the layers. A layer
-    /// keeps the column of a removed strip or group, empty.
+    /// pointers, the MIDI map, the group members, the layers and the soft
+    /// keys. A layer keeps the column of a removed strip or group, empty;
+    /// a soft key that names a removed object goes.
     fn purge_all(&mut self, gone: &[Gone]) {
         let hit = |target: &ParamRef| gone.iter().any(|g| g.hits(target));
         let strip_gone = |strip: &StripRef| {
@@ -1021,6 +1067,12 @@ impl Show {
                 *column = None;
             }
         }
+        self.soft_keys.retain(|key| match key.action {
+            SoftKeyAction::Control(action) => !gone.iter().any(|g| g.hits_action(&action)),
+            SoftKeyAction::Mix(item) => !item_gone(&item),
+            SoftKeyAction::Spill(dca) => !group_gone(GroupRef::Dca(dca)),
+            SoftKeyAction::ClearSolo | SoftKeyAction::AllSources(_) => true,
+        });
     }
 
     /// Removes every output patch that feeds one of the `len` output

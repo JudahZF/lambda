@@ -3,8 +3,8 @@
 use egui::{Align2, Pos2, Sense, Ui};
 use lambda_model::{
     BusId, BusParam, ChannelParam, CueParam, Edit, FxId, FxKind, InsertSlot, IoChannel, MAX_DCAS,
-    MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MUTE_GROUPS, ModelError, ObjectRef, ParamRef, SceneId,
-    SendParam, Show, SourceSide, StreamId, StripRef, TemplateId,
+    MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS, ModelError, ObjectRef, ParamRef,
+    SceneId, SendParam, Show, SourceSide, StreamId, StripRef, TemplateId,
 };
 use lambda_protocol::{
     ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, ProtectSide,
@@ -94,6 +94,12 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
             || format!("mute group {}", short_id(id.0)),
             |group| group.name.clone(),
         ),
+        ObjectRef::SoftKey(id) => show
+            .and_then(|show| show.soft_keys.iter().position(|key| key.id == id))
+            .map_or_else(
+                || format!("soft key {}", short_id(id.0)),
+                |index| format!("soft key {}", index + 1),
+            ),
     }
 }
 
@@ -118,7 +124,7 @@ fn fx_place(show: Option<&Show>, edits: &[Edit], id: FxId) -> Option<(FxKind, In
 
 /// The operator name of a parameter: `Vox fader`, `Threshold of
 /// Compressor on Vox insert 1`.
-fn param_name(show: Option<&Show>, target: ParamRef) -> String {
+pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
     let name = |object: ObjectRef| object_name(show, &[], object);
     match target {
         ParamRef::Channel(id, param) => {
@@ -387,12 +393,19 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             name(ObjectRef::from(*group)),
             name((*strip).into())
         ),
+        ModelError::TooManySoftKeys(count) => {
+            format!("the show has {count} soft keys, at most {MAX_SOFT_KEYS}")
+        }
+        ModelError::SoftKeyAction(id) => format!(
+            "the action of {} does not fit its target",
+            name(ObjectRef::SoftKey(*id))
+        ),
     };
     capitalized(text)
 }
 
 /// `text` with its first letter in upper case, as a sentence starts.
-fn capitalized(text: String) -> String {
+pub fn capitalized(text: String) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),

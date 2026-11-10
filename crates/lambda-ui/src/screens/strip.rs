@@ -20,26 +20,31 @@
 //! A strip that a group mutes says so over its fader: `Muted` and the
 //! group's name beside a warn dot. Its own Mute stays as it is.
 //!
-//! A DCA or mute group has a column of its own kind ([`group_column`]).
+//! A DCA or mute group has a column of its own kind ([`group_column`]);
+//! a DCA's has Spill beside Mix.
+//!
+//! A fader drag, a typed level ([`level_reading`]) and the Up and Down
+//! keys ([`nudge`]) all set what the fader is bound to ([`Bound`]) through
+//! [`move_fader`].
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     Bus, BusId, BusParam, BusSend, Channel, ChannelParam, Colour, DcaId, Edit, FxId, FxInstance,
     FxKind, GroupRef, InsertSlot, ParamRef, ParamValue, SendParam, Show, Solo, SourceSide,
-    StripRef, Tap, Width, channel_count,
+    StripRef, Tap, Width, channel_count, range,
 };
 
-use crate::app::{Armed, Cx, Overlay, Screen, SendDraft, Target, act};
-use crate::edits::can_send;
+use crate::app::{Armed, Cx, Overlay, Screen, SendDraft, Target, View, act};
+use crate::edits::{MIDI_FLOOR_DB, can_send};
 use crate::meters::{MeterId, Peak, fraction};
 use crate::mirror::Mirror;
 use crate::scale::{Scale, fader_label};
 use crate::screens::patch::io_label;
 use crate::screens::{fx, meters};
 use crate::theme::widgets::{
-    ChipTone, card, chip_at, chip_width, dashed_rect, dot, drag_position, focus_outline, galley,
-    hatched_rect, horizontal_meter, inline_slider, keep_drag, paint_state, paint_text, toggle_at,
-    two_step, vertical_meter,
+    ChipTone, Typed, card, chip_at, chip_width, dashed_rect, dot, drag_position, focus_outline,
+    galley, hatched_rect, horizontal_meter, inline_slider, keep_drag, paint_state, paint_text,
+    parse_value, toggle_at, two_step, typed, vertical_meter,
 };
 use crate::theme::{CHIP, HAIRLINE, LINE, ROW, Role, Token, radius, space};
 
@@ -401,7 +406,7 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
     chips(&mut body, cx, show, &view);
     input_meter(&mut body, cx, &input);
     slots(&mut body, cx, show, &view);
-    toggles(&mut body, cx, &view);
+    toggles(&mut body, cx, show, &view);
     mix_toggle(&mut body, cx, show, &view);
     let lower = Lower {
         inner,
@@ -517,7 +522,7 @@ pub fn group_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, 
     if let GroupRef::Dca(dca) = group {
         let top = body.cursor().top() + space::S4;
         dca_fader(
-            &body,
+            &mut body,
             cx,
             show,
             dca,
@@ -559,12 +564,39 @@ fn group_switches(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, id
     }
     let mixing = cx.view.group_mix == Some(group);
     let rect = row(ui, 1.0);
-    let mix = toggle_at(ui, rect, id.with("mix"), "Mix", true, mixing, Token::Accent);
+    // A DCA has Spill beside Mix: its members on the columns.
+    let (mix_rect, spill) = match group {
+        GroupRef::Dca(dca) => {
+            let half = Vec2::new((rect.width() - space::S4) / 2.0, ROW);
+            let spill = Rect::from_min_size(rect.min + Vec2::new(half.x + space::S4, 0.0), half);
+            (Rect::from_min_size(rect.min, half), Some((dca, spill)))
+        }
+        GroupRef::Mute(_) => (rect, None),
+    };
+    let mix = toggle_at(
+        ui,
+        mix_rect,
+        id.with("mix"),
+        "Mix",
+        true,
+        mixing,
+        Token::Accent,
+    );
     if mix
         .on_hover_text("Show and set the members on the strip columns")
         .clicked()
     {
         cx.view.toggle_group_mix(group);
+    }
+    if let Some((dca, rect)) = spill {
+        let on = cx.view.spill.is_some_and(|spill| spill.dca == dca);
+        let response = toggle_at(ui, rect, id.with("spill"), "Spill", true, on, Token::Accent);
+        if response
+            .on_hover_text("Show the members on the mixer in place of the layer")
+            .clicked()
+        {
+            cx.view.toggle_spill(dca);
+        }
     }
     let rect = row(ui, 1.0);
     let settings = toggle_at(
@@ -583,7 +615,7 @@ fn group_switches(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, id
 
 /// A DCA's fader in `inner` (from its top to the column's foot), and the
 /// footer: `fader` and the level.
-fn dca_fader(ui: &Ui, cx: &mut Cx<'_>, show: &Show, dca: DcaId, id: Id, inner: Rect) {
+fn dca_fader(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, dca: DcaId, id: Id, inner: Rect) {
     let fader_db = show.dca(dca).map_or(0.0, |dca| dca.fader_db);
     let area = Rect::from_min_max(
         inner.min,
@@ -598,9 +630,6 @@ fn dca_fader(ui: &Ui, cx: &mut Cx<'_>, show: &Show, dca: DcaId, id: Id, inner: R
         FaderLook::Plain,
         &[],
     );
-    if let Some(db) = moved {
-        cx.set(ParamRef::DcaFader(dca), ParamValue::Number(db));
-    }
     let at = Pos2::new(inner.left(), inner.bottom() - LINE / 2.0);
     let half = inner.width() / 2.0;
     paint_text(
@@ -612,16 +641,10 @@ fn dca_fader(ui: &Ui, cx: &mut Cx<'_>, show: &Show, dca: DcaId, id: Id, inner: R
         Token::Dim,
         half,
     );
-    let level = Pos2::new(inner.right(), at.y);
-    paint_text(
-        ui,
-        level,
-        Align2::RIGHT_CENTER,
-        fader_label(shown),
-        Role::Mono,
-        Token::Text,
-        half,
-    );
+    let typed = level_reading(ui, cx, id.with("level"), inner.right(), at.y, half, shown);
+    if let Some(db) = moved.or(typed) {
+        move_fader(cx, show, Bound::Param(ParamRef::DcaFader(dca)), db);
+    }
 }
 
 /// The parts of a column that its lower controls need: the inner rectangle,
@@ -694,23 +717,114 @@ fn own_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>,
         FaderLook::Plain,
         lower.post,
     );
-    if let Some(db) = moved {
-        cx.set(base_param(view.strip, Base::Fader), ParamValue::Number(db));
+    let typed = footer(ui, cx, show, view.strip, lower, "fader", shown);
+    if let Some(db) = moved.or(typed) {
+        let bound = Bound::Param(base_param(view.strip, Base::Fader));
+        move_fader(cx, show, bound, db);
     }
-    footer(ui, cx, show, view.strip, lower, "fader", shown);
+}
+
+/// What a column's fader sets: a parameter (a strip's fader, a DCA's
+/// fader, the cue level), or a send in a mix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    /// A level parameter.
+    Param(ParamRef),
+    /// The send from `from` to `to`, which a move adds if it is missing.
+    Send {
+        /// The sending strip.
+        from: StripRef,
+        /// The bus.
+        to: BusId,
+    },
+}
+
+/// What the fader of `strip`'s column sets now, and its level: the
+/// strip's own fader, or in a mix the send that the fader shows. `None`
+/// when the column has no fader (a group mix, or a strip out of the mix).
+pub fn bound_fader(show: &Show, view: &View, strip: StripRef) -> Option<(Bound, f32)> {
+    if view.group_mix.is_some() {
+        return None;
+    }
+    match MixRole::of(show, view.mix, strip) {
+        MixRole::Own => {
+            let target = base_param(strip, Base::Fader);
+            match show.param(&target).ok()?.0 {
+                ParamValue::Number(db) => Some((Bound::Param(target), db)),
+                _ => None,
+            }
+        }
+        MixRole::Send { from, to } => {
+            let draft = view
+                .send_draft
+                .filter(|draft| draft.from == from && draft.to == to);
+            let level = find_send(show, from, to).map_or_else(
+                || draft.map_or(f32::NEG_INFINITY, |draft| draft.level_db),
+                |send| send.level_db,
+            );
+            Some((Bound::Send { from, to }, level))
+        }
+        MixRole::Out => None,
+    }
+}
+
+/// Sets what a fader is bound to to `db`: the one path of a fader drag, a
+/// typed level and a key nudge. A send that is missing is added
+/// (`move_send`).
+pub fn move_fader(cx: &mut Cx<'_>, show: &Show, bound: Bound, db: f32) {
+    match bound {
+        Bound::Param(target) => cx.set(target, ParamValue::Number(db)),
+        Bound::Send { from, to } => {
+            if let Ok(bus) = show.bus(to) {
+                move_send(cx, bus, from, find_send(show, from, to).is_some(), db);
+            }
+        }
+    }
+}
+
+/// Moves the fader of `strip`'s column by `step` dB, as the Up and Down
+/// keys do. Down past [`MIDI_FLOOR_DB`] goes to off; Up from off goes to
+/// it. The top of the range stops it.
+pub fn nudge(cx: &mut Cx<'_>, show: &Show, strip: StripRef, step: f32) {
+    let Some((bound, level)) = bound_fader(show, cx.view, strip).filter(|_| cx.online) else {
+        return;
+    };
+    let db = if level == f32::NEG_INFINITY {
+        if step <= 0.0 {
+            return;
+        }
+        MIDI_FLOOR_DB
+    } else if level + step < MIDI_FLOOR_DB {
+        f32::NEG_INFINITY
+    } else {
+        (level + step).min(*range::FADER_DB.end())
+    };
+    if db.total_cmp(&level).is_ne() {
+        move_fader(cx, show, bound, db);
+    }
+}
+
+/// Toggles the mute of `strip`: the Mute switch of its column and the M
+/// key.
+pub fn press_mute(cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
+    let target = base_param(strip, Base::Mute);
+    if let (true, Ok((ParamValue::Switch(muted), _))) = (cx.online, show.param(&target)) {
+        cx.set(target, ParamValue::Switch(!muted));
+    }
 }
 
 /// The footer: `label` (or `Rejected` when the latest rejection names the
-/// strip) at the left, the level at the right.
+/// strip) at the left, the level at the right. A double-click on the level
+/// types one; returns it on Enter.
 fn footer(
-    ui: &Ui,
+    ui: &mut Ui,
     cx: &Cx<'_>,
     show: &Show,
     strip: StripRef,
     lower: &Lower,
     label: &str,
     level: f32,
-) {
+) -> Option<f32> {
     let inner = lower.inner;
     let at = Pos2::new(inner.left(), inner.bottom() - LINE / 2.0);
     if rejected(cx, show, strip) {
@@ -737,19 +851,54 @@ fn footer(
             inner.width() / 2.0,
         );
     }
-    paint_text(
+    let width = if lower.narrow {
+        inner.width() - space::S12
+    } else {
+        inner.width() / 2.0
+    };
+    level_reading(
         ui,
-        Pos2::new(inner.right(), at.y),
-        Align2::RIGHT_CENTER,
-        fader_label(level),
-        Role::Mono,
-        Token::Text,
-        if lower.narrow {
-            inner.width() - space::S12
-        } else {
-            inner.width() / 2.0
-        },
+        cx,
+        lower.id.with("level"),
+        inner.right(),
+        at.y,
+        width,
+        level,
+    )
+}
+
+/// A fader's level in mono, right-aligned at `right` on the line at `y`,
+/// at most `width` wide, as `fader_label` reads it. A double-click types a
+/// level (`-6`, `-6 dB`, `off`); returns it on Enter, in the fader's range.
+pub fn level_reading(
+    ui: &mut Ui,
+    cx: &Cx<'_>,
+    id: Id,
+    right: f32,
+    y: f32,
+    width: f32,
+    level: f32,
+) -> Option<f32> {
+    let rect = Rect::from_min_max(
+        Pos2::new(right - width.max(0.0), y - LINE / 2.0),
+        Pos2::new(right, y + LINE / 2.0),
     );
+    match typed(ui, id, rect, cx.online, &fader_label(level)) {
+        Typed::Closed => {
+            paint_text(
+                ui,
+                rect.right_center(),
+                Align2::RIGHT_CENTER,
+                fader_label(level),
+                Role::Mono,
+                Token::Text,
+                rect.width(),
+            );
+            None
+        }
+        Typed::Open => None,
+        Typed::Entered(text) => parse_value(&Scale::FADER, &text),
+    }
 }
 
 /// Mix: makes this strip the active mix, or ends it. With Copy or Paste
@@ -910,14 +1059,18 @@ fn send_controls(
     {
         cx.set(target(SendParam::Pan), ParamValue::Number(value));
     }
-    let shown = send_fader(ui, cx, lower, bus, from, send, colour);
+    let (shown, moved) = send_fader(ui, cx, lower, bus, from, send, colour);
     let label = if send.is_some() { "send" } else { "no send" };
-    footer(ui, cx, show, view.strip, lower, label, shown);
+    let typed = footer(ui, cx, show, view.strip, lower, label, shown);
+    if let Some(db) = moved.or(typed) {
+        move_fader(cx, show, Bound::Send { from, to }, db);
+    }
 }
 
 /// The fader of the send from `from` to `bus`: its level, the level of a
 /// [`SendDraft`] while the send is on its way, or an outline at the bottom.
-/// Returns the level to show.
+/// Returns the level to show, and the new level while the operator moves
+/// it.
 fn send_fader(
     ui: &Ui,
     cx: &mut Cx<'_>,
@@ -926,7 +1079,7 @@ fn send_fader(
     from: StripRef,
     send: Option<BusSend>,
     colour: Color32,
-) -> f32 {
+) -> (f32, Option<f32>) {
     let to = bus.id;
     let draft = cx
         .view
@@ -938,7 +1091,7 @@ fn send_fader(
         (None, None) => (f32::NEG_INFINITY, FaderLook::NoSend(colour)),
     };
     let area = lower.fader_area(ui, cx);
-    let (shown, moved) = fader(
+    fader(
         ui,
         cx,
         lower.id.with("fader"),
@@ -946,11 +1099,7 @@ fn send_fader(
         value,
         look,
         lower.post,
-    );
-    if let Some(db) = moved {
-        move_send(cx, bus, from, send.is_some(), db);
-    }
-    shown
+    )
 }
 
 /// A move of a send fader to `db`. An existing send takes the level. For a
@@ -1278,7 +1427,7 @@ pub fn placeholder_text(kind: FxKind) -> String {
 
 /// Mute on one row; PFL and AFL on the next, or on a row each in a
 /// narrow column (see [`pair`]).
-fn toggles(ui: &mut Ui, cx: &mut Cx<'_>, view: &StripView<'_>) {
+fn toggles(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
     let width = ui.available_width();
     let id = ui.id().with(("strip-toggles", view.strip));
     let (mute, _) = ui.allocate_exact_size(Vec2::new(width, ROW), Sense::hover());
@@ -1293,10 +1442,7 @@ fn toggles(ui: &mut Ui, cx: &mut Cx<'_>, view: &StripView<'_>) {
     )
     .clicked()
     {
-        cx.set(
-            base_param(view.strip, Base::Mute),
-            ParamValue::Switch(!view.mute),
-        );
+        press_mute(cx, show, view.strip);
     }
     let solos = [("PFL", Solo::Pfl), ("AFL", Solo::Afl)];
     for (rect, (label, solo)) in pair(ui).into_iter().zip(solos) {
