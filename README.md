@@ -161,7 +161,21 @@ device by the device UID, which `lambda-engine devices` prints in brackets
 the device for the show's rate and for the block size of the settings (64
 frames by default; Setup or `HostChange::Block` changes it, 1 to 1024
 frames). Other apps that use the same device can be affected while Lambda
-runs (not measured). A new data directory starts with a Front of house show on the
+runs (not measured).
+
+A show can also use more Core Audio devices at the same time, for example
+an interface, the built-in microphone and a loopback device. The show's
+device is the clock. Turn the others on in Setup, "Audio and I/O", "More
+devices" (a host setting, `HostChange::Devices`). Core Audio joins them to
+the clock device and keeps them in time with it. Their channels come after
+the clock device's channels, in the order in which you turned them on, and
+the Patch screen names each channel `"<device name> <n>"`. Each device keeps
+the channel counts that it had when you turned it on, so a patch stays on
+the same channel: a device that is not connected is silent. To take new
+counts, turn the device off and on again. At most 128 channels in each
+direction.
+
+A new data directory starts with a Front of house show on the
 default output device; to start with another show, write it to
 `<data directory>/shows/running.show` first. The `starter_show` example
 writes a starter show:

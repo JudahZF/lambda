@@ -879,7 +879,14 @@ the selected one it has Load and Delete (each needs a second click),
 Rename, and Refresh.
 
 "Audio and I/O" lists the devices as clock sources, with Tunnel and (where
-the engine runs it) AES67; a pick asks before it switches. Refresh lists
+the engine runs it) AES67; a pick asks before it switches. On a Core Audio
+clock, "More devices" follows: a switch for each other Core Audio device
+and each stored device that is gone, with its channel counts. A stored
+device that is gone says "Not connected" and that its channels are silent.
+A device that is turned on goes to the end of the list: its channels come
+after the others on the Patch screen. Apply sends the list; it starts a
+new session, so it needs a second click. The host's reason why connected
+devices are silent shows under the list. Refresh lists
 the devices and the MIDI inputs again. Then the show rate ("Use 96 kHz"
 needs a second click), the block size, and the channel counts with the
 names of the open device. The block size is a control only for a local
@@ -894,7 +901,7 @@ Tunnel paths A and B and the AES67 interface (`IPv4[/PREFIX]`, checked
 before Apply) and the PTP master switch with priority1. Plug-ins has "Scan
 again" and a Scanning state. The session has "Restart the engine". A
 change that starts a new session (workers, budget, a new rate, the block
-size or an interface of the running clock, a restart) needs a second
+size, the extra devices or an interface of the running clock, a restart) needs a second
 click and says that audio stops for a moment; Esc cancels. Under each
 group, the host's answer: "Saved.", or "Not saved" with the reason.
 

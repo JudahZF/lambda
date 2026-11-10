@@ -789,7 +789,7 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
   atomically and applies them; `HostRefused` gives the reason of a bad
   value, and nothing is saved. The answer has one `HostEffect` per change
   (`HostChange::effect`): MIDI inputs and outputs open again at once; the block size,
-  the Tunnel interfaces and the AES67 settings start a new session when the
+  the extra devices, the Tunnel interfaces and the AES67 settings start a new session when the
   running clock uses them, and the worker count and the budget always do;
   the engine name shows in DNS-SD and Tunnel from the next start of the
   program. A new session takes the path of `Host::restart`, after the
@@ -822,12 +822,42 @@ channels), loads or measures the cost model, starts the engine, starts the
 lead thread and then gives the engine's `IoSide` to the clock.
 
 - A device clock asks for the show's rate and the block size of the
-  settings (64 frames by default), with all device channels up to 64 in
+  settings (64 frames by default), with all device channels up to 128 in
   each direction, connected to the physical ports. JACK owns its rate and
   buffer size; if the device runs at another supported rate, the clock
   opens at that rate.
+- On Core Audio, the clock device can run with **extra devices**, a host
+  setting (section 8.6): for example an interface, the built-in microphone
+  and a loopback device. The show's `ClockSource::Local` device stays the
+  clock. The host makes a private aggregate device of the clock device and
+  the connected extras (`quanta_audio_io::Aggregate`); Core Audio corrects
+  the drift of the extras against the clock device. The stream runs on the
+  aggregate, and the clock owns the aggregate; the stream drops first.
+  With no extra device connected, the host opens the clock device alone,
+  as without extras. If Core Audio does not make the aggregate, or leaves a
+  device out, the clock device runs alone, the extras are silent and the
+  host report says why (`HostReport::devices`). JACK has one device: it
+  ignores extras, and the host refuses them on a JACK clock.
+- **The channel layout does not move.** The engine's I/O channels are the
+  clock device's channels, then the channels of each extra device in the
+  order of the list, with the counts that the settings stored when the
+  operator added it; at most 128 in each direction. A patch is an index
+  into this layout (`IoChannel`), so a shift would send audio to the wrong
+  outputs. A missing extra device keeps its channels: its inputs are
+  silence and its outputs go nowhere. A device with fewer channels than
+  stored is silent on the rest; a device with more does not use the
+  surplus. One pure function (`audio::channel_map`) maps each engine
+  channel to a stream channel, before the stream starts; the callback
+  reads the map and does not allocate. An extra that is the clock device
+  is ignored while it is the clock. When a device comes back, Refresh
+  shows it and a new session (Restart) uses it; the host does not reopen
+  by itself.
 - The capabilities name the channels of the open device: for JACK, the
-  engine's own ports (`ClockInfo::ports`). Other backends have no names.
+  engine's own ports; on Core Audio with extra devices, `"<device name>
+  <n>"` for each channel, n from 1 for each device (`ClockInfo::ports`).
+  Else there are no names. The backend of the open device has the channel
+  counts of the layout (`ClockInfo::io`), so the Patch screen offers every
+  channel.
 - A clock at another rate than the show is refused with
   `ClockError::RateMismatch`. The host never changes a device or Tunnel
   rate. An empty show (no channel and no bus) takes the clock's rate instead.
@@ -838,7 +868,7 @@ lead thread and then gives the engine's `IoSide` to the clock.
 - The AES67 clock has no rate of its own: it runs at the show's rate, with
   1 ms blocks (48 or 96 frames) and 128 inputs and outputs.
 - If the clock does not open, the session runs **clockless** at the show's
-  rate, with the last live block size and I/O channels (or 64 frames and 64
+  rate, with the last live block size and I/O channels (or 64 frames and 128
   channels each way); an AES67 show uses the AES67 format. Clients can
   still edit the show. Admission checks structural caps only. `HostStatus::clock` is `Waiting` with the reason,
   and the host tries the clock again at every check. The parked lead still
@@ -896,7 +926,9 @@ inputs and the outputs), and, while the show clock is
 AES67, the AES67 state: PTP state, grandmaster, the streams that SAP
 announces, and the state of each show stream; the plug-in racks with their
 state and counters (`HostReport::racks`, read at each check, section 8.9);
-and, on a main or a backup, the redundancy state (section 8.8). Values that change all the
+on a main or a backup, the redundancy state (section 8.8); and why
+connected extra devices are silent (`HostReport::devices`, section 8.3).
+Values that change all the
 time go in telemetry, not in the report: the Tunnel counters, the PTP
 offset and the AES67 receive counters. `retry_ms` is the time
 left until the retry deadline when the host sends the report. A report
@@ -1139,9 +1171,11 @@ The settings hold the stable engine ID (made at first start), the engine
 name, the control port (default 5190), the MIDI input and output names and the Tunnel
 interfaces, the optional worker pool size and admission budget, the AES67
 interface, the AES67 master priority1 (default 250; none: follow only), the
-redundancy role (section 8.8) and the block size to ask a local device for
-(default 64). Version 1 to 7 settings migrate without a change of engine
-ID. Versions 1 to 7 get no MIDI outputs. Versions 1 to 6 get the default block size. Versions 1 to 4 get the
+redundancy role (section 8.8), the block size to ask a local device for
+(default 64) and the extra Core Audio devices (UID, name, and input and
+output counts when the operator added it, in channel order; section 8.3).
+Version 1 to 8 settings migrate without a change of engine ID. Versions 1
+to 8 get no extra devices. Versions 1 to 7 get no MIDI outputs. Versions 1 to 6 get the default block size. Versions 1 to 4 get the
 standalone role. A version 5
 main keeps its side with no peer address: it cannot follow until `serve
 --peer` gives one. A version 5 backup's main address becomes its peer
@@ -1652,8 +1686,8 @@ interfaces are set, it attaches the Network screen once
   table for the show's clock format.
 - `devices` lists audio devices; `midi` lists MIDI input and output names.
 - The engine name, the MIDI inputs and outputs, the Tunnel and AES67 interfaces, AES67
-  master mode, the worker count, the budget and the block size of a local
-  device can also change from a paired client (`HostRequest::Change`,
+  master mode, the worker count, the budget, the block size of a local
+  device and the extra Core Audio devices can also change from a paired client (`HostRequest::Change`,
   section 8.2), so a headless engine needs SSH only for the control port,
   the data directory, the redundancy role and the plug-in cores. Those
   stay command-line options: a wrong value can cut the operator off, or
@@ -1786,6 +1820,14 @@ a unit file and a README; it needs the glibc version that the README names.
   WebSocket message of at most 1 MiB, so a show with large states needs a
   chunked snapshot later. On Linux the host runs racks through the plug-in
   supervisor (section 8.9) and gives them to each session.
+- Extra devices are a host setting; the layout uses stored counts
+  (10 November 2026). A show on a local device keeps one clock device
+  (`ClockSource::Local`), and the show format does not change: the extra
+  Core Audio devices belong to the machine, next to the block size. The
+  stored counts keep each patch on the same channel when a device is
+  missing or reports other counts (section 8.3). An entry keeps its counts
+  until the operator removes it and adds it again. Multi-device JACK is
+  not planned: one JACK server is one device.
 - Every channel and every bus has 8 insert positions (10 November 2026).
   This replaces the product plan's choice of four or eight positions per
   channel and the four positions of a bus. Older shows load (section 6).
