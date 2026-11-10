@@ -6,7 +6,8 @@ Meters screen, the clip latch and the cue and output meters (§5a), DCA and
 mute groups (§4.2), the cue monitor controls (§4), the preset library
 (§5.2), Go, Undo recall, scene notes and the scene lock (§6b), and soft
 keys, the keyboard map, typed values (§3.2, §3.3) and the DCA spill (§4.3)
-10 November 2026. It
+10 November 2026; the selection of many strips (§3.4) and the routing
+overview (§6a) 10 November 2026. It
 replaces the Quanta Bench style (one monospace face, hairline columns,
 inverted selection). The style is
 Superposition's (`../superposition/docs/ui-design.md`), after T3 Code's
@@ -70,8 +71,9 @@ px, toggles, pickers and rows 22 px, chips 18 px.
 Top bar, left to right: `λ Lambda`, the show name with its channel and bus
 counts, the screen tabs, the verbs Copy, Paste and Reset with the armed
 verb and the clipboard in words (§3.1), "Soft keys…" while the show has no
-soft key (§3.2), while a mix or a group mix is active, the mix state (§4.1,
-§4.2), and while a spill is on, the spill state (§4.3).
+soft key (§3.2), while more than one strip is selected, the count (§3.4),
+while a mix or a group mix is active, the mix state (§4.1, §4.2), and while
+a spill is on, the spill state (§4.3).
 At the right: the engine readouts in mono (DSP,
 misses, underruns, a waiting transaction, rate, block, latency, workers),
 then the engine pill (`PC · Online`, `Connecting`, `Offline`). Readouts
@@ -86,8 +88,8 @@ until Dismiss, Esc or the next notice.
 
 Esc does the first of these that applies: it cancels a typed value
 (§3.3), closes the overlay, cancels a rename in place, disarms a two-step
-action, disarms the verb, ends the spill, ends the mix, or dismisses the
-notice.
+action, disarms the verb, ends the spill, keeps only the primary of a
+selection of many (§3.4), ends the mix, or dismisses the notice.
 
 The name bar sits at the bottom of every screen. Each strip has a 112 px
 tile in the mixer's layer: the strip colour as a top bar and a faint wash,
@@ -100,7 +102,8 @@ rejection names it. A tile 96 px wide or more has a `Mix` chip at the right of i
 name, which makes the strip the active mix (§4.1). The tiles line up with
 the mixer columns; empty columns are dashed. The main section's tiles and
 the cue tile stay at the right. A click selects the strip; a double-click
-opens it on the strip page.
+opens it on the strip page. Ctrl-click (Cmd-click) and Shift-click select
+many (§3.4); every selected tile has the accent ring.
 
 Under the layer rail, the layer cell shows the shown layer's letter and
 steps to the previous (‹) or next (›) layer, so the layer changes from
@@ -243,6 +246,8 @@ or the pairing request is open; with Ctrl, Cmd or Alt held, no key acts
 | M | Mute or unmute the selected strip |
 | Left, Right | Select the previous or next strip of the shown layer (with none on the layer, the last or the first) |
 | Page Up, Page Down | Show the previous or next layer, or page of a spill |
+| Ctrl-click or Cmd-click | On a name tile, a column's free space or a routing row name: add the strip or group to the selection, or remove it (§3.4) |
+| Shift-click | The same places: select the range from the primary strip (§3.4) |
 | Esc | The first that applies of the Esc order (§3) |
 | Enter | In a typed value: set it |
 
@@ -252,6 +257,9 @@ adds a missing send, as a drag does). In a group mix, and for a strip out
 of the mix, they do nothing. Down past -80 dB goes to Off; Up from Off
 goes to -80 dB. The keys act on every screen, also where the column does
 not show.
+
+Up, Down and M act on every selected strip when more than one is
+selected (§3.4).
 
 Space does nothing: a stray press must not change the show.
 
@@ -269,6 +277,59 @@ fader. Enter sets it, in the control's range, as the same parameter set
 as a drag; Esc or a click elsewhere closes the field with no change. A
 double-click on the fader's track still does nothing: only Ctrl-click or
 Cmd-click resets.
+
+### 3.4 Selection of many strips
+
+`View::selected` is the primary strip: the strip page, the effect views,
+the keys and the routing view's "Why is it silent?" use it, as with one
+selection. Left and Right, the strip page's previous and next, and a click
+on the Meters screen select one strip alone. `View::extra` holds the other selected strips and groups.
+The selection is UI state for the session; the show keeps no gangs.
+
+- A click on a name tile or a column's free space selects that strip
+  alone, as before.
+- Ctrl-click or Cmd-click adds the strip or group, or removes it. A strip
+  that joins with no primary becomes the primary; when the primary leaves,
+  the first other strip takes its place. A DCA or mute group (its tile or
+  its column's free space) joins only this way or by Shift-click, and is
+  never the primary.
+- Shift-click selects the range from the primary to the clicked strip in
+  the shown order: the shown layer's columns, then the main section (in
+  the routing grid, its rows). With no primary in that order, it adds the
+  strip.
+- Every selected tile and column has the accent ring; a selected routing
+  row has an accent bar and a strong name. While more than one is
+  selected, the top bar says how many in a box (`5 strips`, or `4 strips ·
+  1 group`), with "Clear". Esc (§3) or Clear keeps only the primary.
+- A change of layer or of spill page keeps the selection: strips that are
+  not on the new layer stay selected, and the count shows them. A strip
+  or group that the show loses leaves the selection.
+
+While more than one is selected, a change on one selected column through
+the shared paths goes to all of them, in one request:
+
+- The fader (a drag, a key nudge, or a typed level; `move_fader`): each
+  selected column whose fader is of the same kind moves with it. A drag
+  or a key moves each by the same change in dB, and each stops at the top
+  or at Off under -80 dB; a move to Off takes all to Off; a move from Off
+  moves only the faders at Off. A typed level sets all to that level. A
+  DCA's fader is in the gang while no mix is active; a mute group has no
+  fader.
+- Mute (a column's Mute, a DCA's Mute, a mute group's On, the M key;
+  `press_mute`): every selected strip and group takes the new state of
+  the one pressed.
+- PFL and AFL on a column: every selected strip takes the new solo state.
+- In a mix, the send level on the fader (as above) and the send's On: each
+  selected column's send in this mix. The first move adds every missing
+  send in one transaction, at its bus's default tap; each has a draft
+  until the show holds it (`View::gang_drafts`, as §4.1).
+- Paste and Reset on a selected strip's name tile act on every selected
+  strip in one action: one transaction and one batch of sets. A strip that
+  the copy does not fit refuses the whole paste.
+
+Nothing else gangs: pan, Pre, Remove, inserts, names and the patch act on
+their own strip. The strip page's output card, soft keys and MIDI act on
+their own target.
 
 ## 4. Mixer
 
@@ -341,8 +402,10 @@ rail; the input chip (`In 3`, or `No input` in warn; a click opens the
 input picker) and the source side; the input meter; eight insert slots;
 Mute; PFL and AFL; Mix; pan; the fader with its post-fader meter and
 scales; `fader` and the level, or `Rejected`. A double-click on the level
-types one (§3.3). The selected strip has the accent ring; the keyboard's
-fader, mute and selection keys act on it. A click on the card's free space selects it; a double-click
+types one (§3.3). Every selected strip has the accent ring (§3.4). The
+keyboard's fader and mute keys act on the primary, and on the other
+selected strips with it; Left and Right select one strip, as a click
+does. A click on the card's free space selects it; a double-click
 opens it. Over the fader, a line holds the clip latch: `Clip` beside a
 fault dot at the right, over the meter, while it is set; a click on it
 clears that strip (§5a). A column narrower than 96 px (16 columns on a
@@ -431,6 +494,9 @@ and `MG1` on for mute groups.
   member count, one large On switch, Mix and Settings….
 - Settings… opens the group's settings: Rename, the colour (a DCA), and
   Remove, then Confirm remove. The members stay.
+- Ctrl-click, Cmd-click or Shift-click on a group column's free space or
+  its tile adds it to the selection (§3.4): its Mute (or On) and a DCA's
+  fader then gang with the selected strips.
 - The name tile of a group has its number, name and colour, a `Mix` chip,
   and on the lower line the DCA level and `M` while muted, or `Mute group`
   and `On`. A double-click opens its settings.
@@ -784,7 +850,8 @@ group, the host's answer: "Saved.", or "Not saved" with the reason.
 
 ## 6a. Patch
 
-A switch at the top shows the patch as a list or a matrix. Where the
+A switch at the top shows the patch as a list, a matrix or the routing
+overview (below). Where the
 backend names its channels, every label of an I/O channel has the name
 after the number, `In 3 · capture_3`, cut at its start when long.
 
@@ -806,6 +873,52 @@ when the I/O channel feeds or is fed by another row. A stereo row has one
 cell per pair. A click patches or removes; a press and a drag down the grid
 patches the rows one to one to the next channels, in one transaction. An
 output patch that replaces another source names it and waits for Replace.
+
+### Routing
+
+The code is in `screens/routing.rs`. The routing overview is the third
+view of the Patch screen, as it shows patching of a kind, and the tabs
+have room for it. It fills the screen and scrolls on its own.
+
+Over the grid, "Why is it silent?" says in words the first thing that
+stops the primary selected strip's sound on its way to an output
+(`routing::sound`), beside a warn dot, or where it goes beside a success
+dot (`Vox: Reaches Out 1–2 through Main`). In path order: no input
+patched to a channel's active source; muted, and by what (its own Mute,
+a DCA, a mute group); its fader or a DCA fader at off (with no live
+pre-fader send); no send; every send off or at off; a bus on its path
+muted or at off; no bus on its path patched to an output. A bus's own
+output and a channel's direct output count as outputs. With no strip
+selected the line says to select one. It reads the show only: it cannot
+hear the signal level, and it does not know whether the engine admitted
+the show; its hover says so.
+
+The grid: rows are the strips that can send, channels then buses, with
+their numbers (`01`, `M1`, `B1`); columns are the buses, the number over
+the name. The row and column names stay in view while the grid scrolls
+both ways, and only the cells in view are drawn. A cell, 80 by 22 px:
+
+- a send: `Pre` (info) or `Post` (dim), then its level in mono, or `Off`
+  while the send is off;
+- empty: an outline;
+- the bus's own cell, or a send that would make a loop: hatched, and its
+  hover says why.
+
+A click on an empty cell adds the send (one `AddSend`, at the bus's
+default tap and 0 dB); a press on a cell and a drag down its column adds
+the sends of the empty cells of the range in one transaction. A click on
+a send picks it: it has an accent ring, and the editor beside the grid
+shows it. A click on a row name selects the strip, with Ctrl, Cmd and
+Shift as §3.4. A hatched cell does nothing.
+
+The editor: the send's name (`Kick to Main`), its level (a slider whose
+reading takes a typed level, §3.3), On, Pre fader, the pan when the bus
+is stereo, and Remove, then Confirm remove. With no send picked it says
+to click one.
+
+Under the grid, Outputs: each bus, the cue bus and each direct output in
+use, with its outputs as a chip (`Out 1–2`), or `No output` in warn. It is
+read-only; "Change in the Patch matrix" opens the matrix.
 
 ## 6b. Scenes
 
@@ -850,5 +963,7 @@ react and gives the reason on hover.
 - Undo, and Copy and Paste through the system clipboard.
 - Talkback and tap tempo soft keys (the features do not exist yet), and
   soft keys on MIDI controllers (the MIDI map binds the same actions).
-- A keyboard map of the operator's own, more than one selected strip, and
-  a routing overview.
+- A keyboard map of the operator's own.
+- Gangs stored in the show (the selection of many is UI state), and
+  ganged pan, Pre and inserts. The strip page's output card does not
+  gang.
