@@ -484,7 +484,22 @@ the detector dot and the analyser move.
   (the dual-threshold expander has `U` and `L`). A kind with one threshold
   has a depth handle between the threshold and the end that the curve
   moves: `R` for the ratio or range, `A` for the de-esser's amount; drag
-  down is deeper. The detector level is a dot on the curve.
+  down is deeper. The detector level is a dot on the curve; with a
+  side-chain key it reads the key.
+- **Key** (a kind that takes a side-chain key: compressor, gate,
+  expander, dual-threshold expander, character compressor). A row under
+  the graph: `Key`, a 200 px picker with the source in words (`Self`, or
+  `Kick · Pre-fader`) and `Listen`. The picker opens a card, `Key from`:
+  `Self`, then every strip in show order (the own strip reads `This
+  strip`); a strip leads to its taps (`Pre-insert`, `Pre-fader`,
+  `Post-fader`; the own strip only `Pre-insert`) and `Back`. A tap sends
+  `SetKey`; `Self` clears the key. A refused key (a loop, a kind that
+  takes none) shows the engine's reason in the notice. `Listen` is a
+  toggle in the warn colour: on, the cue bus plays the key after its key
+  filter in place of the solos; it stays on while the view is open and
+  goes off when the view closes. A key that the engine uses late shows
+  `Key late by 1.5 ms: its tap has more latency than this insert` in the
+  warn colour.
 - **Graphic EQ.** `Flat`, then `Confirm flat: all bands to 0 dB`, sets
   the 31 bands in one request; Esc disarms. The bank fills the popout
   width with 18 to 36 px per band and scrolls across when 18 px do not fit
@@ -502,7 +517,8 @@ the detector dot and the analyser move.
 
 While a view shows, it asks the mirror for its meters in each frame
 (`Mirror::watch`): the detail meters of its FX, and for the EQ and graphic
-EQ views the spectrum. The session subscribes again when that changes, and
+EQ views the spectrum; while Listen is on, key listen (`Mirror::listen`).
+The session subscribes again when that changes, and
 after a frame with no view it subscribes without them. A subscription
 replaces the last one, so each one also holds the strips, the cue and
 output meters (§5a), telemetry and MIDI. It asks only for what `Capabilities::meters` offers; without it, the

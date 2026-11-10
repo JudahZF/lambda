@@ -216,6 +216,9 @@ pub struct Mirror {
     /// What an effect view asked to meter in the frame since the session
     /// last took it.
     watch: Cell<Option<Watch>>,
+    /// The instance whose key an effect view listens to in the frame
+    /// since the session last took it.
+    listen: Cell<Option<FxId>>,
 }
 
 /// What an open effect view asks to meter: the detail meters of one FX
@@ -410,6 +413,18 @@ impl Mirror {
     /// Takes what a view asked to meter since the last call.
     pub(crate) fn take_watch(&self) -> Option<Watch> {
         self.watch.take()
+    }
+
+    /// Asks to hear the side-chain key of `fx` on the cue bus (key
+    /// listen). A view calls it in every frame that listens; the session
+    /// subscribes at its next pump and stops after a frame with no call.
+    pub fn listen(&self, fx: FxId) {
+        self.listen.set(Some(fx));
+    }
+
+    /// Takes the instance that a view listened to since the last call.
+    pub(crate) fn take_listen(&self) -> Option<FxId> {
+        self.listen.take()
     }
 
     /// The latest telemetry.

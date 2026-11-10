@@ -34,6 +34,8 @@ pub struct Session {
     metered: Option<Metered>,
     /// What an effect view asked to meter in the last frame.
     watch: Option<Watch>,
+    /// The instance whose key an effect view listened to in the last frame.
+    listen: Option<FxId>,
     /// The first MIDI message since the last [`Session::take_midi`].
     midi: Option<MidiPattern>,
 }
@@ -45,6 +47,7 @@ struct Metered {
     cue_and_outputs: bool,
     fx: Option<FxId>,
     spectrum: Option<SpectrumTap>,
+    listen: Option<FxId>,
 }
 
 impl Session {
@@ -59,6 +62,7 @@ impl Session {
             greeted: false,
             metered: None,
             watch: None,
+            listen: None,
             midi: None,
         }
     }
@@ -108,6 +112,7 @@ impl Session {
     /// seconds.
     pub fn pump(&mut self, now: f64) {
         self.watch = self.mirror.take_watch();
+        self.listen = self.mirror.take_listen();
         let connected = self.link.state() == LinkState::Connected;
         if connected && !self.greeted {
             let hello = ClientHello {
@@ -164,8 +169,8 @@ impl Session {
     }
 
     /// The meters to subscribe to: every strip of the show, sorted, the
-    /// cue and output meters, and what the open effect view asks for, as
-    /// far as the engine sends them.
+    /// cue and output meters, and what the open effect view asks for (its
+    /// meters, and key listen), as far as the engine sends them.
     fn wanted(&self) -> Metered {
         let mut strips: Vec<StripRef> = self
             .mirror
@@ -187,6 +192,9 @@ impl Session {
             spectrum: watch
                 .filter(|_| support.is_some_and(|support| support.spectrum_taps > 0))
                 .and_then(|watch| watch.spectrum),
+            listen: self
+                .listen
+                .filter(|_| support.is_some_and(|support| support.cue_and_outputs)),
         }
     }
 
@@ -202,7 +210,7 @@ impl Session {
             cue: metered.cue_and_outputs,
             outputs: metered.cue_and_outputs,
             spectrum: metered.spectrum,
-            listen: None,
+            listen: metered.listen,
         };
         if self.request(Request::Subscribe(subscribe)).is_ok() {
             self.metered = Some(metered);
