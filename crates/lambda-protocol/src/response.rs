@@ -173,7 +173,8 @@ pub enum Failure {
     /// offset is past the end.
     #[n(2)]
     ChunkOrder,
-    /// An uploaded document is not a show of a supported format version.
+    /// An uploaded document is not a show of a supported format version,
+    /// or a saved preset is not valid.
     #[n(3)]
     BadDocument,
     /// A request contains a value this engine does not support.
@@ -194,6 +195,12 @@ pub enum Failure {
     /// The engine could not send the request to the Tunnel master.
     #[n(8)]
     NoMaster,
+    /// No preset has the ID.
+    #[n(9)]
+    PresetNotFound,
+    /// The request would change a factory preset, or save a preset as one.
+    #[n(10)]
+    ReadOnly,
 }
 
 /// The engine's response to a request. CDDL `response`.
@@ -201,7 +208,8 @@ pub enum Failure {
 #[cbor(flat)]
 pub enum Response {
     /// Done, with no change to the running show (save, an upload chunk, a
-    /// delete, a rename of a stored show that is not running).
+    /// delete, a rename of a stored show that is not running, a preset
+    /// save, rename or delete).
     #[n(0)]
     Done,
     /// Committed with no admission (parameter sets, scene requests, show
@@ -277,4 +285,10 @@ pub enum Response {
     /// changed.
     #[n(16)]
     HostRefused(#[n(0)] String),
+    /// One page of a preset list.
+    #[n(17)]
+    PresetList(#[n(0)] crate::PresetPage),
+    /// One preset, with its content: the export.
+    #[n(18)]
+    Preset(#[n(0)] Box<lambda_model::Preset>),
 }

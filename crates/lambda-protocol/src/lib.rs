@@ -16,6 +16,7 @@ mod hello;
 mod host;
 mod message;
 mod plugin;
+mod preset;
 mod request;
 mod response;
 mod stream;
@@ -38,6 +39,7 @@ pub use host::{
 };
 pub use message::{ClientMessage, EngineMessage};
 pub use plugin::{PluginParam, PluginRequest, RackFault, RackReport, RackState};
+pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
 pub use request::{
     Chunk, HostChange, HostEffect, HostRequest, MAX_CHUNK, MAX_SHOW_BYTES, PeerRequest, PeerStatus,
     Request, RequestId, SceneRequest, ShowRequest, StateMode, Subscribe, Transaction,

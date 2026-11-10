@@ -21,9 +21,9 @@ Other documents:
 | Crate | Internal and product dependencies | Purpose |
 | --- | --- | --- |
 | `lambda-dsp` | nothing in the workspace | Kernels for the base strip operations and every FX kind. The FX catalogue: kinds and parameter descriptors. No threads, no I/O, no allocation after `prepare`. |
-| `lambda-model` | `lambda-dsp` (catalogue only) | The versioned show model: stable IDs, channels, buses, inserts, FX instances, patch, cue bus, scenes, recall safes, MIDI and OSC maps, templates, AES67 streams, surface layers. Validation, edits and migrations. No I/O. |
+| `lambda-model` | `lambda-dsp` (catalogue only) | The versioned show model: stable IDs, channels, buses, inserts, FX instances, patch, cue bus, scenes, recall safes, MIDI and OSC maps, templates, AES67 streams, surface layers. Presets and the factory preset table. Validation, edits and migrations. No I/O. |
 | `lambda-protocol` | `lambda-model` | Control messages, their CBOR encoding, capabilities, admission results, revisions. No transport. The CDDL schema is `spec/protocol.cddl`. |
-| `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), plug-in racks (`rack`, the engine side only), scenes, show store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime, no worker processes. |
+| `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), plug-in racks (`rack`, the engine side only), scenes, show store and preset store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime, no worker processes. |
 | `lambda-client` | `lambda-model`, `lambda-protocol` | The remote engine link, with no audio: the TLS WebSocket + CBOR transport (`RemoteLink`), reconnect after link loss (`Connection`), pairing, DNS-SD browsing (`discover`, `Browser`), and token and pin storage behind `CredentialStore` (`FileStore` on the desktop). Its `wire` module is the wire format that the server shares. It must not depend on `lambda-host` or `lambda-engine`, and must build for `aarch64-linux-android` (section 2). |
 | `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `lambda-client` (`wire`, and a backup's link to its main), `quanta-audio-io`, Tunnel, Superposition (Linux: `sp-rack-lane`, `sp-shared-memory`, `sp-shared-memory-os`, `sp-supervisor`, `sp-protocol`, `sp-wine`) | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, the DNS-SD advertisement, data directory, the redundancy role, the plug-in supervisor (section 8.9). The async runtimes live here and in `lambda-client` only. |
 | `lambda-ui` | `lambda-model`, `lambda-protocol`, `lambda-dsp` | The egui operator UI. Talks to an engine through an `EngineLink` only. |
@@ -420,6 +420,30 @@ are atomics in the plan; the control thread reads them about every 33 ms
     has that ID.
   - `Rename` renames a stored show. When the running show has that ID, a
     `RenameShow` edit renames it too, so clients get the delta.
+- Presets (`Preset`, `lambda_model::preset`) are the settings of one FX
+  (kind, every value, bypass, and a plug-in's reference, values, state and
+  latency reserve) or of a strip's processing (each insert position; a
+  channel's trim, polarity, alignment and pan; the name and colour as an
+  optional part; never the sends). They live in the engine, outside every
+  show, so every show on that engine can use them. A recall copies values
+  into the show: the client gets the preset and sends edits and parameter
+  sets, as Paste does. A show never refers to a preset, so it stays
+  complete without them.
+  - Factory presets are a table in `lambda-model` (`preset/factory.rs`),
+    not files. They are read-only. Their IDs are fixed:
+    `6c616d62-6461-8000-8000-00000000xxxx`, where `xxxx` is the FX kind's
+    wire code and a number. Every ID in that range is read-only.
+  - The preset store (`PresetStore`) keeps one file per user preset.
+    Preset requests list (by FX kind, or FX or strip, in pages of 512),
+    get, save (new or in place, by ID), rename and delete them. A request
+    that would change a factory preset fails with `ReadOnly`. A file that
+    is not a valid preset under its own ID is left out of the list, as in
+    the show library. An engine with no store lists and reads the factory
+    presets only, and a save fails with `Storage`.
+  - Validation refuses a value outside its catalogue range, as for a
+    template, and a name that is blank or over 64 bytes. An encoded preset
+    is at most 960 KiB, so it fits one 1 MiB message: one plug-in state
+    (256 KiB) always fits; a strip preset holds three full ones.
 - Every other file in the data directory (section 8.6) is also written
   atomically. A library delete is one file removal, then a sync of the
   directory.
@@ -802,6 +826,7 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 | `settings` | Host settings, CBOR, version 7 | `Settings`, `HostRequest::Change` |
 | `shows/running.show` | The running show | autosave |
 | `shows/shows/<show-id>.show` | The show library | `ShowStore` |
+| `shows/presets/<preset-id>.preset` | User presets, one preset document each (section 6). Factory presets are not files. | `PresetStore` |
 | `calibration/<rate>-<block>-<workers>.cbor` | Measured cost tables. A table from another machine is ignored. | host |
 | `tls/identity.der` | The server certificate and private key | server |
 | `clients/<sha256-token-hex>.token` | Hashed client tokens | server |
@@ -1003,8 +1028,9 @@ another master client) is a forced switch and follows the same rules.
 **Edits.** While the engine follows, the control loop answers each
 transaction, parameter set, scene request, show load, new show, save as and
 library rename (a rename renames the running show when it has the ID) with
-`Failure::NotInControl`. Subscriptions and the other show requests (list,
-save, upload, download, delete) work, so a client can watch it. The MIDI and OSC inputs are hub clients, so they get
+`Failure::NotInControl`. Subscriptions, the other show requests (list,
+save, upload, download, delete) and preset requests work, so a client can
+watch it. Preset requests never change the running show. The MIDI and OSC inputs are hub clients, so they get
 the same refusal.
 
 **Tunnel adapter.** `tunnel::protect` implements the three hooks of the
@@ -1384,7 +1410,16 @@ a unit file and a README; it needs the glibc version that the README names.
   WebSocket message of at most 1 MiB, so a show with large states needs a
   chunked snapshot later. On Linux the host runs racks through the plug-in
   supervisor (section 8.9) and gives them to each session.
+- Presets (9 November 2026, plan P3 item 3f): presets live in the engine's
+  data directory, not in the show, so every show on that engine has them,
+  with export (`Get`) and import (`Save`) of one CBOR document. A recall
+  copies values into the show, so a show is complete without them. Factory
+  presets are compiled in, in `lambda-model` beside the types (not in
+  `lambda-dsp`, which has no IDs or names of this kind). Applying a preset
+  is not an engine request. Not yet: presets inside a show, sends in a
+  strip preset, factory strip presets.
 - Protocol 1.0 is not released yet, so until the first release it changes
-  in place (direct outputs, the host report, MIDI learn messages, and the
-  show requests New, SaveAs, Delete and Rename were added this way). After
+  in place (direct outputs, the host report, MIDI learn messages, the
+  show requests New, SaveAs, Delete and Rename, and the preset requests
+  were added this way). After
   the first release, the version rules in `spec/protocol.cddl` apply.
