@@ -518,7 +518,7 @@ loop and its inputs. Both applications use it (section 9).
 
 | Thread | Priority | Work |
 | --- | --- | --- |
-| `lambda-control` | normal | The control loop (section 8.2). Owns `EngineControl`, the client inbox, the clock, the MIDI and OSC inputs. |
+| `lambda-control` | normal | The control loop (section 8.2). Owns `EngineControl`, the client inbox, the clock, the MIDI ports and the OSC listener. |
 | `lambda-lead` | real-time, at the helpers' level | `Lead::run`: the DSP lead worker. Joins the device workgroup, if there is one. |
 | `lambda-dsp-N` | real-time | The pool helpers. Joins the device workgroup through `WorkerHooks`. |
 | clock I/O thread | set by the backend | The JACK process thread, the AUHAL callback, the Tunnel network thread or the AES67 block thread (`lambda-aes67`, section 8.5). Runs the engine's `IoSide`. |
@@ -527,7 +527,7 @@ loop and its inputs. Both applications use it (section 9).
 | `lambda-calibrate` | at the helpers' level | Measures a cost table, then ends. |
 | `lambda-devices` | normal | Lists the audio devices for a `HostRequest::Devices` (section 8.2), then ends. |
 | `lambda-plugins` | normal | The plug-in supervisor (Linux, section 8.9): scans, starts and replaces worker processes, sends values and states. |
-| `lambda-midi`, `lambda-osc` | normal | The input workers. Each is a hub client. |
+| `lambda-midi`, `lambda-osc` | normal | The MIDI and OSC workers: input, and feedback to MIDI outputs and OSC subscribers (section 8.5). Each is a hub client. |
 | `lambda-websocket` | normal | The server's single-thread Tokio runtime (section 8.7). |
 
 The pool size defaults to the performance-core count less one on macOS
@@ -586,12 +586,12 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
 - The loop answers `Request::Host` itself, before the role and the engine,
   also while no engine runs and while the role follows: the host settings
   belong to one host. `Read` answers `HostSettings` with the settings, the
-  MIDI inputs that exist now and the block sizes that the show's local
+  MIDI inputs and outputs that exist now and the block sizes that the show's local
   device reports. `Change` checks every value with the checks of the
   command line (`options::change`), all or none, saves the settings
   atomically and applies them; `HostRefused` gives the reason of a bad
   value, and nothing is saved. The answer has one `HostEffect` per change
-  (`HostChange::effect`): MIDI inputs open again at once; the block size,
+  (`HostChange::effect`): MIDI inputs and outputs open again at once; the block size,
   the Tunnel interfaces and the AES67 settings start a new session when the
   running clock uses them, and the worker count and the budget always do;
   the engine name shows in DNS-SD and Tunnel from the next start of the
@@ -693,8 +693,9 @@ also sets `HostStatus::fault`; the host tries again at the next check.
 through the protocol: `EngineMessage::Host(HostReport)`. The report holds
 the clock (`Running` or `Waiting` with the reason), the fault (none,
 `Dsp { retry_ms }`, `DspHalted` or `Start` with the reason), the reasons why
-the show does not run (empty: it runs), the MIDI and OSC input states
-(`Off`, `Running` or `Failed` with the reason), and, while the show clock is
+the show does not run (empty: it runs), the MIDI and OSC states
+(`Off`, `Running` or `Failed` with the reason; the MIDI state covers the
+inputs and the outputs), and, while the show clock is
 AES67, the AES67 state: PTP state, grandmaster, the streams that SAP
 announces, and the state of each show stream; the plug-in racks with their
 state and counters (`HostReport::racks`, read at each check, section 8.9);
@@ -810,12 +811,53 @@ gives the design. On other platforms the AES67 clock fails with
   stream; telemetry carries the PTP offset (while following) and the
   counters of each running receive.
 
-**MIDI.** The settings name the MIDI inputs by exact port name. The host
-starts one MIDI worker for them, and every 2 s `MidiInputs::reconnect` opens
-inputs that appeared and closes inputs that are gone or not unique. A
-re-plugged device (new port ID) is opened again. A missing input shows as
-`InputStatus::Failed(MissingPort)` while the host retries. The show's MIDI
-map turns messages into parameter sets, mute toggles and scene recalls.
+**MIDI.** The settings name the MIDI inputs and the MIDI outputs by exact
+port name. The host starts one MIDI worker for them (`MidiPorts`), and
+every 2 s `MidiPorts::reconnect` opens ports that appeared and closes ports
+that are gone or not unique. It lists the ports by name and connects only
+to the ports that the settings name. A re-plugged device (new port ID) is
+opened again. A missing port shows as `InputStatus::Failed(MissingPort)`
+while the host retries; the one MIDI state of the host report covers the
+inputs and the outputs. The show's MIDI map turns messages into requests:
+`SetParam` sets a number across a range (data 0 to 127, linear; on an FX
+toggle or choice it rounds to the nearest whole number, so a knob steps
+through the choices), `ToggleMute` and `Toggle` flip a switch, `SetTo`
+sets one value (a switch state, a source side, a tap, a solo state or a
+whole number), and `RecallScene` recalls a scene. A note on, a control
+change at 64 or above and any program change trigger a toggle, a fixed
+value and a recall (`MidiMessage::triggers`). The first binding of a
+pattern wins.
+
+**MIDI feedback.** The MIDI worker sends the value of each binding to every
+open output (`midi::feedback`). It takes the values from the show deltas
+that it follows, so a change from any cause shows: a client, a scene
+recall, OSC or another controller. There is no second path from the
+engine. Sending happens on the worker's thread, never on the control
+thread.
+
+- What a binding shows: `SetParam` on a control change or note sends the
+  value scaled back to 0 to 127 (`MidiAction::data`, the inverse of the
+  input scaling); a toggle or a fixed value sends 127 (a note on with
+  velocity 127) when the parameter has the bound state and 0 (a note off)
+  when not. A recall, a program change pattern and a binding that an
+  earlier binding of the same pattern hides send nothing.
+- When an output opens, the show is replaced or the MIDI map changes, the
+  worker sends every binding once.
+- An input and an output with the same port name are one controller. After
+  that input moves a `SetParam` binding, the worker sends nothing for the
+  binding to that output for 250 ms (`feedback::HOLD`), and renews the time
+  at each move. When the time ends, it sends the engine's value only if it
+  differs from the data that the input sent. So a motor fader is not
+  pushed against the hand, and lands on the true value (for example the
+  nearest choice of an FX choice). A toggle or a fixed value shows its new
+  state at once. Other outputs get the change at once.
+- The worker sends at most one message per binding each 20 ms
+  (`feedback::INTERVAL`), always the latest value.
+- A scene recall with a ramp commits the target value of each number (and
+  each mute that turns on) in one delta at the start, with its ramp, and
+  the other switches in a delta when the ramp ends; the steps of the ramp
+  go to the DSP only. So feedback sends the target value at once, and a
+  motor fader moves to it at its own speed while the audio ramps.
 
 **MIDI learn.** The inputs also feed a learn queue of at most 64 messages
 (`LEARN_CAPACITY`); newer messages are dropped while the queue is full.
@@ -832,6 +874,19 @@ same on every link, local or remote. The desktop UI always subscribes with
 **OSC.** The show's `OscSettings` turn the UDP listener on or off and set
 its port. The host restarts the listener when the settings change.
 See [osc.md](osc.md).
+
+**OSC feedback.** A sender asks for feedback with `/lambda/subscribe`. The
+listener then sends every change of an addressable value, as the OSC
+message that sets it, to the sender's IP address and the port that the
+message names (default: its source port), for 60 s; a new subscribe
+renews the time and sends every current value again, and
+`/lambda/unsubscribe` ends it. At most 8 subscribers; another subscribe is
+ignored. The listener never sends to an address that did not subscribe.
+The values come from the show deltas that the worker follows. To each
+subscriber it sends at most one message per address each 20 ms (the
+latest value) and at most 4 datagrams at once, then one each 2 ms (500 a
+second), so a burst does not flood a small device. Sending happens on the
+worker's thread.
 
 The MIDI and OSC workers are ordinary hub clients: each sends a hello,
 subscribes to a show snapshot and follows deltas. They stop before the
@@ -852,7 +907,7 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 
 | Path | Contents | Writer |
 | --- | --- | --- |
-| `settings` | Host settings, CBOR, version 7 | `Settings`, `HostRequest::Change` |
+| `settings` | Host settings, CBOR, version 8 | `Settings`, `HostRequest::Change` |
 | `shows/running.show` | The running show | autosave |
 | `shows/shows/<show-id>.show` | The show library | `ShowStore` |
 | `shows/presets/<preset-id>.preset` | User presets, one preset document each (section 6). Factory presets are not files. | `PresetStore` |
@@ -869,12 +924,12 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 | `plugins/wine/` | The Wine prefix: Windows plug-ins and their licences (unless `SUPERPOSITION_WINE_PREFIX` names another) | Wine, installers |
 
 The settings hold the stable engine ID (made at first start), the engine
-name, the control port (default 5190), the MIDI input names and the Tunnel
+name, the control port (default 5190), the MIDI input and output names and the Tunnel
 interfaces, the optional worker pool size and admission budget, the AES67
 interface, the AES67 master priority1 (default 250; none: follow only), the
 redundancy role (section 8.8) and the block size to ask a local device for
-(default 64). Version 1 to 6 settings migrate without a change of engine
-ID. Versions 1 to 6 get the default block size. Versions 1 to 4 get the
+(default 64). Version 1 to 7 settings migrate without a change of engine
+ID. Versions 1 to 7 get no MIDI outputs. Versions 1 to 6 get the default block size. Versions 1 to 4 get the
 standalone role. A version 5
 main keeps its side with no peer address: it cannot follow until `serve
 --peer` gives one. A version 5 backup's main address becomes its peer
@@ -1315,7 +1370,7 @@ every link. The desktop
 always shows a stopped server. While the UI is linked to a remote engine,
 or its local link has no host report yet (`LambdaApp::shows_local_report`),
 it also shows the state of its own host as "Local engine", "Local audio",
-"Local show", "Local MIDI input" and "Local OSC input" notices, with
+"Local show", "Local MIDI" and "Local OSC input" notices, with
 "Restart engine" on a fault. When Tunnel
 interfaces are set, it attaches the Network screen once
 `Host::tunnel_control` succeeds.
@@ -1350,8 +1405,8 @@ interfaces are set, it attaches the Network screen once
   (`ServerConfig::web`); it serves them on the control port.
 - `calibrate` starts the host with `Calibration::Always` and stores a new
   table for the show's clock format.
-- `devices` lists audio devices; `midi` lists MIDI input names.
-- The engine name, the MIDI inputs, the Tunnel and AES67 interfaces, AES67
+- `devices` lists audio devices; `midi` lists MIDI input and output names.
+- The engine name, the MIDI inputs and outputs, the Tunnel and AES67 interfaces, AES67
   master mode, the worker count, the budget and the block size of a local
   device can also change from a paired client (`HostRequest::Change`,
   section 8.2), so a headless engine needs SSH only for the control port,

@@ -43,7 +43,7 @@ through the control protocol. The repository was spelled `lamda` until
 - [UI design](docs/ui-design.md): the style and layout of the operator UI.
 - [Remote control](docs/remote-control.md): the TLS WebSocket server,
   pairing, certificate pins and DNS-SD.
-- [OSC](docs/osc.md): OSC addresses and limits.
+- [OSC](docs/osc.md): OSC addresses, feedback and limits.
 - [Protocol schema](spec/protocol.cddl), [DSP specs](spec/dsp/README.md) and
   [DSP reference vectors](spec/vectors/README.md).
 
@@ -228,7 +228,9 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
 ```
 
 - `serve` runs until Ctrl-C or SIGTERM. Options: `--data-dir D`, `--port P`
-  (default 5190), `--name N`, `--midi-input NAME` (repeat for each input)
+  (default 5190), `--name N`, `--midi-input NAME` (repeat for each input),
+  `--midi-output NAME` (repeat for each output that gets feedback: the
+  bound values, for motor faders and lamps)
   and `--tunnel-interface IPv4[/PREFIX]` (once for Tunnel path A, again for
   path B), the AES67 options (see above), `--workers N`,
   `--budget PERCENT` (1 to 100, default 70) and the redundancy role
@@ -245,7 +247,7 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
 - A paired client changes most of these settings without SSH, on the
   Setup screen or with `HostRequest::Change`
   ([remote-control.md](docs/remote-control.md#host-settings)): the engine
-  name, the MIDI inputs, the Tunnel and AES67 interfaces, AES67 master
+  name, the MIDI inputs and outputs, the Tunnel and AES67 interfaces, AES67 master
   mode, the worker count, the budget and the block size of a local device
   (a JACK server keeps its own). Only `--data-dir`, `--port`, the
   redundancy role and the plug-in options need the command line. A change
@@ -271,7 +273,8 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   The engine also measures one by itself at the first start with a new
   rate, block size or pool size.
 - `devices` lists audio devices. On Linux, a device is a JACK server.
-  `midi` lists MIDI input names for `--midi-input`.
+  `midi` lists the MIDI input names for `--midi-input` and the MIDI output
+  names for `--midi-output`.
 - `render` runs a show file through the offline engine and writes a 32-bit
   float WAV at the show's rate.
 
@@ -415,7 +418,8 @@ Verified by tests on Linux (x86_64):
   the GPU, network and USB interrupts, and JACK threads on the plug-in core
   (fixed: the host keeps every thread off the plug-in cores). The gate is
   still to pass.
-- MIDI from an ALSA virtual port, including reconnect, and OSC over UDP.
+- MIDI from an ALSA virtual port, including reconnect, and feedback to a
+  second virtual port; OSC over UDP, with feedback to subscribers.
 - All 128 Tunnel inputs and outputs in a simulated system at 96 kHz, at
   the declared latency, with receive counters in telemetry.
 - Redundancy with Tunnel protected flows in a simulated system

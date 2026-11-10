@@ -217,6 +217,7 @@ host-change = [0, 1..1024]                    ; Block: frames to ask a local dev
             / [5, 1..65535]                   ; Workers: DSP pool size, with the lead
             / [6, 1..100]                     ; Budget: percent of a block period
             / [7, tstr]                       ; Name: the engine name that clients see
+            / [8, [* tstr]]                   ; MidiOutputs: port names, for feedback
 
 ; now: at once. new-session: the host starts one after the answer.
 ; next-start: when the engine program starts again.
@@ -446,7 +447,7 @@ host-report = {
   0 => clock-report,
   ? 1 => host-fault,                          ; absent while the engine runs
   2 => [* reason],                            ; why the show does not run; empty: it runs
-  3 => input-report,                          ; MIDI
+  3 => input-report,                          ; MIDI inputs and outputs; either fails it
   4 => input-report,                          ; OSC
   ? 5 => aes67-report,                        ; absent while the show clock is not AES67
   6 => [* rack-report],                       ; racks of the running plan, in strip order
@@ -517,6 +518,8 @@ host-settings = {
   ? 7 => priority1,                           ; AES67 master; absent: only follows
   ? 8 => 1..65535,                            ; DSP pool size; absent: machine default
   ? 9 => 1..100,                              ; budget percent; absent: 70
+  ? 10 => [* tstr],                           ; MIDI outputs for feedback; absent: none
+  ? 11 => [* tstr],                           ; MIDI outputs that exist now; absent: unknown
 }
 
 input-report = [0]                            ; Off
@@ -931,9 +934,13 @@ midi-message = [0, u7]                        ; ControlChange: controller
              / [1, u7]                        ; Note: note number
              / [2, u7]                        ; ProgramChange: program
 midi-pattern = [channel: midi-channel, message: midi-message]
-midi-action  = [0, param-ref, f32, f32]       ; SetParam: target, min, max
-             / [1, strip-ref]                 ; ToggleMute
-             / [2, scene-id]                  ; RecallScene
+; Trigger: a note on, a control change at 64 or above, any program change.
+midi-action  = [0, param-ref, f32, f32]       ; SetParam: target, min, max; a whole-number
+                                              ; target gets the nearest whole number
+             / [1, strip-ref]                 ; ToggleMute: on each trigger
+             / [2, scene-id]                  ; RecallScene: on each trigger
+             / [3, param-ref]                 ; Toggle: a switch, on each trigger
+             / [4, param-ref, param-value]    ; SetTo: target, value, on each trigger
 
 midi-binding = {
   0 => midi-pattern,

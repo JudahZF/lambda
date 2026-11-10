@@ -516,8 +516,20 @@ output meter.
 Four columns. The first: the engine status, with the engine settings
 (name, workers, budget, and Apply), DSP time and the backends. The second:
 the show, the show library, "Audio and I/O" and OSC. The third: the MIDI
-map, the new binding and the MIDI inputs. The fourth: network audio,
-plug-ins and the session.
+map, the new binding, the MIDI inputs and the MIDI outputs. The fourth:
+network audio, plug-ins and the session.
+
+A MIDI map row says what the binding does in words: "Ch 1  CC 7 → Kick
+fader", "Ch 1  CC 20 → toggle bypass, Compressor on Vox insert 2", "Ch 1
+Note 36 → set source to B, Vox". The new binding picks Fader, Pan, Mute,
+Scene, Cue level or Parameter. Parameter lists the strips, then the
+parameters of the strip (base, sends, FX, solo), then what the binding
+does, as the parameter's values allow: a continuous number has Range; an
+FX toggle or choice has Step (a knob steps through the values) and "Set
+to" each value, with its label; a switch (mute, polarity, send on, FX
+bypass) has Toggle, "Set to on" and "Set to off"; the source, a send tap
+and solo have "Set to" each value. Learn then binds the next message, or
+Add binding the message entered by hand.
 
 The Show card has the running show's name, Rename, Save, "Save as…" and
 "New show…". New show asks for a name and one of the four starters, each
@@ -535,8 +547,9 @@ device that takes one; for JACK, Tunnel and AES67 it is read-only and says
 who sets it.
 
 The host settings are host requests, the same on the in-process and a
-remote link. MIDI inputs are switches, one per input that the host lists;
-a set input that is missing says so. Network audio has text fields for
+remote link. MIDI inputs and MIDI outputs are switches, one per port that
+the host lists; a set port that is missing says so. A MIDI output gets the
+value of each binding (feedback for motor faders and lamps). Network audio has text fields for
 Tunnel paths A and B and the AES67 interface (`IPv4[/PREFIX]`, checked
 before Apply) and the PTP master switch with priority1. Plug-ins has "Scan
 again" and a Scanning state. The session has "Restart the engine". A

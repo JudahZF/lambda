@@ -12,7 +12,8 @@ pub(crate) const HELP: &str = "Lambda engine
 Usage:
   lambda-engine serve [--data-dir D] [--port P] [--name N]
       [--workers N] [--budget PERCENT]
-      [--midi-input NAME ...] [--tunnel-interface IPv4[/PREFIX] ...]
+      [--midi-input NAME ...] [--midi-output NAME ...]
+      [--tunnel-interface IPv4[/PREFIX] ...]
       [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off] [--aes67-priority1 N]
       [--role standalone|main|backup] [--group N] [--peer HOST[:PORT]]
       [--plugin-cores LIST] [--plugin-workers N] [--qualify PLATFORM:BLOCK:FLOOR_US ...]
@@ -30,9 +31,11 @@ serve runs until Ctrl-C or SIGTERM. In an interactive terminal it prints each ne
 pairing code. Under systemd it reports readiness and sends watchdog keep-alives.
 pair prints a pairing code of the serve that runs with this data directory. Run it as
 the engine's user or root. Saved tokens still work. The budget defaults to 70%.
---port, --name, --midi-input, --tunnel-interface, the --aes67 options, the role options,
---workers and --budget are saved in the data directory settings.
-Repeat --midi-input for each input. midi lists the available input names.
+--port, --name, --midi-input, --midi-output, --tunnel-interface, the --aes67 options,
+the role options, --workers and --budget are saved in the data directory settings.
+Repeat --midi-input for each input and --midi-output for each output that gets
+feedback (the bound values, for motor faders and lamps). midi lists the available
+input and output names.
 Give one or two --tunnel-interface addresses for paths A and B (default prefix 24).
 Tunnel is off until interfaces are configured and the device is adopted.
 AES67 (Linux) needs --aes67-interface. By default the engine may be the PTP
@@ -85,6 +88,7 @@ pub(crate) struct Serve {
     pub budget: Option<u8>,
     pub name: Option<String>,
     pub midi_inputs: Vec<String>,
+    pub midi_outputs: Vec<String>,
     pub tunnel_interfaces: Vec<tunnel_types::Interface>,
     pub aes67: lambda_host::options::Aes67Options,
     pub role: lambda_host::options::RoleOptions,
@@ -258,14 +262,16 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
                     lambda_host::options::budget(value.to_str().ok_or("--budget must be text")?)?;
                 unique(&mut options.budget, budget, "--budget")?;
             }
-            Some("--midi-input") => {
+            Some(flag @ ("--midi-input" | "--midi-output")) => {
                 let name = value
                     .into_string()
-                    .map_err(|_| "--midi-input must be text")?;
-                lambda_host::options::midi_input(&name)?;
-                if !options.midi_inputs.contains(&name) {
-                    options.midi_inputs.push(name);
-                }
+                    .map_err(|_| format!("{flag} must be text"))?;
+                let names = if flag == "--midi-input" {
+                    &mut options.midi_inputs
+                } else {
+                    &mut options.midi_outputs
+                };
+                lambda_host::options::add_midi_port(names, &name)?;
             }
             Some("--tunnel-interface") => {
                 if options.tunnel_interfaces.len() == 2 {
@@ -487,6 +493,10 @@ mod tests {
             "Faders",
             "--midi-input",
             "Keys",
+            "--midi-output",
+            "Faders",
+            "--midi-output",
+            "Faders",
             "--tunnel-interface",
             "10.0.0.2/24",
             "--tunnel-interface",
@@ -496,6 +506,8 @@ mod tests {
             panic!("expected serve")
         };
         assert_eq!(options.midi_inputs, vec!["Faders", "Keys"]);
+        assert_eq!(options.midi_outputs, vec!["Faders"]);
+        assert!(arguments(&["serve", "--midi-output", ""]).is_err());
         assert_eq!(options.tunnel_interfaces.len(), 2);
         assert_eq!(options.tunnel_interfaces[1].prefix, 24);
         for address in ["not-an-address", "10.0.0.2/33"] {

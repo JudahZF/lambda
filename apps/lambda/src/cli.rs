@@ -7,7 +7,8 @@ use std::path::PathBuf;
 pub(crate) const HELP: &str = "Lambda
 
 Usage: lambda [--remote host[:port]] [--data-dir D] [--port P]
-    [--midi-input NAME ...] [--tunnel-interface IPv4[/PREFIX] ...]
+    [--midi-input NAME ...] [--midi-output NAME ...]
+    [--tunnel-interface IPv4[/PREFIX] ...]
     [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off]
     [--aes67-priority1 N] [--workers N] [--budget PERCENT]
 
@@ -15,9 +16,10 @@ With no --remote, the UI controls its in-process engine.
 --remote opens a pinned TLS connection in the background. If pairing is needed,
 use the Connect screen to enter the code shown by the remote engine.
 The local engine remains available through Use this machine.
---port, --midi-input, --tunnel-interface, the --aes67 options, --workers and
---budget are saved in the data directory settings. MIDI input names are exact.
-Use lambda-engine midi to list them. Give at most two Tunnel interfaces, for
+--port, --midi-input, --midi-output, --tunnel-interface, the --aes67 options,
+--workers and --budget are saved in the data directory settings. MIDI port names
+are exact; a MIDI output gets feedback of the bound values. Use lambda-engine midi
+to list them. Give at most two Tunnel interfaces, for
 paths A and B. AES67 (Linux) needs --aes67-interface. By default the engine may
 be the PTP grandmaster at priority1 250; --aes67-master off only follows.
 The worker default is performance cores minus one on macOS; budget defaults to 70%. Use separate ports and data
@@ -31,6 +33,7 @@ pub(crate) struct Options {
     pub help: bool,
     pub port: Option<u16>,
     pub midi_inputs: Vec<String>,
+    pub midi_outputs: Vec<String>,
     pub tunnel_interfaces: Vec<tunnel_types::Interface>,
     pub aes67: lambda_host::options::Aes67Options,
     pub workers: Option<std::num::NonZeroU16>,
@@ -51,6 +54,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options,
             "--data-dir",
             "--port",
             "--midi-input",
+            "--midi-output",
             "--tunnel-interface",
             "--workers",
             "--budget",
@@ -99,14 +103,16 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options,
             options.budget = Some(lambda_host::options::budget(
                 value.to_str().ok_or("--budget must be text")?,
             )?);
-        } else if flag == "--midi-input" {
+        } else if flag == "--midi-input" || flag == "--midi-output" {
             let name = value
                 .into_string()
-                .map_err(|_| "--midi-input must be text")?;
-            lambda_host::options::midi_input(&name)?;
-            if !options.midi_inputs.contains(&name) {
-                options.midi_inputs.push(name);
-            }
+                .map_err(|_| "a MIDI port name must be text")?;
+            let names = if flag == "--midi-input" {
+                &mut options.midi_inputs
+            } else {
+                &mut options.midi_outputs
+            };
+            lambda_host::options::add_midi_port(names, &name)?;
         } else if flag == "--tunnel-interface" {
             if options.tunnel_interfaces.len() == 2 {
                 return Err(lambda_host::options::TUNNEL_PATHS.into());
@@ -151,6 +157,8 @@ mod tests {
             "Faders",
             "--midi-input",
             "Keys",
+            "--midi-output",
+            "Lamps",
             "--tunnel-interface",
             "10.0.0.2/24",
             "--tunnel-interface",
@@ -162,6 +170,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(options.midi_inputs, vec!["Faders", "Keys"]);
+        assert_eq!(options.midi_outputs, vec!["Lamps"]);
         assert_eq!(options.tunnel_interfaces.len(), 2);
         assert_eq!(options.tunnel_interfaces[1].prefix, 24);
         assert_eq!(options.workers.unwrap().get(), 3);
