@@ -10,6 +10,7 @@ mod factory;
 
 use std::fmt;
 
+use lambda_dsp::base::StereoMode;
 use lambda_dsp::{FxKind, ParamId, Width};
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
@@ -107,7 +108,9 @@ impl PresetFx {
     }
 }
 
-/// The input values and the pan of a channel. CDDL `preset-input`.
+/// The input values and the pan of a channel. CDDL `preset-input`. A
+/// recall onto a mono channel leaves out the values that only a stereo
+/// channel has: right polarity, stereo mode and stereo width.
 #[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
 pub struct PresetInput {
@@ -124,6 +127,17 @@ pub struct PresetInput {
     /// Key 3: pan or balance.
     #[cbor(n(3), with = "crate::cbor::float")]
     pub pan: f32,
+    /// Key 4: how a stereo channel reads its two input sides. Absent while
+    /// L/R.
+    #[cbor(
+        n(4),
+        with = "crate::cbor::stereo_mode",
+        skip_if = "crate::cbor::is_default"
+    )]
+    pub stereo_mode: StereoMode,
+    /// Key 5: the stereo width in percent, 0 to 100. Absent while 100.
+    #[cbor(n(5), with = "crate::cbor::full_width", has_nil)]
+    pub stereo_width: f32,
 }
 
 impl PresetInput {
@@ -134,6 +148,8 @@ impl PresetInput {
             invert: channel.invert,
             align_ms: channel.align_ms,
             pan: channel.pan,
+            stereo_mode: channel.stereo_mode,
+            stereo_width: channel.stereo_width,
         }
     }
 }
@@ -265,7 +281,8 @@ impl Preset {
                 if let Some(input) = &strip.input {
                     let valid = range::TRIM_DB.contains(&input.trim_db)
                         && range::ALIGN_MS.contains(&input.align_ms)
-                        && range::PAN.contains(&input.pan);
+                        && range::PAN.contains(&input.pan)
+                        && range::STEREO_WIDTH.contains(&input.stereo_width);
                     if !valid {
                         return Err(PresetError::Input);
                     }
@@ -364,7 +381,7 @@ pub enum PresetError {
         /// The reserve.
         frames: u32,
     },
-    /// A trim, alignment or pan is out of its model range.
+    /// A trim, alignment, pan or stereo width is out of its model range.
     #[error("an input value is out of range")]
     Input,
     /// The encoded preset is larger than [`MAX_PRESET_BYTES`].
@@ -447,6 +464,8 @@ mod tests {
                 invert: [true, false],
                 align_ms: 1.25,
                 pan: -30.0,
+                stereo_mode: StereoMode::MidSide,
+                stereo_width: 40.0,
             }),
             label: Some(PresetLabel {
                 name: "Vox".into(),
@@ -553,6 +572,8 @@ mod tests {
                 invert: [false; 2],
                 align_ms: 11.0,
                 pan: 0.0,
+                stereo_mode: StereoMode::LeftRight,
+                stereo_width: 100.0,
             }),
             label: None,
         }));
@@ -604,6 +625,49 @@ mod tests {
         assert_eq!(mono.params, fx.params);
         assert!(mono.bypass);
         assert_eq!(copy.instance(id, Width::Stereo), fx);
+    }
+
+    /// The stereo mode and width are left out of the document at their
+    /// defaults, and a preset document from before them loads with L/R
+    /// and 100 %.
+    #[test]
+    fn stereo_input_keys_are_left_out_at_their_defaults() {
+        let mut channel = Channel::new(
+            crate::id::ChannelId::generate(),
+            "Keys",
+            Width::Stereo,
+            crate::strip::InsertCount::Four,
+        );
+        let plain = PresetInput::of(&channel);
+        assert_eq!(cbor::encode(&plain)[0], 0xa4, "keys 0 to 3 only");
+        // A document from before keys 4 and 5: the same map of four keys.
+        let mut old = Vec::new();
+        let mut encoder = Encoder::new(&mut old);
+        encoder.map(4).unwrap();
+        encoder.u8(0).unwrap().f32(plain.trim_db).unwrap();
+        encoder.u8(1).unwrap().encode(plain.invert).unwrap();
+        encoder.u8(2).unwrap().f32(plain.align_ms).unwrap();
+        encoder.u8(3).unwrap().f32(plain.pan).unwrap();
+        let loaded: PresetInput = cbor::decode(&old).unwrap();
+        assert_eq!(loaded.stereo_mode, StereoMode::LeftRight);
+        assert_eq!(loaded.stereo_width, 100.0);
+        assert_eq!(loaded, plain);
+
+        channel.stereo_mode = StereoMode::RightLeft;
+        channel.stereo_width = 25.0;
+        let stereo = PresetInput::of(&channel);
+        let bytes = cbor::encode(&stereo);
+        assert_eq!(bytes[0], 0xa6, "keys 0 to 5");
+        assert_eq!(cbor::decode::<PresetInput>(&bytes).unwrap(), stereo);
+        let wide = preset(PresetBody::Strip(StripPreset {
+            inserts: Vec::new(),
+            input: Some(PresetInput {
+                stereo_width: 101.0,
+                ..stereo
+            }),
+            label: None,
+        }));
+        assert_eq!(wide.validate(), Err(PresetError::Input));
     }
 
     #[test]
