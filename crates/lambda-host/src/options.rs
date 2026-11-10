@@ -8,6 +8,10 @@ use lambda_protocol::HostChange;
 use quanta_audio_io::{DeviceId, DeviceInfo, MAX_CHANNELS};
 
 use crate::audio::{StoredDevice, capped};
+use crate::plugin_settings::{MAX_WORKER_CAP, PluginSettings};
+
+/// The refusal of a plug-in setting on a host that runs no plug-ins.
+const NO_PLUGINS: &str = "this engine runs no plug-ins";
 
 /// The error when more than two Tunnel interfaces are given.
 pub const TUNNEL_PATHS: &str = "Tunnel has at most two interfaces (A and B)";
@@ -180,15 +184,17 @@ pub fn extra_devices(
     Ok(list)
 }
 
-/// Applies one settings change of `HostRequest::Change` to `settings`,
+/// Applies one settings change of `HostRequest::Change` to `settings`, or
+/// to the plug-in settings `plugins` (`None`: the host runs no plug-ins),
 /// with the checks of the command line, for a show on `clock` with the
 /// listed `devices`. A block size must be 1 to 1024.
 ///
 /// # Errors
-/// The value is not valid; `settings` may hold earlier changes of the
-/// same request, so the caller drops them.
+/// The value is not valid; `settings` and `plugins` may hold earlier
+/// changes of the same request, so the caller drops them.
 pub fn change(
     settings: &mut crate::Settings,
+    plugins: &mut Option<PluginSettings>,
     change: &HostChange,
     clock: &ClockSource,
     devices: &[DeviceInfo],
@@ -233,6 +239,24 @@ pub fn change(
         }
         HostChange::Devices(uids) => {
             settings.devices = extra_devices(&settings.devices, uids, clock, devices)?;
+        }
+        HostChange::RackFloor {
+            platform,
+            block,
+            floor_us,
+        } => {
+            let plugins = plugins.as_mut().ok_or(NO_PLUGINS)?;
+            plugins.set_floor((*platform).into(), *block, *floor_us)?;
+        }
+        HostChange::ResetRackFloors => plugins.as_mut().ok_or(NO_PLUGINS)?.table = None,
+        HostChange::PluginWorkers(workers) => {
+            let plugins = plugins.as_mut().ok_or(NO_PLUGINS)?;
+            if !(1..=MAX_WORKER_CAP).contains(workers) {
+                return Err(format!(
+                    "the plug-in worker cap must be 1 to {MAX_WORKER_CAP}"
+                ));
+            }
+            plugins.max_workers = *workers;
         }
     }
     Ok(())

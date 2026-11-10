@@ -9,9 +9,10 @@ use std::fmt;
 use std::time::Duration;
 
 use lambda_engine::plan::BlockFrames;
-use lambda_engine::rack::{MixedQualification, Qualification, RackRules};
+use lambda_engine::rack::{MAX_RACK_FRAMES, MixedQualification, Qualification, RackRules};
 use lambda_model::PluginPlatform;
 use lambda_model::cbor::{self, CborError};
+use lambda_protocol::{PluginLimits, RackFloor, RackPlatform};
 
 use crate::paths::{Paths, PathsError, write_atomic};
 
@@ -20,6 +21,13 @@ const VERSION: u16 = 1;
 
 /// The default cap on plug-in worker processes (segments) for one show.
 pub const DEFAULT_MAX_WORKERS: u16 = 16;
+
+/// The largest worker cap that a client can set. The worker ABI has no
+/// limit of its own; a show has at most 64 racks.
+pub const MAX_WORKER_CAP: u16 = 64;
+
+/// The largest rack time floor that a client can set, in µs.
+pub const MAX_FLOOR_US: u32 = 100_000;
 
 /// The platforms of a qualification row: one worker build, or mixed racks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,6 +46,32 @@ impl QualifiedPlatform {
             Self::Native => "native",
             Self::Windows => "windows",
             Self::Mixed => "mixed",
+        }
+    }
+
+    /// True if this system runs racks of the platform: Windows plug-ins
+    /// run under Wine on Linux only.
+    fn runs(self) -> bool {
+        self == Self::Native || cfg!(target_os = "linux")
+    }
+}
+
+impl From<RackPlatform> for QualifiedPlatform {
+    fn from(platform: RackPlatform) -> Self {
+        match platform {
+            RackPlatform::Native => Self::Native,
+            RackPlatform::Windows => Self::Windows,
+            RackPlatform::Mixed => Self::Mixed,
+        }
+    }
+}
+
+impl From<QualifiedPlatform> for RackPlatform {
+    fn from(platform: QualifiedPlatform) -> Self {
+        match platform {
+            QualifiedPlatform::Native => Self::Native,
+            QualifiedPlatform::Windows => Self::Windows,
+            QualifiedPlatform::Mixed => Self::Mixed,
         }
     }
 }
@@ -220,6 +254,66 @@ impl PluginSettings {
     /// The qualification table in use.
     pub fn table(&self) -> Vec<QualifiedBlock> {
         self.table.clone().unwrap_or_else(default_table)
+    }
+
+    /// Sets the floor of the row of `platform` at `block` in the table in
+    /// use, or adds the row: that qualifies a new block size, at the
+    /// operator's risk. The whole table is stored then; a table equal to
+    /// the default is stored as `None`, so later defaults reach it.
+    ///
+    /// # Errors
+    /// The block is not 1 to [`MAX_RACK_FRAMES`], the floor is not 1 to
+    /// [`MAX_FLOOR_US`] µs, or this system does not run the platform.
+    pub fn set_floor(
+        &mut self,
+        platform: QualifiedPlatform,
+        block: u16,
+        floor_us: u32,
+    ) -> Result<(), String> {
+        let block = BlockFrames::new(block)
+            .filter(|block| block.get() <= MAX_RACK_FRAMES)
+            .ok_or(format!(
+                "the rack block size must be 1 to {MAX_RACK_FRAMES} frames"
+            ))?;
+        if !(1..=MAX_FLOOR_US).contains(&floor_us) {
+            return Err(format!("the rack time must be 1 to {MAX_FLOOR_US} µs"));
+        }
+        if !platform.runs() {
+            return Err(format!("this engine runs no {} racks", platform.name()));
+        }
+        let floor = Duration::from_micros(u64::from(floor_us));
+        let mut table = self.table();
+        match (table.iter_mut()).find(|row| row.platform == platform && row.block == block) {
+            Some(row) => row.floor = floor,
+            None => table.push(QualifiedBlock {
+                platform,
+                block,
+                floor,
+            }),
+        }
+        table.sort_by_key(|row| (row.platform, row.block.get()));
+        let mut default = default_table();
+        default.sort_by_key(|row| (row.platform, row.block.get()));
+        self.table = (table != default).then_some(table);
+        Ok(())
+    }
+
+    /// The limits as clients read them: the rows of the platforms that
+    /// this system runs, each marked when it is not a default row.
+    pub fn limits(&self) -> PluginLimits {
+        let default = default_table();
+        PluginLimits {
+            rows: (self.table().iter())
+                .filter(|row| row.platform.runs())
+                .map(|row| RackFloor {
+                    platform: row.platform.into(),
+                    block: row.block.get(),
+                    floor_us: u32::try_from(row.floor.as_micros()).unwrap_or(u32::MAX),
+                    changed: !default.contains(row),
+                })
+                .collect(),
+            max_workers: self.max_workers,
+        }
     }
 
     /// The admission rules for the engine.
@@ -405,6 +499,61 @@ mod tests {
         }));
         assert!(rules.mixed.is_empty());
         assert!(rules.worker_cores);
+    }
+
+    /// One changed row stores the whole table in use with that row; a row
+    /// back at its default value, or a reset, stores `None`, so a later
+    /// change of the defaults reaches this machine.
+    #[test]
+    fn a_changed_floor_stores_the_table_and_the_default_stays_none() {
+        let mut settings = PluginSettings::default();
+        let first = default_table()[0];
+        let micros = u32::try_from(first.floor.as_micros()).unwrap();
+        settings
+            .set_floor(first.platform, first.block.get(), micros + 7)
+            .unwrap();
+        let table = settings
+            .table
+            .clone()
+            .expect("a changed row stores the table");
+        assert_eq!(table.len(), default_table().len());
+        let changed: Vec<_> = settings
+            .limits()
+            .rows
+            .iter()
+            .filter(|row| row.changed)
+            .copied()
+            .collect();
+        assert_eq!(
+            changed,
+            [RackFloor {
+                platform: first.platform.into(),
+                block: first.block.get(),
+                floor_us: micros + 7,
+                changed: true,
+            }]
+        );
+        settings
+            .set_floor(first.platform, first.block.get(), micros)
+            .unwrap();
+        assert_eq!(settings.table, None, "the default again");
+
+        settings
+            .set_floor(QualifiedPlatform::Native, 256, 900)
+            .unwrap();
+        let rules = settings.rules();
+        assert_eq!(
+            rules.floor(PluginPlatform::Native, BlockFrames::new(256).unwrap()),
+            Some(Duration::from_micros(900)),
+            "a new block size is qualified"
+        );
+        for (block, floor) in [(0, 100), (257, 100), (64, 0), (64, MAX_FLOOR_US + 1)] {
+            assert!(
+                settings
+                    .set_floor(QualifiedPlatform::Native, block, floor)
+                    .is_err()
+            );
+        }
     }
 
     /// The settings survive a restart, and the options parse.

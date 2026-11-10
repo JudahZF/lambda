@@ -634,6 +634,10 @@ impl Context {
             budget: settings.budget_percent.map(BudgetPercent::get),
             midi_outputs: settings.midi_outputs.clone(),
             midi_outputs_available: MIDI_OUTPUTS().ok(),
+            plugins: self
+                .plugins
+                .settings()
+                .map(crate::plugin_settings::PluginSettings::limits),
             devices: settings
                 .devices
                 .iter()
@@ -1527,16 +1531,28 @@ impl ControlLoop {
     /// that the running clock uses starts a new session after the answer.
     fn change_settings(&mut self, state: &mut State, changes: &[HostChange]) -> Response {
         let mut settings = self.context.settings.clone();
+        let mut plugins = self.context.plugins.settings().cloned();
         let clock = show_of(state).clock.clone();
         for change in changes {
-            let checked =
-                crate::options::change(&mut settings, change, &clock, &self.context.devices);
+            let checked = crate::options::change(
+                &mut settings,
+                &mut plugins,
+                change,
+                &clock,
+                &self.context.devices,
+            );
             if let Err(reason) = checked {
                 return Response::HostRefused(reason);
             }
         }
         if settings.save(&self.context.paths).is_err() {
             return Response::Failed(Failure::Storage);
+        }
+        if let Some(plugins) = plugins.filter(|new| Some(new) != self.context.plugins.settings()) {
+            if plugins.save(&self.context.paths).is_err() {
+                return Response::Failed(Failure::Storage);
+            }
+            self.context.plugins.set_settings(plugins);
         }
         let effects: Vec<HostEffect> = changes.iter().map(|change| change.effect(&clock)).collect();
         let old = std::mem::replace(&mut self.context.settings, settings);
@@ -2969,6 +2985,153 @@ mod tests {
                 other => seen.push(other),
             }
         }
+    }
+
+    /// The rack time floor is a host setting: a changed row is saved and
+    /// the next session admits racks with it; a reset stores no table, so
+    /// the default table is in use again. Bad values, and any plug-in
+    /// setting on a host without plug-ins, are refused and save nothing.
+    #[test]
+    fn rack_floor_changes_are_saved_and_admission_uses_them() {
+        use crate::plugin_settings::PluginSettings;
+        use lambda_model::{Channel, ChannelId, FxId, FxInstance, Width};
+        use lambda_protocol::{Limit, RackPlatform};
+
+        let root = std::env::temp_dir().join(format!("lambda-rack-floor-{}", uuid::Uuid::now_v7()));
+        let (mut control, session, _hub, _learn) = test_loop(&root);
+        control.context.plugins = PluginSide::fake(PluginSettings {
+            cores: vec![1],
+            ..PluginSettings::default()
+        });
+        // A clockless session: 64 frames at 48 kHz, so the rack has the
+        // whole 1333 µs block.
+        let mut show = session.stop();
+        let plugin = lambda_engine::rack::fake::fake_catalog().remove(0);
+        let fx = FxInstance::plugin(FxId::generate(), Width::Mono, plugin);
+        let mut channel = Channel::new(ChannelId::generate(), "Vocal", Width::Mono);
+        channel.inserts[0] = Some(fx.id);
+        show.fx.push(fx);
+        show.channels.push(channel);
+        let state = control.restart(show, None, Instant::now());
+        let native = |block, floor_us| HostChange::RackFloor {
+            platform: RackPlatform::Native,
+            block,
+            floor_us,
+        };
+        let mut apply = |state: State, changes: Vec<HostChange>| {
+            let mut state = state;
+            let answer = control.change_settings(&mut state, &changes);
+            let Response::HostSettings { settings, effects } = answer else {
+                panic!("{changes:?} is accepted: {answer:?}");
+            };
+            assert!(
+                effects
+                    .iter()
+                    .all(|effect| *effect == HostEffect::NewSession)
+            );
+            let state = control.manual_restart(state, Instant::now());
+            let State::Running(session) = &state else {
+                panic!("the session runs");
+            };
+            let limits: Vec<Limit> = session
+                .control
+                .unadmitted()
+                .unwrap_or_default()
+                .iter()
+                .map(|reason| reason.limit)
+                .collect();
+            (state, settings, limits)
+        };
+        let stored =
+            || PluginSettings::load(&Paths::open(&DataDir::At(root.clone())).unwrap()).unwrap();
+
+        let (next, settings, limits) = apply(state, vec![native(64, 5_000)]);
+        assert_eq!(
+            limits,
+            [Limit::RackWindow],
+            "5000 µs does not fit a 1333 µs block"
+        );
+        let row = settings
+            .plugins
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.changed);
+        assert_eq!(row.map(|row| (row.block, row.floor_us)), Some((64, 5_000)));
+        assert!(stored().table.is_some());
+        let (next, _, limits) = apply(next, vec![native(64, 100)]);
+        assert_eq!(limits, [], "100 µs fits");
+        let (next, settings, _) = apply(next, vec![HostChange::ResetRackFloors]);
+        assert_eq!(stored().table, None, "the default table again");
+        assert!(
+            settings
+                .plugins
+                .unwrap()
+                .rows
+                .iter()
+                .all(|row| !row.changed)
+        );
+        if let State::Running(session) = next {
+            session.stop();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A rack limit out of range, and any plug-in setting on a host that
+    /// runs no plug-ins, is refused with a reason and saves nothing.
+    #[test]
+    fn rack_limits_are_refused_out_of_range_and_without_plugins() {
+        use crate::plugin_settings::PluginSettings;
+        use lambda_protocol::RackPlatform;
+
+        let root =
+            std::env::temp_dir().join(format!("lambda-rack-limits-{}", uuid::Uuid::now_v7()));
+        let (mut control, session, _hub, _learn) = test_loop(&root);
+        control.context.plugins = PluginSide::fake(PluginSettings::default());
+        let mut state = State::Running(Box::new(session));
+        let native = |block, floor_us| HostChange::RackFloor {
+            platform: RackPlatform::Native,
+            block,
+            floor_us,
+        };
+        let stored =
+            || PluginSettings::load(&Paths::open(&DataDir::At(root.clone())).unwrap()).unwrap();
+        let before = stored();
+        for bad in [
+            native(0, 300),
+            native(257, 300),
+            native(64, 0),
+            native(64, 100_001),
+            HostChange::PluginWorkers(0),
+            HostChange::PluginWorkers(65),
+        ] {
+            let answer = control.change_settings(&mut state, std::slice::from_ref(&bad));
+            assert!(matches!(answer, Response::HostRefused(_)), "{bad:?}");
+        }
+        assert_eq!(stored(), before, "a refused change saves nothing");
+
+        control.context.plugins = PluginSide::start(
+            None,
+            None,
+            &Paths::open(&DataDir::At(root.clone())).unwrap(),
+        )
+        .unwrap();
+        for change in [
+            native(64, 300),
+            HostChange::ResetRackFloors,
+            HostChange::PluginWorkers(4),
+        ] {
+            let answer = control.change_settings(&mut state, std::slice::from_ref(&change));
+            assert_eq!(
+                answer,
+                Response::HostRefused("this engine runs no plug-ins".into()),
+                "{change:?}"
+            );
+        }
+        if let State::Running(session) = state {
+            session.stop();
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A settings change from a client is checked as the command line

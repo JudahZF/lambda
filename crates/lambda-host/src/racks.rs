@@ -8,14 +8,18 @@ use std::sync::Arc;
 use lambda_engine::rack::RackConfig;
 
 use crate::paths::{Paths, PathsError};
+use crate::plugin_settings::PluginSettings;
 
-/// The plug-in supervisor and the rules it runs racks with, if any.
+/// The plug-in supervisor and the settings it runs racks with, if any.
 pub(crate) struct PluginSide {
     #[cfg(unix)]
-    supervisor: Option<(
-        crate::plugins::PluginHost,
-        crate::plugin_settings::PluginSettings,
-    )>,
+    supervisor: Option<crate::plugins::PluginHost>,
+    /// The plug-in settings, while the host runs racks. A host settings
+    /// change replaces them; the next session uses them.
+    settings: Option<PluginSettings>,
+    /// The rack host of unit tests, in place of the supervisor.
+    #[cfg(test)]
+    fake: Option<lambda_engine::rack::fake::FakeRacks>,
     cores: Arc<[usize]>,
 }
 
@@ -48,7 +52,7 @@ impl PluginSide {
     ) -> Result<Self, PathsError> {
         #[cfg(unix)]
         if let Some(helpers) = helpers {
-            let settings = crate::plugin_settings::PluginSettings::load(paths)?;
+            let settings = PluginSettings::load(paths)?;
             #[cfg(target_os = "linux")]
             crate::plugins::avoid_cores(&settings.cores);
             let config = crate::plugins::SupervisorConfig {
@@ -65,41 +69,70 @@ impl PluginSide {
                 })?;
             return Ok(Self {
                 cores: settings.cores.clone().into(),
-                supervisor: Some((supervisor, settings)),
+                supervisor: Some(supervisor),
+                settings: Some(settings),
+                #[cfg(test)]
+                fake: None,
             });
         }
         let _ = (helpers, folders, paths);
         Ok(Self {
             #[cfg(unix)]
             supervisor: None,
+            settings: None,
+            #[cfg(test)]
+            fake: None,
             cores: Arc::from([]),
         })
     }
 
-    /// True when the plug-in supervisor runs.
-    #[cfg_attr(
-        not(unix),
-        expect(clippy::unused_self, reason = "only Linux and macOS have a supervisor")
-    )]
+    /// Racks on the in-process fake workers with `settings`, for unit
+    /// tests. The DSP threads avoid no core.
+    #[cfg(test)]
+    pub(crate) fn fake(settings: PluginSettings) -> Self {
+        Self {
+            #[cfg(unix)]
+            supervisor: None,
+            settings: Some(settings),
+            fake: Some(lambda_engine::rack::fake::FakeRacks::new()),
+            cores: Arc::from([]),
+        }
+    }
+
+    /// The plug-in settings, while the host runs racks.
+    pub(crate) fn settings(&self) -> Option<&PluginSettings> {
+        self.settings.as_ref()
+    }
+
+    /// Replaces the plug-in settings, after the host saved them. The next
+    /// session admits racks with them. The plug-in cores stay until the
+    /// program starts again.
+    pub(crate) fn set_settings(&mut self, settings: PluginSettings) {
+        if self.settings.is_some() {
+            self.settings = Some(settings);
+        }
+    }
+
+    /// True when the host runs racks: the plug-in supervisor runs.
     pub(crate) fn running(&self) -> bool {
-        #[cfg(unix)]
-        let running = self.supervisor.is_some();
-        #[cfg(not(unix))]
-        let running = false;
-        running
+        self.settings.is_some()
     }
 
     /// The engine's rack configuration for a new session, or `None`.
-    #[cfg_attr(
-        not(unix),
-        expect(clippy::unused_self, reason = "only Linux and macOS have a supervisor")
-    )]
     pub(crate) fn racks(&self) -> Option<RackConfig> {
+        let rules = self.settings.as_ref()?.rules();
+        #[cfg(test)]
+        if let Some(fake) = &self.fake {
+            return Some(RackConfig {
+                host: Box::new(fake.clone()),
+                rules,
+            });
+        }
         #[cfg(unix)]
-        if let Some((supervisor, settings)) = &self.supervisor {
+        if let Some(supervisor) = &self.supervisor {
             return Some(RackConfig {
                 host: Box::new(supervisor.handle()),
-                rules: settings.rules(),
+                rules,
             });
         }
         None
@@ -119,7 +152,7 @@ impl PluginSide {
     )]
     pub(crate) fn rescan(&self) -> Option<u64> {
         #[cfg(unix)]
-        if let Some((supervisor, _)) = &self.supervisor {
+        if let Some(supervisor) = &self.supervisor {
             return Some(supervisor.handle().rescan());
         }
         None
@@ -132,7 +165,7 @@ impl PluginSide {
     )]
     pub(crate) fn scans(&self) -> u64 {
         #[cfg(unix)]
-        if let Some((supervisor, _)) = &self.supervisor {
+        if let Some(supervisor) = &self.supervisor {
             return supervisor.handle().scans();
         }
         0
@@ -143,6 +176,6 @@ impl PluginSide {
     pub(crate) fn handle(&self) -> Option<crate::plugins::Plugins> {
         self.supervisor
             .as_ref()
-            .map(|(supervisor, _)| supervisor.handle())
+            .map(crate::plugins::PluginHost::handle)
     }
 }
