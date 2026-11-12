@@ -227,7 +227,11 @@ impl Editors {
     /// [`Editors::take`].
     #[cfg_attr(
         not(target_os = "linux"),
-        expect(clippy::unused_self, reason = "only Linux streams editors")
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "only Linux streams editors"
+        )
     )]
     pub(crate) fn request(
         &self,
