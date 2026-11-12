@@ -508,8 +508,9 @@ fn plugin_settings_fit_by_class_not_name() {
 }
 
 /// Spec: a block drags onto an FX of its strip, and the two swap with one
-/// `MoveFx`, so a strip with no free position can swap too. A press that
-/// moves less than the drag threshold is a tap: it selects the insert.
+/// `MoveFx`, so a strip with no free position can swap too. The target
+/// says "Swap" during the drag. A press that moves less than the drag
+/// threshold is a tap: it selects the insert.
 #[test]
 fn a_drag_onto_an_fx_swaps_and_a_short_one_is_a_tap() {
     const GATE: FxId = FxId(Uuid::from_u128(0x34));
@@ -528,7 +529,9 @@ fn a_drag_onto_an_fx_swaps_and_a_short_one_is_a_tap() {
     assert_eq!(transactions(&fake), before, "a tap moves nothing");
     assert_eq!(ui.app.view_mut().insert, Some(1), "a tap selects");
 
-    ui.drag(comp, gate, 8, false);
+    ui.drag(comp, gate, 8, true);
+    find(&ui.frames(1), "Swap");
+    ui.release(gate);
     ui.frames(2);
     assert_eq!(last_edits(&fake).len(), 1);
     assert_eq!(

@@ -1221,7 +1221,7 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 
 | Path | Contents | Writer |
 | --- | --- | --- |
-| `settings` | Host settings, CBOR, version 8 | `Settings`, `HostRequest::Change` |
+| `settings` | Host settings, CBOR, version 9 | `Settings`, `HostRequest::Change` |
 | `shows/running.show` | The running show | autosave |
 | `shows/shows/<show-id>.show` | The show library | `ShowStore` |
 | `shows/presets/<preset-id>.preset` | User presets, one preset document each (section 6). Factory presets are not files. | `PresetStore` |

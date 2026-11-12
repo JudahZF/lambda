@@ -121,19 +121,18 @@ pub fn gestures(
 /// What a drop of the FX from `from` on `to` does, in words, or `None`
 /// when it does nothing there.
 fn drop_words(show: &Show, from: InsertSlot, to: InsertSlot, copy: bool) -> Option<&'static str> {
+    let held = show
+        .strip(to.strip)
+        .ok()
+        .and_then(|strip| strip.inserts().get(usize::from(to.index)).copied());
     if copy {
-        let empty = show
-            .strip(to.strip)
-            .ok()
-            .and_then(|strip| strip.inserts().get(usize::from(to.index)).copied())
-            == Some(None);
-        return empty.then_some("Copy here");
+        return (held == Some(None)).then_some("Copy here");
     }
-    let edits = move_insert(show, from, to)?;
-    Some(if edits.len() == 1 {
-        "Move here"
-    } else {
+    move_insert(show, from, to)?;
+    Some(if matches!(held, Some(Some(_))) {
         "Swap"
+    } else {
+        "Move here"
     })
 }
 

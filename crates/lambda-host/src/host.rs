@@ -1163,9 +1163,6 @@ impl Clients {
                     }
                     return None;
                 }
-                if let Request::Plugin(PluginRequest::OpenEditor(fx)) = &body {
-                    self.editors.hold(id, *fx);
-                }
                 let answer = redundancy
                     .answer(id, &body, control, Instant::now())
                     .or_else(|| {
@@ -1179,6 +1176,10 @@ impl Clients {
                     self.inbox
                         .send(id, EngineMessage::Response(request, Box::new(answer)));
                     return None;
+                }
+                // A follower refuses the open above, so it takes no control.
+                if let Request::Plugin(PluginRequest::OpenEditor(fx)) = &body {
+                    self.editors.hold(id, *fx);
                 }
                 if let Request::Subscribe(subscribe) = &body {
                     if subscribe.midi {
