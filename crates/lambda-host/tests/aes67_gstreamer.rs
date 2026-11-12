@@ -23,8 +23,10 @@
 //! peer. It mounts a fresh sysfs, so that the Tunnel network layer sees the
 //! veth link. It needs the `aes67` dev shell of the flake: GStreamer and
 //! its Python bindings, linuxptp, iproute2 and util-linux.
-
+//!
+//! Linux only: it needs Linux namespaces and Linux socket options.
 #![expect(clippy::doc_markdown, reason = "GStreamer is a name, not code")]
+#![cfg(target_os = "linux")]
 
 use std::collections::HashMap;
 use std::env;
@@ -44,8 +46,8 @@ use lambda_host::clients::ClientHandle;
 use lambda_host::{Calibration, DataDir, Host, HostConfig, Paths, Settings};
 use lambda_model::{
     Aes67Receive, Aes67Send, Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId,
-    ClockSource, InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource, PacketTime,
-    PtpDomain, SampleRate, Show, ShowId, SourceSide, StreamId, Tap,
+    ClockSource, InputPatch, IoChannel, OutputPatch, OutputSource, PacketTime, PtpDomain,
+    SampleRate, Show, ShowId, SourceSide, StreamId, Tap,
 };
 use lambda_protocol::{
     Aes67Report, Capabilities, ClientHello, ClientMessage, ClockIdentity, EngineMessage,
@@ -320,12 +322,8 @@ fn show() -> Show {
             Width::Mono,
             BusProfile::In32,
         );
-        let mut channel = Channel::new(
-            ChannelId::generate(),
-            format!("Input {index}"),
-            Width::Mono,
-            InsertCount::Four,
-        );
+        let mut channel =
+            Channel::new(ChannelId::generate(), format!("Input {index}"), Width::Mono);
         channel.sends.push(BusSend::new(bus.id, Tap::PreFader));
         show.patch.inputs.push(InputPatch {
             channel: channel.id,
@@ -381,6 +379,7 @@ impl Watch {
                     meters: Vec::new(),
                     telemetry: true,
                     midi: false,
+                    ..Subscribe::default()
                 }),
             ))
             .unwrap();
@@ -682,7 +681,7 @@ fn passthrough(grandmaster: Grandmaster) -> Run {
     let host = Host::start(HostConfig {
         data: DataDir::At(data),
         calibration: Calibration::Never,
-        plugins: None,
+        ..HostConfig::default()
     })
     .unwrap();
     let mut watch = Watch::new(&host);

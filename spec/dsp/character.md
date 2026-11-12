@@ -47,6 +47,8 @@ frame, before either channel is processed.
 | 10 | `key_hp_enabled` | Key high-pass | none | 0 | 1 | 0 | linear | toggle | Ramp the key blend from 0 to 1 |
 | 11 | `key_hp_freq_hz` | Key high-pass frequency | Hz | 20 | 2000 | 80 | log | continuous | Ramp the filter coefficient b, not Hz |
 
+IDs 10–11 are in group `Key filter`, index 1. The other IDs have no group.
+
 The kernel stores the raw values of `ratio`, `attack_ms`, `release_ms` and
 `auto_release`. It applies the current model's rules to them when they
 change and when the model changes, so the parameter order does not matter.
@@ -120,6 +122,19 @@ For each frame n:
 
 The detector path is steps 2 to 5. The gain path is steps 6 to 8. The key
 high-pass never changes the audio.
+
+### External key
+
+*Added 10 November 2026* (PC only). The character compressor takes an
+external key (`FxKind::takes_key`) under the rules of
+[dynamics.md](dynamics.md), "External key": with key channels, step 2 reads
+the key channels in place of the audio `x`, with one key high-pass state per
+key channel, and `p` is the largest key magnitude over the key channels.
+Steps 6 to 8 act on the audio as before. The gain of key frame n acts on
+audio frame n, which reaches the output 32 frames later, as for its own key.
+Without key channels the kernel is bit-identical to `process`. Listen writes
+the blended key of step 2, one listen channel per key channel. The latency
+stays 32 frames.
 
 ## Equations
 
@@ -327,6 +342,23 @@ M is the ramped mix / 100 and G is `10^(makeup/20)` from the ramped make-up
 `x[n-32]`. With ratio 1:1 (not Bus or FET), colour 0, make-up 0 and mix
 100%, the output is exactly `x[n-32]`, apart from the flush and the sign of
 zero.
+
+## Meters
+
+*Added 9 November 2026.* This value adds to `gain_reduction_db()`; it does
+not change it or the audio.
+
+| ID | key | name | unit | read | group |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `detector_db` | Detector level | dB | max | none |
+
+`detector_db` is `max(L[n])` over the frames of the last block: the level of
+the model's detector in dBFS (step 3 of the signal flow), before a feedback
+model subtracts `R[n-1]`. With an external key it reads the key in use.
+Silence reads the detector floor. A view places
+this level on the static transfer curve. After creation and after reset it
+reads -inf until the next block. The reference vectors do not hold meter values; the `lambda-dsp` tests
+check them.
 
 ## Latency
 

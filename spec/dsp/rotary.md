@@ -33,6 +33,9 @@ caller precondition.
 | 7 | `balance_percent` | Drum/horn balance | % | −100 | 100 | 0 | Linear | continuous | Divide by 100; 20 ms linear ramp of the position |
 | 8 | `spread_percent` | Mic spread | % | 0 | 100 | 50 | Linear | continuous | Divide by 100; 20 ms linear ramp of the fraction |
 
+IDs 3–4 are in group `Horn` (index 1) and IDs 5–6 in group `Drum` (index
+2). The other IDs have no group.
+
 Ramps follow the README rule (`R = round(Fs * 20 / 1000)` frames, the last
 frame lands on the target). Used ramp values are clamped: mix and spread to
 `[0, 1]`, balance to `[-1, 1]`.

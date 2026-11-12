@@ -93,6 +93,7 @@ impl Fixture {
                                     };
                                     128
                                 ],
+                                ..lambda_protocol::MeterFrame::default()
                             });
                             // An accelerated producer exercises the backlog cap, not TCP buffer sizes.
                             for _ in 0..512 {
@@ -802,6 +803,7 @@ fn a_nonreading_meter_client_is_detached_within_the_write_deadline() {
                         meters: Vec::new(),
                         telemetry: false,
                         midi: false,
+                        ..lambda_protocol::Subscribe::default()
                     }),
                 ))
                 .into(),

@@ -2,9 +2,10 @@
 
 use egui::{Align2, Pos2, Sense, Ui};
 use lambda_model::{
-    BusId, BusParam, ChannelParam, Edit, FxId, FxKind, InsertSlot, IoChannel, MAX_LAYER_COLUMNS,
-    MAX_LAYERS, ModelError, ObjectRef, ParamRef, SceneId, SendParam, Show, SourceSide, StreamId,
-    StripRef, TemplateId,
+    BusId, BusParam, ChannelParam, CueParam, Edit, FxId, GeneratorParam, InsertSlot, IoChannel,
+    MAX_DCAS, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS, ModelError, ObjectRef,
+    ParamRef, STRIP_INSERTS, SceneId, SendParam, Show, Signal, SourceSide, StreamId, StripRef,
+    TalkbackParam, TemplateId,
 };
 use lambda_protocol::{
     ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, ProtectSide,
@@ -53,9 +54,8 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
         ObjectRef::Channel(id) => strip_name(StripRef::Channel(id)),
         ObjectRef::Bus(id) => strip_name(StripRef::Bus(id)),
         ObjectRef::Fx(id) => match fx_place(show, edits, id) {
-            Some((kind, slot)) => format!(
-                "{} on {} insert {}",
-                kind.name(),
+            Some((name, slot)) => format!(
+                "{name} on {} insert {}",
                 strip_name(slot.strip),
                 u16::from(slot.index) + 1
             ),
@@ -87,23 +87,36 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
                 || format!("layer {}", short_id(id.0)),
                 |index| format!("layer {}", mixer::letter(index)),
             ),
+        ObjectRef::Dca(id) => show
+            .and_then(|show| show.dca(id).ok())
+            .map_or_else(|| format!("DCA {}", short_id(id.0)), |dca| dca.name.clone()),
+        ObjectRef::MuteGroup(id) => show.and_then(|show| show.mute_group(id).ok()).map_or_else(
+            || format!("mute group {}", short_id(id.0)),
+            |group| group.name.clone(),
+        ),
+        ObjectRef::SoftKey(id) => show
+            .and_then(|show| show.soft_keys.iter().position(|key| key.id == id))
+            .map_or_else(
+                || format!("soft key {}", short_id(id.0)),
+                |index| format!("soft key {}", index + 1),
+            ),
     }
 }
 
-/// The kind and insert position of an FX instance: from the show, or from
+/// The name and insert position of an FX instance: from the show, or from
 /// the edits that were to create it.
-fn fx_place(show: Option<&Show>, edits: &[Edit], id: FxId) -> Option<(FxKind, InsertSlot)> {
+fn fx_place(show: Option<&Show>, edits: &[Edit], id: FxId) -> Option<(String, InsertSlot)> {
     let existing = show.and_then(|show| {
-        let kind = show.fx(id).ok()?.kind;
+        let name = show.fx(id).ok()?.name().to_owned();
         let strip = show.fx_owner(id)?;
         let inserts = show.strip(strip).ok()?.inserts();
         let index = inserts.iter().position(|fx| *fx == Some(id))?;
         let index = u8::try_from(index).ok()?;
-        Some((kind, InsertSlot { strip, index }))
+        Some((name, InsertSlot { strip, index }))
     });
     existing.or_else(|| {
         edits.iter().find_map(|edit| match edit {
-            Edit::CreateFx { fx, slot } if fx.id == id => Some((fx.kind, *slot)),
+            Edit::CreateFx { fx, slot } if fx.id == id => Some((fx.name().to_owned(), *slot)),
             _ => None,
         })
     })
@@ -111,7 +124,7 @@ fn fx_place(show: Option<&Show>, edits: &[Edit], id: FxId) -> Option<(FxKind, In
 
 /// The operator name of a parameter: `Vox fader`, `Threshold of
 /// Compressor on Vox insert 1`.
-fn param_name(show: Option<&Show>, target: ParamRef) -> String {
+pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
     let name = |object: ObjectRef| object_name(show, &[], object);
     match target {
         ParamRef::Channel(id, param) => {
@@ -124,6 +137,8 @@ fn param_name(show: Option<&Show>, target: ParamRef) -> String {
                 ChannelParam::Mute => "mute",
                 ChannelParam::Fader => "fader",
                 ChannelParam::Pan => "pan",
+                ChannelParam::StereoMode => "stereo mode",
+                ChannelParam::StereoWidth => "stereo width",
             };
             format!("{} {what}", name(ObjectRef::Channel(id)))
         }
@@ -132,6 +147,11 @@ fn param_name(show: Option<&Show>, target: ParamRef) -> String {
                 BusParam::Mute => "mute",
                 BusParam::Fader => "fader",
                 BusParam::Pan => "pan",
+                BusParam::FollowPan => "follow pan",
+                BusParam::Trim => "trim",
+                BusParam::InvertLeft => "left polarity",
+                BusParam::InvertRight => "right polarity",
+                BusParam::Delay => "delay",
             };
             format!("{} {what}", name(ObjectRef::Bus(id)))
         }
@@ -164,6 +184,28 @@ fn param_name(show: Option<&Show>, target: ParamRef) -> String {
         ParamRef::Plugin(id, param) => {
             format!("parameter {} of {}", param.0, name(ObjectRef::Fx(id)))
         }
+        ParamRef::DcaFader(id) => format!("{} fader", name(ObjectRef::Dca(id))),
+        ParamRef::DcaMute(id) => format!("{} mute", name(ObjectRef::Dca(id))),
+        ParamRef::MuteGroup(id) => format!("{} switch", name(ObjectRef::MuteGroup(id))),
+        ParamRef::Cue(param) => match param {
+            CueParam::Dim => "the cue dim",
+            CueParam::DimLevel => "the cue dim level",
+            CueParam::Mono => "the cue mono",
+            CueParam::PflTrim => "the PFL trim",
+        }
+        .to_owned(),
+        ParamRef::Generator(param) => match param {
+            GeneratorParam::On => "the generator switch",
+            GeneratorParam::Kind => "the generator kind",
+            GeneratorParam::Frequency => "the generator frequency",
+            GeneratorParam::Level => "the generator level",
+        }
+        .to_owned(),
+        ParamRef::Talkback(param) => match param {
+            TalkbackParam::On => "the talkback switch",
+            TalkbackParam::Level => "the talkback level",
+        }
+        .to_owned(),
     }
 }
 
@@ -200,7 +242,7 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             )
         }
         ModelError::InsertCount { strip: at, count } => format!(
-            "{} has {count} insert positions. A channel has 4 or 8, a bus 4",
+            "{} has {count} insert positions. Every strip has {STRIP_INSERTS}",
             strip(*at)
         ),
         ModelError::NoSuchSlot(at) => format!("{} does not exist", slot(*at)),
@@ -348,12 +390,60 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
         ModelError::TooManyLayers(count) => {
             format!("the show has {count} layers, at most {MAX_LAYERS}")
         }
+        ModelError::SceneLocked(id) => format!(
+            "{} is locked. Unlock it to update it, change its scope or remove it",
+            scene(*id)
+        ),
+        ModelError::TooManyDcas(count) => {
+            format!("the show has {count} DCA groups, at most {MAX_DCAS}")
+        }
+        ModelError::TooManyMuteGroups(count) => {
+            format!("the show has {count} mute groups, at most {MAX_MUTE_GROUPS}")
+        }
+        ModelError::DuplicateMember { group, strip } => format!(
+            "{} lists {} twice",
+            name(ObjectRef::from(*group)),
+            name((*strip).into())
+        ),
+        ModelError::KeyKind(id) => format!("{} cannot take a side-chain key", fx(*id)),
+        ModelError::KeyCycle(id) => {
+            format!("The side-chain key of {} makes a loop", fx(*id))
+        }
+        ModelError::TooManySoftKeys(count) => {
+            format!("the show has {count} soft keys, at most {MAX_SOFT_KEYS}")
+        }
+        ModelError::SoftKeyAction(id) => format!(
+            "the action of {} does not fit its target",
+            name(ObjectRef::SoftKey(*id))
+        ),
+        ModelError::SignalBus { signal, bus } => format!(
+            "{} feeds {}, which does not exist",
+            signal_name(*signal),
+            name(ObjectRef::Bus(*bus))
+        ),
+        ModelError::DuplicateSignalBus { signal, bus } => format!(
+            "{} lists {} twice",
+            signal_name(*signal),
+            name(ObjectRef::Bus(*bus))
+        ),
+        ModelError::FxRule(id) => format!(
+            "A scope names {} twice, or with a group other than Inserts",
+            fx(*id)
+        ),
     };
     capitalized(text)
 }
 
+/// The generator or talkback in words, in a sentence.
+fn signal_name(signal: Signal) -> &'static str {
+    match signal {
+        Signal::Generator => "the generator",
+        Signal::Talkback => "talkback",
+    }
+}
+
 /// `text` with its first letter in upper case, as a sentence starts.
-fn capitalized(text: String) -> String {
+pub fn capitalized(text: String) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
@@ -376,9 +466,6 @@ pub fn reason_text(reason: &Reason) -> String {
             ms(available)
         ),
         Limit::IoChannels => format!("I/O channels: needs {needed}, the backend has {available}"),
-        Limit::Inserts => {
-            format!("Insert positions: needs {needed}, the engine runs {available}")
-        }
         Limit::BusInputs => {
             format!("Bus inputs: needs {needed} connections, the profile has {available}")
         }
@@ -395,7 +482,7 @@ pub fn reason_text(reason: &Reason) -> String {
             format!("Plug-in platform: not qualified at {needed}-frame blocks")
         }
         Limit::RackWindow => format!(
-            "Plug-in rack time: needs {:.3} ms per block, the rack has {:.3} ms",
+            "Plug-in rack time: needs {:.3} ms per block, the rack has {:.3} ms. Lower the rack time in Setup, Plug-ins",
             ms(needed),
             ms(available)
         ),
@@ -427,6 +514,7 @@ impl NoticeText {
     pub fn of(notice: &Notice, show: Option<&Show>) -> Self {
         let (title, message) = match notice {
             Notice::Rejected(rejection) => return Self::rejection(rejection, show),
+            Notice::Note { title, line, .. } => (*title, line.clone()),
             Notice::Invalid(error) => ("Not valid", model_error_text(error, show)),
             Notice::Stale => (
                 "Not applied",
@@ -446,6 +534,9 @@ impl NoticeText {
                     Failure::NotProtected => "This engine has no redundancy role.",
                     Failure::NotSwitched => "The Tunnel master has not switched the group.",
                     Failure::NoMaster => "The engine could not reach the Tunnel master.",
+                    Failure::PresetNotFound => "No preset has this ID.",
+                    Failure::ReadOnly => "A factory preset cannot change.",
+                    Failure::NothingToRecall => "There is no next scene, or no recall to undo.",
                 }
                 .to_owned(),
             ),
@@ -764,7 +855,8 @@ fn line(
     }
 }
 
-/// The notice banner: the title in the fault colour, the first reason,
+/// The notice banner: the title in the fault colour (a note of the UI in
+/// the info colour, or the warn colour when it refused), the first reason,
 /// and at the right Dismiss and, when the line does not show everything,
 /// an action that opens [`Overlay::Reasons`]. Returns true when the
 /// operator dismisses the notice.
@@ -773,9 +865,14 @@ pub fn fault_line(ui: &mut Ui, cx: &mut Cx<'_>) -> bool {
         return false;
     };
     let text = NoticeText::of(notice, cx.mirror.show());
+    let token = match notice {
+        Notice::Note { refused: false, .. } => Token::Info,
+        Notice::Note { refused: true, .. } => Token::Warn,
+        _ => Token::Fault,
+    };
     let mut dismissed = false;
     let mut open = None;
-    line(ui, text.title, Token::Fault, &text.line, |actions| {
+    line(ui, text.title, token, &text.line, |actions| {
         dismissed = action(actions, "Dismiss  Esc", true, false).clicked();
         if text.has_more() {
             let label = match text.details.len() - 1 {
@@ -833,9 +930,8 @@ pub fn link_line(ui: &mut Ui, failure: Option<ConnectError>, connect: bool) -> b
 #[cfg(test)]
 mod tests {
     use lambda_model::{
-        Aes67Receive, BusId, Channel, ChannelId, ClockSource, FxId, FxInstance, FxKind,
-        InsertCount, IoChannel, ModelError, ObjectRef, ParamRef, SampleRate, Show, ShowId,
-        StreamId, Width,
+        Aes67Receive, BusId, Channel, ChannelId, ClockSource, FxId, FxInstance, FxKind, IoChannel,
+        ModelError, ObjectRef, ParamRef, SampleRate, Show, ShowId, StreamId, Width,
     };
     use lambda_protocol::{Limit, Reason, Rejected, Revision};
     use uuid::Uuid;
@@ -857,7 +953,7 @@ mod tests {
         );
         let vox = ChannelId(Uuid::from_u128(2));
         let comp = FxId(Uuid::from_u128(3));
-        let mut channel = Channel::new(vox, "Vox", Width::Mono, InsertCount::Four);
+        let mut channel = Channel::new(vox, "Vox", Width::Mono);
         channel.inserts[1] = Some(comp);
         show.channels.push(channel);
         show.fx
@@ -909,7 +1005,7 @@ mod tests {
         show.channels = (1..=12)
             .map(|n| {
                 let id = ChannelId(Uuid::from_u128(n));
-                Channel::new(id, format!("Ch {n}"), Width::Mono, InsertCount::Four)
+                Channel::new(id, format!("Ch {n}"), Width::Mono)
             })
             .collect();
         let objects = show

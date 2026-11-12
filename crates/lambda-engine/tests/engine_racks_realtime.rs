@@ -18,8 +18,8 @@ use lambda_engine::rack::{Qualification, RackConfig, RackRules};
 use lambda_engine::runtime::Step;
 use lambda_engine::{EngineConfig, start};
 use lambda_model::{
-    Channel, ChannelId, ClockSource, DirectTap, FxId, FxInstance, InputPatch, InsertCount,
-    IoChannel, OutputPatch, OutputSource, Show, ShowId, SourceSide,
+    Channel, ChannelId, ClockSource, DirectTap, FxId, FxInstance, InputPatch, IoChannel,
+    OutputPatch, OutputSource, Show, ShowId, SourceSide,
 };
 use lambda_protocol::{EngineId, RackState};
 
@@ -56,7 +56,7 @@ fn show() -> (Show, Vec<FxId>) {
     );
     let mut ids = Vec::new();
     for index in 0..9_u16 {
-        let mut channel = Channel::new(ChannelId::generate(), "P", Width::Mono, InsertCount::Four);
+        let mut channel = Channel::new(ChannelId::generate(), "P", Width::Mono);
         let mut fx = FxInstance::plugin(FxId::generate(), Width::Mono, fake_catalog()[0].clone());
         fx.plugin.as_mut().unwrap().reserve = 16;
         channel.inserts[1] = Some(fx.id);
@@ -117,8 +117,9 @@ fn racks_play_fail_and_recover_without_allocation_on_the_real_time_side() {
                 }],
                 mixed: Vec::new(),
                 max_workers: 9,
-                cores: vec![1],
+                worker_cores: true,
             },
+            editors: None,
         }),
     };
     let mut engine = start(config, show, NoAlloc).expect("the engine starts");

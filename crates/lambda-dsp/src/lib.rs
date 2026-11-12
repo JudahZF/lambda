@@ -1,25 +1,37 @@
 //! Lambda DSP kernels and the FX catalogue.
 //!
-//! - [`FxKind`] lists the FX kinds, with wire codes, parameters and latency.
+//! - [`FxKind`] lists the FX kinds, with wire codes, parameters and latency;
+//!   [`FxFamily`] groups them for views and pickers.
 //! - [`Kernel`] is the contract for one kernel. [`Fx`] holds an instance of
 //!   any FX kind; [`base::Base`] is the base strip kernel.
+//! - [`Response`] and [`Transfer`] are the settled frequency response and
+//!   static transfer curve of a filter or dynamics kind, for views.
+//!   [`FxKind::meters`] describes the meter values that a kernel publishes
+//!   for views ([`Fx::meters`]).
 //! - Shared helpers: [`SampleRate`], [`Width`], [`KernelConfig`],
 //!   [`Smoother`], [`db_to_gain`], [`gain_to_db`], [`flush_subnormal`].
+//! - [`generator::Generator`] is the signal generator: sine, white or pink
+//!   noise.
 //!
 //! `spec/dsp/` is the written contract for every kernel. Units, buffers and
 //! real-time rules follow `docs/architecture.md` sections 3 and 4.
 
 pub mod base;
 mod catalog;
+mod curve;
 pub mod fx;
+pub mod generator;
 mod kernel;
 mod math;
+mod meter;
 mod param;
 mod smooth;
 
-pub use catalog::{FxKind, UnknownFxKind};
+pub use catalog::{FxFamily, FxKind, UnknownFxKind};
+pub use curve::{Response, Transfer};
 pub use fx::Fx;
 pub use kernel::{Kernel, KernelConfig, MAX_BLOCK_FRAMES, SampleRate, UnsupportedRate, Width};
 pub use math::{SUBNORMAL_FLOOR, db_to_gain, flush_subnormal, gain_to_db};
-pub use param::{ParamDesc, ParamId, ParamKind, Taper, Unit};
+pub use meter::{MAX_METERS, MeterDesc, MeterId, MeterRead};
+pub use param::{ParamDesc, ParamGroup, ParamId, ParamKind, Taper, Unit};
 pub use smooth::{PARAM_RAMP_MS, Smoother};

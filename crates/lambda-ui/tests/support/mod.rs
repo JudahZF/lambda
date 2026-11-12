@@ -4,10 +4,12 @@
 
 #![allow(dead_code, reason = "each test file uses part of the fixture")]
 
+pub mod harness;
+
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelTemplate, ClockSource,
-    FxId, FxInstance, FxKind, InsertCount, ParamValues, SampleRate, Show, ShowId, Tap, TemplateFx,
-    TemplateId, Width,
+    FxId, FxInstance, FxKind, ParamValues, SampleRate, Show, ShowId, Tap, TemplateFx, TemplateId,
+    Width,
 };
 use std::cell::RefCell;
 use std::num::NonZeroU16;
@@ -41,18 +43,18 @@ pub fn demo_show() -> Show {
         SampleRate::Hz48000,
         ClockSource::Tunnel,
     );
-    let mut kick = Channel::new(KICK, "Kick", Width::Mono, InsertCount::Four);
+    let mut kick = Channel::new(KICK, "Kick", Width::Mono);
     kick.inserts[1] = Some(COMP);
     kick.sends = vec![
         BusSend::new(MAIN, Tap::PostFader),
         BusSend::new(MON, Tap::PreFader),
     ];
-    let mut vox = Channel::new(VOX, "Vox", Width::Mono, InsertCount::Eight);
+    let mut vox = Channel::new(VOX, "Vox", Width::Mono);
     vox.sends = vec![
         BusSend::new(MAIN, Tap::PostFader),
         BusSend::new(VERB, Tap::PostFader),
     ];
-    let mut keys = Channel::new(KEYS, "Keys", Width::Stereo, InsertCount::Four);
+    let mut keys = Channel::new(KEYS, "Keys", Width::Stereo);
     keys.sends = vec![BusSend::new(MAIN, Tap::PostFader)];
     show.channels = vec![kick, vox, keys];
     let main = Bus::new(MAIN, BusPreset::Main, Width::Stereo, BusProfile::In64);
@@ -72,10 +74,14 @@ pub fn demo_show() -> Show {
             Some(TemplateFx {
                 kind: FxKind::HpLp,
                 params: ParamValues::default(),
+                bypass: false,
+                disabled: false,
             }),
             Some(TemplateFx {
                 kind: FxKind::Compressor,
                 params: ParamValues::default(),
+                bypass: false,
+                disabled: false,
             }),
         ],
     }];

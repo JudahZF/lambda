@@ -8,6 +8,7 @@ mod dynamics_extra;
 mod enhancer;
 mod eq_extra;
 mod gated_reverb;
+mod limiter;
 mod modulation;
 mod multiband;
 mod pitch;
@@ -59,6 +60,7 @@ pub(crate) fn render(kind: FxKind) -> Result<(String, Bundle), Error> {
         FxKind::GatedReverb => ("gated_reverb", "gated_reverb.md"),
         FxKind::TransientShaper => ("transient_shaper", "enhancer.md"),
         FxKind::BassEnhancer => ("bass_enhancer", "enhancer.md"),
+        FxKind::Limiter => ("limiter", "limiter.md"),
     };
     let mut cases = Vec::new();
     for rate in SampleRate::ALL {
@@ -295,6 +297,7 @@ fn points(kind: FxKind) -> Vec<Point> {
         FxKind::PitchShift | FxKind::Rotary => pitch::points(kind),
         FxKind::GatedReverb => gated_reverb::points(kind),
         FxKind::TransientShaper | FxKind::BassEnhancer => enhancer::points(kind),
+        FxKind::Limiter => limiter::points(),
         FxKind::Delay => vec![
             (
                 "integer_1ms",
@@ -424,6 +427,7 @@ fn checks(kind: FxKind, changes: &[(u16, f32)]) -> Vec<Check> {
         FxKind::PitchShift | FxKind::Rotary => pitch::checks(kind, changes),
         FxKind::GatedReverb => gated_reverb::checks(kind, changes),
         FxKind::TransientShaper | FxKind::BassEnhancer => enhancer::checks(kind, changes),
+        FxKind::Limiter => limiter::checks(changes),
     }
 }
 
@@ -570,6 +574,7 @@ fn special_cases(
         FxKind::TransientShaper | FxKind::BassEnhancer => {
             enhancer::special_cases(kind, rate, width, cases)
         }
+        FxKind::Limiter => limiter::special_cases(rate, width, cases),
     }
 }
 
@@ -1195,6 +1200,7 @@ fn automation_points(kind: FxKind) -> Option<AutomationPoint> {
         FxKind::PitchShift | FxKind::Rotary => return pitch::automation(kind),
         FxKind::GatedReverb => return gated_reverb::automation(kind),
         FxKind::TransientShaper | FxKind::BassEnhancer => return enhancer::automation(kind),
+        FxKind::Limiter => return Some(limiter::automation()),
 
         FxKind::Compressor => (
             vec![],

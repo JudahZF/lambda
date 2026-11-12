@@ -9,21 +9,37 @@
 //!
 //! It also keeps the latest host report of the engine, for as long as the
 //! session lasts: a link that drops for a moment keeps it until the host
-//! sends a new one.
+//! sends a new one. So too the latest host settings, and what became of
+//! the last settings change.
+//!
+//! An open effect view asks for its detail meters and spectrum with
+//! [`Mirror::watch`] in each frame; the session subscribes to them. The
+//! detail meters of a plug-in also carry its live state: its window and
+//! the display texts of its values ([`Mirror::plugin`]). A plug-in page
+//! that shows a streamed editor asks for its picture with
+//! [`Mirror::watch_picture`] in each frame; the session asks the engine for
+//! the pictures, and the mirror keeps the pixels ([`Mirror::picture`]). The
+//! meters of every strip, the cue bus and the outputs keep the time of
+//! their latest over, for the clip latches ([`crate::meters::Clips`]).
 //!
 //! The mirror never changes the show on its own: an edit shows only after
 //! the engine commits it and the delta comes back.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use lambda_model::{Edit, FxId, FxKind, InsertSlot, ModelError, ObjectRef, Show, StripRef};
+use lambda_model::{
+    Edit, FxId, FxKind, InsertSlot, ModelError, ObjectRef, PluginParamId, Show, StripRef,
+};
 use lambda_protocol::{
-    Aes67Report, Capabilities, Delta, DspLoad, EngineHello, EngineMessage, Failure, HostReport,
-    MeterFrame, NotReady, Reason, RefusalReason, Rejected, Request, RequestId, Response, Revision,
-    RunId, StateMode, Telemetry,
+    Aes67Report, Capabilities, Delta, DspLoad, EditorState, EngineHello, EngineMessage, Failure,
+    HostEffect, HostReport, HostRequest, HostSettings, MeterFrame, NotReady, PluginRequest, Reason,
+    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, Spectrum, SpectrumTap,
+    StateMode, TapLimit, Telemetry,
 };
 
-use crate::meters::{Peak, StripLevels};
+use crate::meters::{FxLevels, Levels, MeterId, Peak, StripLevels};
+use crate::picture::EditorPicture;
 
 /// What a request that waits for its response was.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,9 +58,27 @@ pub enum Pending {
     Scene,
     /// A plug-in request. Its response waits for [`Mirror::take_answer`].
     Plugin,
+    /// A picture of a streamed plug-in editor. It goes to
+    /// [`Mirror::picture`].
+    Picture,
+    /// Input for a streamed plug-in editor. Its answer, also a failure, is
+    /// not a notice: the picture says who holds the editor.
+    Input,
     /// A hand-over or another redundancy request. Its result comes in the
     /// host report; a refusal becomes the notice.
     Redundancy,
+    /// A host request. Settings go to [`Mirror::host_settings`]; a change
+    /// also sets [`Mirror::host_outcome`]; a failure becomes the notice.
+    Host(HostRequest),
+}
+
+/// What became of the last settings change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostOutcome {
+    /// The host saved it. When each change takes effect, in order.
+    Applied(Vec<HostEffect>),
+    /// The host refused it, for this reason. Nothing changed.
+    Refused(String),
 }
 
 impl Pending {
@@ -53,11 +87,17 @@ impl Pending {
         match request {
             Request::Subscribe(_) => Self::Subscribe,
             Request::Transaction(transaction) => Self::Transaction(transaction.edits.clone()),
-            Request::Set(_) => Self::Set,
-            Request::Show(_) => Self::Show,
+            Request::Set(_) | Request::ClearSolo => Self::Set,
+            // A preset answer waits for `take_answer`, as a show answer does.
+            Request::Show(_) | Request::Preset(_) => Self::Show,
             Request::Scene(_) => Self::Scene,
+            Request::Plugin(PluginRequest::Picture { .. } | PluginRequest::StopPicture) => {
+                Self::Picture
+            }
+            Request::Plugin(PluginRequest::Input(..)) => Self::Input,
             Request::Plugin(_) => Self::Plugin,
             Request::HandOver | Request::Peer(_) => Self::Redundancy,
+            Request::Host(request) => Self::Host(request.clone()),
         }
     }
 }
@@ -85,7 +125,10 @@ impl Rejection {
                 ObjectRef::Scene(_)
                 | ObjectRef::Template(_)
                 | ObjectRef::Stream(_)
-                | ObjectRef::Layer(_) => None,
+                | ObjectRef::Layer(_)
+                | ObjectRef::Dca(_)
+                | ObjectRef::MuteGroup(_)
+                | ObjectRef::SoftKey(_) => None,
             })
             .collect()
     }
@@ -150,6 +193,16 @@ pub enum Notice {
     /// A hand-over was refused: the other engine is not ready, for these
     /// reasons (none: it does not follow).
     PeerNotReady(Vec<NotReady>),
+    /// A line from the UI itself, such as what a paste did or why it did
+    /// not. It stays until it is dismissed or another notice comes.
+    Note {
+        /// The title, such as `Paste`.
+        title: &'static str,
+        /// The line.
+        line: String,
+        /// True when the UI refused the action.
+        refused: bool,
+    },
 }
 
 /// The UI's copy of the engine state.
@@ -163,12 +216,69 @@ pub struct Mirror {
     subscribed: bool,
     load: Option<DspLoad>,
     pending: BTreeMap<RequestId, Pending>,
+    /// The edits of accepted transactions whose delta did not come yet, by
+    /// the revision that commits them.
+    accepted: BTreeMap<Revision, Vec<Edit>>,
     answers: BTreeMap<RequestId, Response>,
     notice: Option<Notice>,
     meters: HashMap<StripRef, StripLevels>,
+    cue: Levels,
+    /// One per I/O output channel, in channel order.
+    outputs: Vec<Levels>,
     reduction: HashMap<FxId, Peak>,
     telemetry: Option<Telemetry>,
     host: Option<(HostReport, f64)>,
+    host_settings: Option<HostSettings>,
+    host_outcome: Option<HostOutcome>,
+    fx_levels: HashMap<FxId, FxLevels>,
+    plugins: HashMap<FxId, PluginState>,
+    picture: Option<EditorPicture>,
+    /// The plug-in whose editor picture a page showed in the frame since
+    /// the session last took it.
+    picture_watch: Cell<Option<FxId>>,
+    spectrum: Option<SpectrumLevels>,
+    /// What an effect view asked to meter in the frame since the session
+    /// last took it.
+    watch: Cell<Option<Watch>>,
+    /// The instance whose key an effect view listens to in the frame
+    /// since the session last took it.
+    listen: Cell<Option<FxId>>,
+}
+
+/// What an open effect view asks to meter: the detail meters of one FX
+/// instance, and the spectrum of a tap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watch {
+    /// The FX instance.
+    pub fx: FxId,
+    /// The tap to analyse, if the view shows an analyser.
+    pub spectrum: Option<SpectrumTap>,
+}
+
+/// The live state of a running plug-in instance that a view watches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginState {
+    /// Its window on the engine's screen.
+    pub editor: EditorState,
+    /// The latest display text of each value that came, with the value it
+    /// shows.
+    pub texts: HashMap<PluginParamId, (f32, String)>,
+    /// True if the engine's parameter list comes from the running plug-in.
+    pub params: bool,
+    /// The parameter that the operator changed last in the plug-in's
+    /// window.
+    pub touched: Option<PluginParamId>,
+}
+
+/// The latest spectrum of one tap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpectrumLevels {
+    /// The tap.
+    pub tap: SpectrumTap,
+    /// One falling reading per band, in dB. Empty while refused.
+    pub bands: Vec<Peak>,
+    /// Why the engine does not analyse the tap, while it does not.
+    pub refused: Option<TapLimit>,
 }
 
 impl Mirror {
@@ -194,6 +304,23 @@ impl Mirror {
     /// The latest host report and the UI time when it came.
     pub fn host(&self) -> Option<(&HostReport, f64)> {
         self.host.as_ref().map(|(report, at)| (report, *at))
+    }
+
+    /// The latest host settings, from a read or a change.
+    pub fn host_settings(&self) -> Option<&HostSettings> {
+        self.host_settings.as_ref()
+    }
+
+    /// What became of the last settings change.
+    pub fn host_outcome(&self) -> Option<&HostOutcome> {
+        self.host_outcome.as_ref()
+    }
+
+    /// True while a host request like `matches` waits for its answer.
+    pub fn waits_for_host(&self, matches: impl Fn(&HostRequest) -> bool) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::Host(request) if matches(request)))
     }
 
     /// The AES67 state of the latest host report: PTP, the streams that
@@ -235,6 +362,17 @@ impl Mirror {
         &self.pending
     }
 
+    /// The edits of the transactions that the UI sent and that the show
+    /// does not hold yet: those that wait for a response, and those that the
+    /// engine accepted and whose delta did not come.
+    pub fn in_flight(&self) -> impl Iterator<Item = &Edit> {
+        let waiting = self.pending.values().filter_map(|pending| match pending {
+            Pending::Transaction(edits) => Some(edits),
+            _ => None,
+        });
+        waiting.chain(self.accepted.values()).flatten()
+    }
+
     /// Takes the response to a show request, once it came.
     pub fn take_answer(&mut self, id: RequestId) -> Option<Response> {
         self.answers.remove(&id)
@@ -266,9 +404,101 @@ impl Mirror {
         self.meters.get(&strip)
     }
 
+    /// The cue bus meter, after the cue level. No peaks until a frame
+    /// with the cue meter comes.
+    pub fn cue(&self) -> &Levels {
+        &self.cue
+    }
+
+    /// The meter of each I/O output channel, in channel order. Empty until
+    /// a frame with the output meters comes.
+    pub fn outputs(&self) -> &[Levels] {
+        &self.outputs
+    }
+
+    /// The UI time of the latest over of `meter`.
+    pub fn over_at(&self, meter: MeterId) -> Option<f64> {
+        match meter {
+            MeterId::Strip(strip) => self.meters.get(&strip)?.over_at,
+            MeterId::Output(channel) => self.outputs.get(usize::from(channel.0))?.over_at,
+            MeterId::Cue => self.cue.over_at,
+        }
+    }
+
     /// The gain reduction of `fx`, in positive dB.
     pub fn reduction(&self, fx: FxId) -> Option<&Peak> {
         self.reduction.get(&fx)
+    }
+
+    /// The detail meters of `fx`, while an effect view meters it.
+    pub fn fx_levels(&self, fx: FxId) -> Option<&FxLevels> {
+        self.fx_levels.get(&fx)
+    }
+
+    /// The live state of plug-in instance `fx`, once a frame of its detail
+    /// meters came.
+    pub fn plugin(&self, fx: FxId) -> Option<&PluginState> {
+        self.plugins.get(&fx)
+    }
+
+    /// The picture of the streamed editor that the session asks for.
+    pub fn picture(&self) -> Option<&EditorPicture> {
+        self.picture.as_ref()
+    }
+
+    /// Asks for the picture of the editor of `fx`. A page calls it in every
+    /// frame that shows the editor; the session asks the engine at its
+    /// next pump and stops after a frame with no call.
+    pub fn watch_picture(&self, fx: FxId) {
+        self.picture_watch.set(Some(fx));
+    }
+
+    /// Takes the plug-in whose picture a page asked for since the last call.
+    pub(crate) fn take_picture_watch(&self) -> Option<FxId> {
+        self.picture_watch.take()
+    }
+
+    /// Starts an empty picture of `fx`, or ends the picture.
+    pub(crate) fn set_picture(&mut self, fx: Option<FxId>) {
+        self.picture = fx.map(EditorPicture::new);
+    }
+
+    /// The picture of `fx` needs every pixel again: it did not decode.
+    pub(crate) fn picture_broken(&mut self) -> bool {
+        self.picture
+            .as_mut()
+            .is_some_and(|picture| std::mem::take(&mut picture.broken))
+    }
+
+    /// The latest spectrum of `tap`.
+    pub fn spectrum(&self, tap: SpectrumTap) -> Option<&SpectrumLevels> {
+        self.spectrum
+            .as_ref()
+            .filter(|spectrum| spectrum.tap == tap)
+    }
+
+    /// Asks to meter an open effect view. A view calls it in every frame
+    /// that it shows; the session subscribes at its next pump and stops
+    /// after a frame with no call. The last call of a frame wins.
+    pub fn watch(&self, watch: Watch) {
+        self.watch.set(Some(watch));
+    }
+
+    /// Takes what a view asked to meter since the last call.
+    pub(crate) fn take_watch(&self) -> Option<Watch> {
+        self.watch.take()
+    }
+
+    /// Asks to hear the side-chain key of `fx` on the cue bus (key
+    /// listen). A view calls it in every frame that listens; the session
+    /// subscribes at its next pump and stops after a frame with no call.
+    pub fn listen(&self, fx: FxId) {
+        self.listen.set(Some(fx));
+    }
+
+    /// Takes the instance that a view listened to since the last call.
+    pub(crate) fn take_listen(&self) -> Option<FxId> {
+        self.listen.take()
     }
 
     /// The latest telemetry.
@@ -286,12 +516,18 @@ impl Mirror {
         self.notice = None;
     }
 
+    /// Shows a note of the UI as the notice.
+    pub fn note(&mut self, note: Notice) {
+        self.notice = Some(note);
+    }
+
     /// The link closed: no response will come, and deltas stop. The show
     /// and the host report stay for display.
     pub fn disconnected(&mut self) {
         self.hello = None;
         self.subscribed = false;
         self.pending.clear();
+        self.accepted.clear();
     }
 
     /// Takes one engine message at UI time `now`. Returns the state mode
@@ -301,6 +537,10 @@ impl Mirror {
             EngineMessage::Hello(hello) => {
                 self.hello = Some(hello);
                 self.subscribed = false;
+                // The engine sends every text again after the subscription,
+                // and every pixel of a picture.
+                self.plugins.clear();
+                self.picture = None;
                 if matches!(self.notice, Some(Notice::Refused(_))) {
                     self.notice = None;
                 }
@@ -335,6 +575,7 @@ impl Mirror {
         match &response {
             Response::Subscribed(subscribed) => {
                 if let Some(snapshot) = &subscribed.snapshot {
+                    self.accepted.clear();
                     self.show = Some(Show::clone(snapshot));
                     self.revision = subscribed.revision;
                     self.run = self.hello.map(|hello| hello.run);
@@ -343,7 +584,12 @@ impl Mirror {
             }
             Response::Accepted(accepted) => {
                 self.load = Some(accepted.load);
-                if !matches!(self.notice, Some(Notice::Refused(_))) {
+                if let Some(Pending::Transaction(edits)) = &pending
+                    && accepted.revision > self.revision
+                {
+                    self.accepted.insert(accepted.revision, edits.clone());
+                }
+                if !matches!(self.notice, Some(Notice::Refused(_) | Notice::Note { .. })) {
                     self.notice = None;
                 }
             }
@@ -359,9 +605,24 @@ impl Mirror {
             }
             Response::Invalid { error, .. } => self.notice = Some(Notice::Invalid(error.clone())),
             Response::Stale(_) => self.notice = Some(Notice::Stale),
+            Response::Failed(_) if matches!(pending, Some(Pending::Input | Pending::Picture)) => {}
             Response::Failed(failure) => self.notice = Some(Notice::Failed(*failure)),
+            Response::Picture(picture) => {
+                if let Some(shown) = self.picture.as_mut().filter(|shown| shown.fx == picture.fx) {
+                    shown.apply(picture);
+                }
+            }
             Response::PeerNotReady(reasons) => {
                 self.notice = Some(Notice::PeerNotReady(reasons.clone()));
+            }
+            Response::HostSettings { settings, effects } => {
+                self.host_settings = Some(HostSettings::clone(settings));
+                if matches!(pending, Some(Pending::Host(HostRequest::Change(_)))) {
+                    self.host_outcome = Some(HostOutcome::Applied(effects.clone()));
+                }
+            }
+            Response::HostRefused(reason) => {
+                self.host_outcome = Some(HostOutcome::Refused(reason.clone()));
             }
             Response::Done
             | Response::Released(_)
@@ -370,7 +631,9 @@ impl Mirror {
             | Response::ShowChunk(_)
             | Response::Plugins(_)
             | Response::PluginParams(_)
-            | Response::PluginState(_) => {}
+            | Response::PluginState(_)
+            | Response::PresetList(_)
+            | Response::Preset(_) => {}
         }
         if matches!(pending, Some(Pending::Show | Pending::Plugin)) {
             self.answers.insert(id, response);
@@ -388,6 +651,8 @@ impl Mirror {
         }
         if delta.revision == self.revision.next() && show.apply_change(&delta.change).is_ok() {
             self.revision = delta.revision;
+            self.accepted
+                .retain(|revision, _| *revision > delta.revision);
             return None;
         }
         // A gap, or the copy no longer matches the engine: start again.
@@ -407,6 +672,58 @@ impl Mirror {
                     .or_default()
                     .update(reduction.db, now);
             }
+        }
+        if !frame.cue.is_empty() {
+            self.cue.update(&frame.cue, now);
+        }
+        if !frame.outputs.is_empty() {
+            self.outputs
+                .resize_with(frame.outputs.len(), Levels::default);
+            for (levels, db) in self.outputs.iter_mut().zip(&frame.outputs) {
+                levels.update(std::slice::from_ref(db), now);
+            }
+        }
+        for meters in &frame.fx {
+            self.fx_levels
+                .entry(meters.fx)
+                .or_default()
+                .update(meters, now);
+            if let Some(live) = &meters.plugin {
+                let state = self
+                    .plugins
+                    .entry(meters.fx)
+                    .or_insert_with(|| PluginState {
+                        editor: EditorState::None,
+                        texts: HashMap::new(),
+                        params: false,
+                        touched: None,
+                    });
+                state.editor = live.editor.clone();
+                state.params = live.params;
+                state.touched = live.touched;
+                for text in &live.texts {
+                    state.texts.insert(text.id, (text.value, text.text.clone()));
+                }
+            }
+        }
+        if let Some(spectrum) = &frame.spectrum {
+            self.spectrum_frame(spectrum, now);
+        }
+    }
+
+    fn spectrum_frame(&mut self, spectrum: &Spectrum, now: f64) {
+        let levels = match &mut self.spectrum {
+            Some(levels) if levels.tap == spectrum.tap => levels,
+            slot => slot.insert(SpectrumLevels {
+                tap: spectrum.tap,
+                bands: Vec::new(),
+                refused: None,
+            }),
+        };
+        levels.refused = spectrum.refused;
+        levels.bands.resize(spectrum.bands.len(), Peak::default());
+        for (peak, db) in levels.bands.iter_mut().zip(&spectrum.bands) {
+            peak.update(*db, now);
         }
     }
 }

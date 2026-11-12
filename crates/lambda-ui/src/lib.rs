@@ -12,6 +12,7 @@
 //! | [`network`] | [`NetworkLink`]: Tunnel devices, endpoints and routes |
 //! | [`session`] | [`Session`]: hello, subscriptions, requests |
 //! | [`mirror`] | [`Mirror`]: the local show copy, meters, notices |
+//! | [`picture`] | [`picture::EditorPicture`]: the pixels of a streamed plug-in editor |
 //! | [`meters`] | Meter ballistics |
 //! | [`fake`] | [`FakeLink`], a test double that answers like an engine |
 //! | [`edits`] | Transactions and requests of the screens |
@@ -32,6 +33,7 @@ pub mod link;
 pub mod meters;
 pub mod mirror;
 pub mod network;
+pub mod picture;
 pub mod scale;
 pub mod scope;
 pub mod screens;

@@ -12,7 +12,7 @@ use egui::{
 
 use super::{CHIP, CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, fit, radius, shadow, space};
 use crate::meters::{Peak, fraction};
-use crate::scale::Scale;
+use crate::scale::{Format, Scale};
 
 /// Lays out one line of text, cut with an ellipsis at `max_width`.
 pub fn galley(
@@ -145,7 +145,7 @@ pub fn dashed_rect(ui: &Ui, rect: Rect, token: Token, corner: egui::CornerRadius
 }
 
 /// Diagonal hairlines across `rect`: a place that does not exist here,
-/// such as an insert position that a strip does not have.
+/// such as the routing cell of a bus to itself.
 pub fn hatched_rect(ui: &Ui, rect: Rect) {
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     painter.rect_stroke(
@@ -274,6 +274,36 @@ pub fn button(ui: &mut Ui, label: &str, kind: ButtonKind, enabled: bool) -> Resp
         }
         let pos = rect.center() - text.size() / 2.0;
         painter.galley(pos, text, text_token.color());
+        focus_outline(ui, &response, rect);
+    }
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+    response
+}
+
+/// A large primary button of `width` and 44 px, its label in the title
+/// face: the one action that an operator hits during a show (Go).
+pub fn large_button(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> Response {
+    let token = if enabled {
+        Token::AccentText
+    } else {
+        Token::Faint
+    };
+    let text = galley(ui, label, Role::Title, token, width - space::S16);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 44.0), sense);
+    if ui.is_rect_visible(rect) {
+        let fill = match (enabled, response.hovered()) {
+            (false, _) => Token::SegmentOff.color(),
+            (true, false) => Token::Accent.color(),
+            (true, true) => Token::Accent.color().gamma_multiply(0.85),
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, radius::CONTROL, fill);
+        painter.galley(rect.center() - text.size() / 2.0, text, token.color());
         focus_outline(ui, &response, rect);
     }
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
@@ -822,7 +852,10 @@ fn paint_track(ui: &Ui, rect: Rect, position: f32, enabled: bool) -> Rect {
 /// left, the reading at the right, the track under them. Drag moves the
 /// value (Shift: finely); a click alone does not. Ctrl-click (Cmd-click on
 /// macOS) sets `reset`. Returns the new value while the operator moves it.
-/// A disabled slider is faint and does not react.
+/// A disabled slider is faint and does not react. The reading is the
+/// scale's label, which a double-click lets the operator type, or `reading`
+/// when given (a plug-in's own text), which is not typed.
+#[allow(clippy::too_many_arguments, reason = "one control's facts")]
 pub fn slider(
     ui: &mut Ui,
     id: Id,
@@ -831,6 +864,7 @@ pub fn slider(
     scale: Scale,
     reset: f32,
     enabled: bool,
+    reading: Option<&str>,
 ) -> Option<f32> {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE * 2.0), Sense::hover());
@@ -857,15 +891,34 @@ pub fn slider(
         Token::Dim,
         width / 2.0,
     );
-    paint_text(
-        ui,
-        label_row.right_center(),
-        Align2::RIGHT_CENTER,
-        scale.label(shown),
-        Role::Mono,
-        if enabled { Token::Text } else { Token::Dim },
-        width / 2.0,
+    let reading_rect = Rect::from_min_max(
+        Pos2::new(label_row.center().x, label_row.top()),
+        label_row.max,
     );
+    let token = if enabled { Token::Text } else { Token::Dim };
+    let typed = match reading {
+        Some(reading) => {
+            paint_text(
+                ui,
+                reading_rect.right_center(),
+                Align2::RIGHT_CENTER,
+                reading,
+                Role::Mono,
+                token,
+                reading_rect.width(),
+            );
+            None
+        }
+        None => typed_reading(
+            ui,
+            id.with("typed"),
+            reading_rect,
+            enabled,
+            &scale,
+            shown,
+            token,
+        ),
+    };
     let track = paint_track(ui, track_rect, position, enabled);
     focus_outline(ui, &response, track_rect);
     response.widget_info(|| WidgetInfo::slider(enabled, f64::from(shown), name));
@@ -873,6 +926,7 @@ pub fn slider(
     keep_drag(ui, &response, id, target);
     target
         .map(|position| scale.value(position))
+        .or(typed)
         .filter(|target| target.total_cmp(&shown).is_ne())
 }
 
@@ -909,19 +963,20 @@ pub fn inline_slider(
     let position = drag_position(ui, &response, id, scale.position(value));
     let shown = scale.value(position);
     let track = paint_track(ui, track_rect, position, enabled);
-    let response = if width >= 80.0 {
-        paint_text(
+    let (response, typed) = if width >= 80.0 {
+        let reading = Rect::from_min_max(Pos2::new(rect.right() - READING, rect.top()), rect.max);
+        let typed = typed_reading(
             ui,
-            rect.right_center(),
-            Align2::RIGHT_CENTER,
-            scale.label(shown),
-            Role::Mono,
+            id.with("typed"),
+            reading,
+            enabled,
+            &scale,
+            shown,
             Token::Dim,
-            READING,
         );
-        response
+        (response, typed)
     } else {
-        response.on_hover_text(scale.label(shown))
+        (response.on_hover_text(scale.label(shown)), None)
     };
     focus_outline(ui, &response, track_rect);
     response.widget_info(|| WidgetInfo::slider(enabled, f64::from(shown), name));
@@ -929,7 +984,146 @@ pub fn inline_slider(
     keep_drag(ui, &response, id, target);
     target
         .map(|position| scale.value(position))
+        .or(typed)
         .filter(|target| target.total_cmp(&shown).is_ne())
+}
+
+/// The egui memory key of the open typed value: the ID of its reading,
+/// the text so far, and whether the field had its first focus. One typed
+/// value is open at a time.
+fn typing_key() -> Id {
+    Id::new("typed-value")
+}
+
+/// What a typed value did in one frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Typed {
+    /// No field: the caller paints the reading.
+    Closed,
+    /// The field is open in place of the reading.
+    Open,
+    /// The operator pressed Enter on this text. The field is closed.
+    Entered(String),
+}
+
+/// A reading in `rect` that a double-click turns into a text field in its
+/// place, with the reading as the hint. Enter gives the text; Esc
+/// ([`cancel_typing`]) or a click elsewhere closes the field with no
+/// change. A disabled reading does not open.
+pub fn typed(ui: &mut Ui, id: Id, rect: Rect, enabled: bool, hint: &str) -> Typed {
+    let open = ui
+        .data(|data| data.get_temp::<(Id, String, bool)>(typing_key()))
+        .filter(|(owner, ..)| *owner == id);
+    let Some((_, mut text, focused)) = open else {
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let response = ui.interact(rect, id.with("reading"), sense);
+        if response.double_clicked() {
+            ui.data_mut(|data| data.insert_temp(typing_key(), (id, String::new(), false)));
+        }
+        return Typed::Closed;
+    };
+    let field = egui::TextEdit::singleline(&mut text)
+        .id(id.with("field"))
+        .font(Role::Mono.font())
+        .hint_text(
+            egui::RichText::new(hint)
+                .font(Role::Mono.font())
+                .color(Token::Dim.color()),
+        )
+        .margin(egui::Margin::symmetric(4, 0))
+        .desired_width(rect.width());
+    let response = ui.put(rect, field);
+    if !focused {
+        response.request_focus();
+    } else if !response.has_focus() {
+        ui.data_mut(|data| data.remove::<(Id, String, bool)>(typing_key()));
+        let entered =
+            response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        return if entered {
+            Typed::Entered(text)
+        } else {
+            Typed::Closed
+        };
+    }
+    ui.data_mut(|data| data.insert_temp(typing_key(), (id, text, true)));
+    Typed::Open
+}
+
+/// Closes the open typed value, if any, with no change. Returns true when
+/// one was open: Esc then does nothing else.
+pub fn cancel_typing(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|data| {
+        let open = data.get_temp::<(Id, String, bool)>(typing_key()).is_some();
+        data.remove::<(Id, String, bool)>(typing_key());
+        open
+    })
+}
+
+/// The reading of `shown` on `scale` at the right of `rect`, which a
+/// double-click turns into a typed value ([`typed`]). Returns the typed
+/// value, in the scale's range, when the operator presses Enter on one
+/// that reads ([`parse_value`]).
+pub fn typed_reading(
+    ui: &mut Ui,
+    id: Id,
+    rect: Rect,
+    enabled: bool,
+    scale: &Scale,
+    shown: f32,
+    token: Token,
+) -> Option<f32> {
+    let reading = scale.label(shown);
+    match typed(ui, id, rect, enabled, &reading) {
+        Typed::Closed => {
+            paint_text(
+                ui,
+                rect.right_center(),
+                Align2::RIGHT_CENTER,
+                reading,
+                Role::Mono,
+                token,
+                rect.width(),
+            );
+            None
+        }
+        Typed::Open => None,
+        Typed::Entered(text) => parse_value(scale, &text),
+    }
+}
+
+/// The value that `text` gives on `scale`, in its range: a number with an
+/// optional unit (`-6`, `-6 dB`, `2k` or `2 kHz` for hertz, `1.5 s` for
+/// milliseconds), `L30`, `C` or `R30` for pan, and `off` or `-inf` for
+/// the bottom of a scale that goes to off. `None` when it does not read.
+pub fn parse_value(scale: &Scale, text: &str) -> Option<f32> {
+    let text = text.trim().to_lowercase();
+    if scale.min == f32::NEG_INFINITY && matches!(text.as_str(), "off" | "-inf" | "-∞") {
+        return Some(f32::NEG_INFINITY);
+    }
+    let split = text
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '+' | '-' | '.')))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let unit = unit.trim();
+    let value = match (scale.format, unit) {
+        (Format::Pan, "c") if number.is_empty() => 0.0,
+        (Format::Pan, side) if number.is_empty() && !side.is_empty() => {
+            let (side, amount) = side.split_at(1);
+            let amount: f32 = amount.trim().parse().ok()?;
+            match side {
+                "l" => -amount,
+                "r" => amount,
+                _ => return None,
+            }
+        }
+        (Format::Hz, "k" | "khz") | (Format::Ms, "s") => number.parse::<f32>().ok()? * 1000.0,
+        _ => number.parse().ok()?,
+    };
+    value.is_finite().then(|| value.clamp(scale.min, scale.max))
 }
 
 /// The position that a horizontal track gives for this frame's input. The
@@ -953,6 +1147,31 @@ fn horizontal_target(
     let fine = if fine { 0.1 } else { 1.0 };
     let delta = response.drag_delta().x / track.width() * fine;
     Some((position + delta).clamp(0.0, 1.0))
+}
+
+/// Where a drag drops, under the pointer: an accent wash and ring over
+/// everything else, and `words` that say what the drop does, such as
+/// "Move here".
+pub fn drop_target(ui: &Ui, rect: Rect, corner: egui::CornerRadius, words: &str) {
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        Id::new("drop-target"),
+    ));
+    painter.rect_filled(rect, corner, Token::Accent.color().gamma_multiply(0.18));
+    painter.rect_stroke(
+        rect,
+        corner,
+        Stroke::new(space::S2, Token::Accent.color()),
+        StrokeKind::Inside,
+    );
+    let words = galley(ui, words, Role::Label, Token::Text, rect.width());
+    painter.galley(
+        Align2::CENTER_CENTER
+            .anchor_size(rect.center(), words.size())
+            .min,
+        words,
+        Token::Text.color(),
+    );
 }
 
 /// An action for a change that cannot be undone, such as a removal. The
@@ -1030,8 +1249,10 @@ fn segment_count(length: f32) -> usize {
 const HOT_DB: f32 = -3.0;
 
 /// A vertical segmented meter in `rect`: one column per peak, fine
-/// segments, the held peak lit, the top segments in the fault colour.
-/// `online` false draws lit segments faint.
+/// segments, the held peak lit, the top segments in the fault colour. The
+/// top segment is the peak lamp: warn while the held peak is within 3 dB
+/// of full scale ([`Peak::lamp`]). `online` false draws lit segments
+/// faint.
 pub fn vertical_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: bool) {
     let columns = peaks.len().max(1);
     #[allow(clippy::cast_precision_loss, reason = "one or two columns")]
@@ -1054,20 +1275,26 @@ pub fn vertical_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: boo
             let lit = level > base_fraction
                 || (held > base_fraction && held <= top_fraction && held > 0.0);
             let hot = top_fraction > fraction(HOT_DB);
+            let token = if online && index + 1 == count && peak.lamp(now) {
+                Token::Warn
+            } else {
+                segment_token(lit, hot, online)
+            };
             painter.rect_filled(
                 Rect::from_min_max(
                     Pos2::new(left, bottom - SEGMENT),
                     Pos2::new(left + column_width, bottom),
                 ),
                 0.0,
-                segment_token(lit, hot, online).color(),
+                token.color(),
             );
         }
     }
 }
 
 /// A horizontal segmented meter in `rect`, one row per peak, filling to
-/// the right.
+/// the right. The last segment is the peak lamp, as in
+/// [`vertical_meter`].
 pub fn horizontal_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: bool) {
     let rows = peaks.len().max(1);
     #[allow(clippy::cast_precision_loss, reason = "one or two rows")]
@@ -1087,15 +1314,32 @@ pub fn horizontal_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: b
                 (index + 1) as f32 / count as f32,
             );
             let hot = top_fraction > fraction(HOT_DB);
+            let token = if online && index + 1 == count && peak.lamp(now) {
+                Token::Warn
+            } else {
+                segment_token(level > base_fraction, hot, online)
+            };
             painter.rect_filled(
                 Rect::from_min_max(
                     Pos2::new(left, top),
                     Pos2::new(left + SEGMENT, top + row_height),
                 ),
                 0.0,
-                segment_token(level > base_fraction, hot, online).color(),
+                token.color(),
             );
         }
+    }
+}
+
+/// A vertical gain-reduction bar in `rect`: a track that fills down from
+/// the top, 0 to 24 dB, in the warn colour.
+pub fn reduction_bar(ui: &Ui, rect: Rect, db: f32) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, Token::SegmentOff.color());
+    let lit = (db / 24.0).clamp(0.0, 1.0);
+    if lit > 0.0 {
+        let fill = Rect::from_min_size(rect.min, Vec2::new(rect.width(), rect.height() * lit));
+        painter.rect_filled(fill, 0.0, Token::Warn.color());
     }
 }
 
@@ -1124,5 +1368,44 @@ pub fn reduction_meter(ui: &Ui, rect: Rect, db: f32) {
             0.0,
             token.color(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_value;
+    use crate::scale::{Curve, Format, Scale};
+
+    /// A typed value reads with or without its unit, in the scale's own
+    /// words (off, L and R, k, s), and stays in the range.
+    #[test]
+    #[allow(clippy::float_cmp, reason = "the parsed values are exact")]
+    fn typed_values_read_with_or_without_a_unit_and_clamp() {
+        let fader = Scale::FADER;
+        for (text, db) in [("-6", -6.0), ("-6 dB", -6.0), ("+3db", 3.0), ("20", 10.0)] {
+            assert_eq!(parse_value(&fader, text), Some(db), "{text}");
+        }
+        for text in ["off", "Off", "-inf"] {
+            assert_eq!(parse_value(&fader, text), Some(f32::NEG_INFINITY), "{text}");
+        }
+        assert_eq!(parse_value(&Scale::TRIM, "off"), None, "trim has no off");
+        for (text, pan) in [("L30", -30.0), ("r 20", 20.0), ("C", 0.0), ("-15", -15.0)] {
+            assert_eq!(parse_value(&Scale::PAN, text), Some(pan), "{text}");
+        }
+        let hz = Scale {
+            min: 20.0,
+            max: 20_000.0,
+            curve: Curve::Log,
+            format: Format::Hz,
+        };
+        assert_eq!(parse_value(&hz, "2k"), Some(2000.0));
+        assert_eq!(parse_value(&hz, "2.5 kHz"), Some(2500.0));
+        assert_eq!(
+            parse_value(&Scale::ALIGN, "0.5 s"),
+            parse_value(&Scale::ALIGN, "500")
+        );
+        for text in ["", "loud", "x1"] {
+            assert_eq!(parse_value(&fader, text), None, "{text:?}");
+        }
     }
 }

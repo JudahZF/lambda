@@ -49,9 +49,6 @@ pub enum Limit {
     /// The I/O channels of the backend.
     #[n(1)]
     IoChannels,
-    /// The insert positions that the engine runs.
-    #[n(2)]
-    Inserts,
     /// The input connections of a bus.
     #[n(3)]
     BusInputs,
@@ -173,7 +170,8 @@ pub enum Failure {
     /// offset is past the end.
     #[n(2)]
     ChunkOrder,
-    /// An uploaded document is not a show of a supported format version.
+    /// An uploaded document is not a show of a supported format version,
+    /// or a saved preset is not valid.
     #[n(3)]
     BadDocument,
     /// A request contains a value this engine does not support.
@@ -194,17 +192,30 @@ pub enum Failure {
     /// The engine could not send the request to the Tunnel master.
     #[n(8)]
     NoMaster,
+    /// No preset has the ID.
+    #[n(9)]
+    PresetNotFound,
+    /// The request would change a factory preset, or save a preset as one.
+    #[n(10)]
+    ReadOnly,
+    /// Go has no next scene, or Undo has no recall to take back. Nothing
+    /// changed.
+    #[n(11)]
+    NothingToRecall,
 }
 
 /// The engine's response to a request. CDDL `response`.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(flat)]
 pub enum Response {
-    /// Done, with no change to the running show (save, an upload chunk).
+    /// Done, with no change to the running show (save, an upload chunk, a
+    /// delete, a rename of a stored show that is not running, a preset
+    /// save, rename or delete).
     #[n(0)]
     Done,
     /// Committed with no admission (parameter sets, scene requests, show
-    /// load), at this revision.
+    /// load, new show, save as, a rename of the running show), at this
+    /// revision.
     #[n(1)]
     Committed(#[n(0)] Revision),
     /// A transaction is admitted and committed.
@@ -260,4 +271,29 @@ pub enum Response {
     /// engine.
     #[n(14)]
     PeerNotReady(#[n(0)] Vec<crate::NotReady>),
+    /// The host settings, after a read or a change. For a change, `effects`
+    /// has one entry per change, in order; for a read it is empty.
+    #[n(15)]
+    HostSettings {
+        /// The settings.
+        #[n(0)]
+        settings: Box<crate::HostSettings>,
+        /// When each change takes effect.
+        #[n(1)]
+        effects: Vec<crate::HostEffect>,
+    },
+    /// The host refused a settings change, for this reason. Nothing
+    /// changed.
+    #[n(16)]
+    HostRefused(#[n(0)] String),
+    /// One page of a preset list.
+    #[n(17)]
+    PresetList(#[n(0)] crate::PresetPage),
+    /// One preset, with its content: the export.
+    #[n(18)]
+    Preset(#[n(0)] Box<lambda_model::Preset>),
+    /// The picture of a plug-in's window since the client's last one
+    /// ([`crate::PluginRequest::Picture`]).
+    #[n(19)]
+    Picture(#[n(0)] Box<crate::Picture>),
 }

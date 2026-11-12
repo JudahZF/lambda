@@ -10,6 +10,8 @@
 //!   section 5).
 //! - The output does not change unless a change means it to: its hash
 //!   equals [`GOLDEN`].
+//! - Meters for effect views (FX detail, cue, outputs, four spectrum taps)
+//!   do not change the output, with any worker count.
 //!
 //! # Update the golden hash
 //!
@@ -23,16 +25,21 @@
 use std::num::NonZeroU16;
 
 use lambda_dsp::{FxKind, ParamId, SampleRate, Width};
+use lambda_engine::control::ClientId;
 use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelTemplate, ClockSource,
-    CueSource, FxId, FxInstance, InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource,
-    ParamValues, Show, ShowId, Solo, SourceSide, Tap, TemplateFx, TemplateId,
+    CueSource, FxId, FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, ParamValues,
+    Show, ShowId, Solo, SourceSide, StripRef, Tap, TemplateFx, TemplateId,
 };
+use lambda_protocol::{EngineMessage, MeterTap, Request, SpectrumTap, Subscribe};
 
 /// The hash of the reference render, per `(target_os, target_arch)`.
-const GOLDEN: &[(&str, &str, u64)] = &[("linux", "x86_64", 0x184c_a711_58ff_9870)];
+const GOLDEN: &[(&str, &str, u64)] = &[
+    ("linux", "x86_64", 0xa5f3_d3af_20a2_e78a),
+    ("macos", "aarch64", 0x451c_6520_9cd0_3f9c),
+];
 
 const MONO_CHANNELS: u16 = 32;
 const STEREO_CHANNELS: u16 = 4;
@@ -53,7 +60,12 @@ fn template() -> ChannelTemplate {
         params
             .0
             .extend(values.iter().map(|&(id, value)| (ParamId(id), value)));
-        Some(TemplateFx { kind, params })
+        Some(TemplateFx {
+            kind,
+            params,
+            bypass: false,
+            disabled: false,
+        })
     };
     ChannelTemplate {
         id: TemplateId::generate(),
@@ -143,12 +155,7 @@ fn channel(index: u16, routing: &Routing) -> Channel {
     } else {
         Width::Stereo
     };
-    let mut channel = Channel::new(
-        ChannelId::generate(),
-        format!("Ch {index}"),
-        width,
-        InsertCount::Four,
-    );
+    let mut channel = Channel::new(ChannelId::generate(), format!("Ch {index}"), width);
     let step = f32::from(index);
     channel.pan = -90.0 + step * 5.0;
     channel.fader_db = -3.0 - f32::from(index % 5);
@@ -199,7 +206,7 @@ fn reference_show() -> Show {
         let (id, width) = (channel.id, channel.width);
         let edits = template
             .edits(channel, u32::from(index), FxId::generate)
-            .expect("the template fits four inserts");
+            .expect("the template fits");
         show.apply(&edits).expect("the template edits are valid");
         show.patch.inputs.push(InputPatch {
             channel: id,
@@ -251,7 +258,7 @@ fn fnv1a(output: &Planar) -> u64 {
         })
 }
 
-fn render(show: &Show, input: &Planar, workers: u16) -> Planar {
+fn offline(show: &Show, workers: u16) -> Offline {
     let config = OfflineConfig {
         fx: lambda_engine::FxKinds::default(),
         block: BlockFrames::new(BLOCK).expect("a valid block size"),
@@ -261,8 +268,11 @@ fn render(show: &Show, input: &Planar, workers: u16) -> Planar {
         },
         workers: NonZeroU16::new(workers).expect("at least one worker"),
     };
-    let mut offline = Offline::new(show.clone(), config).expect("the reference show starts");
-    offline.render(input)
+    Offline::new(show.clone(), config).expect("the reference show starts")
+}
+
+fn render(show: &Show, input: &Planar, workers: u16) -> Planar {
+    offline(show, workers).render(input)
 }
 
 #[test]
@@ -296,5 +306,55 @@ fn reference_show_render_matches_the_golden_hash_with_one_two_and_eight_workers(
              (see the module docs to update it)"
         ),
         None => eprintln!("no golden hash for {platform:?}; actual {hash:#018x}"),
+    }
+}
+
+/// Architecture section 5 (determinism): FX detail meters on every insert,
+/// the cue and output meters and four spectrum taps leave the render
+/// bit-identical, with 1, 2 and 8 workers. The frames prove that every
+/// feature ran.
+#[test]
+fn meters_and_the_analyser_leave_the_render_bit_identical() {
+    let show = reference_show();
+    let input = reference_input();
+    let plain = fnv1a(&render(&show, &input, 1));
+    let channel = |index: usize| StripRef::Channel(show.channels[index].id);
+    let taps = [
+        SpectrumTap::Strip(channel(0), MeterTap::PreFader),
+        SpectrumTap::Strip(channel(33), MeterTap::Input),
+        SpectrumTap::Strip(StripRef::Bus(show.buses[0].id), MeterTap::PostFader),
+        SpectrumTap::Cue,
+    ];
+    for workers in [1, 2, 8] {
+        let mut engine = offline(&show, workers);
+        for (id, tap) in (1..).zip(taps) {
+            let all = id == 1;
+            let subscribe = Subscribe {
+                fx: if all {
+                    show.fx.iter().map(|fx| fx.id).collect()
+                } else {
+                    Vec::new()
+                },
+                cue: all,
+                outputs: all,
+                spectrum: Some(tap),
+                ..Subscribe::default()
+            };
+            engine.client(ClientId(id), Request::Subscribe(subscribe));
+        }
+        let output = engine.render(&input);
+        assert_eq!(fnv1a(&output), plain, "{workers} workers with meters on");
+        let frame = (engine.take_messages().into_iter().rev())
+            .find_map(|outgoing| match outgoing.message {
+                EngineMessage::Meters(frame) if outgoing.to == ClientId(1) => Some(frame),
+                _ => None,
+            })
+            .expect("a meter frame");
+        assert_eq!(frame.fx.len(), show.fx.len());
+        assert!(frame.fx.iter().any(|fx| !fx.values.is_empty()));
+        assert!(frame.cue.iter().all(|peak| peak.is_finite()));
+        assert_eq!(frame.outputs.len(), usize::from(OUTPUTS));
+        let spectrum = frame.spectrum.expect("a spectrum");
+        assert!(spectrum.bands.iter().any(|band| band.is_finite()));
     }
 }

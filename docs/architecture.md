@@ -21,9 +21,9 @@ Other documents:
 | Crate | Internal and product dependencies | Purpose |
 | --- | --- | --- |
 | `lambda-dsp` | nothing in the workspace | Kernels for the base strip operations and every FX kind. The FX catalogue: kinds and parameter descriptors. No threads, no I/O, no allocation after `prepare`. |
-| `lambda-model` | `lambda-dsp` (catalogue only) | The versioned show model: stable IDs, channels, buses, inserts, FX instances, patch, cue bus, scenes, recall safes, MIDI and OSC maps, templates, AES67 streams, surface layers. Validation, edits and migrations. No I/O. |
+| `lambda-model` | `lambda-dsp` (catalogue only) | The versioned show model: stable IDs, channels, buses, inserts, FX instances, patch, cue bus, scenes, recall safes, MIDI and OSC maps, templates, AES67 streams, surface layers. Presets and the factory preset table. Validation, edits and migrations. No I/O. |
 | `lambda-protocol` | `lambda-model` | Control messages, their CBOR encoding, capabilities, admission results, revisions. No transport. The CDDL schema is `spec/protocol.cddl`. |
-| `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), plug-in racks (`rack`, the engine side only), scenes, show store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime, no worker processes. |
+| `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), plug-in racks (`rack`, the engine side only), scenes, show store and preset store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime, no worker processes. |
 | `lambda-client` | `lambda-model`, `lambda-protocol` | The remote engine link, with no audio: the TLS WebSocket + CBOR transport (`RemoteLink`), reconnect after link loss (`Connection`), pairing, DNS-SD browsing (`discover`, `Browser`), and token and pin storage behind `CredentialStore` (`FileStore` on the desktop). Its `wire` module is the wire format that the server shares. It must not depend on `lambda-host` or `lambda-engine`, and must build for `aarch64-linux-android` (section 2). |
 | `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `lambda-client` (`wire`, and a backup's link to its main), `quanta-audio-io`, Tunnel, Superposition (Linux: `sp-rack-lane`, `sp-shared-memory`, `sp-shared-memory-os`, `sp-supervisor`, `sp-protocol`, `sp-wine`) | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, the DNS-SD advertisement, data directory, the redundancy role, the plug-in supervisor (section 8.9). The async runtimes live here and in `lambda-client` only. |
 | `lambda-ui` | `lambda-model`, `lambda-protocol`, `lambda-dsp` | The egui operator UI. Talks to an engine through an `EngineLink` only. |
@@ -112,8 +112,31 @@ call. They match Tunnel `docs/architecture.md` section 10.
   latency is compensated; a bypassed insert keeps its latency. Both the FX
   and delayed dry path run on every block; bypass selects the dry output
   without freezing or resetting either history. An operator's
-  alignment delay is a deliberate offset: it is not compensated, it is not
-  part of the declared latency, and changing it does not recompile.
+  alignment delay (a channel, 0 to 10 ms, before the inserts) or bus delay
+  (0 to 680 ms, after the bus inserts) is a deliberate offset: it is not
+  compensated, it is not part of the declared latency, and changing it does
+  not recompile; it crossfades its taps over 5 ms. A bus also has trim and
+  polarity on its summed sources, before its inserts. Every bus keeps the
+  memory of a full 680 ms delay per side from the plan's start: 130 564
+  bytes per side at 48 kHz and 261 124 at 96 kHz. Admission prices a bus's
+  trim, polarity and delay as one `Op::BusInput` per bus.
+- **Recompile.** A new plan takes over the state of what survives: a strip
+  by its ID and width, an FX instance by its ID, kind and width (also after
+  `MoveFx`), a bus source by its sending strip, that strip's width and the
+  bus, a rack by its strip, width and plug-in IDs. So effects, delay lines
+  and ramps continue. A new strip or send fades in from off (the 10 ms
+  gain ramp). A width change (`Edit::SetWidth`) keeps the strip's ID in
+  the model but rebuilds its path: its strip state, sends, kernels (with
+  the show's values) and rack start again at the new width and fade in.
+  The old path stops at the swap, as a removed strip's path does, and a
+  direct output, which has no fade, changes at once.
+- A stereo channel has a **stereo mode** (L/R, R/L, mono, L/L, R/R, M/S)
+  and a **width** (0 to 100 %), after trim and polarity and before the
+  alignment delay (`spec/dsp/base.md`, "Stereo mode and width"). Both are
+  parameters in the Input scene group; a mode change crossfades over 5 ms
+  and the width ramps, so neither recompiles or clicks. A mono channel has
+  neither. Admission prices them as one `Op::StereoImage` per stereo
+  channel, whatever the values, so a change needs no admission.
 - A channel **direct output** (`OutputSource::Direct`) sends one channel to
   outputs at the channel's width. It is never panned. Its tap
   (`DirectTap`) is one of:
@@ -123,10 +146,94 @@ call. They match Tunnel `docs/architecture.md` section 10.
 
   A pre-insert tap has no insert latency; the other taps have the channel's
   insert latency. The output task delays each direct output to the declared
-  latency, as it does for a bus output. Only a channel with a patched
-  pre-insert output keeps an extra tap buffer. Removing a channel removes
-  its direct outputs. The PC engine runs all three taps
+  latency, as it does for a bus output. Only a strip with a patched
+  pre-insert output, or with a send to a bus that takes its pre-fader
+  sources before the inserts, keeps an extra tap buffer. Removing a channel
+  removes its direct outputs.
+- Each bus sets its **pre-fader point** (`Bus::pre_point`,
+  `Edit::SetPreFaderPoint`): its pre-fader sources come from after the
+  inserts (the default) or from the sending strip's pre-insert tap. The
+  edit makes a new plan: it changes tap buffers and compensation. The bus
+  arrival latency stays that of its latest post-fader source, so a send may
+  change its tap without a new plan; each source keeps the delay of both
+  of its taps and crossfades between them. Each stereo bus has **follow
+  pan** (`BusParam::FollowPan`, a parameter in the Sends scene group): off,
+  its post-fader sources arrive from before the sending strip's pan, with
+  only the send's pan. `spec/dsp/base.md` ("Engine signal widths") has the
+  rules. The PC engine runs all three taps
   (`Capabilities::direct_taps`).
+- A strip's **mute stops every send** of the strip, pre-fader and
+  post-fader, with the 5 ms mute ramp (`spec/dsp/base.md`, "Engine signal
+  widths"). The strip task keeps the mute gain of each frame of a ramp
+  (only a strip with a send keeps it); a bus task applies it to a tap
+  before the mute, before the source's compensation delay. While the mute
+  is settled at unity, a send does no extra work. PFL, the pre-fader meter
+  and the direct outputs read the tap before the mute, so they do not
+  follow it.
+- **DCA groups and mute groups** (`Dca`, `MuteGroup`) have no audio path
+  and no place in a plan. The control thread folds them into the members'
+  fader and mute targets (`spec/dsp/base.md`, "DCA groups and mute
+  groups"): every fader target that goes to a plan is the acting fader,
+  the strip's own dB plus its DCA faders, summed in `f64` in show order
+  and rounded once (`combined_fader_db`); every mute target is the acting
+  mute, the strip's own mute or any group's. A DCA fader set becomes one
+  fader record per member; a DCA mute or a mute group switch becomes one
+  mute record per member; a ramp of a DCA fader steps on the control side
+  as a strip fader ramp does. A group edit (add, remove, move, rename,
+  colour, a member) needs no new plan: the members whose acting values
+  change get new targets, and the strips' own 10 ms gain and 5 ms mute
+  ramps smooth them. A new plan reads the acting values for its install
+  targets and its new strip state. So a group costs no DSP work and no
+  admission; nothing in a plan grows with the groups.
+- The **cue bus monitor** (`CueBus` keys 2 to 6, `ParamRef::Cue`): the
+  PFL trim acts on each PFL source as it enters the cue bus; then mono,
+  the cue level and dim act on the bus, in that order. Each is a ramped
+  primitive (`GainStage`, `StereoImage`) that does nothing while settled
+  at its default, so a show at the defaults renders as before, bit for
+  bit. The cue task keeps one block of PFL trim gains (no allocation).
+  Admission prices the monitor as one `Op::StereoImage` and one
+  `Op::Strip(Stereo)` in the cue task; a PFL source with its trim stays
+  within its `Op::Source` (the cue path has no send gain, pan or on/off
+  ramp). The solo mode is the engine's rule: in exclusive mode a set that
+  turns a solo on also turns every other solo off in the same commit
+  (`Show::solo_rule`), for every sender. `Request::ClearSolo` turns every
+  solo off in one commit; an engine that follows in a protected group
+  refuses it, as it refuses parameter sets.
+- The **signal generator** and **talkback** (`Show` keys 21 and 22,
+  `spec/dsp/generator.md`) are sources of their destination buses, summed
+  after the strip sources and before the bus trim, at unity into every
+  side, with no compensation delay (they need no alignment with
+  programme). So they pass the bus's inserts, delay, mute, fader and pan
+  to wherever the bus goes. The generator plays a sine (a 64-bit phase
+  accumulator), white noise (xorshift32 from a fixed seed) or pink noise
+  (Kellet's filter), at −60 to −18 dBFS, where no kind reaches full scale.
+  Talkback takes one backend input (not a show channel) through a level
+  and an on ramp; an input that the backend does not have reads silence.
+  - **Tasks.** While a bus of the plan reads either, the first layer has
+    one signals task (`Job::Signals`), beside the channel batches. It owns
+    the generator and the talkback stages and writes one mono buffer of
+    each per block; the bus tasks of later layers read them. A silent
+    signal (off, its ramp at zero) writes nothing and costs one check; a
+    bus skips it. A show that uses neither has no signals task and renders
+    as before.
+  - **State.** Every plan holds the signals state and a new plan takes it
+    over at install, so a recompile does not click a running tone or
+    restart the noise. A plan built with no plan before it (an engine
+    start) starts both off, whatever the show holds.
+  - **Parameters** (`ParamRef::Generator`, `ParamRef::Talkback`) need no
+    new plan; scenes and recall safes never hold them, so a recall never
+    starts a tone. The destinations and the talkback input are edits with
+    a new plan; dim on talkback is an edit with none.
+  - **Safety.** The control thread clears both on switches in a show that
+    the engine starts with or loads (as it clears the undo flag; a show
+    that it follows from its main keeps them). The client whose set turned
+    talkback on holds it; its disconnect makes the next tick turn talkback
+    off in one commit. Dim on talkback folds into the cue dim target as a
+    group folds into a fader: the dim acts while Dim is on or talkback is
+    on with its option.
+  - **Cost.** `Op::Generator` (its costliest kind) and `Op::Talkback` in
+    the signals task, and one `Op::Source(Mono)` per destination bus of
+    each. The calibration measures both; the table format is 4.
 - An FX instance whose kind the engine does not run is a **placeholder**.
   `EngineConfig::fx` (and `OfflineConfig::fx`) selects the kinds that run;
   the default (`FxKinds::ALL`) runs the whole catalogue, and the host uses
@@ -138,6 +245,27 @@ call. They match Tunnel `docs/architecture.md` section 10.
   parameter and bypass slots, so edits and recompiles keep them.
   Admission does not reject it. `Capabilities::fx` lists the kinds that
   run; a client derives "placeholder" from that list.
+- An FX instance can be **disabled** (`FxInstance::disabled`, key 7, left
+  out while false; `Edit::SetFxDisabled`). Bypass and disable are
+  different states:
+  - A bypassed instance stays in the plan, with its cost and latency; a
+    bypass change is a parameter (click-free, in scenes).
+  - A disabled instance keeps its position and every setting (values,
+    plug-in state, latency reserve, key), and stays in scenes and presets.
+    The compiler leaves it out of the layout, as an empty position: no
+    kernel, no latency, no cost, no parameter slot and no rack slot, so
+    admission, the load report and the declared latency do not count it.
+    A side-chain key that another instance takes from a strip's tap does
+    not change, but a tap after the inserts loses the disabled instance's
+    latency.
+  - Disable is structure, as the key is: an edit and a new plan, so
+    enabling can be refused (a DSP budget refusal names the instance).
+    Scenes do not hold it, so a recall never changes the structure. A
+    recall still sets the values of a disabled instance in the show; the
+    plan has no slot for them, and the instance runs them when it is
+    enabled. A placeholder can be disabled and enabled as any instance.
+  - Clients read the state from the show: disabled first, then
+    placeholder (`Capabilities::fx`), then bypass.
 - An engine runs AES67 shows only if `EngineConfig::aes67` is true; then
   `Capabilities::aes67` gives its packet times and channel limit. The PC
   engine sets it on Linux. An engine without AES67, such as the Qubit role,
@@ -148,7 +276,8 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - The compiler turns the model into a plan of **task layers**. Layer 0 holds
   channel batches (`BATCH_CHANNELS`, 8 channels per task). Then there is one
   layer per bus depth: buses fed only by channels, then buses fed by those
-  buses. The last layer holds parallel tasks: the cue bus task (only if an
+  buses. A strip with a side-chain key moves to a later layer than its key
+  strip ("Side-chain keys" below). The last layer holds parallel tasks: the cue bus task (only if an
   output plays the cue bus) and the output tasks (`OUTPUT_BATCH`, up to 8
   bus or direct output patch entries per task). After the pool run, the
   lead builds the output block in output patch order (`Plan::output`).
@@ -174,6 +303,73 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - A task writes only buffers that it owns. A bus task gathers its own sources
   from the tap buffers of earlier layers, in a fixed order. So the output is
   bit-identical for any worker count.
+- **Side-chain keys** (`FxInstance::key`, `KeySource`, `Edit::SetKey`).
+  An instance of a kind that takes a key (`FxKind::takes_key`: Compressor,
+  Gate, Expander, DualExpander, CharacterCompressor) may read its detector
+  key from a strip at one of that strip's taps, pre-insert, pre-fader or
+  post-fader (`DirectTap`), in the same block. Without a key it reads its
+  own input, as before (`spec/dsp/dynamics.md`, "External key").
+  - **Scheduling.** The compiler gives each strip a level: a channel is at
+    level 0, a bus at level 1 or more and one more than each strip that
+    sends to it, and a strip with a keyed instance one more than each key
+    strip. Layer L holds the channels of level L (runs of channels in show
+    order, in batches of `BATCH_CHANNELS`) and the buses of level L; an
+    empty level has no layer. So a key strip's task ends in an earlier
+    layer, and the keyed strip's task reads the key tap as a bus task reads
+    its sources. A channel keyed from a channel runs in a second channel
+    layer; a bus keyed from a strip is at least one layer after it. A show
+    without keys has the layers it had before. The model refuses a key that
+    makes a cycle through sends and keys (`ModelError::KeyCycle`, which
+    names the instance), including a key from the instance's own strip at
+    the pre-fader or post-fader tap: those taps come after the instance. A
+    key from its own strip's pre-insert tap is allowed: the strip task
+    keeps that tap before its inserts.
+  - **Alignment.** Let A be the latency of the audio at the instance: the
+    strip's input latency (0 for a channel, the arrival latency for a bus)
+    plus the fixed latency of every insert before it (also when bypassed;
+    a rack has one block plus its reserve). Let K be the latency of the key
+    tap: the key strip's input latency at pre-insert, its strip latency at
+    pre-fader and post-fader. If A is at least K, the instance delays the
+    key by A − K frames, sized at plan time, so key and audio are aligned.
+    The audio is never delayed for a key, so the declared latency does not
+    grow. If K is more than A, the key arrives K − A frames late and is
+    used late by that amount; `Capabilities::key_lags` lists each such
+    instance with its lag, and publishes again when it changes. For
+    example, a channel keyed from another channel's pre-fader tap after a
+    limiter (72 frames at 48 kHz) opens a gate 72 frames (1.5 ms) late;
+    the pre-insert tap of that channel has no lag. An operator's alignment
+    delay or bus delay is part of the tap, not of the compensation.
+  - **Width.** The key has its strip's width. A mono key drives both sides
+    of a stereo instance; a stereo key reaches a mono instance as the
+    larger side, as the detector's stereo link does.
+  - **Buffers and state.** A strip keeps its pre-insert tap buffer also
+    when a key reads it. A keyed instance owns its key copy and
+    compensation delay (one per key channel), in its strip's task. They
+    carry over a recompile with the instance when the key strip, tap,
+    width and delay stages are the same. A key edit makes a new plan.
+  - **Cost.** A keyed instance adds one `Op::Source` at the key width (the
+    copy and the compensation delay, which the calibration already
+    measures) to its strip's task, and a pre-insert key tap adds the tap
+    copy (`Op::IoChannel` per channel) to the key strip, as a direct output
+    does. The calibration format does not change.
+  - **Placeholders.** An instance whose kind the engine does not run has no
+    key path and adds no level. An engine that does not run keys (the
+    Qubit role, for now) keeps the key in the show and runs the instance
+    on its own input.
+  - **Key listen** (`Subscribe::listen`, key 8): a client asks to hear the
+    key of one instance after its key filter, while its effect view is
+    open. The engine takes the listen of the first client in client order
+    that asks. The cue bus then plays that key in place of the solos and
+    its idle source (a mono key on both sides), with no compensation
+    delay, then mono, the cue level and dim. A new subscription without
+    it, or the client's disconnect, ends it. It never changes another
+    output. The lead latches the request before each block (as the
+    analyser taps); the instance's strip task writes the filtered key into
+    the plan's listen buffer, and the cue task reads it in the last layer.
+    Off, it costs one relaxed load per keyed-kind insert and one in the cue
+    task. It is not in admission: one instance at a time listens. An
+    instance that the plan does not run, or a plan with no cue task,
+    leaves the cue bus as it was.
 - Shared buffers and FX state are borrowed through `AtomicRefCell`. The
   layer schedule guarantees that a borrow never conflicts; a conflict is a
   bug and panics in tests.
@@ -202,9 +398,17 @@ code.
   vendor, version, native or Windows), a state blob, normalized parameter
   values by VST3 parameter ID, and a latency reserve in frames. Its
   parameters are not in the static catalogue: the host gives them
-  (`PluginRequest::Params`).
+  (`PluginRequest::Params`), from the running plug-in when it runs, else
+  from the scan. Every label of the instance is the plug-in's name
+  (`FxInstance::name`); `FxKind::name` stays the name of the kind.
 - A **rack** is each contiguous run of plug-in inserts on one strip. Empty
-  insert positions do not split a run; another FX kind does. The strip
+  insert positions do not split a run; another FX kind does, also a
+  placeholder. A disabled instance is an empty position (section 5): a
+  disabled plug-in is not in a rack, and a disabled instance of any kind
+  does not split a run, so the plug-ins on both sides of it make one rack.
+  Its reserve is not in the rack's latency. A change of the disabled state
+  in a rack changes the rack's plug-in IDs, so the rack starts again (the
+  carry-over rule below). The strip
   task runs the rack at its insert position: it reads the rack output of
   the last block (`RackLane::read`), then publishes this block's input
   (`RackLane::publish`) with the bypass of each plug-in. It touches only
@@ -214,7 +418,22 @@ code.
 - The host supplies each rack's lane (bank pair and wake) through
   `RackHost::open`, and receives plug-in values (`set_value`, also each
   ramp step), states (`set_state`) and state saves (`save_state`) on the
-  control thread. Values are not per-block events. A rack carries over a
+  control thread. Values are not per-block events.
+- **Live state.** The engine reads the live state of each running plug-in
+  from the host (`RackHost::live`): its editor window, its own display
+  texts and the parameter of its newest window edit (`PluginLive::touched`). It puts them in the detail meters of a client that subscribes to
+  the instance (`FxMeters::plugin`): every text in the first frame, then
+  the texts that changed. At each meter interval it takes what the
+  plug-ins did on their own (`RackHost::take_news`): a value changed in a
+  plug-in's window is a parameter set with no client, like a MIDI set, so
+  sliders, scenes and every client see it; the state saved when a window
+  closed replaces the show's state, if the show holds one, as
+  `SetPluginState` with no sync back to the plug-in. Editor requests
+  (`PluginRequest::OpenEditor`, `CloseEditor`) go to `RackHost::editor`
+  when the host shows editors (`RackConfig::editors`, the editor mode,
+  which is `Capabilities::plugin_editors`) and the plan runs the plug-in.
+  The pictures and the input of a streamed editor never reach the engine:
+  the host answers them (section 8.9, "Streamed editors"). A rack carries over a
   recompile (same strip, width and plug-in IDs) with its lane and counters;
   the lane gets the new plan's window (`RackLane::set_window`, at plan
   install). A dropped lane ends the rack.
@@ -255,39 +474,246 @@ code.
   window below (segments − 1) × hop margin + the measured floor
   (`RackWindow`), more
   worker processes than the cap (`PluginWorkers`; one per segment, a run of
-  one platform), and racks with no plug-in core set (`PluginCores`). The
+  one platform), and racks when the host has no place for the workers
+  (`PluginCores`, `RackRules::worker_cores`: on Linux, no plug-in core is
+  set; macOS has no plug-in cores and never refuses for this). The
   window is one block period less the schedule bound up to the end of the
   rack's layer, at the admitted worker count. The hop margin is an eighth
   of a block, at least 100 µs. Plug-in CPU is not costed in v1; a rack's
   insert costs two sources (its delays).
+- **Platforms.** `FxKinds` also holds the plug-in platforms that run
+  (`FxKinds::with_platform`). A plug-in of another platform is a
+  placeholder: it makes no rack, has no latency, passes audio and keeps
+  its settings. It is never refused. The host on macOS runs no Windows
+  plug-ins, so they are placeholders there.
 - **Tests.** `rack::fake::FakeRacks` is an in-process host whose workers
   run inside the wake, so offline renders with racks are deterministic for
   any worker count. It can crash, hang and change its latency.
 
+### 5.2 Meters and the analyser
+
+`spec/dsp/base.md` ("Engine meters") gives every meter point. Meter cells
+are atomics in the plan; the control thread reads them about every 33 ms
+(`METER_INTERVAL`) and sends each client one `MeterFrame` with what its
+`Subscribe` asks for. A plan swap starts new cells.
+
+- **Always on**: the strip meters, the gain reduction of each insert and
+  the cue meter (in the cue task, after the cue level).
+- **FX detail meters** (`Subscribe::fx`, `FxMeters`): the sample peaks
+  before and after an insert, and the kernel's meter values
+  (`Kernel::METERS`, `Kernel::meters`; the Meters section of each kind's
+  spec). A plug-in insert reads the input and output of its rack. A
+  bypassed insert's kernel runs on, so its values describe the kernel, not
+  the audio; its gain reduction reads 0. Off, an
+  insert costs one relaxed load per block. On, it adds two peak scans of
+  the block and a few atomic writes. Kernels track their values in every
+  block (at most one comparison or copy per frame), so the calibration
+  measures them and admission stays honest. The engine side of the detail
+  is not in admission: a view meters one or a few effects.
+- **Output meters** (`Subscribe::outputs`): the lead measures each I/O
+  output channel after it builds the output block. Off: one relaxed load
+  per block.
+- **Analyser** (`Subscribe::spectrum`): at most `SPECTRUM_TAPS` (4)
+  different taps at a time, a strip at a meter tap or the cue bus. Slots go
+  to taps in client order; a tap past the limit gets `Spectrum::refused`
+  (`TapLimit`: needed, available) until a slot frees. Clients that ask for
+  the same tap share its slot.
+  - Real-time side. The control thread asks each plan for a source per
+    slot. The lead latches the requests before each block, so a slot has
+    one writer per block. The task that owns the source copies its block
+    (a stereo tap as the mean of its sides) into the slot's staging
+    buffer; after the block the lead pushes it into the slot's `rtrb` ring
+    (`SPECTRUM_RING`, 16 384 samples). A task does not push itself: an
+    `rtrb` producer is not `Sync`, and the owner task runs on any worker.
+    The rings live in the lead, so a plan swap needs no allocation. No
+    FFT, lock or allocation runs on a DSP thread. With no tap, the cost is
+    one relaxed load per task and one on the lead per block.
+  - Control side. At every tick the control thread drains the rings into
+    a history of the latest 16 384 samples at 48 kHz (32 768 at 96 kHz,
+    0.34 s). At the meter rate it applies a Hann window `w`, a real FFT
+    (`realfft`) and sums the power of the bins in each band:
+    `L = 10 log10(4 * sum(|X|^2) / (N * sum(w^2)))` dB, so a sine of peak
+    amplitude A whose main lobe lies in the band reads `20 log10(A)`: a
+    full-scale sine reads 0 dB. 61 bands, 1/6 octave apart (IEC 61260-1
+    base 10): band k (0 to 60) has the centre `1000 * 10^((k - 34) / 20)`
+    Hz, 19.95 Hz to 19 953 Hz, and holds the bins within a factor
+    `10^(1/40)` of it. From about 90 Hz up a sine reads its level within
+    0.05 dB. Lower, a band holds only part of the window's main lobe, so a
+    sine reads up to 1.5 dB low, and up to 3 dB low below 30 Hz, where a
+    band narrower than a bin reads the nearest bin. A tap that the running
+    plan does not have (a removed strip, or no output plays the cue bus)
+    reads silence.
+- **Determinism**: meters only read audio. The render is bit-identical
+  with every meter and the analyser on or off, for any worker count
+  (`engine_golden`).
+- `Capabilities::meters` (`MeterSupport`) says which of these an engine
+  sends. The Qubit role sends none of them, so the field is absent.
+
 ## 6. Identity and persistence
 
 - Every model object has a stable 128-bit ID (UUIDv7). Names and order are
-  separate from IDs.
+  separate from IDs, and so is the width of a strip: `Edit::SetWidth`
+  changes a channel or a bus between mono and stereo, and the strip and
+  its FX instances keep their IDs, values and places in scenes, safes, the
+  MIDI map and the layers. To mono, a channel's stereo-only values go back
+  to their defaults and every reference to them goes. The patch does not
+  move: the show must validate at the new width.
 - Layers (`Layers`, key 16) are the operator's pages of strips for
   surfaces, as on a console: each layer is a row of columns that hold a
-  strip or nothing, and the layer size (8, 12 or 16) says how many a
-  surface shows. No engine runs them; every engine keeps them with the
-  show, so every UI on that engine sees the same layers. A removed strip
-  leaves its columns empty. Layer edits need no new DSP plan.
+  strip, a DCA group, a mute group or nothing (`LayerItem`; its channel
+  and bus codes are those of `StripRef`, so a layer of strips encodes as
+  before), and the layer size (8, 12 or 16) says how many a surface shows.
+  No engine runs them; every engine keeps them with the show, so every UI
+  on that engine sees the same layers. A removed strip or group leaves its
+  columns empty. Layer edits need no new DSP plan.
+- Soft keys (`Show::soft_keys`, key 20, at most 24, absent while empty)
+  are the operator's own keys for a show: a stable ID (`SoftKeyId`), a
+  label, an optional colour and one `SoftKeyAction`: a MIDI map action as
+  one trigger (toggle, set to, recall, scene step; not `SetParam`), clear
+  solo, all channels to source A or B, or the surface actions Mix and Spill.
+  As for layers, no engine runs them; every engine keeps them with the
+  show, and a UI turns a press into a request or a change of its own state.
+  `PutSoftKey`, `RemoveSoftKey` and `MoveSoftKey` need no new DSP plan. A
+  removed object removes the keys that name it, as it removes MIDI
+  bindings.
+- DCA groups (key 17, at most 24) and mute groups (key 18, at most 16)
+  have stable IDs (`DcaId`, `MuteGroupId`; `GroupRef` names either). A
+  group's members are strips, each at most once; a strip may be in several
+  groups. Membership is structure: edits change it (`SetMember`), scenes
+  never do. The DCA fader and mute and the mute group switch are
+  parameters in the Groups scene group (`ParamGroup::Groups`). They belong
+  to no strip, so only a scope rule for every strip holds them, in a
+  scene's scope and in the recall safes. A removed strip leaves every
+  group; a removed group takes its scene values, its MIDI bindings and its
+  layer columns with it. `Show::muted_by` lists the groups that mute a
+  strip, for clients.
+- A scope rule (`ScopeRule`) selects every strip, listed strips, or one FX
+  instance (`StripSet::Fx`, `[2, fx-id]`). An FX rule decides for its
+  instance before the strip rules: with the Inserts group the scope holds
+  the instance's bypass, parameters and plug-in values; with no group it
+  holds none of them, whatever the strip rules say. So one rule puts one
+  instance in or out of a scene's scope, and in the recall safes one rule
+  makes one instance safe from every recall (or not safe in a strip whose
+  inserts are safe). A scope names an instance in at most one rule, with
+  no other group (`ModelError::FxRule`, 58). The rule follows the
+  instance when it moves; removing the instance removes the rule. The
+  edits are the usual ones: `SetSafes` and the scene's scope.
+- `Edit::UpdateFxInScenes { fx, scenes }` copies the current values of one
+  instance (the set that an FX rule holds) into the listed scenes, or into
+  every scene that is not locked when the list is empty. A named scene
+  that is locked refuses the whole edit (`SceneLocked`); with the empty
+  list a locked scene is skipped, and a client counts the skipped scenes
+  from its own show. In each scene the values replace the instance's old
+  values; a scene that did not hold them gets them at their place in
+  capture order, so each parameter stays at most once and in order. The
+  edit does not change a scope: a scene whose scope does not hold the
+  instance keeps the values and does not recall them. It needs no new
+  plan.
+- Scenes (show key 11) store values, never structure. A scene has notes
+  (key 6) and a lock (key 7), each left out of the document at its
+  default. A locked scene keeps its scope and its stored values and cannot
+  be removed (`ModelError::SceneLocked`); its name, number, ramp, notes and
+  lock still change, and it recalls as usual.
+- Scene pointers (`ScenePointers`, show key 19) name the last recalled
+  scene and the next scene. Scenes are in the order of their numbers.
+  `Recall` and `Go` (a recall of the next scene) make the scene the last
+  scene and the scene after it the next scene; past the last scene there
+  is none. Next, Previous and SetNext move only the next scene. The engine
+  commits each pointer change as one `Edit::SetScenePointers` with no new
+  plan, so every client sees it and autosave keeps it. As every
+  `Change::Edits`, it makes a transaction with an older base stale. A
+  removed scene leaves no pointer to it.
+- Undo of a recall: the engine keeps one undo record in memory: the show's
+  value of each parameter that the last recall set, as it was just before
+  it (a running ramp counts as its target), the pointers before it and the
+  scene's ramp time. `SceneRequest::Undo` recalls those values over that
+  ramp time (the recall safes apply, as to every recall), puts the
+  pointers back and drops the record. Values that the operator changed
+  after the recall go back too. A new recall replaces the record. A show
+  load, a new show, an engine restart and an edit that removes an object
+  that the record names (the object of a stored value, or a scene of its
+  pointers) drop it. The pointers' `undo` flag tells clients that a record
+  exists: the engine clears it in a show that it loads or starts with, and
+  in the same commit as an edit that drops the record. MIDI and OSC
+  recalls are scene requests to the engine, so they set the pointers and
+  the record too. An engine that follows in a protected group gets the
+  pointers with the main's edits, but no record.
 - The show document and every protocol message are CBOR (`minicbor`, integer
   map keys, deterministic encoding). `spec/protocol.cddl` is the schema.
 - The show format version is 1. A show section that holds only defaults is
-  left out of the document (the AES67 section, key 15, and the layers,
-  key 16), so a document written before the section existed loads
-  unchanged. A change that an
+  left out of the document (the AES67 section, key 15, the layers,
+  key 16, the DCA and mute groups, keys 17 and 18, the scene pointers,
+  key 19, the soft keys, key 20, the generator and talkback, keys 21 and
+  22, and the cue bus monitor keys 2 to 6), so a document written
+  before the section existed loads unchanged. A change that an
   older document cannot express gets a new format version and a migration
   in `migrate.rs`.
+- Every channel and every bus has 8 insert positions (`STRIP_INSERTS`).
+  A document from before this rule can hold a list of 4. It decodes as
+  those 4, then 4 empty (`cbor::inserts`), so the rest of the code sees 8
+  and the format stays 1. Validation refuses any other length.
+- A channel template fills a new channel's inserts. Each position holds an
+  FX kind, its values, a bypass flag (`TemplateFx` key 2) and a disabled
+  flag (key 4), each left out while false, so older templates load
+  unchanged. A preset FX (`PresetFx`) has the disabled flag at key 4 too,
+  so a strip preset keeps the structure of its inserts.
+- A new show starts from a `Starter` (`Starter::edits`): Empty, Main only,
+  Front of house or Monitors. Every starter holds the Standard template:
+  HP/LP, gate, 4-band EQ and compressor, all at catalogue defaults, with
+  only the EQ in. Front of house adds a stereo main on outputs 1 and 2, one
+  mono channel per input (at most 16; 8 when the count is 0 or not known),
+  each on its input with a post-fader send to main, four mono monitor
+  auxes, and a reverb and a delay return into main. Monitors has the same
+  channels with no main and no sends, and one mono aux per output (at most
+  8; 4 when the count is 0 or not known), each on its output. Every object
+  gets a new ID. A starter patches only I/O channels that exist, so it
+  validates for any counts. Channel faders start at off, so a microphone
+  beside the loudspeakers does not sound before the operator raises its
+  fader; bus faders stay at the model default, 0 dB.
 - The engine owns the running show and autosaves it atomically (temp file,
   fsync, rename, fsync of the directory) on its storage thread, 1 s
   (`AUTOSAVE_DELAY`) after the first commit that is not yet saved. Stopping
   an engine flushes the show.
+- The show library (`ShowStore`) holds stored shows by ID. Show requests
+  list, save, load, upload and download them, and:
+  - `New` makes a show with a new ID from a starter, sized from the
+    engine's I/O channels, with the running show's rate and clock. It
+    replaces the running show as a load does (admission, a restart for
+    another rate, `Change::Show`). It is not stored.
+  - `SaveAs` gives the running show a new ID and name, stores it, and
+    commits it as `Change::Show`. The plan does not change. The entry with
+    the old ID stays.
+  - `Delete` removes a stored show. The running show stays, also when it
+    has that ID.
+  - `Rename` renames a stored show. When the running show has that ID, a
+    `RenameShow` edit renames it too, so clients get the delta.
+- Presets (`Preset`, `lambda_model::preset`) are the settings of one FX
+  (kind, every value, bypass, and a plug-in's reference, values, state and
+  latency reserve) or of a strip's processing (each insert position; a
+  channel's trim, polarity, alignment and pan; the name and colour as an
+  optional part; never the sends). They live in the engine, outside every
+  show, so every show on that engine can use them. A recall copies values
+  into the show: the client gets the preset and sends edits and parameter
+  sets, as Paste does. A show never refers to a preset, so it stays
+  complete without them.
+  - Factory presets are a table in `lambda-model` (`preset/factory.rs`),
+    not files. They are read-only. Their IDs are fixed:
+    `6c616d62-6461-8000-8000-00000000xxxx`, where `xxxx` is the FX kind's
+    wire code and a number. Every ID in that range is read-only.
+  - The preset store (`PresetStore`) keeps one file per user preset.
+    Preset requests list (by FX kind, or FX or strip, in pages of 512),
+    get, save (new or in place, by ID), rename and delete them. A request
+    that would change a factory preset fails with `ReadOnly`. A file that
+    is not a valid preset under its own ID is left out of the list, as in
+    the show library. An engine with no store lists and reads the factory
+    presets only, and a save fails with `Storage`.
+  - Validation refuses a value outside its catalogue range, as for a
+    template, and a name that is blank or over 64 bytes. An encoded preset
+    is at most 960 KiB, so it fits one 1 MiB message: one plug-in state
+    (256 KiB) always fits; a strip preset holds three full ones.
 - Every other file in the data directory (section 8.6) is also written
-  atomically.
+  atomically. A library delete is one file removal, then a sync of the
+  directory.
 
 ## 7. Tests
 
@@ -307,19 +733,33 @@ Tests never touch the user's audio server, MIDI devices or network:
   `/dev/snd/seq` cannot be opened.
 - Host unit tests that start a host without JACK run in a child process
   with a JACK server name that does not exist, so they never connect to the
-  user's server.
+  user's server. A test that starts a host first writes a running show on
+  a device UID that does not exist (or a Tunnel show without interfaces):
+  the first show of a new data directory is on the default device, which
+  exists on macOS.
 - The Tunnel test runs a simulated Tunnel system in virtual time, routing all
   128 inputs and outputs at 96 kHz.
 - WebSocket tests listen on loopback with DNS-SD disabled. The ignored DNS-SD
   test alone advertises on network interfaces; run it only on a test network.
 - `lambda-vectors` tests compare the committed reference files with fresh
-  renders. A kernel change must regenerate them.
+  renders. A kernel change must regenerate them. The bytes are exact only on
+  x86_64 Linux, so the byte comparison runs only there; the check of the
+  traces against their declared measurements runs on every platform.
 - The plug-in tests (`lambda-host` `plugins_jack`) run real workers on a
   private JACK server, with the test plug-ins that the `plugins` dev shell
   builds from source: ZamComp (zam-plugins), and Lambda Test FX
-  (`tools/test-plugins`), a pass-through that crashes, hangs or changes its
-  latency on command, each native and for Windows (mingw-w64). The child
-  test process scans only those folders.
+  (`tools/test-plugins`), a pass-through with a gain that crashes, hangs or
+  changes its latency on command, each native and for Windows (mingw-w64).
+  The child test process scans only those folders.
+- On macOS the plug-in tests (`lambda-host` `plugins_paced`) need no audio
+  device: the offline engine runs the real supervisor, lane and workers,
+  and the test renders one block per block period in real time, on a
+  thread with the worker's real-time time constraint (as a device callback
+  has). They scan only the `plugins` shell's test folder
+  (`SupervisorConfig::folders`) and check that the catalogue holds nothing
+  else. A scan of the standard folders on macOS would load the user's own
+  plug-ins: `/Library/Audio/Plug-Ins/VST3` is absolute, so a temporary
+  `HOME` does not keep a scan out of it.
 
 ## 8. Host
 
@@ -330,15 +770,17 @@ loop and its inputs. Both applications use it (section 9).
 
 | Thread | Priority | Work |
 | --- | --- | --- |
-| `lambda-control` | normal | The control loop (section 8.2). Owns `EngineControl`, the client inbox, the clock, the MIDI and OSC inputs. |
+| `lambda-control` | normal | The control loop (section 8.2). Owns `EngineControl`, the client inbox, the clock, the MIDI ports and the OSC listener. |
 | `lambda-lead` | real-time, at the helpers' level | `Lead::run`: the DSP lead worker. Joins the device workgroup, if there is one. |
 | `lambda-dsp-N` | real-time | The pool helpers. Joins the device workgroup through `WorkerHooks`. |
 | clock I/O thread | set by the backend | The JACK process thread, the AUHAL callback, the Tunnel network thread or the AES67 block thread (`lambda-aes67`, section 8.5). Runs the engine's `IoSide`. |
 | `lambda-ptp`, `lambda-aes67-sap` | `SCHED_FIFO` 81 if allowed; normal | With the AES67 clock: the Tunnel PTP driver, and SAP (section 8.5). |
 | `lambda-storage` | normal | Autosave writes. |
 | `lambda-calibrate` | at the helpers' level | Measures a cost table, then ends. |
-| `lambda-plugins` | normal | The plug-in supervisor (Linux, section 8.9): scans, starts and replaces worker processes, sends values and states. |
-| `lambda-midi`, `lambda-osc` | normal | The input workers. Each is a hub client. |
+| `lambda-devices` | normal | Lists the audio devices for a `HostRequest::Devices` (section 8.2), then ends. |
+| `lambda-plugins` | normal | The plug-in supervisor (Linux and macOS, section 8.9): scans, starts and replaces worker processes, sends values and states. |
+| `lambda-editors`, `lambda-editors-read` | normal | Linux: the relay of the streamed editor (section 8.9): reads the window streamer's socket, keeps the windows' pixels, makes each client's pictures, sends input. |
+| `lambda-midi`, `lambda-osc` | normal | The MIDI and OSC workers: input, and feedback to MIDI outputs and OSC subscribers (section 8.5). Each is a hub client. |
 | `lambda-websocket` | normal | The server's single-thread Tokio runtime (section 8.7). |
 
 The pool size defaults to the performance-core count less one on macOS
@@ -347,7 +789,9 @@ CPU count less one on Linux, at least one, counting the lead. On Linux the
 host first takes the plug-in cores (section 8.9) out of its own CPU mask
 (`sched_setaffinity`), so the count leaves them out, and every thread that
 it starts later keeps off them: the lead, the helpers and the JACK process
-thread, which libjack starts. If the macOS
+thread, which libjack starts. macOS has no core pinning: when the plug-in
+supervisor runs, the default pool leaves one more performance core free
+for the plug-in workers (one less helper). If the macOS
 query fails, it falls back to the available CPU count. The persisted
 `workers` setting overrides this default. Admission picks the fewest workers
 that fit, within the persisted `budget_percent` setting (70% by default).
@@ -368,9 +812,20 @@ DSP priority comes from the clock (`ClockInfo::worker_realtime`):
   workgroup yet. Creating an AudioWorkInterval for Tunnel is deferred to the
   macOS P7 integration; its network runtime has not run on macOS yet.
 
+Plug-in workers are other processes. Superposition gives each worker's
+processing thread its own real-time policy: `SCHED_FIFO` (or rtkit) on
+Linux, a Mach time constraint sized to the block on macOS, which it takes
+when it processes a block and leaves after two idle blocks or to serve a
+control command. A worker does not
+join the device's audio workgroup: Superposition at the pinned revision
+has no workgroup code, so whether a workgroup can span the worker process
+is not known.
+
 On Linux, without `RLIMIT_RTPRIO` or `CAP_SYS_NICE`, the OS refuses the
 promotion and the DSP threads run at normal priority. `HostStatus::lead` and
-`HostStatus::helpers` report the priority that each thread got.
+`HostStatus::helpers` report the priority that each thread got. On macOS
+they report real time without a level, and the status does not say if a
+thread joined the workgroup.
 
 ### 8.2 Control loop and client hub
 
@@ -394,6 +849,32 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
   engine (`Peer`). While the engine follows the other engine of its group
   (section 8.8), a request that changes the running show gets
   `Failed(NotInControl)`. Each pass also runs the redundancy role.
+- The loop answers `Request::Host` itself, before the role and the engine,
+  also while no engine runs and while the role follows: the host settings
+  belong to one host. `Read` answers `HostSettings` with the settings, the
+  MIDI inputs and outputs that exist now and the block sizes that the show's local
+  device reports. `Change` checks every value with the checks of the
+  command line (`options::change`), all or none, saves the settings
+  atomically and applies them; `HostRefused` gives the reason of a bad
+  value, and nothing is saved. The answer has one `HostEffect` per change
+  (`HostChange::effect`): MIDI inputs and outputs open again at once; the block size,
+  the extra devices, the Tunnel interfaces and the AES67 settings start a new session when the
+  running clock uses them, and the worker count, the budget and the
+  plug-in rack limits always do (a host without plug-ins refuses those);
+  the engine name shows in DNS-SD and Tunnel from the next start of the
+  program. A new session takes the path of `Host::restart`, after the
+  answer. A new Tunnel interface stops the Tunnel device, and a new AES67
+  setting stops PTP and SAP; the next clock of that kind starts them again.
+  The control link stays up: the server listens on every interface
+  (section 8.7).
+- `Devices` lists the devices on a `lambda-devices` thread, so the loop and
+  the service watchdog do not wait for the device layer; on Linux each
+  listing opens a JACK client, so nothing lists on a timer. The engine
+  gets the new backends (`EngineControl::set_backends`) and sends new
+  capabilities when they changed; then the loop answers `Done`.
+  `ScanPlugins` asks the plug-in supervisor (section 8.9) for a scan and
+  answers `Done` when it ended, or `Failed(Unsupported)` without a
+  supervisor. `Restart` is `Host::restart` from a client.
 - While no engine runs, the loop checks hellos at once. An accepted hello
   gets the current host report, without an engine hello or capabilities;
   the next session sends those in the normal order. Requests from accepted
@@ -410,17 +891,54 @@ Tunnel, or AES67 in a PTP domain (section 8.5). The host opens the clock, reads 
 channels), loads or measures the cost model, starts the engine, starts the
 lead thread and then gives the engine's `IoSide` to the clock.
 
-- A device clock asks for the show's rate and 64 frames, with all device
-  channels up to 64 in each direction, connected to the physical ports.
-  JACK owns its rate and buffer size; if the device runs at another
-  supported rate, the clock opens at that rate.
+- A device clock asks for the show's rate and the block size of the
+  settings (64 frames by default), with all device channels up to 128 in
+  each direction, connected to the physical ports. JACK owns its rate and
+  buffer size; if the device runs at another supported rate, the clock
+  opens at that rate.
+- On Core Audio, the clock device can run with **extra devices**, a host
+  setting (section 8.6): for example an interface, the built-in microphone
+  and a loopback device. The show's `ClockSource::Local` device stays the
+  clock. The host makes a private aggregate device of the clock device and
+  the connected extras (`quanta_audio_io::Aggregate`); Core Audio corrects
+  the drift of the extras against the clock device. The stream runs on the
+  aggregate, and the clock owns the aggregate; the stream drops first.
+  With no extra device connected, the host opens the clock device alone,
+  as without extras. If Core Audio does not make the aggregate, or leaves a
+  device out, the clock device runs alone, the extras are silent and the
+  host report says why (`HostReport::devices`). JACK has one device: it
+  ignores extras, and the host refuses them on a JACK clock.
+- **The channel layout does not move.** The engine's I/O channels are the
+  clock device's channels, then the channels of each extra device in the
+  order of the list, with the counts that the settings stored when the
+  operator added it; at most 128 in each direction. A patch is an index
+  into this layout (`IoChannel`), so a shift would send audio to the wrong
+  outputs. A missing extra device keeps its channels: its inputs are
+  silence and its outputs go nowhere. A device with fewer channels than
+  stored is silent on the rest; a device with more does not use the
+  surplus. One pure function (`audio::channel_map`) maps each engine
+  channel to a stream channel, before the stream starts; the callback
+  reads the map and does not allocate. An extra that is the clock device
+  is ignored while it is the clock. When a device comes back, Refresh
+  shows it and a new session (Restart) uses it; the host does not reopen
+  by itself.
+- The capabilities name the channels of the open device: for JACK, the
+  engine's own ports; on Core Audio with extra devices, `"<device name>
+  <n>"` for each channel, n from 1 for each device (`ClockInfo::ports`).
+  Else there are no names. The backend of the open device has the channel
+  counts of the layout (`ClockInfo::io`), so the Patch screen offers every
+  channel.
 - A clock at another rate than the show is refused with
   `ClockError::RateMismatch`. The host never changes a device or Tunnel
   rate. An empty show (no channel and no bus) takes the clock's rate instead.
+  The first show of a new data directory has strips (section 8.6), so the
+  host gives it a rate that the default device supports: 48 kHz when the
+  device supports it or does not say, else the first Lambda rate that it
+  supports.
 - The AES67 clock has no rate of its own: it runs at the show's rate, with
   1 ms blocks (48 or 96 frames) and 128 inputs and outputs.
 - If the clock does not open, the session runs **clockless** at the show's
-  rate, with the last live block size and I/O channels (or 64 frames and 64
+  rate, with the last live block size and I/O channels (or 64 frames and 128
   channels each way); an AES67 show uses the AES67 format. Clients can
   still edit the show. Admission checks structural caps only. `HostStatus::clock` is `Waiting` with the reason,
   and the host tries the clock again at every check. The parked lead still
@@ -441,7 +959,9 @@ The host stops the session and starts a new one with the current show when:
   a clock at the new rate; until one exists, it runs clockless and reports
   `RateMismatch`. The host does not restart again for the same mismatch;
 - a clockless session finds that its clock opens;
-- the operator calls `Host::restart`.
+- the operator calls `Host::restart`, or a client sends
+  `HostRequest::Restart` or a settings change that needs a new session
+  (section 8.2).
 
 Every session has a new run ID. The host sends each client with an accepted
 hello a new `EngineHello`, `Capabilities` and the current host report
@@ -470,12 +990,15 @@ also sets `HostStatus::fault`; the host tries again at the next check.
 through the protocol: `EngineMessage::Host(HostReport)`. The report holds
 the clock (`Running` or `Waiting` with the reason), the fault (none,
 `Dsp { retry_ms }`, `DspHalted` or `Start` with the reason), the reasons why
-the show does not run (empty: it runs), the MIDI and OSC input states
-(`Off`, `Running` or `Failed` with the reason), and, while the show clock is
+the show does not run (empty: it runs), the MIDI and OSC states
+(`Off`, `Running` or `Failed` with the reason; the MIDI state covers the
+inputs and the outputs), and, while the show clock is
 AES67, the AES67 state: PTP state, grandmaster, the streams that SAP
 announces, and the state of each show stream; the plug-in racks with their
 state and counters (`HostReport::racks`, read at each check, section 8.9);
-and, on a main or a backup, the redundancy state (section 8.8). Values that change all the
+on a main or a backup, the redundancy state (section 8.8); and why
+connected extra devices are silent (`HostReport::devices`, section 8.3).
+Values that change all the
 time go in telemetry, not in the report: the Tunnel counters, the PTP
 offset and the AES67 receive counters. `retry_ms` is the time
 left until the retry deadline when the host sends the report. A report
@@ -587,12 +1110,62 @@ gives the design. On other platforms the AES67 clock fails with
   stream; telemetry carries the PTP offset (while following) and the
   counters of each running receive.
 
-**MIDI.** The settings name the MIDI inputs by exact port name. The host
-starts one MIDI worker for them, and every 2 s `MidiInputs::reconnect` opens
-inputs that appeared and closes inputs that are gone or not unique. A
-re-plugged device (new port ID) is opened again. A missing input shows as
-`InputStatus::Failed(MissingPort)` while the host retries. The show's MIDI
-map turns messages into parameter sets, mute toggles and scene recalls.
+**MIDI.** The settings name the MIDI inputs and the MIDI outputs by exact
+port name. The host starts one MIDI worker for them (`MidiPorts`), and
+every 2 s `MidiPorts::reconnect` opens ports that appeared and closes ports
+that are gone or not unique. It lists the ports by name and connects only
+to the ports that the settings name. A re-plugged device (new port ID) is
+opened again. A missing port shows as `InputStatus::Failed(MissingPort)`
+while the host retries; the one MIDI state of the host report covers the
+inputs and the outputs. The show's MIDI map turns messages into requests:
+`SetParam` sets a number across a range (data 0 to 127, linear; on an FX
+toggle or choice it rounds to the nearest whole number, so a knob steps
+through the choices), `ToggleMute` and `Toggle` flip a switch, `SetTo`
+sets one value (a switch state, a source side, a tap, a solo state or a
+whole number), `RecallScene` recalls a scene, `Scene` steps through
+the scenes (`SceneStep`: Go, Next, Previous or Undo, sent as the
+`SceneRequest` of the same name), and `ClearSolo` sends
+`Request::ClearSolo`. The targets include the DCA fader and mute, the mute
+group switch and the cue monitor values. A note on, a control change at 64
+or above and any program change trigger a toggle, a fixed value, a recall,
+a scene step and a clear solo (`MidiMessage::triggers`); a release does
+nothing. The first
+binding of a pattern wins. Go with no next scene and Undo with no recall to
+take back answer `Failed(NothingToRecall)`: the MIDI and OSC workers take
+that as a press that does nothing, not as a rejected request, and log
+nothing.
+
+**MIDI feedback.** The MIDI worker sends the value of each binding to every
+open output (`midi::feedback`). It takes the values from the show deltas
+that it follows, so a change from any cause shows: a client, a scene
+recall, OSC or another controller. There is no second path from the
+engine. Sending happens on the worker's thread, never on the control
+thread.
+
+- What a binding shows: `SetParam` on a control change or note sends the
+  value scaled back to 0 to 127 (`MidiAction::data`, the inverse of the
+  input scaling); a toggle or a fixed value sends 127 (a note on with
+  velocity 127) when the parameter has the bound state and 0 (a note off)
+  when not. A recall, a scene step, a clear solo, a program change
+  pattern and a binding that an earlier binding of the same pattern hides
+  send nothing.
+- When an output opens, the show is replaced or the MIDI map changes, the
+  worker sends every binding once.
+- An input and an output with the same port name are one controller. After
+  that input moves a `SetParam` binding, the worker sends nothing for the
+  binding to that output for 250 ms (`feedback::HOLD`), and renews the time
+  at each move. When the time ends, it sends the engine's value only if it
+  differs from the data that the input sent. So a motor fader is not
+  pushed against the hand, and lands on the true value (for example the
+  nearest choice of an FX choice). A toggle or a fixed value shows its new
+  state at once. Other outputs get the change at once.
+- The worker sends at most one message per binding each 20 ms
+  (`feedback::INTERVAL`), always the latest value.
+- A scene recall with a ramp commits the target value of each number (and
+  each mute that turns on) in one delta at the start, with its ramp, and
+  the other switches in a delta when the ramp ends; the steps of the ramp
+  go to the DSP only. So feedback sends the target value at once, and a
+  motor fader moves to it at its own speed while the audio ramps.
 
 **MIDI learn.** The inputs also feed a learn queue of at most 64 messages
 (`LEARN_CAPACITY`); newer messages are dropped while the queue is full.
@@ -607,14 +1180,38 @@ same on every link, local or remote. The desktop UI always subscribes with
 `midi` set.
 
 **OSC.** The show's `OscSettings` turn the UDP listener on or off and set
-its port. The host restarts the listener when the settings change.
-See [osc.md](osc.md).
+its port. The host restarts the listener when the settings change. Every
+base parameter of a channel and a bus, the DCA fader and mute, the mute
+group switch, the cue level and monitor values (dim, dim level, mono, PFL
+trim), the scene steps (`/lambda/scene/go`, `next`, `previous`, `undo`) and
+clear solo (`/lambda/solo/clear`) have an address. Strips and groups have a
+numbered form (their position, which changes when the list changes) and a
+UUID form. See [osc.md](osc.md).
+
+**OSC feedback.** A sender asks for feedback with `/lambda/subscribe`. The
+listener then sends every change of an addressable value, as the OSC
+message that sets it, to the sender's IP address and the port that the
+message names (default: its source port), for 60 s; a new subscribe
+renews the time and sends every current value again, and
+`/lambda/unsubscribe` ends it. At most 8 subscribers; another subscribe is
+ignored. The listener never sends to an address that did not subscribe.
+The values come from the show deltas that the worker follows; they include
+the numbers of the next and the last scene (`/lambda/scene/pointer/next`
+and `last`). To each subscriber it sends at most one message per address
+each 20 ms (the latest value) and at most 4 datagrams at once, then one
+each 2 ms (500 a second), so a burst does not flood a small device. Sending happens on the
+worker's thread.
 
 The MIDI and OSC workers are ordinary hub clients: each sends a hello,
 subscribes to a show snapshot and follows deltas. They stop before the
 engine stops.
 
 ### 8.6 Data directory
+
+On the first start of a data directory there is no running show. The host
+makes the Front of house starter (section 6) on the default output device,
+sized from that device's input and output counts (0 when no device is
+found), with the rate of section 8.3.
 
 `DataDir::Default` is `LAMBDA_DATA_DIR` if it is set, else the platform data
 directory for Quanta Systems / Lambda (from the `directories` crate:
@@ -624,9 +1221,10 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 
 | Path | Contents | Writer |
 | --- | --- | --- |
-| `settings` | Host settings, CBOR, version 6 | `Settings` |
+| `settings` | Host settings, CBOR, version 9 | `Settings`, `HostRequest::Change` |
 | `shows/running.show` | The running show | autosave |
 | `shows/shows/<show-id>.show` | The show library | `ShowStore` |
+| `shows/presets/<preset-id>.preset` | User presets, one preset document each (section 6). Factory presets are not files. | `PresetStore` |
 | `calibration/<rate>-<block>-<workers>.cbor` | Measured cost tables. A table from another machine is ignored. | host |
 | `tls/identity.der` | The server certificate and private key | server |
 | `clients/<sha256-token-hex>.token` | Hashed client tokens | server |
@@ -640,11 +1238,15 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 | `plugins/wine/` | The Wine prefix: Windows plug-ins and their licences (unless `SUPERPOSITION_WINE_PREFIX` names another) | Wine, installers |
 
 The settings hold the stable engine ID (made at first start), the engine
-name, the control port (default 5190), the MIDI input names and the Tunnel
+name, the control port (default 5190), the MIDI input and output names and the Tunnel
 interfaces, the optional worker pool size and admission budget, the AES67
-interface, the AES67 master priority1 (default 250; none: follow only) and
-the redundancy role (section 8.8). Version 1 to 5 settings migrate without
-a change of engine ID. Versions 1 to 4 get the standalone role. A version 5
+interface, the AES67 master priority1 (default 250; none: follow only), the
+redundancy role (section 8.8), the block size to ask a local device for
+(default 64) and the extra Core Audio devices (UID, name, and input and
+output counts when the operator added it, in channel order; section 8.3).
+Version 1 to 8 settings migrate without a change of engine ID. Versions 1
+to 8 get no extra devices. Versions 1 to 7 get no MIDI outputs. Versions 1 to 6 get the default block size. Versions 1 to 4 get the
+standalone role. A version 5
 main keeps its side with no peer address: it cannot follow until `serve
 --peer` gives one. A version 5 backup's main address becomes its peer
 address. A `main-client/` directory becomes `peer-client/`, and a
@@ -824,9 +1426,11 @@ to select the other side (`ProtectSelect`, Tunnel ROUTE-92) and answers
 another master client) is a forced switch and follows the same rules.
 
 **Edits.** While the engine follows, the control loop answers each
-transaction, parameter set, scene request and show load with
-`Failure::NotInControl`. Subscriptions and the other show requests work, so
-a client can watch it. The MIDI and OSC inputs are hub clients, so they get
+transaction, parameter set, scene request, show load, new show, save as and
+library rename (a rename renames the running show when it has the ID) with
+`Failure::NotInControl`. Subscriptions, the other show requests (list,
+save, upload, download, delete) and preset requests work, so a client can
+watch it. Preset requests never change the running show. The MIDI and OSC inputs are hub clients, so they get
 the same refusal.
 
 **Tunnel adapter.** `tunnel::protect` implements the three hooks of the
@@ -931,45 +1535,72 @@ user.
 
 ### 8.9 Plug-in supervisor
 
-The product plan's section 04 and phase P2. `lambda_host::plugins` (Linux)
-implements the engine's `RackHost` with Superposition's code. It does not
-copy it: the lane is `sp-rack-lane`, the banks and the clock are
-`sp-shared-memory-os`, the processes, the scanner, the quarantine and the
-worker control pipes are `sp-supervisor`, and Wine is `sp-wine`.
-`HostConfig::plugins` names the helper directory; without it, plug-ins
-are placeholders. `lambda-engine serve` and the desktop app on Linux use
-`plugins::helper_dir`: `LAMBDA_PLUGIN_HELPERS`, else `../libexec/lambda`
-beside the binary (the Nix package), else the binary's directory. The
-directory holds `sp-plugin-worker`, `sp-plugin-scanner`,
-`windows/sp-plugin-worker.exe`, `windows/sp-plugin-scanner.exe` and
-`wine-bridge/` (`nix/plugin-helpers.nix` builds them from the Superposition
-source, against the pinned Wine).
+The product plan's section 04 and phase P2. `lambda_host::plugins` (Linux
+and macOS) implements the engine's `RackHost` with Superposition's code.
+It does not copy it: the lane is `sp-rack-lane`, the banks and the clock
+are `sp-shared-memory-os`, the processes, the scanner, the quarantine and
+the worker control pipes are `sp-supervisor`, and Wine is `sp-wine`
+(Linux only). `HostConfig::plugins` names the helper directory; without
+it, plug-ins are placeholders. `lambda-engine serve` and the desktop app
+use `plugins::helper_dir`: `LAMBDA_PLUGIN_HELPERS`, else
+`../libexec/lambda` beside the binary (the Nix package), else the
+binary's directory. The directory holds `sp-plugin-worker` and
+`sp-plugin-scanner`, and on Linux also `windows/sp-plugin-worker.exe`,
+`windows/sp-plugin-scanner.exe` and `wine-bridge/`
+(`nix/plugin-helpers.nix` builds them from the Superposition source,
+against the pinned Wine; on macOS it builds only the native helpers).
+
+**macOS.** The supervisor runs native workers only: Wine, the Windows
+scanner, Xvfb and core pinning are Linux only, and the engine keeps
+Windows plug-ins as placeholders (section 5.1). The banks are POSIX shared
+memory (`/sp-<pid>-<nonce>-<id>`); the host creates them and unlinks each
+name when it drops the bank, so a host that is killed leaves its names
+until the next restart of macOS. The lane wakes a worker with
+`os_sync_wake_by_address_any` (macOS 14.4 or later). The helpers and the
+test plug-ins need no signature other than the ad-hoc one that the linker
+adds.
 
 **Threads.** `RackHost` runs on the control thread. `open` makes the first
 segment's bank pair and the lane (both mappings), touches every page of
 both banks that the real-time path uses, and hands the rack to the
 supervisor thread (`lambda-plugins`); it does not wait for a worker. Every
-other call is a command on a channel. Only `save_state` waits for an
-answer (5 s at most). The supervisor thread scans first, then serves
+other call is a command on a channel, except `catalog`, `params`, `live`
+and `take_news`, which read the supervisor's shared state under its lock.
+Only `save_state` waits for an answer (5 s at most). The supervisor thread scans first, then serves
 commands and checks its racks every 2 ms. Bank creation and bank reset run
 only on the control and the supervisor threads, never on a DSP thread.
 
-**Scanning.** At start the supervisor scans the native VST3 folders
-(`VST3_PATH`, `~/.vst3`, `/usr/lib/vst3`, `/usr/local/lib/vst3`) and the Wine
-prefix's VST3 folder (and `SUPERPOSITION_WINDOWS_VST3_PATH`), one isolated
-scanner process per bundle, with the persistent quarantine (3 failures).
-Windows scans get a private Xvfb display (`SUPERPOSITION_XVFB` or `Xvfb` on
-`PATH`). The catalogue holds the classes with a main audio input and output
+**Scanning.** At start the supervisor scans the native VST3 folders and,
+on Linux, the Wine prefix's VST3 folder (and
+`SUPERPOSITION_WINDOWS_VST3_PATH`), one isolated scanner process per
+bundle, with the persistent quarantine (3 failures). The native folders
+are `HostConfig::vst3_folders` (`SupervisorConfig::folders`: only their
+direct `.vst3` children), or by default the system's standard folders:
+`VST3_PATH`, `~/.vst3`, `/usr/lib/vst3` and `/usr/local/lib/vst3` on
+Linux; `/Library/Audio/Plug-Ins/VST3` and `~/Library/Audio/Plug-Ins/VST3`
+on macOS (`VST3_PATH` has no effect there). Tests and measurement runs
+give their own folders.
+On Linux `PluginHost::start` starts a private Xvfb display
+(`SUPERPOSITION_XVFB` or `Xvfb` on `PATH`) before the supervisor thread,
+and the window streamer on it ("Streamed editors"). Windows scans, Windows
+workers and native workers (`ProcessSupervisor::set_display`) use it; no
+child gets the user's display. The catalogue holds the classes with a main audio input and output
 of one or two channels. A bundle that does not load is a note
 (`Plugins::notes`, which `serve` prints). Plug-ins are installed on the
-appliance from the console or over SSH, then the service is restarted.
-There is no remote installer in v1.
+appliance from the console or over SSH; then a client asks for a new scan
+(`HostRequest::ScanPlugins`, "Scan again" on Setup), with no engine
+restart. The scan runs on the supervisor thread. Running workers keep
+playing; a rack that needs a new worker, a value or a state waits until
+the scan ends. The scan keeps the private display, which running Windows
+workers use. After it, `PluginRequest::Catalog` answers the new
+catalogue. There is no remote installer in v1.
 
 **Workers.** A rack's plug-ins split into segments, runs of one platform.
 Each segment has one worker process (native, or the Windows worker under
 the pinned Wine) and a bank pair. Workers start last to first; each is
 pointed at the next segment's bank (`Rechain`), so the host publishes to the
-first segment only. A worker is pinned to the plug-in cores. Its plug-ins
+first segment only. On Linux a worker is pinned to the plug-in cores; on
+macOS the system places it. Its plug-ins
 are loaded with `RebuildRack`, then each state and value is restored. A
 rack whose plug-ins are not in the catalogue (yet) waits and is tried again
 every 2 s; the engine plays its fallback.
@@ -990,8 +1621,10 @@ The engine's trait needs `Sync` because `wake` runs on the thread that ends
 the strip's layer, and Superposition's lane is only `Send`. The lane sits in
 a `Mutex`: the `&mut self` calls use `Mutex::get_mut`, which does not lock,
 and `wake` uses `try_lock`, which never waits and always succeeds, because
-the engine never calls two methods of one lane at the same time. The
-allocation checker covers these calls (`plugins::lane` tests).
+the engine never calls two methods of one lane at the same time. On macOS
+std's `Mutex` allocates its pthread mutex at the first lock, so the lane
+locks it once when it is made, on the control thread. The allocation
+checker covers these calls (`plugins::lane` tests, on Linux and macOS).
 
 **Deadline.** The read deadline is the publication tick plus the rack's
 window (`RackSpec::window`). The read in the same layer of block N + 1
@@ -999,7 +1632,13 @@ comes at the start of block N + 1 at the earliest, and the publication of
 block N comes at most at the admitted end of the rack's layer; so the
 window is a lower bound of the time to the read while the schedule holds
 (a late block start shortens it by its lateness). Segments of a mixed rack
-derive their own deadlines from it (`Hop`).
+derive their own deadlines from it (`Hop`). A one-segment worker does not
+use the deadline; only the read decides. So a measurement that needs a
+shorter window than its show has caps it (`HostConfig::rack_window_cap`,
+`best_path --rack-window`): the lane then counts a completion that the
+worker published later than the publication plus the capped window as a
+miss (`Read::Late`, the gate closes, the worker is replaced), as if the
+read came at the deadline. Products leave it `None`.
 
 **Replacement.** A miss or a fault closes the lane's gate, and the lane asks
 for a quiet bank. When it is quiet, the supervisor stops the first
@@ -1026,19 +1665,153 @@ the re-activation can click. Above it the rack plays its fallback.
 captures both VST3 streams. The blob is CBOR `[1, component, controller]`.
 The supervisor keeps each plug-in's last state and values for a new worker.
 
-**Qualification table.** `plugins/settings` holds the plug-in cores, the
-worker cap (16 by default) and the table that `RackRules` comes from: rows
-of platform (native, Windows or mixed) × block size with a window floor.
-`lambda-engine serve` prints it. Refusals are admission reasons, so the
-host report gives them (`unadmitted`). The default table holds the P1
-smoke values (Ryzen 5 9600X, 96 kHz, 2-minute runs under load). They are
-smoke values: the 8-hour soaks replace them.
+**Live state** (`plugins::live`). After a worker starts, the supervisor
+reads each parameter's live metadata from the running instance
+(`ParameterMetadata`): the flags that the scan does not have (hidden, list,
+bypass, read-only), the value and the plug-in's display text of it (without
+the unit). It spends at most 1 ms per pass on these reads
+(`METADATA_BUDGET`), so a plug-in with thousands of parameters takes a
+fraction of a second and never holds the thread. When every parameter was
+read, `RackHost::params` gives the live list instead of the scan's. After a
+value changes (a write, a state, or a change that the plug-in reports), the
+supervisor reads that parameter again: a written value at the next pass, a
+change that the plug-in reports within 50 ms. With the meter frame (33 ms),
+a display text lags its value by up to about 100 ms.
+
+**Window edits.** The worker publishes the latest value of each parameter
+that the plug-in changes itself (an edit in its window, its output
+parameters, a controller refresh after a restart) in the bank's parameter
+feedback table (`ParameterFeedbackBank`), as Superposition's own app reads
+it. The parameter of the newest window edit is the touched one
+(`PluginLive::touched`). Every 50 ms (`FEEDBACK_POLL`) the supervisor reads the table of each
+slot. A new value of a writable, visible parameter that differs from the
+value that Lambda knows (the show's, else the live read's) is a window edit:
+the supervisor keeps it as the plug-in's value and gives it to the engine
+(`take_news`), which commits it as a parameter set. The engine then sends
+the set back (`set_value`); the supervisor drops that one write, because
+the plug-in has the value already (the echo filter). A value that Lambda
+does not know yet is not an edit, so a worker start does not fill the show
+with defaults. Hidden and read-only parameters never become show values;
+the state that the window close saves holds them.
+
+**Editors.** An editor request runs on the worker's control pipe with the
+non-blocking pair (`begin_request`, `poll_request`): `OpenNativeEditor`,
+or `FocusNativeEditor` when the window is open, and `CloseNativeEditor`.
+Open and close have Superposition's 30 s timeout. While a request runs,
+the pipe is busy: values and states for that worker wait and go when it
+ends; a state save answers nothing. An open waits until every parameter
+was read once, so a window edit always has a known value. Every 250 ms
+(`EDITOR_POLL`) the supervisor asks the worker whether an open window is
+still open (the preview poll, with no picture moved), so a window that the
+operator closes reads closed. When a window closes and the plug-in has a
+state in the show, the supervisor saves the state for the engine. A
+refusal is the reason in the editor state (`EditorState::Failed`). A
+request that the worker does not answer leaves its pipe closed: the
+supervisor stops that worker, without blame in the quarantine, and the
+rack gets a new worker as after a fault. A window dies with its worker: a
+new worker, a replacement or a new rack (an insert removed or added) reads
+closed. A bypass does not touch the window.
+
+On macOS the window is the worker's own window on the engine's screen, so
+the host shows editors there (`EditorMode::Screen`). On Linux the window
+opens on the private Xvfb display, and the host streams it to the clients
+(`EditorMode::Stream`).
+
+**Streamed editors** (Linux, `plugins::stream` and `plugins::picture`).
+
+- *Processes.* `PluginHost::start` starts `sp-window-streamer` (beside the
+  worker in the helper directory) on the private display: `--listen` a
+  socket in the temporary directory, `--max-fps 60`, the display's
+  `XAUTHORITY`. It is ready when it prints `listening`; closing its stdin
+  stops it (a kill after 1 s covers a hung one). The relay connects as its
+  one controller. With no streamer binary, or a streamer or display that
+  does not start, there is no stream: the capability is absent, a note
+  says why, and audio is not affected. A streamer that goes later makes
+  every picture request answer `Failed(Unsupported)` and a note; the
+  capability stays until the next start (it is not restarted).
+- *Threads.* The relay thread (`lambda-editors`) owns the socket's write
+  side, the windows' pixels (Superposition's `WindowStreamClient` decodes
+  the zstd tiles) and each client's picture state; a reader thread
+  (`lambda-editors-read`) reads the socket. The control loop gives the
+  relay the clients' `Picture`, `StopPicture` and `Input` requests and the
+  `OpenEditor` requests (for the holder), and sends the answers that the
+  relay made at each pass; it never waits for the relay. No real-time
+  thread touches any of it.
+- *Windows.* A normal window belongs to the instance whose worker
+  (`_NET_WM_PID`) and zero-based slot (`_SUPERPOSITION_SLOT`) it carries
+  (`Shared::owners`, which the supervisor updates when a worker starts or
+  stops); with no matching worker, the rack index and slot decide when only
+  one instance matches. A pop-up belongs to the window that it is
+  transient for, else to the instance that got the latest input. A
+  picture holds the editor window first, then its pop-ups with their place
+  relative to it. Input goes to the editor window at its own pixel
+  positions; the streamer injects it with XTEST at screen positions, so a
+  position over a pop-up reaches the pop-up. Untitled thin windows and
+  plug-in dialogs without a slot are not shown.
+- *Pictures.* Each window is a grid of 64 × 64 tiles, each with the
+  sequence of its last change. A client's picture has the tiles that
+  changed after the sequence that it saw, and the tiles that it is owed;
+  a window that is new to it, a new size, or `full` give every tile. A run
+  of changed tiles in one tile row (at most 16) is one rectangle of RGB
+  rows, raw DEFLATE at level 1 (`miniz_oxide`: pure Rust, so every UI
+  target, the web client included, decodes it). Bounds: one picture per
+  client every 33 ms at most; at most 768 KiB of pixel data per picture
+  (the rest is owed to the next one); one picture request per client in
+  flight, so a slow client gets the latest pixels once, never a queue, and
+  the hub's backlog of 128 messages never fills with pictures. A window
+  shows once its first pixels came. ZamComp (800 × 107): about 40 KB for
+  the whole window, 5.4 to 7.4 KB for one turned knob (two tile rectangles).
+- *Control.* The client that sent `OpenEditor` last holds the editor; only
+  its input reaches the window (`Failed(NotInControl)` for another), and
+  `Picture::control` tells each client. A client that goes holds nothing.
+  `CloseEditor` from any client closes the window for every client.
+
+**Qualification table.** `plugins/settings` holds the plug-in cores
+(Linux), the worker cap (16 by default) and the table that `RackRules`
+comes from: rows of platform (native, Windows or mixed) × block size with
+a window floor. `lambda-engine serve` prints it. Refusals are admission
+reasons, so the host report gives them (`unadmitted`). On Linux the
+default table holds the P1 smoke values (Ryzen 5 9600X, 96 kHz, 2-minute
+runs under load). They are smoke values: the 8-hour soaks replace them.
 
 | Platform | Qualified blocks (floor) | Not qualified |
 | --- | --- | --- |
 | native | 32 (100 µs), 64 (200 µs), 128 (267 µs) | 12; 24 (clean only at a whole block) |
 | Windows | 64 (200 µs), 128 (133 µs) | 12, 24; 32 (clean only at a whole block) |
 | mixed | 128 (367 µs: the clean 533 µs less one hop margin of 167 µs) | every other size |
+
+On macOS the default table holds smoke values from 10 November 2026: 60 s
+step-down runs on one MacBook Pro (M4 Pro, macOS 27.2, mostly on battery)
+with one plug-in, Lambda Test FX, in a native rack, 48 kHz on BlackHole
+64ch, while the user's own Lambda app ran (`best_path --rack-window`, see "Deadline").
+At 32, 64, 128 and 256 frames every window from 150 µs to a whole block ran
+with no rack miss, fault or replacement; 100 µs missed at 32, 128 and 256
+frames, and at 64 frames once at a worker's start; 75 and 50 µs missed at
+every size. Each floor is twice the shortest clean window. One more 60 s
+run at 300 µs was clean at 32, 64 and 128 frames and had one miss at 256
+frames, so 256 is not qualified. With the default
+budget (70 %) admission never gives a window below 30 % of a block, so at 64
+frames and more the floor refuses no show that the DSP budget admits; at 32
+frames (30 % is 200 µs) a show whose schedule up to the rack's layer ends
+after 55 % of the block is refused (`RackWindow`).
+
+| Platform (macOS) | Qualified blocks (floor) | Not qualified |
+| --- | --- | --- |
+| native | 32, 64 and 128 (300 µs: twice the clean 150 µs) | 12, 24 (not measured); 256 (a miss at 300 µs) |
+| Windows, mixed | none: macOS runs no Windows plug-ins | every size |
+
+**Rack limits are host settings.** A paired client reads the table in
+use and the worker cap (`HostSettings::plugins`, only on a host that runs
+plug-ins) and changes them (`HostChange::RackFloor`, `ResetRackFloors`,
+`PluginWorkers`; section 8.2). The host checks the values (floor 1 to
+100 000 µs, block 1 to 256 frames, cap 1 to 64), saves `plugins/settings`
+and starts a new session: the next engine admits racks with the new
+rules. A changed row stores the whole table in use with that row; a row
+for a new block size qualifies that size at the operator's risk. Reset
+stores no table, and so does a table that equals the default: a machine
+keeps the defaults of a newer Lambda until its operator changes a row.
+`--qualify` and `--plugin-workers` write the same file. A lower floor
+admits more plug-ins and can cause drop-outs.
 
 **Real-time risk.** In P1, a worker replacement after a miss stalled the
 driver thread for up to 32 ms. Superposition's soak already ran its
@@ -1071,11 +1844,13 @@ in a modal, with the code and a Reset pairing action. The UI shows the host
 report of the engine that it is linked to as notices ("Engine", "Audio",
 "Show", "MIDI input", "OSC input"), only while the link is connected. On
 the in-process link (`EngineLink::is_local`), an engine fault has a
-"Restart engine" action; a remote link has no restart action. The desktop
+"Restart engine" action; the fault notice of a remote link has none, but
+the Setup screen has "Restart the engine" (`HostRequest::Restart`) on
+every link. The desktop
 always shows a stopped server. While the UI is linked to a remote engine,
 or its local link has no host report yet (`LambdaApp::shows_local_report`),
 it also shows the state of its own host as "Local engine", "Local audio",
-"Local show", "Local MIDI input" and "Local OSC input" notices, with
+"Local show", "Local MIDI" and "Local OSC input" notices, with
 "Restart engine" on a fault. When Tunnel
 interfaces are set, it attaches the Network screen once
 `Host::tunnel_control` succeeds.
@@ -1110,7 +1885,16 @@ interfaces are set, it attaches the Network screen once
   (`ServerConfig::web`); it serves them on the control port.
 - `calibrate` starts the host with `Calibration::Always` and stores a new
   table for the show's clock format.
-- `devices` lists audio devices; `midi` lists MIDI input names.
+- `devices` lists audio devices; `midi` lists MIDI input and output names.
+- The engine name, the MIDI inputs and outputs, the Tunnel and AES67 interfaces, AES67
+  master mode, the worker count, the budget, the block size of a local
+  device, the extra Core Audio devices and the plug-in rack times and
+  worker cap can also change from a paired client (`HostRequest::Change`,
+  section 8.2), so a headless engine needs SSH only for the control port,
+  the data directory, the redundancy role and the plug-in cores. Those
+  stay command-line options: a wrong value can cut the operator off, or
+  needs a qualified setup. `serve` saves its options as before; a later
+  client change overwrites the same settings.
 - `render` runs a show file through the offline engine (`lambda_engine::offline`)
   from an input WAV to a 32-bit float WAV, with 64-frame blocks.
 
@@ -1144,13 +1928,17 @@ a unit file and a README; it needs the glibc version that the README names.
   post-fader taps (section 5). Output sources are buses, the cue bus and
   channel direct outputs. An engine declares its taps in
   `Capabilities::direct_taps`; the PC engine runs all three.
-- Channel alignment is 0 to 10 ms. Reverb is the eight-line FDN in
+- Channel alignment is 0 to 10 ms (the Qubit role sizes its channel
+  memory from it). A bus delay is 0 to 680 ms, as on the reference
+  console (9 November 2026); it is the operator's offset, like the
+  alignment. A stereo channel has a stereo mode and width (9 November
+  2026). Reverb is the eight-line FDN in
   `spec/dsp/reverb.md`; delay is the manual/tempo-sync stereo delay in
   `spec/dsp/delay.md`. Tap tempo and incoming MIDI clock are not implemented.
 - An FX kind that the engine does not run is a placeholder (section 5):
   the show keeps it with all its settings and admission does not reject
   it. A new nested wire-enum value, including a new FX kind, requires a
-  protocol major version. `FxKind::Plugin` (12) and the kinds 13 to 26
+  protocol major version. `FxKind::Plugin` (12) and the kinds 13 to 27
   were added before the first release.
 - The native FX library covers the Allen & Heath Avantis set, DEEP models
   included, by function and circuit family, not by product emulation
@@ -1164,12 +1952,149 @@ a unit file and a README; it needs the glibc version that the README names.
   Compressor and Gate additions change the Qubit baseline contract.
   Avantis features that are not FX (the automatic mic mixer, duckers) are
   not in this set.
+- A look-ahead peak limiter, `FxKind::Limiter` (code 27, 10 November
+  2026), protects the main bus and in-ear mixes: no output sample is above
+  its ceiling, for any input (`spec/dsp/limiter.md`). It is PC only, an
+  insert like any other kind, in the Dynamics family. Its look-ahead is
+  fixed at 1.5 ms (72 frames at 48 kHz, 144 at 96 kHz), because a kernel's
+  latency is fixed and the compiler compensates it at plan time. The limit
+  is on sample peaks; true-peak (oversampled) limiting is not in it. A
+  stored calibration table of format 2 has no cost for it and does not
+  load (format 3); the host measures again.
+- A mute stops every send (9 November 2026). Before, a pre-fader send was
+  taken before the mute, so a muted channel still played in every monitor
+  mix. Now the mute applies to pre-fader sends too, as on the reference
+  console; PFL, the pre-fader meter and direct outputs still read before
+  the mute. The show format stays 1 and a document does not change, but an
+  existing show with a muted strip and pre-fader sends sounds different.
+  This changes the base contract (`spec/dsp/base.md`): the Qubit role must
+  follow it. A stored calibration table of format 1 does not load (the
+  strip and source ops now include the mute of a pre-fader send); the host
+  measures again.
+- The strip input and send rules (9 November 2026) add document keys:
+  bus 12 (pre-fader point), 13 (follow pan), 14 to 16 (trim, polarity,
+  delay) and channel 14 and 15 (stereo mode and width). Each is left out
+  while it holds its default, so a document written before loads
+  unchanged and the format stays 1. The pre-fader point is an edit
+  (`SetPreFaderPoint`, a new plan); the others are parameters. OSC reaches
+  none of them yet (its strip addresses are fader, mute and pan); a MIDI
+  map reaches the continuous ones (bus trim and delay, stereo width).
+- DCA groups, mute groups and the monitor (10 November 2026, plan P3
+  items 3b and 3e). A DCA adds its dB to the member's fader (one sum,
+  rounded once), so one DCA is bit-identical to the member's own fader
+  holding the sum; several DCAs add in show order. Groups live on the
+  control side, so membership needs no new plan and a group has no DSP
+  cost. A MIDI `SetParam` binding can target a DCA fader (a continuous
+  number). No MIDI action switches a DCA mute or a mute group yet:
+  `SetParam` takes a continuous number and `ToggleMute` takes a strip. OSC
+  reaches none of them. The cue monitor
+  adds a solo mode (additive or exclusive, show state, not in scenes),
+  dim with its level, mono and a PFL trim (parameters, not in scenes).
+  Not done: DCA spill, soft keys, solo in place (decided against on
+  3 October), a second cue bus, talkback, listen points.
+- The signal generator and talkback (10 November 2026, plan P7 "Signals",
+  section 5). The generator's top level is −18 dBFS for every kind,
+  because pink noise peaks 15.1 dB over its RMS (measured over the noise
+  source's full period); a per-kind top would make a kind change refuse or
+  clamp a level. The level is the peak of a sine and the RMS of noise. A
+  kind change goes through off (5 ms down, 5 ms up) rather than
+  crossfading two kinds. Talkback is momentary on the client that holds it
+  and ends when that client detaches. A stored calibration table of format
+  3 has no cost for the new ops and does not load (format 4); the host
+  measures again. Not done: band-pass noise, a sweep, a second generator,
+  the generator as a channel source, a talkback high-pass filter,
+  talkback to the cue bus, OSC and MIDI addresses of their own (a MIDI
+  `Toggle` or `SetParam` binding and a soft key toggle can target them
+  already).
+- Side-chain keys (10 November 2026, plan P7 "Side-chain key"): a key
+  from any strip at its pre-insert, pre-fader or post-fader tap, in the
+  same block, by moving the keyed strip to a later layer (section 5). This
+  was chosen over a key one block late (1.3 ms for 64 frames at 48 kHz),
+  which would open a fast gate too late on every hit. A key with more
+  latency than the audio is used late and reported, not compensated by
+  delaying the audio. A compressor with a key is the ducker (factory
+  preset "Ducker"). Scenes, templates and presets do not hold a key: it is
+  structure. Not done: keys for plug-ins, the de-esser and the multiband
+  kinds, a key from an I/O input that is not a strip (make a channel for
+  it), the automatic mic mixer.
+- Plug-in editor windows are in (10 November 2026): native windows on the
+  engine's screen first, the streamed window in the UI later. The audit
+  plan had editors as later, not in v1. On macOS an editor is the worker's
+  own window on the engine's screen; a UI on another machine says so.
+  Edits in the window are show values (section 8.9, "Window edits"). Not
+  done: the window's position, reopening a window after a new worker.
+- Streamed editors on Linux (10 November 2026, section 8.9, "Streamed
+  editors"). The capability is the editor mode, `Screen` or `Stream`,
+  changed in place. The host, not the engine, relays the pictures:
+  Superposition's streamer sends zstd tiles over a Unix socket, and the
+  host re-encodes changed tiles as RGB rectangles in raw DEFLATE, because
+  the UI also builds for the web, where a C zstd does not build; RGB and
+  DEFLATE were chosen over raw RGBA (about six times smaller on ZamComp).
+  A picture is the answer to a request, so a client has one picture in
+  flight and the engine never queues them. Pop-ups come as more windows
+  with their place, not composited, so a menu can reach past the editor
+  window. Control: the client that opened the editor last holds it.
+  "Touch and slide" (after Waves eMotion LV1): `PluginLive::touched` names
+  the parameter of the newest window edit, and the UI gives it one large
+  fader. Not done: the macOS streamed mode (Superposition streams from the
+  worker there, not verified on a Mac), restarting a streamer that went,
+  plug-in dialog windows without a slot, a picture of more than one
+  editor at a time per client.
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. A plug-in state blob is at most 256 KiB; a show snapshot is one
   WebSocket message of at most 1 MiB, so a show with large states needs a
-  chunked snapshot later. The host does not run racks yet: it passes
-  `racks: None` until the plug-in supervisor exists (P2 host work).
+  chunked snapshot later. On Linux the host runs racks through the plug-in
+  supervisor (section 8.9) and gives them to each session.
+- The plug-in rack limits are host settings with measured defaults
+  (10 November 2026). The operator changes the rack time floor of a row
+  and the worker cap on the Setup screen, or resets the rows to the
+  defaults, without `serve --qualify`. The defaults stay in the code, and
+  an unchanged machine stores no table, so it gets new measured defaults
+  with a new Lambda version (section 8.9).
+- Extra devices are a host setting; the layout uses stored counts
+  (10 November 2026). A show on a local device keeps one clock device
+  (`ClockSource::Local`), and the show format does not change: the extra
+  Core Audio devices belong to the machine, next to the block size. The
+  stored counts keep each patch on the same channel when a device is
+  missing or reports other counts (section 8.3). An entry keeps its counts
+  until the operator removes it and adds it again. Multi-device JACK is
+  not planned: one JACK server is one device.
+- Disable, FX scope rules and the FX update (10 November 2026), after a
+  look at the Waves eMotion LV1. Disable is a second state beside bypass:
+  the instance keeps its settings and its place, and the plan treats the
+  position as empty, so it costs nothing. It is structure, as on LV1,
+  where scenes never change rack structure. A disabled plug-in leaves its
+  rack, and the plug-ins on both sides join one rack: this keeps the rack
+  rule of section 5.1 ("empty positions do not split a run") without a
+  new case, and a disabled plug-in needs no worker slot. A recall-safe or
+  scoped instance is a scope rule (`StripSet::Fx`) that decides before the
+  strip rules, not a second mechanism. `UpdateFxInScenes` refuses a named
+  locked scene and skips locked scenes only for "every scene", because an
+  edit has no partial result to report. Templates and presets keep the
+  disabled flag; scenes do not. Document keys: fx 7, template-fx 4,
+  preset-fx 4; edits 68 and 69 and model error 58 (a gap after 63 and 54
+  for parallel work). The format stays 1. The insert menu sends these edits
+  (`docs/ui-design.md` §5.3).
+- Every channel and every bus has 8 insert positions (10 November 2026).
+  This replaces the product plan's choice of four or eight positions per
+  channel and the four positions of a bus. Older shows load (section 6).
+- Presets (9 November 2026, plan P3 item 3f): presets live in the engine's
+  data directory, not in the show, so every show on that engine has them,
+  with export (`Get`) and import (`Save`) of one CBOR document. A recall
+  copies values into the show, so a show is complete without them. Factory
+  presets are compiled in, in `lambda-model` beside the types (not in
+  `lambda-dsp`, which has no IDs or names of this kind). Applying a preset
+  is not an engine request. Not yet: presets inside a show, sends in a
+  strip preset, factory strip presets.
+- Scenes (10 November 2026): one order of the scenes, by number; no named
+  cue lists, no per-parameter fade times, no scene that recalls another
+  engine. Undo takes back one recall, from memory, and is not an undo of
+  edits. Go, Next and Previous are scene requests; MIDI and OSC messages
+  for them come later, in the host.
 - Protocol 1.0 is not released yet, so until the first release it changes
-  in place (direct outputs, the host report and MIDI learn messages were
-  added this way). After the first release, the version rules in
-  `spec/protocol.cddl` apply.
+  in place (direct outputs, the host report, MIDI learn messages, the
+  show requests New, SaveAs, Delete and Rename, the preset requests, and
+  the groups, the monitor values and `ClearSolo` were added this way;
+  capabilities key 6, the insert counts, and the `inserts` admission limit
+  were removed this way). After
+  the first release, the version rules in `spec/protocol.cddl` apply.

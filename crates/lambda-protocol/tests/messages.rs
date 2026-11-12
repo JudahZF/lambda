@@ -17,23 +17,27 @@ use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 
 use lambda_model::{
-    BusProfile, Change, ChannelParam, ClockSource, Colour, DirectTap, Edit, FxKind, InsertCount,
-    InsertSlot, IoChannel, LayerSize, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel,
-    MidiMessage, MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet,
-    ParamValue, PluginParamId, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId,
-    SourceSide, StripRef, U7,
+    BusProfile, Change, ChannelParam, ClockSource, Colour, DirectTap, Edit, FxKind, InsertSlot,
+    IoChannel, LayerSize, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel, MidiMessage,
+    MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet, ParamValue,
+    PluginParamId, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId, SourceSide,
+    Starter, StripRef, U7,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
     Capabilities, Chunk, ClientHello, ClientMessage, ClientToken, ClockIdentity, ClockReport,
-    Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure,
-    FoundStream, FxReduction, FxSupport, HostFault, HostReport, InputReport, Limit, MeterFrame,
-    NotReady, PROTOCOL_VERSION, PeerRequest, PeerStatus, PluginParam, PluginRequest, ProtectSide,
-    ProtocolVersion, PtpState, RackFault, RackReport, RackState, Reason, RedundancyReport,
-    RedundancyState, RefClock, Refusal, RefusalReason, Rejected, Request, RequestId, Response,
-    Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StreamCounters,
-    StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed, Telemetry,
-    Transaction, TunnelCounters,
+    Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, ExtraDevice,
+    Failure, FoundStream, FxReduction, FxSupport, HostChange, HostEffect, HostFault, HostReport,
+    HostRequest, HostSettings, InputReport, Limit, MeterFrame, NotReady, PROTOCOL_VERSION,
+    PeerRequest, PeerStatus, PluginLimits, PluginParam, PluginRequest, ProtectSide,
+    ProtocolVersion, PtpState, RackFault, RackFloor, RackPlatform, RackReport, RackState, Reason,
+    RedundancyReport, RedundancyState, RefClock, Refusal, RefusalReason, Rejected, Request,
+    RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
+    StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed,
+    Telemetry, Transaction, TunnelCounters,
+};
+use lambda_protocol::{
+    EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
@@ -73,6 +77,7 @@ fn client_messages() -> Vec<ClientMessage> {
                 meters: vec![StripRef::Channel(KICK), StripRef::Bus(MAIN)],
                 telemetry: true,
                 midi: true,
+                ..Subscribe::default()
             }),
         ),
         request(
@@ -82,6 +87,7 @@ fn client_messages() -> Vec<ClientMessage> {
                 meters: vec![],
                 telemetry: false,
                 midi: false,
+                ..Subscribe::default()
             }),
         ),
         request(
@@ -91,6 +97,7 @@ fn client_messages() -> Vec<ClientMessage> {
                 meters: vec![],
                 telemetry: false,
                 midi: false,
+                ..Subscribe::default()
             }),
         ),
         request(
@@ -129,6 +136,30 @@ fn client_messages() -> Vec<ClientMessage> {
             }),
         ),
         request(
+            10,
+            Request::Show(ShowRequest::New {
+                name: "Sunday".into(),
+                starter: Starter::FrontOfHouse,
+            }),
+        ),
+        request(
+            10,
+            Request::Show(ShowRequest::SaveAs {
+                name: "Sunday 2".into(),
+            }),
+        ),
+        request(
+            10,
+            Request::Show(ShowRequest::Delete(ShowId(Uuid::from_u128(9)))),
+        ),
+        request(
+            10,
+            Request::Show(ShowRequest::Rename {
+                show: ShowId(Uuid::from_u128(9)),
+                name: "Evening".into(),
+            }),
+        ),
+        request(
             11,
             Request::Scene(SceneRequest::Store {
                 id: VERSE,
@@ -154,6 +185,8 @@ fn client_messages() -> Vec<ClientMessage> {
         request(16, Request::Plugin(PluginRequest::Catalog)),
         request(17, Request::Plugin(PluginRequest::Params(PLUGIN))),
         request(18, Request::Plugin(PluginRequest::State(PLUGIN))),
+        request(22, Request::Plugin(PluginRequest::OpenEditor(PLUGIN))),
+        request(23, Request::Plugin(PluginRequest::CloseEditor(PLUGIN))),
         request(
             19,
             Request::Set(vec![ParamSet {
@@ -178,6 +211,35 @@ fn client_messages() -> Vec<ClientMessage> {
             })),
         ),
         request(23, Request::Peer(PeerRequest::Claim)),
+        request(24, Request::Host(HostRequest::Read)),
+        request(
+            25,
+            Request::Host(HostRequest::Change(vec![
+                HostChange::Block(128),
+                HostChange::MidiInputs(vec!["X-Touch".into(), "Keys".into()]),
+                HostChange::TunnelInterfaces(vec!["10.0.0.2/24".into(), "10.1.0.2".into()]),
+                HostChange::TunnelInterfaces(vec![]),
+                HostChange::Aes67Interface(Some("192.168.10.2/24".into())),
+                HostChange::Aes67Interface(None),
+                HostChange::Aes67Master(Some(250)),
+                HostChange::Aes67Master(None),
+                HostChange::Workers(NonZeroU16::new(4).unwrap()),
+                HostChange::Budget(60),
+                HostChange::Name("FOH rack".into()),
+                HostChange::Devices(vec!["BuiltInMicrophoneDevice".into()]),
+                HostChange::Devices(vec![]),
+                HostChange::RackFloor {
+                    platform: RackPlatform::Mixed,
+                    block: 256,
+                    floor_us: 100_000,
+                },
+                HostChange::ResetRackFloors,
+                HostChange::PluginWorkers(64),
+            ])),
+        ),
+        request(26, Request::Host(HostRequest::Devices)),
+        request(27, Request::Host(HostRequest::ScanPlugins)),
+        request(28, Request::Host(HostRequest::Restart)),
     ]
 }
 
@@ -212,21 +274,24 @@ fn engine_messages() -> Vec<EngineMessage> {
                 Backend {
                     kind: BackendKind::Jack,
                     name: "default".into(),
-                    inputs: 64,
-                    outputs: 64,
+                    inputs: 2,
+                    outputs: 2,
+                    input_names: vec!["lambda:input_1".into(), "lambda:input_2".into()],
+                    output_names: vec!["lambda:output_1".into(), "lambda:output_2".into()],
                 },
                 Backend {
                     kind: BackendKind::Aes67,
                     name: "AES67".into(),
                     inputs: 128,
                     outputs: 128,
+                    input_names: vec![],
+                    output_names: vec![],
                 },
             ],
             fx: FxKind::ALL
                 .into_iter()
                 .map(|kind| FxSupport { kind, schema: 1 })
                 .collect(),
-            insert_counts: InsertCount::ALL.to_vec(),
             bus_profiles: BusProfile::ALL.to_vec(),
             workers: 7,
             budget: Budget {
@@ -239,6 +304,9 @@ fn engine_messages() -> Vec<EngineMessage> {
                 max_payload: MAX_PAYLOAD_BYTES,
                 max_channels: MAX_STREAM_CHANNELS,
             }),
+            meters: None,
+            key_lags: Vec::new(),
+            plugin_editors: None,
         })),
         EngineMessage::Capabilities(Box::new(Capabilities {
             kind: EngineKind::Qubit,
@@ -247,7 +315,6 @@ fn engine_messages() -> Vec<EngineMessage> {
             latency: 48,
             backends: vec![],
             fx: vec![],
-            insert_counts: vec![InsertCount::Four],
             bus_profiles: vec![BusProfile::In32],
             workers: 1,
             budget: Budget {
@@ -256,6 +323,9 @@ fn engine_messages() -> Vec<EngineMessage> {
             },
             direct_taps: vec![],
             aes67: None,
+            meters: None,
+            key_lags: Vec::new(),
+            plugin_editors: None,
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -334,6 +404,9 @@ fn engine_messages() -> Vec<EngineMessage> {
                     default: 0.5,
                     steps: 0,
                     read_only: false,
+                    hidden: false,
+                    list: false,
+                    bypass: false,
                 },
                 PluginParam {
                     id: PluginParamId(u32::MAX),
@@ -342,6 +415,9 @@ fn engine_messages() -> Vec<EngineMessage> {
                     default: 0.0,
                     steps: 1,
                     read_only: true,
+                    hidden: true,
+                    list: true,
+                    bypass: true,
                 },
             ]),
         ),
@@ -354,6 +430,80 @@ fn engine_messages() -> Vec<EngineMessage> {
         response(20, Response::Released(Revision(48))),
         response(21, Response::PeerNotReady(vec![NotReady::Inputs])),
         response(22, Response::PeerNotReady(vec![])),
+        response(
+            23,
+            Response::HostSettings {
+                settings: Box::new(HostSettings {
+                    name: "FOH rack".into(),
+                    block: 64,
+                    blocks: Some((16, 1024)),
+                    midi_inputs: vec!["X-Touch".into()],
+                    midi_available: Some(vec!["X-Touch".into(), "Keys".into()]),
+                    tunnel_interfaces: vec!["10.0.0.2/24".into(), "10.1.0.2/24".into()],
+                    aes67_interface: Some("192.168.10.2/24".into()),
+                    aes67_master: Some(250),
+                    workers: NonZeroU16::new(4),
+                    budget: Some(60),
+                    midi_outputs: vec!["X-Touch".into()],
+                    midi_outputs_available: Some(vec!["X-Touch".into(), "Lamps".into()]),
+                    devices: vec![ExtraDevice {
+                        uid: "BuiltInMicrophoneDevice".into(),
+                        name: "MacBook Pro Microphone".into(),
+                        inputs: 1,
+                        outputs: 0,
+                        present: false,
+                    }],
+                    plugins: Some(PluginLimits {
+                        rows: vec![
+                            RackFloor {
+                                platform: RackPlatform::Native,
+                                block: 64,
+                                floor_us: 300,
+                                changed: false,
+                            },
+                            RackFloor {
+                                platform: RackPlatform::Windows,
+                                block: 32,
+                                floor_us: 333,
+                                changed: true,
+                            },
+                        ],
+                        max_workers: 16,
+                    }),
+                }),
+                effects: vec![
+                    HostEffect::Now,
+                    HostEffect::NewSession,
+                    HostEffect::NextStart,
+                ],
+            },
+        ),
+        response(
+            24,
+            Response::HostSettings {
+                settings: Box::new(HostSettings {
+                    name: "Lambda".into(),
+                    block: 64,
+                    blocks: None,
+                    midi_inputs: vec![],
+                    midi_available: None,
+                    tunnel_interfaces: vec![],
+                    aes67_interface: None,
+                    aes67_master: None,
+                    workers: None,
+                    budget: None,
+                    midi_outputs: vec![],
+                    midi_outputs_available: None,
+                    devices: vec![],
+                    plugins: None,
+                }),
+                effects: vec![],
+            },
+        ),
+        response(
+            25,
+            Response::HostRefused("the interface prefix must be 0 to 32".into()),
+        ),
         EngineMessage::Delta(Delta {
             revision: Revision(45),
             change: Change::Edits(edits),
@@ -378,6 +528,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 post_fader: vec![f32::NEG_INFINITY],
                 reduction: vec![FxReduction { fx: COMP, db: 3.2 }],
             }],
+            ..MeterFrame::default()
         }),
         EngineMessage::Telemetry(Telemetry {
             block: DspTime {
@@ -475,6 +626,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     NotReady::Inputs,
                 ],
             }),
+            devices: Some("Core Audio did not take Loopback Audio: its channels are silent".into()),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -542,6 +694,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 side: ProtectSide::Backup,
                 peer: Some(vec![NotReady::Syncing]),
             }),
+            devices: None,
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -568,6 +721,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             aes67: None,
             racks: vec![],
             redundancy: None,
+            devices: None,
         })),
         EngineMessage::Midi(MidiPattern {
             channel: MidiChannel::new(9).unwrap(),
@@ -925,4 +1079,1356 @@ fn decoding_rejects_schema_breaks() {
         cbor::decode::<Reason>(&reason),
         Err(CborError::UnknownValue)
     );
+}
+
+// ------------------------------------------------------------ meter views
+//
+// FX detail meters, cue and output meters, and the spectrum (P5, effect
+// views).
+
+/// Every new subscription key, meter frame key and capability round-trips
+/// and matches the schema.
+#[test]
+fn meter_views_round_trip_and_match_the_schema() {
+    use lambda_protocol::{
+        FxMeter, FxMeters, MeterSupport, MeterTap, SPECTRUM_BANDS, Spectrum, SpectrumTap, TapLimit,
+    };
+    let clients = vec![
+        ClientMessage::Request(
+            RequestId(40),
+            Request::Subscribe(Subscribe {
+                meters: vec![StripRef::Channel(KICK)],
+                fx: vec![COMP],
+                cue: true,
+                outputs: true,
+                spectrum: Some(SpectrumTap::Strip(StripRef::Bus(MAIN), MeterTap::PostFader)),
+                ..Subscribe::default()
+            }),
+        ),
+        ClientMessage::Request(
+            RequestId(41),
+            Request::Subscribe(Subscribe {
+                spectrum: Some(SpectrumTap::Cue),
+                ..Subscribe::default()
+            }),
+        ),
+    ];
+    let bands: Vec<f32> = (0..SPECTRUM_BANDS)
+        .map(|band| if band == 34 { -6.0 } else { f32::NEG_INFINITY })
+        .collect();
+    let engines = vec![
+        EngineMessage::Meters(MeterFrame {
+            strips: vec![],
+            cue: vec![-3.5, f32::NEG_INFINITY],
+            outputs: vec![-1.0, -120.25, f32::NEG_INFINITY],
+            fx: vec![FxMeters {
+                fx: COMP,
+                input: vec![-10.0, -11.0],
+                output: vec![-14.5, -15.5],
+                values: vec![FxMeter {
+                    id: 1,
+                    value: -10.03,
+                }],
+                plugin: None,
+            }],
+            spectrum: Some(Spectrum {
+                tap: SpectrumTap::Strip(StripRef::Channel(KICK), MeterTap::Input),
+                bands,
+                refused: None,
+            }),
+        }),
+        EngineMessage::Meters(MeterFrame {
+            spectrum: Some(Spectrum {
+                tap: SpectrumTap::Cue,
+                bands: vec![],
+                refused: Some(TapLimit {
+                    needed: 5,
+                    available: 4,
+                }),
+            }),
+            ..MeterFrame::default()
+        }),
+        EngineMessage::Capabilities(Box::new(Capabilities {
+            kind: EngineKind::Pc,
+            rates: vec![SampleRate::Hz48000],
+            block_frames: 64,
+            latency: 64,
+            backends: vec![],
+            fx: vec![],
+            bus_profiles: vec![BusProfile::In32],
+            workers: 2,
+            budget: Budget {
+                basis: BudgetBasis::Estimate,
+                load: DspLoad {
+                    used_ns: 1,
+                    budget_ns: 2,
+                },
+            },
+            direct_taps: vec![],
+            aes67: None,
+            meters: Some(MeterSupport {
+                fx: true,
+                cue_and_outputs: true,
+                spectrum_taps: 4,
+            }),
+            key_lags: Vec::new(),
+            plugin_editors: None,
+        })),
+    ];
+    for message in &clients {
+        round_trip(message);
+    }
+    for message in &engines {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* client-message]",
+        &cbor::encode(&clients),
+        "meter view subscriptions",
+    );
+    assert_matches_schema(
+        "[* engine-message]",
+        &cbor::encode(&engines),
+        "meter view frames",
+    );
+}
+
+/// The plug-in editor capability and the live state of a plug-in in the
+/// detail meters round-trip and match the schema, in every editor state.
+#[test]
+fn plugin_live_state_round_trips_and_matches_the_schema() {
+    use lambda_protocol::{EditorState, FxMeters, ParamText, PluginLive};
+    let states = [
+        EditorState::None,
+        EditorState::Closed,
+        EditorState::Opening,
+        EditorState::Open,
+        EditorState::Failed("the plug-in did not open its window in 30 s".into()),
+    ];
+    let mut engines: Vec<EngineMessage> = states
+        .into_iter()
+        .map(|editor| {
+            EngineMessage::Meters(MeterFrame {
+                fx: vec![FxMeters {
+                    fx: PLUGIN,
+                    input: vec![-6.0],
+                    output: vec![-7.5],
+                    values: vec![],
+                    plugin: Some(PluginLive {
+                        editor,
+                        texts: vec![
+                            ParamText {
+                                id: PluginParamId(7),
+                                value: 0.25,
+                                text: "3.5".into(),
+                            },
+                            ParamText {
+                                id: PluginParamId(u32::MAX),
+                                value: 1.0,
+                                text: "On".into(),
+                            },
+                        ],
+                        params: true,
+                        touched: Some(PluginParamId(7)),
+                    }),
+                }],
+                ..MeterFrame::default()
+            })
+        })
+        .collect();
+    engines.push(EngineMessage::Meters(MeterFrame {
+        fx: vec![FxMeters {
+            fx: PLUGIN,
+            input: vec![],
+            output: vec![],
+            values: vec![],
+            plugin: Some(PluginLive {
+                editor: EditorState::Closed,
+                texts: vec![],
+                params: false,
+                touched: None,
+            }),
+        }],
+        ..MeterFrame::default()
+    }));
+    let EngineMessage::Capabilities(mut capabilities) = engine_messages()
+        .into_iter()
+        .find(|message| matches!(message, EngineMessage::Capabilities(_)))
+        .expect("capabilities")
+    else {
+        unreachable!()
+    };
+    for mode in [EditorMode::Screen, EditorMode::Stream] {
+        capabilities.plugin_editors = Some(mode);
+        engines.push(EngineMessage::Capabilities(capabilities.clone()));
+    }
+    for message in &engines {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* engine-message]",
+        &cbor::encode(&engines),
+        "plug-in live state",
+    );
+}
+
+/// The streamed editor's requests, every input event and the picture
+/// answer round-trip and match the schema, at the limits of their fields.
+#[test]
+fn streamed_editor_messages_round_trip_and_match_the_schema() {
+    let inputs = [
+        EditorInput::Move { x: -40, y: 12 },
+        EditorInput::Button {
+            x: 300,
+            y: 1,
+            button: EditorButton::Left,
+            pressed: true,
+        },
+        EditorInput::Button {
+            x: i16::MIN,
+            y: i16::MAX,
+            button: EditorButton::Right,
+            pressed: false,
+        },
+        EditorInput::Scroll {
+            x: 5,
+            y: 6,
+            dx: 0,
+            dy: -3,
+        },
+        EditorInput::Key {
+            keysym: 0xffe1,
+            pressed: true,
+        },
+        EditorInput::Text("Kick ±".into()),
+    ];
+    let mut requests: Vec<ClientMessage> = inputs
+        .into_iter()
+        .map(|input| {
+            ClientMessage::Request(
+                RequestId(70),
+                Request::Plugin(PluginRequest::Input(PLUGIN, input)),
+            )
+        })
+        .collect();
+    requests.extend([
+        ClientMessage::Request(
+            RequestId(71),
+            Request::Plugin(PluginRequest::Picture {
+                fx: PLUGIN,
+                full: true,
+            }),
+        ),
+        ClientMessage::Request(RequestId(72), Request::Plugin(PluginRequest::StopPicture)),
+    ]);
+    let editor = PictureWindow {
+        id: 0x0040_0003,
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 400,
+    };
+    let menu = PictureWindow {
+        id: 0x0040_0011,
+        x: -20,
+        y: 380,
+        width: 120,
+        height: 200,
+    };
+    let answers = vec![
+        EngineMessage::Response(
+            RequestId(71),
+            Box::new(Response::Picture(Box::new(Picture {
+                fx: PLUGIN,
+                windows: vec![editor, menu],
+                rects: vec![PictureRect {
+                    window: menu.id,
+                    x: 0,
+                    y: 0,
+                    width: 120,
+                    height: 200,
+                    pixels: [0x63, 0x60].repeat(100),
+                }],
+                control: true,
+            }))),
+        ),
+        EngineMessage::Response(
+            RequestId(71),
+            Box::new(Response::Picture(Box::new(Picture {
+                fx: PLUGIN,
+                windows: vec![editor],
+                rects: vec![],
+                control: false,
+            }))),
+        ),
+    ];
+    for message in &requests {
+        round_trip(message);
+    }
+    for message in &answers {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* client-message]",
+        &cbor::encode(&requests),
+        "editor requests",
+    );
+    assert_matches_schema(
+        "[* engine-message]",
+        &cbor::encode(&answers),
+        "editor pictures",
+    );
+    let large = Picture {
+        fx: PLUGIN,
+        windows: vec![editor],
+        rects: vec![PictureRect {
+            window: editor.id,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            pixels: vec![0; MAX_PICTURE_BYTES + 1],
+        }],
+        control: false,
+    };
+    assert!(
+        cbor::decode::<Picture>(&cbor::encode(&large)).is_err(),
+        "pixel data above the limit"
+    );
+}
+
+/// Older clients keep working: a subscription without the new keys decodes
+/// with nothing new asked for, and a subscription that asks for nothing new
+/// encodes without them. A frame of strips alone encodes as before.
+#[test]
+fn meter_views_leave_the_old_encodings_unchanged() {
+    let old = Subscribe {
+        state: StateMode::Snapshot,
+        meters: vec![StripRef::Channel(KICK)],
+        telemetry: true,
+        midi: false,
+        ..Subscribe::default()
+    };
+    let mut encoded = minicbor::Encoder::new(Vec::new());
+    encoded
+        .map(4)
+        .and_then(|e| e.u8(0)?.encode(old.state))
+        .and_then(|e| e.u8(1)?.encode(&old.meters))
+        .and_then(|e| e.u8(2)?.bool(true))
+        .and_then(|e| e.u8(3)?.bool(false))
+        .unwrap();
+    assert_eq!(encoded.writer(), &cbor::encode(&old));
+    assert_eq!(cbor::decode::<Subscribe>(encoded.writer()).unwrap(), old);
+    let frame = MeterFrame::default();
+    assert_eq!(cbor::encode(&frame), [0xa1, 0x00, 0x80]);
+}
+
+/// The band centres follow the stated formula: 1/6 octave base-10 steps
+/// from 19.95 Hz to 19 953 Hz, with 1 kHz at band 34.
+#[test]
+fn spectrum_band_centres_follow_the_formula() {
+    use lambda_protocol::{SPECTRUM_BANDS, spectrum_band_hz};
+    assert_eq!(spectrum_band_hz(34).to_bits(), 1_000.0_f32.to_bits());
+    assert!((spectrum_band_hz(0) - 19.953).abs() < 0.001);
+    let last = u8::try_from(SPECTRUM_BANDS - 1).unwrap();
+    assert!((spectrum_band_hz(last) - 19_952.62).abs() < 0.01);
+    for band in 1..=last {
+        let ratio = spectrum_band_hz(band) / spectrum_band_hz(band - 1);
+        assert!((ratio - 10.0_f32.powf(0.05)).abs() < 1e-5, "band {band}");
+    }
+}
+
+/// `SetWidth` (edit 39) round-trips for a channel and a bus at both widths
+/// and matches the schema; a width other than 1 or 2 does not decode.
+#[test]
+fn set_width_round_trips_and_matches_the_schema() {
+    use lambda_model::Width;
+    let edits: Vec<Edit> = [StripRef::Channel(KICK), StripRef::Bus(MAIN)]
+        .into_iter()
+        .flat_map(|strip| [Width::Mono, Width::Stereo].map(|width| Edit::SetWidth { strip, width }))
+        .collect();
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "SetWidth edits");
+    let mut bytes = cbor::encode(&edits[1]);
+    // array(3), then the index 39 as a one-byte uint.
+    assert_eq!(bytes[..3], [0x83, 0x18, 39]);
+    assert_eq!(bytes.last(), Some(&2), "stereo is 2");
+    if let Some(width) = bytes.last_mut() {
+        *width = 3;
+    }
+    assert!(cbor::decode::<Edit>(&bytes).is_err());
+}
+
+// ------------------------------------------- strip inputs and send rules
+
+/// Every edit, parameter and document key of the strip input and send
+/// rules round-trips and matches the schema.
+#[test]
+fn strip_input_and_send_rules_round_trip_and_match_the_schema() {
+    use lambda_model::{BusParam, PreFaderPoint, StereoMode};
+
+    let show = example_show();
+    let mut channel = show.channels[0].clone();
+    channel.width = lambda_model::Width::Stereo;
+    channel.stereo_mode = StereoMode::MidSide;
+    channel.stereo_width = 37.5;
+    let mut bus = show.buses[0].clone();
+    bus.pre_point = PreFaderPoint::BeforeInserts;
+    bus.follow_pan = false;
+    bus.trim_db = -12.5;
+    bus.invert = [true, true];
+    bus.delay_ms = 680.0;
+    let edits = vec![
+        Edit::SetPreFaderPoint {
+            bus: MAIN,
+            point: PreFaderPoint::BeforeInserts,
+        },
+        Edit::SetPreFaderPoint {
+            bus: MAIN,
+            point: PreFaderPoint::AfterInserts,
+        },
+        Edit::AddBus { bus, at: 0 },
+        Edit::AddChannel { channel, at: 0 },
+    ];
+    let set = |param, value, ramp| ParamSet {
+        target: ParamRef::Bus(MAIN, param),
+        value,
+        ramp,
+    };
+    let sets = vec![
+        set(BusParam::FollowPan, ParamValue::Switch(false), None),
+        set(BusParam::Trim, ParamValue::Number(6.0), Ramp::from_ms(50)),
+        set(BusParam::InvertLeft, ParamValue::Switch(true), None),
+        set(BusParam::InvertRight, ParamValue::Switch(true), None),
+        set(BusParam::Delay, ParamValue::Number(340.5), None),
+        ParamSet {
+            target: ParamRef::Channel(KICK, ChannelParam::StereoMode),
+            value: ParamValue::Number(f32::from(StereoMode::RightRight.code())),
+            ramp: None,
+        },
+        ParamSet {
+            target: ParamRef::Channel(KICK, ChannelParam::StereoWidth),
+            value: ParamValue::Number(50.0),
+            ramp: Ramp::from_ms(200),
+        },
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    let changes = vec![Change::Edits(edits), Change::Sets(sets)];
+    for change in &changes {
+        round_trip(change);
+    }
+    assert_matches_schema("[* change]", &cbor::encode(&changes), "strip changes");
+}
+
+/// A strip that holds the defaults of the new keys encodes as before, so
+/// a document written before them loads with the defaults.
+#[test]
+fn strip_defaults_leave_the_new_keys_out() {
+    let show = example_show();
+    let map_len = |bytes: &[u8]| bytes[0] - 0xa0;
+    for bus in &show.buses {
+        let bytes = cbor::encode(bus);
+        assert_eq!(map_len(&bytes), 12, "bus keys 0 to 11 only");
+        round_trip(bus);
+    }
+    for channel in &show.channels {
+        let bytes = cbor::encode(channel);
+        assert_eq!(map_len(&bytes), 14, "channel keys 0 to 13 only");
+        round_trip(channel);
+    }
+}
+
+// ---------------------------------------------------------------- presets
+
+mod presets {
+    use lambda_model::cbor;
+    use lambda_model::{
+        Colour, FxKind, MAX_PLUGIN_STATE_BYTES, MAX_PRESET_BYTES, ParamId, ParamValues, Preset,
+        PresetBody, PresetFx, PresetId, PresetInput, PresetKind, PresetLabel, StripPreset,
+        factory_presets,
+    };
+    use lambda_protocol::{
+        ClientMessage, EngineMessage, Failure, MAX_PRESET_PAGE, PresetEntry, PresetFilter,
+        PresetPage, PresetRequest, Request, RequestId, Response,
+    };
+    use uuid::Uuid;
+
+    use super::{assert_matches_schema, example, round_trip};
+
+    const MINE: PresetId = PresetId(Uuid::from_u128(0x91));
+
+    /// The 1 MiB message limit of the WebSocket transport
+    /// (`lambda_client::wire::MAX_FRAME_BYTES`).
+    const MAX_MESSAGE: usize = 1024 * 1024;
+
+    fn compressor() -> PresetFx {
+        let mut params = ParamValues::defaults(FxKind::Compressor);
+        params.0.insert(ParamId(1), -20.0);
+        PresetFx {
+            kind: FxKind::Compressor,
+            params,
+            bypass: true,
+            plugin: None,
+            disabled: false,
+        }
+    }
+
+    fn plugin(state: usize) -> PresetFx {
+        let mut fx = PresetFx::of(&example::example_plugin());
+        if let Some(data) = &mut fx.plugin {
+            data.state = vec![0x5a; state];
+        }
+        fx
+    }
+
+    fn presets() -> Vec<Preset> {
+        let preset = |name: &str, body| Preset {
+            id: MINE,
+            name: name.into(),
+            factory: false,
+            body,
+        };
+        vec![
+            preset("Vocal comp", PresetBody::Fx(compressor())),
+            preset("Tone", PresetBody::Fx(plugin(4))),
+            preset(
+                "Empty strip",
+                PresetBody::Strip(StripPreset {
+                    inserts: vec![None; 4],
+                    input: None,
+                    label: None,
+                }),
+            ),
+            preset(
+                "Lead vocal",
+                PresetBody::Strip(StripPreset {
+                    inserts: vec![Some(compressor()), None, Some(plugin(4)), None],
+                    input: Some(PresetInput {
+                        trim_db: 12.0,
+                        invert: [false, true],
+                        align_ms: 0.5,
+                        pan: 25.0,
+                        stereo_mode: lambda_model::StereoMode::MidSide,
+                        stereo_width: 50.0,
+                    }),
+                    label: Some(PresetLabel {
+                        name: "Vox".into(),
+                        colour: Colour {
+                            r: 0x20,
+                            g: 0x40,
+                            b: 0x80,
+                        },
+                    }),
+                }),
+            ),
+            factory_presets().next().expect("a factory preset"),
+        ]
+    }
+
+    /// Every preset request and answer round-trips and matches the schema,
+    /// and a preset document is a top-level `lambda` document (the export).
+    #[test]
+    fn preset_messages_round_trip_and_match_the_schema() {
+        let presets = presets();
+        for preset in &presets {
+            assert_eq!(preset.validate(), Ok(()), "{}", preset.name);
+            round_trip(preset);
+            assert_matches_schema("lambda", &cbor::encode(preset), &preset.name);
+        }
+        let filters = [
+            PresetFilter::All,
+            PresetFilter::Fx,
+            PresetFilter::Kind(FxKind::Reverb),
+            PresetFilter::Strip,
+        ];
+        let mut requests: Vec<PresetRequest> = filters
+            .into_iter()
+            .map(|filter| PresetRequest::List {
+                filter,
+                offset: 512,
+            })
+            .collect();
+        requests.extend([
+            PresetRequest::Get(MINE),
+            PresetRequest::Rename {
+                preset: MINE,
+                name: "Lead comp".into(),
+            },
+            PresetRequest::Delete(MINE),
+        ]);
+        requests.extend(
+            presets
+                .iter()
+                .map(|preset| PresetRequest::Save(Box::new(preset.clone()))),
+        );
+        let clients: Vec<ClientMessage> = (0..)
+            .zip(requests)
+            .map(|(n, request)| ClientMessage::Request(RequestId(n), Request::Preset(request)))
+            .collect();
+        for message in &clients {
+            round_trip(message);
+        }
+        assert_matches_schema(
+            "[* client-message]",
+            &cbor::encode(&clients),
+            "preset requests",
+        );
+        let page = PresetPage {
+            offset: 0,
+            total: 2,
+            entries: presets.iter().map(PresetEntry::of).collect(),
+        };
+        let mut responses = vec![
+            Response::PresetList(page),
+            Response::PresetList(PresetPage::default()),
+            Response::Failed(Failure::PresetNotFound),
+            Response::Failed(Failure::ReadOnly),
+        ];
+        responses.extend(
+            presets
+                .iter()
+                .map(|preset| Response::Preset(Box::new(preset.clone()))),
+        );
+        let engines: Vec<EngineMessage> = responses
+            .into_iter()
+            .map(|response| EngineMessage::Response(RequestId(3), Box::new(response)))
+            .collect();
+        for message in &engines {
+            round_trip(message);
+        }
+        assert_matches_schema(
+            "[* engine-message]",
+            &cbor::encode(&engines),
+            "preset answers",
+        );
+    }
+
+    /// The filters select by preset kind.
+    #[test]
+    fn preset_filters_select_by_kind() {
+        let reverb = PresetKind::Fx(FxKind::Reverb);
+        assert!(PresetFilter::All.matches(PresetKind::Strip));
+        assert!(PresetFilter::Fx.matches(reverb));
+        assert!(!PresetFilter::Fx.matches(PresetKind::Strip));
+        assert!(PresetFilter::Kind(FxKind::Reverb).matches(reverb));
+        assert!(!PresetFilter::Kind(FxKind::Delay).matches(reverb));
+        assert!(!PresetFilter::Kind(FxKind::Delay).matches(PresetKind::Strip));
+        assert!(PresetFilter::Strip.matches(PresetKind::Strip));
+        assert!(!PresetFilter::Strip.matches(reverb));
+    }
+
+    /// Every valid preset travels in one message: the largest plug-in
+    /// state, and a preset at the size limit, in a get answer and in a
+    /// save request. A full page of entries with the longest names fits
+    /// too.
+    #[test]
+    fn the_largest_presets_and_pages_fit_one_message() {
+        let mut largest = presets().remove(0);
+        largest.body = PresetBody::Strip(StripPreset {
+            inserts: vec![Some(plugin(MAX_PLUGIN_STATE_BYTES)); 3],
+            input: None,
+            label: None,
+        });
+        assert_eq!(largest.validate(), Ok(()));
+        // A fourth plug-in whose state fills the preset to the limit. Its
+        // state length head grows from 1 to 5 bytes.
+        let mut at_limit = largest.clone();
+        let state_at_limit = |preset: &mut Preset, state: usize| {
+            if let PresetBody::Strip(strip) = &mut preset.body {
+                strip.inserts.truncate(3);
+                strip.inserts.push(Some(plugin(state)));
+            }
+        };
+        state_at_limit(&mut at_limit, 0);
+        let state = MAX_PRESET_BYTES - cbor::encode(&at_limit).len() - 4;
+        state_at_limit(&mut at_limit, state);
+        assert_eq!(cbor::encode(&at_limit).len(), MAX_PRESET_BYTES);
+        assert_eq!(at_limit.validate(), Ok(()));
+        let mut past = at_limit.clone();
+        state_at_limit(&mut past, state + 1);
+        assert_eq!(
+            past.validate(),
+            Err(lambda_model::PresetError::Size(MAX_PRESET_BYTES + 1))
+        );
+        for preset in [largest, at_limit] {
+            let answer = EngineMessage::Response(
+                RequestId(u32::MAX),
+                Box::new(Response::Preset(Box::new(preset.clone()))),
+            );
+            let save = ClientMessage::Request(
+                RequestId(u32::MAX),
+                Request::Preset(PresetRequest::Save(Box::new(preset))),
+            );
+            assert!(cbor::encode(&answer).len() < MAX_MESSAGE);
+            assert!(cbor::encode(&save).len() < MAX_MESSAGE);
+        }
+        let entry = PresetEntry {
+            id: MINE,
+            name: "x".repeat(lambda_model::MAX_PRESET_NAME_BYTES),
+            kind: PresetKind::Fx(FxKind::CharacterCompressor),
+            factory: true,
+        };
+        let page = Response::PresetList(PresetPage {
+            offset: u32::MAX,
+            total: u32::MAX,
+            entries: vec![entry; MAX_PRESET_PAGE],
+        });
+        let message = EngineMessage::Response(RequestId(u32::MAX), Box::new(page));
+        assert!(cbor::encode(&message).len() < MAX_MESSAGE / 4);
+    }
+}
+
+// ------------------------------------------------- scene pointers and undo
+
+/// The scene requests Go, Next, Previous, `SetNext` and Undo (indices 5 to
+/// 9), the failure `nothing-to-recall` (11), the edit `SetScenePointers`
+/// (45), the error `SceneLocked` (45), scene notes and lock (keys 6 and 7)
+/// and the show's pointers (key 19) round-trip and match the schema.
+#[test]
+fn scene_pointers_and_undo_round_trip_and_match_the_schema() {
+    use lambda_model::{SceneId, ScenePointers};
+    let next = SceneId(Uuid::from_u128(0x42));
+    let requests: Vec<ClientMessage> = [
+        SceneRequest::Go,
+        SceneRequest::Next,
+        SceneRequest::Previous,
+        SceneRequest::SetNext(Some(next)),
+        SceneRequest::SetNext(None),
+        SceneRequest::Undo,
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(scene, n)| ClientMessage::Request(RequestId(n), Request::Scene(scene)))
+    .collect();
+    for message in &requests {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* client-message]",
+        &cbor::encode(&requests),
+        "scene requests",
+    );
+    // array(1), then the index.
+    assert_eq!(cbor::encode(&SceneRequest::Go), [0x81, 5]);
+    assert_eq!(cbor::encode(&SceneRequest::Undo), [0x81, 9]);
+
+    let failed = EngineMessage::Response(
+        RequestId(7),
+        Box::new(Response::Failed(Failure::NothingToRecall)),
+    );
+    round_trip(&failed);
+    assert_matches_schema(
+        "engine-message",
+        &cbor::encode(&failed),
+        "nothing-to-recall",
+    );
+    assert_eq!(cbor::encode(&Failure::NothingToRecall), [11]);
+
+    let pointers = ScenePointers {
+        last: Some(VERSE),
+        next: Some(next),
+        undo: true,
+    };
+    let edits = vec![
+        Edit::SetScenePointers(pointers),
+        Edit::SetScenePointers(ScenePointers::default()),
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "SetScenePointers");
+    // array(2), index 45, then an empty map for the default.
+    assert_eq!(cbor::encode(&edits[1]), [0x82, 0x18, 45, 0xa0]);
+
+    let locked = ModelError::SceneLocked(VERSE);
+    round_trip(&locked);
+    assert_matches_schema("model-error", &cbor::encode(&locked), "SceneLocked");
+
+    let mut show = example_show();
+    show.scenes[0].notes = "House to half.".into();
+    show.scenes[0].locked = true;
+    show.pointers = ScenePointers {
+        last: Some(VERSE),
+        next: None,
+        undo: false,
+    };
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with scene pointers");
+}
+
+/// The MIDI actions of feedback work (`Toggle`, `SetTo`) in a show document,
+/// and the MIDI outputs host change, round-trip and match the schema.
+#[test]
+fn midi_actions_and_outputs_round_trip_and_match_the_schema() {
+    use lambda_model::{MidiAction, MidiBinding, Solo};
+    let mut show = example_show();
+    let pattern = |n| MidiPattern {
+        channel: MidiChannel::new(3).unwrap(),
+        message: MidiMessage::Note(U7::new(n).unwrap()),
+    };
+    show.midi.0.extend([
+        MidiBinding {
+            pattern: pattern(1),
+            action: MidiAction::Toggle(ParamRef::FxBypass(COMP)),
+        },
+        MidiBinding {
+            pattern: pattern(2),
+            action: MidiAction::SetTo {
+                target: ParamRef::Channel(VOX, ChannelParam::Source),
+                value: ParamValue::Source(SourceSide::B),
+            },
+        },
+        MidiBinding {
+            pattern: pattern(3),
+            action: MidiAction::SetTo {
+                target: ParamRef::Solo(StripRef::Channel(KICK)),
+                value: ParamValue::Solo(Solo::Pfl),
+            },
+        },
+    ]);
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema(
+        "show",
+        &cbor::encode(&show),
+        "a show with every MIDI action",
+    );
+
+    let change = HostChange::MidiOutputs(vec!["X-Touch".into()]);
+    assert_eq!(change.effect(&ClockSource::Tunnel), HostEffect::Now);
+    let request = ClientMessage::Request(
+        RequestId(1),
+        Request::Host(HostRequest::Change(vec![
+            change,
+            HostChange::MidiOutputs(vec![]),
+        ])),
+    );
+    round_trip(&request);
+    assert_matches_schema("client-message", &cbor::encode(&request), "MidiOutputs");
+}
+
+/// Each scene step (MIDI action 5) is valid in a show, round-trips and
+/// matches the schema with its CBOR codes.
+#[test]
+fn scene_step_actions_round_trip_and_match_the_schema() {
+    use lambda_model::{MidiAction, MidiBinding, SceneStep};
+    let mut show = example_show();
+    for (n, step) in (40..).zip(SceneStep::ALL) {
+        show.midi.0.push(MidiBinding {
+            pattern: MidiPattern {
+                channel: MidiChannel::new(0).unwrap(),
+                message: MidiMessage::Note(U7::new(n).unwrap()),
+            },
+            action: MidiAction::Scene(step),
+        });
+    }
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with scene steps");
+    // [5, 3]: the Undo step.
+    assert_eq!(
+        cbor::encode(&MidiAction::Scene(SceneStep::Undo)),
+        [0x82, 0x05, 0x03]
+    );
+}
+
+// ------------------------------------------- DCA and mute groups, monitor
+
+/// Every edit, parameter, error, document key and request of the DCA and
+/// mute groups and of the cue bus monitor round-trips and matches the
+/// schema. `ClearSolo` is request 10.
+#[test]
+fn groups_and_monitor_round_trip_and_match_the_schema() {
+    use lambda_model::{
+        CueParam, Dca, DcaId, GroupRef, LayerItem, MuteGroup, MuteGroupId, Setting, SoloMode,
+    };
+
+    let drums = DcaId(Uuid::from_u128(0x91));
+    let band = MuteGroupId(Uuid::from_u128(0x93));
+    let mut dca = Dca::new(drums, "Drums");
+    dca.members = vec![StripRef::Channel(KICK), StripRef::Bus(MAIN)];
+    dca.fader_db = -10.0;
+    dca.mute = true;
+    dca.colour = Colour { r: 9, g: 8, b: 7 };
+    let mut mute = MuteGroup::new(band, "Band");
+    mute.members = vec![StripRef::Channel(VOX)];
+    mute.on = true;
+    let (dca_ref, mute_ref) = (GroupRef::Dca(drums), GroupRef::Mute(band));
+    let edits = vec![
+        Edit::AddDca {
+            dca: dca.clone(),
+            at: 0,
+        },
+        Edit::AddMuteGroup {
+            group: mute.clone(),
+            at: 0,
+        },
+        Edit::RemoveGroup(dca_ref),
+        Edit::RemoveGroup(mute_ref),
+        Edit::MoveGroup {
+            group: dca_ref,
+            to: 3,
+        },
+        Edit::SetMember {
+            group: mute_ref,
+            strip: StripRef::Bus(MAIN),
+            member: true,
+        },
+        Edit::SetMember {
+            group: dca_ref,
+            strip: StripRef::Channel(KICK),
+            member: false,
+        },
+        Edit::RenameGroup {
+            group: mute_ref,
+            name: "Stage".into(),
+        },
+        Edit::SetDcaColour {
+            dca: drums,
+            colour: Colour { r: 1, g: 2, b: 3 },
+        },
+        Edit::SetSoloMode(SoloMode::Exclusive),
+        Edit::SetSoloMode(SoloMode::Additive),
+    ];
+    let set = |target, value, ramp| ParamSet {
+        target,
+        value,
+        ramp,
+    };
+    let sets = vec![
+        set(
+            ParamRef::DcaFader(drums),
+            ParamValue::Number(-10.0),
+            Ramp::from_ms(500),
+        ),
+        set(ParamRef::DcaMute(drums), ParamValue::Switch(true), None),
+        set(ParamRef::MuteGroup(band), ParamValue::Switch(true), None),
+        set(ParamRef::Cue(CueParam::Dim), ParamValue::Switch(true), None),
+        set(
+            ParamRef::Cue(CueParam::DimLevel),
+            ParamValue::Number(-40.0),
+            None,
+        ),
+        set(
+            ParamRef::Cue(CueParam::Mono),
+            ParamValue::Switch(true),
+            None,
+        ),
+        set(
+            ParamRef::Cue(CueParam::PflTrim),
+            ParamValue::Number(-24.0),
+            Ramp::from_ms(20),
+        ),
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    let changes = vec![Change::Edits(edits), Change::Sets(sets)];
+    for change in &changes {
+        round_trip(change);
+    }
+    assert_matches_schema("[* change]", &cbor::encode(&changes), "group changes");
+
+    let errors = vec![
+        ModelError::TooManyDcas(25),
+        ModelError::TooManyMuteGroups(17),
+        ModelError::DuplicateMember {
+            group: mute_ref,
+            strip: StripRef::Channel(VOX),
+        },
+        ModelError::NotFound(ObjectRef::Dca(drums)),
+        ModelError::Dangling {
+            from: ObjectRef::Layer(FRONT),
+            to: ObjectRef::MuteGroup(band),
+        },
+    ];
+    for error in &errors {
+        round_trip(error);
+    }
+    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "group errors");
+
+    let clear = ClientMessage::Request(RequestId(7), Request::ClearSolo);
+    round_trip(&clear);
+    // array(3), 1 (Request), the ID 7, then array(1) with the index 10.
+    assert_eq!(cbor::encode(&clear), [0x83, 0x01, 0x07, 0x81, 0x0a]);
+    assert_matches_schema("client-message", &cbor::encode(&clear), "ClearSolo");
+
+    let mut show = example_show();
+    show.dcas.push(dca);
+    show.mute_groups.push(mute);
+    show.cue.solo_mode = SoloMode::Exclusive;
+    show.cue.dim = true;
+    show.cue.dim_db = -30.0;
+    show.cue.mono = true;
+    show.cue.pfl_trim_db = -6.0;
+    let columns = &mut show.layers.layers[0].columns;
+    columns.push(Some(LayerItem::Dca(drums)));
+    columns.push(Some(LayerItem::MuteGroup(band)));
+    show.scenes[0].scope = RecallScope::everything();
+    show.scenes[0].values.push(Setting {
+        target: ParamRef::DcaFader(drums),
+        value: ParamValue::Number(-10.0),
+    });
+    show.validate().expect("the show with groups is valid");
+    let bytes = cbor::encode(&show);
+    assert_deterministic(&bytes);
+    assert_eq!(lambda_model::load_show(&bytes), Ok(show));
+    assert_matches_schema("show", &bytes, "the show with groups");
+}
+
+/// The soft key edits (58 to 60), errors (51, 52) and object (9) round
+/// trip and match the schema, with every action kind; a show with soft
+/// keys matches `show`.
+#[test]
+fn soft_key_messages_round_trip_and_match_the_schema() {
+    use lambda_model::{
+        DcaId, LayerItem, MidiAction, SceneStep, SoftKey, SoftKeyAction, SoftKeyId,
+    };
+
+    let key = |n: u128, action| SoftKey {
+        id: SoftKeyId(Uuid::from_u128(0xa0 + n)),
+        label: String::new(),
+        colour: None,
+        action,
+    };
+    let actions = [
+        SoftKeyAction::Control(MidiAction::Toggle(ParamRef::Channel(
+            KICK,
+            ChannelParam::Mute,
+        ))),
+        SoftKeyAction::Control(MidiAction::SetTo {
+            target: ParamRef::Channel(VOX, ChannelParam::Source),
+            value: ParamValue::Source(SourceSide::B),
+        }),
+        SoftKeyAction::Control(MidiAction::RecallScene(VERSE)),
+        SoftKeyAction::Control(MidiAction::Scene(SceneStep::Go)),
+        SoftKeyAction::ClearSolo,
+        SoftKeyAction::Mix(LayerItem::Bus(MAIN)),
+        SoftKeyAction::Spill(DcaId(Uuid::from_u128(0x91))),
+        SoftKeyAction::AllSources(SourceSide::A),
+    ];
+    let keys: Vec<SoftKey> = (0..)
+        .zip(actions)
+        .map(|(n, action)| key(n, action))
+        .collect();
+    let labelled = SoftKey {
+        label: "Band".into(),
+        colour: Some(Colour { r: 1, g: 2, b: 3 }),
+        ..keys[0].clone()
+    };
+    let edits = vec![
+        Edit::PutSoftKey {
+            key: labelled,
+            at: 0,
+        },
+        Edit::PutSoftKey {
+            key: keys[4].clone(),
+            at: 1,
+        },
+        Edit::RemoveSoftKey(keys[4].id),
+        Edit::MoveSoftKey {
+            key: keys[0].id,
+            to: 2,
+        },
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    let changes = vec![Change::Edits(edits)];
+    assert_matches_schema("[* change]", &cbor::encode(&changes), "soft key changes");
+    let errors = vec![
+        ModelError::TooManySoftKeys(25),
+        ModelError::SoftKeyAction(keys[0].id),
+        ModelError::NotFound(ObjectRef::SoftKey(keys[1].id)),
+    ];
+    for error in &errors {
+        round_trip(error);
+    }
+    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "soft key errors");
+
+    let mut show = example_show();
+    show.dcas.push(lambda_model::Dca::new(
+        DcaId(Uuid::from_u128(0x91)),
+        "Drums",
+    ));
+    show.soft_keys = keys;
+    show.validate().expect("the show with soft keys is valid");
+    let bytes = cbor::encode(&show);
+    assert_deterministic(&bytes);
+    assert_eq!(lambda_model::load_show(&bytes), Ok(show));
+    assert_matches_schema("show", &bytes, "the show with soft keys");
+}
+
+/// Side-chain keys: the edit that sets and clears a key, its two errors,
+/// key listen in a subscription and the key lags of the capabilities. The
+/// example show holds a key, so `example_show_matches_the_schema` covers
+/// the instance's key 6.
+#[test]
+fn side_chain_key_messages_match_the_schema() {
+    let key = lambda_model::KeySource {
+        strip: StripRef::Channel(VOX),
+        tap: DirectTap::PostFader,
+    };
+    let edits = vec![
+        Edit::SetKey {
+            fx: COMP,
+            key: Some(key),
+        },
+        Edit::SetKey {
+            fx: COMP,
+            key: None,
+        },
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "key edits");
+
+    let errors = vec![ModelError::KeyKind(COMP), ModelError::KeyCycle(COMP)];
+    for error in &errors {
+        round_trip(error);
+    }
+    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "key errors");
+
+    let listen = ClientMessage::Request(
+        RequestId(8),
+        Request::Subscribe(Subscribe {
+            fx: vec![COMP],
+            listen: Some(COMP),
+            ..Subscribe::default()
+        }),
+    );
+    round_trip(&listen);
+    assert_matches_schema("client-message", &cbor::encode(&listen), "key listen");
+
+    let Some(mut capabilities) = engine_messages().into_iter().find_map(|m| match m {
+        EngineMessage::Capabilities(capabilities) => Some(capabilities),
+        _ => None,
+    }) else {
+        panic!("the engine messages hold capabilities");
+    };
+    capabilities.key_lags = vec![lambda_protocol::KeyLag {
+        fx: COMP,
+        frames: 72,
+    }];
+    let message = EngineMessage::Capabilities(capabilities);
+    round_trip(&message);
+    assert_matches_schema("engine-message", &cbor::encode(&message), "key lags");
+}
+
+// ------------------------------------------------- MIDI clear solo action
+
+/// The `ClearSolo` MIDI action (index 6) is valid in a show, round-trips and
+/// matches the schema as `[6]`.
+#[test]
+fn the_clear_solo_midi_action_round_trips_and_matches_the_schema() {
+    use lambda_model::{MidiAction, MidiBinding};
+    let mut show = example_show();
+    show.midi.0.push(MidiBinding {
+        pattern: MidiPattern {
+            channel: MidiChannel::new(0).unwrap(),
+            message: MidiMessage::Note(U7::new(70).unwrap()),
+        },
+        action: MidiAction::ClearSolo,
+    });
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with ClearSolo");
+    assert_eq!(cbor::encode(&MidiAction::ClearSolo), [0x81, 0x06]);
+}
+
+/// The signal generator and talkback: show keys 21 and 22, the parameters
+/// (param-ref 12 and 13), the edits 61 to 63 and the errors 53 and 54
+/// round trip and match the schema. A show at their defaults leaves both
+/// keys out; a show without them loads with the defaults.
+#[test]
+fn generator_and_talkback_round_trip_and_match_the_schema() {
+    use example::MON;
+    use lambda_model::{Generator, GeneratorKind, GeneratorParam, Signal, Talkback, TalkbackParam};
+
+    let edits = vec![
+        Edit::SetSignalBus {
+            signal: Signal::Generator,
+            bus: MON,
+            on: true,
+        },
+        Edit::SetSignalBus {
+            signal: Signal::Talkback,
+            bus: MAIN,
+            on: false,
+        },
+        Edit::SetTalkbackInput(Some(IoChannel(3))),
+        Edit::SetTalkbackInput(None),
+        Edit::SetTalkbackDim(false),
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    let set = |target, value, ramp| ParamSet {
+        target,
+        value,
+        ramp,
+    };
+    let sets = vec![
+        set(
+            ParamRef::Generator(GeneratorParam::On),
+            ParamValue::Switch(true),
+            None,
+        ),
+        set(
+            ParamRef::Generator(GeneratorParam::Kind),
+            ParamValue::Number(2.0),
+            None,
+        ),
+        set(
+            ParamRef::Generator(GeneratorParam::Frequency),
+            ParamValue::Number(440.0),
+            Ramp::from_ms(100),
+        ),
+        set(
+            ParamRef::Generator(GeneratorParam::Level),
+            ParamValue::Number(-30.0),
+            None,
+        ),
+        set(
+            ParamRef::Talkback(TalkbackParam::On),
+            ParamValue::Switch(true),
+            None,
+        ),
+        set(
+            ParamRef::Talkback(TalkbackParam::Level),
+            ParamValue::Number(f32::NEG_INFINITY),
+            None,
+        ),
+    ];
+    let changes = vec![Change::Edits(edits), Change::Sets(sets)];
+    for change in &changes {
+        round_trip(change);
+    }
+    assert_matches_schema("[* change]", &cbor::encode(&changes), "signal changes");
+
+    let errors = vec![
+        ModelError::SignalBus {
+            signal: Signal::Talkback,
+            bus: MON,
+        },
+        ModelError::DuplicateSignalBus {
+            signal: Signal::Generator,
+            bus: MAIN,
+        },
+    ];
+    for error in &errors {
+        round_trip(error);
+    }
+    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "signal errors");
+
+    // At the defaults neither key is in the document.
+    let plain = example_show();
+    let bytes = cbor::encode(&plain);
+    let keys = |bytes: &[u8]| {
+        let mut decoder = minicbor::Decoder::new(bytes);
+        let len = decoder.map().expect("a map").expect("a definite map");
+        (0..len)
+            .map(|_| {
+                let key = decoder.u32().expect("an integer key");
+                decoder.skip().expect("a value");
+                key
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(!keys(&bytes).contains(&21) && !keys(&bytes).contains(&22));
+    assert_eq!(lambda_model::load_show(&bytes), Ok(plain.clone()));
+
+    let mut show = plain;
+    show.generator = Generator {
+        kind: GeneratorKind::Pink,
+        freq_hz: 100.0,
+        level_db: -18.0,
+        on: true,
+        buses: vec![MON, MAIN],
+    };
+    show.talkback = Talkback {
+        input: Some(IoChannel(7)),
+        level_db: 6.0,
+        on: true,
+        buses: vec![MON],
+        dim_cue: false,
+    };
+    show.validate().expect("the show with signals is valid");
+    let bytes = cbor::encode(&show);
+    assert!(keys(&bytes).ends_with(&[21, 22]));
+    assert_deterministic(&bytes);
+    assert_eq!(lambda_model::load_show(&bytes), Ok(show.clone()));
+    assert_matches_schema("show", &bytes, "the show with signals");
+
+    show.talkback.input = None;
+    let bytes = cbor::encode(&show);
+    assert_eq!(lambda_model::load_show(&bytes), Ok(show));
+    assert_matches_schema("show", &bytes, "talkback without an input");
+}
+
+// --------------------------------- disabled FX, FX scope rules, FX update
+
+/// The disabled flag of an instance, a template position and a preset, an
+/// FX rule in a scene scope and in the recall safes, the two edits and the
+/// FX rule error round-trip and match the schema.
+#[test]
+fn disabled_fx_and_fx_scope_rules_round_trip_and_match_the_schema() {
+    use lambda_model::{
+        GroupSet, PresetBody, PresetFx, ScopeRule, StripPreset, StripSet, TemplateFx,
+    };
+
+    let fx_rule = |groups| ScopeRule {
+        strips: StripSet::Fx(COMP),
+        groups,
+    };
+    let mut show = example_show();
+    show.apply(&[Edit::SetFxDisabled {
+        fx: COMP,
+        disabled: true,
+    }])
+    .unwrap();
+    show.safes.0.push(fx_rule(GroupSet::INSERTS));
+    show.scenes[0].scope.0.push(fx_rule(GroupSet::EMPTY));
+    show.templates[0].inserts[0] = Some(TemplateFx {
+        disabled: true,
+        ..show.templates[0].inserts[0].clone().unwrap()
+    });
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with a disabled FX");
+
+    let strip = PresetBody::Strip(StripPreset {
+        inserts: vec![Some(PresetFx::of(show.fx(COMP).unwrap())), None],
+        input: None,
+        label: None,
+    });
+    round_trip(&strip);
+    assert_matches_schema("preset-body", &cbor::encode(&strip), "a disabled preset FX");
+
+    let edits = vec![
+        Edit::SetFxDisabled {
+            fx: COMP,
+            disabled: false,
+        },
+        Edit::UpdateFxInScenes {
+            fx: COMP,
+            scenes: Vec::new(),
+        },
+        Edit::UpdateFxInScenes {
+            fx: COMP,
+            scenes: vec![VERSE],
+        },
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "FX state edits");
+    let error = ModelError::FxRule(COMP);
+    round_trip(&error);
+    assert_matches_schema("model-error", &cbor::encode(&error), "the FX rule error");
 }

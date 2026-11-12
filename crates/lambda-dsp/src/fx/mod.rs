@@ -12,6 +12,7 @@ pub mod enhancer;
 pub mod eq;
 pub mod gated_reverb;
 pub mod graphic_eq;
+pub mod limiter;
 pub mod modulation;
 pub mod multiband;
 pub mod pitch;
@@ -19,7 +20,7 @@ pub mod reverb;
 pub mod rotary;
 pub mod saturation;
 
-use crate::{FxKind, Kernel, KernelConfig, ParamDesc, ParamId, SampleRate};
+use crate::{FxKind, Kernel, KernelConfig, MeterDesc, ParamDesc, ParamId, SampleRate};
 
 /// One FX instance of any kind.
 ///
@@ -52,6 +53,16 @@ macro_rules! kernels {
             pub fn params(self) -> &'static [ParamDesc] {
                 match self {
                     $(Self::$kind => <$ty as Kernel>::PARAMS,)+
+                    Self::Plugin => &[],
+                }
+            }
+
+            /// The meter values of this kind beyond the gain reduction, in
+            /// the order that [`Fx::meters`] writes them. Empty for most
+            /// kinds and for [`FxKind::Plugin`].
+            pub fn meters(self) -> &'static [MeterDesc] {
+                match self {
+                    $(Self::$kind => <$ty as Kernel>::METERS,)+
                     Self::Plugin => &[],
                 }
             }
@@ -107,6 +118,30 @@ macro_rules! kernels {
                 }
             }
 
+            /// Processes one block in place with a side-chain key and a
+            /// listen output. See [`Kernel::process_keyed`]. A kind that
+            /// takes no key ignores both.
+            pub fn process_keyed(
+                &mut self,
+                channels: &mut [&mut [f32]],
+                key: Option<&[&[f32]]>,
+                listen: Option<&mut [&mut [f32]]>,
+            ) {
+                debug_assert!(
+                    key.is_none_or(|key| (1..=2).contains(&key.len())
+                        && key.iter().all(|ch| ch.len() == channels[0].len())),
+                    "a key has 1 or 2 channels of the block's frames"
+                );
+                debug_assert!(
+                    listen.as_deref().is_none_or(|listen| listen.len() == 2
+                        && listen.iter().all(|ch| ch.len() == channels[0].len())),
+                    "a listen output has 2 channels of the block's frames"
+                );
+                match &mut self.state {
+                    $(State::$kind(k) => k.process_keyed(channels, key, listen)),+
+                }
+            }
+
             /// Clears signal state. See [`Kernel::reset`].
             pub fn reset(&mut self) {
                 match &mut self.state {
@@ -118,6 +153,14 @@ macro_rules! kernels {
             pub fn gain_reduction_db(&self) -> f32 {
                 match &self.state {
                     $(State::$kind(k) => k.gain_reduction_db()),+
+                }
+            }
+
+            /// Writes the meter values of the last block, one per entry of
+            /// [`FxKind::meters`]. See [`Kernel::meters`].
+            pub fn meters(&self, values: &mut [f32]) {
+                match &self.state {
+                    $(State::$kind(k) => k.meters(values)),+
                 }
             }
         }
@@ -150,6 +193,7 @@ kernels! {
     PitchShift => pitch::PitchShift,
     Rotary => rotary::Rotary,
     BassEnhancer => enhancer::BassEnhancer,
+    Limiter => limiter::Limiter,
 }
 
 impl Fx {
@@ -178,6 +222,91 @@ mod tests {
         }
         let config = KernelConfig::new(SampleRate::Hz48000, Width::Mono, 64).expect("valid");
         assert!(Fx::new(FxKind::Plugin, &config).is_none());
+    }
+
+    /// `FxKind::reports_gain_reduction` agrees with the kernels: a kind that
+    /// says true meters some reduction, and a kind that says false never
+    /// does. Each kind runs at its defaults, with every parameter at its
+    /// minimum and with every parameter at its maximum, on loud noise, then
+    /// silence, then noise again.
+    #[test]
+    fn gain_reduction_flag_matches_the_kernels() {
+        let config = KernelConfig::new(SampleRate::Hz48000, Width::Mono, MAX_BLOCK_FRAMES)
+            .expect("valid config");
+        let mut seed = 0x9e37_79b9_u32;
+        let noise: Vec<f32> = (0..MAX_BLOCK_FRAMES * 10)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                f32::from(u16::try_from(seed >> 16).expect("16 bits")) / 32_768.0 - 1.0
+            })
+            .collect();
+        let silence = vec![0.0; noise.len()];
+        for kind in FxKind::KERNELS {
+            let mut largest = 0.0_f32;
+            for extreme in [None, Some(false), Some(true)] {
+                let mut fx = Fx::new(kind, &config).expect("a kernel kind");
+                if let Some(maximum) = extreme {
+                    for param in kind.params() {
+                        fx.set_param(param.id, if maximum { param.max } else { param.min });
+                    }
+                }
+                for signal in [&noise, &silence, &noise] {
+                    let mut audio = signal.clone();
+                    for block in audio.chunks_mut(MAX_BLOCK_FRAMES) {
+                        fx.process(&mut [block]);
+                        largest = largest.max(fx.gain_reduction_db());
+                    }
+                }
+            }
+            assert_eq!(
+                kind.reports_gain_reduction(),
+                largest > 0.0,
+                "{}: largest reduction {largest} dB",
+                kind.name()
+            );
+        }
+        assert!(!FxKind::Plugin.reports_gain_reduction());
+    }
+
+    /// Meter lists follow the spec rules: at most `MAX_METERS` values,
+    /// unique IDs and keys, and each group is a group of the kind's
+    /// parameters. A dynamics kind with a transfer curve has a detector
+    /// level, so a view can place it on the curve.
+    #[test]
+    fn meter_lists_follow_the_catalogue_rules() {
+        for kind in FxKind::ALL {
+            let meters = kind.meters();
+            assert!(meters.len() <= crate::MAX_METERS, "{}", kind.name());
+            for (index, meter) in meters.iter().enumerate() {
+                assert!(
+                    meters[index + 1..]
+                        .iter()
+                        .all(|other| other.id != meter.id && other.key != meter.key),
+                    "{}: {} is not unique",
+                    kind.name(),
+                    meter.key
+                );
+                if let Some(group) = meter.group {
+                    assert!(
+                        kind.params().iter().any(|param| param.group == Some(group)),
+                        "{}: {} has no parameter group {}",
+                        kind.name(),
+                        meter.key,
+                        group.name
+                    );
+                }
+            }
+            let has_detector = meters.contains(&MeterDesc::DETECTOR);
+            let curve = crate::Transfer::new(kind, [], SampleRate::Hz48000).is_some();
+            assert_eq!(
+                has_detector,
+                curve && kind != FxKind::Multiband,
+                "{}",
+                kind.name()
+            );
+        }
     }
 
     /// The `Kernel` contract: a kernel ignores a parameter ID it does not

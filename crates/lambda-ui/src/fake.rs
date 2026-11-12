@@ -5,15 +5,37 @@
 //! checks, transactions with a simple admission rule, parameter sets, and
 //! deltas to the subscriber. Scene requests store, update, scope and
 //! recall scenes in the show (a recall applies its values at once, with no
-//! ramp). Show requests list, save and load shows in a library in memory;
+//! ramp). Show requests list, save, load, make, save as, rename and delete
+//! shows in a library in memory; a new show has [`IO_CHANNELS`] each way;
 //! uploads and downloads fail with [`Failure::Unsupported`]. After each
 //! hello it sends its host report. Tests can send other host reports, MIDI
 //! messages (to a subscriber that asks for MIDI), and connection failures,
 //! limit the FX kinds that it runs, and mark the link as local.
 //!
+//! Preset requests answer as the engine's preset store does, from user
+//! presets in memory and the factory presets of `lambda-model`, which are
+//! read-only: the list (factory first, then user presets by name, pages of
+//! [`MAX_PRESET_PAGE`]), get, save, rename, delete and their failures.
+//!
 //! Plug-in requests answer from a fixed catalogue of two plug-ins
-//! ([`fake_plugins`]), each with three parameters; a state request returns
-//! the state that the show holds.
+//! ([`fake_plugins`]), each with six parameters (a hidden one, a read-only
+//! one and the plug-in's own bypass among them); a state request returns
+//! the state that the show holds. Tests can declare plug-in editors in the
+//! capabilities ([`FakeLink::set_editors`]); then an editor request of a
+//! plug-in instance answers `Done`, else `Failed(Unsupported)`. The fake
+//! keeps every plug-in request ([`FakeLink::plugin_requests`]). The live
+//! state of a plug-in comes in the detail meters that a test sends
+//! ([`FakeLink::send_meters`]). With streamed editors, a test gives the
+//! editor a window of one colour ([`FakeLink::set_window`]): a picture
+//! request gets the whole window first, then waits until the test paints
+//! a rectangle ([`FakeLink::paint`]). Input answers `Done`.
+//!
+//! Host requests read and change host settings in memory, with the
+//! effects of [`HostChange::effect`]. A change refuses a block size of 0,
+//! an empty name and an interface without an IPv4 address. A device
+//! listing sends the capabilities again; a restart is a new run with a new
+//! hello. Tests can name the channels of the local device and count the
+//! host requests.
 //!
 //! It runs AES67 as a PC engine declares it. With the AES67 clock, its
 //! host report carries an AES67 part that it makes itself, as a host does:
@@ -30,18 +52,21 @@ use std::net::Ipv4Addr;
 use std::rc::Rc;
 
 use lambda_model::{
-    AES67_CHANNELS, BusProfile, Change, ClockSource, DirectTap, Edit, FxKind, InsertCount,
+    AES67_CHANNELS, BusProfile, Change, ClockSource, DirectTap, Edit, FxId, FxKind,
     MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiPattern, ModelError, ObjectRef, PacketTime,
-    PluginParamId, PluginPlatform, PluginRef, PtpDomain, Scene, Show,
+    ParamSet, PluginParamId, PluginPlatform, PluginRef, Preset, PtpDomain, Scene, SceneId,
+    ScenePointers, Show, ShowId, factory_preset, factory_presets,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
-    ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EngineHello, EngineId,
-    EngineKind, EngineMessage, Failure, FoundStream, FxSupport, HostReport, InputReport, Limit,
-    MeterFrame, PROTOCOL_VERSION, PluginParam, PluginRequest, PtpState, Reason, RefClock, Refusal,
-    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
-    ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport, StreamState, Subscribe,
-    Subscribed, Transaction,
+    ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EditorInput,
+    EditorMode, EngineHello, EngineId, EngineKind, EngineMessage, ExtraDevice, Failure,
+    FoundStream, FxSupport, HostChange, HostReport, HostRequest, HostSettings, InputReport, Limit,
+    MAX_PRESET_PAGE, MeterFrame, MeterSupport, PROTOCOL_VERSION, Picture, PictureRect,
+    PictureWindow, PluginLimits, PluginParam, PluginRequest, PresetEntry, PresetPage,
+    PresetRequest, PtpState, RackFloor, RackPlatform, Reason, RefClock, Refusal, RefusalReason,
+    Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest,
+    StateMode, StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
 };
 use uuid::Uuid;
 
@@ -66,12 +91,17 @@ pub const GRANDMASTER: ClockIdentity =
 #[derive(Clone)]
 pub struct FakeLink(Rc<RefCell<FakeEngine>>);
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one independent switch of the fake"
+)]
 struct FakeEngine {
     state: LinkState,
     engine: EngineId,
     run: RunId,
     show: Show,
     library: Vec<Show>,
+    presets: Vec<Preset>,
     revision: Revision,
     structural: Revision,
     history: Vec<Delta>,
@@ -87,6 +117,26 @@ struct FakeEngine {
     ptp: PtpState,
     found: Vec<FoundStream>,
     hand_overs: usize,
+    clear_solos: usize,
+    held: bool,
+    settings: HostSettings,
+    host_requests: Vec<HostRequest>,
+    port_names: (Vec<String>, Vec<String>),
+    /// The local devices in place of the JACK device, if set.
+    local_backends: Option<Vec<Backend>>,
+    meters: Option<MeterSupport>,
+    /// How the capabilities declare plug-in editors.
+    editors: Option<EditorMode>,
+    /// The streamed editor's window: the instance, its size and colour.
+    window: Option<(FxId, u16, u16, [u8; 3])>,
+    /// True once the client got the whole window.
+    window_sent: bool,
+    /// The picture request that waits for a change.
+    picture: Option<RequestId>,
+    /// Every plug-in request, in order.
+    plugin_requests: Vec<PluginRequest>,
+    /// The sets that take back the last recall, and the pointers before it.
+    undo: Option<(Vec<ParamSet>, ScenePointers)>,
 }
 
 impl FakeLink {
@@ -98,6 +148,7 @@ impl FakeLink {
             run: RunId::generate(),
             show,
             library: Vec::new(),
+            presets: Vec::new(),
             revision: Revision(0),
             structural: Revision(0),
             history: Vec::new(),
@@ -115,6 +166,7 @@ impl FakeLink {
                 aes67: None,
                 racks: Vec::new(),
                 redundancy: None,
+                devices: None,
             },
             fx: FxKind::ALL.to_vec(),
             local: false,
@@ -122,12 +174,92 @@ impl FakeLink {
             ptp: PtpState::Following,
             found: found_streams(),
             hand_overs: 0,
+            clear_solos: 0,
+            held: false,
+            settings: HostSettings {
+                name: "Fake engine".to_owned(),
+                block: BLOCK_FRAMES,
+                blocks: None,
+                midi_inputs: Vec::new(),
+                midi_available: Some(vec!["X-Touch".to_owned(), "Keys".to_owned()]),
+                tunnel_interfaces: vec!["10.0.0.2/24".to_owned()],
+                aes67_interface: Some("192.168.10.2/24".to_owned()),
+                aes67_master: Some(250),
+                workers: None,
+                budget: None,
+                midi_outputs: Vec::new(),
+                midi_outputs_available: Some(vec!["X-Touch".to_owned(), "Lamps".to_owned()]),
+                devices: Vec::new(),
+                plugins: Some(fake_plugin_limits()),
+            },
+            host_requests: Vec::new(),
+            port_names: (Vec::new(), Vec::new()),
+            local_backends: None,
+            meters: None,
+            editors: None,
+            window: None,
+            window_sent: false,
+            picture: None,
+            plugin_requests: Vec::new(),
+            undo: None,
         })))
+    }
+
+    /// The host requests that the fake answered, in order.
+    pub fn host_requests(&self) -> Vec<HostRequest> {
+        self.0.borrow().host_requests.clone()
+    }
+
+    /// The host settings of the fake.
+    pub fn host_settings(&self) -> HostSettings {
+        self.0.borrow().settings.clone()
+    }
+
+    /// Replaces the host settings, as a change on the engine's machine
+    /// does. A screen sees them at its next read.
+    pub fn set_host_settings(&self, settings: HostSettings) {
+        self.0.borrow_mut().settings = settings;
+    }
+
+    /// Lists `backends` as the local devices in place of the JACK device,
+    /// from the next hello. A `Devices` change takes its new devices from
+    /// them.
+    pub fn set_local_backends(&self, backends: Vec<Backend>) {
+        self.0.borrow_mut().local_backends = Some(backends);
+    }
+
+    /// Names the input and output channels of the local device, from the
+    /// next hello.
+    pub fn set_port_names(&self, inputs: Vec<String>, outputs: Vec<String>) {
+        self.0.borrow_mut().port_names = (inputs, outputs);
     }
 
     /// The `HandOver` requests that the fake answered.
     pub fn hand_overs(&self) -> usize {
         self.0.borrow().hand_overs
+    }
+
+    /// The user presets, in the order they were first saved.
+    pub fn presets(&self) -> Vec<Preset> {
+        self.0.borrow().presets.clone()
+    }
+
+    /// Stores user presets as a save from another client does.
+    ///
+    /// # Panics
+    ///
+    /// A preset that a save would refuse (a test error).
+    pub fn store_presets(&self, presets: impl IntoIterator<Item = Preset>) {
+        let mut engine = self.0.borrow_mut();
+        for preset in presets {
+            let answer = engine.preset_request(PresetRequest::Save(Box::new(preset)));
+            assert_eq!(answer, Response::Done, "a fake preset must save");
+        }
+    }
+
+    /// The `ClearSolo` requests that the fake answered.
+    pub fn clear_solos(&self) -> usize {
+        self.0.borrow().clear_solos
     }
 
     /// The running show.
@@ -143,6 +275,13 @@ impl FakeLink {
     /// Every delta that the fake committed in this run, in order.
     pub fn history(&self) -> Vec<Delta> {
         self.0.borrow().history.clone()
+    }
+
+    /// Holds the messages to the client while `held`, as a slow link
+    /// does: the engine still commits at once, and its messages come, in
+    /// order, when the hold ends.
+    pub fn hold(&self, held: bool) {
+        self.0.borrow_mut().held = held;
     }
 
     /// Sets the DSP budget in nanoseconds per block. Every channel, bus and
@@ -210,6 +349,17 @@ impl FakeLink {
         self.0.borrow_mut().fx = kinds.to_vec();
     }
 
+    /// Declares FX detail meters and the analyser in the capabilities, from
+    /// the next hello. `None` (the default): strip meters only.
+    pub fn set_meters(&self, meters: Option<MeterSupport>) {
+        self.0.borrow_mut().meters = meters;
+    }
+
+    /// The latest subscription, while the link is open.
+    pub fn subscription(&self) -> Option<Subscribe> {
+        self.0.borrow().subscription.clone()
+    }
+
     /// Declares AES67 in the capabilities, or not, from the next hello.
     pub fn set_aes67(&self, aes67: bool) {
         self.0.borrow_mut().aes67 = aes67;
@@ -223,6 +373,49 @@ impl FakeLink {
         if engine.state == LinkState::Connected {
             engine.report_aes67();
         }
+    }
+
+    /// Declares how the capabilities show plug-in editors, from the next
+    /// hello.
+    pub fn set_editors(&self, editors: Option<EditorMode>) {
+        self.0.borrow_mut().editors = editors;
+    }
+
+    /// Gives the streamed editor of `fx` a `width` × `height` window of one
+    /// colour. A picture request that waits gets it at once.
+    pub fn set_window(&self, fx: FxId, width: u16, height: u16, rgb: [u8; 3]) {
+        let mut engine = self.0.borrow_mut();
+        engine.window = Some((fx, width, height, rgb));
+        engine.window_sent = false;
+        if let Some(id) = engine.picture.take() {
+            let picture = engine.window_picture(None);
+            engine.answer_picture(id, picture);
+        }
+    }
+
+    /// Paints a rectangle of the window in `rgb`. A picture request that
+    /// waits gets it; else the fake drops it.
+    pub fn paint(&self, (x, y, width, height): (u16, u16, u16, u16), rgb: [u8; 3]) {
+        let mut engine = self.0.borrow_mut();
+        if let Some(id) = engine.picture.take() {
+            let picture = engine.window_picture(Some((x, y, width, height, rgb)));
+            engine.answer_picture(id, picture);
+        }
+    }
+
+    /// The input that the streamed editors got, in order.
+    pub fn editor_inputs(&self) -> Vec<EditorInput> {
+        (self.0.borrow().plugin_requests.iter())
+            .filter_map(|request| match request {
+                PluginRequest::Input(_, input) => Some(input.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every plug-in request so far, in order.
+    pub fn plugin_requests(&self) -> Vec<PluginRequest> {
+        self.0.borrow().plugin_requests.clone()
     }
 
     /// Marks the link as local: this process hosts the engine.
@@ -261,32 +454,24 @@ impl FakeLink {
     }
 
     /// The capabilities of the fake: a PC engine that runs the FX kinds
-    /// `fx`, every insert count, bus profile and direct output tap, at the
-    /// show's rate, with a JACK device and Tunnel of [`IO_CHANNELS`] in and
-    /// out each. With `aes67`, it runs AES67 as a PC engine does, and has
+    /// `fx`, every bus profile and direct output tap, at the show's rate,
+    /// with a JACK device and Tunnel of [`IO_CHANNELS`] in and out each. With `aes67`, it runs AES67 as a PC engine does, and has
     /// the AES67 backend.
     pub fn capabilities(show: &Show, fx: &[FxKind], aes67: bool) -> Capabilities {
+        let backend = |kind, name: &str, channels| Backend {
+            kind,
+            name: name.to_owned(),
+            inputs: channels,
+            outputs: channels,
+            input_names: Vec::new(),
+            output_names: Vec::new(),
+        };
         let mut backends = vec![
-            Backend {
-                kind: BackendKind::Jack,
-                name: LOCAL_DEVICE.to_owned(),
-                inputs: IO_CHANNELS,
-                outputs: IO_CHANNELS,
-            },
-            Backend {
-                kind: BackendKind::Tunnel,
-                name: "Tunnel".to_owned(),
-                inputs: IO_CHANNELS,
-                outputs: IO_CHANNELS,
-            },
+            backend(BackendKind::Jack, LOCAL_DEVICE, IO_CHANNELS),
+            backend(BackendKind::Tunnel, "Tunnel", IO_CHANNELS),
         ];
         if aes67 {
-            backends.push(Backend {
-                kind: BackendKind::Aes67,
-                name: "AES67".to_owned(),
-                inputs: AES67_CHANNELS,
-                outputs: AES67_CHANNELS,
-            });
+            backends.push(backend(BackendKind::Aes67, "AES67", AES67_CHANNELS));
         }
         let load = DspLoad {
             used_ns: 0,
@@ -302,7 +487,6 @@ impl FakeLink {
                 .iter()
                 .map(|&kind| FxSupport { kind, schema: 1 })
                 .collect(),
-            insert_counts: InsertCount::ALL.to_vec(),
             bus_profiles: BusProfile::ALL.to_vec(),
             workers: 1,
             budget: Budget {
@@ -315,6 +499,9 @@ impl FakeLink {
                 max_payload: MAX_PAYLOAD_BYTES,
                 max_channels: MAX_STREAM_CHANNELS,
             }),
+            meters: None,
+            key_lags: Vec::new(),
+            plugin_editors: None,
         }
     }
 }
@@ -360,7 +547,11 @@ impl EngineLink for FakeLink {
     }
 
     fn poll(&mut self) -> Option<EngineMessage> {
-        self.0.borrow_mut().outbox.pop_front()
+        let mut engine = self.0.borrow_mut();
+        if engine.held {
+            return None;
+        }
+        engine.outbox.pop_front()
     }
 
     fn state(&self) -> LinkState {
@@ -390,12 +581,65 @@ impl FakeEngine {
             engine: self.engine,
             run: self.run,
         }));
-        let capabilities = FakeLink::capabilities(&self.show, &self.fx, self.aes67);
-        self.outbox
-            .push_back(EngineMessage::Capabilities(Box::new(capabilities)));
+        let capabilities = self.capabilities_message();
+        self.outbox.push_back(capabilities);
         self.host.aes67 = self.aes67_report();
         self.outbox
             .push_back(EngineMessage::Host(Box::new(self.host.clone())));
+    }
+
+    /// The capabilities now, with the names of the local device.
+    fn capabilities_message(&self) -> EngineMessage {
+        let mut capabilities = FakeLink::capabilities(&self.show, &self.fx, self.aes67);
+        capabilities.meters = self.meters;
+        if let Some(local) = &self.local_backends {
+            capabilities
+                .backends
+                .retain(|backend| matches!(backend.kind, BackendKind::Tunnel | BackendKind::Aes67));
+            capabilities.backends.splice(0..0, local.iter().cloned());
+        }
+        capabilities.plugin_editors = self.editors;
+        if let Some(local) = capabilities
+            .backends
+            .iter_mut()
+            .find(|backend| backend.name == LOCAL_DEVICE)
+        {
+            (local.input_names, local.output_names) = self.port_names.clone();
+        }
+        EngineMessage::Capabilities(Box::new(capabilities))
+    }
+
+    /// Answers a host request as a host does, on settings in memory.
+    fn host_request(&mut self, request: HostRequest, then: &mut Vec<EngineMessage>) -> Response {
+        self.host_requests.push(request.clone());
+        match request {
+            HostRequest::Read => Response::HostSettings {
+                settings: Box::new(self.settings.clone()),
+                effects: Vec::new(),
+            },
+            HostRequest::Change(changes) => {
+                let mut settings = self.settings.clone();
+                for change in &changes {
+                    let local = self.local_backends.as_deref().unwrap_or_default();
+                    if let Err(reason) = fake_change(&mut settings, change, local) {
+                        return Response::HostRefused(reason.to_owned());
+                    }
+                }
+                self.settings = settings;
+                Response::HostSettings {
+                    settings: Box::new(self.settings.clone()),
+                    effects: changes
+                        .iter()
+                        .map(|change| change.effect(&self.show.clock))
+                        .collect(),
+                }
+            }
+            HostRequest::Devices => {
+                then.push(self.capabilities_message());
+                Response::Done
+            }
+            HostRequest::ScanPlugins | HostRequest::Restart => Response::Done,
+        }
     }
 
     fn request(&mut self, id: RequestId, request: Request) {
@@ -403,24 +647,71 @@ impl FakeEngine {
         let response = match request {
             Request::Subscribe(subscribe) => self.subscribe(subscribe, &mut then),
             Request::Transaction(transaction) => self.transaction(transaction),
-            Request::Set(sets) => match self.show.apply_sets(&sets) {
-                Ok(()) => {
-                    self.commit(Change::Sets(sets));
-                    Response::Committed(self.revision)
+            Request::Set(mut sets) => {
+                // The solo mode, as the engine applies it.
+                let extra = self.show.solo_rule(&sets);
+                sets.extend(extra);
+                match self.show.apply_sets(&sets) {
+                    Ok(()) => {
+                        self.commit(Change::Sets(sets));
+                        Response::Committed(self.revision)
+                    }
+                    Err(error) => Response::Invalid {
+                        revision: self.revision,
+                        error,
+                    },
                 }
-                Err(error) => Response::Invalid {
-                    revision: self.revision,
-                    error,
-                },
-            },
+            }
+            Request::ClearSolo => {
+                self.clear_solos += 1;
+                let sets = self.show.clear_solo();
+                if !sets.is_empty() && self.show.apply_sets(&sets).is_ok() {
+                    self.commit(Change::Sets(sets));
+                }
+                Response::Committed(self.revision)
+            }
             Request::Scene(scene) => self.scene(scene),
             Request::Show(show) => self.show_request(&show),
-            Request::Plugin(plugin) => self.plugin_request(plugin),
+            Request::Plugin(PluginRequest::Picture { fx, full })
+                if self.editors == Some(EditorMode::Stream) =>
+            {
+                self.plugin_requests
+                    .push(PluginRequest::Picture { fx, full });
+                let shows = self.window.is_some_and(|(window, ..)| window == fx);
+                if let Some(earlier) = self.picture.take() {
+                    self.outbox
+                        .push_back(EngineMessage::Response(earlier, Box::new(Response::Done)));
+                }
+                if !shows || (self.window_sent && !full) {
+                    self.picture = Some(id);
+                    return;
+                }
+                self.window_picture(None)
+            }
+            Request::Plugin(plugin) => self.plugin_request(&plugin),
             Request::HandOver => {
                 self.hand_overs += 1;
                 Response::Done
             }
             Request::Peer(_) => Response::Failed(Failure::NotProtected),
+            Request::Preset(preset) => self.preset_request(preset),
+            Request::Host(HostRequest::Restart) => {
+                self.host_request(HostRequest::Restart, &mut then);
+                // A new run: the answer, then a new greeting.
+                self.run = RunId::generate();
+                self.revision = Revision(0);
+                self.structural = Revision(0);
+                self.history.clear();
+                self.subscription = None;
+                self.outbox
+                    .push_back(EngineMessage::Response(id, Box::new(Response::Done)));
+                self.hello(ClientHello {
+                    version: PROTOCOL_VERSION,
+                    token: None,
+                });
+                return;
+            }
+            Request::Host(host) => self.host_request(host, &mut then),
         };
         // The response goes before the deltas that the request committed.
         self.outbox
@@ -560,6 +851,25 @@ impl FakeEngine {
             } => Ok(Edit::PutScene(Scene::capture(
                 &self.show, id, number, name, ramp, scope,
             ))),
+            SceneRequest::Go => {
+                return match self.show.pointers.next {
+                    Some(id) => self.recall(id),
+                    None => Response::Failed(Failure::NothingToRecall),
+                };
+            }
+            SceneRequest::Undo => return self.undo(),
+            SceneRequest::Next => Ok(Edit::SetScenePointers(ScenePointers {
+                next: self.show.scene_after(self.show.pointers.next),
+                ..self.show.pointers
+            })),
+            SceneRequest::Previous => Ok(Edit::SetScenePointers(ScenePointers {
+                next: (self.show.scene_before(self.show.pointers.next)).or(self.show.pointers.next),
+                ..self.show.pointers
+            })),
+            SceneRequest::SetNext(next) => Ok(Edit::SetScenePointers(ScenePointers {
+                next,
+                ..self.show.pointers
+            })),
             SceneRequest::Update(id) => self.show.scene(id).map(|scene| {
                 Edit::PutScene(Scene {
                     values: self.show.capture(&scene.scope),
@@ -575,6 +885,12 @@ impl FakeEngine {
             SceneRequest::Safes(scope) => Ok(Edit::SetSafes(scope)),
             SceneRequest::Recall(id) => return self.recall(id),
         };
+        if edit
+            .as_ref()
+            .is_ok_and(|edit| *edit == Edit::SetScenePointers(self.show.pointers))
+        {
+            return Response::Done;
+        }
         let applied = edit.and_then(|edit| {
             self.show.apply(std::slice::from_ref(&edit))?;
             Ok(edit)
@@ -588,16 +904,63 @@ impl FakeEngine {
         }
     }
 
-    /// Runs a show request on the library in memory.
-    fn plugin_request(&self, request: PluginRequest) -> Response {
+    /// The window's picture: the whole window, or one painted rectangle.
+    fn window_picture(&mut self, painted: Option<(u16, u16, u16, u16, [u8; 3])>) -> Response {
+        let Some((fx, width, height, rgb)) = self.window else {
+            return Response::Failed(Failure::Unsupported);
+        };
+        let (x, y, w, h, rgb) = painted.unwrap_or((0, 0, width, height, rgb));
+        self.window_sent = true;
+        let pixels = rgb.repeat(usize::from(w) * usize::from(h));
+        Response::Picture(Box::new(Picture {
+            fx,
+            windows: vec![PictureWindow {
+                id: 1,
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }],
+            rects: vec![PictureRect {
+                window: 1,
+                x,
+                y,
+                width: w,
+                height: h,
+                pixels: miniz_oxide::deflate::compress_to_vec(&pixels, 1),
+            }],
+            control: true,
+        }))
+    }
+
+    fn answer_picture(&mut self, id: RequestId, picture: Response) {
+        self.outbox
+            .push_back(EngineMessage::Response(id, Box::new(picture)));
+    }
+
+    /// Answers a plug-in request from the fake catalogue.
+    fn plugin_request(&mut self, request: &PluginRequest) -> Response {
+        self.plugin_requests.push(request.clone());
         let plugin_of = |fx| {
             let instance = self.show.fx(fx).ok()?;
             instance.plugin.as_deref()
         };
-        match request {
+        match *request {
             PluginRequest::Catalog => {
                 Response::Plugins(fake_plugins().into_iter().map(|(p, _)| p).collect())
             }
+            PluginRequest::StopPicture | PluginRequest::Input(..)
+                if self.editors == Some(EditorMode::Stream) =>
+            {
+                if let Some(earlier) = self.picture.take() {
+                    self.outbox
+                        .push_back(EngineMessage::Response(earlier, Box::new(Response::Done)));
+                }
+                Response::Done
+            }
+            PluginRequest::Picture { .. }
+            | PluginRequest::StopPicture
+            | PluginRequest::Input(..) => Response::Failed(Failure::Unsupported),
             PluginRequest::Params(fx) => {
                 let params = plugin_of(fx).and_then(|data| {
                     let (_, params) = fake_plugins()
@@ -614,6 +977,83 @@ impl FakeEngine {
                 .map_or(Response::Failed(Failure::Unsupported), |data| {
                     Response::PluginState(data.state.clone())
                 }),
+            PluginRequest::OpenEditor(fx) | PluginRequest::CloseEditor(fx) => {
+                if self.editors.is_some() && plugin_of(fx).is_some() {
+                    Response::Done
+                } else {
+                    Response::Failed(Failure::Unsupported)
+                }
+            }
+        }
+    }
+
+    /// Answers a preset request as the engine's preset store does.
+    fn preset_request(&mut self, request: PresetRequest) -> Response {
+        let user = |presets: &[Preset], id| presets.iter().position(|stored| stored.id == id);
+        match request {
+            PresetRequest::List { filter, offset } => {
+                let mut users: Vec<&Preset> = self.presets.iter().collect();
+                users.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+                let all: Vec<PresetEntry> = factory_presets()
+                    .map(|preset| PresetEntry::of(&preset))
+                    .chain(users.into_iter().map(PresetEntry::of))
+                    .filter(|entry| filter.matches(entry.kind))
+                    .collect();
+                Response::PresetList(PresetPage {
+                    offset,
+                    total: u32::try_from(all.len()).unwrap_or(u32::MAX),
+                    entries: all
+                        .into_iter()
+                        .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+                        .take(MAX_PRESET_PAGE)
+                        .collect(),
+                })
+            }
+            PresetRequest::Get(id) if id.is_factory() => factory_preset(id)
+                .map_or(Response::Failed(Failure::PresetNotFound), |preset| {
+                    Response::Preset(Box::new(preset))
+                }),
+            PresetRequest::Get(id) => user(&self.presets, id)
+                .map_or(Response::Failed(Failure::PresetNotFound), |at| {
+                    Response::Preset(Box::new(self.presets[at].clone()))
+                }),
+            PresetRequest::Save(preset) if preset.factory || preset.id.is_factory() => {
+                Response::Failed(Failure::ReadOnly)
+            }
+            PresetRequest::Save(preset) => {
+                if preset.validate().is_err() {
+                    return Response::Failed(Failure::BadDocument);
+                }
+                match user(&self.presets, preset.id) {
+                    Some(at) => self.presets[at] = *preset,
+                    None => self.presets.push(*preset),
+                }
+                Response::Done
+            }
+            PresetRequest::Rename { preset, .. } | PresetRequest::Delete(preset)
+                if preset.is_factory() =>
+            {
+                Response::Failed(Failure::ReadOnly)
+            }
+            PresetRequest::Rename { preset, name } => {
+                let Some(at) = user(&self.presets, preset) else {
+                    return Response::Failed(Failure::PresetNotFound);
+                };
+                let mut renamed = self.presets[at].clone();
+                renamed.name = name;
+                if renamed.validate().is_err() {
+                    return Response::Failed(Failure::BadDocument);
+                }
+                self.presets[at] = renamed;
+                Response::Done
+            }
+            PresetRequest::Delete(preset) => match user(&self.presets, preset) {
+                Some(at) => {
+                    self.presets.remove(at);
+                    Response::Done
+                }
+                None => Response::Failed(Failure::PresetNotFound),
+            },
         }
     }
 
@@ -638,8 +1078,60 @@ impl FakeEngine {
                 let Some(stored) = self.library.iter().find(|stored| stored.id == *id) else {
                     return Response::Failed(Failure::ShowNotFound);
                 };
-                self.show = stored.clone();
-                self.commit(Change::Show(Box::new(stored.clone())));
+                let mut show = stored.clone();
+                show.pointers.undo = false;
+                self.show = show;
+                self.undo = None;
+                self.commit(Change::Show(Box::new(self.show.clone())));
+                Response::Committed(self.revision)
+            }
+            ShowRequest::New { name, starter } => {
+                let mut show = Show::new(
+                    ShowId::generate(),
+                    name.clone(),
+                    self.show.rate,
+                    self.show.clock.clone(),
+                );
+                if let Err(error) = starter
+                    .edits(IO_CHANNELS, IO_CHANNELS)
+                    .and_then(|edits| show.apply(&edits))
+                {
+                    return self.invalid(error);
+                }
+                self.show = show;
+                self.undo = None;
+                self.commit(Change::Show(Box::new(self.show.clone())));
+                Response::Committed(self.revision)
+            }
+            ShowRequest::SaveAs { name } => {
+                self.show.id = ShowId::generate();
+                self.show.name.clone_from(name);
+                self.library.push(self.show.clone());
+                self.commit(Change::Show(Box::new(self.show.clone())));
+                Response::Committed(self.revision)
+            }
+            ShowRequest::Delete(id) => {
+                let before = self.library.len();
+                self.library.retain(|stored| stored.id != *id);
+                if self.library.len() == before {
+                    Response::Failed(Failure::ShowNotFound)
+                } else {
+                    Response::Done
+                }
+            }
+            ShowRequest::Rename { show, name } => {
+                let Some(stored) = self.library.iter_mut().find(|stored| stored.id == *show) else {
+                    return Response::Failed(Failure::ShowNotFound);
+                };
+                stored.name.clone_from(name);
+                if self.show.id != *show {
+                    return Response::Done;
+                }
+                let edits = vec![Edit::RenameShow(name.clone())];
+                if let Err(error) = self.show.apply(&edits) {
+                    return self.invalid(error);
+                }
+                self.commit(Change::Edits(edits));
                 Response::Committed(self.revision)
             }
             ShowRequest::Upload(_) | ShowRequest::Download { .. } => {
@@ -648,23 +1140,71 @@ impl FakeEngine {
         }
     }
 
-    /// Applies the recall plan of a scene at once.
-    fn recall(&mut self, id: lambda_model::SceneId) -> Response {
+    /// Applies the recall plan of a scene at once, then sets the pointers
+    /// and keeps the undo record, as the engine does.
+    fn recall(&mut self, id: SceneId) -> Response {
         let plan = match self.show.scene(id) {
             Ok(scene) => self.show.plan_recall(scene),
             Err(error) => return self.invalid(error),
         };
         let sets: Vec<_> = plan.start.into_iter().chain(plan.end).collect();
-        if sets.is_empty() {
-            return Response::Committed(self.revision);
+        let back = sets
+            .iter()
+            .filter_map(|set| {
+                let (value, _) = self.show.param(&set.target).ok()?;
+                Some(ParamSet {
+                    value,
+                    ramp: None,
+                    ..*set
+                })
+            })
+            .collect();
+        let before = self.show.pointers;
+        if let Err(error) = self.apply_sets(sets) {
+            return self.invalid(error);
         }
-        match self.show.apply_sets(&sets) {
-            Ok(()) => {
-                self.commit(Change::Sets(sets));
-                Response::Committed(self.revision)
-            }
-            Err(error) => self.invalid(error),
+        self.undo = Some((
+            back,
+            ScenePointers {
+                undo: false,
+                ..before
+            },
+        ));
+        self.set_pointers(ScenePointers {
+            last: Some(id),
+            next: self.show.scene_after(Some(id)),
+            undo: true,
+        })
+    }
+
+    /// Takes back the last recall at once.
+    fn undo(&mut self) -> Response {
+        let Some((sets, pointers)) = self.undo.take() else {
+            return Response::Failed(Failure::NothingToRecall);
+        };
+        if let Err(error) = self.apply_sets(sets) {
+            return self.invalid(error);
         }
+        self.set_pointers(pointers)
+    }
+
+    /// Applies and commits `sets`, if there are any.
+    fn apply_sets(&mut self, sets: Vec<ParamSet>) -> Result<(), ModelError> {
+        if !sets.is_empty() {
+            self.show.apply_sets(&sets)?;
+            self.commit(Change::Sets(sets));
+        }
+        Ok(())
+    }
+
+    /// Commits `pointers` as one edit, if they differ from the show's.
+    fn set_pointers(&mut self, pointers: ScenePointers) -> Response {
+        if pointers != self.show.pointers {
+            let edit = Edit::SetScenePointers(pointers);
+            self.show.pointers = pointers;
+            self.commit(Change::Edits(vec![edit]));
+        }
+        Response::Committed(self.revision)
     }
 
     fn invalid(&self, error: ModelError) -> Response {
@@ -696,15 +1236,142 @@ impl FakeEngine {
     }
 }
 
-/// The fake DSP cost of a show, in nanoseconds per block.
+/// The fake host's plug-in limits by default: native racks at 64 and
+/// 128 frames, 16 workers.
+pub fn fake_plugin_limits() -> PluginLimits {
+    let row = |block, floor_us| RackFloor {
+        platform: RackPlatform::Native,
+        block,
+        floor_us,
+        changed: false,
+    };
+    PluginLimits {
+        rows: vec![row(64, 300), row(128, 600)],
+        max_workers: 16,
+    }
+}
+
+/// Applies one settings change as the fake host checks it. A new extra
+/// device takes its name and counts from the `local` backends.
+fn fake_change(
+    settings: &mut HostSettings,
+    change: &HostChange,
+    local: &[Backend],
+) -> Result<(), &'static str> {
+    let ipv4 = |text: &str| {
+        text.split('/')
+            .next()
+            .is_some_and(|address| address.parse::<Ipv4Addr>().is_ok())
+    };
+    match change {
+        HostChange::Block(frames) => {
+            if !(1..=1024).contains(frames) {
+                return Err("the block size must be 1 to 1024 frames");
+            }
+            settings.block = *frames;
+        }
+        HostChange::MidiInputs(names) => settings.midi_inputs.clone_from(names),
+        HostChange::MidiOutputs(names) => settings.midi_outputs.clone_from(names),
+        HostChange::TunnelInterfaces(texts) => {
+            if texts.len() > 2 || !texts.iter().all(|text| ipv4(text)) {
+                return Err("the Tunnel interface needs an IPv4 address");
+            }
+            settings.tunnel_interfaces.clone_from(texts);
+        }
+        HostChange::Aes67Interface(text) => {
+            if text.as_deref().is_some_and(|text| !ipv4(text)) {
+                return Err("the AES67 interface needs an IPv4 address");
+            }
+            settings.aes67_interface.clone_from(text);
+        }
+        HostChange::Aes67Master(master) => settings.aes67_master = *master,
+        HostChange::Workers(workers) => settings.workers = Some(*workers),
+        HostChange::Budget(percent) => settings.budget = Some(*percent),
+        HostChange::Name(name) => {
+            if name.is_empty() {
+                return Err("the engine name must be 1 to 128 bytes");
+            }
+            settings.name.clone_from(name);
+        }
+        HostChange::Devices(uids) => {
+            let mut devices = Vec::new();
+            for uid in uids {
+                if let Some(device) = settings.devices.iter().find(|device| device.uid == *uid) {
+                    devices.push(device.clone());
+                    continue;
+                }
+                let backend = local
+                    .iter()
+                    .find(|backend| backend.name == *uid)
+                    .ok_or("no audio device has this UID")?;
+                devices.push(ExtraDevice {
+                    uid: uid.clone(),
+                    name: uid.clone(),
+                    inputs: backend.inputs,
+                    outputs: backend.outputs,
+                    present: true,
+                });
+            }
+            settings.devices = devices;
+        }
+        HostChange::RackFloor {
+            platform,
+            block,
+            floor_us,
+        } => {
+            let limits = settings
+                .plugins
+                .as_mut()
+                .ok_or("this engine runs no plug-ins")?;
+            if !(1..=256).contains(block) || !(1..=100_000).contains(floor_us) {
+                return Err("the rack time must be 1 to 100000 µs");
+            }
+            let row = RackFloor {
+                platform: *platform,
+                block: *block,
+                floor_us: *floor_us,
+                changed: true,
+            };
+            match (limits.rows.iter_mut())
+                .find(|other| (other.platform, other.block) == (*platform, *block))
+            {
+                Some(other) => *other = row,
+                None => limits.rows.push(row),
+            }
+        }
+        HostChange::ResetRackFloors => {
+            let limits = settings
+                .plugins
+                .as_mut()
+                .ok_or("this engine runs no plug-ins")?;
+            limits.rows = fake_plugin_limits().rows;
+        }
+        HostChange::PluginWorkers(workers) => {
+            let limits = settings
+                .plugins
+                .as_mut()
+                .ok_or("this engine runs no plug-ins")?;
+            if !(1..=64).contains(workers) {
+                return Err("the plug-in worker cap must be 1 to 64");
+            }
+            limits.max_workers = *workers;
+        }
+    }
+    Ok(())
+}
+
+/// The fake DSP cost of a show, in nanoseconds per block. A disabled FX
+/// costs nothing.
 pub fn cost(show: &Show) -> u64 {
-    let objects = show.channels.len() + show.buses.len() + show.fx.len();
+    let fx = show.fx.iter().filter(|fx| !fx.disabled).count();
+    let objects = show.channels.len() + show.buses.len() + fx;
     u64::try_from(objects)
         .unwrap_or(u64::MAX)
         .saturating_mul(OBJECT_COST_NS)
 }
 
-/// The channels, buses and FX instances in `after` that `before` lacks.
+/// The channels, buses and FX instances in `after` that `before` lacks or
+/// had disabled: what a refusal names.
 fn added(before: &Show, after: &Show) -> Vec<ObjectRef> {
     let channels = after
         .channels
@@ -719,39 +1386,43 @@ fn added(before: &Show, after: &Show) -> Vec<ObjectRef> {
     let fx = after
         .fx
         .iter()
-        .filter(|fx| before.fx(fx.id).is_err())
+        .filter(|fx| !fx.disabled && before.fx(fx.id).map_or(true, |was| was.disabled))
         .map(|fx| ObjectRef::Fx(fx.id));
     channels.chain(buses).chain(fx).collect()
 }
 
 /// The fake's plug-in catalogue: a native compressor and a Windows
-/// reverb, each with a gain, a mix and a two-step mode parameter.
+/// reverb, each with a gain (1), a mix (2), a two-step mode (3), a hidden
+/// oversampling switch (4), a read-only gain reduction (5) and the
+/// plug-in's own bypass (6).
 pub fn fake_plugins() -> Vec<(PluginRef, Vec<PluginParam>)> {
     let params = |first: &str| {
+        let param = |id, name: &str, unit: &str, default, steps| PluginParam {
+            id: PluginParamId(id),
+            name: name.to_owned(),
+            unit: unit.to_owned(),
+            default,
+            steps,
+            read_only: false,
+            hidden: false,
+            list: false,
+            bypass: false,
+        };
         vec![
+            param(1, first, "dB", 0.5, 0),
+            param(2, "Mix", "%", 1.0, 0),
+            param(3, "Mode", "", 0.0, 1),
             PluginParam {
-                id: PluginParamId(1),
-                name: first.to_owned(),
-                unit: "dB".to_owned(),
-                default: 0.5,
-                steps: 0,
-                read_only: false,
+                hidden: true,
+                ..param(4, "Oversampling", "", 0.0, 1)
             },
             PluginParam {
-                id: PluginParamId(2),
-                name: "Mix".to_owned(),
-                unit: "%".to_owned(),
-                default: 1.0,
-                steps: 0,
-                read_only: false,
+                read_only: true,
+                ..param(5, "Gain reduction", "dB", 0.0, 0)
             },
             PluginParam {
-                id: PluginParamId(3),
-                name: "Mode".to_owned(),
-                unit: String::new(),
-                default: 0.0,
-                steps: 1,
-                read_only: false,
+                bypass: true,
+                ..param(6, "Bypass", "", 0.0, 1)
             },
         ]
     };

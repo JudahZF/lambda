@@ -1,7 +1,9 @@
 //! Engine capabilities: what an engine runs and what it admits.
 
-use lambda_model::{BusProfile, DirectTap, FxKind, InsertCount, PacketTime, SampleRate};
+use lambda_model::{BusProfile, DirectTap, FxId, FxKind, PacketTime, SampleRate};
 use minicbor::{Decode, Encode};
+
+use crate::editor::EditorMode;
 
 /// The kind of engine. CDDL `engine-kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
@@ -49,6 +51,13 @@ pub struct Backend {
     /// Key 3: the most output channels.
     #[n(3)]
     pub outputs: u16,
+    /// Key 4: the names of the input channels, in channel order. Empty:
+    /// no names. The host names the channels of the open local device.
+    #[n(4)]
+    pub input_names: Vec<String>,
+    /// Key 5: the names of the output channels, as `input_names`.
+    #[n(5)]
+    pub output_names: Vec<String>,
 }
 
 /// An FX kind that the engine runs. CDDL `fx-support`.
@@ -122,6 +131,23 @@ pub struct Budget {
     pub load: DspLoad,
 }
 
+/// Meters and analysis beyond the strip meters. CDDL `meter-support`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct MeterSupport {
+    /// Key 0: true if the engine sends FX detail meters
+    /// ([`crate::Subscribe::fx`]).
+    #[n(0)]
+    pub fx: bool,
+    /// Key 1: true if it sends the cue and output meters.
+    #[n(1)]
+    pub cue_and_outputs: bool,
+    /// Key 2: the most spectrum taps that it analyses at a time. 0: no
+    /// analyser.
+    #[n(2)]
+    pub spectrum_taps: u8,
+}
+
 /// What an engine runs. The engine sends it after its hello, and again
 /// when it changes. CDDL `capabilities`.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -150,9 +176,6 @@ pub struct Capabilities {
     /// tolerant decoder exists.
     #[n(5)]
     pub fx: Vec<FxSupport>,
-    /// Key 6: the channel insert counts that it runs.
-    #[n(6)]
-    pub insert_counts: Vec<InsertCount>,
     /// Key 7: the bus input profiles that it runs.
     #[n(7)]
     pub bus_profiles: Vec<BusProfile>,
@@ -170,6 +193,31 @@ pub struct Capabilities {
     /// AES67, and an AES67 show does not run ([`crate::Limit::Aes67`]).
     #[n(11)]
     pub aes67: Option<Aes67Support>,
+    /// Key 12: the meters and analysis beyond the strip meters. Absent: the
+    /// engine sends strip meters only, as the Qubit role does.
+    #[n(12)]
+    pub meters: Option<MeterSupport>,
+    /// Key 13: the side-chain keys that the engine uses late, because their
+    /// tap has more latency than the audio at their instance. Empty: every
+    /// key is aligned.
+    #[cbor(n(13), default, skip_if = "Vec::is_empty")]
+    pub key_lags: Vec<KeyLag>,
+    /// Key 14: how the engine shows plug-in editors
+    /// ([`crate::PluginRequest::OpenEditor`]). Absent: it does not.
+    #[n(14)]
+    pub plugin_editors: Option<EditorMode>,
+}
+
+/// A side-chain key that arrives late at its instance. CDDL `key-lag`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct KeyLag {
+    /// Key 0: the keyed FX instance.
+    #[n(0)]
+    pub fx: FxId,
+    /// Key 1: how late the key is, in frames.
+    #[n(1)]
+    pub frames: u32,
 }
 
 /// Codec for a list of rates, each as `lambda_model::cbor::rate`.

@@ -73,7 +73,7 @@ impl Kernel for Phaser {
             6,
             "stereo_phase_deg",
             "Stereo phase",
-            Unit::None,
+            Unit::Degrees,
             0.0,
             180.0,
             90.0,

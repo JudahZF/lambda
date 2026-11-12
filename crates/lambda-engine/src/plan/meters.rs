@@ -1,28 +1,22 @@
 //! Meter cells of a plan. The real-time side max-accumulates into atomics;
 //! the control thread reads and resets them at 30 Hz.
 //!
-//! A cell holds the bits of a non-negative `f32`. For non-negative values
-//! the bit order is the number order, so `fetch_max` on the bits is a
-//! maximum of the values: no lock, no compare loop.
+//! A peak cell holds the bits of a non-negative `f32`. For non-negative
+//! values the bit order is the number order, so `fetch_max` on the bits is a
+//! maximum of the values: no lock, no compare loop. A meter value of a
+//! kernel can be negative, so its cell holds [`ordered`] bits instead.
+//!
+//! Detail meters of an FX instance and the output meters run only while a
+//! client asks for them: the DSP side checks one flag per insert and one per
+//! block. The strip meters, the gain reduction and the cue meter always run.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
-use lambda_dsp::{Width, gain_to_db};
+use lambda_dsp::{FxKind, MeterDesc, MeterRead, Width, gain_to_db};
 use lambda_model::{FxId, StripRef};
-use lambda_protocol::{FxReduction, StripMeters};
-
-/// A meter tap of a strip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MeterTap {
-    /// Channel: after source selection, before trim. Bus: summed sources before inserts.
-    Input,
-    /// Before the fader (after the inserts).
-    PreFader,
-    /// After mute and fader: before pan on mono, after balance on stereo.
-    PostFader,
-}
+use lambda_protocol::{FxMeter, FxMeters, FxReduction, MeterTap, StripMeters};
 
 /// The meter cells of one strip.
 #[derive(Debug)]
@@ -31,30 +25,165 @@ struct StripCells {
     width: Width,
     /// Linear sample peaks per tap ([`MeterTap`] order) and side.
     taps: [[AtomicU32; 2]; 3],
-    /// Gain reduction in positive dB, per FX instance in insert order.
-    reduction: Box<[(FxId, AtomicU32)]>,
+    /// Per FX instance, in insert order.
+    fx: Box<[FxCells]>,
 }
 
-/// The meter cells of every strip of a plan.
+/// The meter cells of one FX instance.
+#[derive(Debug)]
+pub struct FxCells {
+    id: FxId,
+    width: Width,
+    /// The kernel meter values, in the kind's order. Empty without a
+    /// kernel.
+    meters: &'static [MeterDesc],
+    /// Gain reduction in positive dB.
+    reduction: AtomicU32,
+    /// True while a client asks for the detail meters.
+    detail: AtomicBool,
+    /// Linear sample peaks before and after the insert, per side.
+    peaks: [[AtomicU32; 2]; 2],
+    /// The kernel meter values, as [`ordered`] bits. 0: no value yet.
+    values: Box<[AtomicU32]>,
+}
+
+impl FxCells {
+    /// True while a client asks for the detail meters. One relaxed load.
+    pub fn detail(&self) -> bool {
+        self.detail.load(Relaxed)
+    }
+
+    /// Adds the gain reduction (positive dB) of one block. A NaN is
+    /// ignored. No allocation.
+    pub fn reduction(&self, db: f32) {
+        accumulate(&self.reduction, db);
+    }
+
+    /// Adds the linear peaks (left or mono first) before and after the
+    /// insert for one block. No allocation.
+    pub fn peaks(&self, input: [f32; 2], output: [f32; 2]) {
+        for (cells, peaks) in self.peaks.iter().zip([input, output]) {
+            for (cell, peak) in cells.iter().zip(peaks) {
+                accumulate(cell, peak);
+            }
+        }
+    }
+
+    /// Adds the kernel meter values of one block, in the kind's order: the
+    /// largest for a `Max` value, the latest for a `Last` value. A NaN is
+    /// ignored. No allocation.
+    pub fn values(&self, values: &[f32]) {
+        for ((cell, desc), value) in self.values.iter().zip(self.meters).zip(values) {
+            if value.is_nan() {
+                continue;
+            }
+            match desc.read {
+                MeterRead::Max => cell.fetch_max(ordered(*value), Relaxed),
+                MeterRead::Last => cell.swap(ordered(*value), Relaxed),
+            };
+        }
+    }
+
+    /// Reads and resets the detail cells as protocol meters. A `Max` value
+    /// with no block since the last read is left out. Control thread;
+    /// allocates.
+    fn read(&self) -> FxMeters {
+        let sides = self.width.channels();
+        let peaks = |cells: &[AtomicU32; 2]| -> Vec<f32> {
+            cells[..sides]
+                .iter()
+                .map(|cell| gain_to_db(take(cell)))
+                .collect()
+        };
+        let values = (self.values.iter().zip(self.meters))
+            .filter_map(|(cell, desc)| {
+                let bits = match desc.read {
+                    MeterRead::Max => cell.swap(0, Relaxed),
+                    MeterRead::Last => cell.load(Relaxed),
+                };
+                (bits != 0).then(|| FxMeter {
+                    id: desc.id.0,
+                    value: unordered(bits),
+                })
+            })
+            .collect();
+        FxMeters {
+            fx: self.id,
+            input: peaks(&self.peaks[0]),
+            output: peaks(&self.peaks[1]),
+            values,
+            plugin: None,
+        }
+    }
+
+    fn new(fx: MeteredFx) -> Self {
+        let meters = if fx.kernel { fx.kind.meters() } else { &[] };
+        Self {
+            id: fx.id,
+            width: fx.width,
+            meters,
+            reduction: AtomicU32::new(0),
+            detail: AtomicBool::new(false),
+            peaks: Default::default(),
+            values: meters.iter().map(|_| AtomicU32::new(0)).collect(),
+        }
+    }
+
+    /// Turns the detail meters on or off. A change clears the cells, so
+    /// the first frame holds only new values.
+    fn set_detail(&self, on: bool) {
+        if self.detail.swap(on, Relaxed) != on {
+            for cell in self.peaks.iter().flatten().chain(&self.values[..]) {
+                cell.store(0, Relaxed);
+            }
+        }
+    }
+}
+
+/// One FX instance of a strip, for [`Meters::new`].
+#[derive(Clone, Copy, Debug)]
+pub struct MeteredFx {
+    /// The instance.
+    pub id: FxId,
+    /// Its kind.
+    pub kind: FxKind,
+    /// Its width.
+    pub width: Width,
+    /// True if a kernel runs it, so it has kernel meter values.
+    pub kernel: bool,
+}
+
+/// The meter cells of every strip of a plan, the cue bus and the outputs.
 #[derive(Debug, Default)]
 pub struct Meters {
     strips: Box<[StripCells]>,
     index: HashMap<StripRef, usize>,
+    /// The strip index and insert position of each FX instance.
+    fx: HashMap<FxId, (usize, usize)>,
+    /// Linear cue bus peaks after the cue level, per side.
+    cue: [AtomicU32; 2],
+    /// Linear peaks per I/O output channel.
+    outputs: Box<[AtomicU32]>,
+    /// True while a client asks for the output meters.
+    outputs_on: AtomicBool,
 }
 
 impl Meters {
     /// Makes zeroed cells: one entry per strip, with the FX instances of the
-    /// strip in insert order. The position in `strips` is the strip index
-    /// for [`Meters::peak`] and [`Meters::reduction`]. Control thread;
-    /// allocates.
-    pub fn new(strips: impl IntoIterator<Item = (StripRef, Width, Vec<FxId>)>) -> Self {
+    /// strip in insert order, and `outputs` output cells. The position in
+    /// `strips` is the strip index for [`Meters::peak`] and [`Meters::fx`].
+    /// Control thread; allocates.
+    pub fn new(
+        strips: impl IntoIterator<Item = (StripRef, Width, Vec<MeteredFx>)>,
+        outputs: usize,
+    ) -> Self {
         let strips: Box<[StripCells]> = strips
             .into_iter()
             .map(|(strip, width, fx)| StripCells {
                 strip,
                 width,
                 taps: Default::default(),
-                reduction: fx.into_iter().map(|id| (id, AtomicU32::new(0))).collect(),
+                fx: fx.into_iter().map(FxCells::new).collect(),
             })
             .collect();
         let index = strips
@@ -62,7 +191,19 @@ impl Meters {
             .enumerate()
             .map(|(i, cells)| (cells.strip, i))
             .collect();
-        Self { strips, index }
+        let fx = (strips.iter().enumerate())
+            .flat_map(|(strip, cells)| {
+                (cells.fx.iter().enumerate()).map(move |(position, fx)| (fx.id, (strip, position)))
+            })
+            .collect();
+        Self {
+            strips,
+            index,
+            fx,
+            cue: Default::default(),
+            outputs: (0..outputs).map(|_| AtomicU32::new(0)).collect(),
+            outputs_on: AtomicBool::new(false),
+        }
     }
 
     /// The strip index of `strip`, if the plan meters it.
@@ -82,12 +223,43 @@ impl Meters {
         }
     }
 
-    /// Adds the gain reduction (positive dB) of the `fx`-th FX instance of
-    /// the strip at `strip`. A DSP task calls it once per block. No
-    /// allocation. An index out of range or a NaN is ignored.
-    pub fn reduction(&self, strip: usize, fx: usize, db: f32) {
-        if let Some((_, cell)) = self.strips.get(strip).and_then(|s| s.reduction.get(fx)) {
-            accumulate(cell, db);
+    /// The cells of the `position`-th FX instance of the strip at `strip`.
+    pub fn fx(&self, strip: usize, position: usize) -> Option<&FxCells> {
+        self.strips.get(strip)?.fx.get(position)
+    }
+
+    /// Adds the linear cue bus peaks after the cue level. The cue task
+    /// calls it once per block. No allocation.
+    pub fn cue(&self, peaks: [f32; 2]) {
+        for (cell, peak) in self.cue.iter().zip(peaks) {
+            accumulate(cell, peak);
+        }
+    }
+
+    /// True while a client asks for the output meters. One relaxed load.
+    pub fn outputs_on(&self) -> bool {
+        self.outputs_on.load(Relaxed)
+    }
+
+    /// Adds the linear peak of each I/O output channel, in channel order.
+    /// The lead calls it once per block. No allocation.
+    pub fn outputs(&self, peaks: impl IntoIterator<Item = f32>) {
+        for (cell, peak) in self.outputs.iter().zip(peaks) {
+            accumulate(cell, peak);
+        }
+    }
+
+    /// Turns the detail meters on for the FX instances in `fx` and off for
+    /// the others, and the output meters on or off. Control thread; no
+    /// allocation.
+    pub fn request(&self, fx: &[FxId], outputs: bool) {
+        for cells in self.strips.iter().flat_map(|strip| &strip.fx) {
+            cells.set_detail(fx.contains(&cells.id));
+        }
+        if self.outputs_on.swap(outputs, Relaxed) != outputs {
+            for cell in &self.outputs {
+                cell.store(0, Relaxed);
+            }
         }
     }
 
@@ -119,15 +291,41 @@ impl Meters {
                     pre_fader: tap(MeterTap::PreFader),
                     post_fader: tap(MeterTap::PostFader),
                     reduction: cells
-                        .reduction
+                        .fx
                         .iter()
-                        .map(|(fx, cell)| FxReduction {
-                            fx: *fx,
-                            db: take(cell),
+                        .map(|fx| FxReduction {
+                            fx: fx.id,
+                            db: take(&fx.reduction),
                         })
                         .collect(),
                 }
             })
+            .collect()
+    }
+
+    /// Reads and resets the detail meters of the FX instances in `fx` that
+    /// the plan runs, in that order. Control thread; allocates.
+    pub fn read_fx(&self, fx: &[FxId]) -> Vec<FxMeters> {
+        fx.iter()
+            .filter_map(|id| {
+                let &(strip, position) = self.fx.get(id)?;
+                self.fx(strip, position)
+            })
+            .map(FxCells::read)
+            .collect()
+    }
+
+    /// Reads and resets the cue bus peaks, in dBFS, left and right. Control
+    /// thread; allocates.
+    pub fn read_cue(&self) -> Vec<f32> {
+        self.cue.iter().map(|cell| gain_to_db(take(cell))).collect()
+    }
+
+    /// Reads and resets the output peaks, in dBFS, in channel order.
+    /// Control thread; allocates.
+    pub fn read_outputs(&self) -> Vec<f32> {
+        (self.outputs.iter())
+            .map(|cell| gain_to_db(take(cell)))
             .collect()
     }
 }
@@ -145,6 +343,25 @@ fn take(cell: &AtomicU32) -> f32 {
     f32::from_bits(cell.swap(0, Relaxed))
 }
 
+const SIGN: u32 = 1 << 31;
+
+/// Maps a value that is not NaN to bits whose unsigned order is the number
+/// order, all above 0. So `fetch_max` on them is a maximum, and 0 means
+/// "no value".
+fn ordered(value: f32) -> u32 {
+    let bits = value.to_bits();
+    if bits & SIGN == 0 { bits | SIGN } else { !bits }
+}
+
+/// The value of [`ordered`] bits.
+fn unordered(bits: u32) -> f32 {
+    f32::from_bits(if bits & SIGN == 0 {
+        !bits
+    } else {
+        bits & !SIGN
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::float_cmp, reason = "these tests check exact values")]
 mod tests {
@@ -157,12 +374,24 @@ mod tests {
     fn read_returns_the_peak_and_resets() {
         let strip = StripRef::Channel(ChannelId::generate());
         let fx = FxId::generate();
-        let meters = Meters::new([(strip, Width::Mono, vec![fx])]);
+        let meters = Meters::new(
+            [(
+                strip,
+                Width::Mono,
+                vec![MeteredFx {
+                    id: fx,
+                    kind: FxKind::Compressor,
+                    width: Width::Mono,
+                    kernel: true,
+                }],
+            )],
+            0,
+        );
         let index = meters.index(strip).expect("metered");
         meters.peak(index, MeterTap::PostFader, [0.25, 0.0]);
         meters.peak(index, MeterTap::PostFader, [0.5, 0.0]);
         meters.peak(index, MeterTap::PostFader, [0.125, f32::NAN]);
-        meters.reduction(index, 0, 6.0);
+        meters.fx(index, 0).expect("the FX").reduction(6.0);
 
         let first = meters.read(&[strip]);
         assert_eq!(first[0].post_fader, [gain_to_db(0.5)]);
@@ -172,5 +401,55 @@ mod tests {
         let second = meters.read(&[strip]);
         assert_eq!(second[0].post_fader, [f32::NEG_INFINITY]);
         assert_eq!(second[0].reduction[0].db, 0.0);
+    }
+
+    /// Signed kernel values combine by their read mode: `Max` keeps the
+    /// largest (also of negative values) and resets, `Last` keeps the
+    /// latest and stays. A value with no block since the last read is left
+    /// out.
+    #[test]
+    fn kernel_values_combine_by_read_mode() {
+        for value in [-400.0, -1.5, -0.0, 0.0, 3.25, f32::NEG_INFINITY] {
+            assert_eq!(unordered(ordered(value)).to_bits(), value.to_bits());
+        }
+        assert!(ordered(-2.0) < ordered(-1.0) && ordered(-1.0) < ordered(1.0));
+        let strip = StripRef::Channel(ChannelId::generate());
+        let gate = FxId::generate();
+        let meters = Meters::new(
+            [(
+                strip,
+                Width::Mono,
+                vec![MeteredFx {
+                    id: gate,
+                    kind: FxKind::Gate,
+                    width: Width::Mono,
+                    kernel: true,
+                }],
+            )],
+            0,
+        );
+        meters.request(&[gate], false);
+        let cells = meters.fx(0, 0).expect("the gate");
+        assert!(cells.detail());
+        cells.values(&[-30.0, 1.0]);
+        cells.values(&[-50.0, 0.0]);
+        cells.peaks([0.5, 0.0], [0.25, 0.0]);
+        let read = meters.read_fx(&[gate]);
+        assert_eq!(read[0].input, [gain_to_db(0.5)]);
+        assert_eq!(read[0].output, [gain_to_db(0.25)]);
+        assert_eq!(
+            read[0].values,
+            [
+                FxMeter {
+                    id: 1,
+                    value: -30.0
+                },
+                FxMeter { id: 2, value: 0.0 }
+            ]
+        );
+        let again = meters.read_fx(&[gate]);
+        assert_eq!(again[0].values, [FxMeter { id: 2, value: 0.0 }]);
+        meters.request(&[], false);
+        assert!(!meters.fx(0, 0).expect("the gate").detail());
     }
 }

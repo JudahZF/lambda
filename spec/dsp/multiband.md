@@ -63,6 +63,7 @@ Each band has these ten parameters. Replace `N` with the band number.
 
 Default frequencies: band 1 120 Hz, band 2 480 Hz, band 3 2000 Hz, band 4
 8500 Hz, as `Eq4`. The IDs are 17 to 26, 33 to 42, 49 to 58 and 65 to 74.
+The descriptors put band `N` in group `Band N`, index `N`.
 
 `bandN_gain_db` is the static gain. `bandN_range_db` is the largest dynamic
 move from the static gain. Its sign selects the direction: negative cuts and
@@ -83,7 +84,8 @@ bit-exact pass-through.
 | 5 | `output_db` | Output | dB | -24 | 24 | 0 | Linear | Continuous | Ramp in dB |
 
 Each band has these six parameters. Replace `N` with the band number. The
-IDs are 17 to 22, 33 to 38, 49 to 54 and 65 to 70.
+IDs are 17 to 22, 33 to 38, 49 to 54 and 65 to 70. The descriptors put
+band `N` in group `Band N`, index `N`. IDs 1 to 5 have no group.
 
 | ID | Key | Name | Unit | Min | Max | Default | Taper | Kind | Smoothing |
 | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |
@@ -317,6 +319,28 @@ y_c = flush(f32((gain_1 b1_c + gain_2 b2_c + gain_3 b3_c + gain_4 b4_c) * o))
 The sum is binary64, in band order, each gain promoted to binary64.
 `gain_reduction_db()` is the largest `meter_i` over the four bands and the
 frames of the last block.
+
+## Meters
+
+*Added 9 November 2026.* These values add to `gain_reduction_db()`; they do
+not change it or the audio. Both kinds have one value per band.
+
+| ID | key | name | unit | read | group |
+| --- | --- | --- | --- | --- | --- |
+| N | `bandN_change_db` | Band N gain change | dB | last | Band N |
+
+Replace `N` with the band number, 1 to 4.
+
+- DynamicEq: `E * Delta` of band N at the last frame of the block, with its
+  sign: positive for a dynamic boost, negative for a dynamic cut. It
+  excludes the static gain G.
+- Multiband: `-(1 - beta_N) * B_N` of band N at the last frame of the block:
+  zero or negative. It excludes the band gain M and the output trim. A
+  bypassed band reads 0.
+
+After creation and after reset every value reads 0 until the next block.
+The reference vectors do not hold meter values; the `lambda-dsp` tests
+check them.
 
 ## Latency
 

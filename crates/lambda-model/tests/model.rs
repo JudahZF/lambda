@@ -13,13 +13,13 @@ use std::num::NonZeroU8;
 use lambda_model::cbor::{self, CborError};
 use lambda_model::{
     Aes67, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId,
-    ChannelParam, ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertCount,
-    InsertSlot, IoChannel, Layer, LayerId, LayerSize, Layers, LoadError, MAX_LATENCY_RESERVE,
+    ChannelParam, ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertSlot,
+    IoChannel, Layer, LayerId, LayerItem, LayerSize, Layers, LoadError, MAX_LATENCY_RESERVE,
     MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MidiAction, ModelError, ObjectRef,
     OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind, ParamRef, ParamSet,
-    ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay, SampleRate, SceneId,
-    ScopeRule, SendParam, Setting, Show, ShowId, Solo, SourceSide, StreamId, StripRef, StripSet,
-    Tap, TemplateFx, Width, load_show,
+    ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay, STANDARD_TEMPLATE,
+    SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo, SourceSide, Starter,
+    StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
 };
 use uuid::Uuid;
 
@@ -59,6 +59,28 @@ fn load_rejects_unknown_format_and_rate() {
     );
 }
 
+/// A show from before every strip had 8 insert positions holds lists of 4.
+/// Such a channel and bus load with 8 positions: the 4 stored ones, then 4
+/// empty. The old document is the example show with two lists cut to 4, so
+/// its insert arrays have the old length.
+#[test]
+fn a_show_with_four_insert_positions_loads_with_eight() {
+    let mut show = example_show();
+    show.channels[0].inserts.swap(1, 3);
+    let mut old = show.clone();
+    old.channels[0].inserts.truncate(4);
+    old.buses[2].inserts.truncate(4);
+    let loaded = load_show(&cbor::encode(&old)).unwrap();
+    let kick = &loaded.channels[0].inserts;
+    assert_eq!(
+        kick,
+        &[Some(HPF), None, None, Some(COMP), None, None, None, None]
+    );
+    assert_eq!(loaded.buses[2].inserts.len(), 8);
+    assert_eq!(loaded.buses[2].inserts[0], Some(REVERB));
+    assert_eq!(loaded, show);
+}
+
 /// A show without AES67 streams has no key 15, and a show with no layers at
 /// the default size has no key 16, so a document written before either
 /// existed loads unchanged, with their defaults.
@@ -84,7 +106,7 @@ fn layer_edits_and_strip_removal() {
     let mut show = example_show();
     let extra = Layer {
         id: LayerId(Uuid::from_u128(0x83)),
-        columns: vec![None, Some(StripRef::Channel(KEYS))],
+        columns: vec![None, Some(LayerItem::Channel(KEYS))],
     };
     show.apply(&[
         Edit::PutLayer(extra.clone()),
@@ -105,8 +127,8 @@ fn layer_edits_and_strip_removal() {
         [
             None,
             None,
-            Some(StripRef::Channel(VOX)),
-            Some(StripRef::Bus(MAIN))
+            Some(LayerItem::Channel(VOX)),
+            Some(LayerItem::Bus(MAIN))
         ]
     );
     assert_eq!(
@@ -123,7 +145,7 @@ fn layer_validation_names_each_fault() {
     let cases: [(&str, Mutation, ModelError); 3] = [
         (
             "a column with a missing strip",
-            Box::new(move |s| s.layers.layers[0].columns[1] = Some(StripRef::Channel(missing))),
+            Box::new(move |s| s.layers.layers[0].columns[1] = Some(LayerItem::Channel(missing))),
             ModelError::Dangling {
                 from: ObjectRef::Layer(FRONT),
                 to: ObjectRef::Channel(missing),
@@ -239,15 +261,15 @@ fn validation_names_each_fault() {
             Box::new(|s| s.channels[0].inserts.push(None)),
             ModelError::InsertCount {
                 strip: StripRef::Channel(KICK),
-                count: 5,
+                count: 9,
             },
         ),
         (
             "bus insert count",
-            Box::new(|s| s.buses[0].inserts.resize(8, None)),
+            Box::new(|s| s.buses[0].inserts.truncate(4)),
             ModelError::InsertCount {
                 strip: StripRef::Bus(MAIN),
-                count: 8,
+                count: 4,
             },
         ),
         (
@@ -549,6 +571,8 @@ fn validation_names_each_fault() {
                 s.templates[0].inserts[1] = Some(TemplateFx {
                     kind: FxKind::Plugin,
                     params: lambda_model::ParamValues::default(),
+                    bypass: false,
+                    disabled: false,
                 });
             }),
             ModelError::TemplatePlugin {
@@ -616,24 +640,14 @@ fn bus_fan_in_counts_stereo_sources_twice() {
         BusProfile::In32,
     ));
     for n in 0..16 {
-        let mut ch = Channel::new(
-            ChannelId(Uuid::from_u128(0x100 + n)),
-            "St",
-            Width::Stereo,
-            InsertCount::Four,
-        );
+        let mut ch = Channel::new(ChannelId(Uuid::from_u128(0x100 + n)), "St", Width::Stereo);
         ch.sends.push(BusSend::new(MAIN, Tap::PostFader));
         show.channels.push(ch);
     }
     assert_eq!(show.bus_inputs(MAIN), 32);
     show.validate().unwrap();
 
-    let mut mono = Channel::new(
-        ChannelId(Uuid::from_u128(0x200)),
-        "M",
-        Width::Mono,
-        InsertCount::Four,
-    );
+    let mut mono = Channel::new(ChannelId(Uuid::from_u128(0x200)), "M", Width::Mono);
     mono.sends.push(BusSend::new(MAIN, Tap::PostFader));
     let edit = Edit::AddChannel {
         channel: mono,
@@ -694,12 +708,12 @@ fn failed_edits_leave_the_show_unchanged() {
                 fx: new_fx,
                 slot: InsertSlot {
                     strip: StripRef::Channel(KICK),
-                    index: 4,
+                    index: 8,
                 },
             },
             ModelError::NoSuchSlot(InsertSlot {
                 strip: StripRef::Channel(KICK),
-                index: 4,
+                index: 8,
             }),
         ),
         (
@@ -1116,6 +1130,18 @@ fn recall_plan_respects_scope_safes_and_mute_timing() {
     assert!(plan.end.is_empty());
 }
 
+/// Templates saved before the bypass key load as not bypassed, and a
+/// template that bypasses nothing still encodes without the key.
+#[test]
+fn template_fx_without_bypass_key_is_not_bypassed() {
+    // {0: 6 (gate), 1: {}}
+    let old = [0xa2, 0x00, 0x06, 0x01, 0xa0];
+    let fx: TemplateFx = cbor::decode(&old).unwrap();
+    assert_eq!(fx.kind, FxKind::Gate);
+    assert!(!fx.bypass);
+    assert_eq!(cbor::encode(&fx), old);
+}
+
 #[test]
 fn template_fills_inserts_on_creation() {
     let mut show = example_show();
@@ -1127,33 +1153,162 @@ fn template_fills_inserts_on_creation() {
     };
     let lead = ChannelId(Uuid::from_u128(0x14));
     let edits = template
-        .edits(
-            Channel::new(lead, "Lead", Width::Mono, InsertCount::Four),
-            3,
-            &mut new_id,
-        )
+        .edits(Channel::new(lead, "Lead", Width::Mono), 3, &mut new_id)
         .unwrap();
     show.apply(&edits).unwrap();
     let ch = show.channel(lead).unwrap();
     let ids = [FxId(Uuid::from_u128(0x61)), FxId(Uuid::from_u128(0x62))];
-    assert_eq!(ch.inserts, [Some(ids[0]), None, Some(ids[1]), None]);
+    assert_eq!(
+        ch.inserts,
+        [
+            Some(ids[0]),
+            None,
+            Some(ids[1]),
+            None,
+            None,
+            None,
+            None,
+            None
+        ]
+    );
     assert_eq!(show.fx(ids[1]).unwrap().kind, FxKind::Compressor);
+    // The example template bypasses its compressor position only.
+    assert!(!show.fx(ids[0]).unwrap().bypass);
+    assert!(show.fx(ids[1]).unwrap().bypass);
 
     let mut long = template;
-    long.inserts.resize(5, None);
+    long.inserts.resize(8, None);
     long.inserts.push(Some(TemplateFx {
         kind: FxKind::Gate,
         params: lambda_model::ParamValues::default(),
+        bypass: false,
+        disabled: false,
     }));
     assert_eq!(
-        long.edits(
-            Channel::new(lead, "Lead", Width::Mono, InsertCount::Four),
-            0,
-            &mut new_id
-        ),
+        long.edits(Channel::new(lead, "Lead", Width::Mono), 0, &mut new_id),
         Err(ModelError::TemplateTooLong {
             template: VOCAL,
-            positions: 6,
+            positions: 9,
         })
     );
+}
+
+/// Every starter gives a valid show for any backend, and patches only I/O
+/// channels that the backend has.
+#[test]
+fn every_starter_validates_for_any_io_counts() {
+    for starter in Starter::ALL {
+        for (inputs, outputs) in [(0, 0), (2, 2), (8, 8), (64, 64)] {
+            let mut show = Show::new(
+                ShowId::generate(),
+                "New",
+                SampleRate::Hz48000,
+                ClockSource::Tunnel,
+            );
+            let edits = starter.edits(inputs, outputs).unwrap();
+            show.apply(&edits)
+                .unwrap_or_else(|error| panic!("{starter:?} at {inputs}x{outputs}: {error}"));
+            assert_eq!(show.templates.len(), 1);
+            assert_eq!(show.templates[0].name, STANDARD_TEMPLATE);
+            assert!(show.layers.layers.is_empty());
+            assert!(show.patch.inputs.iter().all(|p| p.input.0 < inputs));
+            for patch in &show.patch.outputs {
+                assert!(patch.output.0 + show_output_width(&show, patch.source) <= outputs);
+            }
+            let channels = match starter {
+                Starter::Empty | Starter::MainOnly => 0,
+                Starter::FrontOfHouse | Starter::Monitors if inputs == 0 => 8,
+                Starter::FrontOfHouse | Starter::Monitors => inputs.min(16),
+            };
+            assert_eq!(show.channels.len(), usize::from(channels), "{starter:?}");
+        }
+    }
+}
+
+fn show_output_width(show: &Show, source: OutputSource) -> u16 {
+    match source {
+        OutputSource::Bus(id) => lambda_model::channel_count(show.bus(id).unwrap().width),
+        OutputSource::Cue => 2,
+        OutputSource::Direct { channel, .. } => {
+            lambda_model::channel_count(show.channel(channel).unwrap().width)
+        }
+    }
+}
+
+/// The Standard template keeps audio flat: only the EQ is in, and every
+/// value is the catalogue default, so the EQ gains are 0 dB.
+#[test]
+fn standard_template_is_flat() {
+    let mut show = Show::new(
+        ShowId::generate(),
+        "New",
+        SampleRate::Hz48000,
+        ClockSource::Tunnel,
+    );
+    show.apply(&Starter::FrontOfHouse.edits(2, 2).unwrap())
+        .unwrap();
+    let channel = &show.channels[0];
+    let fx: Vec<&FxInstance> = channel
+        .inserts
+        .iter()
+        .flatten()
+        .map(|id| show.fx(*id).unwrap())
+        .collect();
+    let kinds: Vec<(FxKind, bool)> = fx.iter().map(|fx| (fx.kind, fx.bypass)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (FxKind::HpLp, true),
+            (FxKind::Gate, true),
+            (FxKind::Eq4, false),
+            (FxKind::Compressor, true),
+        ]
+    );
+    let eq = fx[2];
+    for desc in eq
+        .kind
+        .params()
+        .iter()
+        .filter(|d| d.key.ends_with("gain_db"))
+    {
+        assert_eq!(eq.params.value(desc), 0.0, "{}", desc.key);
+    }
+}
+
+/// Spec: `MoveFx` onto a position that holds an FX swaps the two, on one
+/// strip and between strips of the same width, so a strip with no free
+/// position can still change its order. The show stays valid.
+#[test]
+fn a_move_onto_an_fx_swaps_the_two() {
+    let mut show = example_show();
+    let slot = |strip, index| InsertSlot {
+        strip: StripRef::Channel(strip),
+        index,
+    };
+    show.apply(&[Edit::MoveFx {
+        fx: HPF,
+        slot: slot(KICK, 1),
+    }])
+    .unwrap();
+    assert_eq!(
+        show.channel(KICK).unwrap().inserts[..2],
+        [Some(COMP), Some(HPF)]
+    );
+    // Kick and Vox are mono: the compressor and the EQ change strips.
+    show.apply(&[Edit::MoveFx {
+        fx: COMP,
+        slot: slot(VOX, 2),
+    }])
+    .unwrap();
+    assert_eq!(show.channel(KICK).unwrap().inserts[0], Some(EQ));
+    assert_eq!(show.channel(VOX).unwrap().inserts[2], Some(COMP));
+    // A move to its own position changes nothing.
+    let before = show.clone();
+    show.apply(&[Edit::MoveFx {
+        fx: COMP,
+        slot: slot(VOX, 2),
+    }])
+    .unwrap();
+    assert_eq!(show, before);
+    show.validate().unwrap();
 }

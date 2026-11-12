@@ -1,6 +1,6 @@
-//! Plug-in hosting (Linux): VST3 plug-ins in Superposition's worker
-//! processes, native and Windows under Wine (product plan section 04;
-//! architecture section 5.1).
+//! Plug-in hosting (Linux and macOS): VST3 plug-ins in Superposition's
+//! worker processes, native, and on Linux also Windows under Wine (product
+//! plan section 04; architecture sections 5.1 and 8.9).
 //!
 //! [`PluginHost`] owns the supervisor thread ([`supervisor`]) and gives
 //! each engine session a [`Plugins`] handle, the engine's
@@ -8,22 +8,37 @@
 //! crate.
 //!
 //! - **Scanning**: at start, the supervisor scans the native VST3 folders
-//!   (`VST3_PATH`, `~/.vst3`, `/usr/lib/vst3`, `/usr/local/lib/vst3`) and the
-//!   Wine prefix's VST3 folder, each bundle in an isolated scanner process,
-//!   with the persistent quarantine. Windows scans get a private Xvfb
-//!   display. Install plug-ins on the appliance from the console or over
-//!   SSH, then restart the service.
-//! - **Workers**: one process per segment, pinned to the plug-in cores.
+//!   ([`SupervisorConfig::folders`]; by default the system's standard
+//!   folders) and, on Linux, the Wine prefix's VST3 folder, each bundle in
+//!   an isolated scanner process, with the persistent quarantine. Windows
+//!   scans get a private Xvfb display. Install plug-ins from the console or
+//!   over SSH, then ask for a new scan ([`Plugins::rescan`]). The scan runs
+//!   on the supervisor thread: running workers keep playing, and a rack
+//!   that needs a new worker, a value or a state waits until the scan ends.
+//! - **Workers**: one process per segment. On Linux they are pinned to the
+//!   plug-in cores; on macOS the system places them, and each worker gives
+//!   its audio thread a real-time time constraint.
 //! - **Replacement**: on the lane's second bank, after a miss or a fault.
 //! - **Values and states**: `set_value`, `set_state` and `save_state` reach
 //!   the worker through its control pipes, on the supervisor thread.
+//! - **Live state**: the live parameter list and display texts, window
+//!   edits, the last touched parameter and the editor windows ([`live`],
+//!   and "Live state" and "Editors" in [`supervisor`]).
+//! - **Editors**: on macOS a window on the engine's screen. On Linux the
+//!   workers draw on a private Xvfb display that [`PluginHost`] starts, and
+//!   the window stream ([`stream`]) sends the pictures to the clients and
+//!   takes their input. Without the streamer, Linux shows no editors.
 
 mod catalog;
 mod lane;
+mod live;
+#[cfg(target_os = "linux")]
+mod picture;
 mod state;
+#[cfg(target_os = "linux")]
+mod stream;
 mod supervisor;
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -31,12 +46,14 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use lambda_engine::plan::Planar;
-use lambda_engine::rack::{Publish, RackHost, RackLane, RackSpec, Read};
+use lambda_engine::rack::{PluginNews, Publish, RackHost, RackLane, RackSpec, Read};
 use lambda_model::{FxId, PluginParamId, PluginRef};
-use lambda_protocol::PluginParam;
+use lambda_protocol::{EditorState, ParamText, PluginLive, PluginParam};
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
 
 pub use crate::plugin_settings::PluginSettings;
+#[cfg(target_os = "linux")]
+pub use stream::{Answer, StreamHandle};
 pub use supervisor::{RESTART_LIMIT, RESTART_WINDOW, SupervisorConfig, helper_dir};
 
 use lane::{Lane, LaneShared};
@@ -45,16 +62,24 @@ use supervisor::{Command, OpenRack, Shared, Supervisor, lock};
 /// How long `save_state` waits for the worker.
 const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The plug-in side of a host: the supervisor thread. Dropping it stops
-/// every worker.
+/// The plug-in side of a host: the supervisor thread, and on Linux the
+/// private display and the window stream. Dropping it stops every worker.
 pub struct PluginHost {
     handle: Plugins,
     thread: Option<JoinHandle<()>>,
+    /// The streamer and its relay, which [`PluginHost::drop`] stops first.
+    #[cfg(target_os = "linux")]
+    stream: Option<stream::EditorStream>,
+    /// The display of the plug-in windows, which outlives the workers.
+    #[cfg(target_os = "linux")]
+    _display: Option<sp_supervisor::PrivateDisplay>,
 }
 
 impl PluginHost {
     /// Starts the supervisor thread. It scans first; racks that open
-    /// meanwhile start when their plug-ins are found.
+    /// meanwhile start when their plug-ins are found. On Linux it first
+    /// starts the private display and, when the helper directory has it,
+    /// the window streamer on it; a note says when either does not start.
     ///
     /// # Errors
     ///
@@ -63,7 +88,18 @@ impl PluginHost {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let generations = Arc::new(AtomicU64::new(1));
         let (commands, receiver) = mpsc::channel();
-        let supervisor = Supervisor::new(config, Arc::clone(&shared), Arc::clone(&generations));
+        let window_cap = config.window_cap;
+        #[cfg(target_os = "linux")]
+        let (display, stream) = editor_display(&config.helpers, &shared);
+        let supervisor = Supervisor::new(
+            config,
+            Arc::clone(&shared),
+            Arc::clone(&generations),
+            #[cfg(target_os = "linux")]
+            display
+                .as_ref()
+                .map(sp_supervisor::PrivateDisplay::environment),
+        );
         let thread = thread::Builder::new()
             .name("lambda-plugins".into())
             .spawn(move || supervisor.run(&receiver))?;
@@ -73,8 +109,15 @@ impl PluginHost {
                 shared,
                 generations,
                 next_rack: Arc::new(AtomicU64::new(1)),
+                window_cap,
+                #[cfg(target_os = "linux")]
+                stream: stream.as_ref().map(stream::EditorStream::handle),
             },
             thread: Some(thread),
+            #[cfg(target_os = "linux")]
+            stream,
+            #[cfg(target_os = "linux")]
+            _display: display,
         })
     }
 
@@ -86,6 +129,8 @@ impl PluginHost {
 
 impl Drop for PluginHost {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        drop(self.stream.take());
         let _ = self.handle.commands.send(Command::Stop);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -100,6 +145,11 @@ pub struct Plugins {
     shared: Arc<Mutex<Shared>>,
     generations: Arc<AtomicU64>,
     next_rack: Arc<AtomicU64>,
+    /// [`SupervisorConfig::window_cap`].
+    window_cap: Option<Duration>,
+    /// The window stream's relay, when editors stream (Linux).
+    #[cfg(target_os = "linux")]
+    stream: Option<StreamHandle>,
 }
 
 impl std::fmt::Debug for Plugins {
@@ -122,6 +172,27 @@ impl Plugins {
     /// True once the first scan ended.
     pub fn scanned(&self) -> bool {
         lock(&self.shared).scanned
+    }
+
+    /// Asks the supervisor to scan the plug-in folders again. Returns the
+    /// count that [`Plugins::scans`] reaches when that scan ended.
+    pub fn rescan(&self) -> u64 {
+        let mut shared = lock(&self.shared);
+        shared.requested += 1;
+        // A stopped supervisor never ends the scan; its count stays.
+        let _ = self.commands.send(Command::Scan);
+        shared.requested
+    }
+
+    /// The scans that ended, the first at start included.
+    pub fn scans(&self) -> u64 {
+        lock(&self.shared).completed
+    }
+
+    /// The window stream's relay, when the host streams editors (Linux).
+    #[cfg(target_os = "linux")]
+    pub fn stream(&self) -> Option<&StreamHandle> {
+        self.stream.as_ref()
     }
 
     /// Makes the first segment's bank pair and the lane that maps it.
@@ -152,6 +223,7 @@ impl Plugins {
             spec.block.frames(),
             spec.plugins.len(),
             spec.window,
+            self.window_cap,
             (id, self.commands.clone()),
         );
         let open = OpenRack {
@@ -178,9 +250,10 @@ impl RackHost for Plugins {
             .collect()
     }
 
-    fn params(&mut self, plugin: &PluginRef) -> Option<Vec<PluginParam>> {
+    fn params(&mut self, fx: FxId, plugin: &PluginRef) -> Option<Vec<PluginParam>> {
         let shared = lock(&self.shared);
-        catalog::find(&shared.entries, plugin).map(|entry| entry.params.clone())
+        (shared.live.get(&fx).and_then(|view| view.params.clone()))
+            .or_else(|| catalog::find(&shared.entries, plugin).map(|entry| entry.params.clone()))
     }
 
     fn open(&mut self, rack: &RackSpec) -> Box<dyn RackLane> {
@@ -208,6 +281,42 @@ impl RackHost for Plugins {
         self.commands.send(Command::Save(fx, reply)).ok()?;
         answer.recv_timeout(SAVE_TIMEOUT).ok().flatten()
     }
+
+    fn editor(&mut self, fx: FxId, open: bool) -> bool {
+        let has_editor =
+            (lock(&self.shared).live.get(&fx)).is_some_and(|view| view.editor != EditorState::None);
+        has_editor && self.commands.send(Command::Editor(fx, open)).is_ok()
+    }
+
+    fn live(&mut self, fx: FxId, since: u64) -> Option<(PluginLive, u64)> {
+        let shared = lock(&self.shared);
+        let view = shared.live.get(&fx)?;
+        let texts = (view.texts.iter())
+            .filter(|(_, (_, _, mark))| *mark > since)
+            .map(|(id, (value, text, _))| ParamText {
+                id: *id,
+                value: *value,
+                text: text.clone(),
+            })
+            .collect();
+        let live = PluginLive {
+            editor: view.editor.clone(),
+            texts,
+            params: view.params.is_some(),
+            touched: view.touched,
+        };
+        Some((live, shared.mark))
+    }
+
+    fn take_news(&mut self) -> PluginNews {
+        let mut shared = lock(&self.shared);
+        PluginNews {
+            values: (std::mem::take(&mut shared.edits).into_iter())
+                .map(|((fx, param), value)| (fx, param, value))
+                .collect(),
+            states: std::mem::take(&mut shared.states),
+        }
+    }
 }
 
 /// The lane of a rack whose banks could not be made: it never gets a
@@ -232,8 +341,49 @@ impl RackLane for NoLane {
     fn set_window(&mut self, _window: Duration) {}
 }
 
+/// Starts the private display of the plug-in windows and, when `helpers`
+/// has the streamer, the window stream on it. Each failure is a note.
+#[cfg(target_os = "linux")]
+fn editor_display(
+    helpers: &std::path::Path,
+    shared: &Arc<Mutex<Shared>>,
+) -> (
+    Option<sp_supervisor::PrivateDisplay>,
+    Option<stream::EditorStream>,
+) {
+    let display = match sp_supervisor::PrivateDisplay::start() {
+        Ok(display) => display,
+        Err(error) => {
+            lock(shared).notes.push(format!(
+                "no private display (Xvfb) for plug-in windows and Windows scans: {error}; \
+                 plug-in editors do not show"
+            ));
+            return (None, None);
+        }
+    };
+    let stream = match stream::streamer(helpers) {
+        None => {
+            lock(shared).notes.push(format!(
+                "no {} in {}: plug-in editors do not show",
+                stream::STREAMER,
+                helpers.display()
+            ));
+            None
+        }
+        Some(streamer) => stream::EditorStream::start(&streamer, &display, Arc::clone(shared))
+            .map_err(|error| {
+                lock(shared)
+                    .notes
+                    .push(format!("{error}: plug-in editors do not show"));
+            })
+            .ok(),
+    };
+    (Some(display), stream)
+}
+
 /// The CPU set of `cores`, or `None` if it has none that this system can
 /// name.
+#[cfg(target_os = "linux")]
 fn cpu_set(cores: &[usize]) -> Option<rustix::thread::CpuSet> {
     let mut set = rustix::thread::CpuSet::new();
     let mut any = false;
@@ -250,6 +400,7 @@ fn cpu_set(cores: &[usize]) -> Option<rustix::thread::CpuSet> {
 /// Keeps the calling thread off the plug-in cores: a DSP thread runs on
 /// every core that it may use except those. Does nothing if that leaves no
 /// core.
+#[cfg(target_os = "linux")]
 pub fn avoid_cores(cores: &[usize]) {
     if cores.is_empty() {
         return;
@@ -262,19 +413,5 @@ pub fn avoid_cores(cores: &[usize]) {
         .collect();
     if let Some(set) = cpu_set(&allowed) {
         let _ = rustix::thread::sched_setaffinity(None, &set);
-    }
-}
-
-/// The plug-in configuration of a host: where the helpers are, and the
-/// plug-in directory of the data directory.
-pub fn config(
-    helpers: PathBuf,
-    paths: &crate::Paths,
-    settings: &PluginSettings,
-) -> SupervisorConfig {
-    SupervisorConfig {
-        helpers,
-        dir: paths.plugins().to_owned(),
-        cores: settings.cores.clone(),
     }
 }

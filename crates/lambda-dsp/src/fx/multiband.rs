@@ -4,13 +4,15 @@ use std::f64::consts::SQRT_2;
 
 use super::dynamics::{CurveMode, GainComputer, LEVEL_FLOOR, PeakDetector};
 use super::eq::{Coefficients, DEFAULT_Q, Design, FilterState, SHAPES, Shape, tangent};
+use crate::curve::{Band as ResponseBand, Biquad, Response};
+use crate::meter::BAND_CHANGES;
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
+    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
     db_to_gain, flush_subnormal, gain_to_db,
 };
 
 /// The number of bands in each kind.
-const BANDS: usize = 4;
+pub(crate) const BANDS: usize = 4;
 /// The descriptors per dynamic EQ band.
 const DYNAMIC_EQ_BAND_PARAMS: usize = 10;
 /// The shared descriptors of the multiband compressor, before the bands.
@@ -27,61 +29,61 @@ macro_rules! dynamic_eq_params {
                 concat!("Band ", $band, " shape"),
                 SHAPES,
                 0,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::log(
                 $band * 16 + 2,
                 concat!("band", $band, "_freq_hz"),
                 concat!("Band ", $band, " frequency"),
                 Unit::Hz, 20.0, 20_000.0, $freq_hz,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::linear(
                 $band * 16 + 3,
                 concat!("band", $band, "_gain_db"),
                 concat!("Band ", $band, " gain"),
                 Unit::Db, -18.0, 18.0, 0.0,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::log(
                 $band * 16 + 4,
                 concat!("band", $band, "_q"),
                 concat!("Band ", $band, " Q"),
                 Unit::None, 0.1, 10.0, DEFAULT_Q,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::toggle(
                 $band * 16 + 5,
                 concat!("band", $band, "_enabled"),
                 concat!("Band ", $band, " enabled"),
                 true,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::linear(
                 $band * 16 + 6,
                 concat!("band", $band, "_threshold_db"),
                 concat!("Band ", $band, " threshold"),
                 Unit::Db, -60.0, 0.0, -30.0,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::log(
                 $band * 16 + 7,
                 concat!("band", $band, "_ratio"),
                 concat!("Band ", $band, " ratio"),
                 Unit::Ratio, 1.0, 20.0, 3.0,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::linear(
                 $band * 16 + 8,
                 concat!("band", $band, "_range_db"),
                 concat!("Band ", $band, " dynamic range"),
                 Unit::Db, -18.0, 18.0, 0.0,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::log(
                 $band * 16 + 9,
                 concat!("band", $band, "_attack_ms"),
                 concat!("Band ", $band, " attack"),
                 Unit::Ms, 0.1, 100.0, 5.0,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::log(
                 $band * 16 + 10,
                 concat!("band", $band, "_release_ms"),
                 concat!("Band ", $band, " release"),
                 Unit::Ms, 10.0, 2_000.0, 100.0,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
         )+]
     };
 }
@@ -100,37 +102,37 @@ macro_rules! multiband_params {
                     concat!("band", $band, "_threshold_db"),
                     concat!("Band ", $band, " threshold"),
                     Unit::Db, -60.0, 0.0, -20.0,
-                ),
+                ).in_group(concat!("Band ", $band), $band),
                 ParamDesc::log(
                     $band * 16 + 2,
                     concat!("band", $band, "_ratio"),
                     concat!("Band ", $band, " ratio"),
                     Unit::Ratio, 1.0, 20.0, 2.0,
-                ),
+                ).in_group(concat!("Band ", $band), $band),
                 ParamDesc::log(
                     $band * 16 + 3,
                     concat!("band", $band, "_attack_ms"),
                     concat!("Band ", $band, " attack"),
                     Unit::Ms, 0.1, 100.0, 10.0,
-                ),
+                ).in_group(concat!("Band ", $band), $band),
                 ParamDesc::log(
                     $band * 16 + 4,
                     concat!("band", $band, "_release_ms"),
                     concat!("Band ", $band, " release"),
                     Unit::Ms, 10.0, 2_000.0, 150.0,
-                ),
+                ).in_group(concat!("Band ", $band), $band),
                 ParamDesc::linear(
                     $band * 16 + 5,
                     concat!("band", $band, "_gain_db"),
                     concat!("Band ", $band, " gain"),
                     Unit::Db, -18.0, 18.0, 0.0,
-                ),
+                ).in_group(concat!("Band ", $band), $band),
                 ParamDesc::toggle(
                     $band * 16 + 6,
                     concat!("band", $band, "_bypass"),
                     concat!("Band ", $band, " bypass"),
                     false,
-                ),
+                ).in_group(concat!("Band ", $band), $band),
             )+
         ]
     };
@@ -175,6 +177,8 @@ struct DynamicBand {
     key: Coefficients,
     eq_state: [FilterState; 2],
     key_state: [FilterState; 2],
+    /// The signed dynamic gain of the last frame, `E * Delta`, in dB.
+    change_db: f32,
 }
 
 impl DynamicBand {
@@ -204,6 +208,7 @@ impl DynamicBand {
             key: unset.into(),
             eq_state: [FilterState::default(); 2],
             key_state: [FilterState::default(); 2],
+            change_db: 0.0,
         };
         band.update_filter();
         band.update_eq(band.gain.value());
@@ -334,6 +339,8 @@ impl DynamicBand {
                 samples[frame] = flush_subnormal((dry + f64::from(enabled) * (wet - dry)) as f32);
             }
         }
+        // Adding 0 turns a -0 into 0, so no change reads 0.
+        self.change_db = enabled * dynamic + 0.0;
         enabled * (-dynamic).max(0.0)
     }
 
@@ -352,6 +359,7 @@ impl DynamicBand {
         self.detector.reset();
         self.eq_state = [FilterState::default(); 2];
         self.key_state = [FilterState::default(); 2];
+        self.change_db = 0.0;
         self.update_filter();
         self.update_eq(self.gain.value());
     }
@@ -365,9 +373,28 @@ pub struct DynamicEq {
     reduction: f32,
 }
 
+impl DynamicEq {
+    /// Adds every band to a settled response: at its static gain, or with
+    /// `full_range` at its static gain plus its dynamic range, the total
+    /// that `DynamicBand::tick` reaches at the full move.
+    pub(crate) fn add_response(&mut self, response: &mut Response, full_range: bool) {
+        for band in &mut self.bands {
+            if full_range {
+                band.update_eq(band.gain.value() + band.range.value());
+            }
+            let enabled = f64::from(band.enabled.value().clamp(0.0, 1.0));
+            response.push(ResponseBand {
+                freq_hz: band.frequency.value(),
+                sections: [Biquad::from(band.eq).wet(enabled), Biquad::UNITY],
+            });
+        }
+    }
+}
+
 impl Kernel for DynamicEq {
     const PARAMS: &'static [ParamDesc] =
         dynamic_eq_params![(1, 120.0), (2, 480.0), (3, 2_000.0), (4, 8_500.0),];
+    const METERS: &'static [MeterDesc] = BAND_CHANGES;
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -415,6 +442,12 @@ impl Kernel for DynamicEq {
 
     fn gain_reduction_db(&self) -> f32 {
         self.reduction
+    }
+
+    fn meters(&self, values: &mut [f32]) {
+        for (value, band) in values.iter_mut().zip(&self.bands) {
+            *value = band.change_db;
+        }
     }
 }
 
@@ -492,6 +525,8 @@ struct CompressorBand {
     gain: Smoother,
     bypass: Smoother,
     detector: PeakDetector,
+    /// The gain change of the last frame, `-(1 - beta) * B`, in dB.
+    change_db: f32,
 }
 
 impl CompressorBand {
@@ -502,6 +537,7 @@ impl CompressorBand {
             gain: Smoother::new(params[4].default, rate, PARAM_RAMP_MS),
             bypass: Smoother::new(params[5].default, rate, PARAM_RAMP_MS),
             detector: PeakDetector::new(rate, params[2].default, params[3].default),
+            change_db: 0.0,
         }
     }
 
@@ -526,9 +562,25 @@ impl CompressorBand {
             mode: CurveMode::Compress,
         };
         let reduction = self.detector.tick(curve.reduction_db(level), f64::INFINITY);
-        let wet = db_to_gain(self.gain.tick() - reduction);
+        let gain = self.gain.tick();
         let bypass = self.bypass.tick().clamp(0.0, 1.0);
-        (bypass + (1.0 - bypass) * wet, (1.0 - bypass) * reduction)
+        let meter = (1.0 - bypass) * reduction;
+        self.change_db = 0.0 - meter;
+        (band_gain(gain, reduction, bypass), meter)
+    }
+
+    /// The settled static law of the band, for a knee of `knee` dB.
+    fn law(&self, knee: f32) -> BandLaw {
+        BandLaw {
+            computer: GainComputer {
+                threshold: self.threshold.value(),
+                ratio: self.ratio.value(),
+                knee,
+                mode: CurveMode::Compress,
+            },
+            gain_db: self.gain.value(),
+            bypass: self.bypass.value().clamp(0.0, 1.0),
+        }
     }
 
     fn reset(&mut self) {
@@ -541,6 +593,41 @@ impl CompressorBand {
             smoother.jump(smoother.target());
         }
         self.detector.reset();
+        self.change_db = 0.0;
+    }
+}
+
+/// The linear gain of a multiband band: the band gain less the reduction,
+/// mixed with unity by the bypass weight.
+fn band_gain(gain_db: f32, reduction_db: f32, bypass: f32) -> f32 {
+    let wet = db_to_gain(gain_db - reduction_db);
+    bypass + (1.0 - bypass) * wet
+}
+
+/// The settled static law of one multiband band.
+#[derive(Clone, Copy, Debug)]
+struct BandLaw {
+    computer: GainComputer,
+    gain_db: f32,
+    bypass: f32,
+}
+
+/// The settled static curves of the multiband compressor.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MultibandCurve {
+    bands: [BandLaw; BANDS],
+    output: f32,
+    pub(crate) crossovers_hz: [f32; 3],
+}
+
+impl MultibandCurve {
+    /// The output level of `band` for a band level of `input_db`, both in
+    /// dBFS, with the output trim.
+    pub(crate) fn output_db(&self, band: usize, input_db: f32) -> Option<f32> {
+        let law = self.bands.get(band)?;
+        let reduction = law.computer.reduction_db(input_db);
+        let gain = band_gain(law.gain_db, reduction, law.bypass) * self.output;
+        Some(input_db + gain_to_db(gain))
     }
 }
 
@@ -559,6 +646,16 @@ pub struct Multiband {
 }
 
 impl Multiband {
+    /// The settled static curves of every band.
+    pub(crate) fn transfer(&self) -> MultibandCurve {
+        let knee = self.knee.value();
+        MultibandCurve {
+            bands: self.bands.each_ref().map(|band| band.law(knee)),
+            output: db_to_gain(self.output.value()),
+            crossovers_hz: self.crossovers.each_ref().map(Smoother::value),
+        }
+    }
+
     fn update_splits(&mut self) {
         let rate_hz = self.rate_hz;
         self.splits = self
@@ -570,6 +667,7 @@ impl Multiband {
 
 impl Kernel for Multiband {
     const PARAMS: &'static [ParamDesc] = multiband_params![1, 2, 3, 4];
+    const METERS: &'static [MeterDesc] = BAND_CHANGES;
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -675,6 +773,12 @@ impl Kernel for Multiband {
 
     fn gain_reduction_db(&self) -> f32 {
         self.reduction
+    }
+
+    fn meters(&self, values: &mut [f32]) {
+        for (value, band) in values.iter_mut().zip(&self.bands) {
+            *value = band.change_db;
+        }
     }
 }
 
@@ -1266,6 +1370,63 @@ mod tests {
                 "a bypassed band is unity: {gain}"
             );
             assert_eq!(meter, 0.0, "a bypassed band is not metered");
+        }
+    }
+
+    /// Spec "Meters": each band reads its own signed dynamic gain. A dynamic
+    /// EQ boost reads positive and a cut negative; a multiband band that
+    /// compresses reads minus its reduction; the other bands read 0.
+    #[test]
+    fn band_meters_show_each_band_signed_dynamic_gain() {
+        for rate in SampleRate::ALL {
+            for range in [6.0, -12.0] {
+                let values = [
+                    (FREQ, 1_000.0),
+                    (Q, 2.0),
+                    (THRESHOLD, -20.0),
+                    (RATIO, 20.0),
+                    (RANGE, range),
+                    (ATTACK, 1.0),
+                ];
+                let mut dynamic = make::<DynamicEq>(rate, Width::Mono, &values);
+                render(
+                    &mut dynamic,
+                    &sine(rate, 1_000.0, 0.5, rate.hz() as usize),
+                    256,
+                );
+                let mut meters = [f32::NAN; 4];
+                dynamic.meters(&mut meters);
+                assert!(
+                    (meters[0] - range).abs() < 0.05,
+                    "{rate:?} range {range}: {meters:?}"
+                );
+                assert_eq!(meters[1..], [0.0; 3], "{rate:?}: the other bands");
+            }
+
+            // Band 1 compresses a 50 Hz sine; bands 2 to 4 have their
+            // thresholds at 0 dBFS.
+            let mut multiband = make::<Multiband>(
+                rate,
+                Width::Mono,
+                &[(17, -40.0), (18, 4.0), (33, 0.0), (49, 0.0), (65, 0.0)],
+            );
+            render(
+                &mut multiband,
+                &sine(rate, 50.0, 0.5, rate.hz() as usize),
+                256,
+            );
+            let mut meters = [f32::NAN; 4];
+            multiband.meters(&mut meters);
+            let reduction = multiband.gain_reduction_db();
+            assert!(reduction > 20.0, "{rate:?}: {reduction} dB");
+            assert!(
+                (meters[0] + reduction).abs() < 0.05,
+                "{rate:?}: {meters:?}, reduction {reduction} dB"
+            );
+            assert_eq!(meters[1..], [0.0; 3], "{rate:?}: the other bands");
+            multiband.reset();
+            multiband.meters(&mut meters);
+            assert_eq!(meters, [0.0; 4]);
         }
     }
 }

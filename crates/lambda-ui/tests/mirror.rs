@@ -54,7 +54,7 @@ fn mirror_equals_a_model_that_applies_the_same_deltas() {
         template: Some(VOCAL),
         ..NewChannels::default()
     };
-    let edits = add_channels(&fake.show(), &form).expect("the template fits");
+    let edits = add_channels(&fake.show(), &form, 0).expect("the template fits");
     session.transact(edits).expect("the link is open");
     // The mirror changes only when the delta comes back.
     assert_eq!(session.mirror().show(), Some(&initial));

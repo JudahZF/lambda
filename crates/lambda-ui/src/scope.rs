@@ -1,17 +1,20 @@
 //! The recall scope as the scope editor shows it: one row for every strip
 //! (also strips added later), one row per strip, one column per parameter
-//! group.
+//! group, and the FX rules as a list.
 //!
 //! A scene's scope and the show's recall safes have the same form, so one
 //! editor serves both.
 
-use lambda_model::{GroupSet, ParamGroup, RecallScope, ScopeRule, StripRef, StripSet};
+use lambda_model::{FxId, GroupSet, ParamGroup, RecallScope, ScopeRule, StripRef, StripSet};
 
-/// A recall scope as a grid of strips and parameter groups.
+/// A recall scope as a grid of strips and parameter groups, and its FX
+/// rules.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScopeGrid {
     all: GroupSet,
     strips: Vec<(StripRef, GroupSet)>,
+    /// Each FX rule: the instance and whether the scope holds its values.
+    fx: Vec<(FxId, bool)>,
 }
 
 /// The groups for which `keep` is true.
@@ -40,9 +43,24 @@ impl ScopeGrid {
                         );
                     }
                 }
+                StripSet::Fx(fx) => {
+                    grid.fx
+                        .push((*fx, rule.groups.contains(ParamGroup::Inserts)));
+                }
             }
         }
         grid
+    }
+
+    /// The FX rules in scope order: each instance, and true if the scope
+    /// holds its values (false: it holds none of them).
+    pub fn fx_rules(&self) -> &[(FxId, bool)] {
+        &self.fx
+    }
+
+    /// Removes the FX rule of `fx`: the strip rules decide for it again.
+    pub fn remove_fx(&mut self, fx: FxId) {
+        self.fx.retain(|(listed, _)| *listed != fx);
     }
 
     /// The groups that hold for every strip.
@@ -80,7 +98,8 @@ impl ScopeGrid {
     }
 
     /// The scope: one rule for every strip, then one rule per set of
-    /// groups that strips list beyond it, in strip order.
+    /// groups that strips list beyond it, in strip order, then the FX
+    /// rules.
     pub fn scope(&self) -> RecallScope {
         let mut rules = Vec::new();
         if self.all != GroupSet::EMPTY {
@@ -103,6 +122,14 @@ impl ScopeGrid {
         rules.extend(extra.into_iter().map(|(groups, strips)| ScopeRule {
             strips: StripSet::Only(strips),
             groups,
+        }));
+        rules.extend(self.fx.iter().map(|(fx, holds)| ScopeRule {
+            strips: StripSet::Fx(*fx),
+            groups: if *holds {
+                GroupSet::INSERTS
+            } else {
+                GroupSet::EMPTY
+            },
         }));
         RecallScope(rules)
     }

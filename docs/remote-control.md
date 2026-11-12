@@ -320,8 +320,9 @@ A reconnect does not touch audio: the engine runs on without the client.
 ### Engine restarts
 
 The host restarts its engine when the clock fails or changes, when the show
-selects another clock or rate, after a DSP fault, and on an operator restart
-(architecture section 8.3). The WebSocket stays open. The client receives a new
+selects another clock or rate, after a DSP fault, on an operator restart,
+and after a `HostRequest::Restart` or a settings change that needs a new
+session (architecture section 8.3). The WebSocket stays open. The client receives a new
 `EngineMessage::Hello` with a new run ID, then `Capabilities`, then the current
 `EngineMessage::Host` report. Its subscriptions are gone, MIDI learn included:
 subscribe again with a snapshot. Requests sent while no engine runs wait and go
@@ -364,14 +365,92 @@ host (architecture section 8.4):
   is down, or the show is not admitted). Empty: ready. For an engine in
   control, `peer` is the other engine's last status in the same terms;
   absent while the other engine does not follow it.
+- `devices`: why connected extra Core Audio devices are silent in this
+  session: Core Audio did not join them to the clock device, or left one
+  out. Absent: every connected extra device runs, or there is none.
 
 The host sends the report after each hello and capabilities, and again to every
 client with an accepted hello whenever it changes, also while the engine is
 down. A client hello received while the engine is down is checked at once:
 an accepted hello gets the current host report without an engine hello or
 capabilities. The next session sends the full greeting in the normal order.
-A refused hello clears waiting requests and MIDI learn. A remote client cannot
-restart the engine.
+A refused hello clears waiting requests and MIDI learn. A remote client
+restarts the engine with `HostRequest::Restart` (see "Host settings").
+
+### Host settings
+
+`Request::Host(HostRequest)` goes to the engine's host, not to the engine.
+The host answers it in its control loop (architecture section 8.2), also
+while the engine is down and while the engine follows the other engine of
+its protected group: the settings belong to one host. Every paired client
+may send it.
+
+- `Read` answers `Response::HostSettings` with no effects. The settings:
+  the engine name, the block size that the host asks a local device for,
+  the MIDI inputs to open, the MIDI outputs that get feedback (key 10,
+  absent: none), the Tunnel interfaces of paths A and B, the AES67
+  interface, the AES67 master priority1 (absent: only follows), the worker
+  count (absent: the machine default), the budget in percent (absent:
+  70) and the extra Core Audio devices (key 12, absent: none): for each,
+  in channel order, the UID, the name, the input and output counts that
+  it has in the channel layout and whether the host lists it now; and the
+  plug-in rack limits (key 13, only on a host that runs plug-ins): the
+  qualification rows of the platforms that it runs (platform, block size,
+  floor in µs, and whether the operator changed it) and the worker cap. The choices that the host knows: the MIDI inputs and the MIDI
+  outputs (key 11) that exist now (each absent when it cannot list them),
+  and the smallest and largest block size of the show's local device, when
+  the device reports them.
+- `Change(changes)` checks every value as the command line does, all or
+  none. A bad value answers `Response::HostRefused` with the reason, and
+  nothing is saved. Else the host saves the settings and answers
+  `HostSettings` with one `HostEffect` per change, in order: `Now` (MIDI
+  inputs, MIDI outputs (`HostChange::MidiOutputs`, index 8: exact port
+  names, as the inputs), or a setting of a clock that does not run now), `NewSession`
+  (the worker count and the budget; the block size, the extra devices, the
+  Tunnel interfaces and the AES67 settings while the running clock uses
+  them) or `NextStart`
+  (the engine name, which DNS-SD and Tunnel show from the next start of the
+  engine program). After a `NewSession` answer the engine restarts, as in
+  "Engine restarts". Interfaces are `IPv4[/PREFIX]` text, prefix 0 to 32,
+  24 by default; an empty Tunnel list turns Tunnel off. A new interface
+  does not cut the control link: the server listens on every interface.
+  `HostChange::effect` gives the effect for a clock, so a client can ask
+  the operator first.
+- `HostChange::Devices` (index 9) is the complete new list of extra
+  devices, by UID, in channel order. A stored UID keeps its stored name and
+  counts, also while its device is gone. A new UID takes the name and the
+  counts of its device now. The host refuses a UID given twice, a new UID
+  that is the show's clock device, is not listed or is not a Core Audio
+  device, any extra device on a JACK clock, and a new UID that makes more
+  than 128 channels in a direction with the clock device. The channels of
+  the extra devices follow the clock device's, so a client adds a device
+  at the end of the list. The host report (key 8, `devices`) says why
+  connected extra devices are silent in the running session.
+- `HostChange::RackFloor { platform, block, floor_us }` (index 10) sets
+  the rack time floor of one row, or adds a row for a new block size:
+  floor 1 to 100 000 µs, block 1 to 256 frames. `ResetRackFloors` (11)
+  puts the default rows back. `PluginWorkers` (12) sets the worker cap, 1
+  to 64. Each starts a new session; a host that runs no plug-ins refuses
+  them. A lower floor admits more plug-ins and can cause drop-outs.
+- `Devices` lists the audio devices again. When the backends changed,
+  every client gets new `Capabilities` before the answer, `Done`. The host
+  lists devices only when a client asks.
+- `ScanPlugins` scans the plug-in folders again; running racks keep
+  playing. The answer, `Done`, comes when the scan ended; then
+  `PluginRequest::Catalog` answers the new catalogue. A host that does not
+  run plug-ins answers `Failed(Unsupported)`.
+- `Restart` answers `Done` and starts a new session.
+- `Failed(Storage)`: the settings file could not be written; nothing
+  changed.
+
+The control port, the data directory, the redundancy role and the plug-in
+cores are not in `HostChange`: a wrong value can cut the operator off, or
+needs a qualified setup. They stay command-line options of
+`lambda-engine serve`.
+
+`Capabilities::backends` names the channels of the open local device
+(`input_names`, `output_names`, in channel order; for JACK the engine's
+own ports). Empty lists: no names, as for Tunnel and AES67.
 
 ### Plug-ins
 
@@ -384,35 +463,166 @@ the static catalogue: the engine gives them.
   `FxInstance::plugin`.
 - `Request::Plugin(PluginRequest::Params(fx))` answers
   `Response::PluginParams` with the parameter list of that instance's
-  plug-in: VST3 parameter ID, name, unit, normalized default, steps and
-  read-only flag.
+  plug-in: VST3 parameter ID, name, unit, normalized default, steps, and
+  the read-only, hidden, list and bypass flags. While the plug-in runs, the
+  list comes from the running plug-in; else from the scan, which has no
+  hidden or list flag. Ask again when `PluginLive::params` turns true.
 - Change a value with `Request::Set` and `ParamRef::Plugin(fx, id)`. Values
   are normalized, 0 to 1. The show keeps every value that a client sets;
   scenes and MIDI bindings use them like other FX parameters.
+- A subscription to the detail meters of a running plug-in instance
+  (`Subscribe::fx`) also gives its live state, `FxMeters::plugin`
+  (`PluginLive`): the editor state, and the plug-in's own display text of
+  each value (`ParamText`: ID, the value that it shows, the text without
+  the unit). The first frame after the subscription holds every text; later
+  frames hold the texts that changed. The engine reads a text after the
+  value changes, so it lags the value by up to about 100 ms. With no text,
+  show the normalized value.
+- `Capabilities::plugin_editors` says how the engine shows plug-in
+  editors: `Screen` (macOS: the plug-in's own window on the engine's
+  screen) or `Stream` (Linux: the engine sends the window's picture to the
+  clients and takes their input). Absent: no editors (a Linux engine
+  without Xvfb or the window streamer). With either mode,
+  `Request::Plugin(PluginRequest::OpenEditor(fx))` opens the plug-in's own
+  window, or brings it to the front when it is open, and
+  `PluginRequest::CloseEditor(fx)` closes it for every client. Each answers
+  `Done` when the engine sent the request to the plug-in, else
+  `Failed(Unsupported)` (no capability, the plug-in has no editor, or it
+  does not run). The result is in `PluginLive::editor`: `None` (no editor,
+  or the engine cannot show it), `Closed`, `Opening`, `Open`, or `Failed`
+  with the reason. The window closes when the plug-in's worker ends (a new
+  worker, a changed rack).
+- A value that the operator changes in the plug-in's window comes as a
+  parameter set in a `Delta`, as from any client, and
+  `PluginLive::touched` names the parameter of the newest such change (a
+  client can give it a large control: "touch and slide"). When the window
+  closes and the show holds a state for the instance, the engine stores the
+  new state (`Edit::SetPluginState` in a `Delta`).
+- **Streamed editors** (`Stream`). A client asks for the picture of one
+  instance's window with `PluginRequest::Picture { fx, full }` and keeps
+  one such request in flight. The engine answers `Response::Picture` when
+  the window changed since the client's last picture, and holds the
+  request until then (also while the window is not open, and after it
+  closes); a new picture request answers the one that waits with `Done`,
+  and `PluginRequest::StopPicture` ends them (answer `Done`; the window
+  stays open). A `Picture` lists the editor window and its pop-ups (menus,
+  drop-downs), each with its place relative to the editor window, and the
+  new pixels: rectangles of RGB rows, compressed with raw DEFLATE
+  (RFC 1951). A window that is new to the client, or has a new size, comes
+  whole (start it black); a window that is not in the list is gone; `full`
+  asks for every pixel again (after a decode error). Bounds: at most one
+  picture every 33 ms (30 a second) for each client; at most 768 KiB of
+  pixel data in one picture, so it stays below the 1 MiB message limit (a
+  large change comes in parts: the next picture follows at once); a slow
+  client gets the latest pixels of each changed tile, never a queue of
+  pictures. Measured with ZamComp (800 × 107 pixels): the whole window is
+  about 40 KB, one turned knob 5.4 to 7.4 KB.
+- **Input.** `PluginRequest::Input(fx, EditorInput)` sends a pointer move,
+  a button, wheel notches, a key (by X keysym, modifiers as keys) or typed
+  text to the window. Positions are pixels from the editor window's
+  top-left corner; a position over a pop-up reaches the pop-up. Only the
+  client that holds the editor may send input: the client that opened it
+  last (`OpenEditor`; open it again to take it over). `Picture::control`
+  says whether this client holds it. Input from another client answers
+  `Failed(NotInControl)`; a client that goes holds nothing.
 - `Request::Plugin(PluginRequest::State(fx))` saves the plug-in's current
   state blob into the show (as a committed `Edit::SetPluginState` delta when
   it changed) and answers `Response::PluginState`. `Edit::SetPluginState`
   loads a state, for example a preset. A state blob is at most 256 KiB.
 - An engine that does not run plug-ins answers an empty catalogue and
   `Failed(Unsupported)` for parameters; it keeps plug-in instances as
-  placeholders that pass audio through.
+  placeholders that pass audio through. An engine that runs no workers
+  for a platform (Windows plug-ins on macOS) keeps the plug-ins of that
+  platform as placeholders in the same way, and its catalogue has none.
 
 A show that cannot run its racks is not admitted; `Rejected` or the host
 report's `unadmitted` gives the reason: `Racks` (more than 64),
 `RackPlugins` (more than 8 in one rack), `RackBlock` (block over 256
 frames), `PluginPlatform` (the platform is not qualified at this block
-size), `RackWindow` (too little worker time in the block), `PluginWorkers`
+size), `RackWindow` (too little worker time in the block: the floor of the
+host setting, `HostChange::RackFloor`), `PluginWorkers`
 (more worker processes than the cap) or `PluginCores` (no plug-in core
-set).
+set; Linux only, macOS has no plug-in cores).
+
+### Presets
+
+The engine keeps presets outside every show (architecture section 6). A
+preset is the settings of one FX, or of a strip's processing.
+`spec/protocol.cddl` gives the shapes (`preset`, `preset-request`).
+
+- `Request::Preset(PresetRequest::List { filter, offset })` answers
+  `Response::PresetList` with one page: the offset, the total, and at most
+  512 entries (ID, name, kind, factory flag), no content. The filter is
+  `All`, `Fx`, `Kind(kind)` (the library of one processing block) or
+  `Strip`. Factory presets come first, then user presets by name. Ask again
+  from `offset + entries.len()` until `total`.
+- `PresetRequest::Get(id)` answers `Response::Preset` with the whole
+  preset. That CBOR document is the export.
+- `PresetRequest::Save(preset)` stores a user preset under its ID: new, or
+  in place of the one with that ID. The client makes the ID of a new
+  preset. Saving an exported document is the import. Answer: `Done`.
+- `PresetRequest::Rename { preset, name }` and `PresetRequest::Delete(id)`
+  change a user preset. Answer: `Done`.
+- Failures: `ReadOnly` for a factory preset or a factory ID (also a save
+  with `factory` set), `PresetNotFound`, `BadDocument` for a save that is
+  not valid (a value out of range, a blank name or one over 64 bytes, more
+  than 960 KiB), and `Storage` when the engine has no store.
+
+Applying a preset is not a request. The client gets the preset, then sends
+ordinary edits and parameter sets, as Paste does: for an FX preset,
+`Edit::CreateFx` with `PresetFx::instance` at the strip's width, or sets
+of each value on an FX of the same kind; for a strip preset, the same per
+insert position (every strip has the 8 positions that a preset can fill),
+then sets of the input values and pan on a channel, and the name and colour if
+the operator wants them. The show then holds the values, not the preset.
+
+### Scenes
+
+`Request::Scene(SceneRequest)` stores, changes and recalls scenes. The
+engine sends each result to every client as deltas.
+
+- `Recall(scene)` recalls a scene; `Go` recalls the show's next scene
+  (`Show::pointers.next`). Each makes the scene the last scene
+  (`pointers.last`) and the scene after it, by scene number, the next
+  scene, in one `Edit::SetScenePointers` after the recall's parameter
+  sets. `Go` with no next scene answers `Failed(NothingToRecall)`.
+- `Next`, `Previous` and `SetNext(scene)` (or `SetNext` with no scene)
+  move the next scene with no recall. From none, `Next` goes to the first
+  scene and `Previous` to the last; past the last scene, `Next` goes to
+  none; `Previous` stays on the first scene. A move that changes nothing
+  answers `Done` and sends no delta.
+- `Undo` takes back the last recall, from any client, MIDI or OSC: the
+  values that it changed go back over the scene's ramp time, also values
+  changed since, and the pointers go back. `pointers.undo` is true while
+  the engine can undo; else `Undo` answers `Failed(NothingToRecall)`. One
+  level only. A new recall replaces what Undo takes back. A show load, a
+  new show, an engine restart, and an edit that removes an object whose
+  value the recall set or a scene that a pointer named before it, end it.
+- A locked scene (`Scene::locked`) refuses `Update`, `Scope` and
+  `RemoveScene` with `Invalid(SceneLocked)`. Change its name, number,
+  ramp, notes (`Scene::notes`) and lock with `Edit::PutScene`.
+- A scope rule can name one FX instance: `StripSet::Fx(fx)` with the
+  Inserts group (`GroupSet::INSERTS`) puts the instance's bypass,
+  parameters and plug-in values in the scope; with no group it takes them
+  out, whatever the strip rules say. In the recall safes (`Safes`), the
+  first makes the instance safe from every recall. A scope names an
+  instance in at most one rule, with no other group; else
+  `Invalid(FxRule)`. Removing the instance removes its rules.
+- `Edit::UpdateFxInScenes { fx, scenes }` (index 69), in a transaction,
+  copies the instance's current values into the listed scenes, or into
+  every scene that is not locked when the list is empty. A named locked
+  scene refuses the edit with `Invalid(SceneLocked)`. Scopes do not
+  change.
 
 ### Engines that are not in control
 
 An engine that follows the other engine of its protected group is not in
 control (architecture section 8.8). It answers each request that changes
 the running show with `Response::Failed(Failure::NotInControl)`: a
-transaction, parameter sets, a scene request and a show load, and also
-`HandOver`. Nothing changes. Subscriptions, show lists, saves, uploads and
-downloads work, so a client can watch the engine. The host report's
+transaction, parameter sets, `ClearSolo`, a scene request, a show load, a
+new show, a save as and a library rename, and also `HandOver`. Nothing changes.
+Subscriptions, show lists, saves, uploads, downloads, library deletes,
+preset requests and host requests work, so a client can watch the engine and set up its host. The host report's
 `redundancy` field tells the state. A client edits the engine in control.
 After a takeover, a client of the old main reconnects to the backup from
 its saved engines; the backup accepts edits once it has the main's last
@@ -444,6 +654,73 @@ the value. Only clients whose current subscription has `midi` set get these
 messages. Each new subscription replaces the setting, and an engine restart
 clears it. The host sends each pattern at most once per 250 ms and drops repeats
 in that time. Bind a pattern with `Edit::SetMidiMap`.
+
+A binding (`MidiAction`) sets a number across a range (`SetParam`; on an
+FX toggle or choice it gives the nearest whole number), toggles a mute
+(`ToggleMute`) or any switch (`Toggle`), sets one value (`SetTo`: a switch
+state, a source side, a tap, a solo state or a whole number), or recalls a
+scene. A note on, or a control change at 64 or above, triggers a toggle, a
+fixed value and a recall. The model refuses an action that does not fit
+the value type of its target (`ModelError::MidiTarget`). The host report's
+`midi` field covers the MIDI inputs and outputs: a missing port of either
+kind fails it, with the port name. Feedback to MIDI outputs is in
+architecture section 8.5.
+
+### Side-chain keys and key listen
+
+`Edit::SetKey { fx, key }` (index 56) sets the side-chain key of a
+compressor, gate, expander, dual-threshold expander or character
+compressor (`FxKind::takes_key`): a strip and one of its taps
+(`KeySource`), or none. The model refuses a kind that takes no key
+(`ModelError::KeyKind`, 49) and a key that makes a loop through sends and
+keys, also from the instance's own strip after its inserts
+(`ModelError::KeyCycle`, 50). The edit needs a new plan, as other
+structural edits do. `Capabilities::key_lags` (key 13) lists each key that
+the engine uses late, with its lag in frames; it is absent while every key
+is aligned.
+
+Key listen is part of the subscription: `Subscribe::listen` (key 8) names
+the instance whose key, after its key filter, the client hears on the cue
+bus in place of the solos. Set it while the effect view of that instance is
+open and subscribe again without it when the view closes. The engine takes
+the listen of the first client in client order that asks; a new
+subscription without it, or the client's disconnect, ends it, so a client
+that goes away cannot leave key listen on. It changes no other output. An
+engine without a cue output, or an instance that the engine does not run,
+plays nothing for it.
+
+### Disabled FX
+
+`Edit::SetFxDisabled { fx, disabled }` (index 68), in a transaction,
+disables or enables an FX instance (`FxInstance::disabled`, key 7). A
+disabled instance keeps its position and settings and stays in scenes,
+but the engine does not run it: no cost, no latency, no rack slot. The
+edit needs a new plan, so enabling can be `Rejected` (a DSP budget reason
+names the instance). Scenes do not hold the state. Show an insert as
+disabled from this flag, before placeholder and bypass.
+
+### Signal generator and talkback
+
+The show holds one generator (`Show` key 21) and one talkback (key 22),
+each with destination buses (`spec/dsp/generator.md`). Their values are
+parameters that scenes never store: `ParamRef::Generator` (12: on, kind,
+frequency, level) and `ParamRef::Talkback` (13: on, level). The structure
+is edits: `SetSignalBus` (61, a destination on or off, a new plan),
+`SetTalkbackInput` (62, a backend input or none, a new plan) and
+`SetTalkbackDim` (63, no plan). The model refuses a destination that is
+not a bus (`ModelError::SignalBus`, 53) and a repeated one
+(`DuplicateSignalBus`, 54).
+
+- The engine clears both on switches in a show that it starts with or
+  loads, so a stored show never starts a tone.
+- The client whose `Set` turns talkback on holds it. When that client
+  disconnects, the engine turns talkback off in the next control tick, in
+  one commit that every client sees. A client that stays connected may
+  leave it latched. Talkback from the host (MIDI, OSC) has no holder.
+- While talkback is on and its dim option is set (the default), the cue
+  bus plays at its dim level; the `CueBus` Dim switch does not change.
+- An engine that follows in a protected group refuses these sets as it
+  refuses every parameter set.
 
 ### Not in version 1
 

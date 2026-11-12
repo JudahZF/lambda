@@ -14,6 +14,11 @@
 //! [`Offline::with_racks`] runs plug-in racks with a [`RackConfig`]; the
 //! in-process [`FakeRacks`](crate::rack::fake::FakeRacks) host makes those
 //! runs deterministic.
+//!
+//! [`Offline::client`] handles a request from a client that the caller
+//! names, and [`Offline::take_messages`] gives the messages that the engine
+//! sends to clients, such as meter frames. So tests read every meter
+//! without a network.
 
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
@@ -21,7 +26,7 @@ use std::time::{Duration, Instant};
 use lambda_model::Show;
 use lambda_protocol::{EngineId, Request, Response};
 
-use crate::control::{Origin, Outgoing};
+use crate::control::{ClientId, Origin, Outgoing};
 use crate::cost::{BudgetPercent, CostModel, Policy, WorkerChoice};
 use crate::plan::{BlockFrames, IoChannels, PlanConfig, Planar};
 use crate::rack::RackConfig;
@@ -47,7 +52,7 @@ pub struct Offline {
     /// The simulated time of the next block.
     now: Instant,
     period: Duration,
-    /// Messages for clients. The runner has none, so it drops them.
+    /// Messages for the clients of [`Offline::client`].
     out: Vec<Outgoing>,
 }
 
@@ -122,12 +127,25 @@ impl Offline {
     /// Handles a request as [`Origin::Local`] at the simulated time. A set
     /// reaches the audio at the next block.
     pub fn request(&mut self, request: Request) -> Response {
-        let response = self
-            .engine
+        self.engine
             .control
-            .handle(Origin::Local, request, self.now, &mut self.out);
-        self.out.clear();
-        response
+            .handle(Origin::Local, request, self.now, &mut self.out)
+    }
+
+    /// Handles a request from `client` at the simulated time, for example
+    /// a subscription. The client exists from its first request.
+    pub fn client(&mut self, client: ClientId, request: Request) -> Response {
+        self.engine
+            .control
+            .handle(Origin::Client(client), request, self.now, &mut self.out)
+    }
+
+    /// Takes the messages that the engine sent to clients since the last
+    /// call, in order. A client with meter subscriptions gets a meter frame
+    /// about every 33 ms of simulated time; take them while a long render
+    /// runs.
+    pub fn take_messages(&mut self) -> Vec<Outgoing> {
+        std::mem::take(&mut self.out)
     }
 
     /// Runs one block. `input` and `output` are planar slices of one block,
@@ -137,7 +155,6 @@ impl Offline {
         self.engine.io.process_planar(input, output);
         self.engine.lead.step();
         self.engine.control.tick(self.now, &mut self.out);
-        self.out.clear();
         self.now += self.period;
     }
 
@@ -174,7 +191,7 @@ mod tests {
     use lambda_dsp::{SampleRate, Width};
     use lambda_model::{
         Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, InputPatch,
-        InsertCount, IoChannel, OutputPatch, OutputSource, ShowId, SourceSide, Tap,
+        IoChannel, OutputPatch, OutputSource, ShowId, SourceSide, Tap,
     };
 
     use super::*;
@@ -194,12 +211,8 @@ mod tests {
         );
         // Three channel tasks exercise the layer scheduler with every pool size.
         for index in 0..17 {
-            let mut channel = Channel::new(
-                ChannelId::generate(),
-                format!("Input {index}"),
-                Width::Mono,
-                InsertCount::Four,
-            );
+            let mut channel =
+                Channel::new(ChannelId::generate(), format!("Input {index}"), Width::Mono);
             channel.sends.push(BusSend::new(main.id, Tap::PreFader));
             show.patch.inputs.push(InputPatch {
                 channel: channel.id,

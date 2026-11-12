@@ -1,5 +1,6 @@
 //! Versioned Lambda show model: channels, buses, inserts, FX instances,
-//! patch, cue bus, scenes, AES67 streams, layers.
+//! patch, cue bus, DCA and mute groups, scenes, AES67 streams, layers,
+//! soft keys, the signal generator and talkback.
 //!
 //! - [`Show`] is the show document. [`load_show`] reads one of any
 //!   supported format version; [`cbor::encode`] writes one.
@@ -10,6 +11,10 @@
 //! - [`Show::validate`] checks every model rule and returns a typed
 //!   [`ModelError`] that names the objects at fault.
 //! - [`Show::capture`] and [`Show::plan_recall`] store and recall scenes.
+//! - [`Preset`] holds the settings of one FX or of a strip's processing,
+//!   outside any show; [`factory_presets`] are the read-only ones.
+//! - [`Starter::edits`] fills a new show: the Standard channel template,
+//!   and for most starters a main bus, channels and monitor buses.
 //!
 //! FX kinds and their parameter descriptors come from the `lambda-dsp`
 //! catalogue. A [`FxKind::Plugin`] instance carries its own plug-in data
@@ -22,13 +27,19 @@ mod control;
 mod edit;
 mod error;
 mod fx;
+mod groups;
+#[macro_use]
 mod id;
 mod layer;
 mod migrate;
 mod param;
 mod patch;
+mod preset;
 mod scene;
 mod show;
+mod signals;
+mod softkey;
+mod starter;
 mod strip;
 mod template;
 mod validate;
@@ -39,31 +50,44 @@ pub use aes67::{
 };
 pub use control::{
     DEFAULT_OSC_PORT, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern,
-    OscSettings, U7,
+    OscSettings, SceneStep, U7,
 };
 pub use edit::{Change, Edit, InsertSlot};
 pub use error::ModelError;
 pub use fx::{
-    FxInstance, MAX_CLASS_ID_BYTES, MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES, ParamValues,
-    PluginFx, PluginParamId, PluginPlatform, PluginRef, PluginValues,
+    FxInstance, KeySource, MAX_CLASS_ID_BYTES, MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES,
+    ParamValues, PluginFx, PluginParamId, PluginPlatform, PluginRef, PluginValues,
 };
+pub use groups::{Dca, MAX_DCAS, MAX_MUTE_GROUPS, MuteGroup, SoloMode, combined_fader_db};
 pub use id::{
-    BusId, ChannelId, FxId, LayerId, ObjectRef, SceneId, ShowId, StreamId, StripRef, TemplateId,
+    BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, SceneId, ShowId,
+    SoftKeyId, StreamId, StripRef, TemplateId,
 };
-pub use layer::{Layer, LayerSize, Layers, MAX_LAYER_COLUMNS, MAX_LAYERS};
+pub use layer::{Layer, LayerItem, LayerSize, Layers, MAX_LAYER_COLUMNS, MAX_LAYERS};
 pub use migrate::{LoadError, load_show};
 pub use param::{
-    BusParam, ChannelParam, MAX_RAMP_MS, ParamGroup, ParamRef, ParamSet, ParamValue, Ramp,
-    SendParam, ValueSpec, range,
+    BusParam, ChannelParam, CueParam, MAX_RAMP_MS, ParamGroup, ParamRef, ParamSet, ParamValue,
+    Ramp, SendParam, ValueSpec, range,
 };
 pub use patch::{DirectTap, InputPatch, IoChannel, OutputPatch, OutputSource, Patch};
-pub use scene::{GroupSet, RecallPlan, RecallScope, Scene, ScopeRule, Setting, StripSet};
+pub use preset::{
+    MAX_PRESET_BYTES, MAX_PRESET_NAME_BYTES, Preset, PresetBody, PresetError, PresetFx, PresetId,
+    PresetInput, PresetKind, PresetLabel, StripPreset, factory_preset, factory_presets,
+};
+pub use scene::{
+    GroupSet, RecallPlan, RecallScope, Scene, ScenePointers, ScopeRule, Setting, StripSet,
+};
 pub use show::{ClockSource, CueBus, CueSource, FORMAT_VERSION, Format, Show};
+pub use signals::{Generator, GeneratorParam, Signal, Talkback, TalkbackParam};
+pub use softkey::{MAX_SOFT_KEYS, SoftKey, SoftKeyAction};
+pub use starter::{STANDARD_TEMPLATE, Starter, standard_template};
 pub use strip::{
-    BUS_INSERTS, Bus, BusPreset, BusProfile, BusSend, Channel, Colour, InsertCount, Solo,
+    Bus, BusPreset, BusProfile, BusSend, Channel, Colour, PreFaderPoint, STRIP_INSERTS, Solo,
     SourceSide, Strip, Tap, channel_count,
 };
 pub use template::{ChannelTemplate, MAX_TEMPLATE_INSERTS, TemplateFx};
 
 /// The `lambda-dsp` types that the model uses in its public API.
+pub use lambda_dsp::base::StereoMode;
+pub use lambda_dsp::generator::GeneratorKind;
 pub use lambda_dsp::{FxKind, ParamDesc, ParamId, ParamKind, SampleRate, Taper, Unit, Width};

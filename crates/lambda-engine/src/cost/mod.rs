@@ -23,15 +23,12 @@ mod model;
 use std::num::NonZeroU16;
 
 use lambda_dsp::{FxKind, Width};
-use lambda_model::{BusProfile, InsertCount};
+use lambda_model::BusProfile;
 
 pub(crate) use admit::admit_layout;
 pub use admit::{Admission, admit};
 pub use calibrate::calibrate;
 pub use model::{CalibrationError, CostModel};
-
-/// The channel insert counts that the PC engine runs.
-pub const INSERT_COUNTS: &[InsertCount] = InsertCount::ALL;
 
 /// The bus input profiles that the PC engine runs.
 pub const BUS_PROFILES: &[BusProfile] = BusProfile::ALL;
@@ -41,17 +38,30 @@ pub const BUS_PROFILES: &[BusProfile] = BusProfile::ALL;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
     /// The base operations of one channel or bus strip: trim, polarity,
-    /// alignment delay, mute, fader, pan or balance, and the three meter
-    /// taps (a bus skips the input stages).
+    /// alignment delay, mute (and the record of its gain for the sends),
+    /// fader, pan or balance, and the three meter taps (a bus skips the
+    /// input stages).
     Strip(Width),
+    /// The trim, polarity and delay (a 680 ms ring) of one bus.
+    BusInput(Width),
+    /// The stereo mode and width of one stereo channel.
+    StereoImage,
     /// One FX instance, not bypassed.
     Fx(FxKind, Width),
-    /// One source summed into a bus or the cue bus: send gain and pan (or
-    /// `sum_into`), its mute ramp and compensation delay. Also bounds output
-    /// compensation. The width is the source's.
+    /// One source summed into a bus or the cue bus: the strip's mute gain
+    /// on a pre-fader tap, send gain and pan (or `sum_into`), its on/off
+    /// ramp and compensation delay. Also bounds output compensation. The
+    /// width is the source's.
     Source(Width),
     /// One I/O channel copied in (patch input) or out (output patch).
     IoChannel,
+    /// The signal generator: one block of its costliest kind, with its
+    /// level and on ramps. The sum into each destination bus is one mono
+    /// [`Op::Source`].
+    Generator,
+    /// Talkback: one block of its input through its level and on ramps.
+    /// The sum into each destination bus is one mono [`Op::Source`].
+    Talkback,
 }
 
 /// `count` times one op.

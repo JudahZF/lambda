@@ -23,8 +23,11 @@ through the control protocol. The repository was spelled `lamda` until
 - [AES67 plan](plans/2026-11-05-lambda-aes67-plan.html): AES67 as a third
   audio path and clock source of the PC engine, with PTP follow and master
   modes and SAP discovery. Status: the show model and the protocol (phase
-  A3) and the host's AES67 I/O on Linux (phase A4) are done; the UI (A5)
-  and the checks with real devices (A6) are not.
+  A3), the host's AES67 I/O on Linux (phase A4) and the UI (A5: receives,
+  sends and the receive delay on the Patch screen, the AES67 clock and PTP
+  state on Setup) are done. The AES67 interface and the PTP master settings
+  are on Setup → Network audio and on the command line. The checks with
+  real devices (A6) are not done.
 - [Quanta product split](../plans/2026-10-02-quanta-product-split.html)
  : Lambda owns all mixing
   and effects, including later effects racks and bus placement across
@@ -40,7 +43,7 @@ through the control protocol. The repository was spelled `lamda` until
 - [UI design](docs/ui-design.md): the style and layout of the operator UI.
 - [Remote control](docs/remote-control.md): the TLS WebSocket server,
   pairing, certificate pins and DNS-SD.
-- [OSC](docs/osc.md): OSC addresses and limits.
+- [OSC](docs/osc.md): OSC addresses, feedback and limits.
 - [Protocol schema](spec/protocol.cddl), [DSP specs](spec/dsp/README.md) and
   [DSP reference vectors](spec/vectors/README.md).
 
@@ -67,20 +70,23 @@ Dependencies outside this repository:
   `tunnel-types`, `tunnel-ptp`, `tunnel-os`), each pinned to a git revision
   on an SSH remote. Cargo fetches them with the system `git` and your SSH
   agent (`.cargo/config.toml`).
-- Superposition (Linux): `sp-rack-lane`, `sp-shared-memory`,
-  `sp-shared-memory-os`, `sp-supervisor`, `sp-protocol` and `sp-wine`, for
-  plug-in racks, pinned to `39f6b9e` on its `main`. The package
-  ships its `sp-plugin-worker`, `sp-plugin-scanner` and Wine bridge
-  (`nix/plugin-helpers.nix`).
+- Superposition (Linux and macOS): `sp-rack-lane`, `sp-shared-memory`,
+  `sp-shared-memory-os`, `sp-supervisor` and `sp-protocol`, and on Linux
+  `sp-wine`, for plug-in racks, pinned to `39f6b9e` on its `main`. The
+  package ships its `sp-plugin-worker`, `sp-plugin-scanner` and, on Linux,
+  the Wine bridge (`nix/plugin-helpers.nix`).
 - Tunnel is pinned to `473102d` and Superposition to `39f6b9e`, both on
   their `main`. The flake's Superposition input must be at the same
   revision as the `sp-*` crates in `Cargo.toml`, because the package
   builds Superposition's plug-in helpers from it.
 
-The plug-in JACK tests run in the `plugins` shell:
+The plug-in tests run in the `plugins` shell: the JACK tests on Linux, and
+on macOS the paced tests, which need no audio device:
 
 ```sh
 nix develop .#plugins -c cargo test -p lambda-host --test plugins_jack -- --include-ignored
+nix develop .#plugins -c cargo test -p lambda-host --test plugins_editor -- --include-ignored
+nix develop .#plugins -c cargo test -p lambda-host --test plugins_paced -- --include-ignored
 ```
 
 Some tests are `#[ignore]` because they need more than the build:
@@ -89,10 +95,13 @@ Some tests are `#[ignore]` because they need more than the build:
 | --- | --- |
 | `lambda-host` `host_jack`, `e2e_remote_jack` | `jackd` from the dev shell. Each test starts a private server with the dummy driver. |
 | `lambda-host` `plugins_jack` (JACK tests) | The `plugins` dev shell: `jackd`, the plug-in helpers, the test plug-ins (built from source), the pinned Wine and Xvfb. The Wine prefix is kept in `LAMBDA_TEST_WINE_PREFIX` (default `$TMPDIR/lambda-test-wine`); the first run makes it, which takes a minute. |
+| `lambda-host` `plugins_editor` (Linux) | The `plugins` dev shell: the native plug-in helpers with the window streamer, the native test plug-ins, Xvfb, and `jackd` for the streamed-editor test. No Wine. The window opens on the private display, never on the desktop. |
+| `lambda-host` `plugins_paced` (macOS) | The `plugins` dev shell on macOS: the native plug-in helpers and the native test plug-ins (built from source). No audio device. The scan visits only `LAMBDA_TEST_VST3`. |
 | `lambda-host` `midi_osc_control` (ALSA test) | Access to `/dev/snd/seq`. Without it, the test prints a skip message. |
 | `lambda-host` `server_control` (DNS-SD test) | A network interface with multicast. |
 | `lambda-host` `aes67_gstreamer` | Unprivileged user namespaces (`unshare`) and the `aes67` dev shell: GStreamer with its Python bindings, and `ptp4l`. |
 | `lambda-host` `aes67_gstreamer` `every_sample_arrives_within_the_declared_latency` | As above, and real-time priority (`RLIMIT_RTPRIO`). It fails on this rig: see Status. |
+| `lambda-vectors` `committed_vectors_match_the_kernels` | x86_64 Linux. The committed bytes are exact only there; the test is ignored on other platforms. |
 
 Run them with:
 
@@ -146,6 +155,47 @@ pw-metadata -n settings 0 clock.force-quantum 128
 pw-metadata -n settings 0 clock.force-quantum 0
 ```
 
+### Audio on macOS
+
+On macOS, Lambda's audio device is a Core Audio device. A show names its
+device by the device UID, which `lambda-engine devices` prints in brackets
+(for example `MacBook Pro Speakers [BuiltInSpeakerDevice]`). Lambda asks
+the device for the show's rate and for the block size of the settings (64
+frames by default; Setup or `HostChange::Block` changes it, 1 to 1024
+frames). Other apps that use the same device can be affected while Lambda
+runs (not measured).
+
+A show can also use more Core Audio devices at the same time, for example
+an interface, the built-in microphone and a loopback device. The show's
+device is the clock. Turn the others on in Setup, "Audio and I/O", "More
+devices" (a host setting, `HostChange::Devices`). Core Audio joins them to
+the clock device and keeps them in time with it. Their channels come after
+the clock device's channels, in the order in which you turned them on, and
+the Patch screen names each channel `"<device name> <n>"`. Each device keeps
+the channel counts that it had when you turned it on, so a patch stays on
+the same channel: a device that is not connected is silent. To take new
+counts, turn the device off and on again. At most 128 channels in each
+direction.
+
+A new data directory starts with a Front of house show on the
+default output device; to start with another show, write it to
+`<data directory>/shows/running.show` first. The `starter_show` example
+writes a starter show:
+
+```sh
+mkdir -p /tmp/lambda-data/shows
+nix develop -c cargo run -p lambda-model --example starter_show -- \
+    main-only 0 2 BuiltInSpeakerDevice /tmp/lambda-data/shows/running.show
+nix develop -c cargo run --release -p lambda-engine-bin -- serve --data-dir /tmp/lambda-data
+```
+
+Use a release build for audio. The first start at a new rate, block size
+or pool size measures a cost table before audio starts: 10 to 25 s in a
+release build on an Apple Silicon laptop, minutes in a debug build. The
+`session_report` example of `lambda-host` runs the running show of a data
+directory for a time and prints the device format, the thread priorities,
+the misses and the underruns; it has no network listener.
+
 ### AES67 (Linux)
 
 A show whose clock is AES67 runs on the AES67 network: its PTP domain is
@@ -169,8 +219,8 @@ PTP binds UDP ports 319 and 320. Give the binary `CAP_NET_BIND_SERVICE`
 (`setcap cap_net_bind_service=ep`), or run it where these ports are free to
 bind. PTP uses software timestamps.
 
-Streams are part of the show (`Aes67Receive`, `Aes67Send`; the UI for them
-is plan phase A5):
+Streams are part of the show (`Aes67Receive`, `Aes67Send`). The Patch
+screen adds, edits and removes them, and sets the receive delay:
 
 - A receive names an SDP session that SAP announces, and its first AES67
   input. The host subscribes it when SAP finds it. It must be L16 or L24 at
@@ -225,20 +275,35 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
 ```
 
 - `serve` runs until Ctrl-C or SIGTERM. Options: `--data-dir D`, `--port P`
-  (default 5190), `--name N`, `--midi-input NAME` (repeat for each input)
+  (default 5190), `--name N`, `--midi-input NAME` (repeat for each input),
+  `--midi-output NAME` (repeat for each output that gets feedback: the
+  bound values, for motor faders and lamps)
   and `--tunnel-interface IPv4[/PREFIX]` (once for Tunnel path A, again for
   path B), the AES67 options (see above), `--workers N`,
   `--budget PERCENT` (1 to 100, default 70) and the redundancy role
   (`--role main|backup --group N --peer HOST[:PORT]`, with the other
   engine's address),
-  and on Linux the plug-in options: `--plugin-cores LIST` (for example
-  `10-11`; racks are refused until it is set), `--plugin-workers N` (16 by
-  default) and `--qualify PLATFORM:BLOCK:FLOOR_US` (repeat; replaces the
-  default qualification table, which holds P1 smoke values). `serve`
-  prints the qualification table and the plug-in notes.
+  and the plug-in options: `--plugin-cores LIST` (Linux only, for example
+  `10-11`; racks are refused until it is set; macOS has no core pinning
+  and refuses the option), `--plugin-workers N` (16 by default) and
+  `--qualify PLATFORM:BLOCK:FLOOR_US` (repeat; replaces the default
+  qualification table: on Linux the P1 smoke values, on macOS the values
+  measured on 10 November 2026). `serve` prints the qualification table
+  and the plug-in notes. The Setup screen, "Plug-ins", changes the rack
+  time of each row and the worker cap too, and "Reset to measured values"
+  puts the default rows back; both write the same plug-in settings file.
   The host saves these options in
   the data directory settings. The desktop accepts the same MIDI, Tunnel,
   AES67, worker and budget options (but not `--name`).
+- A paired client changes most of these settings without SSH, on the
+  Setup screen or with `HostRequest::Change`
+  ([remote-control.md](docs/remote-control.md#host-settings)): the engine
+  name, the MIDI inputs and outputs, the Tunnel and AES67 interfaces, AES67 master
+  mode, the worker count, the budget and the block size of a local device
+  (a JACK server keeps its own). Only `--data-dir`, `--port`, the
+  redundancy role and the plug-in options need the command line. A change
+  that the running clock uses starts a new session; the name shows on the
+  network from the next start.
 - `serve --web DIR` serves the web client from `DIR` on the control port
   (not saved). Build `DIR` with `nix build .#lambda-web`; see "Web client".
 - Under systemd, `serve` reports readiness and sends watchdog keep-alives
@@ -259,21 +324,58 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   The engine also measures one by itself at the first start with a new
   rate, block size or pool size.
 - `devices` lists audio devices. On Linux, a device is a JACK server.
-  `midi` lists MIDI input names for `--midi-input`.
+  `midi` lists the MIDI input names for `--midi-input` and the MIDI output
+  names for `--midi-output`.
 - `render` runs a show file through the offline engine and writes a 32-bit
   float WAV at the show's rate.
 
-**Plug-ins** (Linux) are installed on the machine, from the console or over
-SSH; there is no remote installer in v1. Put native VST3 bundles in
-`~/.vst3` of the engine's user (on the appliance, `/var/lib/lambda/.vst3`),
-or in a folder of `VST3_PATH`. Run Windows installers in the engine's Wine
-prefix, `<data directory>/plugins/wine`:
+**Plug-ins** (Linux and macOS) are installed on the machine, from the
+console or over SSH; there is no remote installer in v1. On Linux, put
+native VST3 bundles in `~/.vst3` of the engine's user (on the appliance,
+`/var/lib/lambda/.vst3`), or in a folder of `VST3_PATH`. Run Windows
+installers in the engine's Wine prefix, `<data directory>/plugins/wine`:
 `WINEPREFIX=/var/lib/lambda/plugins/wine $SUPERPOSITION_WINE setup.exe` as
-the engine's user. Then restart the engine, which scans at start. Licence
-managers such as iLok may not run under Wine.
+the engine's user. Then press Setup → Plug-ins → Scan again (or restart
+the engine, which scans at start). Running racks keep playing during the
+scan. Licence managers such as iLok may not run under Wine.
 
-On first start, the engine makes an empty show on the default output
-device. Use the desktop UI, or a remote UI, to build the show. To use the
+On Linux a plug-in's own window (its editor) shows inside the Lambda UI,
+in the plug-in page, also on a remote UI and in the browser. For that the
+engine needs Xvfb (`SUPERPOSITION_XVFB`, or `Xvfb` on `PATH`) and
+Superposition's `sp-window-streamer` beside the worker in the helper
+directory (the Nix package and `nix build .#plugin-helpers` have both).
+Without them the engine runs plug-ins as before, shows no editors, and the
+host notes say why.
+
+On macOS the engine scans `/Library/Audio/Plug-Ins/VST3` and
+`~/Library/Audio/Plug-Ins/VST3` (`VST3_PATH` has no effect), and runs
+native VST3 plug-ins only: a Windows plug-in in a show is a placeholder
+that keeps its settings and passes audio. A scan starts each bundle in a
+scanner process, so a plug-in can show a licence window or contact its
+licence service at that time. The engine needs Superposition's helpers:
+build them and point `LAMBDA_PLUGIN_HELPERS` at them, or put them beside
+the binary. There is no app bundle yet.
+
+```sh
+nix build .#plugin-helpers -o result-helpers
+LAMBDA_PLUGIN_HELPERS=$PWD/result-helpers/libexec/lambda \
+    nix develop -c cargo run --release -p lambda-engine-bin -- serve
+```
+
+On macOS the system places the plug-in workers (there are no plug-in
+cores), and the default DSP pool leaves one more performance core free
+for them. To measure racks on a loopback device such as BlackHole, see
+the `best_path` example; it refuses the default input and output device.
+
+On first start, the engine makes a Front of house show on the default
+output device: a stereo main on outputs 1 and 2, one mono channel per
+input (at most 16), each on its input with a send to main and the Standard
+template (HP/LP, gate, 4-band EQ and compressor; only the EQ is in, flat),
+four monitor auxes, and a reverb and a delay return. The channel faders
+start at off: raise the fader of channel 1 and input 1 plays on outputs 1
+and 2. Use the desktop UI, or a remote UI,
+to build the show. Setup → New show makes a new show from one of four
+starters (Empty, Main only, Front of house, Monitors). To use the
 Tunnel clock, set the Tunnel interfaces, select Tunnel as the show's clock
 source, and adopt the engine into a Tunnel system.
 
@@ -343,7 +445,7 @@ Both apps use the platform data directory for Quanta Systems / Lambda
 (`~/.local/share/lambda` on Linux,
 `~/Library/Application Support/uk.co.Quanta-Systems.Lambda` on macOS).
 `LAMBDA_DATA_DIR` or `--data-dir` overrides it. It holds the settings, the
-running show and the show library, calibration tables, the TLS identity,
+running show, the show library and the user presets, calibration tables, the TLS identity,
 paired client tokens, the desktop's remote engine credentials and the Tunnel
 state. Back it up with care: it contains credentials. Two engines on one
 machine need separate data directories and separate ports.
@@ -369,15 +471,33 @@ Verified by tests on Linux (x86_64):
 - An FX kind that the engine does not run stays in the show as a
   placeholder: it keeps its settings and passes audio through unchanged.
   The UI shows it as "Not running". The PC engine runs every catalogue
-  FX kind: 25 native kinds that cover the Avantis library, DEEP models
-  included (`spec/dsp/README.md` lists them); on Linux with the plug-in helpers, plug-ins run in racks;
-  elsewhere they are placeholders.
+  FX kind: 26 native kinds, 25 that cover the Avantis library, DEEP
+  models included, and a look-ahead peak limiter (`spec/dsp/README.md`
+  lists them); on Linux and macOS with the plug-in helpers, plug-ins run
+  in racks; elsewhere they are placeholders. On macOS a Windows plug-in is
+  a placeholder.
 - Plug-in racks in the engine, with an in-process fake worker: a rack
   plays at its declared latency (one block plus its reserve), a crash, a
   hang and a latency change beyond the reserve fall back and recover as
   Superposition does, other outputs stay bit-identical, and admission
   refuses rack shows with the reason. The real-time side does not
   allocate.
+- Plug-in inserts show the plug-in's name. The generic page hides hidden
+  parameters, shows the plug-in's own display text with the unit, a toggle
+  for an on/off parameter, a snapping slider for a stepped one, and the
+  rack's reported and declared latency. On macOS, "Open editor" opens the
+  plug-in's own window on the engine's screen; a value changed there is a
+  show value (scenes and other clients see it), and the close stores the
+  plug-in's state when the show holds one. On Linux the editor shows
+  inside the UI: the host streams it from the private Xvfb display
+  (Superposition's window streamer), the client that opens it works it
+  with the pointer, the wheel and the keys, and "Editor | Parameters"
+  switches the page. Under the editor, one large fader follows the
+  parameter touched last ("touch and slide"). Tested on Linux with ZamComp
+  in the real host (`plugins_editor`): the whole window comes first, a
+  drag on a knob comes back as a window edit in the show and as the
+  touched parameter, then only the changed rectangles come (about 40 KB
+  for the whole 800 × 107 window, 5.4 to 7.4 KB for one knob).
 - VST3 racks in the real host on Linux, through Superposition's workers
   (`plugins_jack`, private dummy JACK at 48 kHz, 128 frames): a native rack
   (ZamComp), a Windows rack under Wine (Lambda Test FX, built with
@@ -396,7 +516,8 @@ Verified by tests on Linux (x86_64):
   the GPU, network and USB interrupts, and JACK threads on the plug-in core
   (fixed: the host keeps every thread off the plug-in cores). The gate is
   still to pass.
-- MIDI from an ALSA virtual port, including reconnect, and OSC over UDP.
+- MIDI from an ALSA virtual port, including reconnect, and feedback to a
+  second virtual port; OSC over UDP, with feedback to subscribers.
 - All 128 Tunnel inputs and outputs in a simulated system at 96 kHz, at
   the declared latency, with receive counters in telemetry.
 - Redundancy with Tunnel protected flows in a simulated system
@@ -435,7 +556,24 @@ Verified by tests on Linux (x86_64):
   rate and domain checks, and stable groups that avoid groups in use. The
   block thread follows the media clock (fake clock), and its block path
   does not allocate or free.
-- The UI draws every screen and overlay without a window.
+- A new Front of house show is silent (its channel faders start at off).
+  With the fader of channel 1 at 0 dB it plays input 1 on outputs 1 and 2
+  at the declared latency, 3 dB down from the centre pan (`engine_starter`,
+  offline). Every starter validates for 0 to 64 inputs and outputs.
+- The show library requests (list, save, save as, load, new, rename,
+  delete) on the engine's store, and the refusals of the engine that
+  follows.
+- The UI draws every screen and overlay without a window. On an empty show
+  the mixer says "No main bus" and opens the add-bus form on Main. A new
+  main bus gets the sends and the output patch, and new channels the next
+  free inputs, each in one transaction.
+- The insert row (headless, `tests/inserts.rs`): an IN button bypasses an
+  FX in one click; a tile shows Disabled, Not running, Bypassed, Ready and
+  a safe mark; the insert menu disables, copies, pastes an FX or its
+  settings across strips, sets the recall safe and updates an FX in
+  scenes; a drag moves, swaps or (with Alt) copies an FX, also between
+  mixer columns; a strip step keeps the insert position. Not yet checked
+  on a real screen or with touch.
 
 Checked by hand on Linux on 11 October 2026, with a private PipeWire 1.6.9
 daemon and virtual devices (no audio hardware):
@@ -461,11 +599,113 @@ restarts the engine. The data directory is on its own disk, and systemd runs
 QEMU's hardware watchdog with a 30 s timeout. A remote client that pairs with
 a code from the local socket is tested on loopback (`server_control`).
 
-macOS: from Linux, `cargo check --target aarch64-apple-darwin` passes for
-`lambda-dsp`, `lambda-model`, `lambda-protocol`, `lambda-engine`, `lambda-ui`
-and `quanta-audio-io` (Rust only; the AUHAL C shim is skipped).
-`lambda-host` and the apps do not type-check this way, because `ring` (used
-by rustls) needs an Apple C toolchain. Nothing has run on a Mac yet.
+Checked on macOS on 10 November 2026, on a MacBook Pro (Apple Silicon,
+10 performance cores, macOS 27.2), in the Nix dev shell:
+
+- The workspace builds, clippy has no warnings, and `cargo test
+  --workspace` passes: 796 tests, 4 ignored (the DNS-SD test; the byte
+  comparison of the reference vectors, which is exact only on x86_64
+  Linux, where on the Mac 15 of the 28 CBOR files differ in the last bits;
+  and the 2 plug-in tests, which need the `plugins` shell). The
+  golden render is bit-identical with 1, 2 and 8 workers and has its own
+  macOS hash. `lambda-web` checks for `wasm32-unknown-unknown`.
+- `devices` lists the Core Audio devices with their UID, channel counts,
+  rates and block range (15 to 4096 frames for most devices). `midi` lists
+  the CoreMIDI ports (IAC Driver buses, Network Session 1).
+- `render`: Front of house with the fader of channel 1 at 0 dB plays a
+  −12.04 dBFS sine on input 1 at −15.05 dBFS on outputs 1 and 2, 64 frames
+  late. With the fader off the output is silent.
+- A live session on the built-in speakers, with a silent show (Main only:
+  no channel, no input), release build: the clock opened at 48 kHz with
+  64-frame blocks; Core Audio reported an output latency of 798 frames. The
+  DSP lead and its 8 helpers ran at real-time priority (the report gives no
+  level on macOS). In 30 s: 0 deadline misses, 0 underruns, 0 xruns. The
+  block size setting (`HostChange::Block` 128) started a new session at
+  128 frames; 30 s more with 0 misses, 0 underruns and 0 xruns. The first
+  start at each block size measured a cost table: about 10 s at 64 frames
+  and 25 s at 128 frames (about 4 minutes at 64 frames in a debug build).
+- `serve` ran 30 s with the same show in a new data directory, `pair`
+  printed a code over the local socket, and SIGTERM stopped `serve` with
+  exit code 0 in 0.13 s.
+
+Checked on macOS on 10 November 2026, plug-in racks (same MacBook Pro;
+Superposition `39f6b9e`; its helpers and the test plug-ins built by the
+flake for aarch64-darwin; the linker's ad-hoc signature was enough):
+
+- `plugins_paced` (no audio device: the offline engine with the real
+  supervisor and workers, paced in real time at 128 frames and 48 kHz):
+  the scan visits only the test folder (2 bundles, 2 classes). A native
+  rack plays Lambda Test FX at the declared latency (256 frames, exact).
+  A value reaches the worker. A state saved from the worker restores the
+  plug-in. A crash and a hang each fall back to the dry signal at once,
+  are counted, and a new worker plays wet audio again. The output without
+  a rack stays exact. 2 tests; they passed in each of 9 runs.
+- `best_path --rack "native:Lambda Test FX"` on BlackHole 64ch at
+  48 kHz, release build, 60 s per block size, impulses at −40 dBFS on
+  channels 61 to 63:
+
+  | Block | Declared | Measured (60 impulses) | Rack misses, faults | Deadline misses | Underruns | Xruns |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 32 | 96 frames | 96 frames | 0, 0 | 0 | 0 | 1 |
+  | 64 | 160 frames | 160 frames | 0, 0 | 0 | 0 | 1 |
+  | 128 | 288 frames | 288 frames | 0, 0 | 0 | 0 | 0 |
+
+  The rack window of these runs was almost a whole block (662, 1324 and
+  2648 µs). Each run measured its own cost table first.
+- Rack windows shorter than a block, with `best_path --rack-window US`:
+  the cap counts a completion later than US after the publication as a
+  miss, with the fallback and the replacement of a real miss. 60 s per
+  step, the same show and device, while Judah's own Lambda app ran. The
+  Mac was on battery from 11:51 at the latest (the power log); the
+  32-frame steps before that may have been on AC power. "Clean" is no rack miss, fault or replacement, also at the start;
+  every run had 0 deadline misses and 0 underruns.
+
+  | Block | Clean windows | Not clean (misses in 60 s) |
+  | --- | --- | --- |
+  | 32 | whole block, 400, 333, 300, 200, 167, 150 µs | 100 µs (1), 75 µs (3), 50 µs (2, and 1 at start) |
+  | 64 | whole block, 667, 400, 333, 300, 200, 150, 100 µs | 75 µs (3), 50 µs (3 at start); a 20 s run at 100 µs missed once at start |
+  | 128 | whole block, 1333, 667, 400, 300, 200, 150 µs | 100 µs (1), 75 µs (3), 50 µs (3 at start) |
+  | 256 | whole block, 2667, 1333, 400, 300, 200, 150 µs | 100 µs (3), 75 µs (3), 50 µs (3 at start) |
+
+  The macOS qualification table sets each floor to twice the shortest
+  clean window: 300 µs at 32, 64 and 128 frames. One more 60 s run at
+  300 µs was clean at 32 and 128 frames; at 256 frames it had one miss, so
+  256 is not qualified. The lid of the Mac closed twice during the sweep:
+  the Mac slept during the 50 µs runs at 32 and 128 frames (and in the
+  last second of the 75 µs run at 32 frames). The 50 µs run at 32 frames
+  had 12 xruns. The other 75 and 50 µs runs show the same misses without
+  a sleep.
+- The case of the error report: the front-of-house starter show (8
+  channels, 7 buses) with a compressor on Main insert 1 and Lambda Test FX
+  on Main insert 2 at 64 frames (`best_path --show front-of-house`). The
+  old floor (1320 µs) refused it; admission gave that rack a 650 µs window
+  in one run. With the new table it is admitted, and with a 300 µs cap it
+  ran 60 s with 0 rack misses, faults and replacements, 0 deadline misses,
+  0 underruns and 1 xrun. One earlier try of this run was refused by the
+  DSP budget (1.085 ms needed, 0.933 ms available): each run measures its
+  own cost table, and that one measured higher costs.
+
+Not checked for racks on macOS: ZamComp in a rack (it scans), runs longer
+than 60 s, other plug-ins, other machines, runs on AC power for every block size, runs under
+CPU load from another process, a real audio interface, the desktop app
+with racks, block sizes 12 and 24, whether the xrun at the start of most
+runs comes from the probe stream that `best_path` opens on the same
+device, and whether a workgroup can span a worker process (Superposition
+has no workgroup code).
+
+Known problem (seen on macOS, not checked on Linux, where the worker code
+is the same): plug-in values that a new worker gets before its first
+block do not change the test plug-in. The supervisor writes them while
+the slot is inactive; Superposition flushes them at activation with a
+zero-frame process call, and the DPF plug-in keeps its default. So a
+replacement worker plays the plug-in's defaults until a value changes.
+A state restored into a new worker is not checked.
+
+Not checked on macOS: any audible audio or listening test, device inputs
+and the microphone permission, a device that runs at another rate than the
+show, a real interface at 96 kHz, membership of the device's audio
+workgroup (the host report does not show it), the default data directory,
+the desktop app and the web client in a browser.
 
 Not done:
 
@@ -484,8 +724,8 @@ Not done:
 - AES67 with real devices (plan phase A6): a third-party AES67 device and
   a Dante device in AES67 mode, on a real switch, with an 8-hour run. Not
   on macOS. Hardware timestamps for PTP.
-- The AES67 UI (plan phase A5): the Patch screen for streams and the AES67
-  settings.
+- AES67 settings in the UI: the AES67 interface and the PTP master mode
+  and priority1 are command-line options only.
 - A Reset pairing control outside the pairing prompt.
 - Redundancy on a real Tunnel system (plan phase P5): two appliances on a
   real switch, a real kill -9 and power loss, Phonon and Observer firmware
@@ -493,6 +733,8 @@ Not done:
   today), a full plug-in show through a cycle change, the real session
   start time after a cycle change, and a client that reconnects to the
   backup. The simulated checks above stand in for them until then.
+- macOS: AES67 and Tunnel, Windows plug-ins, plug-in editor windows, AU
+  plug-ins, and the helpers inside an app bundle.
 - Distribution: a signed macOS app. The Linux tarball needs a new glibc
   (2.43); a build against an older glibc is not done.
 - The appliance on its hardware (plan phase P3): the disk image, the BIOS and

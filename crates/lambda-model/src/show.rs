@@ -9,10 +9,13 @@ use crate::aes67::{Aes67, PtpDomain};
 use crate::control::{MidiMap, OscSettings};
 use crate::error::ModelError;
 use crate::fx::FxInstance;
+use crate::groups::{Dca, MuteGroup, SoloMode};
 use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StripRef};
 use crate::layer::Layers;
 use crate::patch::Patch;
-use crate::scene::{RecallScope, Scene};
+use crate::scene::{RecallScope, Scene, ScenePointers};
+use crate::signals::{Generator, Talkback};
+use crate::softkey::SoftKey;
 use crate::strip::{Bus, Channel, Strip};
 use crate::template::ChannelTemplate;
 
@@ -81,9 +84,13 @@ pub enum CueSource {
     Bus(#[n(0)] BusId),
 }
 
-/// The stereo cue bus. Every show has exactly one. Soloed strips feed it at
-/// their PFL or AFL tap (the solo state is on each strip). The patch sends
-/// it to outputs. CDDL `cue-bus`.
+/// The stereo cue bus and its monitor controls. Every show has exactly
+/// one. Soloed strips feed it at their PFL or AFL tap (the solo state is on
+/// each strip). The patch sends it to outputs. Keys 2 to 6 are absent in
+/// the document at their defaults. CDDL `cue-bus`.
+///
+/// The PFL trim acts on each PFL source as it enters the bus; then mono,
+/// the level and dim act on the bus, in that order (`spec/dsp/base.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
 pub struct CueBus {
@@ -93,6 +100,22 @@ pub struct CueBus {
     /// Key 1: the level in dB (see [`crate::range::CUE_DB`]).
     #[cbor(n(1), with = "crate::cbor::float")]
     pub level_db: f32,
+    /// Key 2: how a new solo acts on the other solos. Not in scenes.
+    #[cbor(n(2), skip_if = "crate::cbor::is_default")]
+    pub solo_mode: SoloMode,
+    /// Key 3: true while the cue bus is dimmed by [`CueBus::dim_db`].
+    #[cbor(n(3), skip_if = "crate::cbor::is_default")]
+    pub dim: bool,
+    /// Key 4: the dim level in dB (see [`crate::range::DIM_DB`]).
+    #[cbor(n(4), with = "crate::cbor::dim_db", has_nil)]
+    pub dim_db: f32,
+    /// Key 5: true if both sides carry the mean of the two sides.
+    #[cbor(n(5), skip_if = "crate::cbor::is_default")]
+    pub mono: bool,
+    /// Key 6: the gain in dB of each PFL source against the AFL sources
+    /// (see [`crate::range::PFL_TRIM_DB`]).
+    #[cbor(n(6), with = "crate::cbor::float", skip_if = "crate::cbor::is_default")]
+    pub pfl_trim_db: f32,
 }
 
 impl Default for CueBus {
@@ -100,6 +123,11 @@ impl Default for CueBus {
         Self {
             idle: CueSource::Silent,
             level_db: 0.0,
+            solo_mode: SoloMode::Additive,
+            dim: false,
+            dim_db: crate::range::DIM_DEFAULT_DB,
+            mono: false,
+            pfl_trim_db: 0.0,
         }
     }
 }
@@ -164,6 +192,29 @@ pub struct Show {
     /// while it holds only defaults, so older shows load unchanged.
     #[cbor(n(16), skip_if = "Layers::is_default")]
     pub layers: Layers,
+    /// Key 17: the DCA groups, in operator order. At most
+    /// [`crate::MAX_DCAS`]. Absent in the document while empty.
+    #[cbor(n(17), skip_if = "Vec::is_empty")]
+    pub dcas: Vec<Dca>,
+    /// Key 18: the mute groups, in operator order. At most
+    /// [`crate::MAX_MUTE_GROUPS`]. Absent in the document while empty.
+    #[cbor(n(18), skip_if = "Vec::is_empty")]
+    pub mute_groups: Vec<MuteGroup>,
+    /// Key 19: the scene pointers. Absent in the document while it holds
+    /// only defaults, so older shows load unchanged.
+    #[cbor(n(19), default, skip_if = "ScenePointers::is_default")]
+    pub pointers: ScenePointers,
+    /// Key 20: the soft keys, in operator order. At most
+    /// [`crate::MAX_SOFT_KEYS`]. Absent in the document while empty.
+    #[cbor(n(20), default, skip_if = "Vec::is_empty")]
+    pub soft_keys: Vec<SoftKey>,
+    /// Key 21: the signal generator. Absent in the document at its
+    /// default.
+    #[cbor(n(21), default, skip_if = "crate::cbor::is_default")]
+    pub generator: Generator,
+    /// Key 22: talkback. Absent in the document at its default.
+    #[cbor(n(22), default, skip_if = "crate::cbor::is_default")]
+    pub talkback: Talkback,
 }
 
 impl Show {
@@ -187,6 +238,12 @@ impl Show {
             osc: OscSettings::default(),
             aes67: Aes67::default(),
             layers: Layers::default(),
+            dcas: Vec::new(),
+            mute_groups: Vec::new(),
+            pointers: ScenePointers::default(),
+            soft_keys: Vec::new(),
+            generator: Generator::default(),
+            talkback: Talkback::default(),
         }
     }
 

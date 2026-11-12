@@ -1,6 +1,7 @@
 //! Channels, buses, sends and the small enums that they use.
 
 use lambda_dsp::Width;
+use lambda_dsp::base::StereoMode;
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
@@ -58,17 +59,6 @@ macro_rules! number_enum {
 pub(crate) use number_enum;
 
 number_enum!(
-    /// The number of insert positions of a channel, fixed at creation.
-    /// CDDL `insert-count`.
-    InsertCount: u8 {
-        /// Four positions.
-        Four = 4,
-        /// Eight positions.
-        Eight = 8,
-    }
-);
-
-number_enum!(
     /// The input profile of a bus: the most mono connections that may feed
     /// it. A source adds one connection per channel of its width, so a
     /// stereo source counts 2. CDDL `bus-profile`.
@@ -92,8 +82,8 @@ pub const fn channel_count(width: Width) -> u16 {
     }
 }
 
-/// The number of insert positions of every bus.
-pub const BUS_INSERTS: usize = 4;
+/// The number of insert positions of every channel and every bus.
+pub const STRIP_INSERTS: u8 = 8;
 
 /// A strip colour, 8 bits per component. CDDL `colour`: `0xRRGGBB`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -149,6 +139,22 @@ pub enum Tap {
     /// After the fader and pan.
     #[n(1)]
     PostFader,
+}
+
+/// Where a bus takes its pre-fader sources on the sending strip. It holds
+/// for every pre-fader send to the bus; a post-fader send is after the
+/// fader. CDDL `pre-fader-point`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum PreFaderPoint {
+    /// After the inserts (and the delay of a bus), before the mute.
+    #[default]
+    #[n(0)]
+    AfterInserts,
+    /// Before the inserts: the pre-insert tap of the sending strip. It has
+    /// no insert latency; the compiler still aligns every source.
+    #[n(1)]
+    BeforeInserts,
 }
 
 /// The solo state of a strip. A soloed strip feeds the cue bus; solo never
@@ -249,7 +255,8 @@ impl BusSend {
 /// A mono or stereo input strip. CDDL `channel`.
 ///
 /// The base operations run in a fixed order: source A or B, trim, polarity,
-/// alignment delay, inserts, mute, fader, pan or balance, sends. Pan places
+/// stereo mode and width (stereo only), alignment delay, inserts, mute,
+/// fader, pan or balance, sends. Pan places
 /// a mono channel; on a stereo channel the same value is the balance.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
@@ -266,9 +273,9 @@ pub struct Channel {
     /// Key 3: mono or stereo.
     #[cbor(n(3), with = "crate::cbor::width")]
     pub width: Width,
-    /// Key 4: the insert positions in signal order, each empty or an FX
-    /// instance. The count (4 or 8) is fixed at creation.
-    #[n(4)]
+    /// Key 4: the [`STRIP_INSERTS`] insert positions in signal order, each
+    /// empty or an FX instance.
+    #[cbor(n(4), with = "crate::cbor::inserts")]
     pub inserts: Vec<Option<FxId>>,
     /// Key 5: the active source.
     #[n(5)]
@@ -298,17 +305,39 @@ pub struct Channel {
     /// Key 13: the solo state.
     #[n(13)]
     pub solo: Solo,
+    /// Key 14: how a stereo channel reads its two input sides. A mono
+    /// channel keeps L/R. Absent in the document while L/R.
+    #[cbor(
+        n(14),
+        with = "crate::cbor::stereo_mode",
+        skip_if = "crate::cbor::is_default"
+    )]
+    pub stereo_mode: StereoMode,
+    /// Key 15: the stereo width in percent, 0 (mono) to 100: it scales the
+    /// side signal. A mono channel keeps 100. Absent in the document while
+    /// 100.
+    #[cbor(n(15), with = "crate::cbor::full_width", has_nil)]
+    pub stereo_width: f32,
 }
 
 impl Channel {
+    /// Resets the values that only a stereo channel uses: right polarity,
+    /// stereo mode and stereo width. An edit that makes a channel mono
+    /// calls it, so the channel stays valid.
+    pub fn reset_stereo_values(&mut self) {
+        self.invert[1] = false;
+        self.stereo_mode = StereoMode::LeftRight;
+        self.stereo_width = 100.0;
+    }
+
     /// A new channel with empty inserts, no sends and default values.
-    pub fn new(id: ChannelId, name: impl Into<String>, width: Width, inserts: InsertCount) -> Self {
+    pub fn new(id: ChannelId, name: impl Into<String>, width: Width) -> Self {
         Self {
             id,
             name: name.into(),
             colour: Colour::default(),
             width,
-            inserts: vec![None; usize::from(inserts.get())],
+            inserts: vec![None; usize::from(STRIP_INSERTS)],
             source: SourceSide::A,
             trim_db: 0.0,
             invert: [false; 2],
@@ -318,16 +347,28 @@ impl Channel {
             pan: 0.0,
             sends: Vec::new(),
             solo: Solo::Off,
+            stereo_mode: StereoMode::LeftRight,
+            stereo_width: 100.0,
         }
+    }
+
+    /// Sets every value that only a stereo channel uses back to its
+    /// default. A change to mono calls it.
+    pub fn clear_stereo_values(&mut self) {
+        self.invert[1] = false;
+        self.stereo_mode = StereoMode::LeftRight;
+        self.stereo_width = 100.0;
     }
 }
 
 /// A mix bus. Every bus has the same features; the preset sets defaults
 /// only. CDDL `bus`.
 ///
-/// A bus sums the sends that target it, then runs its inserts, mute, fader
-/// and pan or balance. Its own sends may feed other buses if the bus graph
-/// has no cycle.
+/// A bus sums the sends that target it, then runs trim, polarity, its
+/// inserts, delay, mute, fader and pan or balance. Its own sends may feed other buses if the bus graph
+/// has no cycle. The bus decides where its pre-fader sources are taken
+/// ([`PreFaderPoint`]) and, if stereo, whether its post-fader sources
+/// follow the sending strip's pan.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
 pub struct Bus {
@@ -349,8 +390,8 @@ pub struct Bus {
     /// Key 5: the input profile.
     #[n(5)]
     pub profile: BusProfile,
-    /// Key 6: the insert positions in signal order. Always [`BUS_INSERTS`].
-    #[n(6)]
+    /// Key 6: the [`STRIP_INSERTS`] insert positions in signal order.
+    #[cbor(n(6), with = "crate::cbor::inserts")]
     pub inserts: Vec<Option<FxId>>,
     /// Key 7: true if muted.
     #[n(7)]
@@ -367,9 +408,48 @@ pub struct Bus {
     /// Key 11: the solo state.
     #[n(11)]
     pub solo: Solo,
+    /// Key 12: where the pre-fader sources of this bus are taken. Absent
+    /// in the document while after the inserts.
+    #[cbor(n(12), skip_if = "crate::cbor::is_default")]
+    pub pre_point: PreFaderPoint,
+    /// Key 13: true if a post-fader source arrives through the sending
+    /// strip's pan or balance; false if it arrives from before that pan,
+    /// with only the send's pan. Stereo buses only; a mono bus keeps true.
+    /// Absent in the document while true.
+    #[cbor(n(13), with = "crate::cbor::default_true", has_nil)]
+    pub follow_pan: bool,
+    /// Key 14: trim of the summed sources in dB, before the inserts.
+    /// Absent in the document while 0.
+    #[cbor(
+        n(14),
+        with = "crate::cbor::float",
+        skip_if = "crate::cbor::is_default"
+    )]
+    pub trim_db: f32,
+    /// Key 15: polarity invert of the summed sources. Index 0 is the left
+    /// (or mono) side, index 1 the right; a mono bus keeps index 1 false.
+    /// Absent in the document while both are false.
+    #[cbor(n(15), skip_if = "crate::cbor::is_default")]
+    pub invert: [bool; 2],
+    /// Key 16: delay in milliseconds, after the inserts and before the
+    /// pre-fader tap: the operator's offset, not compensated. Absent in the
+    /// document while 0.
+    #[cbor(
+        n(16),
+        with = "crate::cbor::float",
+        skip_if = "crate::cbor::is_default"
+    )]
+    pub delay_ms: f32,
 }
 
 impl Bus {
+    /// Sets every value that only a stereo bus uses back to its default. A
+    /// change to mono calls it.
+    pub fn clear_stereo_values(&mut self) {
+        self.invert[1] = false;
+        self.follow_pan = true;
+    }
+
     /// A new bus with the preset's name, empty inserts and default values.
     pub fn new(id: BusId, preset: BusPreset, width: Width, profile: BusProfile) -> Self {
         Self {
@@ -379,12 +459,17 @@ impl Bus {
             preset,
             width,
             profile,
-            inserts: vec![None; BUS_INSERTS],
+            inserts: vec![None; usize::from(STRIP_INSERTS)],
             mute: false,
             fader_db: 0.0,
             pan: 0.0,
             sends: Vec::new(),
             solo: Solo::Off,
+            pre_point: PreFaderPoint::AfterInserts,
+            follow_pan: true,
+            trim_db: 0.0,
+            invert: [false; 2],
+            delay_ms: 0.0,
         }
     }
 }

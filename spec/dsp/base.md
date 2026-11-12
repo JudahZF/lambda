@@ -6,8 +6,8 @@ Status: **reference contract**, 3 October 2026. Implementation:
 ## Purpose
 
 The base operations provide trim, per-side polarity, whole-sample alignment
-delay, ramped mute, fader, mono pan, stereo balance, sends, ordered summing and
-sample peak meters. The engine calls the operations directly so it can put
+delay (and the longer bus delay), ramped mute, fader, mono pan, stereo
+balance, sends, ordered summing and sample peak meters. The engine calls the operations directly so it can put
 inserts and meter taps between them. `Base` is a convenience composition without
 inserts or sends, not a replacement for the engine's tap schedule. Both the PC
 and Qubit implementations MUST follow the sample equations and control timing
@@ -41,8 +41,9 @@ The direct operations do not have FX parameter IDs. Their controls are:
 | --- | --- | --- | --- |
 | `GainStage` | `set_gain_db(dB)` | -inf..+24 dB; creation chooses its settled initial gain | 10 ms linear gain |
 | `Polarity` | `Normal` / `Inverted` | default normal | immediate sign change |
-| `AlignmentDelay` | `set_delay_samples(n)` | 0..480 at 48 kHz, 0..960 at 96 kHz; default 0 | 5 ms linear tap crossfade |
+| `AlignmentDelay` | `set_delay_samples(n)` | Channel alignment (10 ms ring): 0..480 at 48 kHz, 0..960 at 96 kHz. Bus delay (680 ms ring): 0..32640 at 48 kHz, 0..65280 at 96 kHz. Default 0 | 5 ms linear tap crossfade |
 | `Mute` | `set_muted(bool)` | default false | 5 ms linear gain |
+| `StereoImage` | `set_mode(mode)`, `set_width(w)` | mode L/R, R/L, mono, L/L, R/R or M/S, default L/R; `w` 0..1, default 1 | mode: 5 ms linear crossfade, queued as the alignment delay; width: 20 ms linear |
 | `Pan` | `set_position(p)` | -1..+1; default 0 | 20 ms linear position |
 | `Send` | `gain`, `pan` controls above | default 0 dB, centre | each control has its own ramp |
 | `sum_into` | linear gain argument | finite, not a dB value; no stored default | none |
@@ -69,15 +70,37 @@ The engine's channel order is:
 1. Source selection (engine-owned, not part of this kernel).
 2. Trim gain.
 3. Polarity, independently per side.
-4. Alignment delay, independently per side, with a common delay setting.
-5. Ordered inserts (engine-owned).
-6. Mute gain.
-7. Fader gain.
-8. Pan for mono to stereo, or balance for stereo to stereo.
-9. Bus contributions, with each send reading its engine-selected pre/post-fader
-   tap and applying its own gain and pan/balance.
+4. Stereo mode and width, a stereo channel only
+   ([Stereo mode and width](#stereo-mode-and-width)).
+5. Alignment delay, independently per side, with a common delay setting.
+6. Ordered inserts (engine-owned).
+7. Mute gain, with the strip's groups ([DCA groups and mute
+   groups](#dca-groups-and-mute-groups)).
+8. Fader gain, with the strip's DCA groups.
+9. Pan for mono to stereo, or balance for stereo to stereo.
+10. Bus contributions, with each send reading its engine-selected pre/post-fader
+   tap and applying its own gain and pan/balance. The strip's mute also
+   applies to a pre-fader tap ([Engine signal widths](#engine-signal-widths)).
 
-`Base::process` implements steps 2, 3, 4, 6, 7, 8 in place. Its mono case stops
+The engine's bus order is:
+
+1. The sum of the bus sources (engine-owned, [Engine signal widths](#engine-signal-widths)),
+   then the signal generator and talkback where the bus is their
+   destination ([generator.md](generator.md), "Where they enter").
+2. Trim gain, -24 to +24 dB, default 0 dB, with the 10 ms gain ramp.
+3. Polarity, independently per side.
+4. Ordered inserts (engine-owned).
+5. Delay, independently per side, with a common delay setting: the
+   alignment delay of [Alignment delay](#alignment-delay) with a 680 ms
+   ring, 0 to 680 ms, default 0.
+6. Mute gain, with the bus's groups.
+7. Fader gain, with the bus's DCA groups.
+8. Pan for a mono bus (it has no effect on the bus output), or balance for
+   a stereo bus.
+9. Bus contributions, as for a channel.
+
+`Base::process` implements steps 2, 3, 5, 7, 8, 9 of the channel order in
+place; it has no stereo mode or width. Its mono case stops
 before applying pan because an in-place mono slice cannot become stereo.
 The pan position still advances once per mono frame. Its stereo case applies
 balance, without crossfeed. `Base::process_mono_to_stereo` implements these same
@@ -164,8 +187,9 @@ audio. They are deliberately not represented as a gain ramp or delay.
 ### Alignment delay
 
 The Base millisecond control becomes
-`D = floor(clamp(delay_ms,0,10) * Fs / 1000 + 0.5)` samples, computed in `f64`.
-Thus ties round upward. The PC helper `alignment_samples(rate, delay_ms)`
+`D = floor(clamp(delay_ms,0,Max) * Fs / 1000 + 0.5)` samples, computed in
+`f64`, with `Max` 10 ms for a channel alignment and 680 ms for a bus delay.
+Thus ties round upward. The PC helper `delay_samples(rate, delay_ms, max_ms)`
 implements this rule for both the executor and the compiler. It maps NaN to
 zero and clamps infinities to the range endpoints. The Base delay setter
 ignores nonfinite controls. The direct delay API already receives whole samples.
@@ -211,6 +235,51 @@ signal also changes by at most `L` per frame, total adjacent output steps are
 bounded by `L + 2*A/Nfade`, plus rounding. No small total-step guarantee is
 possible for discontinuous input. The constant-tap vector below tests the
 control-only bound of `2/Nfade + 2e-7` for `A=1`.
+
+### Stereo mode and width
+
+A stereo channel has a mode and a width. They act on the two sides `l, r`
+after trim and polarity. First the mode gives the pair `a, b`:
+
+| Mode | Code | `a` | `b` |
+| --- | --- | --- | --- |
+| L/R | 0 | `l` | `r` |
+| R/L | 1 | `r` | `l` |
+| Mono | 2 | `m` | `m`, with `m = round_f32(0.5 * round_f32(l + r))` |
+| L/L | 3 | `l` | `l` |
+| R/R | 4 | `r` | `r` |
+| M/S | 5 | `round_f32(l + r)` | `round_f32(l - r)`: `l` is mid and `r` is side |
+
+Then the width `w` (0 to 1; the model's 0 to 100 % divided by 100) scales
+the side signal `(a - b) / 2` and keeps the mid `(a + b) / 2`. With
+`n = round_f32((1 + w) / 2)` and `f = round_f32((1 - w) / 2)`, computed in
+`f64` from the `f32` value of `w`:
+
+```text
+yL = F(round_f32(round_f32(a * n) + round_f32(b * f)))
+yR = F(round_f32(round_f32(b * n) + round_f32(a * f)))
+```
+
+So `w = 1` keeps `a, b`, and `w = 0` gives both sides the mean `(a + b) / 2`.
+In L/R mode with a settled width of 1, the stage does nothing: the samples
+pass unchanged, with no flush. A mono channel has no mode or width.
+
+The width ramps in linear value over 20 ms with the common ramp rule. A mode
+change crossfades, with the queue rule of the alignment delay: the next frame
+begins a fade from the old pair `u` (old mode) to the new pair `v` (new
+mode), for `k = 1..Nfade` with `Nfade` the 5 ms crossfade length:
+
+```text
+alpha = k / Nfade
+p = round_f32(u + (v-u) * alpha), k < Nfade     (each side, f64 arithmetic)
+p = v, k = Nfade
+```
+
+The width then applies to `p`. A request during a fade is stored and starts
+the next fade after the current one ends, as for the alignment delay. For
+input bounded by `abs(x) <= A`, a mode change alone moves a sample by at
+most `3*A/Nfade` per frame (an M/S side can reach `2*A`), plus `f32`
+rounding.
 
 ### Mute
 
@@ -305,11 +374,14 @@ offset is `D` frames, 0..480 at 48 kHz and 0..960 at 96 kHz. During a crossfade
 there are two taps and no single group delay. `Base::latency` reports no fixed
 algorithmic latency.
 
-Alignment delay is the operator's deliberate offset. The engine compiler
-does not compensate it: it is not part of any path's latency, not part of
-the declared engine latency, and a change to it does not recompile the plan.
-A channel with offset `D` reaches its buses and outputs `D` frames after the
-other paths, as the operator asked. The compiler compensates only fixed FX
+Alignment delay and bus delay are the operator's deliberate offset. The
+engine compiler does not compensate them: they are not part of any path's
+latency, not part of the declared engine latency, and a change to them does
+not recompile the plan. A channel with offset `D` reaches its buses and
+outputs `D` frames after the other paths, as the operator asked; a bus with
+delay `D` plays and sends `D` frames after its sources arrive. The delay
+memory of every bus exists from the plan's start: `680 ms * Fs + 1` samples
+per side. The compiler compensates only fixed FX
 latency (`FxKind::latency`, also while an insert is bypassed), so that every
 output plays at the declared latency. These operations do not insert block
 latency. Ramp duration and crossfade duration are transition times, not
@@ -317,8 +389,8 @@ audio latency.
 
 ## Stereo behaviour
 
-Trim, mute, fader and position are linked: one control advance per frame is
-shared by both sides. Polarity and alignment histories are independent.
+Trim, mute, fader, position, stereo mode and width are linked: one control
+advance per frame is shared by both sides. Polarity and alignment histories are independent.
 `Base` applies the same whole-sample delay to both sides and starts their
 crossfades on the same frame. Independent `AlignmentDelay` primitives allow
 the engine to align separate source paths. Mono pan expands one input to two
@@ -333,29 +405,68 @@ A strip (channel or bus) is mono or stereo. A stereo input patch reads two
 consecutive I/O inputs; a stereo output patch writes two consecutive I/O
 outputs.
 
-Each strip has three taps:
+Each strip has these taps:
 
 | Tap | Position | Width |
 | --- | --- | --- |
-| Pre-fader (PFL) | After the inserts, before mute | Strip width |
+| Pre-insert | Before the inserts: after trim, polarity, stereo mode and width, and alignment of a channel; after the sum, trim and polarity of a bus | Strip width |
+| Pre-fader (PFL) | After the inserts (and the delay of a bus), before mute | Strip width |
 | Post-fader | After mute and fader, before pan | Strip width |
 | Panned (AFL) | After mono pan or stereo balance | Always stereo |
 
-A send reads its tap, then the bus source's compensation delay (one delay
-per side), then its on/off gate (the 5 ms mute ramp, stereo-linked,
-`y = F(x*M)`). Then the rule for its destination width applies:
+Each bus has a **pre-fader point**, for every pre-fader send to it: after
+the inserts (the default) or before the inserts. A pre-fader send to a bus
+with the point before the inserts reads the sending strip's pre-insert tap;
+otherwise it reads the pre-fader tap. Each stereo bus has a **follow pan**
+switch, for every post-fader send to it: on (the default), the send reads
+the panned tap; off, it reads the post-fader tap before pan and the rule of
+a pre-fader tap applies (only the send's own pan or balance). A mono bus
+keeps follow pan on; it reads the tap before pan anyway. A change of the
+send tap or of follow pan takes effect on the next frame.
+
+A send reads its tap. A tap before the mute (pre-insert or pre-fader) then passes the
+sending strip's mute gain: the same 5 ms ramp value `M[n]` that the strip's
+post-fader signal uses on that frame, stereo-linked, `y = F(x*M)`. So the
+mute of a strip stops every send of the strip, pre-fader and post-fader,
+with the 5 ms mute ramp. While the strip's mute is settled at unity, this
+step does nothing (the tap passes unchanged). Then the bus source's
+compensation delay (one delay per side), then the send's on/off gate (the
+5 ms mute ramp, stereo-linked, `y = F(x*M)`). Then the rule for its
+destination width applies:
 
 | Destination | Tap | Source | Rule |
 | --- | --- | --- | --- |
 | Stereo bus | Pre-fader | Mono | `Send::add_mono`: send gain, then send pan with the mono pan law |
 | Stereo bus | Pre-fader | Stereo | `Send::add_stereo`: send gain, then send pan as balance |
-| Stereo bus | Post-fader | Mono or stereo | The panned tap, then `Send::add_stereo`: send gain, then send pan as balance. A mono strip's send follows the strip pan |
+| Stereo bus | Post-fader, follow pan on | Mono or stereo | The panned tap, then `Send::add_stereo`: send gain, then send pan as balance. A mono strip's send follows the strip pan |
+| Stereo bus | Post-fader, follow pan off | Mono or stereo | The post-fader tap before pan, then the pre-fader rule of its width above |
 | Mono bus | Pre-fader or post-fader | Mono | The tap before pan. `s = F(x*G)`, then `sum_into(s, 1, bus)` |
 | Mono bus | Pre-fader or post-fader | Stereo | The tap before pan. `m = round_f32(L + R)`, `s = F(m*G)`, then `sum_into(s, 0.5, bus)`: the bus receives `(L + R) / 2` |
 
 `G` is the send gain. Into a mono bus, the send pan has no effect. A bus sums
 its sources in the compiled source order: the show order of the sending
-strips, channels first, then buses.
+strips, channels first, then buses; then the generator and talkback, each
+with `sum_into` at unity into every side and with no compensation delay
+([generator.md](generator.md)). They are not sends: they have no gain, pan,
+tap or on/off of their own in the bus.
+
+The compensation delay of a source aligns the sources of a bus. The
+arrival latency of a bus is the largest fixed FX latency up to the
+post-fader tap of any of its sources (a send may change its tap without a
+recompile). A source's delay is the arrival latency minus the latency of
+the tap that it reads. The pre-fader and post-fader taps have the strip's
+latency; the pre-insert tap has the strip's input latency (0 for a channel,
+the arrival latency of its own sources for a bus). So a pre-insert source
+gets a longer delay. A source keeps the delay of both taps; a change of
+its send tap between taps of different latency changes the delay with the
+5 ms tap crossfade of [Alignment delay](#alignment-delay).
+
+The mute does not change three readers of the pre-fader tap: PFL on the
+cue bus, the strip's pre-fader meter, and a channel direct output (at its
+pre-insert, pre-fader or post-fader tap; a post-fader direct output is
+after the mute as before). So an operator can listen to and meter a muted
+strip, and a direct output (for example to a recorder) does not follow the
+mute.
 
 A bus output plays the bus's output signal: the post-fader tap before pan
 for a mono bus (its pan has no effect on its output), the panned tap for a
@@ -372,8 +483,102 @@ soloed strips, in strip order, with `sum_into` at unity gain:
 
 With no solo, the cue bus is a copy of its idle source (a bus output
 signal, mono to both sides) or silence. Each cue source passes through its
-own cue compensation delay first. The cue level (a stereo-linked
-`GainStage`) applies last. A solo never changes a bus or a bus output.
+own cue compensation delay first. A solo never changes a bus or a bus
+output.
+
+The monitor section acts in this order:
+
+1. **PFL trim**, on each PFL source after its cue compensation delay and
+   before `sum_into`: a stereo-linked `GainStage` (−24 to 0 dB, default
+   0 dB, the 10 ms gain ramp), `y = F(x*G[n])`. One ramp serves every PFL
+   source: it advances once per frame, also while no strip is soloed. AFL
+   sources and the idle source do not pass it. While it is settled at
+   unity, the step does nothing.
+2. **Mono**, on the summed cue bus: the stereo width of [Stereo mode and
+   width](#stereo-mode-and-width) in L/R mode, width 1 when off and 0 when
+   on, with its 20 ms width ramp. On, both sides carry
+   `F(round_f32(round_f32(L * 0.5) + round_f32(R * 0.5)))`. Off and
+   settled, it passes the samples unchanged.
+3. **Cue level**: a stereo-linked `GainStage` (−inf to +10 dB).
+4. **Dim**: a stereo-linked `GainStage` at the dim level (−40 to 0 dB,
+   default −20 dB) while dim acts and 0 dB while not, with the 10 ms gain
+   ramp. Dim acts while the Dim switch is on, or while talkback is on with
+   its dim option set ([generator.md](generator.md), "Dim on talkback").
+   A change of the dim level while dim acts ramps to the new level. While
+   it is settled at unity, the step does nothing.
+
+So a show with every monitor value at its default gives the cue bus of
+the rules above, bit for bit.
+
+The solo mode is the engine's rule, not a DSP stage. In additive mode
+solos add up. In exclusive mode, when a parameter set turns a solo on,
+the engine also turns every other solo off in the same commit, for every
+sender (a client, MIDI, OSC). A clear request turns every solo off in one
+commit.
+
+## DCA groups and mute groups
+
+A DCA group has a fader `d` (dB, −inf to +10, default 0) and a mute. A
+mute group has one switch. Each holds a set of member strips (channels and
+buses); a strip may be in several groups. A group has no audio path, no
+meter and no state in a plan: it changes the fader and mute targets of
+its members.
+
+The fader target of a strip `s` with its own fader `d_s` and DCA faders
+`d_1 … d_k` (its DCA groups in show order) is
+
+```text
+d = round_f32(d_s + d_1 + ... + d_k)        (the sum in f64, in that order)
+```
+
+and the fader stage runs on `d` with the rule of [Trim, fader and send
+gain](#trim-fader-and-send-gain): `G = F(round_f32(10^(d/20)))`, clamped
+to +24 dB, and the 10 ms gain ramp. A dB sum is the product of the linear
+gains, rounded once. With no DCA, `d = d_s` exactly. With one DCA, the
+strip gives the samples of a strip whose own fader holds
+`round_f32(d_s + d_1)`, bit for bit. A −inf term makes `d` −inf (off).
+
+The mute target of a strip is on when its own mute is on, or any of its
+DCA groups is muted, or any mute group that holds it is on. The mute
+stage runs on it with the 5 ms mute ramp. So a group mute stops every send
+of the member, pre-fader and post-fader, as the strip's own mute does
+([Engine signal widths](#engine-signal-widths)), and PFL, the pre-fader
+meter and direct outputs before the mute still play.
+
+A DCA fader acts where the strip's fader acts: post-fader sends, AFL and
+post-fader direct outputs follow it; pre-fader sends, PFL and pre-fader
+or pre-insert direct outputs do not.
+
+A change of a group value, or of membership, is a change of these targets,
+with the ramps of the fader and mute stages; it needs no new plan. A ramp
+of a DCA fader (a set with a ramp, or a scene recall) steps `d_1` on the
+control side, as a ramp of a strip fader steps `d_s`.
+
+## Engine meters
+
+These are the meter points of the PC engine. A Qubit engine that has a meter
+MUST measure it at the same point. Every meter is a `PeakMeter` per side
+(section Peak meter). The engine keeps the largest peak of the blocks between
+two reads, and a meter frame gives it in dBFS, `20 log10(P)`; a zero peak is
+`-inf`.
+
+| Meter | Point | Width |
+| --- | --- | --- |
+| Strip input | Channel: after source selection, before trim. Bus: the summed sources, before the inserts | Strip width |
+| Strip pre-fader | After the inserts, before mute: the pre-fader tap | Strip width |
+| Strip post-fader | After mute and fader: before pan on a mono strip, after balance on a stereo strip | Strip width |
+| Insert input and output | Before and after one insert. A bypassed insert's output is its delayed dry signal. A plug-in insert reads the input and output of its rack | Strip width |
+| Cue | The cue bus, after mono, the cue level and dim | Stereo |
+| Output | Each I/O output channel, as the engine writes it (after the output patch) | One per channel |
+
+The engine computes the cue bus only while an output plays it; otherwise the
+cue meter reads silence. An output channel that no patch entry writes reads
+silence.
+
+The analyser reads the strip taps and the cue bus at the same points. It
+analyses a stereo tap as the mean of its sides, `round_f32(0.5 * round_f32(L
++ R))` per frame. `docs/architecture.md` section 5.2 and `spec/protocol.cddl`
+(`spectrum`) give its bands.
 
 ## Reset and warm-up
 
@@ -384,7 +589,8 @@ startup fade. Default in-place `Base` audio passes through bit-identically for
 samples at or above the flush floor; default mono-to-stereo output has the
 centre pan attenuation.
 
-Reset preserves every requested parameter and polarity. It jumps gain, mute
+Reset preserves every requested parameter and polarity. A stereo image
+jumps to the requested mode and width. It jumps gain, mute
 and position ramps to their targets. Delay reset zeroes the ring, chooses the
 latest requested tap immediately, cancels any fade and resets the write index.
 Meter reset clears peaks. No memory is reallocated. A reset with delay `D`
@@ -414,10 +620,14 @@ match exactly. Do not shift vectors to hide a latency difference.
 | Balance | Positions -1, -0.5, 0, +0.5, +1 | Near side and centre exactly unity; far-side gain within 2e-7 of the stated linear law |
 | Position ramp | Constant mono or stereo input; centre to both endpoints, retarget halfway | Position reaches target on frame 960/1920; rendered gains within 2e-6 per sample; no crossfeed in stereo |
 | Integer delay | Reset at delays 0, 1, 23, maximum; unit impulse followed by zeros | Exactly one unit sample at index D, zero elsewhere, including after ring wrap |
+| Bus delay | The 680 ms ring; reset at delays 0, 1, 23 and its maximum; unit impulse, then -0.5 one ring length later | Exactly one unit sample at index D and -0.5 one ring length after it, zero elsewhere |
 | Delay quantization | Millisecond targets corresponding to D+0.49 and D+0.51 samples, away from range edges | Reset impulse lands at D and D+1, respectively |
 | Delay crossfade and queue | Fill ring with -1; output one +1 at tap zero; request maximum delay, continue +1 for the fade; request zero halfway through | Constant active taps during first fade; each adjacent step <= 2/Nfade + 2e-7; first fade ends on -1 exactly at frame 240/480; next fade starts on the following frame; vector residual <=2e-6 |
 | Mute | Constant 1; mute then unmute, including a halfway retarget | Linear ramp within 2e-7; exact silence/unity at frame 240/480; linked sides |
 | Polarity | Different signed left/right samples; invert either side independently | Exact sign reversal only on the selected side, no latency |
+| Stereo mode | Constant left 0.5 and right -0.25 after reset in each mode, width 1 | Within 2e-7 of the mode table; no latency |
+| Stereo width | The same input, L/R mode, widths 0, 0.5 and 1 after reset; then a width change from 1 to 0 | Within 2e-6 of the width rule; width 0 gives both sides the mean; the change reaches its target on frame 960/1920 |
+| Stereo mode change | The same input; a change from L/R to R/L, and a second request (mono) halfway through the fade | Within 2e-6; the first fade ends exactly at frame 240/480; the queued fade starts on the next frame |
 | Send | Nonzero destination; mono and stereo source; gain -6 dB; centre and hard positions after reset | Addition, not overwrite; stated gain-before-pan order; residual <=2e-6 per sample; unaffected side unchanged at hard pan |
 | Ordered sum | Sources [2^24, 1, -2^24] in that order, then [2^24, -2^24, 1], unit gain | CPU results exactly 0 then 1; FPGA arithmetic may differ but each vector MUST use one declared fixed source order and meet its separately declared fixed-point precision budget |
 | Meter | Left peaks -0.75 then 0.5; right 0.2 then -0.9; mono -1.25; read twice and reset | Peak magnitude within 2e-7; second read and reset read exactly [0,0]; mono right exactly zero |

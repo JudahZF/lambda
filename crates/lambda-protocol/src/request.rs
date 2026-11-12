@@ -1,10 +1,12 @@
 //! Client requests.
 
-use lambda_model::{Edit, ParamSet, Ramp, RecallScope, SceneId, ShowId, StripRef};
+use lambda_model::{
+    ClockSource, Edit, FxId, ParamSet, Ramp, RecallScope, SceneId, ShowId, Starter, StripRef,
+};
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::{Decode, Encode};
 
-use crate::{PluginRequest, Revision, RunId};
+use crate::{PluginRequest, PresetRequest, Revision, RunId, SpectrumTap};
 
 /// A request ID, chosen by the client. The response echoes it. CDDL
 /// `request-id`.
@@ -13,10 +15,11 @@ use crate::{PluginRequest, Revision, RunId};
 pub struct RequestId(#[n(0)] pub u32);
 
 /// The state that a subscription asks for. CDDL `state-mode`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
 #[cbor(flat)]
 pub enum StateMode {
     /// No show state.
+    #[default]
     #[n(0)]
     Off,
     /// A snapshot of the running show, then deltas.
@@ -37,9 +40,13 @@ pub enum StateMode {
 }
 
 /// What a client wants to receive. A new subscription replaces the earlier
-/// one. CDDL `subscribe`.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+/// one. The default asks for nothing. CDDL `subscribe`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one independent key on the wire"
+)]
 pub struct Subscribe {
     /// Key 0: show state.
     #[n(0)]
@@ -54,6 +61,26 @@ pub struct Subscribe {
     /// for MIDI learn.
     #[n(3)]
     pub midi: bool,
+    /// Key 4: the FX instances whose detail meters the client wants
+    /// ([`crate::FxMeters`]): for the view of one or a few effects.
+    #[cbor(n(4), default, skip_if = "Vec::is_empty")]
+    pub fx: Vec<FxId>,
+    /// Key 5: true for the cue bus meter.
+    #[cbor(n(5), default, skip_if = "std::ops::Not::not")]
+    pub cue: bool,
+    /// Key 6: true for the output meters.
+    #[cbor(n(6), default, skip_if = "std::ops::Not::not")]
+    pub outputs: bool,
+    /// Key 7: the tap whose spectrum the client wants ([`crate::Spectrum`]).
+    #[n(7)]
+    pub spectrum: Option<SpectrumTap>,
+    /// Key 8: key listen: the FX instance whose side-chain key, after its
+    /// key filter, the client hears on the cue bus in place of the solos.
+    /// For the view of that instance. The engine takes the listen of the
+    /// first client in client order; it ends with a subscription without
+    /// it or when the client goes.
+    #[n(8)]
+    pub listen: Option<FxId>,
 }
 
 /// Structural edits that commit together or not at all. CDDL
@@ -135,6 +162,41 @@ pub enum ShowRequest {
         #[n(1)]
         offset: u64,
     },
+    /// Makes a new show the running show, as `Load` does. The new show has
+    /// a new ID, the running show's rate and clock, and the content of
+    /// `starter` for the engine's current I/O channels.
+    #[n(5)]
+    New {
+        /// The name.
+        #[n(0)]
+        name: String,
+        /// The content.
+        #[n(1)]
+        starter: Starter,
+    },
+    /// Gives the running show a new ID and this name, and stores it. The
+    /// stored show with the old ID stays.
+    #[n(6)]
+    SaveAs {
+        /// The new name.
+        #[n(0)]
+        name: String,
+    },
+    /// Removes a stored show. The running show does not change, also when
+    /// it has this ID.
+    #[n(7)]
+    Delete(#[n(0)] ShowId),
+    /// Renames a stored show. When the running show has this ID, it is
+    /// renamed too, as `Edit::RenameShow` does.
+    #[n(8)]
+    Rename {
+        /// The stored show.
+        #[n(0)]
+        show: ShowId,
+        /// The new name.
+        #[n(1)]
+        name: String,
+    },
 }
 
 /// A request about scenes. The engine turns it into edits or parameter
@@ -164,7 +226,8 @@ pub enum SceneRequest {
     /// Captures the running show into an existing scene, with its scope.
     #[n(1)]
     Update(#[n(0)] SceneId),
-    /// Recalls a scene. The engine runs the ramps.
+    /// Recalls a scene. The engine runs the ramps, makes it the last
+    /// scene and makes the scene after it the next scene.
     #[n(2)]
     Recall(#[n(0)] SceneId),
     /// Sets the scope of a scene. Its stored values do not change.
@@ -180,6 +243,30 @@ pub enum SceneRequest {
     /// Sets the show's recall safes.
     #[n(4)]
     Safes(#[n(0)] RecallScope),
+    /// Recalls the next scene (`ScenePointers::next`) as `Recall` does.
+    /// `Failed(NothingToRecall)` with no next scene; nothing changes then.
+    #[n(5)]
+    Go,
+    /// Moves the next scene one scene up in number order, with no recall.
+    /// From none it goes to the first scene; past the last, to none.
+    #[n(6)]
+    Next,
+    /// Moves the next scene one scene down in number order, with no
+    /// recall. From none it goes to the last scene; it stays on the first.
+    #[n(7)]
+    Previous,
+    /// Makes a scene the next scene, or clears the next scene. Next,
+    /// Previous and `SetNext` answer `Done` when the next scene stays.
+    #[n(8)]
+    SetNext(#[n(0)] Option<SceneId>),
+    /// Takes back the last recall (by `Recall` or `Go`, from any client,
+    /// MIDI or OSC): the values that it changed go back to their values
+    /// just before it, over the scene's ramp time, and the pointers go
+    /// back. Values that changed after the recall go back too. One level:
+    /// a second Undo fails. `Failed(NothingToRecall)` when there is no
+    /// recall to take back (`ScenePointers::undo` is false).
+    #[n(9)]
+    Undo,
 }
 
 /// A client request. CDDL `request`.
@@ -215,6 +302,166 @@ pub enum Request {
     /// A request between the two engines of a protected group.
     #[n(7)]
     Peer(#[n(0)] PeerRequest),
+    /// A request about the engine's host: its settings, its devices, its
+    /// plug-ins or a new session. The host answers it, not the engine. An
+    /// engine that follows in a protected group accepts it.
+    #[n(8)]
+    Host(#[n(0)] HostRequest),
+    /// A request about the engine's presets. It does not change the running
+    /// show: an engine that follows in a protected group answers it.
+    #[n(9)]
+    Preset(#[n(0)] PresetRequest),
+    /// Turns every solo off, in one delta. Answer: `Committed`, with the
+    /// current revision and no delta when no strip is soloed.
+    #[n(10)]
+    ClearSolo,
+}
+
+/// A request that the engine's host answers. CDDL `host-request`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(flat)]
+pub enum HostRequest {
+    /// Reads the settings. Answer: `HostSettings` with no effects.
+    #[n(0)]
+    Read,
+    /// Changes the settings, all or none. The host checks each value,
+    /// saves the settings and applies them. Answer: `HostSettings` with one
+    /// effect per change, in order, or `HostRefused` with the reason.
+    /// When an effect is [`HostEffect::NewSession`], a new session starts
+    /// after the answer.
+    #[n(1)]
+    Change(#[n(0)] Vec<HostChange>),
+    /// Lists the audio devices again. Answer: `Done` after the list. When
+    /// the backends changed, every client gets new capabilities first.
+    #[n(2)]
+    Devices,
+    /// Scans the plug-in folders again. Running racks keep playing. Answer:
+    /// `Done` when the scan ended; then the catalogue is the new one.
+    /// `Failed(Unsupported)` on a host that does not run plug-ins.
+    #[n(3)]
+    ScanPlugins,
+    /// Starts a new session, as the restart on the engine's machine does.
+    /// Answer: `Done`, then a new hello.
+    #[n(4)]
+    Restart,
+}
+
+/// One change of the host settings. CDDL `host-change`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(flat)]
+pub enum HostChange {
+    /// The block size, in frames, to ask a local device for: 1 to 1024.
+    /// A JACK server keeps its own.
+    #[n(0)]
+    Block(#[n(0)] u16),
+    /// The MIDI inputs to open, by port name.
+    #[n(1)]
+    MidiInputs(#[n(0)] Vec<String>),
+    /// The Tunnel interfaces of paths A and B, each `IPv4[/PREFIX]`: none
+    /// (Tunnel off), one or two.
+    #[n(2)]
+    TunnelInterfaces(#[n(0)] Vec<String>),
+    /// The AES67 interface, `IPv4[/PREFIX]`, or none.
+    #[n(3)]
+    Aes67Interface(#[n(0)] Option<String>),
+    /// The PTP priority1 (0 to 254) with which the host may be the AES67
+    /// grandmaster, or none: it only follows.
+    #[n(4)]
+    Aes67Master(#[n(0)] Option<u8>),
+    /// The DSP pool size, with the lead.
+    #[n(5)]
+    Workers(#[n(0)] std::num::NonZeroU16),
+    /// The admission budget, in percent of a block period: 1 to 100.
+    #[n(6)]
+    Budget(#[n(0)] u8),
+    /// The engine name that clients see.
+    #[n(7)]
+    Name(#[n(0)] String),
+    /// The MIDI outputs to send feedback to, by port name.
+    #[n(8)]
+    MidiOutputs(#[n(0)] Vec<String>),
+    /// The extra local devices that the clock device runs with, by UID, in
+    /// channel order: the complete new list (Core Audio only). A UID that
+    /// is already stored keeps its stored name and channel counts.
+    #[n(9)]
+    Devices(#[n(0)] Vec<String>),
+    /// The rack time floor of one row of the plug-in qualification table:
+    /// a rack is refused when it has less time than this in a block. A
+    /// block size that the default table does not have adds a row. Floor
+    /// 1 to 100 000 µs; block 1 to 256 frames.
+    #[n(10)]
+    RackFloor {
+        /// The platform of the row.
+        #[n(0)]
+        platform: RackPlatform,
+        /// The block size, in frames.
+        #[n(1)]
+        block: u16,
+        /// The floor, in microseconds.
+        #[n(2)]
+        floor_us: u32,
+    },
+    /// Removes every changed row: the default table is in use again.
+    #[n(11)]
+    ResetRackFloors,
+    /// The most plug-in worker processes for one show: 1 to 64.
+    #[n(12)]
+    PluginWorkers(#[n(0)] u16),
+}
+
+/// The platform of a row of the plug-in qualification table: one worker
+/// build, or racks with segments of both. CDDL `rack-platform`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum RackPlatform {
+    /// Native VST3 workers.
+    #[n(0)]
+    Native,
+    /// Windows VST3 workers under Wine.
+    #[n(1)]
+    Windows,
+    /// Racks with native and Windows segments.
+    #[n(2)]
+    Mixed,
+}
+
+impl HostChange {
+    /// When this change takes effect while the show runs on `clock`.
+    #[must_use]
+    pub const fn effect(&self, clock: &ClockSource) -> HostEffect {
+        match (self, clock) {
+            (Self::Block(_) | Self::Devices(_), ClockSource::Local(_))
+            | (Self::TunnelInterfaces(_), ClockSource::Tunnel)
+            | (Self::Aes67Interface(_) | Self::Aes67Master(_), ClockSource::Aes67 { .. })
+            | (
+                Self::Workers(_)
+                | Self::Budget(_)
+                | Self::RackFloor { .. }
+                | Self::ResetRackFloors
+                | Self::PluginWorkers(_),
+                _,
+            ) => HostEffect::NewSession,
+            (Self::Name(_), _) => HostEffect::NextStart,
+            _ => HostEffect::Now,
+        }
+    }
+}
+
+/// When a settings change takes effect. CDDL `host-effect`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum HostEffect {
+    /// At once, with no new session. A setting for a clock that does not
+    /// run now applies when it opens.
+    #[n(0)]
+    Now,
+    /// The host starts a new session for it. Audio stops for a moment.
+    #[n(1)]
+    NewSession,
+    /// When the engine program starts again (the engine name in DNS-SD and
+    /// Tunnel).
+    #[n(2)]
+    NextStart,
 }
 
 /// A request from the engine that follows to the engine in control of a

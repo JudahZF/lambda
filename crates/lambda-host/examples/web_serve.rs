@@ -11,6 +11,9 @@
 //! Then open `https://127.0.0.1:5291/` and accept the engine's certificate.
 //! `JACK_DEFAULT_SERVER` must name a JACK server: a private one, or one that
 //! does not run (the engine then runs without audio). Never the user's.
+//! On macOS the default Core Audio device exists, and a new data directory
+//! gets a show on it: write a running show first (the `starter_show`
+//! example of `lambda-model`).
 
 use std::env;
 use std::path::PathBuf;
@@ -44,7 +47,7 @@ fn serve(data: PathBuf, web: PathBuf, port: u16) -> Result<(), Box<dyn std::erro
     let host = Host::start(HostConfig {
         data: DataDir::At(data),
         calibration: Calibration::Never,
-        plugins: None,
+        ..HostConfig::default()
     })?;
     let server = Server::start(
         host.hub(),

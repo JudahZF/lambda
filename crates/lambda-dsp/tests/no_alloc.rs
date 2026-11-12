@@ -1,15 +1,17 @@
-//! Real-time rule: FX and base controls, processing and reset do not allocate
-//! or free. Instances and buffers are made outside the allocation guard.
+//! Real-time rule: FX and base controls, processing, meters and reset do not
+//! allocate or free. Instances and buffers are made outside the allocation guard.
 
 use std::hint::black_box;
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use lambda_dsp::base::{
-    AlignmentDelay, Base, GainStage, Mute, Pan, PeakMeter, Polarity, Send, alignment_samples,
-    balance_gains, pan_gains, sum_into,
+    AlignmentDelay, Base, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, PeakMeter,
+    Polarity, Send, StereoImage, StereoMode, balance_gains, delay_samples, pan_gains, sum_into,
 };
+use lambda_dsp::generator::Generator;
 use lambda_dsp::{
-    Fx, FxKind, Kernel, KernelConfig, MAX_BLOCK_FRAMES, ParamDesc, ParamId, SampleRate, Width,
+    Fx, FxKind, Kernel, KernelConfig, MAX_BLOCK_FRAMES, MAX_METERS, ParamDesc, ParamId, Response,
+    SampleRate, Transfer, Width,
 };
 
 #[global_allocator]
@@ -27,6 +29,45 @@ fn check_parameters(params: &[ParamDesc], mut run: impl FnMut(ParamId, f32, usiz
     }
 }
 
+/// A view builds the curves of each visible effect and draws about 200
+/// points of each per frame: building and evaluating do not allocate.
+#[test]
+fn curves_build_and_evaluate_without_allocation() {
+    let params = [
+        (ParamId(18), 2_000.0),
+        (ParamId(19), 6.0),
+        (ParamId(2), 4.0),
+    ];
+    let points = || (0..200_u16).map(|n| 20.0 * 1_000.0_f32.powf(f32::from(n) / 199.0));
+    for kind in FxKind::ALL {
+        for rate in SampleRate::ALL {
+            assert_no_alloc(|| {
+                let responses = [
+                    Response::new(kind, params, rate),
+                    Response::full_range(kind, params, rate),
+                ];
+                for response in responses.iter().flatten() {
+                    for freq_hz in points() {
+                        black_box(response.db(freq_hz));
+                        for band in 0..response.band_count() {
+                            black_box(response.band_db(band, freq_hz));
+                            black_box(response.band_hz(band));
+                        }
+                    }
+                }
+                if let Some(transfer) = Transfer::new(kind, params, rate) {
+                    for level in points() {
+                        for band in 0..transfer.band_count() {
+                            black_box(transfer.output_db(band, -100.0 + level / 200.0));
+                        }
+                    }
+                    black_box(transfer.crossovers_hz());
+                }
+            });
+        }
+    }
+}
+
 #[test]
 fn every_fx_control_process_and_reset_is_allocation_free() {
     for kind in FxKind::KERNELS {
@@ -36,6 +77,10 @@ fn every_fx_control_process_and_reset_is_allocation_free() {
                 let mut fx = Fx::new(kind, &config).unwrap();
                 let mut left = [0.0; MAX_BLOCK_FRAMES];
                 let mut right = [0.0; MAX_BLOCK_FRAMES];
+                let key = [0.5; MAX_BLOCK_FRAMES];
+                let mut listen_left = [0.0; MAX_BLOCK_FRAMES];
+                let mut listen_right = [0.0; MAX_BLOCK_FRAMES];
+                let mut meters = [0.0; MAX_METERS];
                 check_parameters(kind.params(), |id, value, frames| {
                     fx.set_param(id, value);
                     left[..frames].fill(0.25);
@@ -43,6 +88,17 @@ fn every_fx_control_process_and_reset_is_allocation_free() {
                     let mut channels = [&mut left[..frames], &mut right[..frames]];
                     fx.process(&mut channels[..width.channels()]);
                     black_box(fx.gain_reduction_db());
+                    // The keyed call with a listen output, for the kinds that
+                    // take a key and for the default of the others.
+                    let mut channels = [&mut left[..frames], &mut right[..frames]];
+                    let mut sides = [&mut listen_left[..frames], &mut listen_right[..frames]];
+                    fx.process_keyed(
+                        &mut channels[..width.channels()],
+                        Some(&[&key[..frames]]),
+                        Some(&mut sides),
+                    );
+                    fx.meters(&mut meters);
+                    black_box(&meters);
                     black_box(&channels);
                 });
                 assert_no_alloc(|| {
@@ -89,7 +145,11 @@ fn direct_base_primitives_are_allocation_free_at_control_endpoints() {
     for rate in SampleRate::ALL {
         for width in Width::ALL {
             let mut gains = [GainStage::new(rate, 0.0), GainStage::new(rate, 0.0)];
-            let mut delays = [AlignmentDelay::new(rate), AlignmentDelay::new(rate)];
+            // A channel alignment ring and a bus delay ring.
+            let mut delays = [
+                AlignmentDelay::new(rate, MAX_ALIGNMENT_MS),
+                AlignmentDelay::new(rate, MAX_BUS_DELAY_MS),
+            ];
             let mut mutes = [Mute::new(rate), Mute::new(rate)];
             let mut pan = Pan::new(rate);
             let mut send = Send::new(rate);
@@ -102,12 +162,12 @@ fn direct_base_primitives_are_allocation_free_at_control_endpoints() {
             let mut sum_right = [0.0; MAX_BLOCK_FRAMES];
             for (gain_db, delay_ms, position, polarity, muted, sum_gain) in [
                 (f32::NEG_INFINITY, 0.0, -1.0, Polarity::Normal, false, 0.0),
-                (24.0, 10.0, 1.0, Polarity::Inverted, true, 1.0),
+                (24.0, MAX_BUS_DELAY_MS, 1.0, Polarity::Inverted, true, 1.0),
                 (0.0, 0.0, 0.0, Polarity::Normal, false, 1.0),
             ] {
                 for frames in BLOCK_SIZES {
                     assert_no_alloc(|| {
-                        let delay_samples = alignment_samples(rate, delay_ms);
+                        let delay_samples = delay_samples(rate, delay_ms, MAX_BUS_DELAY_MS);
                         for side in 0..width.channels() {
                             gains[side].set_gain_db(gain_db);
                             delays[side].set_delay_samples(delay_samples);
@@ -175,5 +235,44 @@ fn direct_base_primitives_are_allocation_free_at_control_endpoints() {
                 meter.reset();
             });
         }
+    }
+}
+
+/// The stereo image of a channel: mode changes, width ramps and reset do
+/// not allocate.
+#[test]
+fn stereo_image_is_allocation_free() {
+    for rate in SampleRate::ALL {
+        let mut image = StereoImage::new(rate);
+        let mut left = [0.25; MAX_BLOCK_FRAMES];
+        let mut right = [-0.125; MAX_BLOCK_FRAMES];
+        for (index, mode) in StereoMode::ALL.into_iter().enumerate() {
+            for frames in BLOCK_SIZES {
+                assert_no_alloc(|| {
+                    image.set_mode(mode);
+                    image.set_width(if index % 2 == 0 { 0.0 } else { 1.0 });
+                    image.process(&mut left[..frames], &mut right[..frames]);
+                    black_box((&left, &right));
+                });
+            }
+        }
+        assert_no_alloc(|| image.reset());
+    }
+}
+
+/// The signal generator: every parameter, each kind, rendering and the
+/// silent check do not allocate.
+#[test]
+fn generator_is_allocation_free() {
+    for rate in SampleRate::ALL {
+        let mut generator = Generator::new(rate);
+        let mut out = [0.0; MAX_BLOCK_FRAMES];
+        generator.set_param(ParamId(4), 1.0);
+        check_parameters(Generator::PARAMS, |id, value, frames| {
+            generator.set_param(id, value);
+            generator.render(&mut out[..frames]);
+            black_box((&out, generator.is_silent()));
+        });
+        assert_no_alloc(|| generator.reset());
     }
 }

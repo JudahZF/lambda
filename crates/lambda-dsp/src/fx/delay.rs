@@ -453,7 +453,7 @@ impl Kernel for Delay {
         ),
         ParamDesc::linear(4, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
         ParamDesc::toggle(5, "sync", "Sync", false),
-        ParamDesc::linear(6, "tempo_bpm", "Tempo", Unit::None, 30.0, 300.0, 120.0),
+        ParamDesc::linear(6, "tempo_bpm", "Tempo", Unit::Bpm, 30.0, 300.0, 120.0),
         ParamDesc::choice(7, "division", "Division", DIVISIONS, 2),
         ParamDesc::linear(8, "low_cut_hz", "Low cut", Unit::Hz, 0.0, 2_000.0, 120.0),
         ParamDesc::toggle(9, "ping_pong", "Ping-pong", false),

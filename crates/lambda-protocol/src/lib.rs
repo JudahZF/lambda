@@ -12,10 +12,12 @@
 
 mod aes67;
 mod capabilities;
+mod editor;
 mod hello;
 mod host;
 mod message;
 mod plugin;
+mod preset;
 mod request;
 mod response;
 mod stream;
@@ -26,23 +28,33 @@ pub use aes67::{
 };
 pub use capabilities::{
     Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities, DspLoad, EngineKind,
-    FxSupport,
+    FxSupport, KeyLag, MeterSupport,
+};
+pub use editor::{
+    EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,
 };
 pub use hello::{
     ClientHello, ClientToken, EngineHello, EngineId, PROTOCOL_VERSION, ProtocolVersion, Refusal,
     RefusalReason, RunId,
 };
 pub use host::{
-    ClockReport, HostFault, HostReport, InputReport, NotReady, ProtectSide, RedundancyReport,
-    RedundancyState,
+    ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, NotReady,
+    PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState,
 };
 pub use message::{ClientMessage, EngineMessage};
-pub use plugin::{PluginParam, PluginRequest, RackFault, RackReport, RackState};
+pub use plugin::{
+    EditorState, ParamText, PluginLive, PluginParam, PluginRequest, RackFault, RackReport,
+    RackState,
+};
+pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
 pub use request::{
-    Chunk, MAX_CHUNK, MAX_SHOW_BYTES, PeerRequest, PeerStatus, Request, RequestId, SceneRequest,
-    ShowRequest, StateMode, Subscribe, Transaction,
+    Chunk, HostChange, HostEffect, HostRequest, MAX_CHUNK, MAX_SHOW_BYTES, PeerRequest, PeerStatus,
+    RackPlatform, Request, RequestId, SceneRequest, ShowRequest, StateMode, Subscribe, Transaction,
 };
 pub use response::{
     Accepted, Failure, Limit, Reason, Rejected, Response, Revision, ShowEntry, Subscribed,
 };
-pub use stream::{Delta, DspTime, FxReduction, MeterFrame, StripMeters, Telemetry, TunnelCounters};
+pub use stream::{
+    Delta, DspTime, FxMeter, FxMeters, FxReduction, MeterFrame, MeterTap, SPECTRUM_BANDS, Spectrum,
+    SpectrumTap, StripMeters, TapLimit, Telemetry, TunnelCounters, spectrum_band_hz,
+};

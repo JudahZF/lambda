@@ -38,7 +38,7 @@ range are a caller precondition.
 | 3 | `high_cut_hz` | High cut | Hz | 20 | 20000 | 8000 | Log | continuous | Transform to low-pass pole, then ramp the pole for 20 ms |
 | 4 | `mix_percent` | Mix | % | 0 | 100 | 100 | Linear | continuous | Divide by 100, then ramp linear wet fraction for 20 ms |
 | 5 | `sync` | Sync | none | 0 | 1 | 0 | Linear | toggle | Store immediately; crossfade to the resulting fixed tap for 20 ms |
-| 6 | `tempo_bpm` | Tempo | none (numeric BPM) | 30 | 300 | 120 | Linear | continuous | Store immediately; crossfade to the resulting fixed tap for 20 ms when sync is on |
+| 6 | `tempo_bpm` | Tempo | BPM | 30 | 300 | 120 | Linear | continuous | Store immediately; crossfade to the resulting fixed tap for 20 ms when sync is on |
 | 7 | `division` | Division | none | 0 | 10 | 2 | Linear | choice (labels below) | Store immediately; crossfade to the resulting fixed tap for 20 ms when sync is on |
 | 8 | `low_cut_hz` | Low cut | Hz | 0 | 2000 | 120 | Linear | continuous | Transform to high-pass pole and bypass amount; ramp both for 20 ms |
 | 9 | `ping_pong` | Ping-pong | none | 0 | 1 | 0 | Linear | toggle | Ramp the cross-channel feedback fraction for 20 ms; no audio effect in mono |
@@ -46,8 +46,8 @@ range are a caller precondition.
 | 11 | `age_percent` | Age | % | 0 | 100 | 25 | Linear | continuous | Ramp in percent for 20 ms; the analogue design follows every 32 frames |
 | 12 | `noise` | Noise | none | 0 | 1 | 0 | Linear | toggle | None; applies on the next frame; only with an analogue character |
 
-`Unit` has no BPM variant. `tempo_bpm` therefore uses `Unit::None`; the key
-and this contract specify BPM. There is no clock input, tap detector, or
+`tempo_bpm` uses `Unit::Bpm` (changed from `Unit::None` on 9 November
+2026; the key and ID are the same). It takes any value in range. There is no clock input, tap detector, or
 transport phase in this kernel. The host can supply a measured tempo
 through parameter 6. Sync computes an interval, not a grid-aligned onset.
 

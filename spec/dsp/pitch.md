@@ -27,19 +27,22 @@ caller precondition.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `mix_percent` | Mix | % | 0 | 100 | 50 | Linear | continuous | Divide by 100; 20 ms linear ramp of the wet fraction |
 | 2 | `feedback_percent` | Feedback | % | 0 | 75 | 0 | Linear | continuous | Divide by 100; 20 ms linear ramp of the feedback gain |
-| 17 | `voice_a_semitones` | Voice A pitch | none (semitones) | −12 | 12 | 0 | Linear | continuous | Not smoothed (see below) |
-| 18 | `voice_a_fine_cents` | Voice A fine | none (cents) | −50 | 50 | 9 | Linear | continuous | Not smoothed |
+| 17 | `voice_a_semitones` | Voice A pitch | semitones | −12 | 12 | 0 | Linear | continuous | Not smoothed (see below) |
+| 18 | `voice_a_fine_cents` | Voice A fine | cents | −50 | 50 | 9 | Linear | continuous | Not smoothed |
 | 19 | `voice_a_delay_ms` | Voice A delay | ms | 0 | 500 | 0 | Linear | continuous | Convert to frames; 20 ms linear ramp in frames |
 | 20 | `voice_a_level_db` | Voice A level | dB | −inf | 0 | 0 | Linear | continuous | Convert to linear gain; 20 ms linear ramp of the gain |
 | 21 | `voice_a_pan_percent` | Voice A pan | % | −100 | 100 | −60 | Linear | continuous | Divide by 100; 20 ms linear ramp of the position |
-| 33 | `voice_b_semitones` | Voice B pitch | none (semitones) | −12 | 12 | 0 | Linear | continuous | Not smoothed |
-| 34 | `voice_b_fine_cents` | Voice B fine | none (cents) | −50 | 50 | −9 | Linear | continuous | Not smoothed |
+| 33 | `voice_b_semitones` | Voice B pitch | semitones | −12 | 12 | 0 | Linear | continuous | Not smoothed |
+| 34 | `voice_b_fine_cents` | Voice B fine | cents | −50 | 50 | −9 | Linear | continuous | Not smoothed |
 | 35 | `voice_b_delay_ms` | Voice B delay | ms | 0 | 500 | 10 | Linear | continuous | As ID 19 |
 | 36 | `voice_b_level_db` | Voice B level | dB | −inf | 0 | 0 | Linear | continuous | As ID 20 |
 | 37 | `voice_b_pan_percent` | Voice B pan | % | −100 | 100 | 60 | Linear | continuous | As ID 21 |
 
-`Unit` has no semitone or cent variant, so IDs 17, 18, 33 and 34 use
-`Unit::None`; the keys name the unit. The defaults are a doubler: ±9 cents,
+IDs 17 and 33 use `Unit::Semitones` and IDs 18 and 34 use `Unit::Cents`
+(changed from `Unit::None` on 9 November 2026; the keys and IDs are the
+same). The interval and fine tune take any value in range; they have no
+step. Group `Voice A` (index 1) holds IDs 17–21 and group `Voice B`
+(index 2) holds IDs 33–37. The defaults are a doubler: ±9 cents,
 voice B 10 ms later than voice A, panned ±60 %, mix 50 %. A level of −inf
 dB turns a voice off.
 

@@ -7,10 +7,10 @@
 //! a residual to a 32-frame delay of the compressed signal, so colour 0 is an
 //! exact delay and the latency is the same for every model.
 
-use super::dynamics::{high_pass_coefficient, time_step};
+use super::dynamics::{KeyFrame, high_pass_coefficient, parallel_gain, time_step, write_listen};
 use super::saturation::{HALF_BAND_ODD, PHASE_TAPS};
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
+    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
     db_to_gain, flush_subnormal, gain_to_db,
 };
 
@@ -141,6 +141,39 @@ struct Model {
     /// The two-stage release is always on, not only with auto release.
     always_two_stage: bool,
     colour: Colour,
+}
+
+impl Model {
+    /// The reduction target in dB for a level `over` dB above the
+    /// threshold. A feedback model reads `over` after the last reduction.
+    fn target_db(&self, over: f32, ratio: f32) -> f32 {
+        let slope = match self.topology {
+            Topology::FeedForward => 1.0 - ratio.recip(),
+            Topology::Feedback => ratio - 1.0,
+        };
+        slope * self.knee.excess(over)
+    }
+
+    /// The settled reduction in dB for a level `over` dB above the
+    /// threshold. A feedback model settles where `R = target(over - R)`:
+    /// `R - target(over - R)` rises with `R`, so bisection finds it in
+    /// `0..=target(over)`.
+    fn settled_db(&self, over: f32, ratio: f32) -> f32 {
+        let open = self.target_db(over, ratio);
+        if self.topology == Topology::FeedForward {
+            return open;
+        }
+        let (mut low, mut high) = (0.0_f32, open);
+        for _ in 0..40 {
+            let middle = 0.5 * (low + high);
+            if middle < self.target_db(over - middle, ratio) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        0.5 * (low + high)
+    }
 }
 
 const ANY_RATIO: Rule = Rule::Range(1.0, 20.0);
@@ -500,9 +533,102 @@ pub struct CharacterCompressor {
     channels: [ChannelState; 2],
     cursor: usize,
     meter: f32,
+    /// The largest detector level of the last block, in dB.
+    detector_db: f32,
 }
 
 impl CharacterCompressor {
+    /// One block, keyed from `key` or from the audio. See
+    /// [`Kernel::process_keyed`].
+    fn run(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        key: Option<&[&[f32]]>,
+        mut listen: Option<&mut [&mut [f32]]>,
+    ) {
+        let model = self.model();
+        let feedback = model.topology == Topology::Feedback;
+        let channel_count = self.channel_count.min(channels.len());
+        self.meter = 0.0;
+        self.detector_db = f32::NEG_INFINITY;
+        for frame in 0..channels[0].len() {
+            let threshold = self.threshold.tick();
+            let ratio = self.ratio.tick();
+            if !self.makeup.is_settled() {
+                self.makeup_gain = db_to_gain(self.makeup.tick());
+            }
+            let colour_moving = !self.colour.is_settled();
+            let amount = self.colour.tick() * 0.01;
+            if colour_moving && matches!(model.colour, Colour::Drive { .. }) {
+                self.shaper = Shaper::for_model(model.colour, amount);
+            }
+            let mix = self.mix.tick() * 0.01;
+            let hold = f64::from(self.hold.tick());
+            let key_coefficient = self.key_coefficient.tick();
+            let key_blend = self.key_blend.tick();
+
+            let input = KeyFrame::read(channels, key, frame);
+            let mut keys = [0.0_f32; 2];
+            let mut peak = 0.0_f32;
+            for ((state, sample), out) in
+                self.channels.iter_mut().zip(input.samples()).zip(&mut keys)
+            {
+                *out = state.key(*sample, key_coefficient, key_blend);
+                peak = peak.max(out.abs());
+            }
+            write_listen(&mut listen, frame, &keys[..input.len]);
+            self.detectors.tick(peak, self.rms_step, self.vu_step);
+            let level = self.detectors.level_db(model.detector, peak);
+            self.detector_db = self.detector_db.max(level);
+
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "the reduction is a bounded dB control value"
+            )]
+            let (over, attack, release) = if feedback {
+                // The loop gain is `ratio`; a step of at most 1/ratio keeps
+                // the loop monotone.
+                let limit = f64::from(ratio.recip());
+                (
+                    level - threshold - self.follower.reduction as f32,
+                    self.steps.attack.min(limit),
+                    self.steps.release.min(limit),
+                )
+            } else {
+                (level - threshold, self.steps.attack, self.steps.release)
+            };
+            let target = f64::from(model.target_db(over, ratio));
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "the reduction is a bounded dB control value"
+            )]
+            let reduction = self
+                .follower
+                .tick(target, self.steps, attack, release, hold) as f32;
+            self.meter = self.meter.max(reduction);
+
+            let blend = match model.colour {
+                Colour::Blend { .. } => amount,
+                Colour::Reactive { .. } => amount * (0.25 + 0.75 * (reduction / 15.0).min(1.0)),
+                Colour::Drive { .. } => 1.0,
+            };
+            let audio = FrameAudio {
+                gain: db_to_gain(-reduction),
+                blend,
+                makeup: self.makeup_gain,
+                mix,
+                dc: self.dc,
+            };
+            for (state, channel) in self.channels[..channel_count]
+                .iter_mut()
+                .zip(channels.iter_mut())
+            {
+                channel[frame] = state.process(channel[frame], self.cursor, &self.shaper, audio);
+            }
+            self.cursor = (self.cursor + 1) % PHASE_TAPS;
+        }
+    }
+
     fn model(&self) -> &'static Model {
         &MODELS[self.model]
     }
@@ -539,6 +665,41 @@ impl CharacterCompressor {
     }
 }
 
+/// The settled static curve of a [`CharacterCompressor`], without the
+/// colour stage.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CharacterCurve {
+    model: &'static Model,
+    threshold: f32,
+    /// The ratio after the model's rule.
+    ratio: f32,
+    makeup_gain: f32,
+    mix: f32,
+}
+
+impl CharacterCurve {
+    /// The output level for a detector level of `input_db`, both in dBFS.
+    pub(crate) fn output_db(&self, input_db: f32) -> f32 {
+        let reduction = self.model.settled_db(input_db - self.threshold, self.ratio);
+        let wet = self.makeup_gain * db_to_gain(-reduction);
+        input_db + gain_to_db(parallel_gain(self.mix, wet))
+    }
+}
+
+impl CharacterCompressor {
+    /// The settled static curve. At a settled level the follower output is
+    /// the target: the slow stage holds at most half of it.
+    pub(crate) fn transfer(&self) -> CharacterCurve {
+        CharacterCurve {
+            model: self.model(),
+            threshold: self.threshold.value(),
+            ratio: self.ratio.value(),
+            makeup_gain: self.makeup_gain,
+            mix: self.mix.value() * 0.01,
+        }
+    }
+}
+
 impl Kernel for CharacterCompressor {
     const PARAMS: &'static [ParamDesc] = &[
         ParamDesc::choice(1, "model", "Model", MODEL_LABELS, 0),
@@ -558,7 +719,7 @@ impl Kernel for CharacterCompressor {
             25.0,
         ),
         ParamDesc::linear(9, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
-        ParamDesc::toggle(10, "key_hp_enabled", "Key high-pass", false),
+        ParamDesc::toggle(10, "key_hp_enabled", "Key high-pass", false).in_group("Key filter", 1),
         ParamDesc::log(
             11,
             "key_hp_freq_hz",
@@ -567,8 +728,11 @@ impl Kernel for CharacterCompressor {
             20.0,
             2_000.0,
             80.0,
-        ),
+        )
+        .in_group("Key filter", 1),
     ];
+
+    const METERS: &'static [MeterDesc] = &[MeterDesc::DETECTOR];
 
     #[allow(
         clippy::cast_possible_truncation,
@@ -614,6 +778,7 @@ impl Kernel for CharacterCompressor {
             channels: std::array::from_fn(|_| ChannelState::default()),
             cursor: 0,
             meter: 0.0,
+            detector_db: f32::NEG_INFINITY,
         };
         kernel.apply_model();
         kernel.reset();
@@ -660,89 +825,16 @@ impl Kernel for CharacterCompressor {
     }
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        let model = self.model();
-        let feedback = model.topology == Topology::Feedback;
-        let channel_count = self.channel_count.min(channels.len());
-        self.meter = 0.0;
-        for frame in 0..channels[0].len() {
-            let threshold = self.threshold.tick();
-            let ratio = self.ratio.tick();
-            if !self.makeup.is_settled() {
-                self.makeup_gain = db_to_gain(self.makeup.tick());
-            }
-            let colour_moving = !self.colour.is_settled();
-            let amount = self.colour.tick() * 0.01;
-            if colour_moving && matches!(model.colour, Colour::Drive { .. }) {
-                self.shaper = Shaper::for_model(model.colour, amount);
-            }
-            let mix = self.mix.tick() * 0.01;
-            let hold = f64::from(self.hold.tick());
-            let key_coefficient = self.key_coefficient.tick();
-            let key_blend = self.key_blend.tick();
+        self.run(channels, None, None);
+    }
 
-            let mut peak = 0.0_f32;
-            for (state, channel) in self.channels[..channel_count]
-                .iter_mut()
-                .zip(channels.iter())
-            {
-                let key = state.key(channel[frame], key_coefficient, key_blend);
-                peak = peak.max(key.abs());
-            }
-            self.detectors.tick(peak, self.rms_step, self.vu_step);
-            let level = self.detectors.level_db(model.detector, peak);
-
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "the reduction is a bounded dB control value"
-            )]
-            let (over, slope, attack, release) = if feedback {
-                // The loop gain is `ratio`; a step of at most 1/ratio keeps
-                // the loop monotone.
-                let limit = f64::from(ratio.recip());
-                (
-                    level - threshold - self.follower.reduction as f32,
-                    ratio - 1.0,
-                    self.steps.attack.min(limit),
-                    self.steps.release.min(limit),
-                )
-            } else {
-                (
-                    level - threshold,
-                    1.0 - ratio.recip(),
-                    self.steps.attack,
-                    self.steps.release,
-                )
-            };
-            let target = f64::from(slope * model.knee.excess(over));
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "the reduction is a bounded dB control value"
-            )]
-            let reduction = self
-                .follower
-                .tick(target, self.steps, attack, release, hold) as f32;
-            self.meter = self.meter.max(reduction);
-
-            let blend = match model.colour {
-                Colour::Blend { .. } => amount,
-                Colour::Reactive { .. } => amount * (0.25 + 0.75 * (reduction / 15.0).min(1.0)),
-                Colour::Drive { .. } => 1.0,
-            };
-            let audio = FrameAudio {
-                gain: db_to_gain(-reduction),
-                blend,
-                makeup: self.makeup_gain,
-                mix,
-                dc: self.dc,
-            };
-            for (state, channel) in self.channels[..channel_count]
-                .iter_mut()
-                .zip(channels.iter_mut())
-            {
-                channel[frame] = state.process(channel[frame], self.cursor, &self.shaper, audio);
-            }
-            self.cursor = (self.cursor + 1) % PHASE_TAPS;
-        }
+    fn process_keyed(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        key: Option<&[&[f32]]>,
+        listen: Option<&mut [&mut [f32]]>,
+    ) {
+        self.run(channels, key, listen);
     }
 
     fn reset(&mut self) {
@@ -767,10 +859,17 @@ impl Kernel for CharacterCompressor {
         }
         self.cursor = 0;
         self.meter = 0.0;
+        self.detector_db = f32::NEG_INFINITY;
     }
 
     fn gain_reduction_db(&self) -> f32 {
         self.meter
+    }
+
+    fn meters(&self, values: &mut [f32]) {
+        if let Some(value) = values.first_mut() {
+            *value = self.detector_db;
+        }
     }
 }
 
@@ -1355,6 +1454,29 @@ mod tests {
                 kernel.process(&mut [&mut left, &mut right]);
             }
             assert!(left.iter().chain(&right).all(|&x| x == 0.0));
+        }
+    }
+
+    /// Spec "Meters": all three detectors read a constant level, so every
+    /// model's detector meter reads it, feedback models included. Reset
+    /// clears it.
+    #[test]
+    fn detector_meter_reads_the_model_detector_level() {
+        for rate in SampleRate::ALL {
+            for model in 0..MODELS.len() {
+                let mut kernel = kernel(rate, Width::Mono, &[(1, model as f32), (2, -30.0)]);
+                settle(&mut kernel, -12.0, rate.hz() as usize * 3 / 10);
+                let mut values = [f32::NAN];
+                kernel.meters(&mut values);
+                assert!(
+                    (values[0] + 12.0).abs() < 0.05,
+                    "{rate:?} model {model}: {} dB",
+                    values[0]
+                );
+                kernel.reset();
+                kernel.meters(&mut values);
+                assert_eq!(values[0], f32::NEG_INFINITY);
+            }
         }
     }
 }

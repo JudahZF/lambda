@@ -40,17 +40,21 @@ minicbor.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", features = ["thread"] }
-# The plug-in supervisor (Linux only, product plan D4).
+# Windows plug-ins under Wine (Linux only, product plan D4).
+sp-wine.workspace = true
+# The streamed plug-in editor (Linux): the window streamer's protocol and its pixels.
+sp-window-stream.workspace = true
+miniz_oxide.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# geteuid for the local socket's peer check.
+rustix = { version = "1.1", features = ["process"] }
+# The plug-in supervisor (Linux and macOS, product plan D4).
 sp-rack-lane.workspace = true
 sp-shared-memory.workspace = true
 sp-shared-memory-os.workspace = true
 sp-supervisor.workspace = true
 sp-protocol.workspace = true
-sp-wine.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-# geteuid for the local socket's peer check.
-rustix = { version = "1.1", features = ["process"] }
 
 [dev-dependencies]
 assert_no_alloc = "1.1.2"

@@ -3,6 +3,7 @@
 mod base;
 mod data;
 mod fx;
+mod generator;
 mod stimulus;
 
 use std::{
@@ -53,7 +54,8 @@ pub enum Error {
     Difference(PathBuf),
 }
 
-/// Renders every kind and base operation without writing to disk.
+/// Renders every kind, the base operations and the signal generator
+/// without writing to disk.
 ///
 /// # Errors
 /// Returns an error if a built-in case or its encoding is invalid.
@@ -62,6 +64,7 @@ pub fn render() -> Result<Vec<RenderedFile>, Error> {
     for kind in lambda_dsp::FxKind::KERNELS {
         bundles.push(fx::render(kind)?);
     }
+    bundles.push(generator::render()?);
     let mut files = Vec::with_capacity(bundles.len() + 1);
     for (name, mut bundle) in bundles {
         files.push(encode(&name, &mut bundle)?);
@@ -204,9 +207,12 @@ mod tests {
         }) {
             let bundle: Bundle = minicbor::decode(&file.bytes).expect("decode reference bundle");
             for case in &bundle.cases {
-                let input = unpack(
-                    &bundle.audio[case.input[0].reference.expect("input table index") as usize],
-                );
+                // The generator has no input; its checks are sample checks.
+                let Some(first) = case.input.first() else {
+                    continue;
+                };
+                let input =
+                    unpack(&bundle.audio[first.reference.expect("input table index") as usize]);
                 let output = unpack(
                     &bundle.audio[case.expected[0].reference.expect("output table index") as usize],
                 );
@@ -341,7 +347,14 @@ mod tests {
         }
     }
 
+    /// The committed bytes come from `x86_64` Linux. Kernels call the
+    /// platform maths library, so other platforms differ in the last bits
+    /// (`vector-format.md`).
     #[test]
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        ignore = "the committed bytes are exact only on x86_64 Linux"
+    )]
     fn committed_vectors_match_the_kernels() {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors");
         check(&directory).expect("reference vectors changed: run lambda-vectors generate");
@@ -371,7 +384,7 @@ mod tests {
         let first = render().expect("first render");
         let second = render().expect("second render");
         assert_eq!(first, second);
-        assert_eq!(first.len(), lambda_dsp::FxKind::KERNELS.len() + 2);
+        assert_eq!(first.len(), lambda_dsp::FxKind::KERNELS.len() + 3);
         let size: usize = first.iter().map(|file| file.bytes.len()).sum();
         // About 300 kB per kind keeps the set reviewable.
         assert!(size <= 10_000_000, "reference set is {size} bytes");
@@ -405,8 +418,14 @@ mod tests {
             let bundle: Bundle = decoder.decode().expect("decode complete CBOR map");
             assert_eq!(decoder.position(), file.bytes.len());
             assert_eq!(bundle.version, 1);
+            // The generator has no input: its cases have width 0.
+            let widths: &[u8] = if bundle.kind == generator::KIND {
+                &[0]
+            } else {
+                &[1, 2]
+            };
             for rate in lambda_dsp::SampleRate::ALL {
-                for width in [1, 2] {
+                for &width in widths {
                     assert!(
                         bundle
                             .cases

@@ -2,8 +2,7 @@
 
 use std::fmt;
 
-use crate::ParamDesc;
-use crate::ParamId;
+use crate::{MeterDesc, ParamDesc, ParamId};
 
 /// The largest block that the engine gives to a kernel, in frames.
 pub const MAX_BLOCK_FRAMES: usize = 1024;
@@ -127,13 +126,18 @@ impl KernelConfig {
 ///
 /// # Real-time rules
 ///
-/// `new` may allocate. `set_param`, `process`, `reset` and
-/// `gain_reduction_db` run on a DSP worker: they must not allocate, free,
+/// `new` may allocate. `set_param`, `process`, `process_keyed`, `reset`,
+/// `gain_reduction_db` and `meters` run on a DSP worker: they must not allocate, free,
 /// lock, do I/O or block, and must not panic on valid input. Keep all state
 /// free of subnormal numbers (see [`crate::flush_subnormal`]).
 pub trait Kernel: Send + fmt::Debug {
     /// The parameter descriptors. IDs are unique and stable within the kind.
     const PARAMS: &'static [ParamDesc];
+
+    /// The meter values that [`Kernel::meters`] gives, in that order. IDs
+    /// are unique and stable within the kind. At most
+    /// [`MAX_METERS`](crate::MAX_METERS).
+    const METERS: &'static [MeterDesc] = &[];
 
     /// The latency that the kernel adds, in frames. It is fixed for the kind
     /// and rate and does not depend on parameter values.
@@ -156,6 +160,25 @@ pub trait Kernel: Send + fmt::Debug {
     /// `1..=max_frames` frames.
     fn process(&mut self, channels: &mut [&mut [f32]]);
 
+    /// Processes one block in place with a side-chain key, and writes the
+    /// key after the key filter to `listen` (`spec/dsp/dynamics.md`,
+    /// "External key").
+    ///
+    /// `key` holds 1 or 2 read-only key channels with the frames of
+    /// `channels`, or is `None`: the kernel then keys from its own input,
+    /// bit-identical to [`Kernel::process`]. `listen`, if given, holds 2
+    /// channels with those frames; the kernel writes one per key channel.
+    /// A kind that takes no key ([`crate::FxKind::takes_key`]) keeps this
+    /// default: it ignores the key and writes no listen.
+    fn process_keyed(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        _key: Option<&[&[f32]]>,
+        _listen: Option<&mut [&mut [f32]]>,
+    ) {
+        self.process(channels);
+    }
+
     /// Clears all signal state (filter histories, envelopes, delay lines).
     /// Parameter values stay, and smoothers jump to their targets.
     fn reset(&mut self);
@@ -165,6 +188,11 @@ pub trait Kernel: Send + fmt::Debug {
     fn gain_reduction_db(&self) -> f32 {
         0.0
     }
+
+    /// Writes the meter values of the last block into `values`, one per
+    /// entry of [`Kernel::METERS`], in that order and in its units. Leaves
+    /// other entries unchanged. It does not change the kernel state.
+    fn meters(&self, _values: &mut [f32]) {}
 }
 
 /// Test helpers for kernel modules.
