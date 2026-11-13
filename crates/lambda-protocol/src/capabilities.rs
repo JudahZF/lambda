@@ -206,6 +206,46 @@ pub struct Capabilities {
     /// ([`crate::PluginRequest::OpenEditor`]). Absent: it does not.
     #[n(14)]
     pub plugin_editors: Option<EditorMode>,
+    /// Key 15: the largest channel alignment delay that the engine runs, in
+    /// ms. The engine clamps a larger show value to it. Absent:
+    /// [`DEFAULT_CHANNEL_DELAY_MS`], as on the Qubit role.
+    #[cbor(n(15), with = "channel_delay", has_nil)]
+    pub max_channel_delay_ms: f32,
+}
+
+/// The largest channel alignment delay of an engine that does not state one
+/// ([`Capabilities::max_channel_delay_ms`]), in ms.
+pub const DEFAULT_CHANNEL_DELAY_MS: f32 = 10.0;
+
+/// Codec for [`Capabilities::max_channel_delay_ms`]: the key is left out at
+/// [`DEFAULT_CHANNEL_DELAY_MS`], and a missing key decodes as it.
+mod channel_delay {
+    use lambda_model::cbor::float;
+    use minicbor::decode::{Decoder, Error as DecodeError};
+    use minicbor::encode::{Encoder, Error as EncodeError, Write};
+
+    use super::DEFAULT_CHANNEL_DELAY_MS;
+
+    pub fn encode<Ctx, W: Write>(
+        value: &f32,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        float::encode(value, e, ctx)
+    }
+
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
+        float::decode(d, ctx)
+    }
+
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<f32> {
+        Some(DEFAULT_CHANNEL_DELAY_MS)
+    }
+
+    pub fn is_nil(value: &f32) -> bool {
+        value.to_bits() == DEFAULT_CHANNEL_DELAY_MS.to_bits()
+    }
 }
 
 /// A side-chain key that arrives late at its instance. CDDL `key-lag`.

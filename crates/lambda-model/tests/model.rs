@@ -317,10 +317,10 @@ fn validation_names_each_fault() {
         ),
         (
             "alignment range",
-            Box::new(|s| s.channels[1].align_ms = 10.5),
+            Box::new(|s| s.channels[1].align_ms = 340.5),
             ModelError::OutOfRange {
                 target: ParamRef::Channel(VOX, ChannelParam::Align),
-                value: 10.5,
+                value: 340.5,
             },
         ),
         (

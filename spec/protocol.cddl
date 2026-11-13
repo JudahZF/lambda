@@ -119,6 +119,8 @@ capabilities = {
   ? 12 => meter-support,                      ; absent: strip meters only (the Qubit role)
   ? 13 => [* key-lag],                        ; keys used late; absent: none
   ? 14 => editor-mode,                        ; how it shows plug-in editors; absent: it does not
+  ? 15 => f32,                                ; largest channel alignment delay, ms; the engine
+                                              ; clamps a larger value; absent: 10 (the Qubit role)
 }
 
 ; Screen: the editor is a window on the engine's screen. Stream: the engine
@@ -832,7 +834,7 @@ channel = {
   5 => source-side,                           ; active source
   6 => f32,                                   ; trim, dB, -24..24
   7 => [bool, bool],                          ; polarity invert: left, right
-  8 => f32,                                   ; alignment delay, ms, 0..10
+  8 => f32,                                   ; alignment delay, ms, 0..340 (capabilities key 15)
   9 => bool,                                  ; mute
   10 => f32,                                  ; fader, dB, -inf..10
   11 => f32,                                  ; pan or balance, -100..100
@@ -1087,7 +1089,7 @@ strip-preset = {
 preset-input = {
   0 => f32,                                   ; trim, dB, -24..24
   1 => [bool, bool],                          ; polarity invert: left, right
-  2 => f32,                                   ; alignment delay, ms, 0..10
+  2 => f32,                                   ; alignment delay, ms, 0..340
   3 => f32,                                   ; pan or balance, -100..100
   ? 4 => stereo-mode,                         ; a stereo channel only takes it;
                                               ; absent: left-right (encoders leave it out)

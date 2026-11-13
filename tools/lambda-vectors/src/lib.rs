@@ -60,7 +60,7 @@ pub enum Error {
 /// # Errors
 /// Returns an error if a built-in case or its encoding is invalid.
 pub fn render() -> Result<Vec<RenderedFile>, Error> {
-    let mut bundles = vec![base::render()?];
+    let mut bundles = vec![base::render()?, base::render_channel_delay()?];
     for kind in lambda_dsp::FxKind::KERNELS {
         bundles.push(fx::render(kind)?);
     }
@@ -384,7 +384,7 @@ mod tests {
         let first = render().expect("first render");
         let second = render().expect("second render");
         assert_eq!(first, second);
-        assert_eq!(first.len(), lambda_dsp::FxKind::KERNELS.len() + 3);
+        assert_eq!(first.len(), lambda_dsp::FxKind::KERNELS.len() + 4);
         let size: usize = first.iter().map(|file| file.bytes.len()).sum();
         // About 300 kB per kind keeps the set reviewable.
         assert!(size <= 10_000_000, "reference set is {size} bytes");

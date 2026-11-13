@@ -27,8 +27,9 @@ pub mod range {
 
     /// Channel and bus trim, dB.
     pub const TRIM_DB: RangeInclusive<f32> = -24.0..=24.0;
-    /// Alignment delay, ms.
-    pub const ALIGN_MS: RangeInclusive<f32> = 0.0..=10.0;
+    /// Channel alignment delay, ms. An engine runs up to the maximum in its
+    /// capabilities and clamps a larger value; the Qubit role runs 10 ms.
+    pub const ALIGN_MS: RangeInclusive<f32> = 0.0..=340.0;
     /// Bus delay, ms.
     pub const BUS_DELAY_MS: RangeInclusive<f32> = 0.0..=680.0;
     /// Stereo mode code of a stereo channel, a whole number (see

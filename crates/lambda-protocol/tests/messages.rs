@@ -26,15 +26,15 @@ use lambda_model::{
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
     Capabilities, Chunk, ClientHello, ClientMessage, ClientToken, ClockIdentity, ClockReport,
-    Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, ExtraDevice,
-    Failure, FoundStream, FxReduction, FxSupport, HostChange, HostEffect, HostFault, HostReport,
-    HostRequest, HostSettings, InputReport, Limit, MeterFrame, NotReady, PROTOCOL_VERSION,
-    PeerRequest, PeerStatus, PluginLimits, PluginParam, PluginRequest, ProtectSide,
-    ProtocolVersion, PtpState, RackFault, RackFloor, RackPlatform, RackReport, RackState, Reason,
-    RedundancyReport, RedundancyState, RefClock, Refusal, RefusalReason, Rejected, Request,
-    RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
-    StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed,
-    Telemetry, Transaction, TunnelCounters,
+    DEFAULT_CHANNEL_DELAY_MS, Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind,
+    EngineMessage, ExtraDevice, Failure, FoundStream, FxReduction, FxSupport, HostChange,
+    HostEffect, HostFault, HostReport, HostRequest, HostSettings, InputReport, Limit, MeterFrame,
+    NotReady, PROTOCOL_VERSION, PeerRequest, PeerStatus, PluginLimits, PluginParam, PluginRequest,
+    ProtectSide, ProtocolVersion, PtpState, RackFault, RackFloor, RackPlatform, RackReport,
+    RackState, Reason, RedundancyReport, RedundancyState, RefClock, Refusal, RefusalReason,
+    Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest,
+    StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe,
+    Subscribed, Telemetry, Transaction, TunnelCounters,
 };
 use lambda_protocol::{
     EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,
@@ -307,6 +307,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             meters: None,
             key_lags: Vec::new(),
             plugin_editors: None,
+            max_channel_delay_ms: 340.0,
         })),
         EngineMessage::Capabilities(Box::new(Capabilities {
             kind: EngineKind::Qubit,
@@ -326,6 +327,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             meters: None,
             key_lags: Vec::new(),
             plugin_editors: None,
+            max_channel_delay_ms: DEFAULT_CHANNEL_DELAY_MS,
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -1173,6 +1175,7 @@ fn meter_views_round_trip_and_match_the_schema() {
             }),
             key_lags: Vec::new(),
             plugin_editors: None,
+            max_channel_delay_ms: 340.0,
         })),
     ];
     for message in &clients {
@@ -1191,6 +1194,40 @@ fn meter_views_round_trip_and_match_the_schema() {
         &cbor::encode(&engines),
         "meter view frames",
     );
+}
+
+/// The largest channel delay is key 15 of the capabilities. An engine at
+/// the default leaves the key out, and a missing key reads as 10 ms, so an
+/// engine that does not know the key (the Qubit role) keeps its memory size.
+/// `every_message_round_trips_and_matches_the_schema` checks both forms
+/// against the schema.
+#[test]
+fn a_missing_channel_delay_key_reads_as_10_ms() {
+    let keys = |capabilities: &Capabilities| {
+        let bytes = cbor::encode(capabilities);
+        let mut decoder = minicbor::Decoder::new(&bytes);
+        let count = decoder.map().unwrap().unwrap();
+        (0..count)
+            .map(|_| {
+                let key = decoder.u64().unwrap();
+                decoder.skip().unwrap();
+                key
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut capabilities = engine_messages()
+        .into_iter()
+        .find_map(|message| match message {
+            EngineMessage::Capabilities(capabilities) => Some(*capabilities),
+            _ => None,
+        })
+        .expect("capabilities");
+    assert_eq!(capabilities.max_channel_delay_ms, 340.0);
+    assert!(keys(&capabilities).contains(&15));
+    capabilities.max_channel_delay_ms = DEFAULT_CHANNEL_DELAY_MS;
+    assert!(!keys(&capabilities).contains(&15));
+    let back: Capabilities = cbor::decode(&cbor::encode(&capabilities)).unwrap();
+    assert_eq!(back.max_channel_delay_ms, 10.0);
 }
 
 /// The plug-in editor capability and the live state of a plug-in in the

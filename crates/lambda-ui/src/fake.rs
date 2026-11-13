@@ -502,6 +502,7 @@ impl FakeLink {
             meters: None,
             key_lags: Vec::new(),
             plugin_editors: None,
+            max_channel_delay_ms: *lambda_model::range::ALIGN_MS.end(),
         }
     }
 }

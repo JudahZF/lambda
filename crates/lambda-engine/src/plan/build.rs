@@ -563,7 +563,7 @@ impl Plan {
                 }
             }
             (Target::Delay(strip), ParamValue::Number(ms)) => {
-                // The model keeps a channel within 10 ms; each ring clamps
+                // The model keeps a channel within 340 ms; each ring clamps
                 // to its own maximum.
                 let samples = delay_samples(rate, ms, MAX_BUS_DELAY_MS);
                 for delay in &mut self.strips[strip].state.borrow_mut().input.delay {
