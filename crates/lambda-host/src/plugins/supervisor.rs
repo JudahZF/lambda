@@ -117,7 +117,7 @@ pub const RESTART_LIMIT: usize = 5;
 pub const RESTART_WINDOW: Duration = Duration::from_mins(1);
 
 /// Worker failures after which a plug-in is quarantined.
-const QUARANTINE_THRESHOLD: u32 = 3;
+pub(super) const QUARANTINE_THRESHOLD: u32 = 3;
 
 /// The wait before a new start after a worker that did not start.
 const START_BACKOFF: Duration = Duration::from_secs(2);

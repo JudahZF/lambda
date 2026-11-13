@@ -30,6 +30,7 @@
 //!   takes their input. Without the streamer, Linux shows no editors.
 
 mod catalog;
+pub mod check;
 mod lane;
 mod live;
 #[cfg(target_os = "linux")]

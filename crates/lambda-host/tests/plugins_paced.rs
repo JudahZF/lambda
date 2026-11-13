@@ -30,11 +30,11 @@ use lambda_engine::FxKinds;
 use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels};
 use lambda_engine::rack::{Qualification, RackConfig, RackHost, RackRules};
+use lambda_host::plugins::check::rack_show;
 use lambda_host::plugins::{PluginHost, SupervisorConfig};
 use lambda_model::{
-    Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, IoChannel,
-    OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PluginParamId, PluginPlatform,
-    PluginRef, SampleRate, Show, ShowId, SourceSide, Width,
+    Edit, FxId, ParamRef, ParamSet, ParamValue, PluginParamId, PluginPlatform, PluginRef,
+    SampleRate,
 };
 use lambda_protocol::{PluginRequest, RackReport, RackState, Request, Response, Transaction};
 use support::{DataRoot, wait_long};
@@ -114,7 +114,7 @@ fn start() -> Rig {
             .unwrap_or_else(|| panic!("no {name} in {params:?}"))
             .id
     });
-    let (show, fx) = rack_show(plugin);
+    let (show, fx) = rack_show(plugin, SampleRate::Hz48000);
     let rules = RackRules {
         qualified: vec![Qualification {
             platform: PluginPlatform::Native,
@@ -196,39 +196,6 @@ fn assert_scanned_only(catalog: &std::path::Path, folder: &std::path::Path) {
         "a test plug-in did not load: {:?}",
         catalog.entries().collect::<Vec<_>>()
     );
-}
-
-fn rack_show(plugin: PluginRef) -> (Show, FxId) {
-    let mut show = Show::new(
-        ShowId::generate(),
-        "Racks",
-        SampleRate::Hz48000,
-        ClockSource::Local("lambda-test-no-device".into()),
-    );
-    let fx = FxInstance::plugin(FxId::generate(), Width::Mono, plugin);
-    let mut a = Channel::new(ChannelId::generate(), "A", Width::Mono);
-    let b = Channel::new(ChannelId::generate(), "B", Width::Mono);
-    a.inserts[0] = Some(fx.id);
-    let id = fx.id;
-    show.fx.push(fx);
-    for (index, channel) in [&a, &b].into_iter().enumerate() {
-        let io = IoChannel(u16::try_from(index).unwrap());
-        show.patch.inputs.push(InputPatch {
-            channel: channel.id,
-            side: SourceSide::A,
-            input: io,
-        });
-        show.patch.outputs.push(OutputPatch {
-            source: OutputSource::Direct {
-                channel: channel.id,
-                tap: DirectTap::PreFader,
-            },
-            output: io,
-        });
-    }
-    show.channels = vec![a, b];
-    show.validate().unwrap();
-    (show, id)
 }
 
 impl Rig {
