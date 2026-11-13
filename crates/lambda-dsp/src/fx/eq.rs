@@ -2,13 +2,14 @@
 
 use std::f64::consts::{PI, SQRT_2};
 
+use crate::curve::{Band as ResponseBand, Biquad, Response};
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SUBNORMAL_FLOOR, SampleRate, Smoother,
     Unit, flush_subnormal,
 };
 
-const SHAPES: &[&str] = &["Bell", "Low shelf", "High shelf"];
-const DEFAULT_Q: f32 = 0.707;
+pub(crate) const SHAPES: &[&str] = &["Bell", "Low shelf", "High shelf"];
+pub(crate) const DEFAULT_Q: f32 = 0.707;
 
 macro_rules! band_params {
     ($(($band:literal, $freq_hz:literal)),+ $(,)?) => {
@@ -19,46 +20,46 @@ macro_rules! band_params {
                 concat!("Band ", $band, " shape"),
                 SHAPES,
                 0,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::log(
                 $band * 16 + 2,
                 concat!("band", $band, "_freq_hz"),
                 concat!("Band ", $band, " frequency"),
                 Unit::Hz, 20.0, 20_000.0, $freq_hz,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::linear(
                 $band * 16 + 3,
                 concat!("band", $band, "_gain_db"),
                 concat!("Band ", $band, " gain"),
                 Unit::Db, -18.0, 18.0, 0.0,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::log(
                 $band * 16 + 4,
                 concat!("band", $band, "_q"),
                 concat!("Band ", $band, " Q"),
                 Unit::None, 0.1, 10.0, DEFAULT_Q,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
             ParamDesc::toggle(
                 $band * 16 + 5,
                 concat!("band", $band, "_enabled"),
                 concat!("Band ", $band, " enabled"),
                 true,
-            ),
+            ).in_group(concat!("Band ", $band), $band),
         )+]
     };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shape {
+pub(crate) enum Shape {
     Bell,
     LowShelf,
     HighShelf,
 }
 
 impl Shape {
-    const ALL: [Self; 3] = [Self::Bell, Self::LowShelf, Self::HighShelf];
+    pub(crate) const ALL: [Self; 3] = [Self::Bell, Self::LowShelf, Self::HighShelf];
 
-    fn from_param(value: f32) -> Self {
+    pub(crate) fn from_param(value: f32) -> Self {
         match value {
             1.0 => Self::LowShelf,
             2.0 => Self::HighShelf,
@@ -68,14 +69,14 @@ impl Shape {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Design {
-    g: f64,
-    k: f64,
-    mix: [f64; 3],
+pub(crate) struct Design {
+    pub(crate) g: f64,
+    pub(crate) k: f64,
+    pub(crate) mix: [f64; 3],
 }
 
 impl Design {
-    fn band(shape: Shape, tangent: f64, a: f64, sqrt_a: f64, q: f64) -> Self {
+    pub(crate) fn band(shape: Shape, tangent: f64, a: f64, sqrt_a: f64, q: f64) -> Self {
         match shape {
             Shape::Bell => {
                 let k = 1.0 / (q * a);
@@ -104,7 +105,7 @@ impl Design {
         }
     }
 
-    fn hp_lp(tangent: f64, k: f64, low_pass_mix: f64) -> Self {
+    pub(crate) fn hp_lp(tangent: f64, k: f64, low_pass_mix: f64) -> Self {
         let high_pass_mix = 1.0 - low_pass_mix;
         Self {
             g: tangent,
@@ -115,7 +116,7 @@ impl Design {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Coefficients {
+pub(crate) struct Coefficients {
     a1: f64,
     a2: f64,
     a3: f64,
@@ -135,14 +136,40 @@ impl From<Design> for Coefficients {
     }
 }
 
+/// The exact transfer function of the realised `a1`, `a2`, `a3` and output
+/// mix: the state-space form of [`FilterState::tick`].
+impl From<Coefficients> for Biquad {
+    fn from(c: Coefficients) -> Self {
+        let m11 = 2.0 * c.a1 - 1.0;
+        let m12 = -2.0 * c.a2;
+        let m21 = 2.0 * c.a2;
+        let m22 = 1.0 - 2.0 * c.a3;
+        let b1 = 2.0 * c.a2;
+        let b2 = 2.0 * c.a3;
+        let c1 = c.mix[1] * c.a1 + c.mix[2] * c.a2;
+        let c2 = -c.mix[1] * c.a2 + c.mix[2] * (1.0 - c.a3);
+        let d = c.mix[0] + c.mix[1] * c.a2 + c.mix[2] * c.a3;
+        let trace = m11 + m22;
+        let determinant = m11 * m22 - m12 * m21;
+        Self {
+            b: [
+                d,
+                -d * trace + c1 * b1 + c2 * b2,
+                d * determinant + c1 * (m12 * b2 - m22 * b1) + c2 * (m21 * b1 - m11 * b2),
+            ],
+            a: [1.0, -trace, determinant],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
-struct FilterState {
+pub(crate) struct FilterState {
     ic1: f64,
     ic2: f64,
 }
 
 impl FilterState {
-    fn tick(&mut self, input: f64, coefficients: Coefficients) -> f64 {
+    pub(crate) fn tick(&mut self, input: f64, coefficients: Coefficients) -> f64 {
         let v3 = input - self.ic2;
         let v1 = coefficients.a1 * self.ic1 + coefficients.a2 * v3;
         let v2 = self.ic2 + coefficients.a2 * self.ic1 + coefficients.a3 * v3;
@@ -152,7 +179,7 @@ impl FilterState {
     }
 }
 
-fn flush_state(value: f64) -> f64 {
+pub(crate) fn flush_state(value: f64) -> f64 {
     if value.abs() < f64::from(SUBNORMAL_FLOOR) {
         0.0
     } else {
@@ -160,7 +187,7 @@ fn flush_state(value: f64) -> f64 {
     }
 }
 
-fn tangent(freq_hz: f32, rate_hz: f64) -> f64 {
+pub(crate) fn tangent(freq_hz: f32, rate_hz: f64) -> f64 {
     let frequency = f64::from(freq_hz).min(0.49 * rate_hz);
     (PI * frequency / rate_hz).tan()
 }
@@ -287,6 +314,16 @@ impl Band {
         flush_subnormal((dry + enabled * (wet - dry)) as f32)
     }
 
+    /// The settled response: the section mixed with the dry input by the
+    /// enable weight, as in [`Band::process_sample`].
+    fn response(&self) -> ResponseBand {
+        let enabled = f64::from(self.enabled.value().clamp(0.0, 1.0));
+        ResponseBand {
+            freq_hz: self.frequency.value(),
+            sections: [Biquad::from(self.coefficients).wet(enabled), Biquad::UNITY],
+        }
+    }
+
     fn reset(&mut self) {
         self.state.fill(FilterState::default());
         self.frequency.jump(self.frequency.target());
@@ -308,6 +345,15 @@ macro_rules! equalizer {
         #[derive(Debug)]
         pub struct $name {
             bands: [Band; $count],
+        }
+
+        impl $name {
+            /// Adds every band, in series order, to a settled response.
+            pub(crate) fn add_response(&self, response: &mut Response) {
+                for band in &self.bands {
+                    response.push(band.response());
+                }
+            }
         }
 
         impl Kernel for $name {
@@ -411,6 +457,19 @@ pub struct HpLp {
 }
 
 impl HpLp {
+    /// Adds the settled response: the first section, then the second mixed
+    /// in by the order weight, as in `process`.
+    pub(crate) fn add_response(&self, response: &mut Response) {
+        let fourth_order = f64::from(self.fourth_order_mix.value().clamp(0.0, 1.0));
+        response.push(ResponseBand {
+            freq_hz: self.frequency.value(),
+            sections: [
+                Biquad::from(self.coefficients[0]),
+                Biquad::from(self.coefficients[1]).wet(fourth_order),
+            ],
+        });
+    }
+
     fn update_coefficients(&mut self) {
         let g = tangent(self.frequency.value(), self.rate_hz);
         let low_pass = f64::from(self.low_pass_mix.value().clamp(0.0, 1.0));
@@ -506,31 +565,18 @@ impl Kernel for HpLp {
 )]
 mod tests {
     use super::*;
-    use crate::{MAX_BLOCK_FRAMES, Width, kernel::testing::assert_passes_through};
+    use crate::{FxKind, MAX_BLOCK_FRAMES, Width, kernel::testing::assert_passes_through};
 
     fn config(rate: SampleRate, width: Width) -> KernelConfig {
         KernelConfig::new(rate, width, MAX_BLOCK_FRAMES).expect("valid test config")
     }
 
-    // The exact state-space transfer of the realised a1/a2/a3 and output mix.
-    fn response_db(c: Coefficients, rate: SampleRate, frequency: f64) -> f64 {
-        let m11 = 2.0 * c.a1 - 1.0;
-        let m12 = -2.0 * c.a2;
-        let m21 = 2.0 * c.a2;
-        let m22 = 1.0 - 2.0 * c.a3;
-        let b1 = 2.0 * c.a2;
-        let b2 = 2.0 * c.a3;
-        let c1 = c.mix[1] * c.a1 + c.mix[2] * c.a2;
-        let c2 = -c.mix[1] * c.a2 + c.mix[2] * (1.0 - c.a3);
-        let d = c.mix[0] + c.mix[1] * c.a2 + c.mix[2] * c.a3;
-        let trace = m11 + m22;
-        let determinant = m11 * m22 - m12 * m21;
-        let numerator = [
-            d,
-            -d * trace + c1 * b1 + c2 * b2,
-            d * determinant + c1 * (m12 * b2 - m22 * b1) + c2 * (m21 * b1 - m11 * b2),
-        ];
-        polynomial_response_db(numerator, [1.0, -trace, determinant], rate, frequency)
+    /// The settled response of `kind` at `frequency`, from the realised
+    /// coefficients, in dB.
+    fn response_db(kind: FxKind, params: &[(u16, f32)], rate: SampleRate, frequency: f64) -> f64 {
+        let response = Response::new(kind, params.iter().map(|&(id, v)| (ParamId(id), v)), rate)
+            .expect("a filter kind");
+        f64::from(response.db(frequency as f32))
     }
 
     fn polynomial_response_db(
@@ -604,12 +650,7 @@ mod tests {
                 for center in [20.0_f32, 60.0, 1_000.0, 16_000.0, 20_000.0] {
                     for gain in [-18.0_f32, -6.0, 6.0, 18.0] {
                         for q in [0.1_f32, DEFAULT_Q, 10.0] {
-                            let mut eq = EqBand::new(&config(rate, Width::Mono));
-                            eq.set_param(ParamId(1), shape_index as f32);
-                            eq.set_param(ParamId(2), center);
-                            eq.set_param(ParamId(3), gain);
-                            eq.set_param(ParamId(4), q);
-                            eq.reset();
+                            let params = [(1, shape_index as f32), (2, center), (3, gain), (4, q)];
                             for frequency in [
                                 10.0,
                                 20.0,
@@ -623,7 +664,7 @@ mod tests {
                                 f64::from(center),
                             ] {
                                 let realised =
-                                    response_db(eq.bands[0].coefficients, rate, frequency);
+                                    response_db(FxKind::EqBand, &params, rate, frequency);
                                 let target = rbj_response_db(
                                     shape,
                                     rate,
@@ -701,19 +742,9 @@ mod tests {
             for mode in [0.0, 1.0] {
                 for slope in [0.0, 1.0] {
                     for center in [10.0_f32, 100.0, 1_000.0, 20_000.0] {
-                        let mut filter = HpLp::new(&config(rate, Width::Mono));
-                        filter.set_param(ParamId(1), mode);
-                        filter.set_param(ParamId(2), slope);
-                        filter.set_param(ParamId(3), center);
-                        filter.reset();
-                        let realised = |frequency| {
-                            let first = response_db(filter.coefficients[0], rate, frequency);
-                            if slope == 0.0 {
-                                first
-                            } else {
-                                first + response_db(filter.coefficients[1], rate, frequency)
-                            }
-                        };
+                        let params = [(1, mode), (2, slope), (3, center)];
+                        let realised =
+                            |frequency| response_db(FxKind::HpLp, &params, rate, frequency);
                         assert!(
                             (realised(f64::from(center)) + 10.0 * 2.0_f64.log10()).abs() < 0.05
                         );

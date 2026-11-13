@@ -6,6 +6,8 @@
 
 use std::ops::RangeInclusive;
 
+use lambda_dsp::base::StereoMode;
+use lambda_dsp::generator::GeneratorKind;
 use lambda_dsp::{ParamDesc, ParamId, ParamKind, Width};
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
@@ -13,8 +15,9 @@ use minicbor::{Decode, Encode};
 
 use crate::error::ModelError;
 use crate::fx::PluginParamId;
-use crate::id::{BusId, ChannelId, FxId, StripRef};
-use crate::show::Show;
+use crate::id::{BusId, ChannelId, DcaId, FxId, MuteGroupId, StripRef};
+use crate::show::{CueBus, Show};
+use crate::signals::{GeneratorParam, TalkbackParam};
 use crate::strip::{Solo, SourceSide, Tap};
 
 /// The value ranges of the base strip, sends and the cue bus. The model
@@ -22,10 +25,17 @@ use crate::strip::{Solo, SourceSide, Tap};
 pub mod range {
     use std::ops::RangeInclusive;
 
-    /// Channel trim, dB.
+    /// Channel and bus trim, dB.
     pub const TRIM_DB: RangeInclusive<f32> = -24.0..=24.0;
     /// Alignment delay, ms.
     pub const ALIGN_MS: RangeInclusive<f32> = 0.0..=10.0;
+    /// Bus delay, ms.
+    pub const BUS_DELAY_MS: RangeInclusive<f32> = 0.0..=680.0;
+    /// Stereo mode code of a stereo channel, a whole number (see
+    /// `StereoMode::code`).
+    pub const STEREO_MODE: RangeInclusive<f32> = 0.0..=5.0;
+    /// Stereo width of a stereo channel, percent.
+    pub const STEREO_WIDTH: RangeInclusive<f32> = 0.0..=100.0;
     /// Channel and bus fader, dB. `-inf` is off.
     pub const FADER_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
     /// Pan or balance, -100 (left) to 100 (right).
@@ -36,6 +46,21 @@ pub mod range {
     pub const CUE_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
     /// A normalized plug-in parameter value.
     pub const NORMALIZED: RangeInclusive<f32> = 0.0..=1.0;
+    /// Cue bus dim level, dB.
+    pub const DIM_DB: RangeInclusive<f32> = -40.0..=0.0;
+    /// The default cue bus dim level, dB.
+    pub const DIM_DEFAULT_DB: f32 = -20.0;
+    /// Cue bus PFL trim, dB.
+    pub const PFL_TRIM_DB: RangeInclusive<f32> = -24.0..=0.0;
+    /// Signal generator frequency, Hz.
+    pub const GENERATOR_HZ: RangeInclusive<f32> =
+        lambda_dsp::generator::MIN_FREQ_HZ..=lambda_dsp::generator::MAX_FREQ_HZ;
+    /// Signal generator level, dBFS: the sine peak, the noise RMS. At the
+    /// top no kind reaches full scale.
+    pub const GENERATOR_DB: RangeInclusive<f32> =
+        lambda_dsp::generator::MIN_LEVEL_DB..=lambda_dsp::generator::MAX_LEVEL_DB;
+    /// Talkback level, dB. `-inf` is off.
+    pub const TALKBACK_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
 }
 
 /// A parameter of a channel's base strip. CDDL `channel-param`.
@@ -66,6 +91,12 @@ pub enum ChannelParam {
     /// Pan or balance.
     #[n(7)]
     Pan,
+    /// The stereo mode, by its code as a whole number. Stereo only.
+    #[n(8)]
+    StereoMode,
+    /// The stereo width, percent. Stereo only.
+    #[n(9)]
+    StereoWidth,
 }
 
 /// A parameter of a bus's base strip. CDDL `bus-param`.
@@ -81,6 +112,22 @@ pub enum BusParam {
     /// Pan or balance.
     #[n(2)]
     Pan,
+    /// Trim of the summed sources.
+    #[n(3)]
+    Trim,
+    /// Polarity invert of the left (or mono) side.
+    #[n(4)]
+    InvertLeft,
+    /// Polarity invert of the right side. Stereo only.
+    #[n(5)]
+    InvertRight,
+    /// Delay, after the inserts.
+    #[n(6)]
+    Delay,
+    /// True if a post-fader source arrives through the sending strip's
+    /// pan. Stereo only.
+    #[n(7)]
+    FollowPan,
 }
 
 /// A parameter of a send. CDDL `send-param`.
@@ -99,6 +146,25 @@ pub enum SendParam {
     /// On or off.
     #[n(3)]
     On,
+}
+
+/// A monitor parameter of the cue bus. Scenes do not store them. CDDL
+/// `cue-param`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum CueParam {
+    /// Dim on or off.
+    #[n(0)]
+    Dim,
+    /// The dim level.
+    #[n(1)]
+    DimLevel,
+    /// Mono on or off.
+    #[n(2)]
+    Mono,
+    /// The PFL trim.
+    #[n(3)]
+    PflTrim,
 }
 
 /// A typed reference to one value of a show. CDDL `param-ref`.
@@ -144,6 +210,24 @@ pub enum ParamRef {
     /// plug-in's parameter list.
     #[n(7)]
     Plugin(#[n(0)] FxId, #[n(1)] PluginParamId),
+    /// The fader of a DCA group.
+    #[n(8)]
+    DcaFader(#[n(0)] DcaId),
+    /// The mute of a DCA group.
+    #[n(9)]
+    DcaMute(#[n(0)] DcaId),
+    /// The switch of a mute group.
+    #[n(10)]
+    MuteGroup(#[n(0)] MuteGroupId),
+    /// A monitor parameter of the cue bus.
+    #[n(11)]
+    Cue(#[n(0)] CueParam),
+    /// A parameter of the signal generator. Scenes do not store it.
+    #[n(12)]
+    Generator(#[n(0)] GeneratorParam),
+    /// A parameter of talkback. Scenes do not store it.
+    #[n(13)]
+    Talkback(#[n(0)] TalkbackParam),
 }
 
 /// A parameter group, for scene scope and recall safes. CDDL
@@ -151,7 +235,8 @@ pub enum ParamRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(index_only)]
 pub enum ParamGroup {
-    /// Active source, trim, polarity and alignment delay.
+    /// Active source, trim, polarity and alignment delay of a channel; trim,
+    /// polarity and delay of a bus.
     #[n(0)]
     Input,
     /// FX parameters and FX bypass.
@@ -160,28 +245,42 @@ pub enum ParamGroup {
     /// Fader and mute.
     #[n(2)]
     FaderMute,
-    /// Send level, pan, tap and on.
+    /// Send level, pan, tap and on, and the follow pan of a stereo bus.
     #[n(3)]
     Sends,
     /// Pan or balance.
     #[n(4)]
     Pan,
+    /// DCA fader and mute, and the mute group switches. They belong to no
+    /// strip: only a scope rule for every strip holds them.
+    #[n(5)]
+    Groups,
 }
 
 impl ParamGroup {
     /// Every group.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Input,
         Self::Inserts,
         Self::FaderMute,
         Self::Sends,
         Self::Pan,
+        Self::Groups,
     ];
 }
 
 impl ParamRef {
+    /// The FX instance that holds the parameter: its bypass, a catalogue
+    /// parameter or a plug-in value. `None` for every other parameter.
+    pub const fn fx(&self) -> Option<FxId> {
+        match *self {
+            Self::Fx(fx, _) | Self::FxBypass(fx) | Self::Plugin(fx, _) => Some(fx),
+            _ => None,
+        }
+    }
+
     /// The group of the parameter, or `None` for a parameter that scenes do
-    /// not store (solo and cue level).
+    /// not store (solo, the cue bus, the generator and talkback).
     pub const fn group(&self) -> Option<ParamGroup> {
         Some(match self {
             Self::Channel(
@@ -190,14 +289,25 @@ impl ParamRef {
                 | ChannelParam::Trim
                 | ChannelParam::InvertLeft
                 | ChannelParam::InvertRight
+                | ChannelParam::StereoMode
+                | ChannelParam::StereoWidth
                 | ChannelParam::Align,
+            )
+            | Self::Bus(
+                _,
+                BusParam::Trim | BusParam::InvertLeft | BusParam::InvertRight | BusParam::Delay,
             ) => ParamGroup::Input,
             Self::Channel(_, ChannelParam::Mute | ChannelParam::Fader)
             | Self::Bus(_, BusParam::Mute | BusParam::Fader) => ParamGroup::FaderMute,
             Self::Channel(_, ChannelParam::Pan) | Self::Bus(_, BusParam::Pan) => ParamGroup::Pan,
-            Self::Send { .. } => ParamGroup::Sends,
+            Self::Send { .. } | Self::Bus(_, BusParam::FollowPan) => ParamGroup::Sends,
             Self::Fx(..) | Self::FxBypass(_) | Self::Plugin(..) => ParamGroup::Inserts,
-            Self::Solo(_) | Self::CueLevel => return None,
+            Self::DcaFader(_) | Self::DcaMute(_) | Self::MuteGroup(_) => ParamGroup::Groups,
+            Self::Solo(_)
+            | Self::CueLevel
+            | Self::Cue(_)
+            | Self::Generator(_)
+            | Self::Talkback(_) => return None,
         })
     }
 }
@@ -300,6 +410,21 @@ impl ValueSpec {
     }
 }
 
+/// The current value of a cue bus monitor parameter and the values that it
+/// accepts.
+fn cue_param(cue: &CueBus, param: CueParam) -> (ParamValue, ValueSpec) {
+    use ParamValue::{Number, Switch};
+    match param {
+        CueParam::Dim => (Switch(cue.dim), ValueSpec::Switch),
+        CueParam::DimLevel => (Number(cue.dim_db), ValueSpec::number(range::DIM_DB)),
+        CueParam::Mono => (Switch(cue.mono), ValueSpec::Switch),
+        CueParam::PflTrim => (
+            Number(cue.pfl_trim_db),
+            ValueSpec::number(range::PFL_TRIM_DB),
+        ),
+    }
+}
+
 /// The largest ramp time, in milliseconds: 10 minutes.
 pub const MAX_RAMP_MS: u32 = 600_000;
 
@@ -363,6 +488,10 @@ pub struct ParamSet {
 /// A mutable place that holds one value.
 enum Slot<'a> {
     Number(&'a mut f32),
+    /// A stereo mode, set by its code.
+    Mode(&'a mut StereoMode),
+    /// A generator kind, set by its code.
+    Kind(&'a mut GeneratorKind),
     Switch(&'a mut bool),
     Source(&'a mut SourceSide),
     Tap(&'a mut Tap),
@@ -389,7 +518,20 @@ impl Show {
                     ChannelParam::InvertRight if ch.width == Width::Stereo => {
                         (Switch(ch.invert[1]), ValueSpec::Switch)
                     }
-                    ChannelParam::InvertRight => return Err(no_param()),
+                    ChannelParam::StereoMode if ch.width == Width::Stereo => (
+                        Number(f32::from(ch.stereo_mode.code())),
+                        ValueSpec::Number {
+                            range: range::STEREO_MODE,
+                            whole: true,
+                        },
+                    ),
+                    ChannelParam::StereoWidth if ch.width == Width::Stereo => (
+                        Number(ch.stereo_width),
+                        ValueSpec::number(range::STEREO_WIDTH),
+                    ),
+                    ChannelParam::InvertRight
+                    | ChannelParam::StereoMode
+                    | ChannelParam::StereoWidth => return Err(no_param()),
                     ChannelParam::Align => {
                         (Number(ch.align_ms), ValueSpec::number(range::ALIGN_MS))
                     }
@@ -406,6 +548,18 @@ impl Show {
                     BusParam::Mute => (Switch(bus.mute), ValueSpec::Switch),
                     BusParam::Fader => (Number(bus.fader_db), ValueSpec::number(range::FADER_DB)),
                     BusParam::Pan => (Number(bus.pan), ValueSpec::number(range::PAN)),
+                    BusParam::Trim => (Number(bus.trim_db), ValueSpec::number(range::TRIM_DB)),
+                    BusParam::InvertLeft => (Switch(bus.invert[0]), ValueSpec::Switch),
+                    BusParam::InvertRight if bus.width == Width::Stereo => {
+                        (Switch(bus.invert[1]), ValueSpec::Switch)
+                    }
+                    BusParam::Delay => {
+                        (Number(bus.delay_ms), ValueSpec::number(range::BUS_DELAY_MS))
+                    }
+                    BusParam::FollowPan if bus.width == Width::Stereo => {
+                        (Switch(bus.follow_pan), ValueSpec::Switch)
+                    }
+                    BusParam::InvertRight | BusParam::FollowPan => return Err(no_param()),
                 }
             }
             ParamRef::Send { from, to, param } => {
@@ -446,6 +600,11 @@ impl Show {
                 (ParamValue::Solo(solo), ValueSpec::Solo)
             }
             ParamRef::CueLevel => (Number(self.cue.level_db), ValueSpec::number(range::CUE_DB)),
+            ParamRef::DcaFader(_) | ParamRef::DcaMute(_) | ParamRef::MuteGroup(_) => {
+                self.group_param(target)?
+            }
+            ParamRef::Cue(param) => cue_param(&self.cue, param),
+            ParamRef::Generator(_) | ParamRef::Talkback(_) => self.signal_param(target)?,
         })
     }
 
@@ -497,7 +656,11 @@ impl Show {
                     ChannelParam::InvertLeft,
                 ];
                 if view.width() == Width::Stereo {
-                    base.push(ChannelParam::InvertRight);
+                    base.extend([
+                        ChannelParam::InvertRight,
+                        ChannelParam::StereoMode,
+                        ChannelParam::StereoWidth,
+                    ]);
                 }
                 base.extend([
                     ChannelParam::Align,
@@ -507,9 +670,23 @@ impl Show {
                 ]);
                 params.extend(base.into_iter().map(|p| ParamRef::Channel(id, p)));
             }
-            StripRef::Bus(id) => params.extend(
-                [BusParam::Mute, BusParam::Fader, BusParam::Pan].map(|p| ParamRef::Bus(id, p)),
-            ),
+            StripRef::Bus(id) => {
+                let stereo = view.width() == Width::Stereo;
+                let mut base = vec![BusParam::Trim, BusParam::InvertLeft];
+                if stereo {
+                    base.push(BusParam::InvertRight);
+                }
+                base.extend([
+                    BusParam::Delay,
+                    BusParam::Mute,
+                    BusParam::Fader,
+                    BusParam::Pan,
+                ]);
+                if stereo {
+                    base.push(BusParam::FollowPan);
+                }
+                params.extend(base.into_iter().map(|p| ParamRef::Bus(id, p)));
+            }
         }
         for send in view.sends() {
             params.extend(
@@ -545,8 +722,18 @@ impl Show {
         params
     }
 
+    /// The parameters of the groups in a fixed order: each DCA group's fader
+    /// and mute, then each mute group's switch, in show order.
+    pub fn group_params(&self) -> Vec<ParamRef> {
+        let dcas = (self.dcas.iter())
+            .flat_map(|dca| [ParamRef::DcaFader(dca.id), ParamRef::DcaMute(dca.id)]);
+        let groups = (self.mute_groups.iter()).map(|group| ParamRef::MuteGroup(group.id));
+        dcas.chain(groups).collect()
+    }
+
     /// The strip that holds the parameter `target`, or `None` for the cue
-    /// level and for an FX instance that no strip holds.
+    /// bus, a group, the generator, talkback and an FX instance that no
+    /// strip holds.
     pub fn owner(&self, target: &ParamRef) -> Option<StripRef> {
         match *target {
             ParamRef::Channel(id, _) => Some(StripRef::Channel(id)),
@@ -555,7 +742,13 @@ impl Show {
             ParamRef::Fx(fx, _) | ParamRef::FxBypass(fx) | ParamRef::Plugin(fx, _) => {
                 self.fx_owner(fx)
             }
-            ParamRef::CueLevel => None,
+            ParamRef::CueLevel
+            | ParamRef::Cue(_)
+            | ParamRef::Generator(_)
+            | ParamRef::Talkback(_)
+            | ParamRef::DcaFader(_)
+            | ParamRef::DcaMute(_)
+            | ParamRef::MuteGroup(_) => None,
         }
     }
 
@@ -564,6 +757,16 @@ impl Show {
     fn write(&mut self, target: &ParamRef, value: ParamValue) {
         match (self.slot(target), value) {
             (Some(Slot::Number(slot)), ParamValue::Number(v)) => *slot = v,
+            (Some(Slot::Mode(slot)), ParamValue::Number(v)) => {
+                if let Some(mode) = StereoMode::from_number(v) {
+                    *slot = mode;
+                }
+            }
+            (Some(Slot::Kind(slot)), ParamValue::Number(v)) => {
+                if let Some(kind) = GeneratorKind::from_number(v) {
+                    *slot = kind;
+                }
+            }
             (Some(Slot::Switch(slot)), ParamValue::Switch(v)) => *slot = v,
             (Some(Slot::Source(slot)), ParamValue::Source(v)) => *slot = v,
             (Some(Slot::Tap(slot)), ParamValue::Tap(v)) => *slot = v,
@@ -586,6 +789,8 @@ impl Show {
                     ChannelParam::Mute => Slot::Switch(&mut ch.mute),
                     ChannelParam::Fader => Slot::Number(&mut ch.fader_db),
                     ChannelParam::Pan => Slot::Number(&mut ch.pan),
+                    ChannelParam::StereoMode => Slot::Mode(&mut ch.stereo_mode),
+                    ChannelParam::StereoWidth => Slot::Number(&mut ch.stereo_width),
                 }
             }
             ParamRef::Bus(id, param) => {
@@ -594,6 +799,11 @@ impl Show {
                     BusParam::Mute => Slot::Switch(&mut bus.mute),
                     BusParam::Fader => Slot::Number(&mut bus.fader_db),
                     BusParam::Pan => Slot::Number(&mut bus.pan),
+                    BusParam::FollowPan => Slot::Switch(&mut bus.follow_pan),
+                    BusParam::Trim => Slot::Number(&mut bus.trim_db),
+                    BusParam::InvertLeft => Slot::Switch(&mut bus.invert[0]),
+                    BusParam::InvertRight => Slot::Switch(&mut bus.invert[1]),
+                    BusParam::Delay => Slot::Number(&mut bus.delay_ms),
                 }
             }
             ParamRef::Send { from, to, param } => {
@@ -628,6 +838,31 @@ impl Show {
                 Slot::Solo(&mut self.buses.iter_mut().find(|bus| bus.id == id)?.solo)
             }
             ParamRef::CueLevel => Slot::Number(&mut self.cue.level_db),
+            ParamRef::DcaFader(id) => {
+                Slot::Number(&mut self.dcas.iter_mut().find(|dca| dca.id == id)?.fader_db)
+            }
+            ParamRef::DcaMute(id) => {
+                Slot::Switch(&mut self.dcas.iter_mut().find(|dca| dca.id == id)?.mute)
+            }
+            ParamRef::MuteGroup(id) => {
+                Slot::Switch(&mut self.mute_groups.iter_mut().find(|g| g.id == id)?.on)
+            }
+            ParamRef::Cue(param) => match param {
+                CueParam::Dim => Slot::Switch(&mut self.cue.dim),
+                CueParam::DimLevel => Slot::Number(&mut self.cue.dim_db),
+                CueParam::Mono => Slot::Switch(&mut self.cue.mono),
+                CueParam::PflTrim => Slot::Number(&mut self.cue.pfl_trim_db),
+            },
+            ParamRef::Generator(param) => match param {
+                GeneratorParam::On => Slot::Switch(&mut self.generator.on),
+                GeneratorParam::Kind => Slot::Kind(&mut self.generator.kind),
+                GeneratorParam::Frequency => Slot::Number(&mut self.generator.freq_hz),
+                GeneratorParam::Level => Slot::Number(&mut self.generator.level_db),
+            },
+            ParamRef::Talkback(param) => match param {
+                TalkbackParam::On => Slot::Switch(&mut self.talkback.on),
+                TalkbackParam::Level => Slot::Number(&mut self.talkback.level_db),
+            },
         })
     }
 }

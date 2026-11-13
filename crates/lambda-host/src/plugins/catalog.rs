@@ -24,7 +24,10 @@ pub(super) struct Entry {
     pub(super) events: bool,
     /// True if the plug-in is installed in the Windows VM: `bundle` is a guest path.
     pub(super) vm: bool,
-    /// The parameters.
+    /// True if the class has its own editor window.
+    pub(super) editor: bool,
+    /// The parameters, as the scan saw them. The scan has no hidden or list
+    /// flag; the running plug-in gives them ([`super::live`]).
     pub(super) params: Vec<PluginParam>,
 }
 
@@ -32,23 +35,26 @@ impl Entry {
     /// The bundle path as the worker sees it: through Wine's `Z:` drive for
     /// a Windows worker under Wine, as it is for a native or a VM worker.
     pub(super) fn bundle_argument(&self) -> String {
-        match self.plugin.platform {
-            PluginPlatform::Windows if !self.vm => {
-                sp_wine::WineEnvironment::windows_path(&self.bundle)
-            }
-            PluginPlatform::Native | PluginPlatform::Windows => self.bundle.display().to_string(),
+        #[cfg(target_os = "linux")]
+        if self.plugin.platform == PluginPlatform::Windows && !self.vm {
+            return sp_wine::WineEnvironment::windows_path(&self.bundle);
         }
+        self.bundle.display().to_string()
     }
 }
 
 /// The insert-capable classes of every supported scan: a main audio input
-/// and output of one or two channels. `vm` marks scans from the Windows VM.
+/// and output of one or two channels. Windows classes only on Linux, which
+/// runs them under Wine or in the Windows VM; `vm` marks scans from the VM.
 pub(super) fn entries<'a>(scans: impl Iterator<Item = &'a CachedScan>, vm: bool) -> Vec<Entry> {
     let mut entries = Vec::new();
     for scan in scans.filter(|scan| scan.is_supported()) {
         let platform = match scan.platform {
             sp_supervisor::PluginPlatform::Native => PluginPlatform::Native,
-            sp_supervisor::PluginPlatform::Windows => PluginPlatform::Windows,
+            sp_supervisor::PluginPlatform::Windows if cfg!(target_os = "linux") => {
+                PluginPlatform::Windows
+            }
+            sp_supervisor::PluginPlatform::Windows => continue,
         };
         for class in &scan.metadata.classes {
             let inputs = (class.buses.inputs.iter())
@@ -78,6 +84,7 @@ pub(super) fn entries<'a>(scans: impl Iterator<Item = &'a CachedScan>, vm: bool)
                 outputs,
                 events: class.buses.inputs.iter().any(|bus| bus.event),
                 vm,
+                editor: class.editor_supported,
                 params: class
                     .parameters
                     .iter()
@@ -89,6 +96,9 @@ pub(super) fn entries<'a>(scans: impl Iterator<Item = &'a CachedScan>, vm: bool)
                         default: param.default_normalized.unwrap_or(0.0) as f32,
                         steps: param.step_count,
                         read_only: param.read_only,
+                        hidden: false,
+                        list: false,
+                        bypass: param.bypass,
                     })
                     .collect(),
             });

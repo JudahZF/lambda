@@ -93,6 +93,7 @@ fn snapshot() -> Request {
         meters: Vec::new(),
         telemetry: false,
         midi: false,
+        ..Subscribe::default()
     })
 }
 
@@ -170,13 +171,15 @@ fn a_backup_host_follows_its_main_over_the_network() {
                 EngineMessage::Host(report) => report.redundancy.clone(),
                 _ => None,
             });
+            // The main can still hold an older status of the backup (for
+            // example `[Syncing, Inputs]`) for a moment, so wait for the
+            // status that the backup reports now.
             let report = wait_for("the main to see the backup's status", || {
                 main.status()
                     .redundancy
-                    .filter(|report| report.peer.is_some())
+                    .filter(|report| report.peer.as_deref() == Some(&[NotReady::Inputs]))
             });
             assert_eq!(report.state, RedundancyState::InControl);
-            assert_eq!(report.peer, Some(vec![NotReady::Inputs]));
 
             assert_eq!(
                 rename(&mut client, "Edited on the backup"),

@@ -4,19 +4,28 @@
 //! model applies them deterministically: the engine broadcasts committed
 //! changes, and every client replays them on its own copy of the show.
 
-use lambda_dsp::SampleRate;
+use lambda_dsp::{SampleRate, Width};
 use minicbor::{Decode, Encode};
 
 use crate::aes67::{Aes67Receive, Aes67Send, ReceiveDelay};
 use crate::control::{MidiAction, MidiMap, OscSettings};
 use crate::error::ModelError;
-use crate::fx::{FxInstance, PluginFx};
-use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, StreamId, StripRef, TemplateId};
-use crate::param::{ParamRef, ParamSet};
+use crate::fx::{FxInstance, KeySource, PluginFx};
+use crate::groups::{Dca, MuteGroup, SoloMode};
+use crate::id::{
+    BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, SceneId, SoftKeyId,
+    StreamId, StripRef, TemplateId,
+};
+use crate::layer::{Layer, LayerItem, LayerSize};
+use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
-use crate::scene::{RecallScope, Scene, StripSet};
+use crate::scene::{RecallScope, Scene, ScenePointers, StripSet};
 use crate::show::{ClockSource, CueSource, Show};
-use crate::strip::{Bus, BusProfile, BusSend, Channel, Colour, SourceSide, Strip, channel_count};
+use crate::signals::Signal;
+use crate::softkey::{SoftKey, SoftKeyAction};
+use crate::strip::{
+    Bus, BusProfile, BusSend, Channel, Colour, PreFaderPoint, SourceSide, Strip, channel_count,
+};
 use crate::template::ChannelTemplate;
 
 /// One insert position of a strip. CDDL `insert-slot`: `[strip, index]`.
@@ -37,7 +46,7 @@ pub enum Edit {
     /// Adds a channel at position `at` of the channel order.
     #[n(0)]
     AddChannel {
-        /// The channel. Its insert count is fixed from now on.
+        /// The channel, with [`crate::STRIP_INSERTS`] insert positions.
         #[n(0)]
         channel: Channel,
         /// The position, 0 to the channel count.
@@ -69,8 +78,8 @@ pub enum Edit {
         at: u32,
     },
     /// Removes a bus, its FX instances, every send to it, its patch, and
-    /// every reference to them in the cue bus, scenes, safes and the MIDI
-    /// map.
+    /// every reference to them in the cue bus, scenes, safes, the MIDI
+    /// map and the destinations of the generator and talkback.
     #[n(4)]
     RemoveBus(#[n(0)] BusId),
     /// Moves a bus to position `to` of the bus order.
@@ -120,8 +129,10 @@ pub enum Edit {
     /// MIDI map.
     #[n(10)]
     RemoveFx(#[n(0)] FxId),
-    /// Moves an FX instance to an empty insert position, on the same strip
-    /// or another strip of the same width. It keeps its state.
+    /// Moves an FX instance to an insert position, on the same strip or
+    /// another strip of the same width. It keeps its state. If the position
+    /// holds an FX, the two swap: that FX takes the position that the moved
+    /// one leaves.
     #[n(11)]
     MoveFx {
         /// The instance.
@@ -198,10 +209,12 @@ pub enum Edit {
     /// Removes a channel template.
     #[n(23)]
     RemoveTemplate(#[n(0)] TemplateId),
-    /// Adds a scene, or replaces the one with the same ID.
+    /// Adds a scene, or replaces the one with the same ID. The scope and
+    /// the values of a locked scene cannot change.
     #[n(24)]
     PutScene(#[n(0)] Scene),
-    /// Removes a scene and the MIDI bindings that recall it.
+    /// Removes a scene, the MIDI bindings that recall it and the scene
+    /// pointers to it. A locked scene cannot be removed.
     #[n(25)]
     RemoveScene(#[n(0)] SceneId),
     /// Sets the recall safes.
@@ -247,6 +260,208 @@ pub enum Edit {
         #[n(1)]
         frames: u32,
     },
+    /// Adds a layer at the end, or replaces the one with the same ID.
+    #[n(35)]
+    PutLayer(#[n(0)] Layer),
+    /// Removes a layer.
+    #[n(36)]
+    RemoveLayer(#[n(0)] LayerId),
+    /// Moves a layer to position `to` of the layer order.
+    #[n(37)]
+    MoveLayer {
+        /// The layer.
+        #[n(0)]
+        layer: LayerId,
+        /// The new position.
+        #[n(1)]
+        to: u32,
+    },
+    /// Sets the number of columns that a surface shows of a layer.
+    #[n(38)]
+    SetLayerSize(#[n(0)] LayerSize),
+    /// Makes a channel or a bus mono or stereo. The strip keeps its ID, its
+    /// values, its sends and its place in scenes, safes, the MIDI map and
+    /// the layers. Each of its FX instances gets the new width and keeps
+    /// its ID, values and bypass. To mono, the strip's stereo-only values
+    /// go back to their defaults, and every reference to them goes. The
+    /// patch does not move: the show must validate at the new width. The
+    /// same width changes nothing.
+    #[n(39)]
+    SetWidth {
+        /// The strip.
+        #[n(0)]
+        strip: StripRef,
+        /// The new width.
+        #[cbor(n(1), with = "crate::cbor::width")]
+        width: Width,
+    },
+    /// Sets where a bus takes its pre-fader sources. It changes the
+    /// buffers and the compensation of the bus's sources.
+    #[n(40)]
+    SetPreFaderPoint {
+        /// The bus.
+        #[n(0)]
+        bus: BusId,
+        /// The new point.
+        #[n(1)]
+        point: PreFaderPoint,
+    },
+    /// Sets the scene pointers. The engine sends it after a recall, Go,
+    /// Undo, Next, Previous and `SetNext`; it needs no new DSP plan.
+    #[n(45)]
+    SetScenePointers(#[n(0)] ScenePointers),
+    /// Adds a DCA group at position `at` of the DCA order.
+    #[n(48)]
+    AddDca {
+        /// The group.
+        #[n(0)]
+        dca: Dca,
+        /// The position, 0 to the DCA count.
+        #[n(1)]
+        at: u32,
+    },
+    /// Adds a mute group at position `at` of the mute group order.
+    #[n(49)]
+    AddMuteGroup {
+        /// The group.
+        #[n(0)]
+        group: MuteGroup,
+        /// The position, 0 to the mute group count.
+        #[n(1)]
+        at: u32,
+    },
+    /// Removes a DCA group or a mute group, and every reference to it in
+    /// scenes, the MIDI map and the layers.
+    #[n(50)]
+    RemoveGroup(#[n(0)] GroupRef),
+    /// Moves a group to position `to` of the order of its kind.
+    #[n(51)]
+    MoveGroup {
+        /// The group.
+        #[n(0)]
+        group: GroupRef,
+        /// The new position, below the count of its kind.
+        #[n(1)]
+        to: u32,
+    },
+    /// Makes a strip a member of a group, or not. A strip that already is
+    /// (or is not) a member stays so.
+    #[n(52)]
+    SetMember {
+        /// The group.
+        #[n(0)]
+        group: GroupRef,
+        /// The strip.
+        #[n(1)]
+        strip: StripRef,
+        /// True to add, false to remove.
+        #[n(2)]
+        member: bool,
+    },
+    /// Renames a group.
+    #[n(53)]
+    RenameGroup {
+        /// The group.
+        #[n(0)]
+        group: GroupRef,
+        /// The new name.
+        #[n(1)]
+        name: String,
+    },
+    /// Sets the colour of a DCA group.
+    #[n(54)]
+    SetDcaColour {
+        /// The group.
+        #[n(0)]
+        dca: DcaId,
+        /// The new colour.
+        #[n(1)]
+        colour: Colour,
+    },
+    /// Sets the solo mode of the cue bus.
+    #[n(55)]
+    SetSoloMode(#[n(0)] SoloMode),
+    /// Sets the side-chain key of an FX instance, or clears it (`None`:
+    /// the instance keys from its own input). A new plan.
+    #[n(56)]
+    SetKey {
+        /// The FX instance.
+        #[n(0)]
+        fx: FxId,
+        /// The key.
+        #[n(1)]
+        key: Option<KeySource>,
+    },
+    /// Puts a soft key at position `at` of the soft key order: a new key,
+    /// or the key with the same ID, which leaves its old place.
+    #[n(58)]
+    PutSoftKey {
+        /// The key.
+        #[n(0)]
+        key: SoftKey,
+        /// The position, 0 to the count of the other keys.
+        #[n(1)]
+        at: u32,
+    },
+    /// Removes a soft key.
+    #[n(59)]
+    RemoveSoftKey(#[n(0)] SoftKeyId),
+    /// Moves a soft key to position `to` of the soft key order.
+    #[n(60)]
+    MoveSoftKey {
+        /// The key.
+        #[n(0)]
+        key: SoftKeyId,
+        /// The new position, below the soft key count.
+        #[n(1)]
+        to: u32,
+    },
+    /// Makes a bus a destination of the generator or of talkback, or not.
+    /// A bus that already is (or is not) one stays so. A new plan.
+    #[n(61)]
+    SetSignalBus {
+        /// The generator or talkback.
+        #[n(0)]
+        signal: Signal,
+        /// The bus.
+        #[n(1)]
+        bus: BusId,
+        /// True to add, false to remove.
+        #[n(2)]
+        on: bool,
+    },
+    /// Sets the backend input of talkback, or none. A new plan.
+    #[n(62)]
+    SetTalkbackInput(#[n(0)] Option<IoChannel>),
+    /// Sets whether the cue bus is dimmed while talkback is on. No new
+    /// plan.
+    #[n(63)]
+    SetTalkbackDim(#[n(0)] bool),
+    /// Disables an FX instance, or enables it. A disabled instance keeps
+    /// its position and every setting; the plan treats its position as
+    /// empty. A new plan: enabling can be refused by admission.
+    #[n(68)]
+    SetFxDisabled {
+        /// The FX instance.
+        #[n(0)]
+        fx: FxId,
+        /// True to disable, false to enable.
+        #[n(1)]
+        disabled: bool,
+    },
+    /// Copies the current values of an FX instance (bypass, parameters,
+    /// plug-in values) into scenes. An empty list means every scene that
+    /// is not locked; a named scene that is locked refuses the edit
+    /// ([`ModelError::SceneLocked`]). Scopes do not change. No new plan.
+    #[n(69)]
+    UpdateFxInScenes {
+        /// The FX instance.
+        #[n(0)]
+        fx: FxId,
+        /// The scenes, or none for every scene that is not locked.
+        #[n(1)]
+        scenes: Vec<SceneId>,
+    },
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -264,19 +479,41 @@ pub enum Change {
     Show(#[n(0)] Box<Show>),
 }
 
-/// An object or a send that an edit removed.
+/// An object, a send or a group of parameters that an edit removed.
 #[derive(Clone, Copy)]
 enum Gone {
     Strip(StripRef),
     Fx(FxId),
     Send(StripRef, BusId),
     Scene(SceneId),
+    /// The stereo-only parameters of a strip that became mono.
+    StereoParams(StripRef),
+    Group(GroupRef),
+}
+
+/// True for a parameter that only a stereo channel has.
+const fn stereo_only(param: ChannelParam) -> bool {
+    matches!(
+        param,
+        ChannelParam::InvertRight | ChannelParam::StereoMode | ChannelParam::StereoWidth
+    )
+}
+
+/// True for a parameter that only a stereo bus has.
+const fn stereo_only_bus(param: BusParam) -> bool {
+    matches!(param, BusParam::InvertRight | BusParam::FollowPan)
 }
 
 impl Gone {
     /// True if `target` refers to the removed object.
     fn hits(self, target: &ParamRef) -> bool {
         match (self, *target) {
+            (Self::StereoParams(StripRef::Channel(gone)), ParamRef::Channel(id, param)) => {
+                gone == id && stereo_only(param)
+            }
+            (Self::StereoParams(StripRef::Bus(gone)), ParamRef::Bus(id, param)) => {
+                gone == id && stereo_only_bus(param)
+            }
             (
                 Self::Strip(StripRef::Channel(gone)),
                 ParamRef::Channel(id, _)
@@ -297,6 +534,10 @@ impl Gone {
             (Self::Send(gone_from, gone_to), ParamRef::Send { from, to, .. }) => {
                 gone_from == from && gone_to == to
             }
+            (Self::Group(GroupRef::Dca(gone)), ParamRef::DcaFader(id) | ParamRef::DcaMute(id)) => {
+                gone == id
+            }
+            (Self::Group(GroupRef::Mute(gone)), ParamRef::MuteGroup(id)) => gone == id,
             _ => false,
         }
     }
@@ -304,10 +545,8 @@ impl Gone {
     /// True if `action` refers to the removed object.
     fn hits_action(self, action: &MidiAction) -> bool {
         match (self, action) {
-            (_, MidiAction::SetParam { target, .. }) => self.hits(target),
-            (Self::Strip(gone), MidiAction::ToggleMute(strip)) => gone == *strip,
             (Self::Scene(gone), MidiAction::RecallScene(scene)) => gone == *scene,
-            _ => false,
+            _ => action.target().is_some_and(|target| self.hits(&target)),
         }
     }
 }
@@ -412,7 +651,24 @@ impl Show {
             }
             Edit::MoveFx { fx, slot } => {
                 self.fx_index(*fx)?;
+                let from = self.fx_owner(*fx).and_then(|strip| {
+                    let inserts = self.strip(strip).ok()?.inserts();
+                    let index = inserts.iter().position(|held| *held == Some(*fx))?;
+                    Some(InsertSlot {
+                        strip,
+                        index: u8::try_from(index).ok()?,
+                    })
+                });
+                let other = *self
+                    .strip(slot.strip)?
+                    .inserts()
+                    .get(usize::from(slot.index))
+                    .ok_or(ModelError::NoSuchSlot(*slot))?;
                 self.clear_fx_slot(*fx);
+                if let (Some(other), Some(from)) = (other.filter(|other| other != fx), from) {
+                    self.clear_fx_slot(other);
+                    self.fill_slot(from, other)?;
+                }
                 self.fill_slot(*slot, *fx)
             }
             Edit::AddSend { from, send } => {
@@ -476,6 +732,7 @@ impl Show {
                 Ok(())
             }
             Edit::PutScene(scene) => {
+                self.check_put_scene(scene)?;
                 put(&mut self.scenes, scene.clone(), |s| s.id == scene.id);
                 Ok(())
             }
@@ -485,6 +742,9 @@ impl Show {
                     .iter()
                     .position(|s| s.id == *id)
                     .ok_or(ModelError::NotFound(ObjectRef::Scene(*id)))?;
+                if self.scenes[index].locked {
+                    return Err(ModelError::SceneLocked(*id));
+                }
                 self.scenes.remove(index);
                 self.purge_all(&[Gone::Scene(*id)]);
                 Ok(())
@@ -526,6 +786,23 @@ impl Show {
                 self.aes67.delay = *delay;
                 Ok(())
             }
+            Edit::PutLayer(layer) => {
+                put(&mut self.layers.layers, layer.clone(), |l| l.id == layer.id);
+                Ok(())
+            }
+            Edit::RemoveLayer(id) => {
+                let index = self.layer_index(*id)?;
+                self.layers.layers.remove(index);
+                Ok(())
+            }
+            Edit::MoveLayer { layer, to } => {
+                let from = self.layer_index(*layer)?;
+                move_to(&mut self.layers.layers, from, *to)
+            }
+            Edit::SetLayerSize(size) => {
+                self.layers.size = *size;
+                Ok(())
+            }
             Edit::SetPluginState { fx, state } => {
                 state.clone_into(&mut self.plugin_mut(*fx)?.state);
                 Ok(())
@@ -534,7 +811,180 @@ impl Show {
                 self.plugin_mut(*fx)?.reserve = *frames;
                 Ok(())
             }
+            Edit::SetWidth { strip, width } => self.set_width(*strip, *width),
+            Edit::SetPreFaderPoint { bus, point } => {
+                let index = self.bus_index(*bus)?;
+                self.buses[index].pre_point = *point;
+                Ok(())
+            }
+            Edit::SetScenePointers(pointers) => {
+                self.pointers = *pointers;
+                Ok(())
+            }
+            Edit::AddDca { dca, at } => insert_at(&mut self.dcas, *at, dca.clone()),
+            Edit::AddMuteGroup { group, at } => {
+                insert_at(&mut self.mute_groups, *at, group.clone())
+            }
+            Edit::RemoveGroup(group) => {
+                match *group {
+                    GroupRef::Dca(id) => {
+                        let index = self.dca_index(id)?;
+                        self.dcas.remove(index);
+                    }
+                    GroupRef::Mute(id) => {
+                        let index = self.mute_group_index(id)?;
+                        self.mute_groups.remove(index);
+                    }
+                }
+                self.purge_all(&[Gone::Group(*group)]);
+                Ok(())
+            }
+            Edit::MoveGroup { group, to } => match *group {
+                GroupRef::Dca(id) => {
+                    let from = self.dca_index(id)?;
+                    move_to(&mut self.dcas, from, *to)
+                }
+                GroupRef::Mute(id) => {
+                    let from = self.mute_group_index(id)?;
+                    move_to(&mut self.mute_groups, from, *to)
+                }
+            },
+            Edit::SetMember {
+                group,
+                strip,
+                member,
+            } => {
+                self.strip(*strip)?;
+                let members = match *group {
+                    GroupRef::Dca(id) => {
+                        let index = self.dca_index(id)?;
+                        &mut self.dcas[index].members
+                    }
+                    GroupRef::Mute(id) => {
+                        let index = self.mute_group_index(id)?;
+                        &mut self.mute_groups[index].members
+                    }
+                };
+                let present = members.contains(strip);
+                if *member && !present {
+                    members.push(*strip);
+                } else if !*member {
+                    members.retain(|listed| listed != strip);
+                }
+                Ok(())
+            }
+            Edit::RenameGroup { group, name } => {
+                let slot = match *group {
+                    GroupRef::Dca(id) => {
+                        let index = self.dca_index(id)?;
+                        &mut self.dcas[index].name
+                    }
+                    GroupRef::Mute(id) => {
+                        let index = self.mute_group_index(id)?;
+                        &mut self.mute_groups[index].name
+                    }
+                };
+                name.clone_into(slot);
+                Ok(())
+            }
+            Edit::SetDcaColour { dca, colour } => {
+                let index = self.dca_index(*dca)?;
+                self.dcas[index].colour = *colour;
+                Ok(())
+            }
+            Edit::SetSoloMode(mode) => {
+                self.cue.solo_mode = *mode;
+                Ok(())
+            }
+            Edit::SetKey { fx, key } => {
+                let index = self.fx_index(*fx)?;
+                self.fx[index].key = *key;
+                Ok(())
+            }
+            Edit::PutSoftKey { key, at } => {
+                self.soft_keys.retain(|old| old.id != key.id);
+                insert_at(&mut self.soft_keys, *at, key.clone())
+            }
+            Edit::RemoveSoftKey(id) => {
+                let index = self.soft_key_index(*id)?;
+                self.soft_keys.remove(index);
+                Ok(())
+            }
+            Edit::MoveSoftKey { key, to } => {
+                let from = self.soft_key_index(*key)?;
+                move_to(&mut self.soft_keys, from, *to)
+            }
+            Edit::SetSignalBus { signal, bus, on } => self.set_signal_bus(*signal, *bus, *on),
+            Edit::SetTalkbackInput(input) => {
+                self.talkback.input = *input;
+                Ok(())
+            }
+            Edit::SetTalkbackDim(on) => {
+                self.talkback.dim_cue = *on;
+                Ok(())
+            }
+            Edit::SetFxDisabled { fx, disabled } => {
+                let index = self.fx_index(*fx)?;
+                self.fx[index].disabled = *disabled;
+                Ok(())
+            }
+            Edit::UpdateFxInScenes { fx, scenes } => self.update_fx_in_scenes(*fx, scenes),
         }
+    }
+
+    fn soft_key_index(&self, id: SoftKeyId) -> Result<usize, ModelError> {
+        self.soft_keys
+            .iter()
+            .position(|key| key.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::SoftKey(id)))
+    }
+
+    fn dca_index(&self, id: DcaId) -> Result<usize, ModelError> {
+        self.dcas
+            .iter()
+            .position(|dca| dca.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::Dca(id)))
+    }
+
+    fn mute_group_index(&self, id: MuteGroupId) -> Result<usize, ModelError> {
+        self.mute_groups
+            .iter()
+            .position(|group| group.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::MuteGroup(id)))
+    }
+
+    /// Sets the width of a strip and of its FX instances. Validation checks
+    /// the patch and the bus inputs at the new width.
+    fn set_width(&mut self, strip: StripRef, width: Width) -> Result<(), ModelError> {
+        let inserts = match strip {
+            StripRef::Channel(id) => {
+                let index = self.channel_index(id)?;
+                let channel = &mut self.channels[index];
+                channel.width = width;
+                if width == Width::Mono {
+                    channel.clear_stereo_values();
+                }
+                &channel.inserts
+            }
+            StripRef::Bus(id) => {
+                let index = self.bus_index(id)?;
+                let bus = &mut self.buses[index];
+                bus.width = width;
+                if width == Width::Mono {
+                    bus.clear_stereo_values();
+                }
+                &bus.inserts
+            }
+        };
+        for fx in &mut self.fx {
+            if inserts.contains(&Some(fx.id)) {
+                fx.width = width;
+            }
+        }
+        if width == Width::Mono {
+            self.purge_all(&[Gone::StereoParams(strip)]);
+        }
+        Ok(())
     }
 
     /// The plug-in data of `fx`.
@@ -571,6 +1021,7 @@ impl Show {
         if self.cue.idle == CueSource::Bus(id) {
             self.cue.idle = CueSource::Silent;
         }
+        self.remove_signal_bus(id);
         self.remove_strip_fx(&bus.inserts);
         self.purge(StripRef::Bus(id), &bus.inserts);
         Ok(())
@@ -650,15 +1101,31 @@ impl Show {
         self.purge_all(&gone);
     }
 
-    /// Removes every reference to `gone` from scenes, safes and the MIDI
-    /// map.
+    /// The position of the layer `id` in the layer order.
+    fn layer_index(&self, id: LayerId) -> Result<usize, ModelError> {
+        self.layers
+            .layers
+            .iter()
+            .position(|layer| layer.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::Layer(id)))
+    }
+
+    /// Removes every reference to `gone` from scenes, scopes and safes (an
+    /// FX rule goes with its instance), the scene pointers, the MIDI map,
+    /// the group members, the side-chain keys, the layers and the soft keys. A layer keeps the column of a removed strip
+    /// or group, empty; an instance keyed from a removed strip keys from
+    /// itself; a soft key that names a removed object goes.
     fn purge_all(&mut self, gone: &[Gone]) {
         let hit = |target: &ParamRef| gone.iter().any(|g| g.hits(target));
         let strip_gone = |strip: &StripRef| {
             gone.iter()
                 .any(|g| matches!(g, Gone::Strip(s) if s == strip))
         };
+        let fx_gone = |fx: FxId| gone.iter().any(|g| matches!(g, Gone::Fx(id) if *id == fx));
         let prune_scope = |scope: &mut RecallScope| {
+            scope
+                .0
+                .retain(|rule| !matches!(rule.strips, StripSet::Fx(fx) if fx_gone(fx)));
             for rule in &mut scope.0 {
                 if let StripSet::Only(strips) = &mut rule.strips {
                     strips.retain(|strip| !strip_gone(strip));
@@ -670,9 +1137,50 @@ impl Show {
             prune_scope(&mut scene.scope);
         }
         prune_scope(&mut self.safes);
+        for gone in gone {
+            if let Gone::Scene(scene) = *gone {
+                let pointers = &mut self.pointers;
+                pointers.last = pointers.last.filter(|last| *last != scene);
+                pointers.next = pointers.next.filter(|next| *next != scene);
+            }
+        }
         self.midi
             .0
             .retain(|binding| !gone.iter().any(|g| g.hits_action(&binding.action)));
+        let members = (self.dcas.iter_mut().map(|dca| &mut dca.members))
+            .chain(self.mute_groups.iter_mut().map(|group| &mut group.members));
+        for members in members {
+            members.retain(|strip| !strip_gone(strip));
+        }
+        for fx in &mut self.fx {
+            if fx.key.is_some_and(|key| strip_gone(&key.strip)) {
+                fx.key = None;
+            }
+        }
+        let group_gone = |group: GroupRef| {
+            gone.iter()
+                .any(|g| matches!(g, Gone::Group(gone) if *gone == group))
+        };
+        let item_gone = |item: &LayerItem| {
+            item.strip().is_some_and(|strip| strip_gone(&strip))
+                || item.group().is_some_and(group_gone)
+        };
+        for column in self
+            .layers
+            .layers
+            .iter_mut()
+            .flat_map(|layer| layer.columns.iter_mut())
+        {
+            if column.as_ref().is_some_and(item_gone) {
+                *column = None;
+            }
+        }
+        self.soft_keys.retain(|key| match key.action {
+            SoftKeyAction::Control(action) => !gone.iter().any(|g| g.hits_action(&action)),
+            SoftKeyAction::Mix(item) => !item_gone(&item),
+            SoftKeyAction::Spill(dca) => !group_gone(GroupRef::Dca(dca)),
+            SoftKeyAction::ClearSolo | SoftKeyAction::AllSources(_) => true,
+        });
     }
 
     /// Removes every output patch that feeds one of the `len` output

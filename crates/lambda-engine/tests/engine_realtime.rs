@@ -3,8 +3,18 @@
 //! transactions and parameter sets.
 //!
 //! - Real-time rules (architecture section 4): the I/O side, the lead and
-//!   every pool helper run under `assert_no_alloc`. An allocation or a free
-//!   there aborts the test binary.
+//!   every pool helper run under `assert_no_alloc`. The show also uses
+//!   every strip input and send rule, a DCA group, a mute group and the
+//!   monitor section of the cue bus, the signal generator and talkback,
+//!   and moves them during audio (a member edit and a generator
+//!   destination edit too). An allocation or a free
+//!   there aborts the test binary. Each added channel runs with the FX
+//!   detail meters of its inserts, the output meters and an analyser tap
+//!   on, through every plan swap. Each added channel also changes to
+//!   stereo, so a width change swaps the plan too. Its compressor keys
+//!   from another channel and its gate from its own pre-insert tap, with
+//!   key listen on the compressor: a plan swap that adds side-chain keys
+//!   and a later channel layer.
 //! - One block of latency (section 5): the simulated device waits for the
 //!   lead after each block, so no block is late. A unity-gain path (input 0
 //!   to the main bus to output 0) must then play every input block exactly
@@ -29,12 +39,15 @@ use lambda_engine::runtime::{IoBlock, IoSide, Lead, Step};
 use lambda_engine::{EngineConfig, EngineControl, start};
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
-    ChannelTemplate, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertCount,
-    InsertSlot, IoChannel, ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue,
-    ParamValues, Ramp, SendParam, Show, ShowId, SourceSide, StripRef, Tap, TemplateFx, TemplateId,
+    ChannelTemplate, ClockSource, CueParam, Dca, DcaId, DirectTap, Edit, FxId, FxInstance,
+    GeneratorParam, GroupRef, InputPatch, InsertSlot, IoChannel, KeySource, MuteGroup, MuteGroupId,
+    ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues,
+    PreFaderPoint, Ramp, SendParam, Show, ShowId, Signal, Solo, SourceSide, StereoMode, StripRef,
+    TalkbackParam, Tap, TemplateFx, TemplateId,
 };
 use lambda_protocol::{
-    EngineId, EngineMessage, Limit, Request, Response, StateMode, Subscribe, Transaction,
+    EngineId, EngineMessage, Limit, MeterTap, Request, Response, SpectrumTap, StateMode, Subscribe,
+    Transaction,
 };
 
 #[global_allocator]
@@ -116,11 +129,7 @@ impl IoBlock for AudioBlock<'_> {
 fn io_thread(mut io: IoSide, probe: &Probe) {
     let frames = io.frames();
     let mut input = [vec![0.0_f32; frames], vec![0.0_f32; frames]];
-    let mut output = [
-        vec![0.0_f32; frames],
-        vec![0.0_f32; frames],
-        vec![0.0_f32; frames],
-    ];
+    let mut output: [Vec<f32>; 5] = std::array::from_fn(|_| vec![0.0_f32; frames]);
     let mut noise = 0x2545_f491_u32;
     let mut block = 0_u64;
     let frames_u64 = u64::try_from(frames).unwrap_or(u64::MAX);
@@ -181,10 +190,24 @@ fn lead_thread(mut lead: Lead, probe: &Probe) {
 
 /// The fixture show: input 0 → `sig` → main → output 0 at unity gain, and
 /// input 1 → `fx` → aux → output 1.
+///
+/// The strip input and send rules run beside them: a stereo channel `wide`
+/// (inputs 0 and 1, M/S at 60 % width) sends pre-fader, and `fx` sends
+/// post-fader, to a stereo bus `stage` that takes its pre-fader sources
+/// before the inserts, does not follow pan, and has trim, polarity and a
+/// delay.
+///
+/// A DCA holds `fx`, `wide` and `stage`; a mute group holds `wide`. The cue
+/// bus plays on outputs 3 and 4, with `fx` on PFL and `wide` on AFL. The
+/// generator feeds `aux` and `stage`; talkback takes input 1 to `stage`.
 struct Fixture {
     show: Show,
     fx: ChannelId,
     aux: BusId,
+    wide: ChannelId,
+    stage: BusId,
+    dca: DcaId,
+    mute: MuteGroupId,
 }
 
 impl Fixture {
@@ -202,9 +225,9 @@ impl Fixture {
             Width::Mono,
             BusProfile::In32,
         );
-        let mut sig = Channel::new(ChannelId::generate(), "sig", Width::Mono, InsertCount::Four);
+        let mut sig = Channel::new(ChannelId::generate(), "sig", Width::Mono);
         sig.sends.push(BusSend::new(main.id, Tap::PostFader));
-        let mut fx = Channel::new(ChannelId::generate(), "fx", Width::Mono, InsertCount::Four);
+        let mut fx = Channel::new(ChannelId::generate(), "fx", Width::Mono);
         fx.sends.push(BusSend::new(aux.id, Tap::PreFader));
         for (channel, input) in [(sig.id, 0), (fx.id, 1)] {
             show.patch.inputs.push(InputPatch {
@@ -226,14 +249,59 @@ impl Fixture {
             },
             output: IoChannel(2),
         });
-        let (fx_id, aux_id) = (fx.id, aux.id);
-        show.channels.extend([sig, fx]);
-        show.buses.extend([main, aux]);
+        let mut stage = Bus::new(
+            BusId::generate(),
+            BusPreset::Aux,
+            Width::Stereo,
+            BusProfile::In32,
+        );
+        stage.pre_point = PreFaderPoint::BeforeInserts;
+        stage.follow_pan = false;
+        stage.trim_db = -3.0;
+        stage.invert = [false, true];
+        stage.delay_ms = 120.0;
+        let mut wide = Channel::new(ChannelId::generate(), "wide", Width::Stereo);
+        wide.stereo_mode = StereoMode::MidSide;
+        wide.stereo_width = 60.0;
+        wide.sends.push(BusSend::new(stage.id, Tap::PreFader));
+        fx.sends.push(BusSend::new(stage.id, Tap::PostFader));
+        show.patch.inputs.push(InputPatch {
+            channel: wide.id,
+            side: SourceSide::A,
+            input: IoChannel(0),
+        });
+        let (fx_id, aux_id, wide_id, stage_id) = (fx.id, aux.id, wide.id, stage.id);
+        fx.solo = Solo::Pfl;
+        wide.solo = Solo::Afl;
+        show.channels.extend([sig, fx, wide]);
+        show.buses.extend([main, aux, stage]);
+        show.patch.outputs.push(OutputPatch {
+            source: OutputSource::Cue,
+            output: IoChannel(3),
+        });
+        let mut dca = Dca::new(DcaId::generate(), "Kit");
+        dca.members = vec![
+            StripRef::Channel(fx_id),
+            StripRef::Channel(wide_id),
+            StripRef::Bus(stage_id),
+        ];
+        let mut mute = MuteGroup::new(MuteGroupId::generate(), "Band");
+        mute.members = vec![StripRef::Channel(wide_id)];
+        let (dca_id, mute_id) = (dca.id, mute.id);
+        show.dcas.push(dca);
+        show.mute_groups.push(mute);
+        show.generator.buses = vec![aux_id, stage_id];
+        show.talkback.input = Some(IoChannel(1));
+        show.talkback.buses = vec![stage_id];
         show.validate().expect("the fixture show is valid");
         Self {
             show,
             fx: fx_id,
             aux: aux_id,
+            wide: wide_id,
+            stage: stage_id,
+            dca: dca_id,
+            mute: mute_id,
         }
     }
 }
@@ -299,25 +367,82 @@ impl Driver {
         });
     }
 
-    /// Ticks until a meter frame shows `channel` with input signal. Meters
-    /// come from the installed plan only, so this proves that the lead runs
-    /// a plan with the channel.
-    fn wait_for_meter(&mut self, channel: ChannelId) {
+    /// Asks for the strip meters of `added`, the detail meters of
+    /// `inserts`, the cue and output meters, the spectrum of `channel`
+    /// before its fader, and key listen on its compressor (the last insert).
+    fn subscribe_views(&mut self, added: &[ChannelId], channel: ChannelId, inserts: &[FxId]) {
+        let response = self.request(Request::Subscribe(Subscribe {
+            meters: added.iter().map(|&id| StripRef::Channel(id)).collect(),
+            fx: inserts.to_vec(),
+            cue: true,
+            outputs: true,
+            spectrum: Some(SpectrumTap::Strip(
+                StripRef::Channel(channel),
+                MeterTap::PreFader,
+            )),
+            listen: inserts.last().copied(),
+            ..Subscribe::default()
+        }));
+        assert!(matches!(response, Response::Subscribed(_)), "{response:?}");
+    }
+
+    /// Keys the template channel's compressor from the `fx` channel before
+    /// its fader and its gate from its own pre-insert tap: a plan swap
+    /// that adds keys, a later layer and a key delay.
+    fn key_inserts(&mut self, inserts: &[FxId]) {
+        let tap = |strip, tap| Some(KeySource { strip, tap });
+        let gate = inserts[1];
+        let compressor = inserts[3];
+        let own = self
+            .control
+            .show()
+            .fx_owner(gate)
+            .expect("the gate is placed");
+        self.accept(vec![
+            Edit::SetKey {
+                fx: compressor,
+                key: tap(StripRef::Channel(self.fixture.fx), DirectTap::PreFader),
+            },
+            Edit::SetKey {
+                fx: gate,
+                key: tap(own, DirectTap::PreInsert),
+            },
+        ]);
+        self.run_blocks(10);
+    }
+
+    /// Ticks until meter frames show `channel` with input signal, the
+    /// detail meters of its first insert, and its spectrum. Meters come from
+    /// the installed plan only, so this proves that the lead runs a plan
+    /// with the channel, its detail meters and its analyser tap.
+    fn wait_for_meter(&mut self, channel: ChannelId, first: FxId) {
         let strip = StripRef::Channel(channel);
-        self.tick_until("the new channel's meter", |_, out| {
-            out.iter().any(|outgoing| match &outgoing.message {
-                EngineMessage::Meters(frame) => frame.strips.iter().any(|meters| {
+        let (mut input, mut detail, mut spectrum) = (false, false, false);
+        self.tick_until("the new channel's meters", |_, out| {
+            for outgoing in out {
+                let EngineMessage::Meters(frame) = &outgoing.message else {
+                    continue;
+                };
+                input |= frame.strips.iter().any(|meters| {
                     meters.strip == strip && meters.input.iter().any(|db| db.is_finite())
-                }),
-                _ => false,
-            })
+                });
+                detail |= frame
+                    .fx
+                    .iter()
+                    .any(|fx| fx.fx == first && fx.input.iter().any(|db| db.is_finite()));
+                spectrum |= frame
+                    .spectrum
+                    .as_ref()
+                    .is_some_and(|spectrum| spectrum.bands.iter().any(|band| band.is_finite()));
+            }
+            input && detail && spectrum
         });
     }
 
     /// Adds template channel `id` on input 1 into the aux bus. Returns its
     /// FX in insert order.
     fn add_template_channel(&mut self, id: ChannelId) -> Vec<FxId> {
-        let mut channel = Channel::new(id, "added", Width::Mono, InsertCount::Four);
+        let mut channel = Channel::new(id, "added", Width::Mono);
         channel
             .sends
             .push(BusSend::new(self.fixture.aux, Tap::PreFader));
@@ -337,6 +462,23 @@ impl Driver {
         }));
         self.accept(edits);
         inserts
+    }
+
+    /// Makes the added channel stereo on inputs 0 and 1: a plan swap with
+    /// new kernels at the new width.
+    fn make_stereo(&mut self, id: ChannelId) {
+        self.accept(vec![
+            Edit::SetWidth {
+                strip: StripRef::Channel(id),
+                width: Width::Stereo,
+            },
+            Edit::PatchInput(InputPatch {
+                channel: id,
+                side: SourceSide::A,
+                input: IoChannel(0),
+            }),
+        ]);
+        self.run_blocks(10);
     }
 
     /// Moves the aux path: ramps, switches and FX parameters.
@@ -371,6 +513,136 @@ impl Driver {
                 ParamValue::Number(-30.0),
                 0,
             ),
+        ]);
+        self.move_strip_inputs(mute);
+    }
+
+    /// Moves the strip input and send rules: stereo mode and width, bus
+    /// trim, polarity, delay and follow pan, a mute with pre-fader sends,
+    /// and the pre-fader point of the stage bus (a new plan).
+    fn move_strip_inputs(&mut self, flip: bool) {
+        let wide = self.fixture.wide;
+        let stage = self.fixture.stage;
+        let mode = if flip {
+            StereoMode::RightLeft
+        } else {
+            StereoMode::MidSide
+        };
+        self.commit_sets(vec![
+            set(
+                ParamRef::Channel(wide, ChannelParam::StereoMode),
+                ParamValue::Number(f32::from(mode.code())),
+                0,
+            ),
+            set(
+                ParamRef::Channel(wide, ChannelParam::StereoWidth),
+                ParamValue::Number(if flip { 0.0 } else { 100.0 }),
+                30,
+            ),
+            set(
+                ParamRef::Channel(wide, ChannelParam::Mute),
+                ParamValue::Switch(flip),
+                0,
+            ),
+            set(
+                ParamRef::Bus(stage, BusParam::Trim),
+                ParamValue::Number(if flip { 6.0 } else { -6.0 }),
+                20,
+            ),
+            set(
+                ParamRef::Bus(stage, BusParam::InvertLeft),
+                ParamValue::Switch(flip),
+                0,
+            ),
+            set(
+                ParamRef::Bus(stage, BusParam::Delay),
+                ParamValue::Number(if flip { 680.0 } else { 3.0 }),
+                0,
+            ),
+            set(
+                ParamRef::Bus(stage, BusParam::FollowPan),
+                ParamValue::Switch(flip),
+                0,
+            ),
+        ]);
+        let point = if flip {
+            PreFaderPoint::AfterInserts
+        } else {
+            PreFaderPoint::BeforeInserts
+        };
+        self.accept(vec![Edit::SetPreFaderPoint { bus: stage, point }]);
+    }
+
+    /// Moves the groups and the monitor section: a DCA fader ramp, the DCA
+    /// mute, the mute group, a member edit (no new plan), dim, mono and a
+    /// PFL trim ramp.
+    fn move_groups(&mut self, flip: bool) {
+        let (dca, mute) = (self.fixture.dca, self.fixture.mute);
+        self.commit_sets(vec![
+            set(
+                ParamRef::DcaFader(dca),
+                ParamValue::Number(if flip { -12.0 } else { 0.0 }),
+                30,
+            ),
+            set(ParamRef::DcaMute(dca), ParamValue::Switch(flip), 0),
+            set(ParamRef::MuteGroup(mute), ParamValue::Switch(!flip), 0),
+            set(ParamRef::Cue(CueParam::Dim), ParamValue::Switch(flip), 0),
+            set(
+                ParamRef::Cue(CueParam::DimLevel),
+                ParamValue::Number(if flip { -30.0 } else { -10.0 }),
+                0,
+            ),
+            set(ParamRef::Cue(CueParam::Mono), ParamValue::Switch(!flip), 0),
+            set(
+                ParamRef::Cue(CueParam::PflTrim),
+                ParamValue::Number(if flip { -12.0 } else { 0.0 }),
+                20,
+            ),
+        ]);
+        self.accept(vec![Edit::SetMember {
+            group: GroupRef::Dca(dca),
+            strip: StripRef::Bus(self.fixture.aux),
+            member: flip,
+        }]);
+    }
+
+    /// Moves the generator (every kind, the level and a frequency ramp) and
+    /// talkback, takes the generator off `aux` or back (a plan swap during
+    /// a tone), and changes dim on talkback (no plan).
+    fn move_signals(&mut self, flip: bool) {
+        let generator = |param| ParamRef::Generator(param);
+        let talkback = |param| ParamRef::Talkback(param);
+        self.commit_sets(vec![
+            set(generator(GeneratorParam::On), ParamValue::Switch(true), 0),
+            set(
+                generator(GeneratorParam::Kind),
+                ParamValue::Number(if flip { 2.0 } else { 0.0 }),
+                0,
+            ),
+            set(
+                generator(GeneratorParam::Frequency),
+                ParamValue::Number(if flip { 100.0 } else { 5_000.0 }),
+                20,
+            ),
+            set(
+                generator(GeneratorParam::Level),
+                ParamValue::Number(if flip { -30.0 } else { -20.0 }),
+                0,
+            ),
+            set(talkback(TalkbackParam::On), ParamValue::Switch(flip), 0),
+            set(
+                talkback(TalkbackParam::Level),
+                ParamValue::Number(if flip { -6.0 } else { 0.0 }),
+                20,
+            ),
+        ]);
+        self.accept(vec![
+            Edit::SetSignalBus {
+                signal: Signal::Generator,
+                bus: self.fixture.aux,
+                on: !flip,
+            },
+            Edit::SetTalkbackDim(flip),
         ]);
     }
 
@@ -424,6 +696,8 @@ fn template() -> ChannelTemplate {
         Some(TemplateFx {
             kind,
             params: ParamValues::defaults(kind),
+            bypass: false,
+            disabled: false,
         })
     };
     ChannelTemplate {
@@ -445,12 +719,7 @@ fn oversized(at: u32) -> (Vec<Edit>, Vec<ObjectRef>) {
     let mut edits = Vec::new();
     let mut added = Vec::new();
     for index in 0..32 {
-        let channel = Channel::new(
-            ChannelId::generate(),
-            format!("Big {index}"),
-            Width::Stereo,
-            InsertCount::Four,
-        );
+        let channel = Channel::new(ChannelId::generate(), format!("Big {index}"), Width::Stereo);
         let strip = StripRef::Channel(channel.id);
         added.push(ObjectRef::Channel(channel.id));
         edits.push(Edit::AddChannel { channel, at });
@@ -484,7 +753,7 @@ fn start_live(fixture: Fixture, probe: &Arc<Probe>) -> (Driver, [JoinHandle<()>;
         block: BlockFrames::new(BLOCK).expect("a valid block size"),
         io: IoChannels {
             inputs: 2,
-            outputs: 3,
+            outputs: 5,
         },
     };
     let config = EngineConfig {
@@ -546,6 +815,7 @@ fn live_engine_takes_transactions_and_sets_during_audio_without_allocation_or_gl
         meters: added.iter().map(|&id| StripRef::Channel(id)).collect(),
         telemetry: false,
         midi: false,
+        ..Subscribe::default()
     }));
     assert!(
         matches!(subscribed, Response::Subscribed(_)),
@@ -556,8 +826,13 @@ fn live_engine_takes_transactions_and_sets_during_audio_without_allocation_or_gl
     let fx_fader = ParamRef::Channel(driver.fixture.fx, ChannelParam::Fader);
     for (cycle, &id) in added.iter().enumerate() {
         let inserts = driver.add_template_channel(id);
+        driver.subscribe_views(&added, id, &inserts);
+        driver.key_inserts(&inserts);
         driver.move_aux_path(id, &inserts, cycle % 2 == 1);
-        driver.wait_for_meter(id);
+        driver.move_groups(cycle % 2 == 0);
+        driver.move_signals(cycle % 2 == 0);
+        driver.wait_for_meter(id, inserts[0]);
+        driver.make_stereo(id);
         driver.toggle_aux_delay();
         if cycle == OVERSIZED_CYCLE {
             driver.reject_oversized();

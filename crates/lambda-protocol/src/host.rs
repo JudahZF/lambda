@@ -27,7 +27,8 @@ pub struct HostReport {
     /// Empty when the show runs.
     #[n(2)]
     pub unadmitted: Vec<Reason>,
-    /// Key 3: the MIDI input.
+    /// Key 3: the MIDI ports, inputs and outputs. A failed port of either
+    /// kind fails it.
     #[n(3)]
     pub midi: InputReport,
     /// Key 4: the OSC input.
@@ -44,8 +45,13 @@ pub struct HostReport {
     /// engine.
     #[n(7)]
     pub redundancy: Option<RedundancyReport>,
-    /// Key 8: the Windows plug-in VM. Absent on a host without a VM.
+    /// Key 8: why connected extra devices are silent in this session: Core
+    /// Audio did not join them to the clock device. Absent: every connected
+    /// extra device runs, or there is none.
     #[n(8)]
+    pub devices: Option<String>,
+    /// Key 9: the Windows plug-in VM. Absent on a host without a VM.
+    #[n(9)]
     pub vm: Option<VmReport>,
 }
 
@@ -227,17 +233,135 @@ pub enum HostFault {
     Start(#[n(0)] String),
 }
 
-/// The state of a MIDI or OSC input. CDDL `input-report`.
+/// The state of the MIDI ports or the OSC listener. CDDL `input-report`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(flat)]
 pub enum InputReport {
-    /// Off: no MIDI input is set, or the show has OSC off.
+    /// Off: no MIDI port is set, or the show has OSC off.
     #[n(0)]
     Off,
     /// The input runs.
     #[n(1)]
     Running,
-    /// The input failed, for this reason. A missing MIDI input is retried.
+    /// The input failed, for this reason. A missing MIDI port is retried.
     #[n(2)]
     Failed(#[n(0)] String),
+}
+
+/// The host settings that a client can change, and what the host knows of
+/// the choices. The answer to `HostRequest::Read` and
+/// `HostRequest::Change`. CDDL `host-settings`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct HostSettings {
+    /// Key 0: the engine name that clients see.
+    #[n(0)]
+    pub name: String,
+    /// Key 1: the block size that the host asks a local device for, in
+    /// frames.
+    #[n(1)]
+    pub block: u16,
+    /// Key 2: the block sizes, smallest and largest, that the show's local
+    /// device reports. Absent when it reports none, or the clock is not a
+    /// local device.
+    #[n(2)]
+    pub blocks: Option<(u16, u16)>,
+    /// Key 3: the MIDI inputs to open, by port name.
+    #[n(3)]
+    pub midi_inputs: Vec<String>,
+    /// Key 4: the MIDI inputs that exist now. Absent when the host cannot
+    /// list them.
+    #[n(4)]
+    pub midi_available: Option<Vec<String>>,
+    /// Key 5: the Tunnel interfaces of paths A and B, `IPv4/PREFIX`. Empty:
+    /// Tunnel is off.
+    #[n(5)]
+    pub tunnel_interfaces: Vec<String>,
+    /// Key 6: the AES67 interface, `IPv4/PREFIX`.
+    #[n(6)]
+    pub aes67_interface: Option<String>,
+    /// Key 7: the PTP priority1 with which the host may be the AES67
+    /// grandmaster. Absent: it only follows.
+    #[n(7)]
+    pub aes67_master: Option<u8>,
+    /// Key 8: the DSP pool size, with the lead. Absent: the machine
+    /// default.
+    #[n(8)]
+    pub workers: Option<NonZeroU16>,
+    /// Key 9: the admission budget in percent. Absent: 70.
+    #[n(9)]
+    pub budget: Option<u8>,
+    /// Key 10: the MIDI outputs to send feedback to, by port name. Absent:
+    /// none.
+    #[cbor(n(10), default, skip_if = "Vec::is_empty")]
+    pub midi_outputs: Vec<String>,
+    /// Key 11: the MIDI outputs that exist now. Absent when the host
+    /// cannot list them.
+    #[n(11)]
+    pub midi_outputs_available: Option<Vec<String>>,
+    /// Key 12: the extra local devices that the clock device runs with, in
+    /// channel order. Absent: none.
+    #[cbor(n(12), default, skip_if = "Vec::is_empty")]
+    pub devices: Vec<ExtraDevice>,
+    /// Key 13: the plug-in rack limits. Absent: the host runs no plug-ins.
+    #[n(13)]
+    pub plugins: Option<PluginLimits>,
+}
+
+/// The plug-in rack limits of a host: the qualification table in use and
+/// the worker cap. Admission refuses a rack that has less time in a block
+/// than the floor of its row. CDDL `plugin-limits`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct PluginLimits {
+    /// Key 0: the rows of the platforms that the host runs, by platform and
+    /// block size.
+    #[n(0)]
+    pub rows: Vec<RackFloor>,
+    /// Key 1: the most plug-in worker processes for one show.
+    #[n(1)]
+    pub max_workers: u16,
+}
+
+/// One row of the qualification table. CDDL `rack-floor`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct RackFloor {
+    /// Key 0: the platform.
+    #[n(0)]
+    pub platform: crate::RackPlatform,
+    /// Key 1: the block size, in frames.
+    #[n(1)]
+    pub block: u16,
+    /// Key 2: the least rack time in a block, in microseconds.
+    #[n(2)]
+    pub floor_us: u32,
+    /// Key 3: true if the operator changed it; false: the measured default.
+    #[n(3)]
+    pub changed: bool,
+}
+
+/// One extra local device of the host settings. Its channels follow the
+/// clock device's channels and the channels of the extra devices before
+/// it. The counts are the device's counts when the operator added it, so
+/// the channel layout does not move. CDDL `extra-device`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct ExtraDevice {
+    /// Key 0: the stable device UID.
+    #[n(0)]
+    pub uid: String,
+    /// Key 1: the display name.
+    #[n(1)]
+    pub name: String,
+    /// Key 2: the input channels that it has in the layout.
+    #[n(2)]
+    pub inputs: u16,
+    /// Key 3: the output channels that it has in the layout.
+    #[n(3)]
+    pub outputs: u16,
+    /// Key 4: true if the host lists the device now. A missing device keeps
+    /// its channels: its inputs are silent and its outputs go nowhere.
+    #[n(4)]
+    pub present: bool,
 }

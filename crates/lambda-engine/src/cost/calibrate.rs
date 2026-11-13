@@ -5,7 +5,11 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
-use lambda_dsp::base::{AlignmentDelay, GainStage, Mute, Pan, PeakMeter, Polarity, Send, sum_into};
+use lambda_dsp::base::{
+    AlignmentDelay, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, PeakMeter, Polarity,
+    Send, StereoImage, StereoMode, sum_into,
+};
+use lambda_dsp::generator::{Generator, GeneratorKind, MAX_LEVEL_DB, MIN_LEVEL_DB};
 use lambda_dsp::{Fx, FxKind, KernelConfig, ParamKind, SampleRate, Width, flush_subnormal};
 
 use super::{CostModel, Op};
@@ -16,11 +20,14 @@ const WARMUP_BLOCKS: usize = 64;
 const SAMPLE_BLOCKS: usize = 1_024;
 
 /// Measures every op at both widths, and a barrier at every pool size.
-/// Keeps the larger p99 of settled controls and moving controls, so parameter
-/// changes need no new admission. Buffers are refilled outside the timed call.
+/// Keeps the larger p99 of settled controls and moving controls, and for an
+/// FX its costliest choice setting found, so parameter changes need no new
+/// admission. Buffers are refilled outside the timed call.
 ///
-/// A source covers sends, bus inputs and cue sums. An I/O op covers patch
-/// copies. Barrier samples include pool wake and completion costs; this is
+/// A source covers sends, bus inputs and cue sums. A bus input covers the
+/// trim, polarity and delay of a bus; a stereo image the mode and width of
+/// a stereo channel. An I/O op covers patch copies. The generator keeps its
+/// costliest kind; talkback is its two gain stages. Barrier samples include pool wake and completion costs; this is
 /// conservative for a layer barrier. One worker needs no barrier.
 ///
 /// Run only when the live engine is stopped. This takes seconds. Use a
@@ -52,6 +59,14 @@ fn measure_table(
             Op::Strip(width),
             measure(&mut StripWorkload::new(rate, block, width), warmup, samples),
         );
+        ops.insert(
+            Op::BusInput(width),
+            measure(
+                &mut BusInputWorkload::new(rate, block, width),
+                warmup,
+                samples,
+            ),
+        );
         let send = measure(
             &mut SourceWorkload::new(rate, block, width, true),
             warmup,
@@ -73,12 +88,20 @@ fn measure_table(
             let mut workload = FxWorkload {
                 fx,
                 width,
+                choices: vec![0; kind.params().len()],
                 signal: signal(block),
                 audio: Audio::new(block),
             };
-            ops.insert(Op::Fx(kind, width), measure(&mut workload, warmup, samples));
+            ops.insert(
+                Op::Fx(kind, width),
+                measure_fx(&mut workload, warmup, samples),
+            );
         }
     }
+    ops.insert(
+        Op::StereoImage,
+        measure(&mut StereoImageWorkload::new(rate, block), warmup, samples),
+    );
     ops.insert(
         Op::IoChannel,
         measure(
@@ -89,6 +112,18 @@ fn measure_table(
             warmup,
             samples,
         ),
+    );
+    let generator = GeneratorKind::ALL.map(|kind| {
+        measure(
+            &mut GeneratorWorkload::new(rate, block, kind),
+            warmup,
+            samples,
+        )
+    });
+    ops.insert(Op::Generator, generator.into_iter().max().unwrap_or(0));
+    ops.insert(
+        Op::Talkback,
+        measure(&mut TalkbackWorkload::new(rate, block), warmup, samples),
     );
     let mut barriers = vec![0];
     let mut times = vec![0; samples];
@@ -147,6 +182,31 @@ fn measure(workload: &mut impl Workload, warmup: usize, samples: usize) -> u64 {
     largest
 }
 
+/// A model, mode or stage choice can change the cost of an FX. This sweeps
+/// one choice parameter at a time and keeps its costliest value, so each
+/// later sweep runs on the costliest setting found so far. It returns the
+/// cost of that last setting, the largest it measured.
+fn measure_fx(workload: &mut FxWorkload, warmup: usize, samples: usize) -> u64 {
+    let mut largest = measure(workload, warmup, samples);
+    for (index, param) in workload.fx.kind().params().iter().enumerate() {
+        let ParamKind::Choice(labels) = param.kind else {
+            continue;
+        };
+        // Every choice starts at 0, and `largest` already holds that cost.
+        let mut costliest = 0;
+        for (value, _) in (0_u16..).zip(labels).skip(1) {
+            workload.choices[index] = value;
+            let cost = measure(workload, warmup, samples);
+            if cost > largest {
+                largest = cost;
+                costliest = value;
+            }
+        }
+        workload.choices[index] = costliest;
+    }
+    largest
+}
+
 fn elapsed_ns(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos())
         .unwrap_or(u64::MAX)
@@ -194,6 +254,9 @@ impl Audio {
 struct FxWorkload {
     fx: Fx,
     width: Width,
+    /// The value of each choice parameter, by its place in the parameter
+    /// list. Other entries are not used.
+    choices: Vec<u16>,
     signal: Vec<f32>,
     audio: Audio,
 }
@@ -201,15 +264,15 @@ struct FxWorkload {
 impl Workload for FxWorkload {
     fn prepare(&mut self, index: usize, moving: bool) {
         self.audio.refill(&self.signal);
-        for param in self.fx.kind().params() {
-            let value = if moving
-                && index.is_multiple_of(2)
-                && matches!(param.kind, ParamKind::Continuous)
-                && param.key != "mix_percent"
-            {
-                param.default
-            } else {
-                param.max
+        for (param, &choice) in self.fx.kind().params().iter().zip(&self.choices) {
+            let value = match param.kind {
+                ParamKind::Choice(_) => f32::from(choice),
+                ParamKind::Continuous
+                    if moving && index.is_multiple_of(2) && param.key != "mix_percent" =>
+                {
+                    param.default
+                }
+                ParamKind::Continuous | ParamKind::Toggle => param.max,
             };
             self.fx.set_param(param.id, value);
         }
@@ -236,6 +299,8 @@ struct StripWorkload {
     audio: Audio,
     pre: Audio,
     post: Audio,
+    /// The mute gain of each frame, for the sends before the mute.
+    mute_gains: Vec<f32>,
     trim: GainStage,
     mute: Mute,
     fader: GainStage,
@@ -252,12 +317,13 @@ impl StripWorkload {
             audio: Audio::new(block),
             pre: Audio::new(block),
             post: Audio::new(block),
+            mute_gains: vec![0.0; block.frames()],
             trim: GainStage::new(rate, -6.0),
             mute: Mute::new(rate),
             fader: GainStage::new(rate, -6.0),
             pan: Pan::new(rate),
             delays: (0..width.channels())
-                .map(|_| AlignmentDelay::new(rate))
+                .map(|_| AlignmentDelay::new(rate, MAX_ALIGNMENT_MS))
                 .collect(),
             meters: [
                 PeakMeter::new(width),
@@ -311,15 +377,17 @@ impl Workload for StripWorkload {
         self.meters[1].accumulate(
             &[self.pre.left.as_slice(), self.pre.right.as_slice()][..self.width.channels()],
         );
-        for (((&left, &right), post_left), post_right) in self
+        for ((((&left, &right), post_left), post_right), mute_gain) in self
             .audio
             .left
             .iter()
             .zip(&self.audio.right)
             .zip(&mut self.post.left)
             .zip(&mut self.post.right)
+            .zip(&mut self.mute_gains)
         {
-            let gain = self.mute.next_gain() * self.fader.next_gain();
+            *mute_gain = self.mute.next_gain();
+            let gain = *mute_gain * self.fader.next_gain();
             let [left_gain, right_gain] = self.pan.next_gains(self.width);
             *post_left = left * gain * left_gain;
             *post_right = if self.width == Width::Mono {
@@ -338,7 +406,110 @@ impl Workload for StripWorkload {
             &self.pre.right,
             &self.post.left,
             &self.post.right,
+            &self.mute_gains,
         ));
+    }
+}
+
+/// A bus's trim, polarity and delay, with the 680 ms ring of a bus.
+struct BusInputWorkload {
+    width: Width,
+    signal: Vec<f32>,
+    audio: Audio,
+    trim: GainStage,
+    delays: Vec<AlignmentDelay>,
+}
+
+impl BusInputWorkload {
+    fn new(rate: SampleRate, block: BlockFrames, width: Width) -> Self {
+        Self {
+            width,
+            signal: signal(block),
+            audio: Audio::new(block),
+            trim: GainStage::new(rate, -6.0),
+            delays: (0..width.channels())
+                .map(|_| AlignmentDelay::new(rate, MAX_BUS_DELAY_MS))
+                .collect(),
+        }
+    }
+}
+
+impl Workload for BusInputWorkload {
+    fn prepare(&mut self, index: usize, moving: bool) {
+        self.audio.refill(&self.signal);
+        let alternate = moving && index.is_multiple_of(2);
+        self.trim.set_gain_db(if alternate { -12.0 } else { -6.0 });
+        for delay in &mut self.delays {
+            delay.set_delay_samples(if alternate {
+                1
+            } else {
+                delay.max_delay_samples()
+            });
+        }
+    }
+
+    fn run(&mut self) {
+        let stereo = self.width == Width::Stereo;
+        for (left, right) in self.audio.left.iter_mut().zip(&mut self.audio.right) {
+            let gain = self.trim.next_gain();
+            *left = flush_subnormal(*left * gain);
+            if stereo {
+                *right = flush_subnormal(*right * gain);
+            }
+        }
+        let mut sides = [
+            self.audio.left.as_mut_slice(),
+            self.audio.right.as_mut_slice(),
+        ];
+        for (delay, side) in self.delays.iter_mut().zip(&mut sides) {
+            Polarity::Inverted.process(side);
+            delay.process(side);
+        }
+        black_box((&self.audio.left, &self.audio.right));
+    }
+}
+
+/// The stereo mode and width of a stereo channel. Moving controls change
+/// the mode (a crossfade between two pairs) and ramp the width every block;
+/// settled controls run M/S at half width.
+struct StereoImageWorkload {
+    signal: Vec<f32>,
+    audio: Audio,
+    image: StereoImage,
+}
+
+impl StereoImageWorkload {
+    fn new(rate: SampleRate, block: BlockFrames) -> Self {
+        let mut image = StereoImage::new(rate);
+        image.set_mode(StereoMode::MidSide);
+        image.set_width(0.5);
+        image.reset();
+        Self {
+            signal: signal(block),
+            audio: Audio::new(block),
+            image,
+        }
+    }
+}
+
+impl Workload for StereoImageWorkload {
+    fn prepare(&mut self, index: usize, moving: bool) {
+        self.audio.refill(&self.signal);
+        if moving {
+            let alternate = index.is_multiple_of(2);
+            self.image.set_mode(if alternate {
+                StereoMode::Mono
+            } else {
+                StereoMode::MidSide
+            });
+            self.image.set_width(if alternate { 0.0 } else { 0.5 });
+        }
+    }
+
+    fn run(&mut self) {
+        self.image
+            .process(&mut self.audio.left, &mut self.audio.right);
+        black_box((&self.audio.left, &self.audio.right));
     }
 }
 
@@ -351,6 +522,8 @@ struct SourceWorkload {
     delays: Vec<AlignmentDelay>,
     send: Send,
     mute: Mute,
+    /// The sending strip's mute gain of each frame: a pre-fader tap takes it.
+    strip_mute: Vec<f32>,
 }
 
 impl SourceWorkload {
@@ -362,10 +535,13 @@ impl SourceWorkload {
             audio: Audio::new(block),
             output: Audio::new(block),
             delays: (0..width.channels())
-                .map(|_| AlignmentDelay::new(rate))
+                .map(|_| AlignmentDelay::new(rate, MAX_ALIGNMENT_MS))
                 .collect(),
             send: Send::new(rate),
             mute: Mute::new(rate),
+            strip_mute: (0..block.frames())
+                .map(|frame| 1.0 / (1.0 + f32::from(u16::try_from(frame).unwrap_or(u16::MAX))))
+                .collect(),
         }
     }
 }
@@ -398,6 +574,10 @@ impl Workload for SourceWorkload {
             self.audio.right.as_mut_slice(),
         ];
         for (delay, side) in self.delays.iter_mut().zip(&mut sides) {
+            // The worst case: a pre-fader tap during a strip mute ramp.
+            for (sample, gain) in side.iter_mut().zip(&self.strip_mute) {
+                *sample = flush_subnormal(*sample * gain);
+            }
             delay.process(side);
         }
         // The send gate is stereo-linked, also when scratch holds mono.
@@ -436,6 +616,79 @@ impl Workload for SourceWorkload {
             }
         }
         black_box((&self.output.left, &self.output.right));
+    }
+}
+
+/// One kind of the generator, on. Moving controls step the level and the
+/// frequency every other block.
+struct GeneratorWorkload {
+    generator: Generator,
+    output: Vec<f32>,
+}
+
+impl GeneratorWorkload {
+    fn new(rate: SampleRate, block: BlockFrames, kind: GeneratorKind) -> Self {
+        let mut generator = Generator::new(rate);
+        generator.set_kind(kind);
+        generator.set_on(true);
+        generator.reset();
+        Self {
+            generator,
+            output: vec![0.0; block.frames()],
+        }
+    }
+}
+
+impl Workload for GeneratorWorkload {
+    fn prepare(&mut self, index: usize, moving: bool) {
+        let alternate = moving && index.is_multiple_of(2);
+        self.generator.set_level_db(if alternate {
+            MIN_LEVEL_DB
+        } else {
+            MAX_LEVEL_DB
+        });
+        self.generator
+            .set_frequency(if alternate { 100.0 } else { 10_000.0 });
+    }
+
+    fn run(&mut self) {
+        black_box(self.generator.render(&mut self.output));
+        black_box(&self.output);
+    }
+}
+
+/// Talkback: the input copied through the level and on stages. Moving
+/// controls ramp both every other block.
+struct TalkbackWorkload {
+    signal: Vec<f32>,
+    output: Vec<f32>,
+    level: GainStage,
+    on: Mute,
+}
+
+impl TalkbackWorkload {
+    fn new(rate: SampleRate, block: BlockFrames) -> Self {
+        Self {
+            signal: signal(block),
+            output: vec![0.0; block.frames()],
+            level: GainStage::new(rate, 0.0),
+            on: Mute::new(rate),
+        }
+    }
+}
+
+impl Workload for TalkbackWorkload {
+    fn prepare(&mut self, index: usize, moving: bool) {
+        let alternate = moving && index.is_multiple_of(2);
+        self.level.set_gain_db(if alternate { -12.0 } else { 0.0 });
+        self.on.set_muted(alternate);
+    }
+
+    fn run(&mut self) {
+        self.output.copy_from_slice(black_box(&self.signal));
+        self.level.process(&mut self.output);
+        self.on.process(&mut self.output);
+        black_box(&self.output);
     }
 }
 
@@ -488,12 +741,16 @@ mod tests {
         assert_eq!(model.basis(), BudgetBasis::Measured);
         for width in Width::ALL {
             assert!(model.op_ns(Op::Strip(width)) > 0);
+            assert!(model.op_ns(Op::BusInput(width)) > 0);
             assert!(model.op_ns(Op::Source(width)) > 0);
             for kind in FxKind::KERNELS {
                 assert!(model.op_ns(Op::Fx(kind, width)) > 0);
             }
         }
+        assert!(model.op_ns(Op::StereoImage) > 0);
         assert!(model.op_ns(Op::IoChannel) > 0);
+        assert!(model.op_ns(Op::Generator) > 0);
+        assert!(model.op_ns(Op::Talkback) > 0);
         assert_eq!(model.barrier_ns(1), 0);
         assert!(model.barrier_ns(2) > 0);
         // Positive fallback costs must not hide a missing measurement.
@@ -501,7 +758,7 @@ mod tests {
         let stored: StoredOps = minicbor::decode(&bytes).unwrap();
         assert_eq!(
             stored.ops.len(),
-            Width::ALL.len() * (FxKind::KERNELS.len() + 2) + 1
+            Width::ALL.len() * (FxKind::KERNELS.len() + 3) + 4
         );
         assert_eq!(CostModel::decode(&bytes).unwrap(), model);
     }

@@ -1,32 +1,45 @@
-//! Popovers: the add-channels, add-bus, add-direct-output and AES67 send
-//! forms, the FX, send, input, output, cue source and AES67 receive input
-//! pickers, the remove confirmation, the notice reasons and the pairing
-//! request. A transparent scrim under an overlay closes it on an outside
-//! click.
+//! Popovers: the add-channels, add-bus, add-direct-output, AES67 send,
+//! name-strips and save-template forms, the FX, send, source, input,
+//! output, cue source and AES67 receive input pickers, the strip and group
+//! settings, the cue monitor levels, the preset libraries ([`library`]), the
+//! remove confirmation, the notice
+//! reasons and the pairing request. A
+//! transparent scrim under an overlay closes it on an outside click.
 
 use egui::{Align2, Id, Pos2, Sense, Ui};
+use lambda_dsp::FxFamily;
 use lambda_model::{
-    AES67_CHANNELS, Aes67Receive, BusPreset, BusProfile, BusSend, ChannelId, CueSource, DirectTap,
-    Edit, FxKind, InputPatch, InsertCount, InsertSlot, IoChannel, MAX_STREAM_CHANNELS, OutputPatch,
-    OutputSource, PacketTime, Show, SourceSide, StreamId, StripRef, Width, channel_count,
+    AES67_CHANNELS, Aes67Receive, BusId, BusPreset, BusProfile, BusSend, ChannelId, CueParam,
+    CueSource, DirectTap, Edit, FxKind, GroupRef, InputPatch, InsertSlot, IoChannel, LayerItem,
+    MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_STREAM_CHANNELS, OutputPatch, OutputSource,
+    PacketTime, ParamRef, ParamValue, Show, SourceSide, StreamId, Strip, StripRef, Width,
+    channel_count, range,
 };
-use lambda_protocol::PluginRequest;
+use lambda_protocol::{PluginRequest, PresetFilter};
 
-use crate::app::{Cx, Overlay, PairingAction, PairingRequest};
+use crate::app::{Armed, Command, Cx, Overlay, PairingAction, PairingRequest, Screen};
+use crate::edits;
 use crate::edits::{
-    NewBus, NewChannels, SendForm, add_bus, add_channels, create_fx, create_plugin, remove_strip,
+    NewBus, NewChannels, SendForm, add_bus, add_channels, can_send, create_fx, create_plugin,
+    remove_strip, return_effects,
 };
+use crate::scale::{Curve, Format, Scale};
+use crate::screens::editor::{PALETTE, kind_text};
+use crate::screens::library;
+use crate::screens::mixer;
 use crate::screens::notice::{NoticeText, object_name};
 use crate::screens::patch::{
     active_backend, covers, io_label, offered_taps, packet_time_name, source_name, source_width,
     starts, tap_name,
 };
 use crate::screens::plugin::plugin_detail;
-use crate::screens::strip::width_name;
+use crate::screens::strip::{rail_colour, width_name};
+use crate::screens::{inserts, signals, softkeys};
 use crate::theme::widgets::{
-    action, list_row, modal, note, number, popover, popover_title, text, text_field, toggle,
+    action, inline_slider, list_row, modal, note, number, popover, popover_title, text, text_field,
+    toggle, two_step,
 };
-use crate::theme::{LINE, Role, Token, space};
+use crate::theme::{LINE, ROW, Role, Token, radius, space};
 
 /// The width of a form popover.
 const WIDTH: f32 = 320.0;
@@ -75,6 +88,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             (Overlay::FxPicker(slot), Some(show)) => fx_picker(ui, cx, show, *slot),
             (Overlay::PluginBrowser(slot), Some(show)) => plugin_browser(ui, cx, show, *slot),
             (Overlay::AddSend(strip), Some(show)) => send_picker(ui, show, *strip),
+            (Overlay::AddSource(bus), Some(show)) => source_picker(ui, show, *bus),
             (Overlay::RemoveStrip(strip), Some(show)) => remove(ui, show, *strip),
             (Overlay::InputPicker(channel, side), Some(show)) => {
                 input_picker(ui, cx, show, *channel, *side)
@@ -88,6 +102,34 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
                 receive_input_picker(ui, cx, show, *id, session)
             }
             (Overlay::SendForm(form), Some(show)) => send_form(ui, cx, show, form),
+            (Overlay::StripSettings(strip), Some(show)) => strip_settings(ui, cx, show, *strip),
+            (Overlay::GroupSettings(group), Some(show)) => group_settings(ui, cx, show, *group),
+            (Overlay::Monitor, Some(show)) => monitor(ui, cx, show),
+            (Overlay::NameStrips(form), Some(show)) => name_strips_form(ui, cx, show, form),
+            (Overlay::SaveTemplate(channel, name), Some(show)) => {
+                save_template(ui, cx, show, *channel, name)
+            }
+            (Overlay::AssignColumn { column, fill }, Some(show)) => {
+                assign_column(ui, cx, show, *column, fill)
+            }
+            (Overlay::LayerSettings, Some(show)) => layer_settings(ui, cx, show),
+            (Overlay::FxLibrary(slot), Some(show)) => {
+                kept(library::fx_library(ui, cx, show, *slot))
+            }
+            (Overlay::AddFromLibrary(slot), Some(show)) => {
+                kept(library::add_from_library(ui, cx, show, *slot))
+            }
+            (Overlay::StripLibrary(strip), Some(show)) => {
+                kept(library::strip_library(ui, cx, show, *strip))
+            }
+            (Overlay::SoftKeys, Some(show)) => kept(softkeys::editor(ui, cx, show)),
+            (Overlay::Signal(signal), Some(show)) => kept(signals::popover(ui, cx, show, *signal)),
+            (Overlay::SlotMenu(slot), Some(show)) => {
+                inserts::menu(ui, cx, show, *slot).map_or(Outcome::Close, Outcome::Next)
+            }
+            (Overlay::UpdateInScenes(pick), Some(show)) => {
+                kept(inserts::update_in_scenes(ui, cx, show, pick))
+            }
         },
     )
     .inner;
@@ -101,10 +143,25 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             {
                 cx.view.selected = None;
             }
+            // An FX return with its effect goes into mix mode, so the next
+            // move raises a send to it. The mix waits for the bus.
+            if let Overlay::AddBus(form) = overlay
+                && form.preset == BusPreset::FxReturn
+                && form.effect.is_some()
+                && let Some(Edit::AddBus { bus, .. }) = edits.first()
+            {
+                cx.view.mix = Some(StripRef::Bus(bus.id));
+                cx.view.screen = Screen::Mixer;
+            }
             cx.view.overlay = None;
             cx.transact(edits);
         }
     }
+}
+
+/// The outcome of a popover that says only whether it stays open.
+const fn kept(open: bool) -> Outcome {
+    if open { Outcome::Open } else { Outcome::Close }
 }
 
 /// A transparent full-screen layer under popovers. Returns true when the
@@ -162,7 +219,7 @@ fn width_choice(ui: &mut Ui, width: &mut Width) {
     });
 }
 
-fn channels_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewChannels) -> Outcome {
+fn channels_form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, form: &mut NewChannels) -> Outcome {
     popover_title(
         ui,
         "Add channels",
@@ -178,27 +235,50 @@ fn channels_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewChannels) 
         }
     });
     width_choice(ui, &mut form.width);
-    let counts = cx.mirror.capabilities().map_or_else(
-        || InsertCount::ALL.to_vec(),
-        |caps| caps.insert_counts.clone(),
-    );
-    choice_row(ui, "Inserts", |ui| {
-        for count in counts {
-            let label = count.get().to_string();
-            if toggle(
-                ui,
-                &label,
-                true,
-                form.inserts == count,
-                Token::Text,
-                Some(32.0),
-            )
-            .clicked()
-            {
-                form.inserts = count;
-            }
-        }
-    });
+    templates(ui, cx, show, form);
+    ui.add_space(space::S8);
+    let has_main = show.buses.iter().any(|bus| bus.preset == BusPreset::Main);
+    if has_main
+        && toggle(
+            ui,
+            "Send to main",
+            true,
+            form.send_to_main,
+            Token::Text,
+            None,
+        )
+        .clicked()
+    {
+        form.send_to_main = !form.send_to_main;
+    }
+    if !has_main {
+        form.send_to_main = false;
+    }
+    let inputs = active_backend(show, cx.mirror.capabilities()).map_or(0, |backend| backend.inputs);
+    if toggle(
+        ui,
+        "Patch inputs",
+        true,
+        form.patch_inputs,
+        Token::Text,
+        None,
+    )
+    .on_hover_text("Patch each channel to the next input that no channel uses")
+    .clicked()
+    {
+        form.patch_inputs = !form.patch_inputs;
+    }
+    ui.add_space(space::S8);
+    let built = add_channels(show, form, inputs);
+    if let Err(error) = &built {
+        note(ui, &error.to_string(), Token::Fault);
+    }
+    buttons(ui, "Add", cx.online && built.is_ok(), || built.ok())
+}
+
+/// The template choice of the add-channels form: None, then each template
+/// of the show with its FX count, and Remove, which asks first.
+fn templates(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, form: &mut NewChannels) {
     text(ui, "Template", Role::Label, Token::Dim);
     ui.spacing_mut().item_spacing.y = 0.0;
     if list_row(ui, "None", "empty inserts", form.template.is_none(), true).clicked() {
@@ -219,35 +299,29 @@ fn channels_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewChannels) 
             idle => format!("{filled} FX, {idle} not running"),
         };
         let current = form.template == Some(template.id);
-        if list_row(ui, &template.name, &detail, current, true).clicked() {
-            form.template = Some(template.id);
-        }
+        let size = egui::vec2(ui.available_width(), ROW);
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        ui.allocate_ui_with_layout(size, layout, |ui| {
+            ui.spacing_mut().item_spacing.x = space::S4;
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                Armed::RemoveTemplate(template.id),
+                "Remove",
+                "Confirm",
+                cx.online,
+            ) {
+                cx.commands
+                    .push(Command::Transact(vec![Edit::RemoveTemplate(template.id)]));
+                if current {
+                    form.template = None;
+                }
+            }
+            if list_row(ui, &template.name, &detail, current, true).clicked() {
+                form.template = Some(template.id);
+            }
+        });
     }
-    ui.add_space(space::S8);
-    let has_main = show.buses.iter().any(|bus| bus.preset == BusPreset::Main);
-    if has_main
-        && toggle(
-            ui,
-            "Send to main",
-            true,
-            form.send_to_main,
-            Token::Text,
-            None,
-        )
-        .clicked()
-    {
-        form.send_to_main = !form.send_to_main;
-    }
-    if !has_main {
-        form.send_to_main = false;
-    }
-    ui.add_space(space::S8);
-    // A template can fill more positions than the channel has.
-    let built = add_channels(show, form);
-    if let Err(error) = &built {
-        note(ui, &error.to_string(), Token::Fault);
-    }
-    buttons(ui, "Add", cx.online && built.is_ok(), || built.ok())
 }
 
 fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome {
@@ -279,41 +353,148 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
             }
         }
     });
-    buttons(ui, "Add", cx.online, || Some(vec![add_bus(show, *form)]))
+    if form.preset == BusPreset::Main {
+        let switch = |ui: &mut Ui, label: &str, hint: &str, on: &mut bool| {
+            if toggle(ui, label, true, *on, Token::Text, None)
+                .on_hover_text(hint)
+                .clicked()
+            {
+                *on = !*on;
+            }
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(space::S4, space::S4);
+            switch(
+                ui,
+                "Send strips to it",
+                "A send from every channel, group and FX return that sends to no main bus",
+                &mut form.feed_main,
+            );
+            switch(
+                ui,
+                "Patch outputs",
+                "Patch the bus to the first free outputs",
+                &mut form.patch_output,
+            );
+        });
+        ui.add_space(space::S8);
+    }
+    if form.preset == BusPreset::FxReturn {
+        let effects = return_effects(|kind| cx.mirror.runs_fx(kind));
+        choice_row(ui, "Effect", |ui| {
+            if toggle(ui, "None", true, form.effect.is_none(), Token::Text, None).clicked() {
+                form.effect = None;
+            }
+            for kind in effects {
+                let on = form.effect == Some(kind);
+                if toggle(ui, kind.name(), true, on, Token::Text, None)
+                    .on_hover_text("In insert 1, fully wet; the bus takes its name")
+                    .clicked()
+                {
+                    form.effect = Some(kind);
+                }
+            }
+        });
+    }
+    let outputs =
+        active_backend(show, cx.mirror.capabilities()).map_or(0, |backend| backend.outputs);
+    buttons(ui, "Add", cx.online, || Some(add_bus(show, *form, outputs)))
 }
 
 fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome {
     let strip = object_name(Some(show), &[], slot.strip.into());
+    // Two columns of families.
+    ui.set_width(WIDTH * 2.0);
     popover_title(ui, "Add FX", &format!("{strip}, insert {}", slot.index + 1));
     ui.spacing_mut().item_spacing.y = 0.0;
-    let mut outcome = Outcome::Open;
-    // Only kernel kinds that the engine runs: others would be placeholders.
-    for kind in FxKind::KERNELS
+    // Only kinds that the engine runs: others would be placeholders.
+    let families: Vec<(FxFamily, Vec<FxKind>)> = FxFamily::ALL
         .into_iter()
-        .filter(|kind| cx.mirror.runs_fx(*kind))
-    {
-        let detail = if kind.in_qubit_baseline() {
-            ""
-        } else {
-            "PC only"
-        };
-        if list_row(ui, kind.name(), detail, false, cx.online).clicked() {
-            outcome = create_fx(show, slot, kind)
-                .map_or(Outcome::Close, |edit| Outcome::Commit(vec![edit]));
-        }
+        .map(|family| {
+            let kinds: Vec<FxKind> = FxKind::ALL
+                .into_iter()
+                .filter(|kind| kind.family() == family && cx.mirror.runs_fx(*kind))
+                .collect();
+            (family, kinds)
+        })
+        .filter(|(_, kinds)| !kinds.is_empty())
+        .collect();
+    // The first column takes families until it holds half of the rows.
+    let rows: usize = families.iter().map(|(_, kinds)| kinds.len() + 1).sum();
+    let mut split = 0;
+    let mut first = 0;
+    while split < families.len() && first * 2 < rows {
+        first += families[split].1.len() + 1;
+        split += 1;
     }
-    if cx.mirror.runs_fx(FxKind::Plugin)
-        && list_row(ui, "Plug-in…", "VST3", false, cx.online).clicked()
-    {
+    let mut outcome = Outcome::Open;
+    ui.columns(2, |columns| {
+        for (ui, part) in columns
+            .iter_mut()
+            .zip([&families[..split], &families[split..]])
+        {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (family, kinds) in part {
+                ui.add_space(space::S8);
+                text(ui, family.name(), Role::Label, Token::Dim);
+                for kind in kinds {
+                    if let Some(next) = picker_row(ui, cx, show, slot, *kind) {
+                        outcome = next;
+                    }
+                }
+            }
+        }
+    });
+    ui.add_space(space::S8);
+    ui.horizontal(|ui| {
+        if action(ui, "From library…", cx.online, false)
+            .on_hover_text("Add an FX with the settings of a preset")
+            .clicked()
+        {
+            library::open(
+                cx.view,
+                Overlay::AddFromLibrary(slot),
+                ui.min_rect().left_top(),
+                PresetFilter::Fx,
+                None,
+                None,
+            );
+            outcome = Outcome::Next(Overlay::AddFromLibrary(slot));
+        }
+        if action(ui, "Cancel  Esc", true, false).clicked() {
+            outcome = Outcome::Close;
+        }
+    });
+    outcome
+}
+
+/// One row of the FX picker. A click creates `kind` in `slot`; a plug-in
+/// opens the plug-in browser.
+fn picker_row(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    slot: InsertSlot,
+    kind: FxKind,
+) -> Option<Outcome> {
+    if kind == FxKind::Plugin {
+        if !list_row(ui, "Plug-in…", "VST3", false, cx.online).clicked() {
+            return None;
+        }
         // The browser asks for a fresh catalogue each time it opens.
         cx.view.plugins.catalog = None;
-        outcome = Outcome::Next(Overlay::PluginBrowser(slot));
+        return Some(Outcome::Next(Overlay::PluginBrowser(slot)));
     }
-    ui.add_space(space::S8);
-    if action(ui, "Cancel  Esc", true, false).clicked() {
-        outcome = Outcome::Close;
-    }
-    outcome
+    let detail = if kind.in_qubit_baseline() {
+        ""
+    } else {
+        "PC only"
+    };
+    list_row(ui, kind.name(), detail, false, cx.online)
+        .clicked()
+        .then(|| {
+            create_fx(show, slot, kind).map_or(Outcome::Close, |edit| Outcome::Commit(vec![edit]))
+        })
 }
 
 /// The engine's plug-in catalogue. A click creates a plug-in instance in
@@ -385,6 +566,649 @@ fn send_picker(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {
         outcome = Outcome::Close;
     }
     outcome
+}
+
+/// The strips that can send to `bus` and do not: channels, then buses that
+/// the bus does not feed. A click adds the send at the bus's default tap.
+fn source_picker(ui: &mut Ui, show: &Show, bus: BusId) -> Outcome {
+    let Ok(target) = show.bus(bus) else {
+        return Outcome::Close;
+    };
+    popover_title(ui, "Add source", &format!("to {}", target.name));
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut outcome = Outcome::Open;
+    let mut any = false;
+    let candidates = show.strips().filter(|strip| {
+        let from = strip.strip_ref();
+        can_send(show, from, bus) && !strip.sends().iter().any(|send| send.bus == bus)
+    });
+    for strip in candidates {
+        any = true;
+        let from = strip.strip_ref();
+        let label = format!("{}  {}", mixer::strip_label(show, from), strip.name());
+        if list_row(ui, &label, &kind_text(show, from), false, true).clicked() {
+            outcome = Outcome::Commit(vec![Edit::AddSend {
+                from,
+                send: BusSend::new(bus, target.preset.default_tap()),
+            }]);
+        }
+    }
+    if !any {
+        text(
+            ui,
+            "Every strip that can sends to it.",
+            Role::Body,
+            Token::Dim,
+        );
+    }
+    ui.add_space(space::S8);
+    if action(ui, "Cancel  Esc", true, false).clicked() {
+        outcome = Outcome::Close;
+    }
+    outcome
+}
+
+/// The strip picker for column `column` of the shown layer: every channel
+/// and bus, the current one marked; Fill from here, which makes a pick
+/// fill the columns to the end of the layer; Clear column; and Add
+/// channels and Add bus, for a strip that is not there yet.
+fn assign_column(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    column: usize,
+    fill: &mut bool,
+) -> Outcome {
+    let Some(layer) = mixer::current(show, cx.view) else {
+        return Outcome::Close;
+    };
+    let index = mixer::current_index(show, cx.view);
+    let current = layer.columns.get(column).copied().flatten();
+    popover_title(
+        ui,
+        &format!("Column {}", column + 1),
+        &format!("Layer {}", mixer::letter(index)),
+    );
+    let mut outcome = Outcome::Open;
+    if toggle(ui, "Fill from here", true, *fill, Token::Accent, None)
+        .on_hover_text(
+            "A pick puts that strip here and the strips after it, in show order, \
+             on the columns to the end of the layer",
+        )
+        .clicked()
+    {
+        *fill = !*fill;
+    }
+    ui.add_space(space::S6);
+    let filling = *fill;
+    let pick = |item: Option<LayerItem>| {
+        let edits = match item.and_then(LayerItem::strip) {
+            Some(strip) if filling => edits::fill_columns(show, index, column, strip),
+            _ => edits::assign_column(show, index, column, item),
+        };
+        edits.map_or(Outcome::Close, Outcome::Commit)
+    };
+    egui::ScrollArea::vertical()
+        .max_height(LIST_HEIGHT)
+        .show(ui, |ui| {
+            let groups: [(&str, Vec<&dyn Strip>); 2] = [
+                (
+                    "Channels",
+                    show.channels.iter().map(|ch| ch as &dyn Strip).collect(),
+                ),
+                (
+                    "Buses",
+                    show.buses.iter().map(|bus| bus as &dyn Strip).collect(),
+                ),
+            ];
+            for (title, strips) in groups {
+                if strips.is_empty() {
+                    continue;
+                }
+                text(ui, title, Role::Label, Token::Dim);
+                for strip in strips {
+                    let at = strip.strip_ref();
+                    let label = format!("{}  {}", mixer::strip_label(show, at), strip.name());
+                    let row = list_row(
+                        ui,
+                        &label,
+                        width_name(strip.width()),
+                        current == Some(at.into()),
+                        cx.online,
+                    );
+                    if row.clicked() {
+                        outcome = pick(Some(at.into()));
+                    }
+                }
+                ui.add_space(space::S6);
+            }
+            if let Some(group) = group_rows(ui, show, current, cx.online) {
+                outcome = pick(Some(group));
+            }
+        });
+    ui.add_space(space::S4);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(space::S4, space::S4);
+        if action(ui, "Clear column", cx.online && current.is_some(), false).clicked() {
+            outcome = pick(None);
+        }
+        if action(ui, "Add channels…", cx.online, false).clicked() {
+            outcome = Outcome::Next(Overlay::AddChannels(NewChannels::for_show(show)));
+        }
+        if action(ui, "Add bus…", cx.online, false).clicked() {
+            outcome = Outcome::Next(Overlay::AddBus(NewBus::for_show(show)));
+        }
+        if let Some(added) = new_group(ui, show, index, column, cx.online) {
+            outcome = added;
+        }
+    });
+    cancel(ui, outcome)
+}
+
+/// The DCA and mute groups of the column picker, the current one marked.
+/// Returns the picked one.
+fn group_rows(
+    ui: &mut Ui,
+    show: &Show,
+    current: Option<LayerItem>,
+    online: bool,
+) -> Option<LayerItem> {
+    let dcas = (show.dcas.iter()).map(|dca| (GroupRef::Dca(dca.id), &dca.name, "DCA"));
+    let mutes = (show.mute_groups.iter())
+        .map(|group| (GroupRef::Mute(group.id), &group.name, "Mute group"));
+    let groups: Vec<_> = dcas.chain(mutes).collect();
+    if !groups.is_empty() {
+        text(ui, "Groups", Role::Label, Token::Dim);
+    }
+    let mut picked = None;
+    for (group, name, kind) in groups {
+        let label = format!("{}  {name}", mixer::group_label(show, group));
+        let item = LayerItem::from(group);
+        if list_row(ui, &label, kind, current == Some(item), online).clicked() {
+            picked = Some(item);
+        }
+    }
+    picked
+}
+
+/// Add DCA and Add mute group of the column picker: a click adds the group
+/// and puts it on column `column` of layer `index`, in one transaction.
+fn new_group(
+    ui: &mut Ui,
+    show: &Show,
+    index: usize,
+    column: usize,
+    online: bool,
+) -> Option<Outcome> {
+    let new_groups = [
+        ("Add DCA", show.dcas.len() < MAX_DCAS, edits::new_dca(show)),
+        (
+            "Add mute group",
+            show.mute_groups.len() < MAX_MUTE_GROUPS,
+            edits::new_mute_group(show),
+        ),
+    ];
+    let mut outcome = None;
+    for (label, room, edit) in new_groups {
+        if action(ui, label, online && room, false).clicked() {
+            let item = match &edit {
+                Edit::AddDca { dca, .. } => Some(LayerItem::Dca(dca.id)),
+                Edit::AddMuteGroup { group, .. } => Some(LayerItem::MuteGroup(group.id)),
+                _ => None,
+            };
+            outcome = Some(
+                edits::assign_column(show, index, column, item).map_or(Outcome::Close, |layer| {
+                    Outcome::Commit(std::iter::once(edit).chain(layer).collect())
+                }),
+            );
+        }
+    }
+    outcome
+}
+
+/// A group's settings: its name, its colour (a DCA), and Remove, which
+/// asks first. Every other change goes at once. The popover stays.
+fn group_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef) -> Outcome {
+    let (Ok(name), Ok(members)) = (show.group_name(group), show.members(group)) else {
+        return Outcome::Close;
+    };
+    let online = cx.online;
+    let kind = match group {
+        GroupRef::Dca(_) => "DCA",
+        GroupRef::Mute(_) => "Mute group",
+    };
+    let detail = format!("{kind} · {} members", members.len());
+    popover_title(ui, "Group settings", &detail);
+    let mut outcome = Outcome::Open;
+    choice_row(ui, "Name", |ui| {
+        if let Some(draft) = &mut cx.view.rename {
+            let response = text_field(ui, draft, "Group name", 180.0);
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if action(ui, "Done", online, false).clicked() || enter {
+                let new = draft.trim().to_owned();
+                cx.view.rename = None;
+                if !new.is_empty() && new != name {
+                    let edit = Edit::RenameGroup { group, name: new };
+                    cx.commands.push(Command::Transact(vec![edit]));
+                }
+            } else if action(ui, "Cancel", true, false).clicked() {
+                cx.view.rename = None;
+            }
+        } else {
+            text(ui, name, Role::Strong, Token::Text);
+            if action(ui, "Rename", online, false).clicked() {
+                cx.view.rename = Some(name.to_owned());
+            }
+        }
+    });
+    if let GroupRef::Dca(dca) = group
+        && let Ok(current) = show.dca(dca).map(|dca| dca.colour)
+    {
+        choice_row(ui, "Colour", |ui| {
+            for colour in PALETTE {
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+                ui.painter()
+                    .rect_filled(rect.shrink(2.0), radius::SMALL, rail_colour(colour));
+                let border = if current == colour {
+                    Some(Token::Text)
+                } else if response.hovered() {
+                    Some(Token::Dim)
+                } else {
+                    None
+                };
+                if let Some(border) = border {
+                    ui.painter().rect_stroke(
+                        rect,
+                        radius::SMALL,
+                        border.hairline(),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if response.clicked() && current != colour && online {
+                    let edit = Edit::SetDcaColour { dca, colour };
+                    cx.commands.push(Command::Transact(vec![edit]));
+                }
+            }
+        });
+    }
+    ui.add_space(space::S8);
+    ui.horizontal(|ui| {
+        if two_step(
+            ui,
+            &mut cx.view.armed,
+            Armed::RemoveGroup(group),
+            "Remove",
+            "Confirm remove",
+            online,
+        ) {
+            outcome = Outcome::Commit(vec![Edit::RemoveGroup(group)]);
+        }
+        if action(ui, "Close  Esc", true, false).clicked() {
+            outcome = Outcome::Close;
+        }
+    });
+    outcome
+}
+
+/// The cue bus's dim level and PFL trim. A move sets the value at once.
+fn monitor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> Outcome {
+    popover_title(ui, "Monitor", "Cue bus");
+    let db = |range: std::ops::RangeInclusive<f32>| Scale {
+        min: *range.start(),
+        max: *range.end(),
+        curve: Curve::Linear,
+        format: Format::Db,
+    };
+    let sliders = [
+        (
+            "Dim level",
+            CueParam::DimLevel,
+            show.cue.dim_db,
+            db(range::DIM_DB),
+            range::DIM_DEFAULT_DB,
+        ),
+        (
+            "PFL trim",
+            CueParam::PflTrim,
+            show.cue.pfl_trim_db,
+            db(range::PFL_TRIM_DB),
+            0.0,
+        ),
+    ];
+    for (label, param, value, scale, reset) in sliders {
+        let id = Id::new(("monitor", label));
+        if let Some(value) = inline_slider(ui, id, label, value, scale, reset, cx.online) {
+            cx.set(ParamRef::Cue(param), ParamValue::Number(value));
+        }
+    }
+    note(
+        ui,
+        "Dim lowers the cue bus while Dim is on. The PFL trim lowers each PFL source \
+         against the AFL sources.",
+        Token::Dim,
+    );
+    if action(ui, "Close  Esc", true, false).clicked() {
+        return Outcome::Close;
+    }
+    Outcome::Open
+}
+
+/// The shown layer's settings: its place, New layer and Remove, which asks
+/// first. For automatic layers, a note that a change makes them the show's
+/// own.
+fn layer_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> Outcome {
+    let Some(layer) = mixer::current(show, cx.view) else {
+        return Outcome::Close;
+    };
+    let index = mixer::current_index(show, cx.view);
+    let count = mixer::layers(show).len();
+    let online = cx.online;
+    popover_title(
+        ui,
+        "Layer settings",
+        &format!("Layer {}", mixer::letter(index)),
+    );
+    if layer.id.is_none() {
+        note(
+            ui,
+            "These are automatic layers. A change here makes them this show's own layers.",
+            Token::Dim,
+        );
+        ui.add_space(space::S8);
+    }
+    let mut outcome = Outcome::Open;
+    let commit = |edits: Option<Vec<Edit>>| edits.map_or(Outcome::Close, Outcome::Commit);
+    choice_row(ui, "Place", |ui| {
+        let up = action(ui, "Move up", online && index > 0, false).clicked();
+        let down = action(ui, "Move down", online && index + 1 < count, false).clicked();
+        let to = match (up, down) {
+            (true, _) => index - 1,
+            (_, true) => index + 1,
+            _ => return,
+        };
+        outcome = commit(edits::move_layer(show, index, to));
+        cx.view.layer = to;
+    });
+    ui.horizontal(|ui| {
+        let room = show.layers.layers.len() < MAX_LAYERS;
+        if action(ui, "New layer", online && room, false).clicked() {
+            outcome = Outcome::Commit(edits::new_layer(show));
+            cx.view.layer = count;
+        }
+        if two_step(
+            ui,
+            &mut cx.view.armed,
+            Armed::RemoveLayer(index),
+            "Remove layer",
+            "Confirm remove",
+            online && count > 1,
+        ) {
+            outcome = commit(edits::remove_layer(show, index));
+            cx.view.layer = index.saturating_sub(1);
+        }
+    });
+    cancel(ui, outcome)
+}
+
+/// A strip's settings: its name, colour, place and width; for a channel,
+/// Save inserts as template; the strip library and Save strip as preset;
+/// Name strips; and Remove. A width change and
+/// Remove ask first; every other change goes at once. The popover stays.
+fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) -> Outcome {
+    let Ok(view) = show.strip(strip) else {
+        return Outcome::Close;
+    };
+    let online = cx.online;
+    popover_title(ui, "Strip settings", &kind_text(show, strip));
+    let mut outcome = Outcome::Open;
+    choice_row(ui, "Name", |ui| {
+        if let Some(draft) = &mut cx.view.rename {
+            let response = text_field(ui, draft, "Strip name", 180.0);
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if action(ui, "Done", online, false).clicked() || enter {
+                let name = draft.trim().to_owned();
+                cx.view.rename = None;
+                if !name.is_empty() && name != view.name() {
+                    cx.commands
+                        .push(Command::Transact(vec![Edit::RenameStrip { strip, name }]));
+                }
+            } else if action(ui, "Cancel", true, false).clicked() {
+                cx.view.rename = None;
+            }
+        } else {
+            text(ui, view.name(), Role::Strong, Token::Text);
+            if action(ui, "Rename", online, false).clicked() {
+                cx.view.rename = Some(view.name().to_owned());
+            }
+        }
+    });
+    choice_row(ui, "Colour", |ui| {
+        for colour in PALETTE {
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+            ui.painter()
+                .rect_filled(rect.shrink(2.0), radius::SMALL, rail_colour(colour));
+            let border = if view.colour() == colour {
+                Some(Token::Text)
+            } else if response.hovered() {
+                Some(Token::Dim)
+            } else {
+                None
+            };
+            if let Some(border) = border {
+                ui.painter().rect_stroke(
+                    rect,
+                    radius::SMALL,
+                    border.hairline(),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if response.clicked() && view.colour() != colour && online {
+                cx.commands
+                    .push(Command::Transact(vec![Edit::SetColour { strip, colour }]));
+            }
+        }
+    });
+    place_row(ui, cx, show, strip);
+    width_row(ui, cx, show, strip, view.width());
+    if let StripRef::Channel(channel) = strip
+        && action(ui, "Save inserts as template…", online, false)
+            .on_hover_text("A template that new channels can start from")
+            .clicked()
+    {
+        outcome = Outcome::Next(Overlay::SaveTemplate(channel, view.name().to_owned()));
+    }
+    ui.add_space(space::S8);
+    if library_row(ui, cx, strip, view.name()) {
+        outcome = Outcome::Next(Overlay::StripLibrary(strip));
+    }
+    ui.add_space(space::S8);
+    ui.horizontal(|ui| {
+        if action(ui, "Name strips…", online, false)
+            .on_hover_text("Name this strip and the next ones with a prefix and a number")
+            .clicked()
+        {
+            outcome = Outcome::Next(Overlay::NameStrips(edits::NameStrips::new(show, strip)));
+        }
+        if action(ui, "Remove…", online, false).clicked() {
+            outcome = Outcome::Next(Overlay::RemoveStrip(strip));
+        }
+        if action(ui, "Close  Esc", true, false).clicked() {
+            outcome = Outcome::Close;
+        }
+    });
+    outcome
+}
+
+/// Library and Save strip as preset of a strip named `name`. Returns true
+/// when one opens the strip library.
+fn library_row(ui: &mut Ui, cx: &mut Cx<'_>, strip: StripRef, name: &str) -> bool {
+    let online = cx.online;
+    ui.horizontal(|ui| {
+        let open = action(ui, "Library…", online, false)
+            .on_hover_text("Recall a strip preset")
+            .clicked();
+        let save = action(ui, "Save strip as preset…", online, false)
+            .on_hover_text("Store this strip's processing in the engine's library")
+            .clicked();
+        if open || save {
+            let name = save.then(|| name.to_owned());
+            let overlay = Overlay::StripLibrary(strip);
+            let pos = ui.min_rect().left_top();
+            library::open(cx.view, overlay, pos, PresetFilter::Strip, None, name);
+        }
+        open || save
+    })
+    .inner
+}
+
+/// Mono and Stereo, the current one marked. A click on the other one asks
+/// first: a line says what the change does, then Confirm sends it.
+fn width_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, width: Width) {
+    let online = cx.online;
+    choice_row(ui, "Width", |ui| {
+        for (label, choice) in [("Mono", Width::Mono), ("Stereo", Width::Stereo)] {
+            let current = width == choice;
+            if toggle(ui, label, online, current, Token::Text, None).clicked() && !current {
+                cx.view.armed = Some(Armed::SetWidth(strip));
+            }
+        }
+    });
+    if cx.view.armed != Some(Armed::SetWidth(strip)) {
+        return;
+    }
+    let other = match width {
+        Width::Mono => Width::Stereo,
+        Width::Stereo => Width::Mono,
+    };
+    note(ui, &edits::width_note(show, strip, other), Token::Dim);
+    ui.horizontal(|ui| {
+        let confirm = format!("Confirm {}", width_name(other));
+        if action(ui, &confirm, online, true).clicked() {
+            cx.view.armed = None;
+            cx.commands.push(Command::Transact(vec![Edit::SetWidth {
+                strip,
+                width: other,
+            }]));
+        }
+        if action(ui, "Cancel", true, false).clicked() {
+            cx.view.armed = None;
+        }
+    });
+    ui.add_space(space::S8);
+}
+
+/// Names a strip and the next strips of its kind: a prefix, the first
+/// number and the count, then the names that it gives.
+fn name_strips_form(
+    ui: &mut Ui,
+    cx: &Cx<'_>,
+    show: &Show,
+    form: &mut edits::NameStrips,
+) -> Outcome {
+    let kind = match form.strip {
+        StripRef::Channel(_) => "channels",
+        StripRef::Bus(_) => "buses",
+    };
+    popover_title(ui, "Name strips", &format!("{kind} in show order"));
+    let field = ui.available_width() - space::S12;
+    text(ui, "Prefix", Role::Label, Token::Dim);
+    text_field(ui, &mut form.prefix, "Such as Tom", field);
+    ui.add_space(space::S8);
+    let room = u16::try_from(edits::same_kind_from(show, form.strip).len()).unwrap_or(u16::MAX);
+    choice_row(ui, "First number", |ui| {
+        number(ui, &mut form.start, 0..=9999, 56.0);
+    });
+    choice_row(ui, "Strips", |ui| {
+        number(ui, &mut form.count, 1..=room.max(1), 56.0);
+        text(ui, format!("at most {room}"), Role::Body, Token::Dim);
+    });
+    let edits = edits::name_strips(show, form);
+    let names: Vec<&str> = edits
+        .iter()
+        .filter_map(|edit| match edit {
+            Edit::RenameStrip { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let ready = !form.prefix.trim().is_empty() && !names.is_empty();
+    if let ([first, ..], [.., last]) = (&names[..], &names[..]) {
+        let words = if names.len() == 1 {
+            format!("Names it {first}.")
+        } else {
+            format!("Names them {first} to {last}.")
+        };
+        note(ui, &words, Token::Dim);
+        ui.add_space(space::S8);
+    }
+    buttons(ui, "Name", cx.online && ready, || Some(edits.clone()))
+}
+
+/// Saves the inserts of `channel` as a new template named `name`: each
+/// FX's kind, values and bypass. Plug-ins are left out, and the form says
+/// so.
+fn save_template(
+    ui: &mut Ui,
+    cx: &Cx<'_>,
+    show: &Show,
+    channel: ChannelId,
+    name: &mut String,
+) -> Outcome {
+    let Ok((template, plugins)) = edits::template_of(show, channel, name) else {
+        return Outcome::Close;
+    };
+    let filled = template.inserts.iter().flatten().count();
+    popover_title(ui, "Save inserts as template", &format!("{filled} FX"));
+    let field = ui.available_width() - space::S12;
+    text(ui, "Name", Role::Label, Token::Dim);
+    text_field(ui, name, "Template name", field);
+    ui.add_space(space::S8);
+    let words = match plugins {
+        0 => None,
+        1 => Some("1 plug-in insert is left out: a template holds built-in effects only."),
+        _ => Some("The plug-in inserts are left out: a template holds built-in effects only."),
+    };
+    if let Some(words) = words {
+        note(ui, words, Token::Warn);
+        ui.add_space(space::S8);
+    }
+    let ready = !template.name.is_empty();
+    buttons(ui, "Save", cx.online && ready, || {
+        Some(vec![Edit::PutTemplate(template)])
+    })
+}
+
+/// Move left and Move right of a strip in its kind's order.
+fn place_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
+    let online = cx.online;
+    choice_row(ui, "Place", |ui| {
+        let (index, count) = match strip {
+            StripRef::Channel(id) => (
+                show.channels.iter().position(|ch| ch.id == id),
+                show.channels.len(),
+            ),
+            StripRef::Bus(id) => (
+                show.buses.iter().position(|bus| bus.id == id),
+                show.buses.len(),
+            ),
+        };
+        let Some(index) = index else { return };
+        let left = action(ui, "Move left", online && index > 0, false).clicked();
+        let right = action(ui, "Move right", online && index + 1 < count, false).clicked();
+        let to = match (left, right) {
+            (true, _) => index - 1,
+            (_, true) => index + 1,
+            _ => return,
+        };
+        let Ok(to) = u32::try_from(to) else { return };
+        let edit = match strip {
+            StripRef::Channel(channel) => Edit::MoveChannel { channel, to },
+            StripRef::Bus(bus) => Edit::MoveBus { bus, to },
+        };
+        cx.commands.push(Command::Transact(vec![edit]));
+    });
 }
 
 fn remove(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {
@@ -547,7 +1371,12 @@ fn input_picker(
                         overlaps.then(|| format!("{} {side}", user.name))
                     })
                     .collect();
-                let label = io_label("In", first, channel_count(target.width));
+                let label = crate::screens::patch::port_label(
+                    "In",
+                    first,
+                    channel_count(target.width),
+                    crate::screens::patch::port_names(show, cx.mirror.capabilities()).0,
+                );
                 let picked = current == Some(first);
                 if list_row(ui, &label, &users.join(", "), picked, cx.online).clicked() {
                     outcome = Outcome::Commit(vec![Edit::PatchInput(InputPatch {
@@ -635,7 +1464,12 @@ fn output_picker(
                 } else {
                     format!("replaces {}", users.join(", "))
                 };
-                let label = io_label("Out", first, channel_count(width));
+                let label = crate::screens::patch::port_label(
+                    "Out",
+                    first,
+                    channel_count(width),
+                    crate::screens::patch::port_names(show, cx.mirror.capabilities()).1,
+                );
                 if list_row(ui, &label, &detail, feeds_here, cx.online && !feeds_here).clicked() {
                     let patch = Edit::PatchOutput(OutputPatch {
                         source,

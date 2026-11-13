@@ -28,10 +28,9 @@ use std::time::Duration;
 use lambda_host::plugin_settings::PluginSettings;
 use lambda_host::{Calibration, Host, HostConfig, Paths};
 use lambda_model::{
-    Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertCount,
-    InsertSlot, IoChannel, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue,
-    PluginParamId, PluginPlatform, PluginRef, SampleRate, Show, ShowId, SourceSide, StripRef,
-    Width,
+    Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertSlot,
+    IoChannel, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PluginParamId,
+    PluginPlatform, PluginRef, SampleRate, Show, ShowId, SourceSide, StripRef, Width,
 };
 use lambda_protocol::{
     EngineMessage, Limit, PluginRequest, RackFault, RackReport, RackState, Request, Response,
@@ -127,7 +126,7 @@ fn rack_edits(racks: &[Vec<FxInstance>]) -> (Vec<Edit>, Vec<ChannelId>) {
     let mut edits = Vec::new();
     let mut ids = Vec::new();
     for (index, plugins) in racks.iter().enumerate() {
-        let channel = Channel::new(ChannelId::generate(), "P", Width::Mono, InsertCount::Four);
+        let channel = Channel::new(ChannelId::generate(), "P", Width::Mono);
         let input = IoChannel(u16::try_from(index).unwrap());
         ids.push(channel.id);
         edits.push(Edit::AddChannel {
@@ -174,6 +173,7 @@ fn commit(client: &mut TestClient<lambda_host::clients::ClientHandle>, edits: Ve
         meters: Vec::new(),
         telemetry: false,
         midi: false,
+        ..Subscribe::default()
     })) else {
         panic!("subscribe failed");
     };

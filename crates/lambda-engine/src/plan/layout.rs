@@ -6,14 +6,36 @@ use std::time::Duration;
 
 use lambda_dsp::{FxKind, ParamId, Width};
 use lambda_model::{
-    BusId, BusParam, ChannelParam, CueSource, DirectTap, FxId, OutputSource, ParamRef, ParamValue,
-    PluginPlatform, PluginRef, SendParam, Show, SourceSide, StripRef,
+    BusId, BusParam, ChannelParam, CueParam, CueSource, DirectTap, FxId, GeneratorParam,
+    OutputSource, ParamRef, ParamValue, PluginPlatform, PluginRef, PreFaderPoint, SendParam, Show,
+    Signal, SourceSide, StripRef, TalkbackParam,
 };
 
 use crate::cost::{Op, OpCount, TaskCost};
 use crate::rack::{RackHost, RackKey, RackRuntime, RuntimeKind};
 
+use super::signals::{Reads, SignalsPlan};
 use super::{BATCH_CHANNELS, OUTPUT_BATCH, ParamSlot, PlanConfig};
+
+/// The monitor values of the cue bus, in slot order: dim before its level,
+/// so a new plan sets the dim gain from both.
+const CUE_PARAMS: [CueParam; 4] = [
+    CueParam::Dim,
+    CueParam::DimLevel,
+    CueParam::Mono,
+    CueParam::PflTrim,
+];
+
+/// The generator and talkback values, in slot order: the kind before on,
+/// so a new plan's generator plays its kind from the start.
+const SIGNAL_PARAMS: [ParamRef; 6] = [
+    ParamRef::Generator(GeneratorParam::Kind),
+    ParamRef::Generator(GeneratorParam::Frequency),
+    ParamRef::Generator(GeneratorParam::Level),
+    ParamRef::Generator(GeneratorParam::On),
+    ParamRef::Talkback(TalkbackParam::Level),
+    ParamRef::Talkback(TalkbackParam::On),
+];
 
 /// The structure of a plan for one show: which task runs what, in which
 /// layer, and what each task costs.
@@ -40,10 +62,15 @@ pub struct Layout {
     pub(crate) vm_ports: usize,
     /// Every bus source, by bus, then in source order.
     pub(super) sources: Vec<SourcePlan>,
+    /// Every side-chain key that runs, by keyed strip, then in insert
+    /// order.
+    pub(super) keys: Vec<KeyPlan>,
     /// The output patch.
     pub(super) outputs: Vec<OutputPlan>,
     /// The strip index of the cue bus idle source, if it is a bus.
     pub(super) cue_idle: Option<usize>,
+    /// What the signals task runs.
+    pub(super) signals: SignalsPlan,
     /// The job of each task, by layer then task index.
     pub(super) layers: Vec<Vec<Job>>,
     /// The parameter slot index.
@@ -70,11 +97,19 @@ pub(super) struct StripPlan {
     pub(super) inputs: [Option<usize>; 2],
     /// The latency from the I/O input to the taps of the strip, in frames.
     pub(super) latency: u32,
+    /// The latency from the I/O input to the pre-insert tap, in frames: 0
+    /// for a channel, the arrival latency of its sources for a bus.
+    pub(super) input_latency: u32,
     /// The compensation delay of the strip's path into the cue bus (solo,
     /// or idle source), in frames. Zero when no output plays the cue bus.
     pub(super) cue_delay: u32,
-    /// Keep the pre-insert signal only when an output needs it.
+    /// Keep the pre-insert signal only when a direct output or a bus with
+    /// the pre-insert point needs it.
     pub(super) pre_insert: bool,
+    /// True if the strip has a send: it keeps the mute gain of each frame.
+    pub(super) sends: bool,
+    /// The signals that the strip sums, if it is a bus.
+    pub(super) signals: Reads,
 }
 
 /// One FX instance of a layout.
@@ -84,6 +119,38 @@ pub(super) struct FxPlan {
     pub(super) kind: FxKind,
     pub(super) active: bool,
     pub(super) width: Width,
+    /// The side-chain key in [`Layout::keys`], if one runs.
+    pub(super) key: Option<usize>,
+}
+
+impl FxPlan {
+    /// True if the instance runs a kernel that can read a side-chain key
+    /// and play it to key listen.
+    pub(super) fn keyable(&self) -> bool {
+        self.active && self.kind.has_kernel() && self.kind.takes_key()
+    }
+}
+
+/// One side-chain key of a layout (architecture section 5, "Side-chain
+/// keys").
+#[derive(Debug)]
+pub(super) struct KeyPlan {
+    /// The keyed instance in [`Layout::fx`].
+    pub(super) fx: usize,
+    /// The strip index of the keyed strip.
+    pub(super) strip: usize,
+    /// The strip index of the key strip.
+    pub(super) from: usize,
+    /// The tap of the key strip.
+    pub(super) tap: DirectTap,
+    /// The key width: the width of the key strip.
+    pub(super) width: Width,
+    /// The key compensation delay, in frames: the latency of the audio at
+    /// the instance less the latency of the key tap, or 0.
+    pub(super) delay: u32,
+    /// How late the key is, in frames, when its tap has more latency than
+    /// the audio at the instance, or 0.
+    pub(super) lag: u32,
 }
 
 /// One plug-in rack: a contiguous run of plug-in inserts that run, on one
@@ -139,6 +206,19 @@ pub(super) struct SourcePlan {
     /// The compensation delay, in frames, so that all sources of the bus
     /// arrive aligned.
     pub(super) delay: u32,
+    /// The compensation delay of a pre-fader tap, in frames. It is longer
+    /// than `delay` when the bus takes pre-fader sources before the
+    /// inserts: that tap has no insert latency.
+    pub(super) pre_delay: u32,
+    /// True if a pre-fader tap is the pre-insert tap.
+    pub(super) pre_insert: bool,
+}
+
+impl SourcePlan {
+    /// The frames that the source's delay must hold.
+    pub(super) fn capacity(&self) -> u32 {
+        self.delay.max(self.pre_delay)
+    }
 }
 
 /// One output patch entry, clipped to the I/O outputs.
@@ -168,11 +248,11 @@ pub(super) enum OutputSignal {
 impl OutputSignal {
     fn latency(self, strips: &[StripPlan]) -> u32 {
         match self {
-            Self::Cue
-            | Self::Direct {
+            Self::Cue => 0,
+            Self::Direct {
+                channel,
                 tap: DirectTap::PreInsert,
-                ..
-            } => 0,
+            } => strips[channel].input_latency,
             Self::Bus(strip) | Self::Direct { channel: strip, .. } => strips[strip].latency,
         }
     }
@@ -185,6 +265,8 @@ pub(super) enum Job {
     Channels(Range<usize>),
     /// The bus with this strip index.
     Bus(usize),
+    /// The generator and talkback: one task of the first layer.
+    Signals,
     /// The cue bus.
     Cue,
     /// The output patch entries with these indices that are not cue entries.
@@ -199,10 +281,14 @@ pub(super) enum Target {
     Trim(usize),
     /// Strip index and side (0 left or mono, 1 right).
     Invert(usize, usize),
-    Align(usize),
+    /// The channel alignment or the bus delay.
+    Delay(usize),
+    StereoMode(usize),
+    StereoWidth(usize),
     Mute(usize),
     Fader(usize),
     Pan(usize),
+    FollowPan(usize),
     SendLevel(usize),
     SendPan(usize),
     SendTap(usize),
@@ -211,6 +297,10 @@ pub(super) enum Target {
     Bypass(usize),
     Solo(usize),
     CueLevel,
+    /// A monitor value of the cue bus.
+    Cue(CueParam),
+    Generator(GeneratorParam),
+    Talkback(TalkbackParam),
 }
 
 impl Layout {
@@ -224,10 +314,11 @@ impl Layout {
     /// Latency compensation covers the fixed FX latency of each path
     /// (`FxKind::latency`, also when an insert is bypassed), and one block
     /// plus the reserve of each plug-in rack, so every output plays at
-    /// [`Layout::latency`]. It does not cover the alignment delay: that is
-    /// the operator's offset.
+    /// [`Layout::latency`]. It does not cover the alignment delay of a
+    /// channel or the delay of a bus: they are the operator's offset.
     /// Kinds outside `supported` are pass-through placeholders with no
-    /// latency or DSP cost.
+    /// latency or DSP cost. A disabled FX instance is not in the layout:
+    /// its position is empty.
     pub fn new(show: &Show, config: PlanConfig, supported: crate::FxKinds) -> Self {
         let channels = show.channels.len();
         let views: Vec<_> = show.strips().collect();
@@ -237,7 +328,7 @@ impl Layout {
             .map(|(i, view)| (view.strip_ref(), i))
             .collect();
 
-        let (mut strips, fx, mut racks) = strip_plans(show, config, supported);
+        let (mut strips, mut fx, mut racks) = strip_plans(show, config, supported);
 
         // The sources of each bus, in strip order.
         let mut feeds = vec![Vec::new(); views.len()];
@@ -253,17 +344,31 @@ impl Layout {
         for bus in channels..views.len() {
             visit(bus, &feeds, channels, &mut strips, &mut depth, &mut arrival);
         }
+        let keys = key_plans(show, config, &index, &mut strips, &mut fx, &racks);
+        let level = levels(channels, &feeds, &keys);
 
+        // The arrival latency of a bus is that of its latest post-fader
+        // tap: a send may change its tap without a new plan. A pre-insert
+        // tap has the strip's input latency, so it gets a longer delay.
         let mut sources = Vec::new();
         let mut source_index = HashMap::new();
         for (bus, plan) in show.buses.iter().zip(channels..) {
             let start = sources.len();
+            let pre_insert = bus.pre_point == PreFaderPoint::BeforeInserts;
             for &from in &feeds[plan] {
                 source_index.insert((strips[from].strip, bus.id), sources.len());
+                let pre_latency = if pre_insert {
+                    strips[from].pre_insert = true;
+                    strips[from].input_latency
+                } else {
+                    strips[from].latency
+                };
                 sources.push(SourcePlan {
                     from,
                     bus: bus.id,
                     delay: arrival[plan] - strips[from].latency,
+                    pre_delay: arrival[plan] - pre_latency,
+                    pre_insert,
                 });
             }
             strips[plan].sources = start..sources.len();
@@ -278,31 +383,24 @@ impl Layout {
             .iter()
             .any(|output| output.source == OutputSignal::Cue);
         let latency = compensate_outputs(&mut outputs, &mut strips, cue);
+        let signals = signal_plans(show, config, &index, &mut strips);
 
-        let layers = layers(channels, &depth, cue, &outputs);
-        for (layer, jobs) in layers.iter().enumerate() {
-            for job in jobs {
-                let strips = match job {
-                    Job::Channels(range) => range.clone(),
-                    Job::Bus(bus) => *bus..*bus + 1,
-                    Job::Cue | Job::Outputs(_) => continue,
-                };
-                for rack in racks.iter_mut().filter(|rack| strips.contains(&rack.strip)) {
-                    rack.layer = layer;
-                }
-            }
-        }
+        let layers = layers(channels, &level, signals.runs(), cue, &outputs);
+        set_rack_layers(&layers, &mut racks);
         let fx_index = fx.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
         let (slots, targets, values) = slot_table(show, &index, &fx_index, &source_index);
 
-        let mut costs: Vec<Vec<TaskCost>> = layers
-            .iter()
-            .map(|layer| {
-                layer
-                    .iter()
-                    .map(|job| job_cost(job, &strips, &fx, &racks, &sources, &outputs, cue_idle))
-                    .collect()
-            })
+        let plans = Plans {
+            strips: &strips,
+            fx: &fx,
+            racks: &racks,
+            sources: &sources,
+            keys: &keys,
+            outputs: &outputs,
+            signals: &signals,
+        };
+        let mut costs: Vec<Vec<TaskCost>> = (layers.iter())
+            .map(|layer| (layer.iter().map(|job| job_cost(job, &plans, cue_idle))).collect())
             .collect();
         costs.push(vec![assembly_cost(&outputs)]);
 
@@ -316,8 +414,10 @@ impl Layout {
             racks,
             vm_ports: 0,
             sources,
+            keys,
             outputs,
             cue_idle,
+            signals,
             layers,
             slots,
             targets,
@@ -358,6 +458,14 @@ impl Layout {
         &self.costs
     }
 
+    /// The side-chain keys that arrive late, with their lag in frames, in
+    /// key order (architecture section 5, "Side-chain keys").
+    pub fn key_lags(&self) -> impl Iterator<Item = (FxId, u32)> + '_ {
+        (self.keys.iter())
+            .filter(|key| key.lag > 0)
+            .map(|key| (self.fx[key.fx].id, key.lag))
+    }
+
     /// The longest compensated path from an input to an output, in frames.
     /// Every output plays at this latency. The paths are those of the bus
     /// and channel taps with an output and, if an output plays the cue bus, those of every
@@ -368,10 +476,11 @@ impl Layout {
     }
 }
 
-/// The strips, their insert ranges (including disabled placeholders) and
-/// their racks. A rack is each contiguous run of plug-ins that run; empty
-/// insert positions do not split a run. It has one block of latency plus
-/// its reserve.
+/// The strips, their insert ranges (including placeholders) and their
+/// racks. A disabled instance is left out, as an empty position. A rack is
+/// each contiguous run of plug-ins that run; empty positions (also those of
+/// disabled instances) do not split a run, a placeholder does. It has one
+/// block of latency plus its reserve.
 fn strip_plans(
     show: &Show,
     config: PlanConfig,
@@ -389,14 +498,19 @@ fn strip_plans(
             .iter()
             .flatten()
             .filter_map(|id| show.fx(*id).ok())
+            .filter(|instance| !instance.disabled)
         {
             let index = fx.len();
-            let active = supported.contains(instance.kind);
+            let active = match instance.plugin.as_deref() {
+                Some(data) => supported.runs_plugins(data.plugin.platform),
+                None => supported.contains(instance.kind),
+            };
             fx.push(FxPlan {
                 id: instance.id,
                 kind: instance.kind,
                 active,
                 width: instance.width,
+                key: None,
             });
             let Some(plugin) = instance.plugin.as_deref().filter(|_| active) else {
                 if active {
@@ -436,8 +550,11 @@ fn strip_plans(
             sources: 0..0,
             inputs: [None; 2],
             latency,
+            input_latency: 0,
             cue_delay: 0,
             pre_insert: false,
+            sends: !view.sends().is_empty(),
+            signals: Reads::default(),
         });
     }
 
@@ -480,6 +597,115 @@ fn visit(
     depth[bus] = level;
     arrival[bus] = latest;
     strips[bus].latency += latest;
+    strips[bus].input_latency = latest;
+}
+
+/// Sets the layer of each rack: the layer of its strip's task.
+fn set_rack_layers(layers: &[Vec<Job>], racks: &mut [RackPlan]) {
+    for (layer, jobs) in layers.iter().enumerate() {
+        for job in jobs {
+            let strips = match job {
+                Job::Channels(range) => range.clone(),
+                Job::Bus(bus) => *bus..*bus + 1,
+                Job::Signals | Job::Cue | Job::Outputs(_) => continue,
+            };
+            for rack in racks.iter_mut().filter(|rack| strips.contains(&rack.strip)) {
+                rack.layer = layer;
+            }
+        }
+    }
+}
+
+/// The side-chain keys that run, by keyed strip then insert order. A key
+/// runs on an active kernel of a kind that takes a key, from a strip of the
+/// plan. Each gets the delay that aligns its tap with the audio at the
+/// instance, or the lag of a tap that is later than the audio. A key from
+/// the pre-insert tap makes the key strip keep that tap.
+fn key_plans(
+    show: &Show,
+    config: PlanConfig,
+    index: &HashMap<StripRef, usize>,
+    strips: &mut [StripPlan],
+    fx: &mut [FxPlan],
+    racks: &[RackPlan],
+) -> Vec<KeyPlan> {
+    let mut keys = Vec::new();
+    for strip in 0..strips.len() {
+        let inserts = strips[strip].inserts.clone();
+        for position in inserts.clone() {
+            let plan = &fx[position];
+            let Some(source) = (plan.keyable())
+                .then(|| show.fx(plan.id).ok()?.key)
+                .flatten()
+            else {
+                continue;
+            };
+            let Some(&from) = index.get(&source.strip) else {
+                continue;
+            };
+            // The latency of the audio at the instance: the strip input,
+            // the kernels and the racks before it.
+            let kernels: u32 = (fx[inserts.start..position].iter())
+                .filter(|before| before.active && before.kind.has_kernel())
+                .map(|before| before.kind.latency(config.rate))
+                .sum();
+            let rack_latency: u32 = (racks[strips[strip].racks.clone()].iter())
+                .filter(|rack| rack.fx.end <= position)
+                .map(|rack| u32::from(config.block.get()).saturating_add(rack.reserve))
+                .sum();
+            let audio = strips[strip].input_latency + kernels + rack_latency;
+            let tap = match source.tap {
+                DirectTap::PreInsert => {
+                    strips[from].pre_insert = true;
+                    strips[from].input_latency
+                }
+                DirectTap::PreFader | DirectTap::PostFader => strips[from].latency,
+            };
+            fx[position].key = Some(keys.len());
+            keys.push(KeyPlan {
+                fx: position,
+                strip,
+                from,
+                tap: source.tap,
+                width: strips[from].width,
+                delay: audio.saturating_sub(tap),
+                lag: tap.saturating_sub(audio),
+            });
+        }
+    }
+    keys
+}
+
+/// The level of each strip: its layer before empty levels are dropped. A
+/// channel is at level 0, a bus at level 1 or more and after each strip
+/// that sends to it, and a strip with a keyed instance after each key
+/// strip other than itself. The show has no cycle through sends and keys.
+fn levels(channels: usize, feeds: &[Vec<usize>], keys: &[KeyPlan]) -> Vec<usize> {
+    let mut before = feeds.to_vec();
+    for key in keys.iter().filter(|key| key.strip != key.from) {
+        before[key.strip].push(key.from);
+    }
+    let mut level = vec![None; feeds.len()];
+    for strip in 0..feeds.len() {
+        strip_level(strip, channels, &before, &mut level);
+    }
+    level.into_iter().map(|level| level.unwrap_or(0)).collect()
+}
+
+/// Sets the level of `strip` after the strips before it. A provisional
+/// level stops the search if an invalid show has a cycle.
+fn strip_level(strip: usize, channels: usize, before: &[Vec<usize>], level: &mut [Option<usize>]) {
+    if level[strip].is_some() {
+        return;
+    }
+    let base = usize::from(strip >= channels);
+    level[strip] = Some(base);
+    let mut highest = base;
+    for &from in &before[strip] {
+        strip_level(from, channels, before, level);
+        highest = highest.max(level[from].unwrap_or(0) + 1);
+    }
+    level[strip] = Some(highest);
 }
 
 /// Sets the patched inputs of each channel and returns the output patch.
@@ -563,27 +789,84 @@ fn compensate_outputs(outputs: &mut [OutputPlan], strips: &mut [StripPlan], cue:
     latency
 }
 
-/// The jobs of each layer: channel batches, then one layer per bus depth,
-/// then the cue bus (if an output plays it) beside the output batches.
-/// `depth` is by strip index (0 for a channel).
-fn layers(channels: usize, depth: &[usize], cue: bool, outputs: &[OutputPlan]) -> Vec<Vec<Job>> {
-    let mut layers = Vec::new();
-    if channels > 0 {
-        layers.push(
-            (0..channels)
-                .step_by(BATCH_CHANNELS)
-                .map(|start| Job::Channels(start..(start + BATCH_CHANNELS).min(channels)))
-                .collect(),
-        );
+/// The signals task, and which buses read the generator and talkback:
+/// each destination of the show that the plan has. Talkback runs only with
+/// a destination and an input in the I/O.
+fn signal_plans(
+    show: &Show,
+    config: PlanConfig,
+    index: &HashMap<StripRef, usize>,
+    strips: &mut [StripPlan],
+) -> SignalsPlan {
+    let input = (show.talkback.input)
+        .map(|channel| usize::from(channel.0))
+        .filter(|&channel| channel < usize::from(config.io.inputs));
+    let mut plan = SignalsPlan::default();
+    for (signal, runs) in [
+        (Signal::Generator, true),
+        (Signal::Talkback, input.is_some()),
+    ] {
+        let buses = show.signal_buses(signal).iter();
+        for &strip in buses.filter_map(|bus| index.get(&StripRef::Bus(*bus))) {
+            match signal {
+                Signal::Generator => {
+                    strips[strip].signals.generator = true;
+                    plan.generator = true;
+                }
+                Signal::Talkback if runs => {
+                    strips[strip].signals.talkback = true;
+                    plan.talkback = input;
+                }
+                Signal::Talkback => {}
+            }
+        }
     }
-    let deepest = depth.iter().copied().max().unwrap_or(0);
-    for level in 1..=deepest {
-        let buses: Vec<Job> = (channels..depth.len())
-            .filter(|&bus| depth[bus] == level)
-            .map(Job::Bus)
-            .collect();
-        if !buses.is_empty() {
-            layers.push(buses);
+    plan
+}
+
+/// The jobs of each layer: one layer per strip level, with the channels of
+/// that level (each run of them in show order, in batches) and its buses,
+/// and the signals task (with `signals`) in the first layer; then the cue
+/// bus (if an output plays it) beside the output batches. Without keys and
+/// signals that is the channels, then one layer per bus depth. `level` is
+/// by strip index.
+fn layers(
+    channels: usize,
+    level: &[usize],
+    signals: bool,
+    cue: bool,
+    outputs: &[OutputPlan],
+) -> Vec<Vec<Job>> {
+    let mut layers = Vec::new();
+    let deepest = level.iter().copied().max().unwrap_or(0);
+    for at in 0..=deepest {
+        let mut jobs = Vec::new();
+        if at == 0 && signals {
+            jobs.push(Job::Signals);
+        }
+        let mut start = 0;
+        while start < channels {
+            if level[start] != at {
+                start += 1;
+                continue;
+            }
+            let run = (start..channels)
+                .find(|&channel| level[channel] != at)
+                .unwrap_or(channels);
+            jobs.extend(
+                (start..run)
+                    .step_by(BATCH_CHANNELS)
+                    .map(|batch| Job::Channels(batch..(batch + BATCH_CHANNELS).min(run))),
+            );
+            start = run;
+        }
+        jobs.extend(
+            (channels..level.len())
+                .filter(|&bus| level[bus] == at)
+                .map(Job::Bus),
+        );
+        if !jobs.is_empty() {
+            layers.push(jobs);
         }
     }
     let delayed_outputs: Vec<usize> = (outputs.iter().enumerate())
@@ -603,7 +886,9 @@ fn layers(channels: usize, depth: &[usize], cue: bool, outputs: &[OutputPlan]) -
 }
 
 /// The slot index, the slot targets and the show values: every parameter
-/// of every strip, then the cue level.
+/// of every strip, then the cue bus, the generator and talkback. A fader or
+/// mute holds the acting value of its strip, with its groups folded in;
+/// the cue dim holds the acting dim, with dim on talkback folded in.
 fn slot_table(
     show: &Show,
     strips: &HashMap<StripRef, usize>,
@@ -620,10 +905,12 @@ fn slot_table(
                     ChannelParam::Trim => Target::Trim(i),
                     ChannelParam::InvertLeft => Target::Invert(i, 0),
                     ChannelParam::InvertRight => Target::Invert(i, 1),
-                    ChannelParam::Align => Target::Align(i),
+                    ChannelParam::Align => Target::Delay(i),
                     ChannelParam::Mute => Target::Mute(i),
                     ChannelParam::Fader => Target::Fader(i),
                     ChannelParam::Pan => Target::Pan(i),
+                    ChannelParam::StereoMode => Target::StereoMode(i),
+                    ChannelParam::StereoWidth => Target::StereoWidth(i),
                 }
             }
             ParamRef::Bus(id, param) => {
@@ -632,6 +919,11 @@ fn slot_table(
                     BusParam::Mute => Target::Mute(i),
                     BusParam::Fader => Target::Fader(i),
                     BusParam::Pan => Target::Pan(i),
+                    BusParam::FollowPan => Target::FollowPan(i),
+                    BusParam::Trim => Target::Trim(i),
+                    BusParam::InvertLeft => Target::Invert(i, 0),
+                    BusParam::InvertRight => Target::Invert(i, 1),
+                    BusParam::Delay => Target::Delay(i),
                 }
             }
             ParamRef::Send { from, to, param } => {
@@ -647,8 +939,16 @@ fn slot_table(
             ParamRef::FxBypass(id) => Target::Bypass(*fx.get(&id)?),
             ParamRef::Solo(solo) => Target::Solo(strip(solo)?),
             ParamRef::CueLevel => Target::CueLevel,
+            ParamRef::Cue(param) => Target::Cue(param),
+            ParamRef::Generator(param) => Target::Generator(param),
+            ParamRef::Talkback(param) => Target::Talkback(param),
             // The host sends plug-in values to the worker; no plan slot.
-            ParamRef::Plugin(..) => return None,
+            // A plan has no group: the control thread folds group values
+            // into the members' fader and mute targets.
+            ParamRef::Plugin(..)
+            | ParamRef::DcaFader(_)
+            | ParamRef::DcaMute(_)
+            | ParamRef::MuteGroup(_) => return None,
         })
     };
     let mut slots = HashMap::new();
@@ -656,7 +956,9 @@ fn slot_table(
     let mut values = Vec::new();
     let params = (show.strips())
         .flat_map(|view| show.strip_params(view.strip_ref()))
-        .chain([ParamRef::CueLevel]);
+        .chain([ParamRef::CueLevel])
+        .chain(CUE_PARAMS.map(ParamRef::Cue))
+        .chain(SIGNAL_PARAMS);
     for param in params {
         let (Ok((value, _)), Some(target), Ok(slot)) = (
             show.param(&param),
@@ -665,6 +967,14 @@ fn slot_table(
         ) else {
             continue;
         };
+        let value = match (target, show.owner(&param)) {
+            (Target::Fader(_), Some(strip)) => show
+                .acting_fader_db(strip)
+                .map_or(value, ParamValue::Number),
+            (Target::Mute(_), Some(strip)) => ParamValue::Switch(show.acting_mute(strip)),
+            (Target::Cue(CueParam::Dim), _) => ParamValue::Switch(show.acting_dim()),
+            _ => value,
+        };
         slots.insert(param, ParamSlot(slot));
         targets.push(target);
         values.push(value);
@@ -672,23 +982,41 @@ fn slot_table(
     (slots, targets, values)
 }
 
+/// The plans that a task's cost reads.
+struct Plans<'a> {
+    strips: &'a [StripPlan],
+    fx: &'a [FxPlan],
+    racks: &'a [RackPlan],
+    sources: &'a [SourcePlan],
+    keys: &'a [KeyPlan],
+    outputs: &'a [OutputPlan],
+    signals: &'a SignalsPlan,
+}
+
 /// The cost items of one task. A rack's insert costs two sources (its dry
-/// and wet delays); plug-in CPU is not costed (it runs in workers).
-fn job_cost(
-    job: &Job,
-    strips: &[StripPlan],
-    fx: &[FxPlan],
-    racks: &[RackPlan],
-    sources: &[SourcePlan],
-    outputs: &[OutputPlan],
-    cue_idle: Option<usize>,
-) -> TaskCost {
+/// and wet delays); plug-in CPU is not costed (it runs in workers). A
+/// keyed instance costs one source at the key width: the key copy and its
+/// compensation delay. The generator and talkback cost their own ops in
+/// the signals task, and a mono source in each bus that sums them.
+fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
+    let Plans {
+        strips,
+        fx,
+        racks,
+        sources,
+        keys,
+        outputs,
+        signals,
+    } = *plans;
     let mut ops = Vec::new();
     let strip_ops = |ops: &mut Vec<OpCount>, strip: &StripPlan| {
         add(ops, Op::Strip(strip.width), 1);
         for insert in &fx[strip.inserts.clone()] {
             if insert.active && insert.kind.has_kernel() {
                 add(ops, Op::Fx(insert.kind, insert.width), 1);
+            }
+            if let Some(key) = insert.key {
+                add(ops, Op::Source(keys[key].width), 1);
             }
         }
         add(
@@ -705,13 +1033,31 @@ fn job_cost(
             for strip in &strips[range.clone()] {
                 strip_ops(&mut ops, strip);
                 add(&mut ops, Op::IoChannel, strip.width.channels());
+                if strip.width == Width::Stereo {
+                    add(&mut ops, Op::StereoImage, 1);
+                }
             }
         }
         Job::Bus(bus) => {
             strip_ops(&mut ops, &strips[*bus]);
+            add(&mut ops, Op::BusInput(strips[*bus].width), 1);
             for source in &sources[strips[*bus].sources.clone()] {
                 add(&mut ops, Op::Source(strips[source.from].width), 1);
             }
+            let Reads {
+                generator,
+                talkback,
+            } = strips[*bus].signals;
+            let signal_sums = usize::from(generator) + usize::from(talkback);
+            add(&mut ops, Op::Source(Width::Mono), signal_sums);
+        }
+        Job::Signals => {
+            add(&mut ops, Op::Generator, usize::from(signals.generator));
+            add(
+                &mut ops,
+                Op::Talkback,
+                usize::from(signals.talkback.is_some()),
+            );
         }
         Job::Cue => {
             // Any strip may be soloed without a compile. A channel may solo
@@ -726,6 +1072,12 @@ fn job_cost(
             if cue_idle.is_some() {
                 add(&mut ops, Op::Source(Width::Stereo), 1);
             }
+            // The monitor stages: mono is a stereo image; a stereo strip
+            // op bounds the PFL trim and dim gain stages and the level. A
+            // source op bounds a PFL source with its trim: the cue path has
+            // no send gain, pan or on/off ramp.
+            add(&mut ops, Op::StereoImage, 1);
+            add(&mut ops, Op::Strip(Width::Stereo), 1);
         }
         Job::Outputs(range) => {
             // A source op covers the copy and the compensation delay.

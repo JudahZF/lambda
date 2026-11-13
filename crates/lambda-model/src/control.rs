@@ -7,7 +7,7 @@ use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
 
 use crate::id::{SceneId, StripRef};
-use crate::param::ParamRef;
+use crate::param::{BusParam, ChannelParam, ParamRef, ParamValue, ValueSpec};
 
 /// Defines a small unsigned integer type with a maximum.
 macro_rules! bounded_u8 {
@@ -94,13 +94,50 @@ pub struct MidiPattern {
     pub message: MidiMessage,
 }
 
+impl MidiMessage {
+    /// True if `data` triggers a toggle, a fixed value or a recall: a note
+    /// on (velocity above 0), a control change at 64 or above, or any
+    /// program change.
+    pub const fn triggers(self, data: U7) -> bool {
+        match self {
+            Self::ControlChange(_) => data.get() >= 64,
+            Self::Note(_) => data.get() > 0,
+            Self::ProgramChange(_) => true,
+        }
+    }
+}
+
+/// A step through the scenes. CDDL `scene-step`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum SceneStep {
+    /// Recalls the next scene.
+    #[n(0)]
+    Go,
+    /// Moves the next scene one scene up, with no recall.
+    #[n(1)]
+    Next,
+    /// Moves the next scene one scene down, with no recall.
+    #[n(2)]
+    Previous,
+    /// Takes back the last recall.
+    #[n(3)]
+    Undo,
+}
+
+impl SceneStep {
+    /// Every step, in the order that operators see them.
+    pub const ALL: [Self; 4] = [Self::Go, Self::Next, Self::Previous, Self::Undo];
+}
+
 /// What a matched MIDI message does. CDDL `midi-action`.
 #[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
 #[cbor(flat)]
 pub enum MidiAction {
-    /// Sets a continuous number: data 0 gives `min`, data 127 gives `max`,
-    /// linear between. Both are finite and in the parameter's range; `min`
-    /// may be above `max`.
+    /// Sets a number: data 0 gives `min`, data 127 gives `max`, linear
+    /// between. Both are finite and in the parameter's range; `min` may be
+    /// above `max`. A target that takes whole numbers (an FX toggle or
+    /// choice) gets the nearest whole number.
     #[n(0)]
     SetParam {
         /// The parameter.
@@ -113,25 +150,113 @@ pub enum MidiAction {
         #[cbor(n(2), with = "crate::cbor::float")]
         max: f32,
     },
-    /// Toggles the mute of a strip on each note on, or each control change
-    /// with data 64 or more.
+    /// Toggles the mute of a strip on each trigger
+    /// ([`MidiMessage::triggers`]).
     #[n(1)]
     ToggleMute(#[n(0)] StripRef),
-    /// Recalls a scene.
+    /// Recalls a scene on each trigger.
     #[n(2)]
     RecallScene(#[n(0)] SceneId),
+    /// Toggles a switch parameter on each trigger: an FX bypass, a send
+    /// on, a polarity invert or a mute.
+    #[n(3)]
+    Toggle(#[n(0)] ParamRef),
+    /// Sets a parameter to `value` on each trigger. The parameter accepts
+    /// the value.
+    #[n(4)]
+    SetTo {
+        /// The parameter.
+        #[n(0)]
+        target: ParamRef,
+        /// The value.
+        #[n(1)]
+        value: ParamValue,
+    },
+    /// Steps through the scenes on each trigger. It has no target and
+    /// shows nothing on a controller.
+    #[n(5)]
+    Scene(#[n(0)] SceneStep),
+    /// Clears every solo on each trigger (`Request::ClearSolo`). It has no
+    /// target and shows nothing on a controller.
+    #[n(6)]
+    ClearSolo,
 }
 
 impl MidiAction {
-    /// The value that [`MidiAction::SetParam`] sets for `data`, or `None`
-    /// for another action.
-    pub fn scaled(&self, data: U7) -> Option<f32> {
+    /// The parameter that the action changes, or `None` for a recall, a
+    /// scene step and a clear solo.
+    pub const fn target(&self) -> Option<ParamRef> {
         match *self {
-            Self::SetParam { min, max, .. } => {
-                let position = f32::from(data.get()) / f32::from(U7::MAX);
-                Some(min + (max - min) * position)
+            Self::SetParam { target, .. } | Self::Toggle(target) | Self::SetTo { target, .. } => {
+                Some(target)
             }
-            Self::ToggleMute(_) | Self::RecallScene(_) => None,
+            Self::ToggleMute(StripRef::Channel(id)) => {
+                Some(ParamRef::Channel(id, ChannelParam::Mute))
+            }
+            Self::ToggleMute(StripRef::Bus(id)) => Some(ParamRef::Bus(id, BusParam::Mute)),
+            Self::RecallScene(_) | Self::Scene(_) | Self::ClearSolo => None,
+        }
+    }
+
+    /// The value that the action sets for `data` when the target holds
+    /// `current` and accepts `spec`. `None` for a recall, a scene step and
+    /// a clear solo, for a toggle or a fixed value that `data` does not
+    /// trigger, and for a value of the wrong kind. `SetParam` stays in the
+    /// range, and on a target with whole numbers it rounds to the nearest
+    /// one.
+    pub fn value(
+        &self,
+        trigger: bool,
+        data: U7,
+        current: ParamValue,
+        spec: &ValueSpec,
+    ) -> Option<ParamValue> {
+        match (*self, current, spec) {
+            (Self::SetParam { min, max, .. }, _, ValueSpec::Number { range, whole }) => {
+                let position = f32::from(data.get()) / f32::from(U7::MAX);
+                let value = (min + (max - min) * position).clamp(*range.start(), *range.end());
+                Some(ParamValue::Number(if *whole {
+                    value
+                        .round()
+                        .clamp(range.start().ceil(), range.end().floor())
+                } else {
+                    value
+                }))
+            }
+            (Self::ToggleMute(_) | Self::Toggle(_), ParamValue::Switch(on), _) if trigger => {
+                Some(ParamValue::Switch(!on))
+            }
+            (Self::SetTo { value, .. }, _, _) if trigger => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The data that shows `current` on a controller: the inverse of
+    /// [`MidiAction::value`] for `SetParam`, and for a toggle or a fixed
+    /// value 127 when the target has the bound state (on, or `value`) and 0
+    /// when not. `None` for a recall, a scene step, a clear solo and a
+    /// value of the wrong kind.
+    pub fn data(&self, current: ParamValue) -> Option<U7> {
+        let full = |on: bool| U7::new(if on { U7::MAX } else { 0 });
+        match (*self, current) {
+            (Self::SetParam { min, max, .. }, ParamValue::Number(value)) => {
+                let position = (value - min) / (max - min);
+                // NaN (min == max, or a NaN value) shows as 0.
+                let position = if position.is_nan() {
+                    0.0
+                } else {
+                    position.clamp(0.0, 1.0)
+                };
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "the product is 0 to 127 after the clamp"
+                )]
+                U7::new((position * f32::from(U7::MAX)).round() as u8)
+            }
+            (Self::ToggleMute(_) | Self::Toggle(_), ParamValue::Switch(on)) => full(on),
+            (Self::SetTo { value, .. }, current) => full(current == value),
+            _ => None,
         }
     }
 }
@@ -175,5 +300,312 @@ impl Default for OscSettings {
             enabled: false,
             port: DEFAULT_OSC_PORT,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lambda_dsp::{FxKind, ParamKind, SampleRate, Width};
+
+    use super::*;
+    use crate::{
+        Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueParam, Dca,
+        DcaId, FxId, FxInstance, ModelError, MuteGroup, MuteGroupId, SendParam, Show, ShowId,
+        SoftKey, SoftKeyAction, SoftKeyId, Solo, SourceSide, Tap,
+    };
+
+    /// A channel with a send to a bus and a reverb on its first insert.
+    fn show() -> Show {
+        let mut show = Show::new(
+            ShowId::generate(),
+            "MIDI",
+            SampleRate::Hz48000,
+            ClockSource::Local(String::new()),
+        );
+        let bus = Bus::new(
+            BusId::generate(),
+            BusPreset::Aux,
+            Width::Stereo,
+            BusProfile::In32,
+        );
+        let mut channel = Channel::new(ChannelId::generate(), "Vox", Width::Mono);
+        channel.sends.push(BusSend::new(bus.id, Tap::PostFader));
+        let fx = FxInstance::new(FxId::generate(), FxKind::Reverb, Width::Mono);
+        channel.inserts[0] = Some(fx.id);
+        show.channels.push(channel);
+        show.buses.push(bus);
+        show.fx.push(fx);
+        show
+    }
+
+    fn bind(show: &mut Show, action: MidiAction) -> Result<(), ModelError> {
+        show.midi.0 = vec![MidiBinding {
+            pattern: MidiPattern {
+                channel: MidiChannel::new(0).unwrap(),
+                message: MidiMessage::ControlChange(U7::new(20).unwrap()),
+            },
+            action,
+        }];
+        show.validate()
+    }
+
+    #[test]
+    fn toggle_and_set_to_fit_only_their_value_type() {
+        let mut show = show();
+        let channel = show.channels[0].id;
+        let fx = show.fx[0].id;
+        let send = ParamRef::Send {
+            from: StripRef::Channel(channel),
+            to: show.buses[0].id,
+            param: SendParam::On,
+        };
+        let source = ParamRef::Channel(channel, ChannelParam::Source);
+        let solo = ParamRef::Solo(StripRef::Channel(channel));
+        let fader = ParamRef::Channel(channel, ChannelParam::Fader);
+        let choice = show.fx[0]
+            .kind
+            .params()
+            .iter()
+            .find(|desc| matches!(desc.kind, ParamKind::Choice(_)))
+            .unwrap();
+        let choice = (ParamRef::Fx(fx, choice.id), choice.max);
+        for target in [
+            ParamRef::FxBypass(fx),
+            send,
+            ParamRef::Channel(channel, ChannelParam::InvertLeft),
+        ] {
+            assert_eq!(bind(&mut show, MidiAction::Toggle(target)), Ok(()));
+        }
+        for (target, value) in [
+            (source, ParamValue::Source(SourceSide::B)),
+            (solo, ParamValue::Solo(Solo::Pfl)),
+            (send, ParamValue::Switch(false)),
+            (choice.0, ParamValue::Number(choice.1)),
+            (fader, ParamValue::Number(f32::NEG_INFINITY)),
+        ] {
+            assert_eq!(bind(&mut show, MidiAction::SetTo { target, value }), Ok(()));
+        }
+        // A whole-number target takes a SetParam; the binding rounds.
+        let step = MidiAction::SetParam {
+            target: choice.0,
+            min: 0.0,
+            max: choice.1,
+        };
+        assert_eq!(bind(&mut show, step), Ok(()));
+        for target in [source, solo, fader, choice.0] {
+            assert_eq!(
+                bind(&mut show, MidiAction::Toggle(target)),
+                Err(ModelError::MidiTarget(target))
+            );
+        }
+        for (target, value) in [
+            (source, ParamValue::Switch(true)),
+            (solo, ParamValue::Source(SourceSide::A)),
+            (choice.0, ParamValue::Number(0.5)),
+            (choice.0, ParamValue::Number(choice.1 + 1.0)),
+            (fader, ParamValue::Number(f32::NAN)),
+        ] {
+            assert_eq!(
+                bind(&mut show, MidiAction::SetTo { target, value }),
+                Err(ModelError::MidiTarget(target))
+            );
+        }
+        let switch = MidiAction::SetParam {
+            target: send,
+            min: 0.0,
+            max: 1.0,
+        };
+        assert_eq!(bind(&mut show, switch), Err(ModelError::MidiTarget(send)));
+        // A scene step needs no object: it is valid in any show, and it
+        // has no target, so no edit removes it.
+        for step in SceneStep::ALL {
+            assert_eq!(bind(&mut show, MidiAction::Scene(step)), Ok(()));
+            assert_eq!(MidiAction::Scene(step).target(), None);
+        }
+    }
+
+    #[test]
+    fn every_action_round_trips_and_old_actions_keep_their_encoding() {
+        let show = show();
+        let channel = show.channels[0].id;
+        let strip = StripRef::Channel(channel);
+        let scene = SceneId::generate();
+        let fader = ParamRef::Channel(channel, ChannelParam::Fader);
+        for action in [
+            MidiAction::SetParam {
+                target: fader,
+                min: -80.0,
+                max: 10.0,
+            },
+            MidiAction::ToggleMute(strip),
+            MidiAction::RecallScene(scene),
+            MidiAction::Toggle(ParamRef::FxBypass(show.fx[0].id)),
+            MidiAction::SetTo {
+                target: ParamRef::Solo(strip),
+                value: ParamValue::Solo(Solo::Afl),
+            },
+            MidiAction::Scene(SceneStep::Previous),
+            MidiAction::ClearSolo,
+        ] {
+            let bytes = crate::cbor::encode(&action);
+            assert_eq!(crate::cbor::decode::<MidiAction>(&bytes), Ok(action));
+        }
+        // [6]: ClearSolo, with no data.
+        assert_eq!(crate::cbor::encode(&MidiAction::ClearSolo), [0x81, 0x06]);
+        // Shows stored before indices 3 and 4 hold these arrays.
+        let old = |index: u8, rest: &dyn Fn(&mut Encoder<Vec<u8>>)| {
+            let mut e = Encoder::new(Vec::new());
+            e.array(if index == 0 { 4 } else { 2 })
+                .unwrap()
+                .u8(index)
+                .unwrap();
+            rest(&mut e);
+            crate::cbor::decode::<MidiAction>(&e.into_writer()).unwrap()
+        };
+        assert_eq!(
+            old(0, &|e| {
+                e.encode(fader)
+                    .unwrap()
+                    .f32(-80.0)
+                    .unwrap()
+                    .f32(10.0)
+                    .unwrap();
+            }),
+            MidiAction::SetParam {
+                target: fader,
+                min: -80.0,
+                max: 10.0
+            }
+        );
+        assert_eq!(
+            old(1, &|e| {
+                e.encode(strip).unwrap();
+            }),
+            MidiAction::ToggleMute(strip)
+        );
+        assert_eq!(
+            old(2, &|e| {
+                e.encode(scene).unwrap();
+            }),
+            MidiAction::RecallScene(scene)
+        );
+    }
+
+    /// A DCA fader and the cue values take a range; a DCA mute, a mute
+    /// group and the cue switches take a toggle. `ClearSolo` needs no
+    /// object. A soft key refuses a wrapped `ClearSolo`: it has its own.
+    #[test]
+    fn groups_and_the_cue_monitor_bind_and_clear_solo_needs_no_target() {
+        let mut show = show();
+        let dca = DcaId::generate();
+        let group = MuteGroupId::generate();
+        show.dcas.push(Dca::new(dca, "Drums"));
+        show.mute_groups.push(MuteGroup::new(group, "Band"));
+        for target in [
+            ParamRef::DcaMute(dca),
+            ParamRef::MuteGroup(group),
+            ParamRef::Cue(CueParam::Dim),
+            ParamRef::Cue(CueParam::Mono),
+        ] {
+            assert_eq!(bind(&mut show, MidiAction::Toggle(target)), Ok(()));
+        }
+        for (target, min, max) in [
+            (ParamRef::DcaFader(dca), -80.0, 10.0),
+            (ParamRef::Cue(CueParam::DimLevel), -40.0, 0.0),
+            (ParamRef::Cue(CueParam::PflTrim), -24.0, 0.0),
+        ] {
+            let step = MidiAction::SetParam { target, min, max };
+            assert_eq!(bind(&mut show, step), Ok(()));
+            assert_eq!(
+                bind(&mut show, MidiAction::Toggle(target)),
+                Err(ModelError::MidiTarget(target))
+            );
+        }
+        assert_eq!(bind(&mut show, MidiAction::ClearSolo), Ok(()));
+        assert_eq!(MidiAction::ClearSolo.target(), None);
+
+        show.midi.0.clear();
+        let key = |action| SoftKey {
+            id: SoftKeyId::generate(),
+            label: String::new(),
+            colour: None,
+            action,
+        };
+        show.soft_keys = vec![key(SoftKeyAction::ClearSolo)];
+        assert_eq!(show.validate(), Ok(()));
+        let wrapped = key(SoftKeyAction::Control(MidiAction::ClearSolo));
+        show.soft_keys = vec![wrapped.clone()];
+        assert_eq!(show.validate(), Err(ModelError::SoftKeyAction(wrapped.id)));
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp, reason = "the ends of a scale are exact")]
+    fn set_param_steps_through_every_choice_and_data_inverts_the_scale() {
+        let show = show();
+        let fx = &show.fx[0];
+        let desc = fx
+            .kind
+            .params()
+            .iter()
+            .find(|desc| matches!(desc.kind, ParamKind::Choice(_)))
+            .unwrap();
+        let target = ParamRef::Fx(fx.id, desc.id);
+        let (current, spec) = show.param(&target).unwrap();
+        let step = MidiAction::SetParam {
+            target,
+            min: desc.min,
+            max: desc.max,
+        };
+        let mut seen = Vec::new();
+        for data in 0..=U7::MAX {
+            let value = step
+                .value(false, U7::new(data).unwrap(), current, &spec)
+                .unwrap();
+            assert!(spec.accepts(value), "data {data} gave {value:?}");
+            if seen.last() != Some(&value) {
+                seen.push(value);
+            }
+        }
+        let choices: Vec<_> = (0..=u8::MAX)
+            .map(f32::from)
+            .take_while(|n| *n <= desc.max)
+            .map(ParamValue::Number)
+            .collect();
+        assert_eq!(seen, choices, "each choice once, in order");
+
+        let fader = MidiAction::SetParam {
+            target: ParamRef::Channel(show.channels[0].id, ChannelParam::Fader),
+            min: -80.0,
+            max: 10.0,
+        };
+        let (current, spec) = show.param(&fader.target().unwrap()).unwrap();
+        for data in 0..=U7::MAX {
+            let data = U7::new(data).unwrap();
+            let value = fader.value(false, data, current, &spec).unwrap();
+            assert_eq!(fader.data(value), Some(data), "round trip of {data:?}");
+        }
+        let ends = [(0, -80.0), (127, 10.0)];
+        for (data, value) in ends {
+            let data = U7::new(data).unwrap();
+            assert_eq!(
+                fader.value(false, data, current, &spec),
+                Some(ParamValue::Number(value))
+            );
+        }
+        // The centre, and values that the scale cannot show.
+        assert_eq!(fader.data(ParamValue::Number(-35.0)), U7::new(64));
+        assert_eq!(
+            fader.data(ParamValue::Number(f32::NEG_INFINITY)),
+            U7::new(0)
+        );
+        let reversed = MidiAction::SetParam {
+            target: fader.target().unwrap(),
+            min: 10.0,
+            max: -80.0,
+        };
+        assert_eq!(
+            reversed.data(ParamValue::Number(f32::NEG_INFINITY)),
+            U7::new(127)
+        );
     }
 }

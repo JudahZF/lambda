@@ -1,30 +1,71 @@
-//! The strip editor: one strip in full.
+//! The strip page: one strip in full, after the processing view of a
+//! console such as the A&H Avantis.
 //!
-//! A rail at the left lists every strip. The page shows the strip's name,
-//! colour and the latest rejection reasons that name it; then three
-//! columns: base parameters and sends; insert positions; the FX panel of
-//! the selected insert.
+//! The header names the strip (a click on the name edits it in place) and
+//! opens its settings popover (name, colour, place, removal). A row of
+//! blocks follows the signal: the input, then the eight insert positions,
+//! the same eight that a mixer column shows. An insert block drags onto an
+//! empty position of the strip. The selected block opens in a popout under
+//! the row: the input settings, or the FX of an insert. The sends and the
+//! output stay at the right. A bus's input popout has its input profile,
+//! its trim, polarity and delay, where its pre-fader sends are taken, follow
+//! pan (stereo), and lists its sources: the strips that send to it, each
+//! with its send. A stereo channel's input popout also has its stereo mode
+//! and width.
+//! [`View::insert`](crate::app::View::insert) selects the block: `None` is
+//! the input.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    BusSend, ChannelParam, Colour, Edit, InsertSlot, ObjectRef, ParamRef, ParamValue, SendParam,
-    Show, Solo, SourceSide, Strip, StripRef, Tap, Width,
+    BusId, BusParam, BusProfile, BusSend, ChannelParam, Colour, Edit, FxInstance, FxKind,
+    InsertSlot, ObjectRef, ParamRef, ParamValue, PreFaderPoint, STRIP_INSERTS, SendParam, Show,
+    Solo, SourceSide, StereoMode, Strip, StripRef, Tap, Width, range,
 };
 
-use crate::app::{Armed, Cx, Overlay};
-use crate::scale::Scale;
+use crate::app::{Armed, Cx, Overlay, Target};
+use crate::edits::{can_send, fx_safe, sources};
+use crate::scale::{Curve, Format, Scale, fader_label};
+use crate::screens::mixer::{self, strip_label};
 use crate::screens::notice::reason_text;
-use crate::screens::strip::{Base, base_param, placeholder_text, rail_colour, width_name};
-use crate::screens::{fx, plugin};
-use crate::theme::widgets::{
-    action, list_row, note, paint_text, section, slider, text, text_field, toggle, two_step,
+use crate::screens::strip::{
+    Base, FaderLook, SlotState, base_param, fader, find_send, input_label, no_runtime_hover,
+    paint_rail, peaks, placeholder_text, rail_colour, reduction, rejected, safe_mark, verb_target,
+    width_name,
 };
-use crate::theme::{HAIRLINE, LINE, Role, Token, space};
+use crate::screens::{fx, inserts, plugin};
+use crate::theme::widgets::{
+    ButtonKind, ChipTone, button, card, chip, dashed_rect, galley, inline_slider, note,
+    paint_state, paint_text, slider, text, text_field, toggle, toggle_at, two_step,
+};
+use crate::theme::{CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, radius, shadow, space};
 
-/// The width of the strip rail.
-const RAIL: f32 = 200.0;
-/// The width of the base and insert columns.
-const COLUMN: f32 = 280.0;
+/// The width of the sends card.
+const SENDS: f32 = 380.0;
+/// The width of the output card.
+const OUTPUT: f32 = 136.0;
+/// The height of a block.
+const BLOCK: f32 = 80.0;
+/// The gap between the popout and its block row, where the caret is.
+const CARET: f32 = 8.0;
+/// The narrowest inside of an insert block that draws the small curve.
+const BLOCK_CURVE_MIN: f32 = 72.0;
+/// The delay of a bus.
+const BUS_DELAY: Scale = Scale {
+    min: *range::BUS_DELAY_MS.start(),
+    max: *range::BUS_DELAY_MS.end(),
+    curve: Curve::Linear,
+    format: Format::Ms,
+};
+/// The stereo width of a channel.
+const STEREO_WIDTH: Scale = Scale {
+    min: *range::STEREO_WIDTH.start(),
+    max: *range::STEREO_WIDTH.end(),
+    curve: Curve::Linear,
+    format: Format::Percent,
+};
+/// The speed of sound, in metres per millisecond: a delay reads also as a
+/// distance.
+const METRES_PER_MS: f32 = 0.343;
 
 /// Strip colours: muted tones that read on graphite. The first is "none".
 pub const PALETTE: [Colour; 9] = [
@@ -71,7 +112,7 @@ pub const PALETTE: [Colour; 9] = [
     },
 ];
 
-/// Draws the strip editor.
+/// Draws the strip page.
 pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     let mirror = cx.mirror;
     let Some(show) = mirror.show() else {
@@ -79,107 +120,66 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         return;
     };
     let full = ui.available_rect_before_wrap();
-    let rail_rect = Rect::from_min_size(full.min, Vec2::new(RAIL, full.height()));
-    ui.painter().vline(
-        rail_rect.right() - HAIRLINE / 2.0,
-        rail_rect.y_range(),
-        Token::Hairline.hairline(),
-    );
-    let mut rail_ui = ui.new_child(UiBuilder::new().id_salt("rail").max_rect(rail_rect));
-    rail(&mut rail_ui, cx, show);
+    ui.allocate_rect(full, Sense::hover());
+    let area = mixer::area(full);
     let selected = cx
         .view
         .selected
         .filter(|strip| show.strip(*strip).is_ok())
         .or_else(|| show.strips().next().map(Strip::strip_ref));
-    let page_rect = Rect::from_min_max(
-        Pos2::new(rail_rect.right() + space::S16, full.top()),
-        full.right_bottom(),
-    );
-    let mut page = ui.new_child(UiBuilder::new().id_salt("page").max_rect(page_rect));
     let Some(strip) = selected else {
-        text(
-            &mut page,
+        paint_text(
+            ui,
+            area.center(),
+            Align2::CENTER_CENTER,
             "No strips yet. Add channels on the mixer.",
             Role::Body,
             Token::Dim,
+            area.width(),
         );
         return;
     };
     cx.view.select(strip);
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show(&mut page, |ui| {
-            ui.add_space(space::S16);
-            title(ui, cx, show, strip);
-            reasons(ui, cx, show, strip);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S24;
-                ui.vertical(|ui| {
-                    ui.set_width(COLUMN);
-                    base(ui, cx, show, strip);
-                    sends(ui, cx, show, strip);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(COLUMN);
-                    inserts(ui, cx, show, strip);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width().max(COLUMN) - space::S16);
-                    fx_column(ui, cx, show, strip);
-                });
-            });
-            ui.add_space(space::S24);
-        });
+    let header = Rect::from_min_size(area.min, Vec2::new(area.width(), CONTROL));
+    header_row(ui, cx, show, strip, header);
+    let mut top = header.bottom() + space::S10;
+    top = reasons(
+        ui,
+        cx,
+        show,
+        strip,
+        Pos2::new(area.left(), top),
+        area.width(),
+    );
+    let right = Rect::from_min_max(
+        Pos2::new(area.right() - SENDS - OUTPUT - space::S12, top),
+        area.max,
+    );
+    let sends_rect = Rect::from_min_size(right.min, Vec2::new(SENDS, right.height()));
+    let output_rect = Rect::from_min_max(Pos2::new(right.right() - OUTPUT, top), right.max);
+    let left = Rect::from_min_max(
+        Pos2::new(area.left(), top),
+        Pos2::new(right.left() - space::S12, area.bottom()),
+    );
+    let caret = blocks(ui, cx, show, strip, left);
+    let popout_rect = Rect::from_min_max(
+        Pos2::new(
+            left.left(),
+            left.top() + LINE + space::S4 + BLOCK + CARET + space::S4,
+        ),
+        left.max,
+    );
+    popout(ui, cx, show, strip, popout_rect, caret);
+    sends(ui, cx, show, strip, sends_rect);
+    output(ui, cx, show, strip, output_rect);
 }
 
-/// The rail: every channel, then every bus.
-fn rail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(space::S8);
-            let groups: [(&str, Vec<&dyn Strip>); 2] = [
-                (
-                    "Channels",
-                    show.channels.iter().map(|ch| ch as &dyn Strip).collect(),
-                ),
-                (
-                    "Buses",
-                    show.buses.iter().map(|bus| bus as &dyn Strip).collect(),
-                ),
-            ];
-            for (label, strips) in groups {
-                ui.horizontal(|ui| {
-                    ui.add_space(space::S8);
-                    text(ui, label, Role::Label, Token::Dim);
-                });
-                for strip in strips {
-                    let current = cx.view.selected == Some(strip.strip_ref());
-                    if list_row(ui, strip.name(), width_name(strip.width()), current, true)
-                        .clicked()
-                    {
-                        cx.view.select(strip.strip_ref());
-                    }
-                }
-                ui.add_space(space::S8);
-            }
-        });
-}
-
-/// The kind of a strip in words: `Channel, mono, 4 inserts`.
-fn kind_text(show: &Show, strip: StripRef) -> String {
+/// The kind of a strip in words: `Channel, mono`.
+pub fn kind_text(show: &Show, strip: StripRef) -> String {
     match strip {
         StripRef::Channel(id) => show.channel(id).map_or_else(
             |_| String::new(),
-            |ch| {
-                format!(
-                    "Channel, {}, {} inserts",
-                    width_name(ch.width),
-                    ch.inserts.len()
-                )
-            },
+            |ch| format!("Channel, {}", width_name(ch.width)),
         ),
         StripRef::Bus(id) => show.bus(id).map_or_else(
             |_| String::new(),
@@ -195,110 +195,1097 @@ fn kind_text(show: &Show, strip: StripRef) -> String {
     }
 }
 
-/// The name (or the rename field), the kind, Move left and right, Rename
-/// and Remove, and the colour swatches.
-fn title(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
+/// The strip before or after `strip` in the show's order, channels then
+/// buses.
+fn neighbour(show: &Show, strip: StripRef, step: isize) -> Option<StripRef> {
+    let strips: Vec<StripRef> = show.strips().map(Strip::strip_ref).collect();
+    let index = strips.iter().position(|found| *found == strip)?;
+    strips.get(index.checked_add_signed(step)?).copied()
+}
+
+/// The header: colour, number, name and chips at the left; the previous
+/// and next strip, the strip library and Strip settings at the right.
+fn header_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect) {
     let Ok(view) = show.strip(strip) else { return };
-    let online = cx.online;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S12;
-        if let Some(draft) = &mut cx.view.rename {
-            let response = text_field(ui, draft, "Strip name", 200.0);
-            let enter =
-                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            if action(ui, "Done", online, false).clicked() || enter {
-                let name = draft.trim().to_owned();
-                cx.view.rename = None;
-                if !name.is_empty() && name != view.name() {
-                    cx.transact(vec![Edit::RenameStrip { strip, name }]);
-                }
-            } else if action(ui, "Cancel", true, false).clicked() {
-                cx.view.rename = None;
-            }
-        } else {
-            text(ui, view.name(), Role::Title, Token::Text);
-            text(ui, kind_text(show, strip), Role::Body, Token::Dim);
-            if let Some(edit) = move_buttons(ui, show, strip, online) {
-                cx.transact(vec![edit]);
-            }
-            if action(ui, "Rename", online, false).clicked() {
-                cx.view.rename = Some(view.name().to_owned());
-            }
-            let remove = action(ui, "Remove", online, false);
-            if remove.clicked() {
-                cx.view.overlay = Some((Overlay::RemoveStrip(strip), remove.rect.left_bottom()));
-            }
-        }
-    });
-    ui.add_space(space::S8);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S4;
-        text(ui, "Colour", Role::Body, Token::Dim);
-        ui.add_space(space::S8);
-        for colour in PALETTE {
-            let (rect, response) = ui.allocate_exact_size(Vec2::splat(LINE), Sense::click());
-            ui.painter()
-                .rect_filled(rect.shrink(2.0), 0.0, rail_colour(colour));
-            let border = if view.colour() == colour {
-                Some(Token::Text)
-            } else if response.hovered() {
-                Some(Token::Dim)
-            } else {
-                None
-            };
-            if let Some(border) = border {
-                ui.painter()
-                    .rect_stroke(rect, 0.0, border.hairline(), egui::StrokeKind::Inside);
-            }
-            if response.clicked() && view.colour() != colour && online {
-                cx.transact(vec![Edit::SetColour { strip, colour }]);
-            }
-        }
-    });
+    let mut row = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = space::S8;
+    let (bar, _) = row.allocate_exact_size(Vec2::new(4.0, 22.0), Sense::hover());
+    row.painter()
+        .rect_filled(bar, radius::SMALL, rail_colour(view.colour()));
+    text(&mut row, strip_label(show, strip), Role::Mono, Token::Dim);
+    header_name(&mut row, cx, show, strip, view.name());
+    row.add_space(space::S4);
+    chip(&mut row, width_name(view.width()), ChipTone::Quiet, false);
+    if let StripRef::Channel(id) = strip
+        && let Ok(channel) = show.channel(id)
+    {
+        let side = match channel.source {
+            SourceSide::A => "A",
+            SourceSide::B => "B",
+        };
+        let (input, tone) = input_label(show, channel).map_or_else(
+            || (format!("No input · {side}"), ChipTone::Warn),
+            |label| (format!("{label} · {side}"), ChipTone::Neutral),
+        );
+        chip(&mut row, &input, tone, false);
+    }
+    if rejected(cx, show, strip) {
+        chip(&mut row, "Rejected", ChipTone::Fault, false);
+    }
+    let mut actions = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    actions.spacing_mut().item_spacing.x = space::S6;
+    let settings = button(&mut actions, "Strip settings…", ButtonKind::Outline, true);
+    if settings.clicked() {
+        cx.view.overlay = Some((
+            Overlay::StripSettings(strip),
+            Pos2::new(
+                settings.rect.right() - 340.0,
+                settings.rect.bottom() + space::S6,
+            ),
+        ));
+    }
+    let library = button(&mut actions, "Library…", ButtonKind::Outline, cx.online)
+        .on_hover_text("Strip presets: recall or save this strip's processing");
+    if library.clicked() {
+        let pos = Pos2::new(
+            library.rect.right() - 340.0,
+            library.rect.bottom() + space::S6,
+        );
+        let overlay = Overlay::StripLibrary(strip);
+        let filter = lambda_protocol::PresetFilter::Strip;
+        crate::screens::library::open(cx.view, overlay, pos, filter, None, None);
+    }
+    let next = neighbour(show, strip, 1);
+    if button(&mut actions, "›", ButtonKind::Outline, next.is_some())
+        .on_hover_text("Next strip")
+        .clicked()
+        && let Some(next) = next
+    {
+        cx.view.select(next);
+    }
+    let previous = neighbour(show, strip, -1);
+    if button(&mut actions, "‹", ButtonKind::Outline, previous.is_some())
+        .on_hover_text("Previous strip")
+        .clicked()
+        && let Some(previous) = previous
+    {
+        cx.view.select(previous);
+    }
 }
 
-/// Move left and Move right: the strip one place along the channel or bus
-/// order. Returns the edit when the operator clicks one.
-fn move_buttons(ui: &mut Ui, show: &Show, strip: StripRef, online: bool) -> Option<Edit> {
-    let (index, count) = match strip {
-        StripRef::Channel(id) => (
-            show.channels.iter().position(|ch| ch.id == id),
-            show.channels.len(),
-        ),
-        StripRef::Bus(id) => (
-            show.buses.iter().position(|bus| bus.id == id),
-            show.buses.len(),
-        ),
-    };
-    let index = index?;
-    let left = action(ui, "Move left", online && index > 0, false).clicked();
-    let right = action(ui, "Move right", online && index + 1 < count, false).clicked();
-    let to = match (left, right) {
-        (true, _) => index - 1,
-        (_, true) => index + 1,
-        _ => return None,
-    };
-    let to = u32::try_from(to).ok()?;
-    Some(match strip {
-        StripRef::Channel(channel) => Edit::MoveChannel { channel, to },
-        StripRef::Bus(bus) => Edit::MoveBus { bus, to },
-    })
-}
-
-/// The reasons of the latest rejection that name this strip or its FX.
-fn reasons(ui: &mut Ui, cx: &Cx<'_>, show: &Show, strip: StripRef) {
-    let Some(rejection) = cx.mirror.rejection() else {
-        return;
-    };
-    if !rejection.strips(show).contains(&strip) {
+/// The strip's name in the header. A click edits it in place: Enter
+/// renames the strip, Esc or a click elsewhere cancels. With a verb armed,
+/// the name is the target of the strip's processing.
+fn header_name(row: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, name: &str) {
+    if let Some(draft) = &mut cx.view.title_edit {
+        let response = text_field(row, draft, "Strip name", 240.0);
+        if !response.lost_focus() {
+            if !response.has_focus() {
+                response.request_focus();
+            }
+            return;
+        }
+        let draft = draft.trim().to_owned();
+        cx.view.title_edit = None;
+        let enter = row.input(|input| input.key_pressed(egui::Key::Enter));
+        if enter && cx.online && !draft.is_empty() && draft != name {
+            cx.transact(vec![Edit::RenameStrip { strip, name: draft }]);
+        }
         return;
     }
-    ui.add_space(space::S8);
+    let words = galley(row, name, Role::Wordmark, Token::Text, 360.0);
+    let size = words.size() + Vec2::new(space::S4 * 2.0, 0.0);
+    let (rect, response) = row.allocate_exact_size(Vec2::new(size.x, CONTROL), Sense::click());
+    if response.hovered() && cx.view.verb.is_none() {
+        row.painter().rect_stroke(
+            rect,
+            radius::CONTROL,
+            Token::Dim.hairline(),
+            egui::StrokeKind::Inside,
+        );
+    }
+    row.painter().galley(
+        Pos2::new(
+            rect.left() + space::S4,
+            rect.center().y - words.size().y / 2.0,
+        ),
+        words,
+        Token::Text.color(),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    if verb_target(
+        row,
+        cx,
+        show,
+        Target::Strip(strip),
+        &response,
+        radius::CONTROL,
+    ) {
+        return;
+    }
+    if response.on_hover_text("Rename").clicked() && cx.online {
+        cx.view.title_edit = Some(name.to_owned());
+    }
+}
+
+/// The reasons of the latest rejection that name this strip or its FX,
+/// one line each from `at`. Returns the top of what follows.
+fn reasons(ui: &Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, at: Pos2, width: f32) -> f32 {
+    let Some(rejection) = cx.mirror.rejection() else {
+        return at.y;
+    };
+    if !rejection.strips(show).contains(&strip) {
+        return at.y;
+    }
+    let mut y = at.y;
     for reason in &rejection.rejected.reasons {
-        ui.horizontal(|ui| {
-            text(ui, "REJ", Role::Body, Token::Fault);
-            text(ui, reason_text(reason), Role::Body, Token::Text);
+        let state = paint_state(
+            ui,
+            at.x,
+            y + LINE / 2.0,
+            Token::Fault,
+            "Rejected",
+            Token::Fault,
+            f32::INFINITY,
+        );
+        paint_text(
+            ui,
+            Pos2::new(state.right() + space::S8, y + LINE / 2.0),
+            Align2::LEFT_CENTER,
+            reason_text(reason),
+            Role::Body,
+            Token::Text,
+            width - state.width() - space::S8,
+        );
+        y += LINE + space::S4;
+    }
+    y + space::S6
+}
+
+/// The block row in the top of `rect`: labels over the input block and the
+/// eight insert blocks. Returns the x of the selected block's centre, for
+/// the popout's caret.
+fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect) -> f32 {
+    let Ok(view) = show.strip(strip) else {
+        return rect.left();
+    };
+    let count = f32::from(STRIP_INSERTS) + 1.0;
+    let width = (rect.width() - space::S6 * (count - 1.0)) / count;
+    let tile_top = rect.top() + LINE + space::S4;
+    let tile = |index: f32| {
+        Rect::from_min_size(
+            Pos2::new(rect.left() + index * (width + space::S6), tile_top),
+            Vec2::new(width, BLOCK),
+        )
+    };
+    for (index, label) in [(0.0, "Input"), (1.0, "Inserts")] {
+        paint_text(
+            ui,
+            Pos2::new(tile(index).left(), rect.top() + LINE / 2.0),
+            Align2::LEFT_CENTER,
+            label,
+            Role::Label,
+            Token::Dim,
+            width * 2.0,
+        );
+    }
+    let mut caret = tile(0.0).center().x;
+    let input = tile(0.0);
+    if input_block(ui, cx, show, strip, input).clicked() {
+        cx.view.insert = None;
+    }
+    let first_empty = view.inserts().iter().position(Option::is_none);
+    for (index, position) in (0u8..).zip(view.inserts()) {
+        let rect = tile(f32::from(index) + 1.0);
+        let (state, instance) = SlotState::of(cx, show, strip, *position, index);
+        let selected = cx.view.insert == Some(index);
+        if selected {
+            caret = rect.center().x;
+        }
+        let slot = InsertSlot { strip, index };
+        let look = BlockLook {
+            state,
+            selected,
+            add: first_empty == Some(usize::from(index)),
+            safe: instance.is_some_and(|fx| fx_safe(&show.safes, fx.id)),
+        };
+        let response = insert_block(ui, cx, slot, rect, instance, look);
+        // The buttons come after the block, so they take their own clicks.
+        if let Some(fx) = instance {
+            block_buttons(ui, cx, slot, rect, fx, look);
+        }
+        let target = Target::Insert(slot);
+        if verb_target(ui, cx, show, target, &response, radius::CARD)
+            || inserts::gestures(ui, cx, show, &response, (slot, radius::CARD))
+        {
+            continue;
+        }
+        if response.double_clicked()
+            && let Some(fx) = instance
+        {
+            plugin::open_editor(cx, fx);
+        }
+        if !response.clicked() {
+            continue;
+        }
+        cx.view.insert = Some(index);
+        if instance.is_none() && cx.online {
+            cx.view.overlay = Some((Overlay::FxPicker(slot), response.rect.left_bottom()));
+        }
+    }
+    caret
+}
+
+/// The input block: trim, polarity and alignment of a channel; the
+/// preset, inputs and width of a bus.
+fn input_block(ui: &Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, rect: Rect) -> egui::Response {
+    let response = ui.interact(rect, Id::new(("block-input", strip)), Sense::click());
+    let selected = cx.view.insert.is_none();
+    card(ui, rect, selected);
+    if response.hovered() && !selected {
+        ui.painter().rect_stroke(
+            rect,
+            radius::CARD,
+            Token::Dim.hairline(),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let rows: Vec<(&str, String)> = match strip {
+        StripRef::Channel(id) => show.channel(id).map_or_else(
+            |_| Vec::new(),
+            |ch| {
+                let polarity = match (ch.width, ch.invert) {
+                    (_, [false, false]) | (Width::Mono, [false, true]) => "Normal",
+                    (Width::Mono, [true, _]) | (Width::Stereo, [true, true]) => "Inverted",
+                    (Width::Stereo, [true, false]) => "L inverted",
+                    (Width::Stereo, [false, true]) => "R inverted",
+                };
+                vec![
+                    ("Trim", Scale::TRIM.label(ch.trim_db)),
+                    ("Polarity", polarity.to_owned()),
+                    ("Align", Scale::ALIGN.label(ch.align_ms)),
+                ]
+            },
+        ),
+        StripRef::Bus(id) => show.bus(id).map_or_else(
+            |_| Vec::new(),
+            |bus| {
+                vec![
+                    ("Preset", bus.preset.default_name().to_owned()),
+                    ("Inputs", bus.profile.get().to_string()),
+                    ("Sources", sources(show, id).len().to_string()),
+                ]
+            },
+        ),
+    };
+    let inner = rect.shrink2(Vec2::new(space::S10, space::S10));
+    for (row, (label, value)) in (0u8..).zip(rows) {
+        let y = inner.top() + LINE / 2.0 + f32::from(row) * (LINE + space::S4);
+        let label = paint_text(
+            ui,
+            Pos2::new(inner.left(), y),
+            Align2::LEFT_CENTER,
+            label,
+            Role::Label,
+            Token::Dim,
+            inner.width() / 2.0,
+        );
+        paint_text(
+            ui,
+            Pos2::new(inner.right(), y),
+            Align2::RIGHT_CENTER,
+            value,
+            Role::Mono,
+            Token::Text,
+            (inner.right() - label.right() - space::S4).max(0.0),
+        );
+    }
+    response
+}
+
+/// The width of a block's IN button.
+const IN_WIDTH: f32 = 28.0;
+
+/// How an insert block draws: its state, whether it is the selected
+/// block, whether it is the first empty position (which says "+ Add FX"),
+/// and whether the recall safes keep its FX safe.
+#[derive(Clone, Copy, Debug)]
+struct BlockLook {
+    state: SlotState,
+    selected: bool,
+    add: bool,
+    safe: bool,
+}
+
+impl BlockLook {
+    /// True if the block has an IN button: an FX that is not disabled.
+    fn has_in(self) -> bool {
+        !matches!(
+            self.state,
+            SlotState::Empty | SlotState::Disabled | SlotState::Missing
+        )
+    }
+}
+
+/// The IN button of a block in `rect`: at the bottom right, in the
+/// padding, a row high so that a finger hits it.
+fn in_rect(rect: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(
+            rect.right() - space::S4 - IN_WIDTH,
+            rect.bottom() - space::S6 - ROW,
+        ),
+        Vec2::new(IN_WIDTH, ROW),
+    )
+}
+
+/// The menu button of the selected block in `rect`: at the top right.
+fn menu_rect(rect: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(rect.right() - space::S4 - ROW, rect.top() + space::S4),
+        Vec2::splat(ROW),
+    )
+}
+
+/// One insert block: the position, the safe mark and the state dot, the
+/// FX name, and the gain reduction or the state in words. A disabled FX
+/// has a dashed outline. A block with an FX also drags
+/// ([`inserts::gestures`]).
+fn insert_block(
+    ui: &Ui,
+    cx: &Cx<'_>,
+    slot: InsertSlot,
+    rect: Rect,
+    instance: Option<&FxInstance>,
+    look: BlockLook,
+) -> egui::Response {
+    let sense = if instance.is_some() && cx.online && cx.view.verb.is_none() {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let id = Id::new(("block-insert", slot.strip, slot.index));
+    let response = ui.interact(rect, id, sense);
+    let hovered = response.hovered();
+    let state = look.state;
+    let outline = if look.selected {
+        Token::Accent
+    } else if state == SlotState::Disabled {
+        Token::Faint
+    } else {
+        Token::Hairline
+    };
+    match (state, instance) {
+        (SlotState::Disabled, _) | (SlotState::Empty | SlotState::Rejected, None) => {
+            if hovered {
+                ui.painter()
+                    .rect_filled(rect, radius::CARD, Token::HoverFill.color());
+            }
+            dashed_rect(ui, rect, outline, radius::CARD);
+        }
+        _ => {
+            card(ui, rect, look.selected);
+            if hovered && !look.selected {
+                ui.painter().rect_stroke(
+                    rect,
+                    radius::CARD,
+                    Token::Dim.hairline(),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
+    let inner = rect.shrink2(Vec2::new(space::S10, space::S10));
+    let row_y = inner.top() + LINE / 2.0;
+    // The top row from the right: the menu button's place, the state dot,
+    // the safe mark; the position takes what is left.
+    let mut right = if look.selected && instance.is_some() {
+        menu_rect(rect).left() - space::S4
+    } else {
+        inner.right()
+    };
+    if instance.is_some() || state == SlotState::Missing {
+        let (dot, _) = state.look();
+        ui.painter()
+            .circle_filled(Pos2::new(right - 3.0, row_y), 3.0, dot.color());
+        right -= DOT + space::S4;
+    }
+    let wide = inner.width() >= BLOCK_CURVE_MIN;
+    if look.safe {
+        let mark = if wide { "Safe" } else { "S" };
+        right = safe_mark(ui, Pos2::new(right, row_y), mark).left() - space::S4;
+    }
+    let number = u16::from(slot.index) + 1;
+    let label = format!("Insert {number}");
+    let room = right - inner.left();
+    let label = if galley(ui, &label, Role::Label, Token::Dim, f32::INFINITY)
+        .size()
+        .x
+        <= room
+    {
+        label
+    } else {
+        number.to_string()
+    };
+    paint_text(
+        ui,
+        Pos2::new(inner.left(), row_y),
+        Align2::LEFT_CENTER,
+        label,
+        Role::Label,
+        Token::Dim,
+        room.max(0.0),
+    );
+    let bottom = if look.has_in() {
+        in_rect(rect).left() - space::S4
+    } else {
+        inner.right()
+    };
+    block_content(ui, cx, inner, bottom, instance, look);
+    match (state, instance) {
+        (SlotState::NotRunning, Some(fx)) => response.on_hover_text(placeholder_text(fx)),
+        (SlotState::NoRuntime, Some(fx)) => no_runtime_hover(cx, response, fx.id),
+        (SlotState::Disabled, Some(_)) => {
+            response.on_hover_text("Disabled: it uses no DSP and adds no latency")
+        }
+        _ => response,
+    }
+}
+
+/// The IN button of a block with an FX that is not disabled: lit while
+/// the FX processes; one click bypasses it, or puts it back in. A
+/// parameter set, as Bypass on the page. A placeholder's is off: the
+/// operator cannot hear it. On the selected block, the menu button.
+fn block_buttons(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    slot: InsertSlot,
+    rect: Rect,
+    fx: &FxInstance,
+    look: BlockLook,
+) {
+    let id = Id::new(("block-buttons", slot.strip, slot.index));
+    if look.has_in() {
+        let enabled = cx.online && look.state != SlotState::NotRunning;
+        let hint = if fx.bypass {
+            "Bypassed: click to put it in"
+        } else {
+            "In: click to bypass"
+        };
+        let button = toggle_at(
+            ui,
+            in_rect(rect),
+            id.with("in"),
+            "IN",
+            enabled,
+            !fx.bypass,
+            Token::Text,
+        );
+        if button.on_hover_text(hint).clicked() {
+            cx.set(ParamRef::FxBypass(fx.id), ParamValue::Switch(!fx.bypass));
+        }
+    }
+    if look.selected {
+        let open = matches!(cx.view.overlay, Some((Overlay::SlotMenu(at), _)) if at == slot);
+        let at = menu_rect(rect);
+        let menu = toggle_at(ui, at, id.with("menu"), "…", true, open, Token::Accent);
+        if menu.on_hover_text("Insert menu").clicked() {
+            inserts::open_menu(cx, slot, at.left_bottom());
+        }
+    }
+}
+
+/// The lower part of an insert block: the FX name and its reading, the
+/// state, or Add FX. The last row ends at `bottom`, before the IN button.
+/// A reading that does not fit there is left out: the dot still says the
+/// state.
+fn block_content(
+    ui: &Ui,
+    cx: &Cx<'_>,
+    inner: Rect,
+    bottom: f32,
+    instance: Option<&FxInstance>,
+    look: BlockLook,
+) {
+    let state = look.state;
+    let (dot, word) = state.look();
+    let Some(fx) = instance else {
+        if state == SlotState::Missing {
+            paint_state(
+                ui,
+                inner.left(),
+                inner.bottom() - LINE / 2.0,
+                dot,
+                word,
+                Token::Fault,
+                inner.width(),
+            );
+        } else if look.add {
+            paint_text(
+                ui,
+                Pos2::new(inner.center().x, inner.center().y + space::S6),
+                Align2::CENTER_CENTER,
+                "+ Add FX",
+                Role::Body,
+                Token::Dim,
+                inner.width(),
+            );
+        }
+        return;
+    };
+    let (reading, role, token) = match reduction(cx, fx).filter(|_| state == SlotState::Ready) {
+        Some(db) => (format!("GR {db:.1} dB"), Role::Mono, Token::Warn),
+        None => (word.to_owned(), Role::Label, Token::Dim),
+    };
+    let last_row = Rect::from_min_max(
+        Pos2::new(inner.left(), inner.bottom() - LINE),
+        Pos2::new(bottom, inner.bottom()),
+    );
+    // A curve only for an FX that runs: the word of any other state needs
+    // the last row.
+    if let Some(show) = cx.mirror.show()
+        && state == SlotState::Ready
+        && inner.width() >= BLOCK_CURVE_MIN
+        && fx::small::has_curve(fx.kind)
+    {
+        curve_content(ui, inner, last_row, fx, show, (&reading, role, token));
+        return;
+    }
+    paint_text(
+        ui,
+        Pos2::new(inner.left(), inner.center().y + space::S4),
+        Align2::LEFT_CENTER,
+        fx.name(),
+        Role::Strong,
+        state.name_token(),
+        inner.width(),
+    );
+    if fits(ui, &reading, role, last_row.width()) {
+        paint_text(
+            ui,
+            last_row.left_center(),
+            Align2::LEFT_CENTER,
+            reading,
+            role,
+            token,
+            last_row.width(),
+        );
+    }
+}
+
+/// True if `text` in `role` is at most `width` wide.
+fn fits(ui: &Ui, text: &str, role: Role, width: f32) -> bool {
+    galley(ui, text, role, Token::Text, f32::INFINITY).size().x <= width
+}
+
+/// The lower part of a wide insert block with an EQ or dynamics FX that
+/// runs: its small curve, then `last_row` with the name and the reading.
+/// The reading gives way to the name.
+fn curve_content(
+    ui: &Ui,
+    inner: Rect,
+    last_row: Rect,
+    fx: &FxInstance,
+    show: &Show,
+    (reading, role, token): (&str, Role, Token),
+) {
+    let curve = Rect::from_min_max(
+        Pos2::new(inner.left(), inner.top() + LINE + space::S2),
+        Pos2::new(inner.right(), inner.bottom() - LINE - space::S2),
+    );
+    fx::small::paint(ui, curve, fx, show.rate, Token::Text);
+    let reading = reading.trim_end_matches(" dB");
+    let name = galley(ui, fx.name(), Role::Strong, Token::Text, f32::INFINITY)
+        .size()
+        .x;
+    let mut name_room = last_row.width();
+    if fits(ui, reading, role, last_row.width() - name - space::S4) {
+        let drawn = paint_text(
+            ui,
+            last_row.right_center(),
+            Align2::RIGHT_CENTER,
+            reading,
+            role,
+            token,
+            last_row.width(),
+        );
+        name_room = drawn.left() - last_row.left() - space::S4;
+    }
+    paint_text(
+        ui,
+        last_row.left_center(),
+        Align2::LEFT_CENTER,
+        fx.name(),
+        Role::Strong,
+        Token::Text,
+        name_room.max(0.0),
+    );
+}
+
+/// The popout of the selected block in `rect`, with its caret at `caret`
+/// pointing up at the block.
+fn popout(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect, caret: f32) {
+    let painter = ui.painter();
+    painter.add(shadow().as_shape(rect, radius::CARD));
+    card(ui, rect, false);
+    let x = caret.clamp(rect.left() + space::S24, rect.right() - space::S24);
+    let tip = Pos2::new(x, rect.top() - CARET);
+    let left = Pos2::new(x - CARET, rect.top() + HAIRLINE);
+    let right = Pos2::new(x + CARET, rect.top() + HAIRLINE);
+    painter.add(egui::Shape::convex_polygon(
+        vec![left, tip, right],
+        Token::Surface.color(),
+        egui::Stroke::NONE,
+    ));
+    painter.line_segment([left - Vec2::Y * HAIRLINE, tip], Token::Hairline.hairline());
+    painter.line_segment(
+        [tip, right - Vec2::Y * HAIRLINE],
+        Token::Hairline.hairline(),
+    );
+    let inner = rect.shrink2(Vec2::new(space::S16, space::S12));
+    let mut body = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("popout", strip))
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    egui::ScrollArea::vertical()
+        .id_salt(("popout-scroll", strip))
+        .auto_shrink(false)
+        .show(&mut body, |ui| {
+            let Ok(view) = show.strip(strip) else { return };
+            match cx.view.insert {
+                None => input_page(ui, cx, show, strip),
+                Some(index) => {
+                    let Some(position) = view.inserts().get(usize::from(index)) else {
+                        return;
+                    };
+                    let (state, instance) = SlotState::of(cx, show, strip, *position, index);
+                    match instance {
+                        Some(fx) => fx_page(ui, cx, show, strip, index, state, fx),
+                        None => empty_page(ui, cx, strip, index),
+                    }
+                }
+            }
         });
+}
+
+/// The popout's title row: `title` and a dim `detail` at the left, a state
+/// at the right.
+fn popout_title(ui: &mut Ui, title: &str, detail: &str, state: Option<(Token, &str)>) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE + space::S4), Sense::hover());
+    let mut right = rect.right();
+    if let Some((dot, word)) = state {
+        let word_width = galley(ui, word, Role::Body, Token::Text, f32::INFINITY)
+            .size()
+            .x;
+        right -= word_width + DOT + space::S6;
+        paint_state(
+            ui,
+            right,
+            rect.center().y,
+            dot,
+            word,
+            Token::Text,
+            f32::INFINITY,
+        );
+    }
+    let title = paint_text(
+        ui,
+        rect.left_center(),
+        Align2::LEFT_CENTER,
+        title,
+        Role::Title,
+        Token::Text,
+        right - rect.left(),
+    );
+    paint_text(
+        ui,
+        Pos2::new(title.right() + space::S8, rect.center().y),
+        Align2::LEFT_CENTER,
+        detail,
+        Role::Body,
+        Token::Dim,
+        (right - title.right() - space::S16).max(0.0),
+    );
+    ui.add_space(space::S8);
+    let (rule, _) = ui.allocate_exact_size(Vec2::new(width, HAIRLINE), Sense::hover());
+    ui.painter()
+        .hline(rule.x_range(), rule.center().y, Token::Hairline.hairline());
+    ui.add_space(space::S12);
+}
+
+/// The input settings of a channel; the sources of a bus.
+fn input_page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
+    let name = show
+        .strip(strip)
+        .map(|view| view.name().to_owned())
+        .unwrap_or_default();
+    popout_title(ui, "Input", &name, None);
+    let channel_id = match strip {
+        StripRef::Channel(id) => id,
+        StripRef::Bus(id) => {
+            bus_profile(ui, cx, show, id);
+            bus_input(ui, cx, show, id);
+            bus_sources(ui, cx, show, id);
+            return;
+        }
+    };
+    let Ok(channel) = show.channel(channel_id) else {
+        return;
+    };
+    let id = Id::new(("input", strip));
+    let param = |param| ParamRef::Channel(channel_id, param);
+    ui.set_max_width(ui.available_width().min(520.0));
+    row(ui, "Source", |ui| {
+        for side in [SourceSide::A, SourceSide::B] {
+            let input = show
+                .patch
+                .inputs
+                .iter()
+                .find(|input| input.channel == channel_id && input.side == side)
+                .map_or_else(
+                    || "none".to_owned(),
+                    |input| {
+                        crate::screens::patch::io_label(
+                            "In",
+                            input.input,
+                            lambda_model::channel_count(channel.width),
+                        )
+                    },
+                );
+            let label = match side {
+                SourceSide::A => format!("A · {input}"),
+                SourceSide::B => format!("B · {input}"),
+            };
+            let on = channel.source == side;
+            if toggle(ui, &label, cx.online, on, Token::Text, Some(120.0)).clicked() && !on {
+                cx.set(param(ChannelParam::Source), ParamValue::Source(side));
+            }
+        }
+    });
+    if let Some(value) = slider(
+        ui,
+        id.with("trim"),
+        "Trim",
+        channel.trim_db,
+        Scale::TRIM,
+        0.0,
+        cx.online,
+        None,
+    ) {
+        cx.set(param(ChannelParam::Trim), ParamValue::Number(value));
+    }
+    ui.add_space(space::S8);
+    row(ui, "Polarity", |ui| {
+        let sides: &[(&str, usize, ChannelParam)] = match channel.width {
+            Width::Mono => &[("Invert", 0, ChannelParam::InvertLeft)],
+            Width::Stereo => &[
+                ("Invert L", 0, ChannelParam::InvertLeft),
+                ("Invert R", 1, ChannelParam::InvertRight),
+            ],
+        };
+        for (label, index, target) in sides {
+            let on = channel.invert[*index];
+            if toggle(ui, label, cx.online, on, Token::Text, None).clicked() {
+                cx.set(param(*target), ParamValue::Switch(!on));
+            }
+        }
+    });
+    if channel.width == Width::Stereo {
+        stereo_image(ui, cx, channel, id);
+    }
+    if let Some(value) = slider(
+        ui,
+        id.with("align"),
+        "Alignment",
+        channel.align_ms,
+        Scale::ALIGN,
+        0.0,
+        cx.online,
+        None,
+    ) {
+        cx.set(param(ChannelParam::Align), ParamValue::Number(value));
+    }
+}
+
+/// The input profile of a bus: how many sends it can take. A pick sends
+/// `SetBusProfile`; the engine admits it or says why not.
+fn bus_profile(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
+    let Ok(current) = show.bus(bus).map(|bus| bus.profile) else {
+        return;
+    };
+    let profiles = cx.mirror.capabilities().map_or_else(
+        || BusProfile::ALL.to_vec(),
+        |caps| caps.bus_profiles.clone(),
+    );
+    row(ui, "Input connections", |ui| {
+        for profile in profiles {
+            let on = profile == current;
+            let label = profile.get().to_string();
+            if toggle(ui, &label, cx.online, on, Token::Text, Some(44.0))
+                .on_hover_text("The most sends that this bus can take")
+                .clicked()
+                && !on
+            {
+                cx.transact(vec![Edit::SetBusProfile { bus, profile }]);
+            }
+        }
+    });
+}
+
+/// The stereo mode and width of a stereo channel.
+fn stereo_image(ui: &mut Ui, cx: &mut Cx<'_>, channel: &lambda_model::Channel, id: Id) {
+    let param = |param| ParamRef::Channel(channel.id, param);
+    row(ui, "Stereo mode", |ui| {
+        for mode in StereoMode::ALL {
+            let on = channel.stereo_mode == mode;
+            if toggle(ui, mode_name(mode), cx.online, on, Token::Text, None).clicked() && !on {
+                let code = ParamValue::Number(f32::from(mode.code()));
+                cx.set(param(ChannelParam::StereoMode), code);
+            }
+        }
+    });
+    if let Some(value) = slider(
+        ui,
+        id.with("width"),
+        "Width",
+        channel.stereo_width,
+        STEREO_WIDTH,
+        100.0,
+        cx.online,
+        None,
+    ) {
+        cx.set(param(ChannelParam::StereoWidth), ParamValue::Number(value));
+    }
+    ui.add_space(space::S8);
+}
+
+/// The short name of a stereo mode.
+pub(crate) const fn mode_name(mode: StereoMode) -> &'static str {
+    match mode {
+        StereoMode::LeftRight => "L/R",
+        StereoMode::RightLeft => "R/L",
+        StereoMode::Mono => "Mono",
+        StereoMode::LeftLeft => "L/L",
+        StereoMode::RightRight => "R/R",
+        StereoMode::MidSide => "M/S",
+    }
+}
+
+/// The input of a bus: trim and polarity of its sum, its delay (in ms, and
+/// the distance at the speed of sound), where its pre-fader sends are taken
+/// (a pick sends `SetPreFaderPoint`), and follow pan for a stereo bus.
+fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
+    let Ok(bus) = show.bus(bus_id) else {
+        return;
+    };
+    let id = Id::new(("bus-input", bus_id));
+    let param = |param| ParamRef::Bus(bus_id, param);
+    ui.set_max_width(ui.available_width().min(520.0));
+    if let Some(value) = slider(
+        ui,
+        id.with("trim"),
+        "Trim",
+        bus.trim_db,
+        Scale::TRIM,
+        0.0,
+        cx.online,
+        None,
+    ) {
+        cx.set(param(BusParam::Trim), ParamValue::Number(value));
+    }
+    ui.add_space(space::S8);
+    row(ui, "Polarity", |ui| {
+        let sides: &[(&str, usize, BusParam)] = match bus.width {
+            Width::Mono => &[("Invert", 0, BusParam::InvertLeft)],
+            Width::Stereo => &[
+                ("Invert L", 0, BusParam::InvertLeft),
+                ("Invert R", 1, BusParam::InvertRight),
+            ],
+        };
+        for (label, index, target) in sides {
+            let on = bus.invert[*index];
+            if toggle(ui, label, cx.online, on, Token::Text, None).clicked() {
+                cx.set(param(*target), ParamValue::Switch(!on));
+            }
+        }
+    });
+    let metres = bus.delay_ms * METRES_PER_MS;
+    if let Some(value) = slider(
+        ui,
+        id.with("delay"),
+        &format!("Delay · {metres:.1} m"),
+        bus.delay_ms,
+        BUS_DELAY,
+        0.0,
+        cx.online,
+        None,
+    ) {
+        cx.set(param(BusParam::Delay), ParamValue::Number(value));
+    }
+    ui.add_space(space::S8);
+    row(ui, "Pre-fader sends", |ui| {
+        for (label, point) in [
+            ("After inserts", PreFaderPoint::AfterInserts),
+            ("Before inserts", PreFaderPoint::BeforeInserts),
+        ] {
+            let on = bus.pre_point == point;
+            if toggle(ui, label, cx.online, on, Token::Text, None)
+                .on_hover_text("Where this bus takes its pre-fader sends on each strip")
+                .clicked()
+                && !on
+            {
+                cx.transact(vec![Edit::SetPreFaderPoint { bus: bus_id, point }]);
+            }
+        }
+    });
+    if bus.width == Width::Stereo {
+        row(ui, "Post-fader sends", |ui| {
+            let on = bus.follow_pan;
+            if toggle(ui, "Follow pan", cx.online, on, Token::Text, None)
+                .on_hover_text("Post-fader sends arrive through each strip's own pan")
+                .clicked()
+            {
+                cx.set(param(BusParam::FollowPan), ParamValue::Switch(!on));
+            }
+        });
+    }
+}
+
+/// The sources of a bus: Mix, which puts the sends to the bus on the
+/// mixer's faders, and Add source; then each strip that sends to the bus,
+/// with its send. A click on a source's name selects that strip.
+fn bus_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
+    let Ok(stereo) = show.bus(bus).map(|bus| bus.width == Width::Stereo) else {
+        return;
+    };
+    let fed = sources(show, bus);
+    let more = show.strips().any(|strip| {
+        let from = strip.strip_ref();
+        can_send(show, from, bus) && find_send(show, from, bus).is_none()
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S6;
+        let mix = StripRef::Bus(bus);
+        let on = cx.view.mix == Some(mix);
+        let response = toggle(ui, "Mix", true, on, Token::Accent, None);
+        if !verb_target(ui, cx, show, Target::Sends(mix), &response, radius::CONTROL)
+            && response
+                .on_hover_text("Put the sends to this bus on the mixer's faders")
+                .clicked()
+        {
+            cx.view.toggle_mix(mix);
+        }
+        let add = button(ui, "+ Add source", ButtonKind::Ghost, cx.online && more);
+        if add.clicked() {
+            cx.view.overlay = Some((Overlay::AddSource(bus), add.rect.left_bottom()));
+        }
+    });
+    ui.add_space(space::S8);
+    if fed.is_empty() {
+        note(ui, "No strip sends to this bus.", Token::Dim);
+        return;
+    }
+    ui.set_max_width(ui.available_width().min(520.0));
+    for (from, send) in fed {
+        let name = show
+            .strip(from)
+            .map(|strip| strip.name().to_owned())
+            .unwrap_or_default();
+        send_controls(ui, cx, from, &send, &name, Some(from), stereo);
+    }
+}
+
+/// The FX of an insert: its state, then the FX panel.
+#[allow(clippy::too_many_arguments, reason = "one insert's facts")]
+fn fx_page(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    strip: StripRef,
+    index: u8,
+    state: SlotState,
+    instance: &FxInstance,
+) {
+    let name = show
+        .strip(strip)
+        .map(|view| view.name().to_owned())
+        .unwrap_or_default();
+    popout_title(
+        ui,
+        instance.name(),
+        &format!("Insert {} · {name}", index + 1),
+        Some(state.look()),
+    );
+    if instance.disabled && instance.kind != FxKind::Plugin {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S12;
+            text(
+                ui,
+                "Disabled: it uses no DSP and adds no latency.",
+                Role::Body,
+                Token::Text,
+            );
+            if button(ui, "Enable", ButtonKind::Primary, cx.online)
+                .on_hover_text("The engine admits it again, or says why not")
+                .clicked()
+            {
+                cx.transact(vec![Edit::SetFxDisabled {
+                    fx: instance.id,
+                    disabled: false,
+                }]);
+            }
+        });
+        ui.add_space(space::S12);
+    }
+    let running = cx.mirror.runs_fx(instance.kind);
+    if !running {
+        note(
+            ui,
+            &format!("Not running. {}", placeholder_text(instance)),
+            Token::Warn,
+        );
+        ui.add_space(space::S8);
+    }
+    if cx
+        .mirror
+        .reasons_for(ObjectRef::Fx(instance.id))
+        .next()
+        .is_some()
+    {
+        text(
+            ui,
+            "The latest change to this FX was not admitted.",
+            Role::Body,
+            Token::Fault,
+        );
+        ui.add_space(space::S8);
+    }
+    if fx::panel(ui, cx, instance, running) {
+        cx.transact(vec![Edit::RemoveFx(instance.id)]);
+        cx.view.insert = None;
+    }
+}
+
+/// An empty insert: what it is, and Add FX.
+fn empty_page(ui: &mut Ui, cx: &mut Cx<'_>, strip: StripRef, index: u8) {
+    popout_title(ui, &format!("Insert {}", index + 1), "Empty", None);
+    note(ui, "No FX in this position.", Token::Dim);
+    ui.add_space(space::S12);
+    let add = button(ui, "Add FX…", ButtonKind::Primary, cx.online);
+    if add.clicked() {
+        let slot = InsertSlot { strip, index };
+        cx.view.overlay = Some((Overlay::FxPicker(slot), add.rect.left_bottom()));
     }
 }
 
@@ -306,7 +1293,7 @@ fn reasons(ui: &mut Ui, cx: &Cx<'_>, show: &Show, strip: StripRef) {
 fn row(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S4;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(96.0, LINE), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(96.0, ROW), Sense::hover());
         paint_text(
             ui,
             rect.left_center(),
@@ -318,160 +1305,146 @@ fn row(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut Ui)) {
         );
         add_contents(ui);
     });
-    ui.add_space(space::S8);
+    ui.add_space(space::S10);
 }
 
-/// Input (channels only) and output parameters.
-fn base(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
-    let id = Id::new(("editor", strip));
-    if let StripRef::Channel(channel_id) = strip
-        && let Ok(channel) = show.channel(channel_id)
-    {
-        let param = |param| ParamRef::Channel(channel_id, param);
-        section(ui, "Input");
-        row(ui, "Source", |ui| {
-            for (label, side) in [("A", SourceSide::A), ("B", SourceSide::B)] {
-                let on = channel.source == side;
-                if toggle(ui, label, cx.online, on, Token::Text, Some(32.0)).clicked() && !on {
-                    cx.set(param(ChannelParam::Source), ParamValue::Source(side));
-                }
-            }
-        });
-        if let Some(value) = slider(
-            ui,
-            id.with("trim"),
-            "Trim",
-            channel.trim_db,
-            Scale::TRIM,
-            0.0,
-            cx.online,
-        ) {
-            cx.set(param(ChannelParam::Trim), ParamValue::Number(value));
-        }
-        ui.add_space(space::S4);
-        row(ui, "Polarity", |ui| {
-            let sides: &[(&str, usize, ChannelParam)] = match channel.width {
-                Width::Mono => &[("Invert", 0, ChannelParam::InvertLeft)],
-                Width::Stereo => &[
-                    ("Invert L", 0, ChannelParam::InvertLeft),
-                    ("Invert R", 1, ChannelParam::InvertRight),
-                ],
-            };
-            for (label, index, target) in sides {
-                let on = channel.invert[*index];
-                if toggle(ui, label, cx.online, on, Token::Text, None).clicked() {
-                    cx.set(param(*target), ParamValue::Switch(!on));
-                }
-            }
-        });
-        if let Some(value) = slider(
-            ui,
-            id.with("align"),
-            "Alignment",
-            channel.align_ms,
-            Scale::ALIGN,
-            0.0,
-            cx.online,
-        ) {
-            cx.set(param(ChannelParam::Align), ParamValue::Number(value));
-        }
-    }
-    let (mute, fader_db, pan, solo) = match strip {
-        StripRef::Channel(id) => show
-            .channel(id)
-            .map(|ch| (ch.mute, ch.fader_db, ch.pan, ch.solo)),
-        StripRef::Bus(id) => show
-            .bus(id)
-            .map(|bus| (bus.mute, bus.fader_db, bus.pan, bus.solo)),
-    }
-    .unwrap_or((false, 0.0, 0.0, Solo::Off));
-    section(ui, "Output");
-    if let Some(value) = slider(
+/// A card with a title row in `rect`. Returns the rectangle under the
+/// title.
+fn titled_card(ui: &Ui, rect: Rect, title: &str, detail: &str) -> Rect {
+    card(ui, rect, false);
+    let row = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 44.0));
+    let title = paint_text(
         ui,
-        id.with("fader"),
-        "Fader",
-        fader_db,
-        Scale::FADER,
-        0.0,
-        cx.online,
-    ) {
-        cx.set(base_param(strip, Base::Fader), ParamValue::Number(value));
-    }
-    ui.add_space(space::S4);
-    if let Some(value) = slider(ui, id.with("pan"), "Pan", pan, Scale::PAN, 0.0, cx.online) {
-        cx.set(base_param(strip, Base::Pan), ParamValue::Number(value));
-    }
-    ui.add_space(space::S4);
-    row(ui, "Switches", |ui| {
-        if toggle(ui, "Mute", cx.online, mute, Token::Warn, None).clicked() {
-            cx.set(base_param(strip, Base::Mute), ParamValue::Switch(!mute));
-        }
-        for (label, kind) in [("PFL", Solo::Pfl), ("AFL", Solo::Afl)] {
-            let on = solo == kind;
-            if toggle(ui, label, cx.online, on, Token::Info, None).clicked() {
-                let next = if on { Solo::Off } else { kind };
-                cx.set(ParamRef::Solo(strip), ParamValue::Solo(next));
-            }
-        }
-    });
+        Pos2::new(row.left() + space::S12, row.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        Role::Title,
+        Token::Text,
+        row.width(),
+    );
+    paint_text(
+        ui,
+        Pos2::new(title.right() + space::S6, row.center().y),
+        Align2::LEFT_CENTER,
+        detail,
+        Role::Mono,
+        Token::Dim,
+        row.width(),
+    );
+    ui.painter().hline(
+        rect.x_range(),
+        row.bottom() - HAIRLINE / 2.0,
+        Token::Hairline.hairline(),
+    );
+    Rect::from_min_max(Pos2::new(rect.left(), row.bottom()), rect.max)
 }
 
-/// The sends of the strip: on, tap, level and pan; Add send.
-fn sends(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
+/// The sends card: each send's on, tap, removal, level and pan, and Add
+/// send.
+fn sends(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect) {
     let Ok(view) = show.strip(strip) else { return };
-    section(ui, "Sends");
-    for send in view.sends() {
-        send_controls(ui, cx, show, strip, send);
-    }
-    let add = action(ui, "Add send", cx.online, false);
+    let body = titled_card(ui, rect, "Sends", &view.sends().len().to_string());
+    let mut head = ui.new_child(
+        UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                rect.min,
+                Pos2::new(rect.right() - space::S8, body.top()),
+            ))
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    let add = button(&mut head, "+ Add send", ButtonKind::Ghost, cx.online);
     if add.clicked() {
         cx.view.overlay = Some((Overlay::AddSend(strip), add.rect.left_bottom()));
     }
+    let mut list = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("sends", strip))
+            .max_rect(body.shrink2(Vec2::new(space::S12, space::S8)))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    egui::ScrollArea::vertical()
+        .id_salt(("sends-scroll", strip))
+        .auto_shrink(false)
+        .show(&mut list, |ui| {
+            if view.sends().is_empty() {
+                text(ui, "No sends.", Role::Body, Token::Dim);
+            }
+            for send in view.sends() {
+                let name = show
+                    .bus(send.bus)
+                    .map_or_else(|_| "Missing bus".to_owned(), |bus| bus.name.clone());
+                send_controls(ui, cx, strip, send, &name, None, true);
+            }
+        });
 }
 
-fn send_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, send: &BusSend) {
+/// One send from `strip`, under `name`: On, Pre fader, Remove, the level,
+/// and the pan when `pan`. With `select`, a click on the name selects that
+/// strip.
+fn send_controls(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    strip: StripRef,
+    send: &BusSend,
+    name: &str,
+    select: Option<StripRef>,
+    pan: bool,
+) {
     let target = |param| ParamRef::Send {
         from: strip,
         to: send.bus,
         param,
     };
-    let bus_name = show
-        .bus(send.bus)
-        .map_or_else(|_| "Missing bus".to_owned(), |bus| bus.name.clone());
+    ui.add_space(space::S4);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S4;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(96.0, LINE), Sense::hover());
+        let sense = if select.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(120.0, ROW), sense);
+        let token = match (send.on, select.is_some() && response.hovered()) {
+            (_, true) | (true, false) => Token::Text,
+            (false, false) => Token::Dim,
+        };
         paint_text(
             ui,
             rect.left_center(),
             Align2::LEFT_CENTER,
-            bus_name,
-            Role::Title,
-            Token::Text,
+            name,
+            Role::Strong,
+            token,
             rect.width(),
         );
+        if let Some(select) = select
+            && response.on_hover_text("Select this strip").clicked()
+        {
+            cx.view.select(select);
+        }
         if toggle(ui, "On", cx.online, send.on, Token::Text, None).clicked() {
             cx.set(target(SendParam::On), ParamValue::Switch(!send.on));
         }
         let pre = send.tap == Tap::PreFader;
-        if toggle(ui, "Pre fader", cx.online, pre, Token::Text, None).clicked() {
+        if toggle(ui, "Pre fader", cx.online, pre, Token::Info, None).clicked() {
             let tap = if pre { Tap::PostFader } else { Tap::PreFader };
             cx.set(target(SendParam::Tap), ParamValue::Tap(tap));
         }
-        ui.add_space(space::S12);
-        if two_step(
-            ui,
-            &mut cx.view.armed,
-            Armed::RemoveSend(strip, send.bus),
-            "Remove",
-            "Confirm",
-            cx.online,
-        ) {
-            cx.transact(vec![Edit::RemoveSend {
-                from: strip,
-                to: send.bus,
-            }]);
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                Armed::RemoveSend(strip, send.bus),
+                "Remove",
+                "Confirm",
+                cx.online,
+            ) {
+                cx.transact(vec![Edit::RemoveSend {
+                    from: strip,
+                    to: send.bus,
+                }]);
+            }
+        });
     });
     ui.add_space(space::S4);
     let id = Id::new(("send", strip, send.bus));
@@ -483,132 +1456,129 @@ fn send_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, sen
         Scale::FADER,
         0.0,
         cx.online,
+        None,
     ) {
         cx.set(target(SendParam::Level), ParamValue::Number(value));
     }
-    ui.add_space(space::S4);
-    if let Some(value) = slider(
-        ui,
+    if pan {
+        ui.add_space(space::S4);
+        if let Some(value) = slider(
+            ui,
+            id.with("pan"),
+            "Pan",
+            send.pan,
+            Scale::PAN,
+            0.0,
+            cx.online,
+            None,
+        ) {
+            cx.set(target(SendParam::Pan), ParamValue::Number(value));
+        }
+    }
+    ui.add_space(space::S8);
+    let (rule, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), HAIRLINE), Sense::hover());
+    ui.painter()
+        .hline(rule.x_range(), rule.center().y, Token::Hairline.hairline());
+}
+
+/// The output card: pan, the fader with its meter, Mute, PFL and AFL.
+fn output(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect) {
+    let Ok(view) = show.strip(strip) else { return };
+    let (mute, fader_db, pan, solo, colour) = match strip {
+        StripRef::Channel(id) => show
+            .channel(id)
+            .map(|ch| (ch.mute, ch.fader_db, ch.pan, ch.solo, ch.colour)),
+        StripRef::Bus(id) => show
+            .bus(id)
+            .map(|bus| (bus.mute, bus.fader_db, bus.pan, bus.solo, bus.colour)),
+    }
+    .unwrap_or((false, 0.0, 0.0, Solo::Off, Colour::default()));
+    let body = titled_card(ui, rect, "Out", "");
+    paint_rail(ui, rect, colour);
+    let inner = body.shrink2(Vec2::new(space::S8, space::S10));
+    let id = Id::new(("output", strip));
+    let mut column = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id)
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    column.spacing_mut().item_spacing.y = space::S6;
+    if let Some(value) = inline_slider(
+        &mut column,
         id.with("pan"),
         "Pan",
-        send.pan,
+        pan,
         Scale::PAN,
         0.0,
         cx.online,
     ) {
-        cx.set(target(SendParam::Pan), ParamValue::Number(value));
+        cx.set(base_param(strip, Base::Pan), ParamValue::Number(value));
     }
-    ui.add_space(space::S12);
-}
-
-/// The insert positions: kind, BYP, gain reduction, REJ, Not running for
-/// a placeholder, and the runtime badge of a plug-in that does not run on
-/// Linux, with the reason on hover. Click a filled one to edit it; click an
-/// empty one to pick an FX.
-fn inserts(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
-    let Ok(view) = show.strip(strip) else { return };
-    section(ui, "Inserts");
-    let rejected = cx
-        .mirror
-        .rejection()
-        .map(|rejection| rejection.slots(show))
-        .unwrap_or_default();
-    ui.spacing_mut().item_spacing.y = 0.0;
-    for (index, position) in (0u8..).zip(view.inserts()) {
-        let instance = position.and_then(|fx| show.fx(fx).ok());
-        let runtime = position
-            .and_then(|fx| cx.mirror.rack(fx))
-            .map(|rack| rack.runtime);
-        let label = format!(
-            "{}  {}",
-            index + 1,
-            instance.map_or("Empty", |fx| fx.kind.name())
-        );
-        let detail = if rejected.contains(&(strip, index)) {
-            "REJ".to_owned()
-        } else if instance.is_some_and(|fx| !cx.mirror.runs_fx(fx.kind)) {
-            "Not running".to_owned()
-        } else if let Some(fx) = instance {
-            let reduction = cx
-                .mirror
-                .reduction(fx.id)
-                .map_or(0.0, |peak| peak.level(cx.now).max(0.0));
-            if fx.bypass {
-                "BYP".to_owned()
-            } else if fx::reduces_gain(fx.kind) && reduction >= 0.5 {
-                format!("GR {reduction:.0} dB")
-            } else if let Some((badge, _)) = runtime.and_then(plugin::runtime_badge) {
-                badge.to_owned()
-            } else {
-                String::new()
-            }
-        } else {
-            "Add".to_owned()
-        };
-        let current = instance.is_some() && cx.view.insert == Some(index);
-        let response = list_row(
-            ui,
-            &label,
-            &detail,
-            current,
-            instance.is_some() || cx.online,
-        );
-        let response = match runtime {
-            Some(runtime) => response.on_hover_text(plugin::runtime_text(runtime)),
-            None => response,
-        };
-        if response.clicked() {
-            if instance.is_some() {
-                cx.view.insert = Some(index);
-            } else {
-                let slot = InsertSlot { strip, index };
-                cx.view.overlay = Some((Overlay::FxPicker(slot), response.rect.left_bottom()));
-            }
-        }
-    }
-}
-
-/// The FX panel of the selected insert.
-fn fx_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
-    let Ok(view) = show.strip(strip) else { return };
-    let selected = cx
-        .view
-        .insert
-        .and_then(|index| Some((index, view.inserts().get(usize::from(index)).copied()??)));
-    let Some((index, fx_id)) = selected else {
-        section(ui, "FX");
-        text(
-            ui,
-            "Select an insert to edit its FX.",
-            Role::Body,
-            Token::Dim,
-        );
-        return;
-    };
-    let Ok(instance) = show.fx(fx_id) else { return };
-    section(
-        ui,
-        &format!("{}, insert {}", instance.kind.name(), index + 1),
+    let controls = ROW * 2.0 + space::S6 * 2.0 + LINE + space::S8;
+    let area = Rect::from_min_max(
+        Pos2::new(inner.left(), column.cursor().top() + space::S8),
+        Pos2::new(inner.right(), inner.bottom() - controls),
     );
-    let running = cx.mirror.runs_fx(instance.kind);
-    if !running {
-        note(
-            ui,
-            &format!("Not running. {}", placeholder_text(instance.kind)),
-            Token::Warn,
-        );
-        ui.add_space(space::S8);
+    let [_, _, post] = peaks(cx, strip, view.width());
+    let (shown, moved) = fader(
+        &column,
+        cx,
+        id.with("fader"),
+        area,
+        fader_db,
+        FaderLook::Plain,
+        &post,
+    );
+    if let Some(db) = moved {
+        cx.set(base_param(strip, Base::Fader), ParamValue::Number(db));
     }
-    if cx.mirror.reasons_for(ObjectRef::Fx(fx_id)).next().is_some() {
-        text(
-            ui,
-            "The latest change to this FX was not admitted.",
-            Role::Body,
-            Token::Fault,
-        );
+    let mut y = area.bottom() + space::S8 + LINE / 2.0;
+    paint_text(
+        ui,
+        Pos2::new(inner.left(), y),
+        Align2::LEFT_CENTER,
+        "fader",
+        Role::Label,
+        Token::Dim,
+        inner.width(),
+    );
+    paint_text(
+        ui,
+        Pos2::new(inner.right(), y),
+        Align2::RIGHT_CENTER,
+        fader_label(shown),
+        Role::Mono,
+        Token::Text,
+        inner.width(),
+    );
+    y += LINE / 2.0 + space::S6;
+    let mute_rect = Rect::from_min_size(Pos2::new(inner.left(), y), Vec2::new(inner.width(), ROW));
+    if toggle_at(
+        ui,
+        mute_rect,
+        id.with("mute"),
+        "Mute",
+        cx.online,
+        mute,
+        Token::Warn,
+    )
+    .clicked()
+    {
+        cx.set(base_param(strip, Base::Mute), ParamValue::Switch(!mute));
     }
-    if fx::panel(ui, cx, instance, running) {
-        cx.transact(vec![Edit::RemoveFx(fx_id)]);
-        cx.view.insert = None;
+    y += ROW + space::S6;
+    let half = (inner.width() - space::S4) / 2.0;
+    for (offset, label, kind) in [
+        (0.0, "PFL", Solo::Pfl),
+        (half + space::S4, "AFL", Solo::Afl),
+    ] {
+        let rect = Rect::from_min_size(Pos2::new(inner.left() + offset, y), Vec2::new(half, ROW));
+        let on = solo == kind;
+        if toggle_at(ui, rect, id.with(label), label, cx.online, on, Token::Info).clicked() {
+            let next = if on { Solo::Off } else { kind };
+            cx.set(ParamRef::Solo(strip), ParamValue::Solo(next));
+        }
     }
 }

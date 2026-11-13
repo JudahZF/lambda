@@ -386,12 +386,12 @@ in
         # An appliance has no operator to restart it: never stop trying.
         StartLimitIntervalSec = 0;
       };
-      # Xvfb is the private display for plug-in scans (Superposition).
+      # Xvfb is the private display for plug-in windows and scans (Superposition).
       path = [ pkgs.xorg-server ];
       environment = {
         SUPERPOSITION_WINE = config.environment.sessionVariables.SUPERPOSITION_WINE;
         SUPERPOSITION_XVFB = "${pkgs.xorg-server}/bin/Xvfb";
-        # The worker, scanner and Wine bridge that the package ships.
+        # The worker, scanner, window streamer and Wine bridge that the package ships.
         LAMBDA_PLUGIN_HELPERS = "${cfg.package}/libexec/lambda";
         # Native plug-ins: the service user's ~/.vst3 (in the data directory) and the system profile.
         VST3_PATH = "${cfg.dataDir}/.vst3:/run/current-system/sw/lib/vst3";

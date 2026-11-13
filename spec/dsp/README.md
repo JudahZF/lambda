@@ -7,7 +7,7 @@ A DSP spec is the contract for one kernel. Two implementations follow it:
 - the PC kernels in `crates/lambda-dsp` (the first implementation and the reference), and
 - the Qubit RTL of the Lambda Mixer role (the second implementation).
 
-`tools/lambda-vectors` renders reference vectors from the PC kernels. Qubit tests run the same inputs and compare the outputs against the tolerances in each spec. Vectors are per kernel, not per engine, so engine latency does not change them. Reverb and delay have specs and vectors, but Qubit does not run them yet.
+`tools/lambda-vectors` renders reference vectors from the PC kernels. Qubit tests run the same inputs and compare the outputs against the tolerances in each spec. Vectors are per kernel, not per engine, so engine latency does not change them. Reverb, delay and the kinds from code 13 on have specs and vectors, but Qubit does not run them yet.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119 and RFC 8174.
 
@@ -19,23 +19,36 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 | [eq.md](eq.md) | EQ band, HP/LP section, 4-band and 8-band EQ | `EqBand` (1), `HpLp` (2), `Eq4` (3), `Eq8` (4) |
 | [dynamics.md](dynamics.md) | Compressor, gate, expander | `Compressor` (5), `Gate` (6), `Expander` (7) |
 | [deesser.md](deesser.md) | Wideband de-esser | `DeEsser` (8) |
-| [saturation.md](saturation.md) | Tone + 2× oversampled saturation | `ToneSaturation` (9) |
+| [saturation.md](saturation.md) | Tone + 2× oversampled saturation, with an optional second stage | `ToneSaturation` (9) |
 | [reverb.md](reverb.md) | Reverb (PC only) | `Reverb` (10) |
 | [delay.md](delay.md) | Delay (PC only) | `Delay` (11) |
 | none | A hosted VST3 plug-in (PC only); no kernel here | `Plugin` (12) |
+| [graphic_eq.md](graphic_eq.md) | 31-band graphic EQ (PC only) | `GraphicEq` (13) |
+| [console_eq.md](console_eq.md) | British console-style EQ with transformer drive (PC only) | `ConsoleEq` (14) |
+| [multiband.md](multiband.md) | Dynamic EQ and multiband compressor (PC only) | `DynamicEq` (15), `Multiband` (16) |
+| [character.md](character.md) | Character compressor with circuit models (PC only) | `CharacterCompressor` (17) |
+| [dynamics.md](dynamics.md) | Dual-threshold expander (PC only) | `DualExpander` (18) |
+| [enhancer.md](enhancer.md) | Transient shaper and bass enhancer (PC only) | `TransientShaper` (19), `BassEnhancer` (26) |
+| [gated_reverb.md](gated_reverb.md) | Gated reverb (PC only) | `GatedReverb` (20) |
+| [modulation.md](modulation.md) | Chorus, flanger, phaser (PC only) | `Chorus` (21), `Flanger` (22), `Phaser` (23) |
+| [pitch.md](pitch.md) | Pitch shifter and doubler (PC only) | `PitchShift` (24) |
+| [rotary.md](rotary.md) | Rotary speaker (PC only) | `Rotary` (25) |
+| [limiter.md](limiter.md) | Look-ahead peak limiter (PC only) | `Limiter` (27) |
+| [generator.md](generator.md) | Signal generator (sine, white and pink noise) and talkback, sources of buses | none |
 
 ## Document format
 
 Each document has these sections, in this order. A document that covers several kernels repeats the sections for each kernel, or states once what they share.
 
 1. **Purpose.** What the kernel does, in one paragraph.
-2. **Parameters.** One table with the columns: ID, key, name, unit, min, max, default, taper, kind (continuous, toggle, or choice with its labels), smoothing. It MUST match the `PARAMS` list of the kernel type in `lambda-dsp`. Say how each parameter is smoothed (ramp time and domain) or that it is not.
+2. **Parameters.** One table with the columns: ID, key, name, unit, min, max, default, taper, kind (continuous, toggle, or choice with its labels), smoothing. It MUST match the `PARAMS` list of the kernel type in `lambda-dsp`. Say how each parameter is smoothed (ramp time and domain) or that it is not. The units are dB, Hz, ms, ratio, %, semitones, cents, BPM, degrees and none. A kind with parts (bands, voices, stages, a key filter) names the group of each part below the table: a name and an index from 1, unique within the kind; band `n` is group `Band n`, index `n`. A parameter that moves in steps states its step; a parameter without a step takes any value in its range.
 3. **Signal flow.** The order of operations from input to output, as a list or a diagram. Name the detector path and the gain path of dynamics kernels.
 4. **Equations.** The filter designs, static curves, ballistics and gain laws, with enough detail to implement them again: coefficient formulas, the domain of each value (linear or dB), and where state is flushed.
-5. **Latency.** The latency in frames at 48 kHz and 96 kHz. It MUST be fixed for the kind and rate and MUST NOT depend on parameter values. `Plugin` has no kernel and no spec: an engine hosts it in a rack (`docs/architecture.md` section 5.1) and declares the rack's latency itself, one block plus the sum of the plug-ins' latency reserves. That latency is fixed while a show runs; a plug-in that reports more than its reserve falls back to dry audio.
-6. **Stereo behaviour.** For a stereo instance: independent channels or linked, and how they are linked (for example, the detector uses the larger of the two channel levels).
-7. **Reset and warm-up.** The state after `reset` and after creation, and how many frames the kernel needs before its output meets the tolerances.
-8. **Vector tolerances.** The checks that compare an implementation with the vectors: stimuli, parameter points, measured values (magnitude response at named frequencies, static curve points, time constants, residual error) and the tolerance of each.
+5. **Meters.** Only for a kind with meter values beyond the gain reduction. One table with the columns: ID, key, name, unit, read, group. It MUST match the `METERS` list of the kernel type in `lambda-dsp`. Then what each value measures, in the terms of the equations.
+6. **Latency.** The latency in frames at 48 kHz and 96 kHz. It MUST be fixed for the kind and rate and MUST NOT depend on parameter values. `Plugin` has no kernel and no spec: an engine hosts it in a rack (`docs/architecture.md` section 5.1) and declares the rack's latency itself, one block plus the sum of the plug-ins' latency reserves. That latency is fixed while a show runs; a plug-in that reports more than its reserve falls back to dry audio.
+7. **Stereo behaviour.** For a stereo instance: independent channels or linked, and how they are linked (for example, the detector uses the larger of the two channel levels).
+8. **Reset and warm-up.** The state after `reset` and after creation, and how many frames the kernel needs before its output meets the tolerances.
+9. **Vector tolerances.** The checks that compare an implementation with the vectors: stimuli, parameter points, measured values (magnitude response at named frequencies, static curve points, time constants, residual error) and the tolerance of each.
 
 ## Conventions
 
@@ -49,7 +62,19 @@ These follow `docs/architecture.md` section 3.
 - Kernels keep their state free of subnormal numbers. `flush_subnormal` sets values below 1e-20 in magnitude to zero.
 - Parameter IDs and keys are stable. A new parameter gets a new ID; a removed ID is never reused. Keys are `snake_case` and end in the unit where there is one (`freq_hz`, `threshold_db`, `attack_ms`).
 - Gain reduction for meters is a positive number of dB: the largest reduction in the last block.
+- Meter values (`Kernel::METERS`, `FxKind::meters`) describe what a kernel does, for views. Each has an ID and a key, stable as parameter IDs and keys are, a unit from the parameter units, and a read mode. After each block the kernel gives one value per entry (`Kernel::meters`). The engine combines the blocks between two reads: `max` keeps the largest value, `last` keeps the value of the last block. A meter value MUST NOT change the audio: a kernel computes it from state that the audio path already has, at most one comparison or copy per frame. A kind has at most `MAX_METERS` (4) values. A kind with none has no Meters section.
 - Unless the spec says otherwise, a continuous parameter change ramps linearly over 20 ms (`PARAM_RAMP_MS`), per sample, and the ramp ends exactly on the target.
+
+## External key
+
+*Added 10 November 2026.* A dynamics kind may take an external key: its
+detector reads key channels that the engine gives (read only, 1 or 2
+channels) in place of its own input, and its gain acts on its own input.
+`FxKind::takes_key` names the kinds: Compressor, Gate, Expander, DualExpander
+and CharacterCompressor. The kernel spec of each says what its key filter
+does with the key; [dynamics.md](dynamics.md), "External key", has the common
+rules. A kernel that takes no key has no keyed call, and the keyed call
+without key channels is bit-identical to `process`.
 
 ## Real-time rules
 

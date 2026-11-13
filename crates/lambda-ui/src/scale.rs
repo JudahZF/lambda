@@ -32,6 +32,14 @@ pub enum Format {
     Ratio,
     /// Percent.
     Percent,
+    /// Semitones: +7 st.
+    Semitones,
+    /// Cents: +9 ct.
+    Cents,
+    /// Beats per minute.
+    Bpm,
+    /// Degrees of phase.
+    Degrees,
     /// Pan or balance: L50, C, R50.
     Pan,
     /// A plain number.
@@ -109,6 +117,10 @@ impl Scale {
             Unit::Ms => Format::Ms,
             Unit::Ratio => Format::Ratio,
             Unit::Percent => Format::Percent,
+            Unit::Semitones => Format::Semitones,
+            Unit::Cents => Format::Cents,
+            Unit::Bpm => Format::Bpm,
+            Unit::Degrees => Format::Degrees,
             Unit::None => Format::Plain,
         };
         Self {
@@ -160,6 +172,10 @@ impl Scale {
             Format::Ms => format!("{value:.2} ms"),
             Format::Ratio => format!("{value:.1}:1"),
             Format::Percent => format!("{value:.0}%"),
+            Format::Semitones => format!("{value:+.1} st"),
+            Format::Cents => format!("{value:+.0} ct"),
+            Format::Bpm => format!("{value:.1} BPM"),
+            Format::Degrees => format!("{value:.0}°"),
             Format::Pan => pan_label(value),
             Format::Plain => format!("{value:.2}"),
         }

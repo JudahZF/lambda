@@ -108,12 +108,18 @@ fn run(command: cli::Command) -> Result<()> {
             }
         }
         cli::Command::Midi => {
-            let ports = lambda_host::midi::input_ports()?;
-            if ports.is_empty() {
-                println!("No MIDI inputs found.");
-            }
-            for port in ports {
-                println!("{port}");
+            for (kind, ports) in [
+                ("inputs", lambda_host::midi::input_ports()?),
+                ("outputs", lambda_host::midi::output_ports()?),
+            ] {
+                if ports.is_empty() {
+                    println!("No MIDI {kind} found.");
+                } else {
+                    println!("MIDI {kind}:");
+                }
+                for port in ports {
+                    println!("  {port}");
+                }
             }
         }
         cli::Command::Render(options) => {
@@ -130,6 +136,9 @@ fn run(command: cli::Command) -> Result<()> {
 /// Saves the explicit plug-in options in the plug-in settings, and returns
 /// the settings in use.
 fn save_plugin_settings(options: &cli::Serve) -> Result<PluginSettings> {
+    if options.plugin_cores.is_some() && !cfg!(target_os = "linux") {
+        return Err("--plugin-cores is for Linux: this system has no core pinning".into());
+    }
     let paths = Paths::open(&options.data)?;
     let mut settings = PluginSettings::load(&paths)?;
     if options.plugin_cores.is_some()
@@ -150,28 +159,23 @@ fn save_plugin_settings(options: &cli::Serve) -> Result<PluginSettings> {
     Ok(settings)
 }
 
-/// The plug-in helper directory: the plug-in side runs on Linux only.
-#[cfg(target_os = "linux")]
-const PLUGINS: bool = true;
-#[cfg(not(target_os = "linux"))]
-const PLUGINS: bool = false;
-
 /// Prints the plug-in supervisor's messages after the first `shown`.
 fn print_notes(host: &Host, shown: &mut usize) {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Some(plugins) = host.plugins() {
         for note in plugins.notes(*shown) {
             println!("Plug-ins: {note}.");
             *shown += 1;
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let _ = (host, shown);
 }
 
-/// Prints the qualification table and the plug-in cores (Linux).
+/// Prints the qualification table, and the plug-in cores (Linux) or the
+/// worker cap (macOS). Other systems run no plug-ins.
 fn print_plugins(plugins: &PluginSettings) {
-    if !PLUGINS {
+    if !cfg!(unix) {
         return;
     }
     print!(
@@ -181,7 +185,12 @@ fn print_plugins(plugins: &PluginSettings) {
             default: plugins.table.is_none(),
         }
     );
-    if plugins.cores.is_empty() {
+    if !cfg!(target_os = "linux") {
+        println!(
+            "The system places the plug-in workers (no plug-in cores), at most {} worker processes.",
+            plugins.max_workers
+        );
+    } else if plugins.cores.is_empty() {
         println!("No plug-in cores: racks are refused. Set them with --plugin-cores.");
     } else {
         println!(
@@ -199,6 +208,7 @@ fn save_settings(options: &cli::Serve) -> Result<PluginSettings> {
         || options.port.is_some()
         || options.name.is_some()
         || !options.midi_inputs.is_empty()
+        || !options.midi_outputs.is_empty()
         || !options.tunnel_interfaces.is_empty()
         || !options.aes67.is_empty()
         || options.role != lambda_host::options::RoleOptions::default()
@@ -213,6 +223,9 @@ fn save_settings(options: &cli::Serve) -> Result<PluginSettings> {
         }
         if !options.midi_inputs.is_empty() {
             settings.midi_inputs.clone_from(&options.midi_inputs);
+        }
+        if !options.midi_outputs.is_empty() {
+            settings.midi_outputs.clone_from(&options.midi_outputs);
         }
         if let Some(a) = options.tunnel_interfaces.first() {
             settings.tunnel_interfaces = Some(lambda_host::tunnel::Interfaces {
@@ -245,7 +258,7 @@ fn print_start(host: &Host, plugins: &PluginSettings) {
         eprintln!("Audio is waiting: {error}. Control remains available.");
     }
     if let InputStatus::Failed(error) = status.midi {
-        eprintln!("MIDI input: {error}. Missing inputs are tried again every 2 s.");
+        eprintln!("MIDI: {error}. Missing ports are tried again every 2 s.");
     }
     if let InputStatus::Failed(error) = status.osc {
         eprintln!("OSC input did not start: {error}.");
@@ -260,10 +273,9 @@ fn serve(options: cli::Serve) -> Result<()> {
     let host = Host::start(HostConfig {
         data: options.data,
         calibration: Calibration::IfMissing,
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         plugins: Some(lambda_host::plugins::helper_dir()),
-        #[cfg(not(target_os = "linux"))]
-        plugins: None,
+        ..HostConfig::default()
     })?;
     let web = options.web.is_some();
     let mut server = Server::start(
@@ -418,7 +430,7 @@ fn calibrate(data: DataDir) -> Result<()> {
     let host = Host::start(HostConfig {
         data,
         calibration: Calibration::Always,
-        plugins: None,
+        ..HostConfig::default()
     })?;
     let status = host.status();
     let clock = match status.clock {

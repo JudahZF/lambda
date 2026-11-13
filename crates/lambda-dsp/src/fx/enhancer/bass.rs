@@ -1,0 +1,405 @@
+//! The bass enhancer: a sub-octave and upper harmonics from the bass band.
+
+use std::f64::consts::{PI, SQRT_2};
+
+use crate::fx::eq::{Coefficients, Design, FilterState, tangent};
+use crate::{
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
+    db_to_gain, flush_subnormal,
+};
+
+/// The corner of the rumble high-passes on the band and the sub, in Hz.
+const RUMBLE_HZ: f32 = 20.0;
+/// The release time of the harmonics envelope, in ms.
+const ENVELOPE_RELEASE_MS: f64 = 50.0;
+/// The weights of the 2nd, 3rd and 4th Chebyshev harmonics.
+const HARMONIC_WEIGHTS: [f64; 3] = [0.5, 0.35, 0.15];
+
+/// The filter coefficients that follow `freq_hz`.
+#[derive(Clone, Copy, Debug)]
+struct Filters {
+    band: [Coefficients; 2],
+    sub: [Coefficients; 2],
+    harmonics: Coefficients,
+}
+
+impl Filters {
+    fn new(freq_hz: f32, rate_hz: f64) -> Self {
+        let low_pass = |freq_hz: f32| {
+            let g = tangent(freq_hz, rate_hz);
+            [
+                Design::hp_lp(g, 2.0 * (PI / 8.0).cos(), 1.0).into(),
+                Design::hp_lp(g, 2.0 * (3.0 * PI / 8.0).cos(), 1.0).into(),
+            ]
+        };
+        Self {
+            band: low_pass(freq_hz),
+            sub: low_pass(freq_hz / 2.0),
+            harmonics: Design::hp_lp(tangent(freq_hz, rate_hz), SQRT_2, 0.0).into(),
+        }
+    }
+}
+
+/// The generator state. It runs once per frame on the mid signal.
+#[derive(Clone, Copy, Debug)]
+struct Generator {
+    band: [FilterState; 2],
+    band_rumble: FilterState,
+    sub: [FilterState; 2],
+    sub_rumble: FilterState,
+    harmonics: FilterState,
+    previous: f64,
+    sign: f64,
+    envelope: f64,
+}
+
+impl Default for Generator {
+    fn default() -> Self {
+        Self {
+            band: [FilterState::default(); 2],
+            band_rumble: FilterState::default(),
+            sub: [FilterState::default(); 2],
+            sub_rumble: FilterState::default(),
+            harmonics: FilterState::default(),
+            previous: 0.0,
+            sign: 1.0,
+            envelope: 0.0,
+        }
+    }
+}
+
+impl Generator {
+    /// Returns the sub-octave and the harmonics for one mid sample.
+    fn tick(
+        &mut self,
+        mid: f64,
+        filters: &Filters,
+        rumble: Coefficients,
+        release: f64,
+    ) -> (f64, f64) {
+        let low = self.band[0].tick(mid, filters.band[0]);
+        let low = self.band[1].tick(low, filters.band[1]);
+        let band = self.band_rumble.tick(low, rumble);
+
+        // Octave divider: the sign flips on each upward zero crossing.
+        if self.previous <= 0.0 && band > 0.0 {
+            self.sign = -self.sign;
+        }
+        self.previous = band;
+        let sub = self.sub[0].tick(self.sign * band, filters.sub[0]);
+        let sub = self.sub[1].tick(sub, filters.sub[1]);
+        let sub = self.sub_rumble.tick(sub, rumble);
+
+        // The envelope is never below |band|, so |u| <= 1.
+        self.envelope = flush_envelope(band.abs().max(self.envelope * release));
+        let u = if self.envelope > 0.0 {
+            band / self.envelope
+        } else {
+            0.0
+        };
+        let u2 = u * u;
+        let [w2, w3, w4] = HARMONIC_WEIGHTS;
+        let shaped = w2 * (2.0 * u2 - 1.0)
+            + w3 * (4.0 * u2 - 3.0) * u
+            + w4 * (8.0 * u2 * u2 - 8.0 * u2 + 1.0);
+        let harmonics = self
+            .harmonics
+            .tick(self.envelope * shaped, filters.harmonics);
+        (sub, harmonics)
+    }
+}
+
+fn flush_envelope(value: f64) -> f64 {
+    if value < f64::from(crate::SUBNORMAL_FLOOR) {
+        0.0
+    } else {
+        value
+    }
+}
+
+/// A bass enhancer. It adds a sub-octave (an octave divider on the bass
+/// band) and upper harmonics of the bass band (for small speakers) to the
+/// dry signal. Both come from the mid signal and go to every channel.
+#[derive(Debug)]
+pub struct BassEnhancer {
+    channel_count: usize,
+    rate_hz: f64,
+    frequency: Smoother,
+    sub: Smoother,
+    harmonics: Smoother,
+    dry: Smoother,
+    output: Smoother,
+    filters: Filters,
+    rumble: Coefficients,
+    release: f64,
+    generator: Generator,
+}
+
+impl Kernel for BassEnhancer {
+    const PARAMS: &'static [ParamDesc] = &[
+        ParamDesc::log(1, "freq_hz", "Frequency", Unit::Hz, 30.0, 250.0, 100.0),
+        ParamDesc::linear(
+            2,
+            "sub_db",
+            "Sub",
+            Unit::Db,
+            f32::NEG_INFINITY,
+            12.0,
+            f32::NEG_INFINITY,
+        ),
+        ParamDesc::linear(
+            3,
+            "harmonics_db",
+            "Harmonics",
+            Unit::Db,
+            f32::NEG_INFINITY,
+            12.0,
+            f32::NEG_INFINITY,
+        ),
+        ParamDesc::linear(4, "dry_db", "Dry", Unit::Db, f32::NEG_INFINITY, 0.0, 0.0),
+        ParamDesc::linear(5, "output_db", "Output", Unit::Db, -24.0, 12.0, 0.0),
+    ];
+
+    fn latency(_rate: SampleRate) -> u32 {
+        0
+    }
+
+    fn new(config: &KernelConfig) -> Self {
+        let rate = config.rate();
+        let rate_hz = f64::from(rate.hz());
+        let params = Self::PARAMS;
+        let gain =
+            |index: usize| Smoother::new(db_to_gain(params[index].default), rate, PARAM_RAMP_MS);
+        Self {
+            channel_count: config.width().channels(),
+            rate_hz,
+            frequency: Smoother::new(params[0].default, rate, PARAM_RAMP_MS),
+            sub: gain(1),
+            harmonics: gain(2),
+            dry: gain(3),
+            output: gain(4),
+            filters: Filters::new(params[0].default, rate_hz),
+            rumble: Design::hp_lp(tangent(RUMBLE_HZ, rate_hz), SQRT_2, 0.0).into(),
+            release: (-1000.0 / (ENVELOPE_RELEASE_MS * rate_hz)).exp(),
+            generator: Generator::default(),
+        }
+    }
+
+    fn set_param(&mut self, id: ParamId, value: f32) {
+        match id.0 {
+            1 => self.frequency.set_target(value),
+            2 => self.sub.set_target(db_to_gain(value)),
+            3 => self.harmonics.set_target(db_to_gain(value)),
+            4 => self.dry.set_target(db_to_gain(value)),
+            5 => self.output.set_target(db_to_gain(value)),
+            _ => {}
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "audio is f32; the generator runs in f64"
+    )]
+    fn process(&mut self, channels: &mut [&mut [f32]]) {
+        let channels = &mut channels[..self.channel_count];
+        for frame in 0..channels[0].len() {
+            if !self.frequency.is_settled() {
+                self.filters = Filters::new(self.frequency.tick(), self.rate_hz);
+            }
+            let sub_gain = self.sub.tick();
+            let harmonics_gain = self.harmonics.tick();
+            let dry_gain = self.dry.tick();
+            let output_gain = self.output.tick();
+
+            let mid = match channels {
+                [mono] => f64::from(mono[frame]),
+                [left, right, ..] => 0.5 * (f64::from(left[frame]) + f64::from(right[frame])),
+                [] => 0.0,
+            };
+            let (sub, harmonics) =
+                self.generator
+                    .tick(mid, &self.filters, self.rumble, self.release);
+            let (sub, harmonics) = (sub as f32, harmonics as f32);
+            for channel in channels.iter_mut() {
+                // A term with zero gain is not added, so the defaults are exact.
+                let mut wet = dry_gain * channel[frame];
+                if sub_gain != 0.0 {
+                    wet += sub_gain * sub;
+                }
+                if harmonics_gain != 0.0 {
+                    wet += harmonics_gain * harmonics;
+                }
+                channel[frame] = flush_subnormal(output_gain * wet);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.generator = Generator::default();
+        for smoother in [
+            &mut self.frequency,
+            &mut self.sub,
+            &mut self.harmonics,
+            &mut self.dry,
+            &mut self.output,
+        ] {
+            smoother.jump(smoother.target());
+        }
+        self.filters = Filters::new(self.frequency.value(), self.rate_hz);
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::float_cmp,
+    reason = "bounded test indices and exact comparisons check the DSP contract"
+)]
+mod tests {
+    use super::super::testing::{amplitude, kernel, process_mono, sine, whole_and_split};
+    use super::*;
+    use crate::{Width, kernel::testing::assert_passes_through};
+
+    const SUB_ONLY: [(u16, f32); 3] = [(1, 150.0), (2, 0.0), (4, f32::NEG_INFINITY)];
+
+    /// Renders `seconds` of a sine and returns the last second.
+    fn settled(rate: SampleRate, params: &[(u16, f32)], hz: f64, level: f64) -> Vec<f32> {
+        let second = rate.hz() as usize;
+        let mut kernel: BassEnhancer = kernel(rate, Width::Mono, params);
+        let mut signal = sine(rate, hz, level, 2 * second);
+        process_mono(&mut kernel, &mut signal, 1024);
+        signal.split_off(second)
+    }
+
+    #[test]
+    fn defaults_pass_audio_through_bit_exactly() {
+        assert_passes_through::<BassEnhancer>();
+    }
+
+    /// The sub of a 100 Hz sine is at 50 Hz, with little 100 or 150 Hz.
+    #[test]
+    fn sub_octave_of_100_hz_is_50_hz() {
+        for rate in SampleRate::ALL {
+            let out = settled(rate, &SUB_ONLY, 100.0, 0.5);
+            let sub = amplitude(&out, rate, 50.0);
+            assert!(sub > 0.15, "{rate:?}: 50 Hz {sub}");
+            for hz in [100.0, 150.0, 200.0] {
+                let other = amplitude(&out, rate, hz);
+                assert!(other < 0.1 * sub, "{rate:?}: {hz} Hz {other} vs {sub}");
+            }
+        }
+    }
+
+    /// The sub and the harmonics follow the source level linearly.
+    #[test]
+    fn sub_and_harmonics_track_the_level() {
+        for rate in SampleRate::ALL {
+            let harmonics_only = [(1, 100.0), (3, 0.0), (4, f32::NEG_INFINITY)];
+            for (params, hz, measure) in [
+                (&SUB_ONLY[..], 100.0, 50.0),
+                (&harmonics_only[..], 60.0, 120.0),
+                (&harmonics_only[..], 60.0, 180.0),
+            ] {
+                let loud = amplitude(&settled(rate, params, hz, 0.316), rate, measure);
+                let quiet = amplitude(&settled(rate, params, hz, 0.0316), rate, measure);
+                let step_db = 20.0 * (loud / quiet).log10();
+                assert!(
+                    (step_db - 20.0).abs() < 0.1,
+                    "{rate:?}, {measure} Hz: {step_db} dB"
+                );
+            }
+        }
+    }
+
+    /// The harmonics path adds the 2nd to 4th harmonics and removes the
+    /// fundamental.
+    #[test]
+    fn harmonics_sit_above_the_band() {
+        for rate in SampleRate::ALL {
+            let out = settled(
+                rate,
+                &[(1, 100.0), (3, 0.0), (4, f32::NEG_INFINITY)],
+                60.0,
+                0.5,
+            );
+            let fundamental = amplitude(&out, rate, 60.0);
+            for hz in [120.0, 180.0, 240.0] {
+                let harmonic = amplitude(&out, rate, hz);
+                assert!(harmonic > 0.02, "{rate:?}: {hz} Hz {harmonic}");
+                assert!(harmonic > fundamental, "{rate:?}: {hz} Hz vs fundamental");
+            }
+        }
+    }
+
+    /// Loud noise at the maximum settings stays finite and bounded.
+    #[test]
+    fn loud_noise_at_maximum_settings_stays_finite() {
+        for rate in SampleRate::ALL {
+            let mut kernel: BassEnhancer = kernel(
+                rate,
+                Width::Stereo,
+                &[(1, 30.0), (2, 12.0), (3, 12.0), (5, 12.0)],
+            );
+            let mut seed = 0x1234_5678_u32;
+            let mut noise = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (f64::from(seed) / f64::from(u32::MAX)).mul_add(2.0, -1.0) as f32
+            };
+            let mut peak = 0.0_f32;
+            for block in 0..(5 * rate.hz() as usize / 1024) {
+                if block == 100 {
+                    kernel.set_param(ParamId(1), 250.0);
+                }
+                let mut left: Vec<f32> = (0..1024).map(|_| noise()).collect();
+                let mut right: Vec<f32> = (0..1024).map(|_| noise()).collect();
+                kernel.process(&mut [&mut left, &mut right]);
+                for sample in left.iter().chain(&right) {
+                    assert!(sample.is_finite(), "{rate:?}");
+                    peak = peak.max(sample.abs());
+                }
+            }
+            assert!(peak < 64.0, "{rate:?}: peak {peak}");
+        }
+    }
+
+    /// Stereo uses the mid for the generator; equal channels match mono.
+    /// The output does not depend on the block size.
+    #[test]
+    fn stereo_uses_the_mid_and_is_block_invariant() {
+        for rate in SampleRate::ALL {
+            let params = [(1, 120.0), (2, -3.0), (3, -6.0), (4, -2.0), (5, -1.0)];
+            let left = sine(rate, 80.0, 0.5, 4096);
+            let (whole, split) = whole_and_split::<BassEnhancer>(rate, &params, &left, &left);
+            assert_eq!(whole, split, "{rate:?}");
+            assert_eq!(whole[0], whole[1], "{rate:?}");
+            let mut mono: BassEnhancer = kernel(rate, Width::Mono, &params);
+            let mut signal = left.clone();
+            process_mono(&mut mono, &mut signal, 1024);
+            assert_eq!(whole[0], signal, "{rate:?}");
+        }
+    }
+
+    #[test]
+    fn reset_clears_state_and_keeps_targets() {
+        for rate in SampleRate::ALL {
+            let params = [(1, 60.0), (2, 6.0), (3, 0.0), (4, -6.0), (5, 3.0)];
+            let mut used: BassEnhancer = kernel(rate, Width::Mono, &[]);
+            let mut history = sine(rate, 70.0, 0.5, 3000);
+            process_mono(&mut used, &mut history, 1024);
+            for &(id, value) in &params {
+                used.set_param(ParamId(id), value);
+            }
+            process_mono(&mut used, &mut history[..173], 1024);
+            used.reset();
+            let mut fresh: BassEnhancer = kernel(rate, Width::Mono, &params);
+            let mut a = sine(rate, 90.0, 0.3, 4096);
+            let mut b = a.clone();
+            process_mono(&mut used, &mut a, 1024);
+            process_mono(&mut fresh, &mut b, 1024);
+            assert_eq!(a, b, "{rate:?}");
+        }
+    }
+}

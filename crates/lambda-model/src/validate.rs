@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use lambda_dsp::base::StereoMode;
 use lambda_dsp::{FxKind, Width};
 
 use crate::aes67::AES67_CHANNELS;
@@ -10,10 +11,13 @@ use crate::edit::overlaps;
 use crate::error::ModelError;
 use crate::fx::{MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES};
 use crate::id::{BusId, FxId, ObjectRef, StripRef};
-use crate::param::{ChannelParam, ParamRef, ParamValue, ValueSpec};
-use crate::scene::{RecallScope, StripSet};
+use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
+use crate::param::{BusParam, ChannelParam, CueParam, ParamRef, ParamValue, ValueSpec};
+use crate::patch::DirectTap;
+use crate::scene::{GroupSet, RecallScope, StripSet};
 use crate::show::{CueSource, Show};
-use crate::strip::{BUS_INSERTS, Bus, InsertCount, channel_count};
+use crate::softkey::{MAX_SOFT_KEYS, SoftKeyAction};
+use crate::strip::{Bus, STRIP_INSERTS, channel_count};
 use crate::template::MAX_TEMPLATE_INSERTS;
 
 /// The state of a bus in the cycle search.
@@ -28,11 +32,19 @@ enum Visit {
 impl Show {
     /// Checks every rule of the model: IDs are unique, references exist,
     /// values are in range (FX values against the catalogue, plug-in values
-    /// 0 to 1), plug-in data matches the kind and is in its limits, insert counts
-    /// and widths match, each FX instance sits in exactly one insert
-    /// position, the bus graph has no cycle, no bus needs more input
-    /// connections than its profile has, and the AES67 streams fit the
-    /// AES67 channels without overlap.
+    /// 0 to 1), plug-in data matches the kind and is in its limits, each
+    /// strip has [`STRIP_INSERTS`] insert positions, widths match, each FX
+    /// instance sits in exactly one insert position, the bus graph has no
+    /// cycle, no bus needs more input connections than its profile has,
+    /// each side-chain key is on a kind
+    /// that takes one, names a strip that exists and makes no cycle through
+    /// sends and keys, the AES67 streams fit the AES67
+    /// channels without overlap, the layers are in their limits and name
+    /// only strips that exist, the destinations of the generator and
+    /// talkback exist and occur once, the scene pointers name scenes that
+    /// exist, and each soft key's action fits a target that exists. The
+    /// talkback input is any I/O channel: it is mono, and an input that the
+    /// backend does not have reads silence.
     ///
     /// A receive's channel count comes from its SDP at run time, so for a
     /// receive only the first input is checked: it is an AES67 input, and no
@@ -49,15 +61,26 @@ impl Show {
         self.check_strips()?;
         self.check_fx()?;
         self.check_bus_graph()?;
+        self.check_keys()?;
         self.check_patch()?;
         self.check_aes67()?;
+        self.check_groups()?;
+        self.check_signals()?;
+        self.check_layers()?;
         if let CueSource::Bus(id) = self.cue.idle {
             self.bus(id)?;
         }
         self.check_templates()?;
         self.check_scenes()?;
+        for scene in [self.pointers.last, self.pointers.next]
+            .into_iter()
+            .flatten()
+        {
+            self.scene(scene)?;
+        }
         self.check_scope(&self.safes)?;
-        self.check_midi()
+        self.check_midi()?;
+        self.check_soft_keys()
     }
 
     /// The mono input connections that the sends into `bus` use. A source
@@ -76,7 +99,11 @@ impl Show {
             .chain(self.scenes.iter().map(|scene| ObjectRef::Scene(scene.id)))
             .chain(self.templates.iter().map(|t| ObjectRef::Template(t.id)))
             .chain(self.aes67.receives.iter().map(|r| ObjectRef::Stream(r.id)))
-            .chain(self.aes67.sends.iter().map(|s| ObjectRef::Stream(s.id)));
+            .chain(self.aes67.sends.iter().map(|s| ObjectRef::Stream(s.id)))
+            .chain(self.layers.layers.iter().map(|l| ObjectRef::Layer(l.id)))
+            .chain(self.dcas.iter().map(|dca| ObjectRef::Dca(dca.id)))
+            .chain(self.mute_groups.iter().map(|g| ObjectRef::MuteGroup(g.id)))
+            .chain(self.soft_keys.iter().map(|key| ObjectRef::SoftKey(key.id)));
         let mut seen = HashSet::new();
         for object in objects {
             if !seen.insert(object.uuid()) {
@@ -90,13 +117,7 @@ impl Show {
         for strip in self.strips() {
             let at = strip.strip_ref();
             let count = strip.inserts().len();
-            let allowed = match at {
-                StripRef::Channel(_) => InsertCount::ALL
-                    .iter()
-                    .any(|c| usize::from(c.get()) == count),
-                StripRef::Bus(_) => count == BUS_INSERTS,
-            };
-            if !allowed {
+            if count != usize::from(STRIP_INSERTS) {
                 return Err(ModelError::InsertCount {
                     strip: at,
                     count: u32::try_from(count).unwrap_or(u32::MAX),
@@ -129,18 +150,41 @@ impl Show {
                 spec.check(target, value)?;
             }
         }
-        if let Some(ch) = self
-            .channels
-            .iter()
-            .find(|ch| ch.width == Width::Mono && ch.invert[1])
-        {
-            return Err(ModelError::NoSuchParam(ParamRef::Channel(
-                ch.id,
-                ChannelParam::InvertRight,
-            )));
+        for ch in self.channels.iter().filter(|ch| ch.width == Width::Mono) {
+            let stereo_only = [
+                (ch.invert[1], ChannelParam::InvertRight),
+                (
+                    ch.stereo_mode != StereoMode::LeftRight,
+                    ChannelParam::StereoMode,
+                ),
+                (
+                    ch.stereo_width.to_bits() != 100.0_f32.to_bits(),
+                    ChannelParam::StereoWidth,
+                ),
+            ];
+            if let Some((_, param)) = stereo_only.into_iter().find(|(set, _)| *set) {
+                return Err(ModelError::NoSuchParam(ParamRef::Channel(ch.id, param)));
+            }
         }
-        let (value, spec) = self.param(&ParamRef::CueLevel)?;
-        spec.check(ParamRef::CueLevel, value)
+        for bus in self.buses.iter().filter(|bus| bus.width == Width::Mono) {
+            let stereo_only = [
+                (bus.invert[1], BusParam::InvertRight),
+                (!bus.follow_pan, BusParam::FollowPan),
+            ];
+            if let Some((_, param)) = stereo_only.into_iter().find(|(set, _)| *set) {
+                return Err(ModelError::NoSuchParam(ParamRef::Bus(bus.id, param)));
+            }
+        }
+        let cue = [
+            ParamRef::CueLevel,
+            ParamRef::Cue(CueParam::DimLevel),
+            ParamRef::Cue(CueParam::PflTrim),
+        ];
+        for target in cue {
+            let (value, spec) = self.param(&target)?;
+            spec.check(target, value)?;
+        }
+        Ok(())
     }
 
     fn check_fx(&self) -> Result<(), ModelError> {
@@ -207,6 +251,58 @@ impl Show {
         Ok(())
     }
 
+    /// Each side-chain key: its kind takes a key, its strip exists, and it
+    /// makes no cycle. The key of an instance on strip T from strip S is an
+    /// edge S to T; a send is an edge from its strip to its bus. An edge is
+    /// on a cycle when T reaches S. A key from T itself is a cycle unless it
+    /// is at the pre-insert tap, which comes before the inserts.
+    fn check_keys(&self) -> Result<(), ModelError> {
+        let mut after: HashMap<StripRef, Vec<StripRef>> = HashMap::new();
+        for strip in self.strips() {
+            let from = strip.strip_ref();
+            for send in strip.sends() {
+                after.entry(from).or_default().push(StripRef::Bus(send.bus));
+            }
+        }
+        let mut keys = Vec::new();
+        for fx in &self.fx {
+            let Some(key) = fx.key else { continue };
+            if !fx.kind.takes_key() {
+                return Err(ModelError::KeyKind(fx.id));
+            }
+            self.strip(key.strip).map_err(|_| ModelError::Dangling {
+                from: ObjectRef::Fx(fx.id),
+                to: key.strip.into(),
+            })?;
+            let Some(owner) = self.fx_owner(fx.id) else {
+                continue;
+            };
+            if owner == key.strip {
+                if key.tap != DirectTap::PreInsert {
+                    return Err(ModelError::KeyCycle(fx.id));
+                }
+                continue;
+            }
+            after.entry(key.strip).or_default().push(owner);
+            keys.push((fx.id, key.strip, owner));
+        }
+        for (fx, source, owner) in keys {
+            let mut seen = HashSet::from([owner]);
+            let mut next = vec![owner];
+            while let Some(strip) = next.pop() {
+                if strip == source {
+                    return Err(ModelError::KeyCycle(fx));
+                }
+                for &to in after.get(&strip).into_iter().flatten() {
+                    if seen.insert(to) {
+                        next.push(to);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn check_patch(&self) -> Result<(), ModelError> {
         let mut sides = HashSet::new();
         for input in &self.patch.inputs {
@@ -240,6 +336,37 @@ impl Show {
                     .ok_or(ModelError::IoChannelRange(output.output))?;
                 if !used.insert(channel) {
                     return Err(ModelError::OutputConflict(crate::patch::IoChannel(channel)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_layers(&self) -> Result<(), ModelError> {
+        let layers = &self.layers.layers;
+        if layers.len() > MAX_LAYERS {
+            return Err(ModelError::TooManyLayers(
+                u32::try_from(layers.len()).unwrap_or(u32::MAX),
+            ));
+        }
+        for layer in layers {
+            if layer.columns.len() > MAX_LAYER_COLUMNS {
+                return Err(ModelError::LayerColumns {
+                    layer: layer.id,
+                    columns: u32::try_from(layer.columns.len()).unwrap_or(u32::MAX),
+                });
+            }
+            for item in layer.columns.iter().flatten() {
+                let (exists, to) = match (item.strip(), item.group()) {
+                    (Some(strip), _) => (self.strip(strip).is_ok(), strip.into()),
+                    (None, Some(group)) => (self.members(group).is_ok(), group.into()),
+                    (None, None) => continue,
+                };
+                if !exists {
+                    return Err(ModelError::Dangling {
+                        from: ObjectRef::Layer(layer.id),
+                        to,
+                    });
                 }
             }
         }
@@ -370,11 +497,27 @@ impl Show {
         Ok(())
     }
 
+    /// Each strip and FX instance that a rule names exists. An FX rule
+    /// holds no group or only Inserts, and names an instance no other rule
+    /// names.
     fn check_scope(&self, scope: &RecallScope) -> Result<(), ModelError> {
+        let mut named = HashSet::new();
         for rule in &scope.0 {
-            if let StripSet::Only(strips) = &rule.strips {
-                for strip in strips {
-                    self.strip(*strip)?;
+            match &rule.strips {
+                StripSet::All => {}
+                StripSet::Only(strips) => {
+                    for strip in strips {
+                        self.strip(*strip)?;
+                    }
+                }
+                StripSet::Fx(fx) => {
+                    self.fx(*fx)?;
+                    let groups = rule.groups;
+                    if !named.insert(*fx)
+                        || (groups != GroupSet::EMPTY && groups != GroupSet::INSERTS)
+                    {
+                        return Err(ModelError::FxRule(*fx));
+                    }
                 }
             }
         }
@@ -383,26 +526,76 @@ impl Show {
 
     fn check_midi(&self) -> Result<(), ModelError> {
         for binding in &self.midi.0 {
-            match binding.action {
-                MidiAction::SetParam { target, min, max } => {
-                    let (_, spec) = self.param(&target)?;
-                    if !spec.can_ramp() {
-                        return Err(ModelError::MidiTarget(target));
-                    }
-                    for value in [min, max] {
-                        spec.check(target, ParamValue::Number(value))?;
-                        if !value.is_finite() {
-                            return Err(ModelError::OutOfRange { target, value });
-                        }
-                    }
+            self.check_midi_action(&binding.action)?;
+        }
+        Ok(())
+    }
+
+    fn check_midi_action(&self, action: &MidiAction) -> Result<(), ModelError> {
+        match *action {
+            MidiAction::SetParam { target, min, max } => {
+                let (_, spec) = self.param(&target)?;
+                if !matches!(spec, ValueSpec::Number { .. }) {
+                    return Err(ModelError::MidiTarget(target));
                 }
-                MidiAction::ToggleMute(strip) => {
-                    self.strip(strip)?;
-                }
-                MidiAction::RecallScene(scene) => {
-                    self.scene(scene)?;
+                for value in [min, max] {
+                    spec.check(target, ParamValue::Number(value))?;
+                    if !value.is_finite() {
+                        return Err(ModelError::OutOfRange { target, value });
+                    }
                 }
             }
+            MidiAction::ToggleMute(strip) => {
+                self.strip(strip)?;
+            }
+            MidiAction::RecallScene(scene) => {
+                self.scene(scene)?;
+            }
+            MidiAction::Scene(_) | MidiAction::ClearSolo => {}
+            MidiAction::Toggle(target) => {
+                if self.param(&target)?.1 != ValueSpec::Switch {
+                    return Err(ModelError::MidiTarget(target));
+                }
+            }
+            MidiAction::SetTo { target, value } => {
+                if !self.param(&target)?.1.accepts(value) {
+                    return Err(ModelError::MidiTarget(target));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The limit, then each key's action: its target exists
+    /// ([`ModelError::Dangling`] from the key) and the action fits it
+    /// ([`ModelError::SoftKeyAction`]). A control action has the MIDI
+    /// map's rules, a press cannot give `SetParam` its data, and a key
+    /// clears the solos with its own `ClearSolo`.
+    fn check_soft_keys(&self) -> Result<(), ModelError> {
+        if self.soft_keys.len() > MAX_SOFT_KEYS {
+            return Err(ModelError::TooManySoftKeys(
+                u32::try_from(self.soft_keys.len()).unwrap_or(u32::MAX),
+            ));
+        }
+        for key in &self.soft_keys {
+            let from = ObjectRef::SoftKey(key.id);
+            let result = match key.action {
+                SoftKeyAction::Control(MidiAction::SetParam { .. } | MidiAction::ClearSolo) => {
+                    Err(ModelError::SoftKeyAction(key.id))
+                }
+                SoftKeyAction::Control(action) => self.check_midi_action(&action),
+                SoftKeyAction::Mix(item) => match (item.strip(), item.group()) {
+                    (Some(strip), _) => self.strip(strip).map(|_| ()),
+                    (None, Some(group)) => self.members(group).map(|_| ()),
+                    (None, None) => Ok(()),
+                },
+                SoftKeyAction::Spill(dca) => self.dca(dca).map(|_| ()),
+                SoftKeyAction::ClearSolo | SoftKeyAction::AllSources(_) => Ok(()),
+            };
+            result.map_err(|error| match error {
+                ModelError::NotFound(to) => ModelError::Dangling { from, to },
+                _ => ModelError::SoftKeyAction(key.id),
+            })?;
         }
         Ok(())
     }

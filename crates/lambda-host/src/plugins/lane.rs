@@ -12,9 +12,14 @@
 //! - `read` is the lane's consume at that read: a completion is
 //!   [`Read::Ready`], a miss is [`Read::Late`], and a malformed completion or
 //!   a worker that the supervisor saw exit is [`Read::Fault`].
-//! - `wake` is the lane's futex wake.
+//! - `wake` is the lane's wake: a futex wake on Linux,
+//!   `os_sync_wake_by_address_any` on macOS.
 //! - `fresh_worker` advances the bank handoff that the supervisor drives and
 //!   reports each worker that it installed once.
+//!
+//! A measurement can cap the window (`SupervisorConfig::window_cap`). Then
+//! a completion that the worker published after the publication plus the
+//! window is a miss, as if the read came at that time.
 //!
 //! The engine keeps its own gate, dry delay and fades, so the lane's fader
 //! (`sp_rack_lane::LaneFader`) is not used. Every method is real-time: no
@@ -67,6 +72,8 @@ pub(super) struct Lane {
     plugins: usize,
     /// The least window, in clock ticks.
     window: u64,
+    /// The measurement cap on the window, in clock ticks.
+    cap: Option<u64>,
     /// The lane's own block count.
     block: u64,
     /// True once this block has called `begin_block`.
@@ -94,6 +101,7 @@ impl Lane {
         frames: usize,
         plugins: usize,
         window: Duration,
+        cap: Option<Duration>,
         close: (RackId, Sender<Command>),
     ) -> Self {
         for index in 0..2 {
@@ -101,14 +109,21 @@ impl Lane {
                 prefault(region.bank());
             }
         }
+        let inner = Mutex::new(Box::new(lane));
+        // On macOS std's `Mutex` allocates its pthread mutex at the first
+        // lock. Lock it here, so that `wake` on a DSP thread does not.
+        drop(inner.try_lock());
+        let cap = cap.map(|cap| clock.duration_to_ticks(cap));
+        let window = clock.duration_to_ticks(window);
         Self {
-            inner: Mutex::new(Box::new(lane)),
+            inner,
             shared,
             clock,
             channels,
             frames,
             plugins,
-            window: clock.duration_to_ticks(window),
+            window: cap.map_or(window, |cap| window.min(cap)),
+            cap,
             block: 0,
             begun: false,
             seen: 0,
@@ -156,6 +171,16 @@ impl RackLane for Lane {
                 for (frame, sample) in side.iter_mut().enumerate() {
                     *sample = wet[frame * 2 + channel];
                 }
+            }
+            let timing = lane.completion_timing();
+            if self.cap.is_some()
+                && timing.is_valid()
+                && timing.completion_published_tick
+                    > timing.request_published_tick.saturating_add(self.window)
+            {
+                // Closes the gate, so the supervisor replaces the worker.
+                lane.close_invalid(block);
+                return Read::Late;
             }
             return Read::Ready {
                 latency: self.latency,
@@ -211,7 +236,8 @@ impl RackLane for Lane {
     }
 
     fn set_window(&mut self, window: Duration) {
-        self.window = self.clock.duration_to_ticks(window);
+        let window = self.clock.duration_to_ticks(window);
+        self.window = self.cap.map_or(window, |cap| window.min(cap));
     }
 }
 
@@ -293,8 +319,8 @@ mod tests {
     const FRAMES: usize = 64;
 
     /// A worker thread on bank `name`: copies each request's input to its
-    /// output, until `stop`.
-    fn echo(name: String, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+    /// output, `delay` after it claims the request, until `stop`.
+    fn echo(name: String, delay: Duration, stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
         thread::spawn(move || {
             let mut region = SharedMemoryRegion::open(&name).unwrap();
             let clock = MonotonicClock::new().unwrap();
@@ -306,6 +332,7 @@ mod tests {
                     let Ok(ticket) = slot.claim_for_processing_at(1, clock.now_ticks()) else {
                         continue;
                     };
+                    thread::sleep(delay);
                     slot.output_audio = slot.input_audio;
                     slot.publish_completion_at(1, ticket, clock.now_ticks())
                         .unwrap();
@@ -347,10 +374,15 @@ mod tests {
             FRAMES,
             1,
             Duration::from_millis(50),
+            None,
             (7, commands),
         );
         let stop = Arc::new(AtomicBool::new(false));
-        let worker = echo(banks[0].name().to_owned(), Arc::clone(&stop));
+        let worker = echo(
+            banks[0].name().to_owned(),
+            Duration::ZERO,
+            Arc::clone(&stop),
+        );
         let mut input = Planar::new(1, FRAMES);
         let mut output = Planar::new(1, FRAMES);
 
@@ -386,5 +418,73 @@ mod tests {
 
         drop(lane);
         assert!(matches!(closed.try_recv(), Ok(Command::Close(7))));
+    }
+
+    /// Spec (measurement window cap): with a cap, a completion that comes
+    /// after the publication plus the capped window is a miss and asks the
+    /// supervisor for a quiet bank, although it is there at the read. A
+    /// worker inside the cap plays. The times are far apart, so a loaded
+    /// test machine does not change the result.
+    #[test]
+    fn a_capped_lane_misses_a_completion_after_the_capped_window() {
+        for (delay, cap, expected) in [
+            (
+                Duration::ZERO,
+                Duration::from_millis(40),
+                Read::Ready { latency: 0 },
+            ),
+            (
+                Duration::from_millis(5),
+                Duration::from_millis(1),
+                Read::Late,
+            ),
+        ] {
+            let banks = [
+                SharedMemoryRegion::create(1).unwrap(),
+                SharedMemoryRegion::create(2).unwrap(),
+            ];
+            let recovery = Arc::new(RackRecoverySignal::new());
+            let clock = MonotonicClock::new().unwrap();
+            let inner = sp_rack_lane::RackLane::from_live_regions(
+                clock,
+                [
+                    SharedMemoryRegion::open(banks[0].name()).unwrap(),
+                    SharedMemoryRegion::open(banks[1].name()).unwrap(),
+                ],
+                0,
+                Arc::clone(&recovery),
+            )
+            .unwrap();
+            let shared = Arc::new(LaneShared::default());
+            let (commands, _closed) = std::sync::mpsc::channel();
+            let mut lane = Lane::new(
+                inner,
+                Arc::clone(&shared),
+                clock,
+                1,
+                FRAMES,
+                1,
+                Duration::from_millis(50),
+                Some(cap),
+                (7, commands),
+            );
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker = echo(banks[0].name().to_owned(), delay, Arc::clone(&stop));
+            let input = Planar::new(1, FRAMES);
+            let mut output = Planar::new(1, FRAMES);
+            shared.installed.store(1, Ordering::Release);
+            assert!(lane.fresh_worker());
+            assert_eq!(lane.publish(&input, 0), Publish::Sent);
+            lane.wake();
+            // The read comes long after the cap, as in a device block.
+            thread::sleep(Duration::from_millis(60));
+            assert_eq!(assert_no_alloc(|| lane.read(&mut output)), expected);
+            // The next block drives the handoff: a miss makes the bank quiet.
+            assert!(!lane.fresh_worker());
+            let quiet = recovery.state() == RackRecoveryState::Quiescent;
+            assert_eq!(quiet, expected == Read::Late, "{delay:?}");
+            stop.store(true, Ordering::Release);
+            worker.join().unwrap();
+        }
     }
 }

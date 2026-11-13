@@ -5,35 +5,74 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lambda_model::{
-    Change, ClockSource, DirectTap, Edit, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, ModelError,
-    ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, Ramp, RecallPlan, Scene,
-    Show, StripRef,
+    Change, ClockSource, DirectTap, Edit, FxId, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, ModelError,
+    ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, Ramp, Show, ShowId,
+    Starter, StripRef, TalkbackParam,
 };
 use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, ClientHello, Delta,
-    DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxSupport, Limit,
-    MeterFrame, PROTOCOL_VERSION, PluginRequest, RackReport, Reason, Refusal, RefusalReason,
-    Rejected, Request, Response, Revision, RunId, SceneRequest, ShowRequest, StateMode, Subscribe,
-    Subscribed, Telemetry,
+    DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxMeters, FxSupport, Limit,
+    MeterFrame, MeterSupport, PROTOCOL_VERSION, PluginRequest, PresetRequest, RackReport, Reason,
+    Refusal, RefusalReason, Rejected, Request, Response, Revision, RunId, SPECTRUM_BANDS,
+    ShowRequest, Spectrum, SpectrumTap, StateMode, Subscribe, Subscribed, TapLimit, Telemetry,
 };
 
+use self::scenes::UndoRecord;
+use super::groups;
 use super::history::History;
 use super::ramp::Ramps;
+use super::spectrum::Analyser;
 use super::{ClientId, METER_INTERVAL, Origin, Outgoing, Restart, TELEMETRY_INTERVAL};
-use crate::cost::{self, Admission, BUS_PROFILES, CostModel, INSERT_COUNTS, Policy};
+use crate::cost::{self, Admission, BUS_PROFILES, CostModel, Policy};
 use crate::engine::{EngineConfig, FxKinds};
-use crate::plan::{Layout, ParamRecord, Plan, PlanConfig, PlanId};
+use crate::plan::{Layout, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS};
 use crate::rack::RackConfig;
 use crate::runtime::RuntimeLink;
-use crate::store::{Autosave, ShowStore, StoreError, Upload};
+use crate::store::{Autosave, PresetStore, ShowStore, StoreError, Upload};
 
 /// What one client receives.
 #[derive(Debug, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one independent subscription"
+)]
 struct Client {
     state: bool,
     meters: Vec<StripRef>,
     telemetry: bool,
     upload: Option<Upload>,
+    /// FX detail meters, sorted.
+    fx: Vec<FxId>,
+    cue: bool,
+    outputs: bool,
+    spectrum: Option<SpectrumTap>,
+    /// The instance whose key the client listens to.
+    listen: Option<FxId>,
+    /// The display text mark of each subscribed plug-in instance
+    /// ([`crate::rack::RackHost::live`]).
+    texts: HashMap<FxId, u64>,
+}
+
+impl Client {
+    /// True if the client gets meter frames.
+    fn wants_meters(&self) -> bool {
+        !self.meters.is_empty()
+            || !self.fx.is_empty()
+            || self.cue
+            || self.outputs
+            || self.spectrum.is_some()
+    }
+}
+
+/// Who holds talkback on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Talker {
+    /// No client: talkback is off, or the host turned it on.
+    Nobody,
+    /// The client whose set turned it on.
+    Client(ClientId),
+    /// That client detached: the next tick turns talkback off.
+    Gone,
 }
 
 /// The engine's control side. It owns the show and may allocate and do storage I/O.
@@ -66,7 +105,11 @@ pub struct EngineControl {
     ramps: Ramps,
     waiting: Vec<ParamRecord>,
     recall_ends: Vec<(Instant, Vec<ParamSet>)>,
+    /// What the last recall changed, for Undo. In memory only.
+    undo: Option<UndoRecord>,
     store: Option<ShowStore>,
+    /// The presets of the store, or the factory presets alone.
+    presets: PresetStore,
     autosave: Option<Autosave>,
     storage_failures: u64,
     last_storage_attempt: Option<Instant>,
@@ -79,13 +122,24 @@ pub struct EngineControl {
     tunnel_counters: Option<lambda_protocol::TunnelCounters>,
     aes67_telemetry: Option<Aes67Telemetry>,
     racks: Option<RackConfig>,
+    /// The FX detail meters that any client asks for, sorted.
+    meter_fx: Vec<FxId>,
+    /// True if any client asks for the output meters.
+    meter_outputs: bool,
+    /// The different spectrum taps that clients ask for.
+    spectrum_wanted: usize,
+    analyser: Analyser,
+    /// The key listen of the first client in client order that asks.
+    listen: Option<FxId>,
+    /// Who holds talkback on. The holder's disconnect turns it off.
+    talker: Talker,
 }
 
 impl EngineControl {
     /// Makes the control side with the first plan already installed.
     pub(crate) fn new(
         config: EngineConfig,
-        show: Show,
+        mut show: Show,
         link: RuntimeLink,
         plan: Arc<Plan>,
         admission: Admission,
@@ -101,6 +155,11 @@ impl EngineControl {
             None => (None, 0),
         };
         let next_plan = PlanId(plan.id().0 + 1);
+        // The undo record does not survive a restart, and a start never
+        // plays a tone or opens talkback (the first plan starts both off).
+        show.pointers.undo = false;
+        show.generator.on = false;
+        show.talkback.on = false;
         Self {
             engine: config.engine,
             run: RunId::generate(),
@@ -126,6 +185,12 @@ impl EngineControl {
             ramps: Ramps::default(),
             waiting: Vec::new(),
             recall_ends: Vec::new(),
+            presets: config
+                .store
+                .as_ref()
+                .map(ShowStore::presets)
+                .unwrap_or_default(),
+            undo: None,
             store: config.store,
             autosave,
             storage_failures,
@@ -139,6 +204,12 @@ impl EngineControl {
             tunnel_counters: None,
             aes67_telemetry: None,
             racks: config.racks,
+            meter_fx: Vec::new(),
+            meter_outputs: false,
+            spectrum_wanted: 0,
+            analyser: Analyser::new(config.plan.rate),
+            listen: None,
+            talker: Talker::Nobody,
         }
     }
 
@@ -177,6 +248,16 @@ impl EngineControl {
         }
     }
 
+    /// Sets the I/O backends of the capabilities, when the host lists its
+    /// devices again. Sends new capabilities to every client if they
+    /// changed.
+    pub fn set_backends(&mut self, backends: Vec<Backend>, out: &mut Vec<Outgoing>) {
+        if self.backends != backends {
+            self.backends = backends;
+            self.publish_capabilities(out);
+        }
+    }
+
     /// Current PC engine limits, admitted use and declared latency.
     pub fn capabilities(&self) -> Capabilities {
         Capabilities {
@@ -190,7 +271,6 @@ impl EngineControl {
                 .filter(|&&kind| self.fx.contains(kind))
                 .map(|&kind| FxSupport { kind, schema: 1 })
                 .collect(),
-            insert_counts: INSERT_COUNTS.to_vec(),
             bus_profiles: BUS_PROFILES.to_vec(),
             workers: self.policy.pool.get(),
             budget: Budget {
@@ -203,6 +283,16 @@ impl EngineControl {
                 max_payload: MAX_PAYLOAD_BYTES,
                 max_channels: MAX_STREAM_CHANNELS,
             }),
+            meters: Some(MeterSupport {
+                fx: true,
+                cue_and_outputs: true,
+                spectrum_taps: u8::try_from(SPECTRUM_TAPS).unwrap_or(u8::MAX),
+            }),
+            key_lags: self
+                .plans
+                .back()
+                .map_or_else(Vec::new, |plan| plan.key_lags()),
+            plugin_editors: self.racks.as_ref().and_then(|racks| racks.editors),
         }
     }
 
@@ -280,15 +370,40 @@ impl EngineControl {
                 }
                 self.edits(transaction.edits, now, out, true)
             }
-            Request::Set(sets) => self.sets(sets, now, out),
+            Request::Set(sets) => {
+                let talk = sets
+                    .iter()
+                    .rev()
+                    .find_map(|set| match (set.target, set.value) {
+                        (ParamRef::Talkback(TalkbackParam::On), ParamValue::Switch(on)) => Some(on),
+                        _ => None,
+                    });
+                let response = self.sets(sets, now, out);
+                if let (Some(on), Response::Committed(_)) = (talk, &response) {
+                    self.talker = match from {
+                        Origin::Client(client) if on => Talker::Client(client),
+                        _ => Talker::Nobody,
+                    };
+                }
+                response
+            }
             Request::Show(request) => self.show_request(from, request, now, out),
             Request::Scene(request) => self.scene_request(request, now, out),
-            Request::Plugin(request) => self.plugin_request(request, now, out),
+            Request::Plugin(request) => self.plugin_request(&request, now, out),
             // The host's redundancy role answers these; an engine alone has
             // no role.
             Request::HandOver | Request::Peer(_) => Response::Failed(Failure::NotProtected),
-            // The host answers this; an engine alone has no VM.
-            Request::Vm(_) => Response::Failed(Failure::NoVm),
+            // The host answers these; an engine alone has no host.
+            Request::Host(_) => Response::Failed(Failure::Unsupported),
+            Request::Preset(request) => self.preset_request(request),
+            Request::ClearSolo => {
+                let sets = self.show.clear_solo();
+                if sets.is_empty() {
+                    Response::Committed(self.revision)
+                } else {
+                    self.sets(sets, now, out)
+                }
+            }
         }
     }
 
@@ -305,24 +420,44 @@ impl EngineControl {
         }
     }
 
-    /// Removes a client's subscriptions and upload.
+    /// Removes a client's subscriptions and upload. If the client turned
+    /// talkback on, the next [`EngineControl::tick`] turns it off: a lost
+    /// link never leaves talkback open.
     pub fn disconnect(&mut self, client: ClientId) {
-        self.clients.remove(&client);
+        if self.clients.remove(&client).is_some() {
+            self.request_meters();
+        }
+        if self.talker == Talker::Client(client) {
+            self.talker = Talker::Gone;
+        }
     }
 
-    /// Retries rings, steps recalls, reads meters and telemetry, and polls autosave.
+    /// Retries rings, steps recalls, turns talkback off after its client
+    /// detached, reads meters and telemetry, and polls autosave.
     pub fn tick(&mut self, now: Instant, out: &mut Vec<Outgoing>) {
+        if self.talker == Talker::Gone {
+            self.talker = Talker::Nobody;
+            if self.show.talkback.on {
+                let off = ParamSet {
+                    target: ParamRef::Talkback(TalkbackParam::On),
+                    value: ParamValue::Switch(false),
+                    ramp: None,
+                };
+                self.sets(vec![off], now, out);
+            }
+        }
         let returned = self.link.collect_returned();
         for _ in 0..returned {
             self.plans.pop_front();
         }
+        self.analyser.drain(self.link.spectrum_rings());
         self.send_plans();
         let mut intermediate = Vec::new();
         self.ramps.step(now, |target, value| {
             intermediate.push((target, ParamValue::Number(value)));
         });
         for (target, value) in intermediate {
-            self.queue_param(target, value);
+            self.queue_param(target, value, now);
         }
         let mut due = Vec::new();
         self.recall_ends.retain_mut(|(at, sets)| {
@@ -341,6 +476,7 @@ impl EngineControl {
         self.send_params();
         if interval_due(self.last_meters, now, METER_INTERVAL) {
             self.last_meters = Some(now);
+            self.follow_plugins(now, out);
             self.publish_meters(out);
         }
         if interval_due(self.last_telemetry, now, TELEMETRY_INTERVAL) {
@@ -384,10 +520,20 @@ impl EngineControl {
         let mut meters = subscribe.meters;
         meters.sort_unstable();
         meters.dedup();
+        let mut fx = subscribe.fx;
+        fx.sort_unstable();
+        fx.dedup();
         let entry = self.clients.entry(client).or_default();
         entry.state = !matches!(subscribe.state, StateMode::Off);
         entry.meters = meters;
         entry.telemetry = subscribe.telemetry;
+        entry.texts.retain(|id, _| fx.binary_search(id).is_ok());
+        entry.fx = fx;
+        entry.cue = subscribe.cue;
+        entry.outputs = subscribe.outputs;
+        entry.spectrum = subscribe.spectrum;
+        entry.listen = subscribe.listen;
+        self.request_meters();
         let snapshot = match subscribe.state {
             StateMode::Off => None,
             StateMode::Since { run, revision } if run == self.run => {
@@ -427,6 +573,8 @@ impl EngineControl {
         if let Err(error) = candidate.apply(&edits) {
             return self.invalid(error);
         }
+        let mut edits = edits;
+        let undo_lost = self.undo_lost(&mut candidate, &mut edits);
         let replan = self.unadmitted.is_some() || edits.iter().any(needs_plan);
         // A new receive delay changes the declared latency, not the plan.
         let previous_capabilities = (replan
@@ -446,6 +594,19 @@ impl EngineControl {
         let before = std::mem::replace(&mut self.show, candidate);
         if transaction {
             self.sync_plugins(&before);
+        }
+        if undo_lost {
+            self.undo = None;
+        }
+        if !replan {
+            // A member edit changes fader and mute targets, not the plan.
+            let changes = groups::changed_gains(&before, &self.show, |show, target| {
+                self.current(show, target, now)
+            });
+            for (target, value) in changes {
+                self.queue_record(target, value);
+            }
+            self.send_params();
         }
         self.commit(Change::Edits(edits), now, out);
         if let Some(previous) = previous_capabilities
@@ -573,6 +734,7 @@ impl EngineControl {
             self.plans.back().map(AsRef::as_ref),
             self.racks.as_mut().map(|racks| &mut *racks.host),
         ));
+        self.request_plan_meters(&plan);
         self.next_plan.0 += 1;
         self.admission = admission;
         self.unadmitted = None;
@@ -617,7 +779,9 @@ impl EngineControl {
         }));
     }
 
-    fn sets(&mut self, sets: Vec<ParamSet>, now: Instant, out: &mut Vec<Outgoing>) -> Response {
+    fn sets(&mut self, mut sets: Vec<ParamSet>, now: Instant, out: &mut Vec<Outgoing>) -> Response {
+        let solo_rule = self.show.solo_rule(&sets);
+        sets.extend(solo_rule);
         let previous: Vec<_> = sets
             .iter()
             .map(|set| {
@@ -653,9 +817,9 @@ impl EngineControl {
                     Duration::from_millis(u64::from(ramp.ms())),
                     now,
                 );
-                self.queue_param(set.target, ParamValue::Number(from));
+                self.queue_param(set.target, ParamValue::Number(from), now);
             } else {
-                self.queue_param(set.target, set.value);
+                self.queue_param(set.target, set.value, now);
             }
         }
         self.send_params();
@@ -671,7 +835,30 @@ impl EngineControl {
         self.recall_ends.retain(|(_, sets)| !sets.is_empty());
     }
 
-    fn queue_param(&mut self, target: ParamRef, value: ParamValue) {
+    /// The value of the fader `target` of `show` now: a running ramp's
+    /// value, else the show's. `-inf` for a target that is not a number.
+    fn current(&self, show: &Show, target: &ParamRef, now: Instant) -> f32 {
+        self.ramps
+            .value(target, now)
+            .unwrap_or_else(|| match show.param(target) {
+                Ok((ParamValue::Number(value), _)) => value,
+                _ => f32::NEG_INFINITY,
+            })
+    }
+
+    /// Queues the plan targets of one model value: a group value goes to
+    /// its members' faders and mutes, a strip's fader and mute take its
+    /// groups (see [`groups::dsp_targets`]).
+    fn queue_param(&mut self, target: ParamRef, value: ParamValue, now: Instant) {
+        let targets = groups::dsp_targets(&self.show, target, value, |show, t| {
+            self.current(show, t, now)
+        });
+        for (target, value) in targets {
+            self.queue_record(target, value);
+        }
+    }
+
+    fn queue_record(&mut self, target: ParamRef, value: ParamValue) {
         if let (ParamRef::Plugin(fx, param), ParamValue::Number(value), Some(racks)) =
             (target, value, &mut self.racks)
         {
@@ -721,11 +908,11 @@ impl EngineControl {
 
     fn plugin_request(
         &mut self,
-        request: PluginRequest,
+        request: &PluginRequest,
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
-        let fx = match request {
+        let fx = match *request {
             PluginRequest::Catalog => {
                 return Response::Plugins(
                     self.racks
@@ -733,7 +920,16 @@ impl EngineControl {
                         .map_or_else(Vec::new, |racks| racks.host.catalog()),
                 );
             }
-            PluginRequest::Params(fx) | PluginRequest::State(fx) => fx,
+            PluginRequest::Params(fx)
+            | PluginRequest::State(fx)
+            | PluginRequest::OpenEditor(fx)
+            | PluginRequest::CloseEditor(fx) => fx,
+            // The host's editor stream answers these before the engine.
+            PluginRequest::Picture { .. }
+            | PluginRequest::StopPicture
+            | PluginRequest::Input(..) => {
+                return Response::Failed(Failure::Unsupported);
+            }
         };
         let data = match self.show.fx(fx) {
             Ok(instance) => instance.plugin.as_deref().cloned(),
@@ -743,11 +939,28 @@ impl EngineControl {
             return self.invalid(ModelError::PluginData(fx));
         };
         match request {
-            PluginRequest::Catalog => Response::Failed(Failure::Unsupported),
+            PluginRequest::Catalog
+            | PluginRequest::Picture { .. }
+            | PluginRequest::StopPicture
+            | PluginRequest::Input(..) => Response::Failed(Failure::Unsupported),
+            PluginRequest::OpenEditor(_) | PluginRequest::CloseEditor(_) => {
+                let open = matches!(request, PluginRequest::OpenEditor(_));
+                let running = self.plans.back().is_some_and(|plan| plan.runs_plugin(fx));
+                let sent = self
+                    .racks
+                    .as_mut()
+                    .filter(|racks| racks.editors.is_some() && running)
+                    .is_some_and(|racks| racks.host.editor(fx, open));
+                if sent {
+                    Response::Done
+                } else {
+                    Response::Failed(Failure::Unsupported)
+                }
+            }
             PluginRequest::Params(_) => self
                 .racks
                 .as_mut()
-                .and_then(|racks| racks.host.params(&data.plugin))
+                .and_then(|racks| racks.host.params(fx, &data.plugin))
                 .map_or(
                     Response::Failed(Failure::Unsupported),
                     Response::PluginParams,
@@ -773,6 +986,46 @@ impl EngineControl {
                     _ => Response::PluginState(data.state),
                 }
             }
+        }
+    }
+
+    /// Commits what the plug-ins did on their own: a value changed in a
+    /// plug-in's window becomes a parameter set from no client, and the
+    /// state saved when a window closed replaces the show's state when the
+    /// show holds one. Neither goes back to the plug-in.
+    fn follow_plugins(&mut self, now: Instant, out: &mut Vec<Outgoing>) {
+        let Some(racks) = &mut self.racks else { return };
+        let news = racks.host.take_news();
+        let sets: Vec<ParamSet> = (news.values.into_iter())
+            .map(|(fx, param, value)| ParamSet {
+                target: ParamRef::Plugin(fx, param),
+                value: ParamValue::Number(value),
+                ramp: None,
+            })
+            .filter(|set| {
+                let ParamValue::Number(value) = set.value else {
+                    return false;
+                };
+                self.show.check_set(set).is_ok()
+                    && !matches!(self.show.param(&set.target),
+                        Ok((ParamValue::Number(old), _)) if old.to_bits() == value.to_bits())
+            })
+            .collect();
+        if !sets.is_empty() {
+            self.sets(sets, now, out);
+        }
+        let edits: Vec<Edit> = (news.states.into_iter())
+            .filter(|(fx, state)| {
+                self.show
+                    .fx(*fx)
+                    .ok()
+                    .and_then(|instance| instance.plugin.as_deref())
+                    .is_some_and(|data| !data.state.is_empty() && data.state != *state)
+            })
+            .map(|(fx, state)| Edit::SetPluginState { fx, state })
+            .collect();
+        if !edits.is_empty() {
+            self.edits(edits, now, out, false);
         }
     }
 
@@ -805,10 +1058,15 @@ impl EngineControl {
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
+        // A new show needs no store.
         let Some(store) = self.store.clone() else {
-            return Response::Failed(Failure::Storage);
+            return match request {
+                ShowRequest::New { name, starter } => self.new_show(name, starter, now, out),
+                _ => Response::Failed(Failure::Storage),
+            };
         };
         match request {
+            ShowRequest::New { name, starter } => self.new_show(name, starter, now, out),
             ShowRequest::List => store.list().map_or_else(
                 |error| Response::Failed(error.failure()),
                 Response::ShowList,
@@ -821,8 +1079,39 @@ impl EngineControl {
                 |error| Response::Failed(error.failure()),
                 Response::ShowChunk,
             ),
+            ShowRequest::SaveAs { name } => {
+                let mut show = self.show.clone();
+                show.id = ShowId::generate();
+                show.name = name;
+                if let Err(error) = store.save(&show) {
+                    return Response::Failed(error.failure());
+                }
+                // Only the ID and the name change, so the plan stays.
+                self.show = show;
+                self.commit(Change::Show(Box::new(self.show.clone())), now, out);
+                Response::Committed(self.revision)
+            }
+            ShowRequest::Delete(id) => store.delete(id).map_or_else(
+                |error| Response::Failed(error.failure()),
+                |()| Response::Done,
+            ),
+            ShowRequest::Rename { show, name } => {
+                if let Err(error) = store.rename(show, &name) {
+                    return Response::Failed(error.failure());
+                }
+                if show == self.show.id {
+                    self.edits(vec![Edit::RenameShow(name)], now, out, false)
+                } else {
+                    Response::Done
+                }
+            }
             ShowRequest::Load(id) => match store.load(id) {
-                Ok(show) => self.install_show(show, now, out),
+                Ok(mut show) => {
+                    show.pointers.undo = false;
+                    show.generator.on = false;
+                    show.talkback.on = false;
+                    self.install_show(show, now, out)
+                }
                 Err(error) => Response::Failed(error.failure()),
             },
             ShowRequest::Upload(chunk) => {
@@ -856,6 +1145,52 @@ impl EngineControl {
         }
     }
 
+    /// Answers a preset request from the preset store. It never changes the
+    /// running show. With no store, the factory presets list and read, and
+    /// a save fails as a show save does.
+    fn preset_request(&self, request: PresetRequest) -> Response {
+        let failed = |error: StoreError| Response::Failed(error.failure());
+        let done = |result: Result<(), StoreError>| result.map_or_else(failed, |()| Response::Done);
+        match request {
+            PresetRequest::List { filter, offset } => self
+                .presets
+                .list(filter, offset)
+                .map_or_else(failed, Response::PresetList),
+            PresetRequest::Get(id) => self
+                .presets
+                .get(id)
+                .map_or_else(failed, |preset| Response::Preset(Box::new(preset))),
+            PresetRequest::Save(preset) => done(self.presets.save(&preset)),
+            PresetRequest::Rename { preset, name } => done(self.presets.rename(preset, &name)),
+            PresetRequest::Delete(id) => done(self.presets.delete(id)),
+        }
+    }
+
+    /// Makes a new show from `starter` for the current I/O channels, with
+    /// the running show's rate and clock, and installs it as a load does.
+    fn new_show(
+        &mut self,
+        name: String,
+        starter: Starter,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        let io = self.plan_config.io;
+        let mut show = Show::new(
+            ShowId::generate(),
+            name,
+            self.show.rate,
+            self.show.clock.clone(),
+        );
+        match starter
+            .edits(io.inputs, io.outputs)
+            .and_then(|edits| show.apply(&edits))
+        {
+            Ok(()) => self.install_show(show, now, out),
+            Err(error) => self.invalid(error),
+        }
+    }
+
     /// Makes `candidate` the running show, as a show load does: it needs
     /// admission and cancels every ramp.
     fn install_show(&mut self, candidate: Show, now: Instant, out: &mut Vec<Outgoing>) -> Response {
@@ -871,6 +1206,8 @@ impl EngineControl {
             return self.rejected(reasons);
         }
         self.recall_ends.clear();
+        self.undo = None;
+        self.talker = Talker::Nobody;
         let before = std::mem::replace(&mut self.show, candidate);
         self.sync_plugins(&before);
         self.commit(Change::Show(Box::new(self.show.clone())), now, out);
@@ -880,146 +1217,128 @@ impl EngineControl {
         Response::Committed(self.revision)
     }
 
-    fn scene_request(
-        &mut self,
-        request: SceneRequest,
-        now: Instant,
-        out: &mut Vec<Outgoing>,
-    ) -> Response {
-        let edit = match request {
-            SceneRequest::Store {
-                id,
-                number,
-                name,
-                ramp,
-                scope,
-            } => {
-                if self.show.scenes.iter().any(|scene| scene.id == id) {
-                    return self.invalid(ModelError::DuplicateId(ObjectRef::Scene(id)));
-                }
-                Edit::PutScene(Scene::capture(&self.show, id, number, name, ramp, scope))
+    /// Applies the meter subscriptions of every client: the FX detail
+    /// meters, the output meters, the analyser slots and key listen, in
+    /// every plan that the lead may run.
+    fn request_meters(&mut self) {
+        let ids = self.client_ids();
+        let clients = || ids.iter().map(|id| &self.clients[id]);
+        let mut fx: Vec<FxId> = clients().flat_map(|client| client.fx.clone()).collect();
+        fx.sort_unstable();
+        fx.dedup();
+        self.meter_fx = fx;
+        self.meter_outputs = clients().any(|client| client.outputs);
+        let mut wanted: Vec<SpectrumTap> = Vec::new();
+        for tap in clients().filter_map(|client| client.spectrum) {
+            if !wanted.contains(&tap) {
+                wanted.push(tap);
             }
-            SceneRequest::Update(id) => {
-                let scene = match self.show.scene(id) {
-                    Ok(scene) => scene,
-                    Err(error) => return self.invalid(error),
-                };
-                Edit::PutScene(Scene::capture(
-                    &self.show,
-                    id,
-                    scene.number,
-                    scene.name.clone(),
-                    scene.ramp,
-                    scene.scope.clone(),
-                ))
-            }
-            SceneRequest::Scope { scene, scope } => {
-                let mut scene = match self.show.scene(scene) {
-                    Ok(scene) => scene.clone(),
-                    Err(error) => return self.invalid(error),
-                };
-                scene.scope = scope;
-                Edit::PutScene(scene)
-            }
-            SceneRequest::Safes(safes) => Edit::SetSafes(safes),
-            SceneRequest::Recall(id) => {
-                let scene = match self.show.scene(id) {
-                    Ok(scene) => scene.clone(),
-                    Err(error) => return self.invalid(error),
-                };
-                return self.recall(&scene, now, out);
-            }
-        };
-        self.edits(vec![edit], now, out, false)
+        }
+        self.spectrum_wanted = wanted.len();
+        self.analyser.assign(&wanted);
+        self.listen = clients().find_map(|client| client.listen);
+        for plan in &self.plans {
+            self.request_plan_meters(plan);
+        }
     }
 
-    fn recall(&mut self, scene: &Scene, now: Instant, out: &mut Vec<Outgoing>) -> Response {
-        let mut current = self.show.clone();
-        for (target, value) in self.ramps.values(now) {
-            let _ = current.apply_sets(&[ParamSet {
-                target,
-                value: ParamValue::Number(value),
-                ramp: None,
-            }]);
+    /// Applies the meter subscriptions to one plan. No allocation.
+    fn request_plan_meters(&self, plan: &Plan) {
+        plan.meters().request(&self.meter_fx, self.meter_outputs);
+        plan.request_listen(self.listen);
+        for slot in 0..SPECTRUM_TAPS {
+            let source = self.analyser.tap(slot).and_then(|tap| plan.tap_source(tap));
+            plan.request_tap(slot, source);
         }
-        // The model plan puts continuous values and mute-on at the start and
-        // every other switch at the end.
-        let mut recall = current.plan_recall(scene);
-        // A scene can match the intermediate value but not the show's old target.
-        let model_recall = self.show.plan_recall(scene);
-        let planned = |recall: &RecallPlan, set: &ParamSet| {
-            recall
-                .start
-                .iter()
-                .chain(&recall.end)
-                .any(|existing| existing.target == set.target)
-        };
-        for set in model_recall.start {
-            if !planned(&recall, &set) {
-                recall.start.push(set);
-            }
-        }
-        for set in model_recall.end {
-            if !planned(&recall, &set) {
-                recall.end.push(set);
-            }
-        }
-        let mut start = recall.start;
-        for setting in &scene.values {
-            if let Some(strip) = self.show.owner(&setting.target)
-                && let Some(group) = setting.target.group()
-                && scene.scope.contains(strip, group)
-                && !self.show.safes.contains(strip, group)
-                && self
-                    .show
-                    .param(&setting.target)
-                    .is_ok_and(|(_, spec)| spec.accepts(setting.value))
-            {
-                // The endpoint may be due but not sent by a tick yet.
-                if let Some(value) = self.ramps.value(&setting.target, now) {
-                    self.queue_param(setting.target, ParamValue::Number(value));
-                }
-                self.cancel_target(&setting.target);
-            }
-        }
-        if scene.ramp == Ramp::ZERO {
-            start.extend(recall.end);
-            return self.sets(start, now, out);
-        }
-        let previous = start
-            .iter()
-            .map(|set| current.param(&set.target).ok().map(|(value, _)| value))
-            .collect();
-        let response = self.sets_from(start, previous, now, out);
-        if !recall.end.is_empty() {
-            self.recall_ends.push((
-                now + Duration::from_millis(u64::from(scene.ramp.ms())),
-                recall.end,
-            ));
-        }
-        response
     }
 
-    fn publish_meters(&self, out: &mut Vec<Outgoing>) {
+    fn publish_meters(&mut self, out: &mut Vec<Outgoing>) {
         let installed = self.link.installed();
         let Some(plan) = self.plans.iter().find(|plan| plan.id() == installed) else {
             return;
         };
-        // Drain every installed strip each interval, even with no subscriber.
-        let meters = plan.meters().read_all();
+        let meters = plan.meters();
+        // Drain every installed strip and the cue bus each interval, even
+        // with no subscriber.
+        let strips = meters.read_all();
+        let cue = meters.read_cue();
+        let outputs = if self.meter_outputs {
+            meters.read_outputs()
+        } else {
+            Vec::new()
+        };
+        let fx = meters.read_fx(&self.meter_fx);
+        let mut spectra = Vec::new();
+        for slot in 0..SPECTRUM_TAPS {
+            let Some(tap) = self.analyser.tap(slot) else {
+                continue;
+            };
+            let bands = if plan.tap_source(tap).is_some() {
+                self.analyser.bands(slot)
+            } else {
+                self.analyser.clear(slot);
+                vec![f32::NEG_INFINITY; SPECTRUM_BANDS]
+            };
+            spectra.push((tap, bands));
+        }
+        let refused = TapLimit {
+            needed: u16::try_from(self.spectrum_wanted).unwrap_or(u16::MAX),
+            available: u16::try_from(SPECTRUM_TAPS).unwrap_or(u16::MAX),
+        };
         for to in self.client_ids() {
             let client = &self.clients[&to];
-            if !client.meters.is_empty() {
-                let strips = meters
-                    .iter()
+            if !client.wants_meters() {
+                continue;
+            }
+            let spectrum = client.spectrum.map(|tap| {
+                match spectra.iter().find(|(running, _)| *running == tap) {
+                    Some((_, bands)) => Spectrum {
+                        tap,
+                        bands: bands.clone(),
+                        refused: None,
+                    },
+                    None => Spectrum {
+                        tap,
+                        bands: Vec::new(),
+                        refused: Some(refused),
+                    },
+                }
+            });
+            let mut fx: Vec<FxMeters> = (fx.iter())
+                .filter(|meter| client.fx.binary_search(&meter.fx).is_ok())
+                .cloned()
+                .collect();
+            if let Some(racks) = &mut self.racks {
+                let Some(client) = self.clients.get_mut(&to) else {
+                    continue;
+                };
+                for meter in &mut fx {
+                    let since = client.texts.get(&meter.fx).copied().unwrap_or(0);
+                    if let Some((live, mark)) = racks.host.live(meter.fx, since) {
+                        client.texts.insert(meter.fx, mark);
+                        meter.plugin = Some(live);
+                    }
+                }
+            }
+            let client = &self.clients[&to];
+            let frame = MeterFrame {
+                strips: (strips.iter())
                     .filter(|meter| client.meters.contains(&meter.strip))
                     .cloned()
-                    .collect();
-                out.push(Outgoing {
-                    to,
-                    message: EngineMessage::Meters(MeterFrame { strips }),
-                });
-            }
+                    .collect(),
+                cue: if client.cue { cue.clone() } else { Vec::new() },
+                outputs: if client.outputs {
+                    outputs.clone()
+                } else {
+                    Vec::new()
+                },
+                fx,
+                spectrum,
+            };
+            out.push(Outgoing {
+                to,
+                message: EngineMessage::Meters(frame),
+            });
         }
     }
 
@@ -1144,6 +1463,24 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::RemoveStream(_)
             | Edit::SetReceiveDelay(_)
             | Edit::SetPluginState { .. }
+            | Edit::PutLayer(_)
+            | Edit::RemoveLayer(_)
+            | Edit::MoveLayer { .. }
+            | Edit::SetLayerSize(_)
+            | Edit::SetScenePointers(_)
+            | Edit::AddDca { .. }
+            | Edit::AddMuteGroup { .. }
+            | Edit::RemoveGroup(_)
+            | Edit::MoveGroup { .. }
+            | Edit::SetMember { .. }
+            | Edit::RenameGroup { .. }
+            | Edit::SetDcaColour { .. }
+            | Edit::SetSoloMode(_)
+            | Edit::PutSoftKey { .. }
+            | Edit::RemoveSoftKey(_)
+            | Edit::MoveSoftKey { .. }
+            | Edit::SetTalkbackDim(_)
+            | Edit::UpdateFxInScenes { .. }
     )
 }
 
@@ -1185,10 +1522,16 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
             Edit::SetBusProfile { bus, .. }
             | Edit::MoveBus { bus, .. }
             | Edit::RemoveBus(bus)
+            | Edit::SetSignalBus { bus, .. }
             | Edit::SetCueSource(lambda_model::CueSource::Bus(bus)) => {
                 objects.push(ObjectRef::Bus(*bus));
             }
-            Edit::MoveFx { fx, .. } | Edit::RemoveFx(fx) => objects.push(ObjectRef::Fx(*fx)),
+            Edit::MoveFx { fx, .. }
+            | Edit::RemoveFx(fx)
+            | Edit::SetKey { fx, .. }
+            | Edit::SetFxDisabled { fx, .. } => {
+                objects.push(ObjectRef::Fx(*fx));
+            }
             Edit::PatchOutput(patch) => match patch.source {
                 OutputSource::Bus(bus) => objects.push(ObjectRef::Bus(bus)),
                 OutputSource::Direct { channel, .. } => objects.push(ObjectRef::Channel(channel)),
@@ -1208,6 +1551,7 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
                 }
             }
             Edit::PatchInput(patch) => objects.push(ObjectRef::Channel(patch.channel)),
+            Edit::SetWidth { strip, .. } => objects.push((*strip).into()),
             Edit::UnpatchInput { channel, .. }
             | Edit::MoveChannel { channel, .. }
             | Edit::RemoveChannel(channel) => objects.push(ObjectRef::Channel(*channel)),
@@ -1218,6 +1562,9 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
     objects.dedup();
     objects
 }
+
+#[path = "scenes.rs"]
+mod scenes;
 
 #[cfg(test)]
 #[path = "tests.rs"]

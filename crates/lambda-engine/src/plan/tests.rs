@@ -8,8 +8,8 @@ use std::time::Duration;
 use lambda_dsp::{FxKind, ParamId, SampleRate, Width};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, DirectTap, FxId,
-    FxInstance, InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource, Show, ShowId, Solo,
-    SourceSide, StripRef, Tap,
+    FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, Show, ShowId, Solo, SourceSide,
+    StripRef, Tap,
 };
 
 use super::layout::Job;
@@ -57,8 +57,7 @@ fn new_show() -> Show {
 /// Adds a channel fed by `input` (and the next input if stereo).
 fn add_channel(show: &mut Show, width: Width, input: u16) -> StripRef {
     let id = ChannelId::generate();
-    show.channels
-        .push(Channel::new(id, "ch", width, InsertCount::Four));
+    show.channels.push(Channel::new(id, "ch", width));
     show.patch.inputs.push(InputPatch {
         channel: id,
         side: SourceSide::A,
@@ -277,6 +276,118 @@ fn compensation_aligns_bus_sources() {
             assert!(sample.abs() < 1e-6, "frame {frame}: {sample}");
         }
     }
+}
+
+/// A bus that takes its pre-fader sources before the inserts gets the
+/// signal before an EQ boost, and it is aligned with a post-fader source
+/// that has 32 frames of insert latency. The sending strips keep the
+/// pre-insert tap buffer that direct outputs use. A tap change to the
+/// post-fader tap crossfades to the shorter delay and stays aligned.
+#[test]
+fn a_pre_insert_point_takes_sources_before_the_inserts_aligned() {
+    let mut show = new_show();
+    let boosted = add_channel(&mut show, Width::Mono, 0);
+    let saturated = add_channel(&mut show, Width::Mono, 1);
+    let bus = add_bus(&mut show, Width::Mono, Some(0));
+    show.buses[0].pre_point = lambda_model::PreFaderPoint::BeforeInserts;
+    add_fx(&mut show, boosted, FxKind::EqBand, &[(3, 6.0)]);
+    // Mix 0%: the kernel output is the input delayed by its latency.
+    add_fx(&mut show, saturated, FxKind::ToneSaturation, &[(5, 0.0)]);
+    add_send(&mut show, boosted, bus, Tap::PreFader, 0.0, 0.0);
+    add_send(&mut show, saturated, bus, Tap::PostFader, 0.0, 0.0);
+
+    let layout = Layout::new(&show, plan_config(2, 1), crate::FxKinds::ALL);
+    // Every source keeps the buffer: a send may change its tap.
+    assert!(layout.strips[0].pre_insert && layout.strips[1].pre_insert);
+    let delays: Vec<_> = (layout.sources.iter())
+        .map(|source| (source.delay, source.pre_delay))
+        .collect();
+    assert_eq!(delays, [(32, 32), (0, 32)]);
+    assert_eq!(layout.latency(), 32);
+    let mut rig = Rig::new(Plan::build(PlanId(1), layout, &show, 1, None, None), 1);
+    let frames = usize::from(FRAMES);
+    let mut input = Planar::new(2, frames);
+    input.channel_mut(0)[3] = 0.5;
+    input.channel_mut(1)[3] = 0.25;
+    let output = rig.block(&input);
+    for (frame, sample) in output.channel(0).iter().enumerate() {
+        let expected = if frame == 35 { 0.75 } else { 0.0 };
+        assert!((sample - expected).abs() < 1e-6, "frame {frame}: {sample}");
+    }
+
+    // The post-fader tap has the EQ: its first sample differs from the
+    // pre-insert impulse, at the same aligned frame.
+    let slot = rig
+        .plan
+        .param_slot(&lambda_model::ParamRef::Send {
+            from: boosted,
+            to: bus,
+            param: lambda_model::SendParam::Tap,
+        })
+        .expect("a tap slot");
+    rig.plan
+        .apply(slot, lambda_model::ParamValue::Tap(Tap::PostFader));
+    for _ in 0..8 {
+        rig.block(&Planar::new(2, frames));
+    }
+    let output = rig.block(&input);
+    let first = output.channel(0).iter().position(|s| s.abs() > 1e-6);
+    assert_eq!(first, Some(35));
+    assert!((output.channel(0)[35] - 0.75).abs() > 1e-3, "the EQ acts");
+}
+
+/// Bus trim and polarity act on the sum, and the bus delay moves it by
+/// whole samples, uncompensated. A new delay is a parameter set on the
+/// running plan (no recompile): after the 5 ms crossfade an impulse lands
+/// at the new delay.
+#[test]
+fn bus_trim_polarity_and_delay_give_the_specified_samples() {
+    use lambda_model::{BusParam, ParamRef, ParamValue};
+
+    let mut show = new_show();
+    let mono = add_channel(&mut show, Width::Mono, 0);
+    let stereo = add_channel(&mut show, Width::Stereo, 1);
+    let mono_bus = add_bus(&mut show, Width::Mono, Some(0));
+    let stereo_bus = add_bus(&mut show, Width::Stereo, Some(1));
+    add_send(&mut show, mono, mono_bus, Tap::PostFader, 0.0, 0.0);
+    add_send(&mut show, stereo, stereo_bus, Tap::PostFader, 0.0, 0.0);
+    let bus = &mut show.buses[0];
+    bus.trim_db = 6.0;
+    bus.invert[0] = true;
+    bus.delay_ms = 1.0;
+    show.buses[1].invert[1] = true;
+
+    let plan = compile(1, &show, plan_config(3, 3), 1, None);
+    assert_eq!(plan.latency(), 0, "the bus delay is not compensated");
+    let slot = plan
+        .param_slot(&ParamRef::Bus(mono_bus, BusParam::Delay))
+        .expect("the bus delay is a parameter");
+    let mut rig = Rig::new(plan, 1);
+    let frames = usize::from(FRAMES);
+    let mut impulse = Planar::new(3, frames);
+    impulse.channel_mut(0)[3] = 0.25;
+    impulse.channel_mut(1)[3] = 0.25;
+    impulse.channel_mut(2)[3] = 0.25;
+    let first = rig.block(&impulse);
+    let trimmed = -0.25 * lambda_dsp::db_to_gain(6.0);
+    for (frame, sample) in first.channel(0).iter().enumerate() {
+        let expected = if frame == 3 + 48 { trimmed } else { 0.0 };
+        assert!((sample - expected).abs() < 1e-6, "frame {frame}: {sample}");
+    }
+    assert_eq!(first.channel(1)[3].to_bits(), 0.25_f32.to_bits());
+    assert_eq!(first.channel(2)[3].to_bits(), (-0.25_f32).to_bits());
+
+    rig.plan.apply(slot, ParamValue::Number(0.5));
+    for _ in 0..6 {
+        rig.block(&Planar::new(3, frames));
+    }
+    let moved = rig.block(&impulse);
+    let peak = moved
+        .channel(0)
+        .iter()
+        .position(|sample| sample.abs() > 1e-6);
+    assert_eq!(peak, Some(3 + 24));
+    assert!((moved.channel(0)[27] - trimmed).abs() < 1e-6);
 }
 
 /// A stereo channel into a mono bus adds (left + right) / 2. A mono channel
@@ -642,16 +753,16 @@ fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
             let mut insert = super::state::Insert::new(rate, 64, &instance);
             let mut signal = Planar::new(width.channels(), 64);
             signal.fill(0.5);
-            insert.process(&mut signal);
+            insert.process(&mut signal, None, None);
             insert.set_bypass(true);
             for _ in 0..(rate.hz() * 3 / 64) {
                 signal.fill(0.0);
-                insert.process(&mut signal);
+                insert.process(&mut signal, None, None);
             }
             insert.set_bypass(false);
             for _ in 0..(rate.hz() * 2 / 64) {
                 signal.fill(0.0);
-                insert.process(&mut signal);
+                insert.process(&mut signal, None, None);
                 assert!(signal.iter().flatten().all(|&sample| sample == 0.0));
             }
 
@@ -667,12 +778,12 @@ fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
             let mut insert = super::state::Insert::new(rate, 64, &instance);
             for _ in 0..100 {
                 signal.fill(0.5);
-                insert.process(&mut signal);
+                insert.process(&mut signal, None, None);
             }
             for bypass in [true, false, true] {
                 insert.set_bypass(bypass);
                 signal.fill(0.5);
-                insert.process(&mut signal);
+                insert.process(&mut signal, None, None);
                 assert!(
                     signal
                         .iter()
@@ -743,14 +854,21 @@ fn channel_direct_taps_have_their_signal_and_the_declared_latency() {
         let mut impulse = Planar::new(3, usize::from(FRAMES));
         impulse.channel_mut(0)[0] = 0.5;
         let output = rig.block(&impulse);
-        for side in output.iter().take(3) {
+        for side in output.iter().take(3).skip(usize::from(muted)) {
             assert_eq!(side.iter().position(|sample| sample.abs() > 1e-6), Some(44));
         }
-        assert_eq!(
-            output.channel(0),
-            output.channel(2),
-            "bus and pre-fader see the inserts"
-        );
+        if muted {
+            assert!(
+                output.channel(0).iter().all(|sample| *sample == 0.0),
+                "the mute stops the pre-fader send, not the direct outputs"
+            );
+        } else {
+            assert_eq!(
+                output.channel(0),
+                output.channel(2),
+                "bus and pre-fader see the inserts"
+            );
+        }
         let pre_insert = output.channel(1);
         let expected = -0.5 * lambda_dsp::db_to_gain(6.0);
         assert!((pre_insert[44] - expected).abs() < 1e-6);
@@ -871,12 +989,9 @@ fn racks_are_contiguous_plugin_runs_with_one_block_plus_reserve() {
     let eq = FxInstance::new(FxId::generate(), FxKind::Eq4, Width::Mono);
     let eq_id = eq.id;
     show.fx.push(eq);
-    show.channels[0].inserts = vec![
-        plugin(&mut show, PluginPlatform::Native, 3),
-        None,
-        plugin(&mut show, PluginPlatform::Windows, 4),
-        Some(eq_id),
-    ];
+    show.channels[0].inserts[0] = plugin(&mut show, PluginPlatform::Native, 3);
+    show.channels[0].inserts[2] = plugin(&mut show, PluginPlatform::Windows, 4);
+    show.channels[0].inserts[3] = Some(eq_id);
     show.channels[0]
         .sends
         .push(BusSend::new(bus, Tap::PreFader));
@@ -904,4 +1019,96 @@ fn racks_are_contiguous_plugin_runs_with_one_block_plus_reserve() {
     let layout = Layout::new(&show, plan_config(1, 1), placeholders);
     assert!(layout.racks.is_empty());
     assert_eq!(layout.latency(), 0);
+}
+
+/// Spec: the compiler treats the position of a disabled FX as empty. The
+/// layout has the cost and latency of the same show without the instance,
+/// the plan renders the same bits, and the instance has no parameter slot.
+/// Enabled, the instance has its latency again.
+#[test]
+fn a_disabled_fx_is_an_empty_position() {
+    let build = |limiter: Option<bool>| {
+        let mut show = new_show();
+        let channel = add_channel(&mut show, Width::Mono, 0);
+        let bus = add_bus(&mut show, Width::Mono, Some(0));
+        add_send(&mut show, channel, bus, Tap::PostFader, 0.0, 0.0);
+        let limiter = limiter.map(|disabled| {
+            let id = add_fx(&mut show, channel, FxKind::Limiter, &[]);
+            show.fx.last_mut().expect("the limiter").disabled = disabled;
+            id
+        });
+        add_fx(&mut show, channel, FxKind::Eq4, &[]);
+        show.validate().expect("valid");
+        (show, limiter)
+    };
+    let (disabled, limiter) = build(Some(true));
+    let (without, _) = build(None);
+    let (enabled, _) = build(Some(false));
+    let config = plan_config(1, 1);
+    let layout = |show: &Show| Layout::new(show, config, crate::FxKinds::ALL);
+    assert_eq!(layout(&disabled).costs(), layout(&without).costs());
+    assert_eq!(layout(&disabled).latency(), 0);
+    assert_eq!(
+        layout(&enabled).latency(),
+        FxKind::Limiter.latency(SampleRate::Hz48000)
+    );
+
+    let limiter = limiter.expect("the limiter");
+    let plan = compile(1, &disabled, config, 1, None);
+    assert_eq!(
+        plan.param_slot(&lambda_model::ParamRef::FxBypass(limiter)),
+        None
+    );
+    let mut input = Planar::new(1, usize::from(FRAMES));
+    for (i, sample) in input.iter_mut().flatten().enumerate() {
+        *sample = f32::from(u8::try_from(i % 17).unwrap()) / 20.0 - 0.4;
+    }
+    let mut rigs = [disabled, without].map(|show| Rig::new(compile(1, &show, config, 1, None), 1));
+    let renders = rigs
+        .each_mut()
+        .map(|rig| (0..4).map(|_| rig.block(&input)).collect::<Vec<_>>());
+    assert_eq!(bits(&renders[0]), bits(&renders[1]));
+}
+
+/// Spec (architecture 5.1): a disabled instance is not in a rack, and its
+/// position does not split a run, whatever its kind: the plug-ins on both
+/// sides make one rack, without the disabled plug-in's reserve.
+#[test]
+fn a_disabled_insert_between_two_plugins_does_not_split_their_rack() {
+    use lambda_model::{PluginPlatform, PluginRef};
+
+    for middle in [FxKind::Plugin, FxKind::Eq4] {
+        let mut show = new_show();
+        add_channel(&mut show, Width::Mono, 0);
+        let mut ids = Vec::new();
+        for (index, kind) in [FxKind::Plugin, middle, FxKind::Plugin]
+            .into_iter()
+            .enumerate()
+        {
+            let mut fx = if kind == FxKind::Plugin {
+                let reference = PluginRef {
+                    class_id: "C1".into(),
+                    name: "P".into(),
+                    platform: PluginPlatform::Native,
+                    ..PluginRef::default()
+                };
+                FxInstance::plugin(FxId::generate(), Width::Mono, reference)
+            } else {
+                FxInstance::new(FxId::generate(), kind, Width::Mono)
+            };
+            if let Some(plugin) = fx.plugin.as_mut() {
+                plugin.reserve = 1 << index;
+            }
+            fx.disabled = index == 1;
+            show.channels[0].inserts[index] = Some(fx.id);
+            ids.push(fx.id);
+            show.fx.push(fx);
+        }
+        show.validate().expect("valid");
+        let layout = Layout::new(&show, plan_config(1, 1), crate::FxKinds::ALL);
+        let racks: Vec<_> = (layout.racks.iter())
+            .map(|rack| (rack.ids.clone(), rack.reserve))
+            .collect();
+        assert_eq!(racks, [(vec![ids[0], ids[2]], 1 + 4)], "{middle:?}");
+    }
 }

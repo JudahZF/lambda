@@ -1,4 +1,4 @@
-//! The plug-in settings: the plug-in cores, the worker cap and the
+//! The plug-in settings: the plug-in cores (Linux), the worker cap and the
 //! qualification table (product plan sections 04 and 09, P1).
 //!
 //! They live in their own file, `plugins/settings`, in the data directory,
@@ -9,9 +9,12 @@ use std::fmt;
 use std::time::Duration;
 
 use lambda_engine::plan::BlockFrames;
-use lambda_engine::rack::{MixedQualification, Qualification, RackRules, VmQualification};
+use lambda_engine::rack::{
+    MAX_RACK_FRAMES, MixedQualification, Qualification, RackRules, VmQualification,
+};
 use lambda_model::PluginPlatform;
 use lambda_model::cbor::{self, CborError};
+use lambda_protocol::{PluginLimits, RackFloor, RackPlatform};
 
 use crate::paths::{Paths, PathsError, write_atomic};
 
@@ -20,6 +23,13 @@ const VERSION: u16 = 1;
 
 /// The default cap on plug-in worker processes (segments) for one show.
 pub const DEFAULT_MAX_WORKERS: u16 = 16;
+
+/// The largest worker cap that a client can set. The worker ABI has no
+/// limit of its own; a show has at most 64 racks.
+pub const MAX_WORKER_CAP: u16 = 64;
+
+/// The largest rack time floor that a client can set, in µs.
+pub const MAX_FLOOR_US: u32 = 100_000;
 
 /// The platforms of a qualification row: one worker build, or mixed racks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -43,6 +53,34 @@ impl QualifiedPlatform {
             Self::WindowsVm => "windows-vm",
         }
     }
+
+    /// True if this system runs racks of the platform: Windows plug-ins
+    /// run under Wine on Linux only.
+    fn runs(self) -> bool {
+        self == Self::Native || cfg!(target_os = "linux")
+    }
+}
+
+impl From<RackPlatform> for QualifiedPlatform {
+    fn from(platform: RackPlatform) -> Self {
+        match platform {
+            RackPlatform::Native => Self::Native,
+            RackPlatform::Windows => Self::Windows,
+            RackPlatform::Mixed => Self::Mixed,
+            RackPlatform::WindowsVm => Self::WindowsVm,
+        }
+    }
+}
+
+impl From<QualifiedPlatform> for RackPlatform {
+    fn from(platform: QualifiedPlatform) -> Self {
+        match platform {
+            QualifiedPlatform::Native => Self::Native,
+            QualifiedPlatform::Windows => Self::Windows,
+            QualifiedPlatform::Mixed => Self::Mixed,
+            QualifiedPlatform::WindowsVm => Self::WindowsVm,
+        }
+    }
 }
 
 /// One row of the qualification table: a platform at a block size passed
@@ -58,9 +96,11 @@ pub struct QualifiedBlock {
     pub floor: Duration,
 }
 
-/// The default qualification table: the P1 smoke runs on a Ryzen 5 9600X at
-/// 96 kHz (2-minute runs under load). These are smoke values; the 8-hour
-/// soaks replace them.
+/// The default qualification table of this system, as (platform, block,
+/// floor in µs).
+///
+/// Linux: the P1 smoke runs on a Ryzen 5 9600X at 96 kHz (2-minute runs
+/// under load). These are smoke values; the 8-hour soaks replace them.
 ///
 /// - Native: clean from 100 µs at 32 frames, 200 µs at 64, 267 µs at 128.
 ///   Not clean at 12; at 24 only with a whole block.
@@ -68,31 +108,68 @@ pub struct QualifiedBlock {
 ///   whole block (333 µs), so not qualified there.
 /// - Mixed: clean only at 128 frames, at 533 µs. The floor is that window
 ///   less one hop margin (167 µs at 128 frames and 96 kHz).
+#[cfg(target_os = "linux")]
+const TABLE: &[(QualifiedPlatform, u16, u64)] = &[
+    (QualifiedPlatform::Native, 32, 100),
+    (QualifiedPlatform::Native, 64, 200),
+    (QualifiedPlatform::Native, 128, 267),
+    (QualifiedPlatform::Windows, 64, 200),
+    (QualifiedPlatform::Windows, 128, 133),
+    (QualifiedPlatform::Mixed, 128, 367),
+];
+
+/// macOS: 60 s step-down runs on 10 November 2026 on one `MacBook` Pro
+/// (M4 Pro, macOS 27.2, mostly on battery), with one plug-in, Lambda Test FX, in a
+/// native rack: `best_path --rack-window`, 48 kHz on the loopback device
+/// `BlackHole 64ch`, while the user's own Lambda app ran. The cap counts a
+/// completion later than the capped window after the publication as a
+/// miss. At 32, 64, 128 and 256 frames, every window from 150 µs to a whole
+/// block ran with no rack miss, fault or replacement. 100 µs missed at 32,
+/// 128 and 256 frames, and at 64 frames once at a worker's start; 75 and
+/// 50 µs missed at every block size. Each floor is twice the shortest clean
+/// window: 300 µs. One more 60 s run at 300 µs was clean at 32, 64 (the
+/// front-of-house show, the rack on Main) and 128 frames, but had one miss
+/// at 256 frames, so 256 is not qualified. These are smoke values, not
+/// soaks. macOS runs no Windows plug-ins, so it has no Windows or mixed
+/// rows.
+#[cfg(target_os = "macos")]
+const TABLE: &[(QualifiedPlatform, u16, u64)] = &[
+    (QualifiedPlatform::Native, 32, 300),
+    (QualifiedPlatform::Native, 64, 300),
+    (QualifiedPlatform::Native, 128, 300),
+];
+
+/// Other systems run no plug-ins.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const TABLE: &[(QualifiedPlatform, u16, u64)] = &[];
+
+/// What the default table is, for `lambda-engine serve`.
+#[cfg(target_os = "linux")]
+const TABLE_SOURCE: &str = "P1 smoke values, 96 kHz, until the 8-hour soaks";
+#[cfg(not(target_os = "linux"))]
+const TABLE_SOURCE: &str = "macOS smoke values: 60 s step-down runs of Lambda Test FX on one M4 Pro \
+     mostly on battery, BlackHole 64ch at 48 kHz, another Lambda app running, 10 November 2026";
+
+/// The default qualification table ([`TABLE`]).
 pub fn default_table() -> Vec<QualifiedBlock> {
-    [
-        (QualifiedPlatform::Native, 32, 100),
-        (QualifiedPlatform::Native, 64, 200),
-        (QualifiedPlatform::Native, 128, 267),
-        (QualifiedPlatform::Windows, 64, 200),
-        (QualifiedPlatform::Windows, 128, 133),
-        (QualifiedPlatform::Mixed, 128, 367),
-    ]
-    .into_iter()
-    .filter_map(|(platform, block, micros)| {
-        Some(QualifiedBlock {
-            platform,
-            block: BlockFrames::new(block)?,
-            floor: Duration::from_micros(micros),
+    TABLE
+        .iter()
+        .filter_map(|&(platform, block, micros)| {
+            Some(QualifiedBlock {
+                platform,
+                block: BlockFrames::new(block)?,
+                floor: Duration::from_micros(micros),
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 /// The plug-in settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginSettings {
-    /// The CPU cores for plug-in workers. The DSP pool does not use them.
-    /// Empty: racks are refused (`PluginCores`).
+    /// The CPU cores for plug-in workers (Linux). The DSP pool does not use
+    /// them. Empty on Linux: racks are refused (`PluginCores`). macOS has
+    /// no core pinning and ignores them.
     pub cores: Vec<usize>,
     /// The most worker processes for one show.
     pub max_workers: u16,
@@ -194,6 +271,66 @@ impl PluginSettings {
         self.table.clone().unwrap_or_else(default_table)
     }
 
+    /// Sets the floor of the row of `platform` at `block` in the table in
+    /// use, or adds the row: that qualifies a new block size, at the
+    /// operator's risk. The whole table is stored then; a table equal to
+    /// the default is stored as `None`, so later defaults reach it.
+    ///
+    /// # Errors
+    /// The block is not 1 to [`MAX_RACK_FRAMES`], the floor is not 1 to
+    /// [`MAX_FLOOR_US`] µs, or this system does not run the platform.
+    pub fn set_floor(
+        &mut self,
+        platform: QualifiedPlatform,
+        block: u16,
+        floor_us: u32,
+    ) -> Result<(), String> {
+        let block = BlockFrames::new(block)
+            .filter(|block| block.get() <= MAX_RACK_FRAMES)
+            .ok_or(format!(
+                "the rack block size must be 1 to {MAX_RACK_FRAMES} frames"
+            ))?;
+        if !(1..=MAX_FLOOR_US).contains(&floor_us) {
+            return Err(format!("the rack time must be 1 to {MAX_FLOOR_US} µs"));
+        }
+        if !platform.runs() {
+            return Err(format!("this engine runs no {} racks", platform.name()));
+        }
+        let floor = Duration::from_micros(u64::from(floor_us));
+        let mut table = self.table();
+        match (table.iter_mut()).find(|row| row.platform == platform && row.block == block) {
+            Some(row) => row.floor = floor,
+            None => table.push(QualifiedBlock {
+                platform,
+                block,
+                floor,
+            }),
+        }
+        table.sort_by_key(|row| (row.platform, row.block.get()));
+        let mut default = default_table();
+        default.sort_by_key(|row| (row.platform, row.block.get()));
+        self.table = (table != default).then_some(table);
+        Ok(())
+    }
+
+    /// The limits as clients read them: the rows of the platforms that
+    /// this system runs, each marked when it is not a default row.
+    pub fn limits(&self) -> PluginLimits {
+        let default = default_table();
+        PluginLimits {
+            rows: (self.table().iter())
+                .filter(|row| row.platform.runs())
+                .map(|row| RackFloor {
+                    platform: row.platform.into(),
+                    block: row.block.get(),
+                    floor_us: u32::try_from(row.floor.as_micros()).unwrap_or(u32::MAX),
+                    changed: !default.contains(row),
+                })
+                .collect(),
+            max_workers: self.max_workers,
+        }
+    }
+
     /// The admission rules for the engine.
     pub fn rules(&self) -> RackRules {
         let table = self.table();
@@ -227,7 +364,8 @@ impl PluginSettings {
                 })
                 .collect(),
             max_workers: self.max_workers,
-            cores: self.cores.clone(),
+            // macOS has no core pinning: the system places the workers.
+            worker_cores: !self.cores.is_empty() || !cfg!(target_os = "linux"),
         }
     }
 }
@@ -244,10 +382,7 @@ pub struct TableText<'a> {
 impl fmt::Display for TableText<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.default {
-            writeln!(
-                f,
-                "Plug-in qualification (P1 smoke values, 96 kHz, until the 8-hour soaks):"
-            )?;
+            writeln!(f, "Plug-in qualification ({TABLE_SOURCE}):")?;
         } else {
             writeln!(f, "Plug-in qualification (from the plug-in settings):")?;
         }
@@ -339,6 +474,7 @@ mod tests {
 
     /// Spec (P1 defaults): native at 32, 64 and 128 frames, Windows at 64
     /// and 128 only, mixed racks at 128 only, with the measured floors.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_default_table_gives_the_p1_rules() {
         let rules = PluginSettings::default().rules();
@@ -356,7 +492,92 @@ mod tests {
         );
         assert_eq!(rules.mixed_floor(block(64)), None);
         assert_eq!(rules.mixed_floor(block(128)), Some(us(367)));
-        assert!(rules.cores.is_empty(), "no plug-in cores until configured");
+        assert!(!rules.worker_cores, "no plug-in cores until configured");
+    }
+
+    /// Spec (macOS defaults, measured on 10 November 2026): native racks at
+    /// 32, 64 and 128 frames with a 300 µs floor (twice the shortest clean
+    /// window), nothing else. Racks need no plug-in cores.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_default_macos_table_qualifies_only_the_measured_native_blocks() {
+        let rules = PluginSettings::default().rules();
+        let block = |frames| BlockFrames::new(frames).unwrap();
+        let native = |frames| rules.floor(PluginPlatform::Native, block(frames));
+        let us = Duration::from_micros;
+        assert_eq!(
+            [12, 24, 32, 64, 128, 256].map(native),
+            [
+                None,
+                None,
+                Some(us(300)),
+                Some(us(300)),
+                Some(us(300)),
+                None
+            ]
+        );
+        assert!([32, 64, 128].into_iter().all(|frames| {
+            rules
+                .floor(PluginPlatform::Windows, block(frames))
+                .is_none()
+        }));
+        assert!(rules.mixed.is_empty());
+        assert!(rules.worker_cores);
+    }
+
+    /// One changed row stores the whole table in use with that row; a row
+    /// back at its default value, or a reset, stores `None`, so a later
+    /// change of the defaults reaches this machine.
+    #[test]
+    fn a_changed_floor_stores_the_table_and_the_default_stays_none() {
+        let mut settings = PluginSettings::default();
+        let first = default_table()[0];
+        let micros = u32::try_from(first.floor.as_micros()).unwrap();
+        settings
+            .set_floor(first.platform, first.block.get(), micros + 7)
+            .unwrap();
+        let table = settings
+            .table
+            .clone()
+            .expect("a changed row stores the table");
+        assert_eq!(table.len(), default_table().len());
+        let changed: Vec<_> = settings
+            .limits()
+            .rows
+            .iter()
+            .filter(|row| row.changed)
+            .copied()
+            .collect();
+        assert_eq!(
+            changed,
+            [RackFloor {
+                platform: first.platform.into(),
+                block: first.block.get(),
+                floor_us: micros + 7,
+                changed: true,
+            }]
+        );
+        settings
+            .set_floor(first.platform, first.block.get(), micros)
+            .unwrap();
+        assert_eq!(settings.table, None, "the default again");
+
+        settings
+            .set_floor(QualifiedPlatform::Native, 256, 900)
+            .unwrap();
+        let rules = settings.rules();
+        assert_eq!(
+            rules.floor(PluginPlatform::Native, BlockFrames::new(256).unwrap()),
+            Some(Duration::from_micros(900)),
+            "a new block size is qualified"
+        );
+        for (block, floor) in [(0, 100), (257, 100), (64, 0), (64, MAX_FLOOR_US + 1)] {
+            assert!(
+                settings
+                    .set_floor(QualifiedPlatform::Native, block, floor)
+                    .is_err()
+            );
+        }
     }
 
     /// The settings survive a restart, and the options parse.

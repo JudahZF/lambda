@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use lambda_dsp::FxKind;
-use lambda_model::{ModelError, Show, ShowId};
+use lambda_model::{ModelError, PluginPlatform, Show, ShowId};
 use lambda_protocol::{Backend, EngineId, Reason};
 
 use crate::control::EngineControl;
@@ -18,33 +18,71 @@ use crate::store::ShowStore;
 pub const DEFAULT_HISTORY: usize = 1024;
 
 /// The FX kinds this engine runs. Other kinds remain pass-through placeholders.
+///
+/// It also holds the plug-in platforms that run when [`FxKind::Plugin`]
+/// runs: a plug-in of another platform is a placeholder too, and makes no
+/// rack. Every platform runs by default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FxKinds(u16);
+pub struct FxKinds {
+    kinds: u32,
+    /// One bit per [`PluginPlatform`] that does not run.
+    skipped: u8,
+}
 
 impl FxKinds {
     /// No kernels enabled.
-    pub const NONE: Self = Self(0);
+    pub const NONE: Self = Self {
+        kinds: 0,
+        skipped: 0,
+    };
     /// Every kernel in the catalogue enabled.
     pub const ALL: Self = {
-        let mut bits = 0;
+        let mut kinds = 0;
         let mut i = 0;
         while i < FxKind::ALL.len() {
-            bits |= 1 << FxKind::ALL[i] as u16;
+            kinds |= 1 << FxKind::ALL[i] as u32;
             i += 1;
         }
-        Self(bits)
+        Self { kinds, skipped: 0 }
     };
 
     /// True when this kind runs a kernel.
     pub const fn contains(self, kind: FxKind) -> bool {
-        self.0 & (1 << kind as u16) != 0
+        self.kinds & (1 << kind as u32) != 0
     }
 
     /// Enables or disables one kind.
     #[must_use]
     pub const fn with(self, kind: FxKind, enabled: bool) -> Self {
-        let bit = 1 << kind as u16;
-        Self(if enabled { self.0 | bit } else { self.0 & !bit })
+        let bit = 1 << kind as u32;
+        Self {
+            kinds: if enabled {
+                self.kinds | bit
+            } else {
+                self.kinds & !bit
+            },
+            skipped: self.skipped,
+        }
+    }
+
+    /// True when plug-ins of `platform` run in racks.
+    pub const fn runs_plugins(self, platform: PluginPlatform) -> bool {
+        self.contains(FxKind::Plugin) && self.skipped & (1 << platform as u8) == 0
+    }
+
+    /// Runs the plug-ins of `platform` in racks, or keeps them as
+    /// placeholders.
+    #[must_use]
+    pub const fn with_platform(self, platform: PluginPlatform, enabled: bool) -> Self {
+        let bit = 1 << platform as u8;
+        Self {
+            kinds: self.kinds,
+            skipped: if enabled {
+                self.skipped & !bit
+            } else {
+                self.skipped | bit
+            },
+        }
     }
 }
 

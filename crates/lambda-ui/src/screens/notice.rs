@@ -1,9 +1,11 @@
-//! The fault lines and the words for notices, reasons and objects.
+//! The banners and the words for notices, reasons and objects.
 
 use egui::{Align2, Pos2, Sense, Ui};
 use lambda_model::{
-    BusId, BusParam, ChannelParam, Edit, FxId, FxKind, InsertSlot, IoChannel, ModelError,
-    ObjectRef, ParamRef, SceneId, SendParam, Show, SourceSide, StreamId, StripRef, TemplateId,
+    BusId, BusParam, ChannelParam, CueParam, Edit, FxId, GeneratorParam, InsertSlot, IoChannel,
+    MAX_DCAS, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS, ModelError, ObjectRef,
+    ParamRef, STRIP_INSERTS, SceneId, SendParam, Show, Signal, SourceSide, StreamId, StripRef,
+    TalkbackParam, TemplateId,
 };
 use lambda_protocol::{
     ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, ProtectSide,
@@ -14,8 +16,9 @@ use uuid::Uuid;
 use crate::app::{Cx, HostNotice, NoticeAction, NoticeLevel, Overlay};
 use crate::connect::ConnectError;
 use crate::mirror::{Notice, Rejection};
+use crate::screens::mixer;
 use crate::theme::widgets::{action, dim_action, galley, paint_text};
-use crate::theme::{Role, Token, space};
+use crate::theme::{HAIRLINE, Role, Token, radius, space};
 
 /// A short form of an object ID, for an object with no name here: its
 /// last eight hex digits.
@@ -51,9 +54,8 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
         ObjectRef::Channel(id) => strip_name(StripRef::Channel(id)),
         ObjectRef::Bus(id) => strip_name(StripRef::Bus(id)),
         ObjectRef::Fx(id) => match fx_place(show, edits, id) {
-            Some((kind, slot)) => format!(
-                "{} on {} insert {}",
-                kind.name(),
+            Some((name, slot)) => format!(
+                "{name} on {} insert {}",
                 strip_name(slot.strip),
                 u16::from(slot.index) + 1
             ),
@@ -79,23 +81,42 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
                 || format!("AES67 stream {}", short_id(id.0)),
                 |(_, session)| format!("AES67 stream {session}"),
             ),
+        ObjectRef::Layer(id) => show
+            .and_then(|show| show.layers.layers.iter().position(|l| l.id == id))
+            .map_or_else(
+                || format!("layer {}", short_id(id.0)),
+                |index| format!("layer {}", mixer::letter(index)),
+            ),
+        ObjectRef::Dca(id) => show
+            .and_then(|show| show.dca(id).ok())
+            .map_or_else(|| format!("DCA {}", short_id(id.0)), |dca| dca.name.clone()),
+        ObjectRef::MuteGroup(id) => show.and_then(|show| show.mute_group(id).ok()).map_or_else(
+            || format!("mute group {}", short_id(id.0)),
+            |group| group.name.clone(),
+        ),
+        ObjectRef::SoftKey(id) => show
+            .and_then(|show| show.soft_keys.iter().position(|key| key.id == id))
+            .map_or_else(
+                || format!("soft key {}", short_id(id.0)),
+                |index| format!("soft key {}", index + 1),
+            ),
     }
 }
 
-/// The kind and insert position of an FX instance: from the show, or from
+/// The name and insert position of an FX instance: from the show, or from
 /// the edits that were to create it.
-fn fx_place(show: Option<&Show>, edits: &[Edit], id: FxId) -> Option<(FxKind, InsertSlot)> {
+fn fx_place(show: Option<&Show>, edits: &[Edit], id: FxId) -> Option<(String, InsertSlot)> {
     let existing = show.and_then(|show| {
-        let kind = show.fx(id).ok()?.kind;
+        let name = show.fx(id).ok()?.name().to_owned();
         let strip = show.fx_owner(id)?;
         let inserts = show.strip(strip).ok()?.inserts();
         let index = inserts.iter().position(|fx| *fx == Some(id))?;
         let index = u8::try_from(index).ok()?;
-        Some((kind, InsertSlot { strip, index }))
+        Some((name, InsertSlot { strip, index }))
     });
     existing.or_else(|| {
         edits.iter().find_map(|edit| match edit {
-            Edit::CreateFx { fx, slot } if fx.id == id => Some((fx.kind, *slot)),
+            Edit::CreateFx { fx, slot } if fx.id == id => Some((fx.name().to_owned(), *slot)),
             _ => None,
         })
     })
@@ -103,7 +124,7 @@ fn fx_place(show: Option<&Show>, edits: &[Edit], id: FxId) -> Option<(FxKind, In
 
 /// The operator name of a parameter: `Vox fader`, `Threshold of
 /// Compressor on Vox insert 1`.
-fn param_name(show: Option<&Show>, target: ParamRef) -> String {
+pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
     let name = |object: ObjectRef| object_name(show, &[], object);
     match target {
         ParamRef::Channel(id, param) => {
@@ -116,6 +137,8 @@ fn param_name(show: Option<&Show>, target: ParamRef) -> String {
                 ChannelParam::Mute => "mute",
                 ChannelParam::Fader => "fader",
                 ChannelParam::Pan => "pan",
+                ChannelParam::StereoMode => "stereo mode",
+                ChannelParam::StereoWidth => "stereo width",
             };
             format!("{} {what}", name(ObjectRef::Channel(id)))
         }
@@ -124,6 +147,11 @@ fn param_name(show: Option<&Show>, target: ParamRef) -> String {
                 BusParam::Mute => "mute",
                 BusParam::Fader => "fader",
                 BusParam::Pan => "pan",
+                BusParam::FollowPan => "follow pan",
+                BusParam::Trim => "trim",
+                BusParam::InvertLeft => "left polarity",
+                BusParam::InvertRight => "right polarity",
+                BusParam::Delay => "delay",
             };
             format!("{} {what}", name(ObjectRef::Bus(id)))
         }
@@ -156,6 +184,28 @@ fn param_name(show: Option<&Show>, target: ParamRef) -> String {
         ParamRef::Plugin(id, param) => {
             format!("parameter {} of {}", param.0, name(ObjectRef::Fx(id)))
         }
+        ParamRef::DcaFader(id) => format!("{} fader", name(ObjectRef::Dca(id))),
+        ParamRef::DcaMute(id) => format!("{} mute", name(ObjectRef::Dca(id))),
+        ParamRef::MuteGroup(id) => format!("{} switch", name(ObjectRef::MuteGroup(id))),
+        ParamRef::Cue(param) => match param {
+            CueParam::Dim => "the cue dim",
+            CueParam::DimLevel => "the cue dim level",
+            CueParam::Mono => "the cue mono",
+            CueParam::PflTrim => "the PFL trim",
+        }
+        .to_owned(),
+        ParamRef::Generator(param) => match param {
+            GeneratorParam::On => "the generator switch",
+            GeneratorParam::Kind => "the generator kind",
+            GeneratorParam::Frequency => "the generator frequency",
+            GeneratorParam::Level => "the generator level",
+        }
+        .to_owned(),
+        ParamRef::Talkback(param) => match param {
+            TalkbackParam::On => "the talkback switch",
+            TalkbackParam::Level => "the talkback level",
+        }
+        .to_owned(),
     }
 }
 
@@ -192,7 +242,7 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             )
         }
         ModelError::InsertCount { strip: at, count } => format!(
-            "{} has {count} insert positions. A channel has 4 or 8, a bus 4",
+            "{} has {count} insert positions. Every strip has {STRIP_INSERTS}",
             strip(*at)
         ),
         ModelError::NoSuchSlot(at) => format!("{} does not exist", slot(*at)),
@@ -333,12 +383,67 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             template(*id),
             u16::from(*position) + 1
         ),
+        ModelError::LayerColumns { layer, columns } => format!(
+            "{} has {columns} columns, at most {MAX_LAYER_COLUMNS}",
+            name(ObjectRef::Layer(*layer))
+        ),
+        ModelError::TooManyLayers(count) => {
+            format!("the show has {count} layers, at most {MAX_LAYERS}")
+        }
+        ModelError::SceneLocked(id) => format!(
+            "{} is locked. Unlock it to update it, change its scope or remove it",
+            scene(*id)
+        ),
+        ModelError::TooManyDcas(count) => {
+            format!("the show has {count} DCA groups, at most {MAX_DCAS}")
+        }
+        ModelError::TooManyMuteGroups(count) => {
+            format!("the show has {count} mute groups, at most {MAX_MUTE_GROUPS}")
+        }
+        ModelError::DuplicateMember { group, strip } => format!(
+            "{} lists {} twice",
+            name(ObjectRef::from(*group)),
+            name((*strip).into())
+        ),
+        ModelError::KeyKind(id) => format!("{} cannot take a side-chain key", fx(*id)),
+        ModelError::KeyCycle(id) => {
+            format!("The side-chain key of {} makes a loop", fx(*id))
+        }
+        ModelError::TooManySoftKeys(count) => {
+            format!("the show has {count} soft keys, at most {MAX_SOFT_KEYS}")
+        }
+        ModelError::SoftKeyAction(id) => format!(
+            "the action of {} does not fit its target",
+            name(ObjectRef::SoftKey(*id))
+        ),
+        ModelError::SignalBus { signal, bus } => format!(
+            "{} feeds {}, which does not exist",
+            signal_name(*signal),
+            name(ObjectRef::Bus(*bus))
+        ),
+        ModelError::DuplicateSignalBus { signal, bus } => format!(
+            "{} lists {} twice",
+            signal_name(*signal),
+            name(ObjectRef::Bus(*bus))
+        ),
+        ModelError::FxRule(id) => format!(
+            "A scope names {} twice, or with a group other than Inserts",
+            fx(*id)
+        ),
     };
     capitalized(text)
 }
 
+/// The generator or talkback in words, in a sentence.
+fn signal_name(signal: Signal) -> &'static str {
+    match signal {
+        Signal::Generator => "the generator",
+        Signal::Talkback => "talkback",
+    }
+}
+
 /// `text` with its first letter in upper case, as a sentence starts.
-fn capitalized(text: String) -> String {
+pub fn capitalized(text: String) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
@@ -361,9 +466,6 @@ pub fn reason_text(reason: &Reason) -> String {
             ms(available)
         ),
         Limit::IoChannels => format!("I/O channels: needs {needed}, the backend has {available}"),
-        Limit::Inserts => {
-            format!("Insert positions: needs {needed}, the engine runs {available}")
-        }
         Limit::BusInputs => {
             format!("Bus inputs: needs {needed} connections, the profile has {available}")
         }
@@ -380,7 +482,7 @@ pub fn reason_text(reason: &Reason) -> String {
             format!("Plug-in platform: not qualified at {needed}-frame blocks")
         }
         Limit::RackWindow => format!(
-            "Plug-in rack time: needs {:.3} ms per block, the rack has {:.3} ms",
+            "Plug-in rack time: needs {:.3} ms per block, the rack has {:.3} ms. Lower the rack time in Setup, Plug-ins",
             ms(needed),
             ms(available)
         ),
@@ -394,20 +496,20 @@ pub fn reason_text(reason: &Reason) -> String {
     }
 }
 
-/// The words of a notice: one line for the fault line, and every detail
+/// The words of a notice: one line for the banner, and every detail
 /// for the details popover.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoticeText {
     /// The title, in the fault colour.
     pub title: &'static str,
-    /// What the fault line says: the first reason, with at most two object
+    /// What the banner says: the first reason, with at most two object
     /// names.
     pub line: String,
     /// Every reason in full, one per entry. Never empty.
     pub details: Vec<String>,
 }
 
-/// The object names that the fault line lists before it counts the rest.
+/// The object names that the banner lists before it counts the rest.
 const LINE_NAMES: usize = 2;
 
 impl NoticeText {
@@ -415,6 +517,7 @@ impl NoticeText {
     pub fn of(notice: &Notice, show: Option<&Show>) -> Self {
         let (title, message) = match notice {
             Notice::Rejected(rejection) => return Self::rejection(rejection, show),
+            Notice::Note { title, line, .. } => (*title, line.clone()),
             Notice::Invalid(error) => ("Not valid", model_error_text(error, show)),
             Notice::Stale => (
                 "Not applied",
@@ -434,6 +537,9 @@ impl NoticeText {
                     Failure::NotProtected => "This engine has no redundancy role.",
                     Failure::NotSwitched => "The Tunnel master has not switched the group.",
                     Failure::NoMaster => "The engine could not reach the Tunnel master.",
+                    Failure::PresetNotFound => "No preset has this ID.",
+                    Failure::ReadOnly => "A factory preset cannot change.",
+                    Failure::NothingToRecall => "There is no next scene, or no recall to undo.",
                     Failure::NoVm => "This engine has no Windows plug-in VM.",
                     Failure::VmControl => "The engine could not reach the Windows plug-in VM.",
                 }
@@ -693,10 +799,10 @@ fn name_list(names: &[String], shown: usize) -> String {
     }
 }
 
-/// Paints one fault line in `ui`'s rectangle: `title` in `title_token`,
-/// then `message`, cut with an ellipsis before the actions that
-/// `add_actions` adds from the right. A hover on a cut message shows it
-/// whole.
+/// Paints one banner in `ui`'s rectangle: a rounded card in the tint of
+/// `title_token`, `title` in that colour, then `message`, cut with an
+/// ellipsis before the actions that `add_actions` adds from the right. A
+/// hover on a cut message shows it whole.
 fn line(
     ui: &mut Ui,
     title: &str,
@@ -704,7 +810,20 @@ fn line(
     message: &str,
     add_actions: impl FnOnce(&mut Ui),
 ) {
-    let rect = ui.max_rect().shrink2(egui::vec2(space::S16, 0.0));
+    let full = ui.max_rect();
+    let banner = egui::Rect::from_min_max(
+        full.min + egui::vec2(space::S12, space::S6),
+        full.max - egui::vec2(space::S12, 0.0),
+    );
+    ui.painter()
+        .rect_filled(banner, radius::CARD, title_token.tint().color());
+    ui.painter().rect_stroke(
+        banner,
+        radius::CARD,
+        egui::Stroke::new(HAIRLINE, title_token.color().gamma_multiply(0.3)),
+        egui::StrokeKind::Inside,
+    );
+    let rect = banner.shrink2(egui::vec2(space::S12, 0.0));
     let mut actions = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect)
@@ -718,7 +837,7 @@ fn line(
         Pos2::new(rect.left(), rect.center().y),
         Align2::LEFT_CENTER,
         title,
-        Role::Title,
+        Role::Strong,
         title_token,
         f32::INFINITY,
     );
@@ -741,7 +860,8 @@ fn line(
     }
 }
 
-/// The notice fault line: the title in the fault colour, the first reason,
+/// The notice banner: the title in the fault colour (a note of the UI in
+/// the info colour, or the warn colour when it refused), the first reason,
 /// and at the right Dismiss and, when the line does not show everything,
 /// an action that opens [`Overlay::Reasons`]. Returns true when the
 /// operator dismisses the notice.
@@ -750,9 +870,14 @@ pub fn fault_line(ui: &mut Ui, cx: &mut Cx<'_>) -> bool {
         return false;
     };
     let text = NoticeText::of(notice, cx.mirror.show());
+    let token = match notice {
+        Notice::Note { refused: false, .. } => Token::Info,
+        Notice::Note { refused: true, .. } => Token::Warn,
+        _ => Token::Fault,
+    };
     let mut dismissed = false;
     let mut open = None;
-    line(ui, text.title, Token::Fault, &text.line, |actions| {
+    line(ui, text.title, token, &text.line, |actions| {
         dismissed = action(actions, "Dismiss  Esc", true, false).clicked();
         if text.has_more() {
             let label = match text.details.len() - 1 {
@@ -772,7 +897,7 @@ pub fn fault_line(ui: &mut Ui, cx: &mut Cx<'_>) -> bool {
     dismissed
 }
 
-/// A fault line for a notice of the program around the app, with its
+/// A banner for a notice of the program around the app, with its
 /// action at the right. Returns the action when the operator clicks it.
 pub fn host_line(ui: &mut Ui, notice: &HostNotice) -> Option<NoticeAction> {
     let token = match notice.level {
@@ -790,7 +915,7 @@ pub fn host_line(ui: &mut Ui, notice: &HostNotice) -> Option<NoticeAction> {
     clicked
 }
 
-/// The fault line of a closed engine link: why it closed, and that the
+/// The banner of a closed engine link: why it closed, and that the
 /// controls are off. With `connect`, a Connect action at the right. Returns
 /// true when the operator clicks it.
 pub fn link_line(ui: &mut Ui, failure: Option<ConnectError>, connect: bool) -> bool {
@@ -810,9 +935,8 @@ pub fn link_line(ui: &mut Ui, failure: Option<ConnectError>, connect: bool) -> b
 #[cfg(test)]
 mod tests {
     use lambda_model::{
-        Aes67Receive, BusId, Channel, ChannelId, ClockSource, FxId, FxInstance, FxKind,
-        InsertCount, IoChannel, ModelError, ObjectRef, ParamRef, SampleRate, Show, ShowId,
-        StreamId, Width,
+        Aes67Receive, BusId, Channel, ChannelId, ClockSource, FxId, FxInstance, FxKind, IoChannel,
+        ModelError, ObjectRef, ParamRef, SampleRate, Show, ShowId, StreamId, Width,
     };
     use lambda_protocol::{Limit, Reason, Rejected, Revision};
     use uuid::Uuid;
@@ -834,7 +958,7 @@ mod tests {
         );
         let vox = ChannelId(Uuid::from_u128(2));
         let comp = FxId(Uuid::from_u128(3));
-        let mut channel = Channel::new(vox, "Vox", Width::Mono, InsertCount::Four);
+        let mut channel = Channel::new(vox, "Vox", Width::Mono);
         channel.inserts[1] = Some(comp);
         show.channels.push(channel);
         show.fx
@@ -873,7 +997,7 @@ mod tests {
         );
     }
 
-    /// The fault line keeps to one reason and two names; the details keep
+    /// The banner keeps to one reason and two names; the details keep
     /// every reason and every name.
     #[test]
     fn the_line_shows_the_first_reason_and_counts_the_rest() {
@@ -886,7 +1010,7 @@ mod tests {
         show.channels = (1..=12)
             .map(|n| {
                 let id = ChannelId(Uuid::from_u128(n));
-                Channel::new(id, format!("Ch {n}"), Width::Mono, InsertCount::Four)
+                Channel::new(id, format!("Ch {n}"), Width::Mono)
             })
             .collect();
         let objects = show

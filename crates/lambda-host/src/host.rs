@@ -11,11 +11,24 @@
 //!   and joins the device workgroup, if there is one.
 //! - The clock's I/O thread (the device callback, the Tunnel network
 //!   thread or the AES67 block thread) runs the engine's I/O side.
-//! - The MIDI and OSC input workers ([`MidiInputs`], [`OscServer`]) are
-//!   clients of the hub. The control thread owns them: it starts MIDI on
-//!   the inputs in the settings and reconnects them every
+//! - The MIDI and OSC workers ([`MidiPorts`], [`OscServer`]) are clients
+//!   of the hub. The control thread owns them: it starts MIDI on the
+//!   inputs and outputs in the settings and reconnects them every
 //!   [`RECONNECT_INTERVAL`], and starts or restarts OSC when the show's OSC
-//!   settings change.
+//!   settings change. Both send feedback from their own threads.
+//! - A `HostRequest::Devices` lists the devices on a short-lived thread, so
+//!   the control thread does not wait for the device layer. The plug-in
+//!   supervisor scans on its own thread.
+//!
+//! # Host requests
+//!
+//! The control thread answers `Request::Host` itself, before the
+//! redundancy role and the engine, also while the engine is down and while
+//! the role follows. A settings change is checked as the command line
+//! checks it ([`crate::options::change`]), saved, then applied: MIDI ports
+//! open again at once; a change that the running clock uses starts a new
+//! session, as [`Host::restart`] does. A new device list goes to the
+//! engine, which sends new capabilities when the backends changed.
 //!
 //! # Sessions
 //!
@@ -60,20 +73,23 @@ use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
 use lambda_engine::runtime::Lead;
 use lambda_engine::store::{ShowStore, StoreError};
 use lambda_engine::{DEFAULT_HISTORY, EngineConfig, EngineControl, StartError};
-use lambda_model::{ClockSource, MidiPattern, OscSettings, SampleRate, Show, ShowId};
-use lambda_protocol::{
-    Aes67Report, BudgetBasis, ClientMessage, ClockReport, EngineMessage, HostFault, HostReport,
-    InputReport, PROTOCOL_VERSION, PtpState, Refusal, RefusalReason, Request, RunId, StreamReport,
-    StreamState,
+use lambda_model::{
+    ClockSource, MidiPattern, OscSettings, PluginPlatform, SampleRate, Show, ShowId, Starter,
 };
-use quanta_audio_io::{MAX_CHANNELS, Workgroup};
+use lambda_protocol::{
+    Aes67Report, BudgetBasis, ClientMessage, ClockReport, EngineMessage, Failure, HostChange,
+    HostEffect, HostFault, HostReport, HostRequest, HostSettings, InputReport, PROTOCOL_VERSION,
+    PluginRequest, PtpState, Refusal, RefusalReason, Request, RequestId, Response, RunId,
+    StreamReport, StreamState,
+};
+use quanta_audio_io::{DeviceInfo, MAX_CHANNELS, Workgroup};
 
 use crate::audio::{self, Clock, ClockCounters, ClockError, ClockInfo, DeviceClock, Hooks};
 use crate::clients::{ClientHandle, Hub, Inbound, Inbox};
-use crate::midi::{LEARN_CAPACITY, MidiError, MidiEvent, MidiInputs, RECONNECT_INTERVAL};
+use crate::midi::{LEARN_CAPACITY, MidiError, MidiEvent, MidiPorts, RECONNECT_INTERVAL};
 use crate::osc::{OscError, OscServer};
 use crate::paths::{self, DataDir, Paths, PathsError, Settings};
-use crate::racks::PluginSide;
+use crate::racks::{Editors, PluginSide};
 use crate::redundancy::{Health, Redundancy};
 use crate::tunnel::clock::TunnelClock;
 use crate::tunnel::{TunnelConfig, TunnelControl, TunnelIo};
@@ -104,7 +120,7 @@ pub const FAULT_WINDOW: Duration = Duration::from_mins(1);
 
 /// The engine format while no clock runs: the show's rate, this block and
 /// [`MAX_CHANNELS`] in each direction.
-const CLOCKLESS_BLOCK: BlockFrames = match BlockFrames::new(audio::REQUESTED_FRAMES) {
+const CLOCKLESS_BLOCK: BlockFrames = match BlockFrames::new(audio::DEFAULT_FRAMES) {
     Some(block) => block,
     None => panic!("the requested block size is valid"),
 };
@@ -133,10 +149,18 @@ pub struct HostConfig {
     pub data: DataDir,
     /// When to measure the cost model.
     pub calibration: Calibration,
-    /// The plug-in helper directory (`plugins::helper_dir`, Linux). With it
-    /// the host starts the plug-in supervisor and runs racks; without it a
-    /// plug-in is a placeholder. Ignored on other systems.
+    /// The plug-in helper directory (`plugins::helper_dir`, Linux and
+    /// macOS). With it the host starts the plug-in supervisor and runs
+    /// racks; without it a plug-in is a placeholder. Ignored on other
+    /// systems.
     pub plugins: Option<std::path::PathBuf>,
+    /// The native VST3 folders that the plug-in scan visits. `None`: the
+    /// system's standard folders. Tests and measurement runs set it, so
+    /// that a scan sees only their plug-ins.
+    pub vst3_folders: Option<Vec<std::path::PathBuf>>,
+    /// Measurement only: the cap on each rack's window
+    /// (`plugins::SupervisorConfig::window_cap`). `None` in a product.
+    pub rack_window_cap: Option<Duration>,
 }
 
 /// Where the cost model of the running engine comes from.
@@ -216,7 +240,7 @@ pub struct HostStatus {
     pub fault: Option<Arc<HostError>>,
     /// Why the stored show cannot run on this device. Audio is silent.
     pub unadmitted: Option<Vec<lambda_protocol::Reason>>,
-    /// The MIDI input.
+    /// The MIDI ports: the first failure of an input or an output.
     pub midi: InputStatus<MidiError>,
     /// The OSC input.
     pub osc: InputStatus<OscError>,
@@ -254,6 +278,10 @@ impl HostStatus {
             racks: self.racks.clone(),
             redundancy: self.redundancy.clone(),
             vm: self.vm.clone(),
+            devices: match &self.clock {
+                ClockStatus::Running(info) => info.devices.clone(),
+                ClockStatus::Waiting { .. } => None,
+            },
         }
     }
 }
@@ -314,7 +342,7 @@ pub struct Host {
     paths: Paths,
     settings: Settings,
     tunnel: Arc<Mutex<Option<Arc<Mutex<TunnelIo>>>>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     plugins: Option<crate::plugins::Plugins>,
 }
 
@@ -338,10 +366,12 @@ impl Host {
             data,
             calibration,
             plugins,
+            vst3_folders,
+            rack_window_cap,
         } = config;
         let paths = Paths::open(&data)?;
         let settings = Settings::load(&paths)?;
-        let plugins = PluginSide::start(plugins, &paths)?;
+        let plugins = PluginSide::start(plugins, vst3_folders, rack_window_cap, &paths)?;
         let store = ShowStore::open(paths.shows())?;
         let show = store.load_running()?.unwrap_or_else(new_show);
         let tunnel = Arc::new(Mutex::new(None));
@@ -361,20 +391,24 @@ impl Host {
             settings: settings.clone(),
             store,
             calibration,
-            pool: settings.workers.unwrap_or_else(pool_size),
+            pool: settings
+                .workers
+                .unwrap_or_else(|| pool_size(plugins.running())),
             last_live: None,
             tunnel: Arc::clone(&tunnel),
             send,
             aes67: None,
             plugins,
+            devices: Vec::new(),
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let plugins = context.plugins.handle();
+        let editors = context.plugins.editors();
         let clock = context.open_clock(&show);
         let session = Session::start(&mut context, show, clock, 0)?;
         let (hub, inbox) = Inbox::new();
         let (learn_tx, learn) = mpsc::sync_channel(LEARN_CAPACITY);
-        let mut inputs = Inputs::start(hub.clone(), &settings.midi_inputs, learn_tx);
+        let mut inputs = Inputs::start(hub.clone(), &settings, learn_tx);
         inputs.follow(session.control.show().osc);
         let mut status = inputs.report(&session.status);
         status.redundancy = redundancy.report();
@@ -394,6 +428,7 @@ impl Host {
                 retry: None,
                 pending: Vec::new(),
                 out: Vec::new(),
+                editors,
             },
             status: Arc::clone(&status),
             stop: Arc::clone(&stop),
@@ -404,6 +439,8 @@ impl Host {
             learn,
             learned: HashMap::new(),
             redundancy,
+            devices: DeviceList::default(),
+            scans: Vec::new(),
         };
         let control = thread::Builder::new()
             .name("lambda-control".into())
@@ -418,13 +455,13 @@ impl Host {
             paths,
             settings,
             tunnel,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             plugins,
         })
     }
 
     /// The plug-in supervisor, if [`HostConfig::plugins`] started one.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub fn plugins(&self) -> Option<&crate::plugins::Plugins> {
         self.plugins.as_ref()
     }
@@ -524,29 +561,104 @@ struct Context {
     aes67: Aes67Slot,
     /// The plug-in supervisor, if the host runs racks.
     plugins: PluginSide,
+    /// The local devices at the last listing.
+    devices: Vec<DeviceInfo>,
 }
 
+/// Lists the MIDI inputs that exist, for a settings read.
+#[cfg(not(test))]
+const MIDI_PORTS: fn() -> Result<Vec<String>, MidiError> = crate::midi::input_ports;
+
+/// Unit tests list one input and never open the ALSA sequencer.
+#[cfg(test)]
+const MIDI_PORTS: fn() -> Result<Vec<String>, MidiError> = || Ok(vec!["Test input".into()]);
+
+/// Lists the MIDI outputs that exist, for a settings read.
+#[cfg(not(test))]
+const MIDI_OUTPUTS: fn() -> Result<Vec<String>, MidiError> = crate::midi::output_ports;
+
+/// Unit tests list one output and never open the ALSA sequencer.
+#[cfg(test)]
+const MIDI_OUTPUTS: fn() -> Result<Vec<String>, MidiError> = || Ok(vec!["Test output".into()]);
+
 impl Context {
-    /// The configured audio backends advertised to clients.
-    fn backends(&self) -> Vec<lambda_protocol::Backend> {
-        let mut backends = audio::backends();
+    /// The configured audio backends advertised to clients. The device
+    /// that `open` runs names its channels.
+    fn backends(&self, open: Option<&ClockInfo>) -> Vec<lambda_protocol::Backend> {
+        let mut backends = audio::backends(&self.devices, open);
+        let network = |kind, name: &str, channels| lambda_protocol::Backend {
+            kind,
+            inputs: channels,
+            outputs: channels,
+            name: name.into(),
+            input_names: Vec::new(),
+            output_names: Vec::new(),
+        };
         if self.settings.tunnel_interfaces.is_some() {
-            backends.push(lambda_protocol::Backend {
-                kind: lambda_protocol::BackendKind::Tunnel,
-                inputs: crate::tunnel::CHANNELS,
-                outputs: crate::tunnel::CHANNELS,
-                name: "Tunnel".into(),
-            });
+            backends.push(network(
+                lambda_protocol::BackendKind::Tunnel,
+                "Tunnel",
+                crate::tunnel::CHANNELS,
+            ));
         }
         if cfg!(target_os = "linux") && self.settings.aes67_interface.is_some() {
-            backends.push(lambda_protocol::Backend {
-                kind: lambda_protocol::BackendKind::Aes67,
-                inputs: lambda_model::AES67_CHANNELS,
-                outputs: lambda_model::AES67_CHANNELS,
-                name: "AES67".into(),
-            });
+            backends.push(network(
+                lambda_protocol::BackendKind::Aes67,
+                "AES67",
+                lambda_model::AES67_CHANNELS,
+            ));
         }
         backends
+    }
+
+    /// The settings as clients read them, for a show on `clock`.
+    fn host_settings(&self, clock: &ClockSource) -> HostSettings {
+        let settings = &self.settings;
+        let text = |interface: tunnel_types::Interface| {
+            format!("{}/{}", interface.address, interface.prefix)
+        };
+        let frames = |frames: u32| u16::try_from(frames).unwrap_or(u16::MAX);
+        let blocks = match clock {
+            ClockSource::Local(uid) => self
+                .devices
+                .iter()
+                .find(|device| device.uid == *uid)
+                .and_then(|device| device.buffer_sizes)
+                .map(|range| (frames(range.minimum), frames(range.maximum))),
+            ClockSource::Tunnel | ClockSource::Aes67 { .. } => None,
+        };
+        HostSettings {
+            name: settings.name.clone(),
+            block: settings.block.get(),
+            blocks,
+            midi_inputs: settings.midi_inputs.clone(),
+            midi_available: MIDI_PORTS().ok(),
+            tunnel_interfaces: settings
+                .tunnel_interfaces
+                .map(|paths| std::iter::once(paths.a).chain(paths.b).map(text).collect())
+                .unwrap_or_default(),
+            aes67_interface: settings.aes67_interface.map(text),
+            aes67_master: settings.aes67_master,
+            workers: settings.workers,
+            budget: settings.budget_percent.map(BudgetPercent::get),
+            midi_outputs: settings.midi_outputs.clone(),
+            midi_outputs_available: MIDI_OUTPUTS().ok(),
+            plugins: self
+                .plugins
+                .settings()
+                .map(crate::plugin_settings::PluginSettings::limits),
+            devices: settings
+                .devices
+                .iter()
+                .map(|device| lambda_protocol::ExtraDevice {
+                    uid: device.uid.clone(),
+                    name: device.name.clone(),
+                    inputs: device.inputs,
+                    outputs: device.outputs,
+                    present: self.devices.iter().any(|listed| listed.uid == device.uid),
+                })
+                .collect(),
+        }
     }
 
     /// Opens or reuses the show clock. One Tunnel device spans all sessions.
@@ -573,7 +685,12 @@ impl Context {
             self.aes67 = None;
         }
         match &show.clock {
-            ClockSource::Local(name) => Ok(Box::new(DeviceClock::open(name, show.rate)?)),
+            ClockSource::Local(name) => Ok(Box::new(DeviceClock::open(
+                name,
+                show.rate,
+                self.settings.block,
+                &self.settings.devices,
+            )?)),
             ClockSource::Tunnel => {
                 let interfaces = self
                     .settings
@@ -631,6 +748,7 @@ impl Context {
     }
 
     #[cfg(not(target_os = "linux"))]
+    #[expect(clippy::unused_self, reason = "the Linux version keeps the AES67 I/O")]
     fn open_aes67(
         &mut self,
         _rate: SampleRate,
@@ -642,6 +760,10 @@ impl Context {
     /// The AES67 report of `show`: from the AES67 I/O, which first makes
     /// its streams match the show and gives the telemetry to `control`;
     /// else every stream waits.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only Linux has AES67 I/O")
+    )]
     fn follow_aes67(&self, control: &mut EngineControl, rate: SampleRate) -> Aes67Report {
         #[cfg(target_os = "linux")]
         if let Some(io) = &self.aes67 {
@@ -770,10 +892,14 @@ impl Session {
             .and_then(|clock| clock.info().worker_realtime());
         let workgroup = clock.as_ref().and_then(|clock| clock.workgroup());
         let (costs, cost_source) = context.costs(plan, realtime, clock.is_some())?;
+        context.devices = quanta_audio_io::enumerate_devices().unwrap_or_default();
         let config = EngineConfig {
             engine: context.settings.engine,
             plan,
-            fx: lambda_engine::FxKinds::default(),
+            // Windows plug-ins run under Wine, on Linux only. Elsewhere they
+            // are placeholders.
+            fx: lambda_engine::FxKinds::default()
+                .with_platform(PluginPlatform::Windows, cfg!(target_os = "linux")),
             aes67: cfg!(target_os = "linux"),
             policy: Policy {
                 pool: context.pool,
@@ -785,7 +911,7 @@ impl Session {
             },
             realtime,
             costs,
-            backends: context.backends(),
+            backends: context.backends(clock.as_ref().map(|clock| clock.info())),
             store: Some(context.store.clone()),
             history: DEFAULT_HISTORY,
             racks: context.plugins.racks(),
@@ -979,20 +1105,26 @@ struct Clients {
     /// Requests received while the engine is down, in arrival order.
     pending: Vec<Inbound>,
     out: Vec<Outgoing>,
+    /// The streamed editor: picture and input requests, and who holds an
+    /// editor (architecture section 8.9).
+    editors: Editors,
 }
 
+/// A host request that waits for the control loop: the client, the request
+/// ID and the request.
+type Asked = (ClientId, RequestId, HostRequest);
+
 impl Clients {
-    /// Handles one client event. The role answers `HandOver` and the
-    /// requests of the other engine; the plug-in side answers VM requests.
-    /// A request that changes the show gets `Failure::NotInControl` while
-    /// the role is not in control.
+    /// Handles one client event. A host request goes back to the control
+    /// loop. The role answers `HandOver` and the requests of the other
+    /// engine. A request that changes the show gets
+    /// `Failure::NotInControl` while the role is not in control.
     fn handle(
         &mut self,
         control: &mut EngineControl,
         redundancy: &mut Redundancy,
-        plugins: &PluginSide,
         event: Inbound,
-    ) {
+    ) -> Option<Asked> {
         match event {
             Inbound::Message(id, ClientMessage::Hello(hello)) => {
                 // The transport authenticates a client before it forwards
@@ -1017,14 +1149,26 @@ impl Clients {
                         reason: RefusalReason::Unauthorized,
                     };
                     self.inbox.send(id, EngineMessage::Refused(refusal));
-                    return;
+                    return None;
                 }
-                let vm = match &body {
-                    Request::Vm(request) => Some(plugins.vm_request(*request)),
-                    _ => None,
-                };
-                let answer = vm
-                    .or_else(|| redundancy.answer(id, &body, control, Instant::now()))
+                if let Request::Host(host) = body {
+                    return Some((id, request, host));
+                }
+                // The window stream answers these; they do not reach the
+                // engine and do not change the show.
+                if let Request::Plugin(
+                    plugin @ (PluginRequest::Picture { .. }
+                    | PluginRequest::StopPicture
+                    | PluginRequest::Input(..)),
+                ) = body
+                {
+                    if let Some(answer) = self.editors.request(id, request, plugin) {
+                        self.answer((id, request), answer);
+                    }
+                    return None;
+                }
+                let answer = redundancy
+                    .answer(id, &body, control, Instant::now())
                     .or_else(|| {
                         redundancy
                             .refuses(&body)
@@ -1035,7 +1179,11 @@ impl Clients {
                 if let Some(answer) = answer {
                     self.inbox
                         .send(id, EngineMessage::Response(request, Box::new(answer)));
-                    return;
+                    return None;
+                }
+                // A follower refuses the open above, so it takes no control.
+                if let Request::Plugin(PluginRequest::OpenEditor(fx)) = &body {
+                    self.editors.hold(id, *fx);
                 }
                 if let Request::Subscribe(subscribe) = &body {
                     if subscribe.midi {
@@ -1053,10 +1201,18 @@ impl Clients {
             Inbound::Detached(id) => {
                 self.greeted.remove(&id);
                 self.midi.remove(&id);
+                self.editors.detached(id);
                 redundancy.detached(id);
                 control.disconnect(id);
             }
         }
+        None
+    }
+
+    /// Sends the response to a request.
+    fn answer(&mut self, (to, request): (ClientId, RequestId), response: Response) {
+        self.inbox
+            .send(to, EngineMessage::Response(request, Box::new(response)));
     }
 
     /// Sends an engine hello, capabilities and the current host report.
@@ -1078,13 +1234,16 @@ impl Clients {
         );
     }
 
-    /// Accepts hellos and reports status now; queues requests for the next session.
-    fn wait_down(&mut self) {
+    /// Accepts hellos and reports status now; queues requests for the next
+    /// session. Returns the host requests, which the loop answers now.
+    fn wait_down(&mut self) -> Vec<Asked> {
+        let mut asked = Vec::new();
         for event in self.inbox.wait(TICK) {
             match event {
                 Inbound::Detached(id) => {
                     self.greeted.remove(&id);
                     self.midi.remove(&id);
+                    self.editors.detached(id);
                     self.pending.retain(
                         |event| !matches!(event, Inbound::Message(client, _) if *client == id),
                     );
@@ -1112,6 +1271,11 @@ impl Clients {
                         );
                     }
                 }
+                Inbound::Message(id, ClientMessage::Request(request, Request::Host(host)))
+                    if self.greeted.contains(&id) =>
+                {
+                    asked.push((id, request, host));
+                }
                 message @ Inbound::Message(id, _) => {
                     if self.greeted.contains(&id) {
                         self.pending.push(message);
@@ -1127,6 +1291,7 @@ impl Clients {
                 }
             }
         }
+        asked
     }
 
     /// Builds a report relative to its send time, without publishing a countdown.
@@ -1156,10 +1321,12 @@ impl Clients {
     }
 }
 
-/// The MIDI and OSC inputs. Control thread.
+/// The MIDI ports and the OSC listener. Control thread.
 struct Inputs {
     hub: Hub,
-    midi: Option<MidiInputs>,
+    /// Where each MIDI message also goes, for MIDI learn.
+    learn: mpsc::SyncSender<MidiEvent>,
+    midi: Option<MidiPorts>,
     midi_status: InputStatus<MidiError>,
     /// When to reconnect the MIDI inputs next.
     midi_reconnect: Instant,
@@ -1170,13 +1337,33 @@ struct Inputs {
 }
 
 impl Inputs {
-    /// Opens the MIDI inputs that the settings name; each message also goes
-    /// to `learn`. OSC starts with [`Inputs::follow`].
-    fn start(hub: Hub, midi_inputs: &[String], learn: mpsc::SyncSender<MidiEvent>) -> Self {
-        let (midi, midi_status) = if midi_inputs.is_empty() {
+    /// Opens the MIDI ports that the settings name; each input message
+    /// also goes to `learn`. OSC starts with [`Inputs::follow`].
+    fn start(hub: Hub, settings: &Settings, learn: mpsc::SyncSender<MidiEvent>) -> Self {
+        let mut inputs = Self {
+            hub,
+            learn,
+            midi: None,
+            midi_status: InputStatus::Off,
+            midi_reconnect: Instant::now(),
+            osc: None,
+            osc_status: InputStatus::Off,
+            osc_settings: None,
+        };
+        inputs.open_midi(&settings.midi_inputs, &settings.midi_outputs);
+        inputs
+    }
+
+    /// Opens the MIDI ports `inputs` and `outputs` in place of the open ones.
+    fn open_midi(&mut self, inputs: &[String], outputs: &[String]) {
+        // An input port opens once: the old ports close first.
+        if let Some(midi) = self.midi.take() {
+            let _ = midi.stop();
+        }
+        (self.midi, self.midi_status) = if inputs.is_empty() && outputs.is_empty() {
             (None, InputStatus::Off)
         } else {
-            match MidiInputs::start(midi_inputs, &hub, Some(learn)) {
+            match MidiPorts::start(inputs, outputs, &self.hub, Some(self.learn.clone())) {
                 Ok(mut midi) => {
                     let status = reconnected(midi.reconnect());
                     (Some(midi), status)
@@ -1184,15 +1371,7 @@ impl Inputs {
                 Err(error) => (None, InputStatus::Failed(Arc::new(error))),
             }
         };
-        Self {
-            hub,
-            midi,
-            midi_status,
-            midi_reconnect: Instant::now() + RECONNECT_INTERVAL,
-            osc: None,
-            osc_status: InputStatus::Off,
-            osc_settings: None,
-        }
+        self.midi_reconnect = Instant::now() + RECONNECT_INTERVAL;
     }
 
     /// Starts or restarts OSC when the show's settings differ from the
@@ -1259,6 +1438,19 @@ struct ControlLoop {
     /// Recently sent patterns, shared by the current listeners.
     learned: HashMap<MidiPattern, Instant>,
     redundancy: Redundancy,
+    /// The device listing that runs, and the requests that wait for it.
+    devices: DeviceList,
+    /// The plug-in scans that clients wait for: the client, the request
+    /// and the scan count at which it ended.
+    scans: Vec<(ClientId, RequestId, u64)>,
+}
+
+/// A device listing on its own thread, and the `Devices` requests that
+/// wait for it.
+#[derive(Default)]
+struct DeviceList {
+    running: Option<mpsc::Receiver<Vec<DeviceInfo>>>,
+    waiting: Vec<(ClientId, RequestId)>,
 }
 
 impl ControlLoop {
@@ -1269,18 +1461,18 @@ impl ControlLoop {
         while !self.stop.load(Ordering::Acquire) {
             self.heartbeat.fetch_add(1, Ordering::Relaxed);
             let role_changed;
+            let mut asked = Vec::new();
             match &mut state {
                 State::Running(session) => {
                     let wait = next_tick.saturating_duration_since(Instant::now());
                     let mut events = std::mem::take(&mut self.clients.pending);
                     events.extend(self.clients.inbox.wait(wait));
                     for event in events {
-                        self.clients.handle(
+                        asked.extend(self.clients.handle(
                             &mut session.control,
                             &mut self.redundancy,
-                            &self.context.plugins,
                             event,
-                        );
+                        ));
                     }
                     let health = Health {
                         running: true,
@@ -1310,7 +1502,7 @@ impl ControlLoop {
                     }
                 }
                 State::Down { .. } => {
-                    self.clients.wait_down();
+                    asked = self.clients.wait_down();
                     let down = Health {
                         running: false,
                         clock: false,
@@ -1321,10 +1513,17 @@ impl ControlLoop {
                             .poll(None, down, Instant::now(), &mut self.clients.out);
                 }
             }
+            for (to, request, answer) in self.clients.editors.take() {
+                self.clients.answer((to, request), answer);
+            }
             // A change of control reaches the other engine at once.
             if role_changed {
                 self.publish(&state, Instant::now());
             }
+            for (from, request, host) in asked {
+                self.host_request(&mut state, (from, request), host);
+            }
+            self.finish_host_work(&mut state);
             self.send_midi(Instant::now());
             if self.manual.swap(false, Ordering::AcqRel) {
                 state = self.manual_restart(state, Instant::now());
@@ -1338,6 +1537,169 @@ impl ControlLoop {
         drop(self.inputs);
         if let State::Running(session) = state {
             session.stop();
+        }
+    }
+
+    /// Answers a host request, or starts the work that answers it later.
+    fn host_request(&mut self, state: &mut State, to: (ClientId, RequestId), request: HostRequest) {
+        let answer = match request {
+            HostRequest::Read => Response::HostSettings {
+                settings: Box::new(self.context.host_settings(&show_of(state).clock)),
+                effects: Vec::new(),
+            },
+            HostRequest::Change(changes) => self.change_settings(state, &changes),
+            HostRequest::Devices => {
+                self.list_devices(to);
+                return;
+            }
+            HostRequest::ScanPlugins => match self.context.plugins.rescan() {
+                Some(scan) => {
+                    self.scans.push((to.0, to.1, scan));
+                    return;
+                }
+                None => Response::Failed(Failure::Unsupported),
+            },
+            HostRequest::Restart => {
+                self.manual.store(true, Ordering::Release);
+                Response::Done
+            }
+            HostRequest::Vm(request) => self.context.plugins.vm_request(request),
+        };
+        self.clients.answer(to, answer);
+    }
+
+    /// Checks, saves and applies settings changes, all or none. A change
+    /// that the running clock uses starts a new session after the answer.
+    fn change_settings(&mut self, state: &mut State, changes: &[HostChange]) -> Response {
+        let mut settings = self.context.settings.clone();
+        let mut plugins = self.context.plugins.settings().cloned();
+        let clock = show_of(state).clock.clone();
+        for change in changes {
+            let checked = crate::options::change(
+                &mut settings,
+                &mut plugins,
+                change,
+                &clock,
+                &self.context.devices,
+            );
+            if let Err(reason) = checked {
+                return Response::HostRefused(reason);
+            }
+        }
+        if settings.save(&self.context.paths).is_err() {
+            return Response::Failed(Failure::Storage);
+        }
+        if let Some(plugins) = plugins.filter(|new| Some(new) != self.context.plugins.settings()) {
+            if plugins.save(&self.context.paths).is_err() {
+                return Response::Failed(Failure::Storage);
+            }
+            self.context.plugins.set_settings(plugins);
+        }
+        let effects: Vec<HostEffect> = changes.iter().map(|change| change.effect(&clock)).collect();
+        let old = std::mem::replace(&mut self.context.settings, settings);
+        let new = &self.context.settings;
+        if old.tunnel_interfaces != new.tunnel_interfaces {
+            // The next Tunnel clock starts the device on the new interfaces.
+            *self
+                .context
+                .tunnel
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        if (old.aes67_interface, old.aes67_master) != (new.aes67_interface, new.aes67_master) {
+            // Stops PTP and SAP; the next AES67 clock starts them again.
+            self.context.aes67 = None;
+        }
+        if let Some(workers) = new.workers {
+            self.context.pool = workers;
+        }
+        if (&old.midi_inputs, &old.midi_outputs) != (&new.midi_inputs, &new.midi_outputs) {
+            self.inputs.open_midi(&new.midi_inputs, &new.midi_outputs);
+        }
+        if effects.contains(&HostEffect::NewSession) {
+            self.manual.store(true, Ordering::Release);
+        } else if let State::Running(session) = state {
+            let backends = self
+                .context
+                .backends(session.clock.as_ref().map(|clock| clock.info()));
+            session
+                .control
+                .set_backends(backends, &mut self.clients.out);
+            self.clients.inbox.deliver(self.clients.out.drain(..));
+        }
+        self.publish(state, Instant::now());
+        Response::HostSettings {
+            settings: Box::new(self.context.host_settings(&clock)),
+            effects,
+        }
+    }
+
+    /// Lists the devices on a new thread, unless a listing runs. `to`
+    /// gets `Done` after it.
+    fn list_devices(&mut self, to: (ClientId, RequestId)) {
+        self.devices.waiting.push(to);
+        if self.devices.running.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("lambda-devices".into())
+            .spawn(move || {
+                let _ = sender.send(quanta_audio_io::enumerate_devices().unwrap_or_default());
+            });
+        match spawned {
+            Ok(_) => self.devices.running = Some(receiver),
+            Err(_) => {
+                for to in std::mem::take(&mut self.devices.waiting) {
+                    self.clients
+                        .answer(to, Response::Failed(Failure::Unsupported));
+                }
+            }
+        }
+    }
+
+    /// Answers the device listings and plug-in scans that ended. A new
+    /// device list goes to the engine, which sends new capabilities when
+    /// the backends changed.
+    fn finish_host_work(&mut self, state: &mut State) {
+        if let Some(running) = &self.devices.running {
+            let devices = match running.try_recv() {
+                Ok(devices) => Some(devices),
+                Err(mpsc::TryRecvError::Empty) => return self.finish_scans(),
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            };
+            self.devices.running = None;
+            if let Some(devices) = devices {
+                self.context.devices = devices;
+                if let State::Running(session) = state {
+                    let backends = self
+                        .context
+                        .backends(session.clock.as_ref().map(|clock| clock.info()));
+                    session
+                        .control
+                        .set_backends(backends, &mut self.clients.out);
+                    self.clients.inbox.deliver(self.clients.out.drain(..));
+                }
+            }
+            for to in std::mem::take(&mut self.devices.waiting) {
+                self.clients.answer(to, Response::Done);
+            }
+        }
+        self.finish_scans();
+    }
+
+    /// Answers the plug-in scans that ended.
+    fn finish_scans(&mut self) {
+        if self.scans.is_empty() {
+            return;
+        }
+        let done = self.context.plugins.scans();
+        let (ended, waiting) = std::mem::take(&mut self.scans)
+            .into_iter()
+            .partition(|(_, _, scan)| *scan <= done);
+        self.scans = waiting;
+        for (to, request, _) in ended {
+            self.clients.answer((to, request), Response::Done);
         }
     }
 
@@ -1476,6 +1838,14 @@ impl ControlLoop {
     }
 }
 
+/// The running show, or the show that waits while the engine is down.
+fn show_of(state: &State) -> &Show {
+    match state {
+        State::Running(session) => session.control.show(),
+        State::Down { show, .. } => show,
+    }
+}
+
 /// The engine format without a clock: the show's rate with the AES67
 /// format for an AES67 show, else with the last live block size and I/O
 /// channels, or [`CLOCKLESS_BLOCK`] and [`MAX_CHANNELS`] each way.
@@ -1507,9 +1877,12 @@ fn takes_clock_rate(show: &Show) -> bool {
     show.channels.is_empty() && show.buses.is_empty()
 }
 
-/// The MIDI status after a reconnect.
-fn reconnected(reconnect: Result<(), MidiError>) -> InputStatus<MidiError> {
-    match reconnect {
+/// The MIDI status after a reconnect of the inputs and the outputs: the
+/// first failure.
+fn reconnected(
+    (inputs, outputs): (Result<(), MidiError>, Result<(), MidiError>),
+) -> InputStatus<MidiError> {
+    match inputs.and(outputs) {
         Ok(()) => InputStatus::Running,
         Err(error) => InputStatus::Failed(Arc::new(error)),
     }
@@ -1577,30 +1950,62 @@ fn load_calibration(path: &Path, plan: PlanConfig) -> Option<CostModel> {
     .then_some(model)
 }
 
-/// An empty show on the default output device.
+/// The first show of a new data directory: the Front of house starter on
+/// the default output device, sized from its channel counts. It runs at
+/// 48 kHz when the device supports that rate or does not say, else at the
+/// first Lambda rate that it supports. The show has strips, so it does not
+/// take the clock's rate as an empty show does (section 8.3); JACK reports
+/// its one rate here.
 fn new_show() -> Show {
     let device = quanta_audio_io::enumerate_devices()
         .ok()
         .and_then(|devices| {
             let default = devices.iter().position(|device| device.is_default_output);
-            devices
-                .into_iter()
-                .nth(default.unwrap_or(0))
-                .map(|device| device.uid)
-        })
-        .unwrap_or_else(|| "default".into());
-    Show::new(
+            devices.into_iter().nth(default.unwrap_or(0))
+        });
+    let count = |channels: u32| u16::try_from(channels).unwrap_or(u16::MAX);
+    let (uid, inputs, outputs, rates) = device.map_or_else(
+        || ("default".into(), 0, 0, Vec::new()),
+        |device| {
+            (
+                device.uid,
+                count(device.input_channels),
+                count(device.output_channels),
+                device.sample_rates,
+            )
+        },
+    );
+    let supports = |rate: SampleRate| {
+        let hz = f64::from(rate.hz());
+        rates.is_empty()
+            || rates
+                .iter()
+                .any(|range| (range.minimum..=range.maximum).contains(&hz))
+    };
+    let rate = std::iter::once(SampleRate::Hz48000)
+        .chain(SampleRate::ALL)
+        .find(|rate| supports(*rate))
+        .unwrap_or(SampleRate::Hz48000);
+    let mut show = Show::new(
         ShowId::generate(),
         "New show",
-        SampleRate::Hz48000,
-        ClockSource::Local(device),
-    )
+        rate,
+        ClockSource::Local(uid),
+    );
+    // The starter always applies to an empty show. If it did not, the
+    // show stays empty, which is still a valid first show.
+    let _ = Starter::FrontOfHouse
+        .edits(inputs, outputs)
+        .and_then(|edits| show.apply(&edits));
+    show
 }
 
 /// The default pool size: the cores that this thread may use, less one for
-/// the I/O thread and the OS. [`PluginSide::start`] has removed the plug-in
-/// cores.
-fn pool_size() -> NonZeroU16 {
+/// the I/O thread and the OS. On Linux, [`PluginSide::start`] has removed
+/// the plug-in cores. macOS has no plug-in cores: with `plugins` (the
+/// supervisor runs), one more performance core stays free for the plug-in
+/// workers.
+fn pool_size(plugins: bool) -> NonZeroU16 {
     let cores = quanta_audio_io::performance_cores()
         .map(usize::from)
         .or_else(|| {
@@ -1609,7 +2014,8 @@ fn pool_size() -> NonZeroU16 {
                 .map(std::num::NonZeroUsize::get)
         })
         .unwrap_or(1);
-    u16::try_from(cores.saturating_sub(1))
+    let workers = usize::from(plugins && cfg!(target_os = "macos"));
+    u16::try_from(cores.saturating_sub(1 + workers))
         .ok()
         .and_then(NonZeroU16::new)
         .unwrap_or(NonZeroU16::MIN)
@@ -1638,9 +2044,31 @@ mod tests {
             tunnel: Arc::new(Mutex::new(None)),
             send: Arc::new(AtomicBool::new(false)),
             aes67: None,
-            plugins: PluginSide::start(None, &Paths::open(&DataDir::At(root.to_owned())).unwrap())
-                .unwrap(),
+            plugins: PluginSide::start(
+                None,
+                None,
+                None,
+                &Paths::open(&DataDir::At(root.to_owned())).unwrap(),
+            )
+            .unwrap(),
+            devices: Vec::new(),
         }
+    }
+
+    /// Writes a running show on a device that does not exist, so that a
+    /// host on `paths` runs clockless. Without it, a new data directory
+    /// gets a show on the default device, which exists on macOS.
+    fn write_deviceless_show(paths: &Paths) {
+        let show = Show::new(
+            ShowId::generate(),
+            "No device",
+            SampleRate::Hz48000,
+            ClockSource::Local("lambda-test-no-device".into()),
+        );
+        ShowStore::open(paths.shows())
+            .unwrap()
+            .write_running(&lambda_model::cbor::encode(&show))
+            .unwrap();
     }
 
     /// Runs `body` in a child test process with a JACK server name that does
@@ -1681,10 +2109,11 @@ mod tests {
                 settings.workers = Some(NonZeroU16::MIN);
                 settings.budget_percent = BudgetPercent::new(60);
                 settings.save(&paths).unwrap();
+                write_deviceless_show(&paths);
                 let config = HostConfig {
                     data: DataDir::At(root.clone()),
                     calibration: Calibration::Never,
-                    plugins: None,
+                    ..HostConfig::default()
                 };
                 let request = |host: &Host, request: Request| {
                     let client = host.attach();
@@ -1716,6 +2145,7 @@ mod tests {
                             meters: Vec::new(),
                             telemetry: false,
                             midi: false,
+                            ..Subscribe::default()
                         }),
                     ) else {
                         panic!("snapshot request failed");
@@ -1914,7 +2344,17 @@ mod tests {
     }
 
     fn test_loop(root: &Path) -> (ControlLoop, Session, Hub, mpsc::SyncSender<MidiEvent>) {
+        test_loop_as(root, &crate::redundancy::Role::Standalone)
+    }
+
+    /// [`test_loop`] with a redundancy role. An engine that follows has no
+    /// link to the other engine.
+    fn test_loop_as(
+        root: &Path,
+        role: &crate::redundancy::Role,
+    ) -> (ControlLoop, Session, Hub, mpsc::SyncSender<MidiEvent>) {
         let mut context = context(root);
+        context.settings.role = role.clone();
         let paths = context.paths.clone();
         let show = Show::new(
             ShowId::generate(),
@@ -1924,9 +2364,10 @@ mod tests {
         );
         let clock = context.open_clock(&show);
         let session = Session::start(&mut context, show, clock, 0).unwrap();
+        let settings = context.settings.clone();
         let (hub, inbox) = Inbox::new();
         let (learn_tx, learn) = mpsc::sync_channel(LEARN_CAPACITY);
-        let mut inputs = Inputs::start(hub.clone(), &[], learn_tx.clone());
+        let mut inputs = Inputs::start(hub.clone(), &context.settings, learn_tx.clone());
         inputs.follow(session.control.show().osc);
         let report = inputs.report(&session.status).report();
         let control = ControlLoop {
@@ -1941,6 +2382,7 @@ mod tests {
                 retry: None,
                 pending: Vec::new(),
                 out: Vec::new(),
+                editors: Editors::default(),
             },
             stop: Arc::new(AtomicBool::new(false)),
             manual: Arc::new(AtomicBool::new(false)),
@@ -1949,17 +2391,18 @@ mod tests {
             faults: Faults::default(),
             learn,
             learned: HashMap::new(),
-            redundancy: Redundancy::with_link(
-                &crate::redundancy::Role::Standalone,
+            redundancy: Redundancy::new(
+                &settings,
                 &paths,
                 crate::redundancy::Master {
                     switches: Box::new(crate::tunnel::protect::NoSwitches),
                     select: Box::new(crate::tunnel::protect::NoSelect),
                 },
                 Arc::new(AtomicBool::new(false)),
-                Box::new(|| unreachable!("a standalone engine has no peer")),
                 Instant::now(),
             ),
+            devices: DeviceList::default(),
+            scans: Vec::new(),
         };
         (control, session, hub, learn_tx)
     }
@@ -1979,6 +2422,7 @@ mod tests {
                 meters: Vec::new(),
                 telemetry: false,
                 midi: enabled,
+                ..lambda_protocol::Subscribe::default()
             }),
         )
     }
@@ -1990,12 +2434,9 @@ mod tests {
 
     fn handle_events(control: &mut ControlLoop, session: &mut Session, events: Vec<Inbound>) {
         for event in events {
-            control.clients.handle(
-                &mut session.control,
-                &mut control.redundancy,
-                &control.context.plugins,
-                event,
-            );
+            control
+                .clients
+                .handle(&mut session.control, &mut control.redundancy, event);
         }
     }
 
@@ -2222,6 +2663,7 @@ mod tests {
             aes67: None,
             racks: Vec::new(),
             redundancy: None,
+            devices: None,
             vm: None,
         };
         let mut clients = Clients {
@@ -2232,6 +2674,7 @@ mod tests {
             retry: None,
             pending: Vec::new(),
             out: Vec::new(),
+            editors: Editors::default(),
         };
         let client = hub.attach();
         client.send(subscribe_midi(true)).unwrap();
@@ -2308,6 +2751,7 @@ mod tests {
             aes67: None,
             racks: Vec::new(),
             redundancy: None,
+            devices: None,
             vm: None,
         };
         let mut clients = Clients {
@@ -2318,6 +2762,7 @@ mod tests {
             retry: Some(start + Duration::from_secs(2)),
             pending: Vec::new(),
             out: Vec::new(),
+            editors: Editors::default(),
         };
         let halfway = start + Duration::from_secs(1);
         clients.publish(report.clone(), clients.retry, halfway);
@@ -2566,5 +3011,342 @@ mod tests {
         assert_eq!(costs.encode(), measured.encode());
         drop(context);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Sends `request` from `client` and waits for its response. Other
+    /// messages go to `seen`.
+    fn host_answer(
+        client: &ClientHandle,
+        id: u32,
+        request: HostRequest,
+        seen: &mut Vec<EngineMessage>,
+    ) -> Response {
+        client
+            .send(ClientMessage::Request(
+                RequestId(id),
+                Request::Host(request),
+            ))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match client.recv_timeout(left).unwrap().expect("a response") {
+                EngineMessage::Response(RequestId(to), response) if to == id => break *response,
+                other => seen.push(other),
+            }
+        }
+    }
+
+    /// The rack time floor is a host setting: a changed row is saved and
+    /// the next session admits racks with it; a reset stores no table, so
+    /// the default table is in use again. Bad values, and any plug-in
+    /// setting on a host without plug-ins, are refused and save nothing.
+    #[test]
+    fn rack_floor_changes_are_saved_and_admission_uses_them() {
+        use crate::plugin_settings::PluginSettings;
+        use lambda_model::{Channel, ChannelId, FxId, FxInstance, Width};
+        use lambda_protocol::{Limit, RackPlatform};
+
+        let root = std::env::temp_dir().join(format!("lambda-rack-floor-{}", uuid::Uuid::now_v7()));
+        let (mut control, session, _hub, _learn) = test_loop(&root);
+        control.context.plugins = PluginSide::fake(PluginSettings {
+            cores: vec![1],
+            ..PluginSettings::default()
+        });
+        // A clockless session: 64 frames at 48 kHz, so the rack has the
+        // whole 1333 µs block.
+        let mut show = session.stop();
+        let plugin = lambda_engine::rack::fake::fake_catalog().remove(0);
+        let fx = FxInstance::plugin(FxId::generate(), Width::Mono, plugin);
+        let mut channel = Channel::new(ChannelId::generate(), "Vocal", Width::Mono);
+        channel.inserts[0] = Some(fx.id);
+        show.fx.push(fx);
+        show.channels.push(channel);
+        let state = control.restart(show, None, Instant::now());
+        let native = |block, floor_us| HostChange::RackFloor {
+            platform: RackPlatform::Native,
+            block,
+            floor_us,
+        };
+        let mut apply = |state: State, changes: Vec<HostChange>| {
+            let mut state = state;
+            let answer = control.change_settings(&mut state, &changes);
+            let Response::HostSettings { settings, effects } = answer else {
+                panic!("{changes:?} is accepted: {answer:?}");
+            };
+            assert!(
+                effects
+                    .iter()
+                    .all(|effect| *effect == HostEffect::NewSession)
+            );
+            let state = control.manual_restart(state, Instant::now());
+            let State::Running(session) = &state else {
+                panic!("the session runs");
+            };
+            let limits: Vec<Limit> = session
+                .control
+                .unadmitted()
+                .unwrap_or_default()
+                .iter()
+                .map(|reason| reason.limit)
+                .collect();
+            (state, settings, limits)
+        };
+        let stored =
+            || PluginSettings::load(&Paths::open(&DataDir::At(root.clone())).unwrap()).unwrap();
+
+        let (next, settings, limits) = apply(state, vec![native(64, 5_000)]);
+        assert_eq!(
+            limits,
+            [Limit::RackWindow],
+            "5000 µs does not fit a 1333 µs block"
+        );
+        let row = settings
+            .plugins
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|row| row.changed);
+        assert_eq!(row.map(|row| (row.block, row.floor_us)), Some((64, 5_000)));
+        assert!(stored().table.is_some());
+        let (next, _, limits) = apply(next, vec![native(64, 100)]);
+        assert_eq!(limits, [], "100 µs fits");
+        let (next, settings, _) = apply(next, vec![HostChange::ResetRackFloors]);
+        assert_eq!(stored().table, None, "the default table again");
+        assert!(
+            settings
+                .plugins
+                .unwrap()
+                .rows
+                .iter()
+                .all(|row| !row.changed)
+        );
+        if let State::Running(session) = next {
+            session.stop();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A rack limit out of range, and any plug-in setting on a host that
+    /// runs no plug-ins, is refused with a reason and saves nothing.
+    #[test]
+    fn rack_limits_are_refused_out_of_range_and_without_plugins() {
+        use crate::plugin_settings::PluginSettings;
+        use lambda_protocol::RackPlatform;
+
+        let root =
+            std::env::temp_dir().join(format!("lambda-rack-limits-{}", uuid::Uuid::now_v7()));
+        let (mut control, session, _hub, _learn) = test_loop(&root);
+        control.context.plugins = PluginSide::fake(PluginSettings::default());
+        let mut state = State::Running(Box::new(session));
+        let native = |block, floor_us| HostChange::RackFloor {
+            platform: RackPlatform::Native,
+            block,
+            floor_us,
+        };
+        let stored =
+            || PluginSettings::load(&Paths::open(&DataDir::At(root.clone())).unwrap()).unwrap();
+        let before = stored();
+        for bad in [
+            native(0, 300),
+            native(257, 300),
+            native(64, 0),
+            native(64, 100_001),
+            HostChange::PluginWorkers(0),
+            HostChange::PluginWorkers(65),
+        ] {
+            let answer = control.change_settings(&mut state, std::slice::from_ref(&bad));
+            assert!(matches!(answer, Response::HostRefused(_)), "{bad:?}");
+        }
+        assert_eq!(stored(), before, "a refused change saves nothing");
+
+        control.context.plugins = PluginSide::start(
+            None,
+            None,
+            None,
+            &Paths::open(&DataDir::At(root.clone())).unwrap(),
+        )
+        .unwrap();
+        for change in [
+            native(64, 300),
+            HostChange::ResetRackFloors,
+            HostChange::PluginWorkers(4),
+        ] {
+            let answer = control.change_settings(&mut state, std::slice::from_ref(&change));
+            assert_eq!(
+                answer,
+                Response::HostRefused("this engine runs no plug-ins".into()),
+                "{change:?}"
+            );
+        }
+        if let State::Running(session) = state {
+            session.stop();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A settings change from a client is checked as the command line
+    /// checks it, all or none, saved, and read back. A change that the
+    /// running engine uses starts a new session, with a new hello.
+    #[test]
+    fn host_settings_changes_are_checked_saved_and_start_a_session() {
+        without_jack(
+            "host::tests::host_settings_changes_are_checked_saved_and_start_a_session",
+            || {
+                let root = std::env::temp_dir()
+                    .join(format!("lambda-host-settings-{}", uuid::Uuid::now_v7()));
+                write_deviceless_show(&Paths::open(&DataDir::At(root.clone())).unwrap());
+                let host = Host::start(HostConfig {
+                    data: DataDir::At(root.clone()),
+                    calibration: Calibration::Never,
+                    ..HostConfig::default()
+                })
+                .unwrap();
+                let client = host.attach();
+                client.send(client_hello()).unwrap();
+                let mut seen = Vec::new();
+                let Response::HostSettings { settings, effects } =
+                    host_answer(&client, 1, HostRequest::Read, &mut seen)
+                else {
+                    panic!("a read answers the settings");
+                };
+                assert!(effects.is_empty());
+                assert_eq!(settings.name, "Lambda");
+                assert_eq!(settings.block, audio::DEFAULT_FRAMES);
+                assert_eq!(settings.midi_available, Some(vec!["Test input".into()]));
+                assert!(settings.midi_outputs.is_empty());
+                assert_eq!(
+                    settings.midi_outputs_available,
+                    Some(vec!["Test output".into()])
+                );
+                let first = seen.iter().find_map(|message| match message {
+                    EngineMessage::Hello(hello) => Some(hello.run),
+                    _ => None,
+                });
+                let saved = || Settings::load(host.paths()).unwrap();
+                let before = saved();
+                for bad in [
+                    vec![HostChange::Name("Rack".into()), HostChange::Block(0)],
+                    vec![HostChange::TunnelInterfaces(vec!["10.0.0.300".into()])],
+                    vec![HostChange::Aes67Interface(Some("10.0.0.2/33".into()))],
+                    vec![HostChange::Budget(0)],
+                    vec![HostChange::MidiOutputs(vec!["Lamps\n".into()])],
+                    vec![HostChange::Devices(vec!["not-listed".into()])],
+                ] {
+                    assert!(
+                        matches!(
+                            host_answer(&client, 2, HostRequest::Change(bad.clone()), &mut seen),
+                            Response::HostRefused(_)
+                        ),
+                        "{bad:?}"
+                    );
+                    assert_eq!(saved(), before, "a refused change saves nothing");
+                }
+                let changes = vec![
+                    HostChange::Name("Rack".into()),
+                    HostChange::Aes67Interface(Some("10.2.0.2/16".into())),
+                ];
+                let Response::HostSettings { settings, effects } =
+                    host_answer(&client, 3, HostRequest::Change(changes), &mut seen)
+                else {
+                    panic!("a change answers the settings");
+                };
+                assert_eq!(effects, [HostEffect::NextStart, HostEffect::Now]);
+                assert_eq!(settings.name, "Rack");
+                assert_eq!(settings.aes67_interface.as_deref(), Some("10.2.0.2/16"));
+                assert_eq!(saved().name, "Rack");
+                seen.clear();
+                let workers = NonZeroU16::new(2).unwrap();
+                let Response::HostSettings { effects, .. } = host_answer(
+                    &client,
+                    4,
+                    HostRequest::Change(vec![HostChange::Workers(workers)]),
+                    &mut seen,
+                ) else {
+                    panic!("a change answers the settings");
+                };
+                assert_eq!(effects, [HostEffect::NewSession]);
+                assert_eq!(saved().workers, Some(workers));
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let run = loop {
+                    if let Some(run) = seen.iter().find_map(|message| match message {
+                        EngineMessage::Hello(hello) => Some(hello.run),
+                        _ => None,
+                    }) {
+                        break run;
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    seen.push(client.recv_timeout(left).unwrap().expect("a new hello"));
+                };
+                assert_ne!(Some(run), first, "a new session has a new run");
+                assert_eq!(host.status().workers, 2);
+                host.shutdown();
+                fs::remove_dir_all(root).unwrap();
+            },
+        );
+    }
+
+    /// An engine that follows refuses show edits but accepts a settings
+    /// change: settings are a matter of one host.
+    #[test]
+    fn a_follower_accepts_a_settings_change() {
+        without_jack("host::tests::a_follower_accepts_a_settings_change", || {
+            let root =
+                std::env::temp_dir().join(format!("lambda-follower-{}", uuid::Uuid::now_v7()));
+            let role = crate::redundancy::Role::Protected {
+                group: NonZeroU16::new(7).unwrap(),
+                side: crate::tunnel::protect::Side::Backup,
+                peer: None,
+            };
+            let (mut control, session, hub, _learn) = test_loop_as(&root, &role);
+            let client = hub.attach();
+            client.send(client_hello()).unwrap();
+            let edit = Request::Transaction(lambda_protocol::Transaction {
+                base: lambda_protocol::Revision(0),
+                edits: vec![lambda_model::Edit::RenameShow("Edited".into())],
+            });
+            client
+                .send(ClientMessage::Request(RequestId(1), edit))
+                .unwrap();
+            let change = HostRequest::Change(vec![HostChange::Name("Backup rack".into())]);
+            client
+                .send(ClientMessage::Request(RequestId(2), Request::Host(change)))
+                .unwrap();
+            let mut state = State::Running(Box::new(session));
+            let State::Running(session) = &mut state else {
+                unreachable!()
+            };
+            let mut asked = Vec::new();
+            for event in control.clients.inbox.drain() {
+                asked.extend(control.clients.handle(
+                    &mut session.control,
+                    &mut control.redundancy,
+                    event,
+                ));
+            }
+            for (from, request, host) in asked {
+                control.host_request(&mut state, (from, request), host);
+            }
+            let responses: Vec<(u32, Response)> = std::iter::from_fn(|| client.try_recv().unwrap())
+                .filter_map(|message| match message {
+                    EngineMessage::Response(RequestId(id), response) => Some((id, *response)),
+                    _ => None,
+                })
+                .collect();
+            assert!(matches!(
+                &responses[..],
+                [
+                    (1, Response::Failed(Failure::NotInControl)),
+                    (2, Response::HostSettings { .. })
+                ]
+            ));
+            assert_eq!(
+                Settings::load(&control.context.paths).unwrap().name,
+                "Backup rack"
+            );
+            drop(state);
+            drop(control);
+            fs::remove_dir_all(root).unwrap();
+        });
     }
 }

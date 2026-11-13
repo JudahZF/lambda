@@ -147,6 +147,7 @@ impl Link {
                 meters: Vec::new(),
                 telemetry: false,
                 midi: false,
+                ..Subscribe::default()
             }),
         );
         let Response::Subscribed(subscribed) = response else {
@@ -283,12 +284,7 @@ fn show() -> (Show, ChannelId, BusId) {
         Width::Stereo,
         BusProfile::In32,
     );
-    let mut channel = Channel::new(
-        ChannelId::generate(),
-        "Lead vocal",
-        Width::Mono,
-        lambda_model::InsertCount::Four,
-    );
+    let mut channel = Channel::new(ChannelId::generate(), "Lead vocal", Width::Mono);
     channel.sends.push(BusSend::new(main.id, Tap::PostFader));
     let (channel_id, main_id) = (channel.id, main.id);
     show.channels.push(channel);
@@ -310,16 +306,13 @@ fn desk_session(link: &mut Link, vocal: ChannelId, main: BusId) {
                 Some(TemplateFx {
                     kind,
                     params: ParamValues::defaults(kind),
+                    bypass: false,
+                    disabled: false,
                 })
             })
             .collect(),
     };
-    let mut kick = Channel::new(
-        ChannelId::generate(),
-        "Kick",
-        Width::Mono,
-        lambda_model::InsertCount::Four,
-    );
+    let mut kick = Channel::new(ChannelId::generate(), "Kick", Width::Mono);
     kick.sends.push(BusSend::new(main, Tap::PostFader));
     let mut edits = vec![Edit::PutTemplate(template.clone())];
     edits.extend(

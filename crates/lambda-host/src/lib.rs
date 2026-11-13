@@ -16,8 +16,8 @@
 //! | [`midi`] | MIDI input and the MIDI map |
 //! | [`osc`] | The OSC server |
 //! | [`redundancy`] | The two engines of a protected group of Tunnel flows: in control or following |
-//! | `plugins` | The plug-in supervisor: VST3 racks in Superposition's workers (Linux) |
-//! | [`plugin_settings`] | Plug-in cores, the worker cap and the qualification table |
+//! | `plugins` | The plug-in supervisor: VST3 racks in Superposition's workers (Linux and macOS) |
+//! | [`plugin_settings`] | Plug-in cores (Linux), the worker cap and the qualification table |
 
 mod discovery;
 
@@ -36,7 +36,7 @@ pub mod midi;
 pub mod osc;
 pub mod paths;
 pub mod plugin_settings;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod plugins;
 mod racks;
 pub mod redundancy;

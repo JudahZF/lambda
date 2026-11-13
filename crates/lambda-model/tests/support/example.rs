@@ -7,11 +7,12 @@ use std::num::NonZeroU8;
 use lambda_model::{
     Aes67, Aes67Receive, Aes67Send, Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId,
     ChannelParam, ChannelTemplate, ClockSource, CueSource, DirectTap, FxId, FxInstance, FxKind,
-    GroupSet, InputPatch, InsertCount, IoChannel, MidiAction, MidiBinding, MidiChannel, MidiMap,
-    MidiMessage, MidiPattern, MulticastGroup, OutputPatch, OutputSource, PacketTime, ParamGroup,
-    ParamRef, ParamValues, PluginParamId, PluginPlatform, PluginRef, Ramp, RecallScope,
-    ReceiveDelay, SampleRate, Scene, SceneId, ScopeRule, Show, ShowId, Solo, SourceSide, StreamId,
-    StripRef, StripSet, Tap, TemplateFx, TemplateId, U7, Width,
+    GroupSet, InputPatch, IoChannel, KeySource, Layer, LayerId, LayerItem, LayerSize, Layers,
+    MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, MulticastGroup,
+    OutputPatch, OutputSource, PacketTime, ParamGroup, ParamRef, ParamValues, PluginParamId,
+    PluginPlatform, PluginRef, Ramp, RecallScope, ReceiveDelay, SampleRate, Scene, SceneId,
+    ScopeRule, Show, ShowId, Solo, SourceSide, StreamId, StripRef, StripSet, Tap, TemplateFx,
+    TemplateId, U7, Width,
 };
 use uuid::Uuid;
 
@@ -31,6 +32,8 @@ pub const VOCAL: TemplateId = TemplateId(Uuid::from_u128(0x51));
 pub const STAGE: StreamId = StreamId(Uuid::from_u128(0x71));
 pub const MIX: StreamId = StreamId(Uuid::from_u128(0x72));
 pub const MULTITRACK: StreamId = StreamId(Uuid::from_u128(0x73));
+pub const FRONT: LayerId = LayerId(Uuid::from_u128(0x81));
+pub const MONITORS: LayerId = LayerId(Uuid::from_u128(0x82));
 
 /// A Windows plug-in with a state, one set value and a latency reserve.
 pub fn example_plugin() -> FxInstance {
@@ -62,7 +65,7 @@ pub fn example_show() -> Show {
         ClockSource::Local("Interface UID".into()),
     );
 
-    let mut kick = Channel::new(KICK, "Kick", Width::Mono, InsertCount::Four);
+    let mut kick = Channel::new(KICK, "Kick", Width::Mono);
     kick.inserts[0] = Some(HPF);
     kick.inserts[1] = Some(COMP);
     kick.trim_db = 3.5;
@@ -72,7 +75,7 @@ pub fn example_show() -> Show {
         BusSend::new(MAIN, Tap::PostFader),
         BusSend::new(MON, Tap::PreFader),
     ];
-    let mut vox = Channel::new(VOX, "Vox", Width::Mono, InsertCount::Eight);
+    let mut vox = Channel::new(VOX, "Vox", Width::Mono);
     vox.inserts[2] = Some(EQ);
     vox.align_ms = 1.25;
     vox.pan = -30.0;
@@ -81,7 +84,7 @@ pub fn example_show() -> Show {
         BusSend::new(VERB, Tap::PostFader),
     ];
     vox.sends[1].level_db = -12.0;
-    let mut keys = Channel::new(KEYS, "Keys", Width::Stereo, InsertCount::Four);
+    let mut keys = Channel::new(KEYS, "Keys", Width::Stereo);
     keys.fader_db = f32::NEG_INFINITY;
     keys.solo = Solo::Pfl;
     keys.sends = vec![BusSend::new(MAIN, Tap::PostFader)];
@@ -98,6 +101,11 @@ pub fn example_show() -> Show {
     let mut comp = FxInstance::new(COMP, FxKind::Compressor, Width::Mono);
     let first = FxKind::Compressor.params()[0];
     comp.params.0.insert(first.id, first.max);
+    // A stereo key on a mono compressor.
+    comp.key = Some(KeySource {
+        strip: StripRef::Channel(KEYS),
+        tap: DirectTap::PreFader,
+    });
     show.fx = vec![
         FxInstance::new(HPF, FxKind::HpLp, Width::Mono),
         comp,
@@ -143,11 +151,15 @@ pub fn example_show() -> Show {
             Some(TemplateFx {
                 kind: FxKind::HpLp,
                 params: ParamValues::default(),
+                bypass: false,
+                disabled: false,
             }),
             None,
             Some(TemplateFx {
                 kind: FxKind::Compressor,
                 params: ParamValues::defaults(FxKind::Compressor),
+                bypass: true,
+                disabled: false,
             }),
         ],
     }];
@@ -222,6 +234,24 @@ pub fn example_show() -> Show {
             },
         ],
         delay: ReceiveDelay::from_us(3_000).unwrap(),
+    };
+    show.layers = Layers {
+        size: LayerSize::Sixteen,
+        layers: vec![
+            Layer {
+                id: FRONT,
+                columns: vec![
+                    Some(LayerItem::Channel(KICK)),
+                    None,
+                    Some(LayerItem::Channel(VOX)),
+                    Some(LayerItem::Bus(MAIN)),
+                ],
+            },
+            Layer {
+                id: MONITORS,
+                columns: vec![Some(LayerItem::Bus(MON))],
+            },
+        ],
     };
     show
 }

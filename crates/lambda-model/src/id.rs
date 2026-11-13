@@ -88,6 +88,22 @@ object_id!(
     /// The ID of an AES67 receive or send. CDDL `stream-id`.
     StreamId
 );
+object_id!(
+    /// The ID of a layer. CDDL `layer-id`.
+    LayerId
+);
+object_id!(
+    /// The ID of a DCA group. CDDL `dca-id`.
+    DcaId
+);
+object_id!(
+    /// The ID of a mute group. CDDL `mute-group-id`.
+    MuteGroupId
+);
+object_id!(
+    /// The ID of a soft key. CDDL `soft-key-id`.
+    SoftKeyId
+);
 
 /// A channel or a bus. CDDL `strip-ref`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
@@ -124,6 +140,18 @@ pub enum ObjectRef {
     /// An AES67 receive or send.
     #[n(5)]
     Stream(#[n(0)] StreamId),
+    /// A layer.
+    #[n(6)]
+    Layer(#[n(0)] LayerId),
+    /// A DCA group.
+    #[n(7)]
+    Dca(#[n(0)] DcaId),
+    /// A mute group.
+    #[n(8)]
+    MuteGroup(#[n(0)] MuteGroupId),
+    /// A soft key.
+    #[n(9)]
+    SoftKey(#[n(0)] SoftKeyId),
 }
 
 impl ObjectRef {
@@ -135,7 +163,32 @@ impl ObjectRef {
             | Self::Fx(FxId(id))
             | Self::Scene(SceneId(id))
             | Self::Template(TemplateId(id))
-            | Self::Stream(StreamId(id)) => id,
+            | Self::Stream(StreamId(id))
+            | Self::Layer(LayerId(id))
+            | Self::Dca(DcaId(id))
+            | Self::MuteGroup(MuteGroupId(id))
+            | Self::SoftKey(SoftKeyId(id)) => id,
+        }
+    }
+}
+
+/// A DCA group or a mute group. CDDL `group-ref`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[cbor(flat)]
+pub enum GroupRef {
+    /// A DCA group.
+    #[n(0)]
+    Dca(#[n(0)] DcaId),
+    /// A mute group.
+    #[n(1)]
+    Mute(#[n(0)] MuteGroupId),
+}
+
+impl From<GroupRef> for ObjectRef {
+    fn from(group: GroupRef) -> Self {
+        match group {
+            GroupRef::Dca(id) => Self::Dca(id),
+            GroupRef::Mute(id) => Self::MuteGroup(id),
         }
     }
 }

@@ -3,12 +3,10 @@
 use std::time::Duration;
 
 use lambda_dsp::Width;
-use lambda_model::{
-    BUS_INSERTS, BusProfile, ClockSource, InsertCount, ObjectRef, OutputSource, Show, channel_count,
-};
+use lambda_model::{BusProfile, ClockSource, ObjectRef, OutputSource, Show, channel_count};
 use lambda_protocol::{DspLoad, Limit, Reason};
 
-use super::{BUS_PROFILES, CostModel, INSERT_COUNTS, Policy, TaskCost, WorkerChoice};
+use super::{BUS_PROFILES, CostModel, Policy, TaskCost, WorkerChoice};
 use crate::plan::{BlockFrames, Layout, PlanConfig, RackPlan};
 use crate::rack::{
     MAX_RACK_FRAMES, MAX_RACK_PLUGINS, MAX_RACKS, RackRules, RuntimeKind, hop_margin,
@@ -38,7 +36,7 @@ impl Admission {
 /// Checks hard caps and picks workers for the layered schedule. Control thread.
 ///
 /// Every failing limit is reported, in this order: rate, AES67, I/O
-/// channels, inserts, bus inputs, DSP budget. A stereo patch uses two
+/// channels, bus inputs, DSP budget. A stereo patch uses two
 /// consecutive I/O channels. Sends count even while off. An AES67 show
 /// needs `aes67`: true if the engine runs AES67.
 ///
@@ -61,7 +59,7 @@ pub fn admit(
     policy: &Policy,
     aes67: bool,
 ) -> Result<Admission, Vec<Reason>> {
-    let mut reasons = check_caps(show, *plan, INSERT_COUNTS, BUS_PROFILES, aes67);
+    let mut reasons = check_caps(show, *plan, BUS_PROFILES, aes67);
     let budget_ns = u64::try_from(plan.period().as_nanos() * u128::from(policy.budget.get()) / 100)
         .unwrap_or(u64::MAX);
     let layers = layer_costs(costs, model);
@@ -252,7 +250,7 @@ fn check_racks(
             objects: objects(layout.racks.iter().filter(vm)),
         });
     }
-    if rules.cores.is_empty() && layout.racks.iter().any(|rack| linux(&rack)) {
+    if !rules.worker_cores && layout.racks.iter().any(|rack| linux(&rack)) {
         reasons.push(Reason {
             limit: Limit::PluginCores,
             needed: 1,
@@ -344,7 +342,6 @@ fn rack_floor(rack: &RackPlan, rules: &RackRules, block: BlockFrames) -> Option<
 fn check_caps(
     show: &Show,
     plan: PlanConfig,
-    insert_counts: &[InsertCount],
     bus_profiles: &[BusProfile],
     aes67: bool,
 ) -> Vec<Reason> {
@@ -366,33 +363,6 @@ fn check_caps(
         });
     }
     check_patch(show, plan, &mut reasons);
-    for channel in &show.channels {
-        if !insert_counts
-            .iter()
-            .any(|count| usize::from(count.get()) == channel.inserts.len())
-        {
-            reasons.push(Reason {
-                limit: Limit::Inserts,
-                needed: u64::try_from(channel.inserts.len()).unwrap_or(u64::MAX),
-                available: insert_counts
-                    .iter()
-                    .map(|count| u64::from(count.get()))
-                    .max()
-                    .unwrap_or(0),
-                objects: vec![ObjectRef::Channel(channel.id)],
-            });
-        }
-    }
-    for bus in &show.buses {
-        if bus.inserts.len() != BUS_INSERTS {
-            reasons.push(Reason {
-                limit: Limit::Inserts,
-                needed: u64::try_from(bus.inserts.len()).unwrap_or(u64::MAX),
-                available: u64::try_from(BUS_INSERTS).unwrap_or(u64::MAX),
-                objects: vec![ObjectRef::Bus(bus.id)],
-            });
-        }
-    }
     for bus in &show.buses {
         let inputs = show
             .strips()
@@ -543,12 +513,8 @@ mod tests {
     #[test]
     fn small_show_fits_and_large_schedule_reports_the_smallest_bound() {
         let (mut show, plan, policy) = setup();
-        show.channels.push(Channel::new(
-            ChannelId::generate(),
-            "Input",
-            Width::Mono,
-            InsertCount::Four,
-        ));
+        show.channels
+            .push(Channel::new(ChannelId::generate(), "Input", Width::Mono));
         let costs = Layout::new(&show, plan, crate::FxKinds::ALL)
             .costs()
             .to_vec();
@@ -650,18 +616,12 @@ mod tests {
             BusProfile::In32,
         );
         for _ in 0..17 {
-            let mut channel = Channel::new(
-                ChannelId::generate(),
-                "Stereo",
-                Width::Stereo,
-                InsertCount::Four,
-            );
+            let mut channel = Channel::new(ChannelId::generate(), "Stereo", Width::Stereo);
             channel.sends.push(BusSend::new(bus.id, Tap::PostFader));
             channel.sends[0].on = false;
             show.channels.push(channel);
         }
         let channel_id = show.channels[0].id;
-        show.channels[0].inserts.push(None);
         show.patch.inputs.push(InputPatch {
             channel: channel_id,
             side: SourceSide::B,
@@ -673,7 +633,7 @@ mod tests {
         });
         let bus_id = bus.id;
         show.buses.push(bus);
-        let reasons = check_caps(&show, plan, INSERT_COUNTS, BUS_PROFILES, true);
+        let reasons = check_caps(&show, plan, BUS_PROFILES, true);
         assert_eq!(
             reasons
                 .iter()
@@ -683,7 +643,6 @@ mod tests {
                 Limit::Rate,
                 Limit::IoChannels,
                 Limit::IoChannels,
-                Limit::Inserts,
                 Limit::BusInputs,
             ]
         );
@@ -691,10 +650,9 @@ mod tests {
         assert_eq!(reasons[1].objects, [ObjectRef::Channel(channel_id)]);
         assert_eq!(reasons[2].needed, 65_537);
         assert_eq!(reasons[2].objects, [ObjectRef::Bus(bus_id)]);
-        assert_eq!(reasons[3].objects, [ObjectRef::Channel(channel_id)]);
-        assert_eq!(reasons[4].needed, 34);
-        assert_eq!(reasons[4].available, 32);
-        assert_eq!(reasons[4].objects, [ObjectRef::Bus(bus_id)]);
+        assert_eq!(reasons[3].needed, 34);
+        assert_eq!(reasons[3].available, 32);
+        assert_eq!(reasons[3].objects, [ObjectRef::Bus(bus_id)]);
         let free = CostModel::free(plan.rate, plan.block);
         let live = admit(&show, &[], &free, &plan, &policy, true).unwrap_err();
         assert_eq!(live, reasons);
@@ -703,12 +661,7 @@ mod tests {
     #[test]
     fn stereo_patch_endpoints_and_bus_profile_boundaries_are_exact() {
         let (mut show, plan, policy) = setup();
-        let mut channel = Channel::new(
-            ChannelId::generate(),
-            "Stereo",
-            Width::Stereo,
-            InsertCount::Eight,
-        );
+        let mut channel = Channel::new(ChannelId::generate(), "Stereo", Width::Stereo);
         let bus = Bus::new(
             BusId::generate(),
             BusPreset::Main,
@@ -745,6 +698,52 @@ mod tests {
                 objects: vec![]
             }
         );
+    }
+
+    /// The input stages of a bus and the stereo image of a stereo channel
+    /// are costed: a show is refused when either does not fit, with the
+    /// smallest bound as the reason.
+    #[test]
+    fn strip_input_ops_count_against_the_budget() {
+        let (mut show, plan, policy) = setup();
+        show.channels
+            .push(Channel::new(ChannelId::generate(), "Wide", Width::Stereo));
+        show.buses.push(Bus::new(
+            BusId::generate(),
+            BusPreset::Aux,
+            Width::Stereo,
+            BusProfile::In32,
+        ));
+        let costs = Layout::new(&show, plan, crate::FxKinds::ALL)
+            .costs()
+            .to_vec();
+        let model = |bus_input_ns, image_ns| {
+            CostModel::measured(
+                plan.rate,
+                plan.block,
+                HashMap::from([
+                    (Op::Strip(Width::Stereo), 1_000),
+                    (Op::IoChannel, 0),
+                    (Op::BusInput(Width::Stereo), bus_input_ns),
+                    (Op::StereoImage, image_ns),
+                ]),
+                vec![0, 10_000, 10_000, 10_000],
+            )
+        };
+        assert!(admit(&show, &costs, &model(1_000, 1_000), &plan, &policy, true).is_ok());
+        for (bus_input_ns, image_ns) in [(800_000, 1_000), (1_000, 800_000)] {
+            let model = model(bus_input_ns, image_ns);
+            let reasons = admit(&show, &costs, &model, &plan, &policy, true).unwrap_err();
+            assert_eq!(
+                reasons,
+                vec![Reason {
+                    limit: Limit::DspBudget,
+                    needed: 803_000,
+                    available: 700_000,
+                    objects: vec![]
+                }]
+            );
+        }
     }
 
     #[test]

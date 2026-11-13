@@ -1,12 +1,12 @@
-//! The state link shared by the MIDI and OSC input workers.
+//! The state link shared by the MIDI and OSC workers.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lambda_model::Show;
+use lambda_model::{Change, ParamRef, Show};
 use lambda_protocol::{
-    ClientHello, ClientMessage, EngineMessage, PROTOCOL_VERSION, Request, RequestId, Response,
-    Revision, StateMode, Subscribe,
+    ClientHello, ClientMessage, EngineMessage, Failure, PROTOCOL_VERSION, Request, RequestId,
+    Response, Revision, StateMode, Subscribe,
 };
 
 use crate::clients::{ClientHandle, Disconnected, Hub};
@@ -32,11 +32,24 @@ enum Pending {
     Commit(Revision),
 }
 
+/// What changed in the show mirror since the last
+/// [`ControlLink::take_changes`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Changes {
+    /// The targets of committed parameter sets, in order.
+    pub(crate) sets: Vec<ParamRef>,
+    /// A structural edit committed.
+    pub(crate) edited: bool,
+    /// A new show or a new snapshot: anything may differ.
+    pub(crate) replaced: bool,
+}
+
 /// Keeps a show mirror and one request in flight. Waiting for the commit's
 /// delta prevents two queued MIDI toggles from reading the same mute state.
 pub(crate) struct ControlLink {
     client: ClientHandle,
     show: Option<Box<Show>>,
+    changes: Changes,
     revision: Revision,
     next: u32,
     pending: Option<Pending>,
@@ -54,6 +67,7 @@ impl ControlLink {
         Ok(Self {
             client,
             show: None,
+            changes: Changes::default(),
             revision: Revision(0),
             next: 1,
             pending: None,
@@ -84,6 +98,13 @@ impl ControlLink {
                             self.subscribe()?;
                         } else {
                             self.revision = delta.revision;
+                            match delta.change {
+                                Change::Sets(sets) => {
+                                    self.changes.sets.extend(sets.iter().map(|set| set.target));
+                                }
+                                Change::Edits(_) => self.changes.edited = true,
+                                Change::Show(_) => self.changes.replaced = true,
+                            }
                         }
                     }
                 }
@@ -111,6 +132,16 @@ impl ControlLink {
         }
     }
 
+    /// The show mirror, also while a request is pending.
+    pub(crate) fn show(&self) -> Option<&Show> {
+        self.show.as_deref()
+    }
+
+    /// Takes what changed in the mirror since the last call.
+    pub(crate) fn take_changes(&mut self) -> Changes {
+        std::mem::take(&mut self.changes)
+    }
+
     /// Sends one request. The caller must first obtain a ready show.
     pub(crate) fn send(&mut self, request: Request) -> Result<(), ControlError> {
         let id = self.request_id();
@@ -129,6 +160,7 @@ impl ControlLink {
                 meters: Vec::new(),
                 telemetry: false,
                 midi: false,
+                ..Subscribe::default()
             }),
         ))?;
         self.pending = Some(Pending::Subscribe(id));
@@ -140,12 +172,21 @@ impl ControlLink {
             (Some(Pending::Subscribe(expected)), Response::Subscribed(state)) if id == expected => {
                 self.show = Some(state.snapshot.ok_or(ControlError::MissingSnapshot)?);
                 self.revision = state.revision;
+                self.changes = Changes {
+                    replaced: true,
+                    ..Changes::default()
+                };
                 self.pending = None;
             }
             (Some(Pending::Request(expected)), Response::Committed(revision)) if id == expected => {
                 self.pending = Some(Pending::Commit(revision));
             }
-            (Some(Pending::Request(expected)), Response::Done) if id == expected => {
+            // Go with no next scene, or Undo with no recall to take back:
+            // a press that does nothing, not a rejected request.
+            (
+                Some(Pending::Request(expected)),
+                Response::Done | Response::Failed(Failure::NothingToRecall),
+            ) if id == expected => {
                 self.pending = None;
             }
             (Some(Pending::Request(expected)), _) if id == expected => {
@@ -168,10 +209,10 @@ impl ControlLink {
 mod tests {
     use lambda_dsp::{SampleRate, Width};
     use lambda_model::{
-        Change, Channel, ChannelId, ChannelParam, ClockSource, InsertCount, ParamRef, ParamSet,
-        ParamValue, ShowId,
+        Change, Channel, ChannelId, ChannelParam, ClockSource, ParamRef, ParamSet, ParamValue,
+        ShowId,
     };
-    use lambda_protocol::{Delta, EngineHello, EngineId, RunId, Subscribed};
+    use lambda_protocol::{Delta, EngineHello, EngineId, RunId, SceneRequest, Subscribed};
 
     use crate::clients::{Inbound, Inbox};
 
@@ -223,14 +264,14 @@ mod tests {
             SampleRate::Hz48000,
             ClockSource::Local(String::new()),
         );
-        show.channels.push(Channel::new(
-            ChannelId::generate(),
-            "One",
-            Width::Mono,
-            InsertCount::Four,
-        ));
+        show.channels
+            .push(Channel::new(ChannelId::generate(), "One", Width::Mono));
         snapshot(&mut link, &mut inbox, &show, Revision(0));
         assert!(link.ready().is_some());
+        assert!(
+            link.take_changes().replaced,
+            "the first snapshot is a new show"
+        );
         let set = ParamSet {
             target: ParamRef::Channel(show.channels[0].id, ChannelParam::Mute),
             value: ParamValue::Switch(true),
@@ -259,10 +300,56 @@ mod tests {
         );
         link.poll().unwrap();
         assert!(link.ready().unwrap().channels[0].mute);
+        // Feedback comes from these: the targets of the delta's sets.
+        assert_eq!(
+            link.take_changes(),
+            Changes {
+                sets: vec![set.target],
+                ..Changes::default()
+            }
+        );
+        assert_eq!(link.take_changes(), Changes::default());
         // A restarted run supplies fresh state and can begin again at revision zero.
         show.channels[0].fader_db = -20.0;
         snapshot(&mut link, &mut inbox, &show, Revision(0));
+        assert!(
+            link.take_changes().replaced,
+            "a new snapshot replaces the show"
+        );
         assert!(!link.ready().unwrap().channels[0].mute);
         assert_eq!(link.ready().unwrap().channels[0].fader_db, -20.0);
+    }
+
+    /// Go with no next scene and Undo with nothing to take back do
+    /// nothing: the link is ready again and counts no rejection. Another
+    /// failure is a rejection.
+    #[test]
+    fn nothing_to_recall_is_not_a_rejection() {
+        let (hub, mut inbox) = Inbox::new();
+        let rejected = Arc::new(AtomicU64::new(0));
+        let mut link = ControlLink::new(&hub, Arc::clone(&rejected)).unwrap();
+        inbox.drain();
+        let show = Show::new(
+            ShowId::generate(),
+            "Scenes",
+            SampleRate::Hz48000,
+            ClockSource::Local(String::new()),
+        );
+        snapshot(&mut link, &mut inbox, &show, Revision(0));
+        for (failure, count) in [(Failure::NothingToRecall, 0), (Failure::NotInControl, 1)] {
+            link.send(Request::Scene(SceneRequest::Go)).unwrap();
+            let events = inbox.drain();
+            let [Inbound::Message(client, ClientMessage::Request(id, _))] = events.as_slice()
+            else {
+                panic!("missing scene request")
+            };
+            inbox.send(
+                *client,
+                EngineMessage::Response(*id, Box::new(Response::Failed(failure))),
+            );
+            link.poll().unwrap();
+            assert!(link.ready().is_some(), "{failure:?} ends the request");
+            assert_eq!(rejected.load(Ordering::Relaxed), count, "{failure:?}");
+        }
     }
 }

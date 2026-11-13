@@ -1,11 +1,13 @@
-//! Plug-in messages: the catalogue, parameter lists, state, and the rack
-//! report.
+//! Plug-in messages: the catalogue, parameter lists, state, the plug-in
+//! editor, the live state of a running plug-in, and the rack report.
 
 use lambda_model::{FxId, PluginParamId};
 use minicbor::{Decode, Encode};
 
+use crate::editor::EditorInput;
+
 /// A request about plug-ins. CDDL `plugin-request`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(flat)]
 pub enum PluginRequest {
     /// Lists the plug-ins that the engine can load. The answer is
@@ -23,12 +25,58 @@ pub enum PluginRequest {
     /// is [`crate::Response::PluginState`].
     #[n(2)]
     State(#[n(0)] FxId),
+    /// Opens the plug-in's own window (its editor), or brings it to the
+    /// front when it is open: on the engine's screen, or for the clients
+    /// when the engine streams editors ([`crate::EditorMode`]). On a
+    /// streamed editor, the client that opens it holds it: only that
+    /// client may send input, until another client opens it. The answer
+    /// is [`crate::Response::Done`] when the engine sent the request to
+    /// the plug-in, else `Failed(Unsupported)`: the engine cannot show
+    /// editors ([`crate::Capabilities::plugin_editors`]), the plug-in has
+    /// none, or it does not run. [`PluginLive::editor`] gives the result.
+    #[n(3)]
+    OpenEditor(#[n(0)] FxId),
+    /// Closes the plug-in's window, for every client. The answer is as for
+    /// [`PluginRequest::OpenEditor`].
+    #[n(4)]
+    CloseEditor(#[n(0)] FxId),
+    /// Asks for the next picture of the plug-in's window, when the engine
+    /// streams editors. The answer is [`crate::Response::Picture`] when the
+    /// window changed since the client's last picture, at most 30 times a
+    /// second: the engine holds the request until then, also while the
+    /// window is not open. The first picture, and the answer to `full`,
+    /// cover the whole window. A client has one picture request at a time:
+    /// a new one answers the one that waits with `Done`. Else
+    /// `Failed(Unsupported)`.
+    #[n(5)]
+    Picture {
+        /// The plug-in instance.
+        #[n(0)]
+        fx: FxId,
+        /// True to get every pixel again.
+        #[n(1)]
+        full: bool,
+    },
+    /// Ends the client's pictures: a picture request that waits answers
+    /// `Done`. The answer is `Done`. The window stays open.
+    #[n(6)]
+    StopPicture,
+    /// Input for the plug-in's window, from the client that holds it
+    /// ([`PluginRequest::OpenEditor`]). The answer is `Done`, or
+    /// `Failed(NotInControl)` from another client, or `Failed(Unsupported)`
+    /// when the engine does not stream editors.
+    #[n(7)]
+    Input(#[n(0)] FxId, #[n(1)] EditorInput),
 }
 
 /// One parameter of a plug-in, as the plug-in declares it. Values on the
 /// wire are normalized, 0 to 1. CDDL `plugin-param`.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one VST3 parameter flag"
+)]
 pub struct PluginParam {
     /// Key 0: the VST3 parameter ID.
     #[n(0)]
@@ -48,6 +96,77 @@ pub struct PluginParam {
     /// Key 5: true if only the plug-in changes it.
     #[n(5)]
     pub read_only: bool,
+    /// Key 6: true if the plug-in hides it from a generic page.
+    #[n(6)]
+    pub hidden: bool,
+    /// Key 7: true if its steps are a list of named choices.
+    #[n(7)]
+    pub list: bool,
+    /// Key 8: true if it is the plug-in's own bypass.
+    #[n(8)]
+    pub bypass: bool,
+}
+
+/// The plug-in's window. CDDL `editor-state`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(flat)]
+pub enum EditorState {
+    /// The plug-in has no editor, or the engine cannot show it.
+    #[n(0)]
+    None,
+    /// The window is closed.
+    #[n(1)]
+    Closed,
+    /// The engine asked the plug-in to open the window.
+    #[n(2)]
+    Opening,
+    /// The window is open.
+    #[n(3)]
+    Open,
+    /// The last open failed, for this reason. The window is closed.
+    #[n(4)]
+    Failed(#[n(0)] String),
+}
+
+/// The plug-in's own display text of one parameter value. CDDL
+/// `param-text`: `[id, value, text]`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct ParamText {
+    /// The VST3 parameter ID.
+    #[n(0)]
+    pub id: PluginParamId,
+    /// The value that the text shows, normalized.
+    #[cbor(n(1), with = "lambda_model::cbor::float")]
+    pub value: f32,
+    /// The text, without the unit, for example `3.5` or `On`.
+    #[n(2)]
+    pub text: String,
+}
+
+/// The live state of a running plug-in instance, in the detail meters of
+/// a client that subscribes to it ([`crate::FxMeters::plugin`]). CDDL
+/// `plugin-live`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct PluginLive {
+    /// Key 0: the plug-in's window.
+    #[n(0)]
+    pub editor: EditorState,
+    /// Key 1: the display texts that changed since the client's last frame;
+    /// all of them in the first frame after the subscription. The engine
+    /// reads a text after the value changes, so it can lag the value.
+    #[cbor(n(1), default, skip_if = "Vec::is_empty")]
+    pub texts: Vec<ParamText>,
+    /// Key 2: true once the parameter list ([`PluginRequest::Params`])
+    /// comes from the running plug-in, with its flags; false while it
+    /// comes from the catalogue. A client asks for the list again when it
+    /// turns true.
+    #[cbor(n(2), default, skip_if = "std::ops::Not::not")]
+    pub params: bool,
+    /// Key 3: the parameter that the operator changed last in the plug-in's
+    /// window, if any (the newest window edit).
+    #[n(3)]
+    pub touched: Option<PluginParamId>,
 }
 
 /// Why a rack plays its fallback. CDDL `rack-fault`.

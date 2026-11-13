@@ -4,9 +4,13 @@
 use minicbor::{Decode, Encode};
 
 use crate::edit::InsertSlot;
-use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, StreamId, StripRef, TemplateId};
+use crate::id::{
+    BusId, ChannelId, FxId, GroupRef, LayerId, ObjectRef, SceneId, SoftKeyId, StreamId, StripRef,
+    TemplateId,
+};
 use crate::param::ParamRef;
 use crate::patch::IoChannel;
+use crate::signals::Signal;
 use crate::strip::SourceSide;
 
 /// Why the model rejects a show, an edit or a parameter set.
@@ -32,15 +36,14 @@ pub enum ModelError {
         #[n(1)]
         to: ObjectRef,
     },
-    /// A strip has an insert count that its kind does not allow: 4 or 8 for
-    /// a channel, 4 for a bus.
-    #[error("{strip:?} has {count} insert positions")]
+    /// A strip does not have [`crate::STRIP_INSERTS`] insert positions.
+    #[error("{strip:?} has {count} insert positions, not {}", crate::STRIP_INSERTS)]
     #[n(3)]
     InsertCount {
         /// The strip.
         #[n(0)]
         strip: StripRef,
-        /// Its insert count.
+        /// Its number of insert positions.
         #[n(1)]
         count: u32,
     },
@@ -316,4 +319,90 @@ pub enum ModelError {
         #[n(1)]
         position: u8,
     },
+    /// A layer has more columns than the largest layer size.
+    #[error("{layer:?} has {columns} columns")]
+    #[n(37)]
+    LayerColumns {
+        /// The layer.
+        #[n(0)]
+        layer: LayerId,
+        /// Its column count.
+        #[n(1)]
+        columns: u32,
+    },
+    /// The show has more layers than a show may hold.
+    #[error("the show has {0} layers")]
+    #[n(38)]
+    TooManyLayers(#[n(0)] u32),
+    /// An edit removes a locked scene, or changes its scope or its stored
+    /// values.
+    #[error("{0:?} is locked")]
+    #[n(45)]
+    SceneLocked(#[n(0)] SceneId),
+    /// The show has more DCA groups than a show may hold.
+    #[error("the show has {0} DCA groups")]
+    #[n(46)]
+    TooManyDcas(#[n(0)] u32),
+    /// The show has more mute groups than a show may hold.
+    #[error("the show has {0} mute groups")]
+    #[n(47)]
+    TooManyMuteGroups(#[n(0)] u32),
+    /// A group lists a strip more than once.
+    #[error("{group:?} lists {strip:?} more than once")]
+    #[n(48)]
+    DuplicateMember {
+        /// The group.
+        #[n(0)]
+        group: GroupRef,
+        /// The strip.
+        #[n(1)]
+        strip: StripRef,
+    },
+    /// An FX instance has a side-chain key, but its kind takes none.
+    #[error("{0:?} cannot take a side-chain key")]
+    #[n(49)]
+    KeyKind(#[n(0)] FxId),
+    /// A side-chain key makes a cycle through sends and keys, or comes
+    /// from the instance's own strip after its inserts.
+    #[error("the side-chain key of {0:?} makes a cycle")]
+    #[n(50)]
+    KeyCycle(#[n(0)] FxId),
+    /// The show has more soft keys than a show may hold.
+    #[error("the show has {0} soft keys")]
+    #[n(51)]
+    TooManySoftKeys(#[n(0)] u32),
+    /// A soft key's action does not fit its target: a toggle of a value
+    /// that is not a switch, a value that the target does not take, a
+    /// parameter that the target does not have, or a MIDI action that a
+    /// press cannot trigger.
+    #[error("{0:?} has an action that does not fit its target")]
+    #[n(52)]
+    SoftKeyAction(#[n(0)] SoftKeyId),
+    /// A destination of the generator or talkback is not a bus of the show.
+    #[error("the {signal:?} destination {bus:?} does not exist")]
+    #[n(53)]
+    SignalBus {
+        /// The generator or talkback.
+        #[n(0)]
+        signal: Signal,
+        /// The missing bus.
+        #[n(1)]
+        bus: BusId,
+    },
+    /// The generator or talkback lists a destination bus more than once.
+    #[error("the {signal:?} lists {bus:?} more than once")]
+    #[n(54)]
+    DuplicateSignalBus {
+        /// The generator or talkback.
+        #[n(0)]
+        signal: Signal,
+        /// The repeated bus.
+        #[n(1)]
+        bus: BusId,
+    },
+    /// A scope names an FX instance in more than one rule, or an FX rule
+    /// holds a group other than [`crate::ParamGroup::Inserts`].
+    #[error("a scope rule for {0:?} is not valid")]
+    #[n(58)]
+    FxRule(#[n(0)] FxId),
 }

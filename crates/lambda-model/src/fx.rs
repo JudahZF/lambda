@@ -9,7 +9,8 @@ use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
 
 use crate::cbor::float;
-use crate::id::FxId;
+use crate::id::{FxId, StripRef};
+use crate::patch::DirectTap;
 
 /// Parameter values by parameter ID. A parameter that the map does not
 /// hold has its catalogue default. CDDL `param-values`: a map from
@@ -209,10 +210,39 @@ pub struct FxInstance {
     /// [`FxKind::Plugin`].
     #[n(5)]
     pub plugin: Option<Box<PluginFx>>,
+    /// Key 6: the side-chain key, or `None`: the detector reads the
+    /// instance's own input. Only a kind that takes a key
+    /// ([`FxKind::takes_key`]) holds one. It is structure: scenes,
+    /// templates and presets do not hold it.
+    #[n(6)]
+    pub key: Option<KeySource>,
+    /// Key 7: true if disabled. A disabled instance keeps its position and
+    /// every setting, and stays in scenes and presets, but the plan treats
+    /// its position as empty: no DSP, no latency, no rack slot. It is
+    /// structure, not a parameter: an edit sets it ([`crate::Edit::SetFxDisabled`])
+    /// and scenes do not hold it. Left out of the document while false.
+    #[cbor(n(7), default, skip_if = "std::ops::Not::not")]
+    pub disabled: bool,
+}
+
+/// Where a side-chain key comes from: a strip at one of its taps. CDDL
+/// `key-source`. A key from the instance's own strip is at
+/// [`DirectTap::PreInsert`] only: the other taps come after the instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(map)]
+pub struct KeySource {
+    /// Key 0: the strip, by ID.
+    #[n(0)]
+    pub strip: StripRef,
+    /// Key 1: the tap: before the inserts, after them (pre-fader), or after
+    /// mute and fader (post-fader, before pan).
+    #[n(1)]
+    pub tap: DirectTap,
 }
 
 impl FxInstance {
-    /// A new instance with every parameter at its default, not bypassed.
+    /// A new instance with every parameter at its default, not bypassed and
+    /// not disabled.
     /// A [`FxKind::Plugin`] instance gets empty plug-in data; use
     /// [`FxInstance::plugin`] to name the plug-in.
     pub fn new(id: FxId, kind: FxKind, width: Width) -> Self {
@@ -223,6 +253,17 @@ impl FxInstance {
             params: ParamValues::defaults(kind),
             bypass: false,
             plugin: (kind == FxKind::Plugin).then(Box::default),
+            key: None,
+            disabled: false,
+        }
+    }
+
+    /// The name that labels the instance: its plug-in's name for a plug-in
+    /// that has one, else its kind's name.
+    pub fn name(&self) -> &str {
+        match self.plugin.as_deref() {
+            Some(data) if !data.plugin.name.is_empty() => &data.plugin.name,
+            _ => self.kind.name(),
         }
     }
 

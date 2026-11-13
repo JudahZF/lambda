@@ -17,8 +17,8 @@ use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use lambda_dsp::{SampleRate, Width};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam, ClockSource,
-    InputPatch, InsertCount, IoChannel, OutputPatch, OutputSource, ParamRef, ParamValue, Show,
-    ShowId, SourceSide, Tap,
+    InputPatch, IoChannel, OutputPatch, OutputSource, ParamRef, ParamValue, Show, ShowId,
+    SourceSide, Tap,
 };
 
 use super::{IoSide, PLAN_RING, RuntimeLink, Step, start};
@@ -72,7 +72,7 @@ impl Fixture {
         let mut show = Show::new(ShowId::generate(), "runtime", rate, ClockSource::Tunnel);
         let main = BusId::generate();
         let channel = ChannelId::generate();
-        let mut strip = Channel::new(channel, "in", Width::Stereo, InsertCount::Four);
+        let mut strip = Channel::new(channel, "in", Width::Stereo);
         strip.sends.push(BusSend::new(main, Tap::PostFader));
         show.channels.push(strip);
         show.buses.push(Bus::new(

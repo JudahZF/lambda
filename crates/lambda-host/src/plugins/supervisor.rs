@@ -6,6 +6,12 @@
 //! The control thread sends it [`Command`]s and never waits for a worker,
 //! except for a state save.
 //!
+//! Wine, the Windows scanner, the private Xvfb display and the pinning to
+//! the plug-in cores are Linux only. On macOS the supervisor runs native
+//! workers only, and the system places them. On Linux the display comes
+//! from [`super::PluginHost`], which also runs the window stream on it
+//! ([`super::stream`]).
+//!
 //! # A rack
 //!
 //! A rack's plug-ins split into segments: runs of one platform. Each
@@ -28,8 +34,34 @@
 //! [`RESTART_WINDOW`]; after that it stays in its fallback until it is
 //! opened again. A worker failure of a one-plug-in segment counts against
 //! that plug-in in the persistent quarantine.
+//!
+//! # Live state
+//!
+//! For each running plug-in the supervisor reads the live parameter
+//! metadata (flags and display text, `ControlOperation::ParameterMetadata`),
+//! at most [`METADATA_BUDGET`] per pass: every parameter after a worker
+//! starts, then each parameter whose value changed. Every
+//! [`FEEDBACK_POLL`] it reads the bank's parameter feedback, the values that
+//! the plug-in changed itself ([`super::live`]); a window edit goes to the
+//! control thread ([`Shared::edits`]).
+//!
+//! # Editors
+//!
+//! An editor request (`OpenNativeEditor`, `FocusNativeEditor`,
+//! `CloseNativeEditor`) runs with the worker client's non-blocking pair
+//! (`begin_request`, `poll_request`), so a slow plug-in window never stalls
+//! this thread. While it runs, the worker's pipe is busy: values and states
+//! for that worker wait and go after it. An open window is checked every
+//! [`EDITOR_POLL`] (the preview poll says whether it is open), so a window
+//! that the operator closes reads closed. When a window closes, the
+//! supervisor saves the plug-in's state for the control thread
+//! ([`Shared::states`]) if the show holds one. A window dies with its
+//! worker. A request that the worker does not answer stops that worker
+//! without blame in the quarantine, so the rack gets a new one. The worker
+//! and slot of each running instance ([`Shared::owners`]) let the window
+//! stream map a window to its instance.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,29 +71,36 @@ use std::time::{Duration, Instant};
 
 use lambda_engine::rack::{RackKey, RackRuntime, RackSpec};
 use lambda_model::{FxId, PluginParamId, PluginPlatform};
-use lambda_protocol::VmReport;
+use lambda_protocol::{EditorState, PluginParam, VmReport};
 use sp_protocol::control::{
-    BankIdentity, ControlOperation, ControlResponseStatus, ControlTarget, RackIdentity,
-    SlotIdentity,
+    BankIdentity, ControlOperation, ControlResponse, ControlResponseStatus, ControlTarget,
+    RackIdentity, SlotIdentity,
 };
 use sp_protocol::payload::{
-    Bypass, ChainTarget, ControlPayloadCodec, ParameterId, ParameterWrite, PluginSlotConfiguration,
-    RackTopology, StateRestore,
+    Bypass, ChainTarget, ControlPayloadCodec, EditorPreviewDescriptor, EditorPreviewRequest,
+    ParameterId, ParameterMetadata, ParameterWrite, PluginSlotConfiguration, RackTopology,
+    StateRestore, StateTransferId,
 };
 use sp_shared_memory::RestartCursor;
 use sp_shared_memory_os::{
     MonotonicClock, RackRecoverySignal, RackRecoveryState, SharedMemoryRegion, reset_reaped_region,
 };
+#[cfg(target_os = "linux")]
+use sp_supervisor::{DisplayEnvironment, discover_windows_vst3_bundles};
 use sp_supervisor::{
     HelperKind, HelperLaunch, HelperStatus, PersistentQuarantine, PluginCatalog, PluginFailureKind,
-    PrivateDisplay, ProcessSupervisor, Scanner, WorkerControlLaunch, WorkerControlSession,
-    discover_vst3_bundles, discover_windows_vst3_bundles,
+    ProcessSupervisor, Scanner, WorkerControlLaunch, WorkerControlSession, discover_vst3_bundles,
 };
+#[cfg(target_os = "linux")]
 use sp_wine::WineEnvironment;
 
 use super::catalog::{self, Entry};
 use super::lane::LaneShared;
+use super::live::{self, Feedback};
 use super::state;
+#[cfg(target_os = "linux")]
+use super::stream::Owner;
+#[cfg(target_os = "linux")]
 use super::vm::{VmConfig, VmHost};
 
 /// One rack, for the supervisor's commands.
@@ -92,6 +131,16 @@ const WIRE_RACKS: u8 = 64;
 /// its new latency.
 const LATENCY_CHANGED: u32 = 1 << 3;
 
+/// The most time that one pass spends on parameter metadata reads.
+const METADATA_BUDGET: Duration = Duration::from_millis(1);
+
+/// How often the supervisor reads the parameter feedback of a rack.
+const FEEDBACK_POLL: Duration = Duration::from_millis(50);
+
+/// How often the supervisor asks whether an open editor window is still
+/// open.
+const EDITOR_POLL: Duration = Duration::from_millis(250);
+
 /// A request to the supervisor thread.
 pub(super) enum Command {
     /// A new rack: its spec and the first segment's banks.
@@ -108,6 +157,10 @@ pub(super) enum Command {
     OpenVm(Box<OpenVmRack>),
     /// Upload an installer to the VM and run it; answer when it runs.
     InstallVm(String, Vec<u8>, SyncSender<Result<(), String>>),
+    /// Open (or bring to front) or close the editor window of a plug-in.
+    Editor(FxId, bool),
+    /// Scan the plug-in folders again. Running workers keep playing.
+    Scan,
     /// The host stops: stop every worker and end the thread.
     Stop,
 }
@@ -135,25 +188,42 @@ pub(super) struct OpenVmRack {
 /// Where the helpers are, and what the supervisor runs with.
 #[derive(Clone, Debug)]
 pub struct SupervisorConfig {
-    /// The helper directory: `sp-plugin-worker`, `sp-plugin-scanner`,
-    /// `windows/sp-plugin-worker.exe`, `windows/sp-plugin-scanner.exe` and
-    /// `wine-bridge/`.
+    /// The helper directory: `sp-plugin-worker`, `sp-plugin-scanner`, and
+    /// on Linux `windows/sp-plugin-worker.exe`,
+    /// `windows/sp-plugin-scanner.exe` and `wine-bridge/`.
     pub helpers: PathBuf,
+    /// The native VST3 folders to scan, or `None` for the system's standard
+    /// folders. Linux: `VST3_PATH`, `~/.vst3`, `/usr/lib/vst3` and
+    /// `/usr/local/lib/vst3`. macOS: `/Library/Audio/Plug-Ins/VST3` and
+    /// `~/Library/Audio/Plug-Ins/VST3`. A scan of `Some` folders visits only
+    /// their direct `.vst3` children.
+    pub folders: Option<Vec<PathBuf>>,
     /// The data directory's plug-in directory: the catalogue, the
-    /// quarantine and the Wine prefix.
+    /// quarantine and, on Linux, the Wine prefix.
     pub dir: PathBuf,
     /// The plug-in cores. Workers are pinned to them.
+    #[cfg(target_os = "linux")]
     pub cores: Vec<usize>,
     /// The Windows plug-in VM, if the host has one.
+    #[cfg(target_os = "linux")]
     pub vm: Option<VmConfig>,
+    /// Measurement only (`best_path --rack-window`), `None` in a product.
+    /// Caps each rack's window; a worker that completes later than the
+    /// capped window after the publication is a rack miss.
+    pub window_cap: Option<Duration>,
 }
 
-/// What the control thread reads: the catalogue and the notes.
+/// What the control thread reads: the catalogue, the notes and the live
+/// state of the running plug-ins.
 #[derive(Debug)]
 pub(super) struct Shared {
     pub(super) entries: Vec<Entry>,
     /// True once the first scan ended.
     pub(super) scanned: bool,
+    /// Scans asked for, the first at start included.
+    pub(super) requested: u64,
+    /// Scans that ended.
+    pub(super) completed: u64,
     /// Messages for the operator, oldest first.
     pub(super) notes: Vec<String>,
     /// The VM as the control thread needs it for runtimes and admission.
@@ -167,6 +237,19 @@ pub(super) struct Shared {
     pub(super) runtimes: HashMap<RackKey, RackRuntime>,
     /// The key of each open rack, to find a dead port's rack.
     pub(super) rack_keys: HashMap<RackId, RackKey>,
+    /// The live state of each plug-in instance of an open rack.
+    pub(super) live: HashMap<FxId, LiveView>,
+    /// The mark of the newest display text.
+    pub(super) mark: u64,
+    /// Window edits that the control thread did not take: the latest value
+    /// of each parameter.
+    pub(super) edits: BTreeMap<(FxId, PluginParamId), f32>,
+    /// States saved when a window closed, that the control thread did not
+    /// take.
+    pub(super) states: Vec<(FxId, Vec<u8>)>,
+    /// The worker and slot of each running instance, for the window stream.
+    #[cfg(target_os = "linux")]
+    pub(super) owners: Vec<Owner>,
 }
 
 impl Default for Shared {
@@ -174,7 +257,15 @@ impl Default for Shared {
         Self {
             entries: Vec::new(),
             scanned: false,
+            requested: 1,
+            completed: 0,
             notes: Vec::new(),
+            live: HashMap::new(),
+            mark: 0,
+            edits: BTreeMap::new(),
+            states: Vec::new(),
+            #[cfg(target_os = "linux")]
+            owners: Vec::new(),
             vm: VmView::default(),
             recompile: false,
             promotions: true,
@@ -198,6 +289,18 @@ pub(super) struct VmView {
     pub(super) dead_racks: Vec<RackId>,
 }
 
+/// The live state of one plug-in instance, for the control thread.
+#[derive(Debug)]
+pub(super) struct LiveView {
+    pub(super) editor: EditorState,
+    /// The parameter list from the running plug-in, once it was read.
+    pub(super) params: Option<Vec<PluginParam>>,
+    /// The latest display text of each parameter: value, text and mark.
+    pub(super) texts: BTreeMap<PluginParamId, (f32, String, u64)>,
+    /// The parameter of the newest window edit.
+    pub(super) touched: Option<PluginParamId>,
+}
+
 /// The shared view, locked.
 pub(super) fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
@@ -215,6 +318,71 @@ struct Plugin {
     entry: Option<Entry>,
     /// The restart requests of its worker slot already handled.
     restart: RestartCursor,
+    /// The feedback cursor and the echo filter of the running instance.
+    feedback: Feedback,
+    /// The parameters whose metadata to read next: all of them after a
+    /// start, then each one whose value changed.
+    stale: BTreeSet<PluginParamId>,
+    /// The metadata read from the running instance, with the value.
+    read: BTreeMap<PluginParamId, (PluginParam, f32)>,
+    /// True once every parameter of the instance was read.
+    complete: bool,
+    /// The editor window.
+    editor: Editor,
+    /// What the operator asked for the window: open (or to the front), or
+    /// close. It starts when the worker's pipe is free.
+    want: Option<bool>,
+    /// When to ask next whether the open window is still open.
+    editor_poll: Instant,
+    /// The newest editor picture that the worker has, so a poll moves no
+    /// picture.
+    preview: u64,
+    /// Values that wait for the worker's pipe.
+    unsent: BTreeSet<PluginParamId>,
+    /// True when the state waits for the worker's pipe.
+    restore: bool,
+}
+
+/// The editor window of one plug-in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Editor {
+    Closed,
+    Opening,
+    Open,
+    Closing,
+    /// The last open failed, for this reason.
+    Failed(String),
+}
+
+impl Plugin {
+    /// The window as clients read it.
+    fn editor_state(&self) -> EditorState {
+        if !self.entry.as_ref().is_some_and(|entry| entry.editor) {
+            return EditorState::None;
+        }
+        match (&self.editor, self.want) {
+            (Editor::Open | Editor::Closing, _) => EditorState::Open,
+            (Editor::Opening, _) | (_, Some(true)) => EditorState::Opening,
+            (Editor::Closed, _) => EditorState::Closed,
+            (Editor::Failed(reason), _) => EditorState::Failed(reason.clone()),
+        }
+    }
+
+    /// A new worker runs the plug-in: its window is closed, and every
+    /// parameter is read again.
+    fn fresh(&mut self) {
+        self.feedback = Feedback::default();
+        self.stale = (self.entry.iter())
+            .flat_map(|entry| entry.params.iter().map(|param| param.id))
+            .collect();
+        self.read.clear();
+        self.complete = false;
+        self.editor = Editor::Closed;
+        self.want = None;
+        self.preview = 0;
+        self.unsent.clear();
+        self.restore = false;
+    }
 }
 
 /// One segment: a run of one platform, its worker and bank pair.
@@ -226,6 +394,12 @@ struct Segment {
     session: Option<WorkerControlSession>,
     /// `chain_link_failures` of each bank already acted on.
     failures_seen: [u32; 2],
+    /// The editor request in flight on the worker's pipe: the rack slot of
+    /// the plug-in and the operation. Other requests wait for it.
+    request: Option<(usize, ControlOperation)>,
+    /// True when the supervisor stopped the worker because its pipe
+    /// failed: not the plug-in's fault, so not counted in the quarantine.
+    blameless: bool,
 }
 
 impl Segment {
@@ -253,6 +427,8 @@ struct Rack {
     given_up: bool,
     /// The VM port of a VM rack.
     vm_port: Option<u32>,
+    /// When to read the parameter feedback next.
+    feedback_poll: Instant,
 }
 
 /// The supervisor thread's state.
@@ -261,8 +437,11 @@ pub(super) struct Supervisor {
     shared: Arc<Mutex<Shared>>,
     processes: ProcessSupervisor,
     scanner: Option<Scanner>,
+    #[cfg(target_os = "linux")]
     wine: Option<WineEnvironment>,
-    display: Option<PrivateDisplay>,
+    /// True once Wine got its prefix ready, at the first scan.
+    #[cfg(target_os = "linux")]
+    prepared: bool,
     racks: Vec<Rack>,
     /// Bank generations, shared with the control thread, which makes the
     /// first segment's banks.
@@ -271,15 +450,20 @@ pub(super) struct Supervisor {
     vm: Option<VmHost>,
     /// Installers that run in the VM. VM racks play their fallback meanwhile (decision 14.3).
     vm_installs: usize,
+    /// True when a worker started or stopped, so the owners change.
+    #[cfg(target_os = "linux")]
+    owners_changed: bool,
 }
 
 impl Supervisor {
-    /// Opens the catalogue and the quarantine, finds Wine and the Windows
-    /// helpers. Starts no process.
+    /// Opens the catalogue and the quarantine, and on Linux finds Wine and
+    /// the Windows helpers and gives every child the private `display`.
+    /// Starts no process.
     pub(super) fn new(
         config: SupervisorConfig,
         shared: Arc<Mutex<Shared>>,
         generations: Arc<AtomicU64>,
+        #[cfg(target_os = "linux")] display: Option<DisplayEnvironment>,
     ) -> Self {
         let mut notes = Vec::new();
         let scanner_path = config
@@ -297,25 +481,11 @@ impl Supervisor {
         })()
         .map_err(|error| notes.push(format!("plug-ins unavailable: {error}")))
         .ok();
-        let windows = config.helpers.join("windows");
-        let wine = if windows.join("sp-plugin-worker.exe").is_file() {
-            WineEnvironment::new(&config.dir, config.helpers.join("wine-bridge"))
-                .map_err(|error| notes.push(format!("Windows plug-ins unavailable: {error}")))
-                .ok()
-        } else {
-            notes.push(format!(
-                "Windows plug-ins unavailable: no Windows worker in {}",
-                windows.display()
-            ));
-            None
-        };
-        let scanner = match (scanner, &wine) {
-            (Some(scanner), Some(wine)) => Some(scanner.with_windows_scanner(
-                windows.join("sp-plugin-scanner.exe"),
-                wine.launcher().clone(),
-            )),
-            (scanner, _) => scanner,
-        };
+        #[cfg(target_os = "linux")]
+        let (mut scanner, mut wine) = windows_side(&config, scanner, &mut notes);
+        #[cfg(not(target_os = "linux"))]
+        notes.push("Windows plug-ins do not run on this system: they are placeholders".to_owned());
+        #[cfg(target_os = "linux")]
         let vm = config.vm.clone().and_then(|vm| {
             VmHost::new(vm, &config.dir)
                 .map_err(|error| notes.push(format!("the Windows VM is unavailable: {error}")))
@@ -324,23 +494,48 @@ impl Supervisor {
         {
             let mut shared = lock(&shared);
             shared.notes.extend(notes);
+            #[cfg(target_os = "linux")]
             if let Some(vm) = &vm {
                 shared.vm.report = Some(vm.report(Instant::now(), false));
                 shared.vm.entries = vm.entries().to_vec();
             }
         }
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(unused_mut, reason = "Linux sets the display")
+        )]
+        let mut processes = ProcessSupervisor::new();
+        // Plug-in windows (native and Windows) and Windows scans use the
+        // private display; no child gets the user's display.
+        #[cfg(target_os = "linux")]
+        if let Some(environment) = display {
+            processes.set_display(Some(environment.clone()));
+            if let Some(scanner) = scanner.as_mut() {
+                scanner.set_windows_display(Some(environment.clone()));
+            }
+            if let Some(wine) = wine.as_mut() {
+                wine.set_display(Some(sp_wine::WineDisplay {
+                    display: environment.display.into(),
+                    authority: environment.authority,
+                }));
+            }
+        }
         Self {
             config,
             shared,
-            processes: ProcessSupervisor::new(),
+            processes,
             scanner,
+            #[cfg(target_os = "linux")]
             wine,
-            display: None,
+            #[cfg(target_os = "linux")]
+            prepared: false,
             racks: Vec::new(),
             generations,
             next_worker: 1,
             vm,
             vm_installs: 0,
+            #[cfg(target_os = "linux")]
+            owners_changed: false,
         }
     }
 
@@ -373,45 +568,39 @@ impl Supervisor {
         lock(&self.shared).notes.push(note);
     }
 
-    /// Prepares Wine (with the private display for Windows scans), then
-    /// scans the native and Windows VST3 folders, with quarantine.
+    /// On Linux, prepares Wine once. Then scans the native and, on Linux,
+    /// the Windows VST3 folders, with quarantine.
     fn scan(&mut self) {
         let Some(scanner) = self.scanner.as_mut() else {
-            lock(&self.shared).scanned = true;
+            let mut shared = lock(&self.shared);
+            shared.scanned = true;
+            shared.completed += 1;
             return;
         };
         let mut notes = Vec::new();
-        if let Some(wine) = self.wine.as_mut() {
-            match PrivateDisplay::start() {
-                Ok(display) => {
-                    let environment = display.environment();
-                    scanner.set_windows_display(Some(environment.clone()));
-                    wine.set_display(Some(sp_wine::WineDisplay {
-                        display: environment.display.into(),
-                        authority: environment.authority,
-                    }));
-                    self.display = Some(display);
-                }
-                Err(error) => notes.push(format!(
-                    "no private display (Xvfb) for Windows scans: {error}"
-                )),
-            }
-            if let Err(error) = wine.prepare() {
-                notes.push(format!("Windows plug-ins unavailable: {error}"));
-                self.wine = None;
-            }
+        #[cfg(target_os = "linux")]
+        if !std::mem::replace(&mut self.prepared, true)
+            && let Some(wine) = self.wine.as_mut()
+            && let Err(error) = wine.prepare()
+        {
+            notes.push(format!("Windows plug-ins unavailable: {error}"));
+            self.wine = None;
         }
-        let native = discover_vst3_bundles(None);
+        let native = native_bundles(self.config.folders.as_deref());
+        #[cfg(target_os = "linux")]
         let windows = self
             .wine
             .as_ref()
             .map(|wine| discover_windows_vst3_bundles(&wine.launcher().vst3_dirs()))
             .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
+        let windows: Vec<PathBuf> = Vec::new();
         for bundle in &native {
             if let Err(error) = scanner.scan(bundle) {
                 notes.push(format!("scan of {} failed: {error}", bundle.display()));
             }
         }
+        #[cfg(target_os = "linux")]
         if self.wine.is_some() {
             for bundle in &windows {
                 if let Err(error) = scanner.scan_windows(bundle) {
@@ -446,6 +635,7 @@ impl Supervisor {
         ));
         shared.entries = entries;
         shared.scanned = true;
+        shared.completed += 1;
     }
 
     fn handle(&mut self, command: Command) {
@@ -454,7 +644,20 @@ impl Supervisor {
             Command::Close(id) => {
                 if let Some(index) = self.racks.iter().position(|rack| rack.id == id) {
                     let rack = self.racks.swap_remove(index);
+                    let mut shared = lock(&self.shared);
+                    for plugin in &rack.plugins {
+                        if !(self.racks.iter())
+                            .any(|other| other.plugins.iter().any(|p| p.fx == plugin.fx))
+                        {
+                            shared.live.remove(&plugin.fx);
+                        }
+                    }
+                    drop(shared);
                     self.stop_rack(rack);
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.owners_changed = true;
+                    }
                 }
             }
             Command::Value(fx, param, value) => self.set_value(fx, param, value),
@@ -466,6 +669,16 @@ impl Supervisor {
             Command::InstallVm(name, bytes, reply) => {
                 let _ = reply.send(self.install_vm(&name, &bytes));
             }
+            Command::Editor(fx, open) => {
+                let shared = Arc::clone(&self.shared);
+                if let Some((rack, _, _)) = self.find(fx)
+                    && let Some(plugin) = rack.plugins.iter_mut().find(|plugin| plugin.fx == fx)
+                {
+                    plugin.want = Some(open);
+                    publish(&shared, &rack.plugins);
+                }
+            }
+            Command::Scan => self.scan(),
             Command::Stop => {}
         }
     }
@@ -488,6 +701,17 @@ impl Supervisor {
             return;
         };
         let plugins = rack_plugins(&spec);
+        {
+            let mut shared = lock(&self.shared);
+            for plugin in &plugins {
+                shared.live.entry(plugin.fx).or_insert_with(|| LiveView {
+                    editor: EditorState::None,
+                    params: None,
+                    texts: BTreeMap::new(),
+                    touched: None,
+                });
+            }
+        }
         self.racks.push(Rack {
             id,
             wire,
@@ -501,6 +725,7 @@ impl Supervisor {
             restarts: VecDeque::new(),
             given_up: false,
             vm_port: None,
+            feedback_poll: Instant::now(),
         });
     }
 
@@ -533,6 +758,7 @@ impl Supervisor {
                     restarts: VecDeque::new(),
                     given_up: false,
                     vm_port: Some(port),
+                    feedback_poll: Instant::now(),
                 });
                 Ok(lane)
             }
@@ -660,7 +886,15 @@ impl Supervisor {
         for rack in &mut racks {
             self.service_rack(rack, now);
         }
+        let deadline = Instant::now() + METADATA_BUDGET;
+        for rack in &mut racks {
+            read_metadata(&self.shared, rack, deadline);
+        }
         self.racks = racks;
+        #[cfg(target_os = "linux")]
+        if std::mem::take(&mut self.owners_changed) {
+            lock(&self.shared).owners = owners(&self.racks);
+        }
     }
 
     fn service_rack(&mut self, rack: &mut Rack, now: Instant) {
@@ -715,6 +949,8 @@ impl Supervisor {
             _ => {}
         }
         self.follow_latency(rack);
+        self.follow_editors(rack, now);
+        follow_feedback(&self.shared, rack, now);
         for upstream in 0..rack.segments.len().saturating_sub(1) {
             let segment = &mut rack.segments[upstream];
             let failures = segment.banks[segment.active]
@@ -743,7 +979,11 @@ impl Supervisor {
     fn follow_latency(&mut self, rack: &mut Rack) {
         let mut notes = Vec::new();
         for segment in &mut rack.segments {
-            let Some(session) = segment.session.as_mut() else {
+            let Some(session) = segment
+                .session
+                .as_mut()
+                .filter(|_| segment.request.is_none())
+            else {
                 continue;
             };
             let bank = segment.banks[segment.active].bank();
@@ -768,6 +1008,86 @@ impl Supervisor {
                     ));
                 }
             }
+        }
+        for note in notes {
+            self.note(note);
+        }
+    }
+
+    /// Drives the editor windows of a rack: ends the request in flight on
+    /// each worker's pipe, then starts the next wanted one, or asks whether
+    /// an open window is still open. One request per worker at a time.
+    fn follow_editors(&mut self, rack: &mut Rack, now: Instant) {
+        let mut notes = Vec::new();
+        let mut states = Vec::new();
+        let mut changed = false;
+        for (position, segment) in rack.segments.iter_mut().enumerate() {
+            let Some(session) = segment.session.as_mut() else {
+                continue;
+            };
+            let plugins = &mut rack.plugins[segment.slots.clone()];
+            if let Some((index, operation)) = segment.request {
+                let Some(result) = session.client_mut().poll_request() else {
+                    continue;
+                };
+                segment.request = None;
+                changed = true;
+                let local = index - segment.slots.start;
+                let plugin = &mut plugins[local];
+                let was_open = matches!(plugin.editor, Editor::Open | Editor::Closing);
+                match (result, operation) {
+                    (Ok(_), ControlOperation::CloseNativeEditor) => plugin.editor = Editor::Closed,
+                    (Ok(response), _) if response.status() == ControlResponseStatus::Ok => {
+                        plugin.editor = Editor::Open;
+                        plugin.editor_poll = now + EDITOR_POLL;
+                    }
+                    // The window was not open any more: open it again.
+                    (Ok(_), ControlOperation::FocusNativeEditor) => {
+                        plugin.editor = Editor::Closed;
+                        plugin.want.get_or_insert(true);
+                    }
+                    (Ok(response), _) => {
+                        plugin.editor = Editor::Failed(format!(
+                            "The plug-in did not open its window: {}.",
+                            refusal(&response)
+                        ));
+                    }
+                    (Err(error), _) => {
+                        // The pipe is closed now: a new worker takes over.
+                        plugin.editor = Editor::Failed(format!(
+                            "The plug-in did not answer the window request ({error}). \
+                             Its rack gets a new worker."
+                        ));
+                        notes.push(format!(
+                            "{}: its worker did not answer a window request ({error}); a new worker starts",
+                            plugin.reference.name
+                        ));
+                        segment.blameless = true;
+                        let _ = self.processes.stop(session.process_id());
+                        // A later worker's link failure replaces it.
+                        if position == 0 {
+                            rack.shared.exited.store(true, Ordering::Release);
+                        }
+                        continue;
+                    }
+                }
+                if was_open && plugin.editor == Editor::Closed {
+                    states.extend(closed_state(session, local, plugin));
+                }
+                if let Err(error) = flush(session, plugins) {
+                    notes.push(format!("plug-in value not sent: {error}"));
+                }
+            }
+            let (request, moved) =
+                next_editor_request(session, plugins, segment.slots.start, now, &mut states);
+            segment.request = request;
+            changed |= moved;
+        }
+        if changed {
+            publish(&self.shared, &rack.plugins);
+        }
+        if !states.is_empty() {
+            lock(&self.shared).states.extend(states);
         }
         for note in notes {
             self.note(note);
@@ -861,6 +1181,8 @@ impl Supervisor {
                 active: 0,
                 session: None,
                 failures_seen: [0; 2],
+                request: None,
+                blameless: false,
             };
             let next = segments
                 .last()
@@ -883,6 +1205,14 @@ impl Supervisor {
         rack.segments = segments;
         rack.shared.exited.store(false, Ordering::Release);
         rack.shared.installed.fetch_add(1, Ordering::AcqRel);
+        for plugin in &mut rack.plugins {
+            plugin.fresh();
+        }
+        publish(&self.shared, &rack.plugins);
+        #[cfg(target_os = "linux")]
+        {
+            self.owners_changed = true;
+        }
         Ok(())
     }
 
@@ -937,6 +1267,7 @@ impl Supervisor {
                 }
             }
         }
+        rack.segments[0].request = None;
         self.record_failure(rack, 0, exited);
         let replacement = rack.segments[0].active ^ 1;
         let generation = self.generation();
@@ -951,9 +1282,18 @@ impl Supervisor {
         let first = &mut rack.segments[0];
         first.session = Some(session);
         first.active = replacement;
+        first.request = None;
+        first.blameless = false;
+        let slots = first.slots.clone();
         rack.shared.exited.store(false, Ordering::Release);
         rack.shared.installed.fetch_add(1, Ordering::AcqRel);
         rack.recovery.publish_replacement(replacement, generation);
+        rack.plugins[slots].iter_mut().for_each(Plugin::fresh);
+        publish(&self.shared, &rack.plugins);
+        #[cfg(target_os = "linux")]
+        {
+            self.owners_changed = true;
+        }
         Ok(())
     }
 
@@ -968,6 +1308,7 @@ impl Supervisor {
         if let Some(session) = rack.segments[index].session.take() {
             let _ = self.processes.stop(session.process_id());
         }
+        rack.segments[index].request = None;
         self.record_failure(rack, index, exited);
         let retired = rack.segments[index].active;
         let replacement = retired ^ 1;
@@ -983,6 +1324,16 @@ impl Supervisor {
         segment.session = Some(session);
         segment.active = replacement;
         segment.failures_seen = [0; 2];
+        segment.request = None;
+        segment.blameless = false;
+        let slots = segment.slots.clone();
+        rack.plugins[slots].iter_mut().for_each(Plugin::fresh);
+        publish(&self.shared, &rack.plugins);
+        #[cfg(target_os = "linux")]
+        {
+            self.owners_changed = true;
+        }
+        let segment = &mut rack.segments[index];
         let (name, start) = (segment.bank_name(), segment.slots.start);
         let upstream = &mut rack.segments[index - 1];
         let first_slot = start - upstream.slots.start;
@@ -1004,6 +1355,9 @@ impl Supervisor {
     /// Counts a worker failure against the plug-in of a one-plug-in
     /// segment: a crash if the process exited, else a hang.
     fn record_failure(&mut self, rack: &Rack, segment: usize, exited: bool) {
+        if rack.segments[segment].blameless {
+            return;
+        }
         let slots = rack.segments[segment].slots.clone();
         let (Some(scanner), 1) = (self.scanner.as_mut(), slots.len()) else {
             return;
@@ -1081,6 +1435,7 @@ impl Supervisor {
                     .join(HelperKind::PluginWorker.executable_name()),
                 arguments,
             ),
+            #[cfg(target_os = "linux")]
             PluginPlatform::Windows => {
                 let environment = self
                     .wine
@@ -1094,6 +1449,9 @@ impl Supervisor {
                     wine: Some(environment.launcher().clone()),
                 }
             }
+            // The engine keeps them as placeholders (`FxKinds::with_platform`).
+            #[cfg(not(target_os = "linux"))]
+            PluginPlatform::Windows => return Err("Windows plug-ins run on Linux only".to_owned()),
         };
         let mut session = WorkerControlSession::launch(
             &mut self.processes,
@@ -1104,6 +1462,7 @@ impl Supervisor {
             },
         )
         .map_err(|error| format!("the worker did not start: {error}"))?;
+        #[cfg(target_os = "linux")]
         pin(session.process_id(), &self.config.cores);
         let configured = configure(&mut session, plugins).and_then(|()| match next {
             Some((name, start)) => rechain(&mut session, &name, start - segment.slots.start),
@@ -1112,6 +1471,7 @@ impl Supervisor {
         match configured {
             Ok(()) => {
                 // Activation may start more worker threads.
+                #[cfg(target_os = "linux")]
                 pin(session.process_id(), &self.config.cores);
                 Ok(session)
             }
@@ -1141,6 +1501,8 @@ impl Supervisor {
         Some((rack, segment, local))
     }
 
+    /// Writes a committed value, unless it is the echo of a window edit,
+    /// which the plug-in has already. A busy pipe keeps it for later.
     fn set_value(&mut self, fx: FxId, param: PluginParamId, value: f32) {
         let Some((rack, segment, local)) = self.find(fx) else {
             return;
@@ -1150,11 +1512,20 @@ impl Supervisor {
             .iter()
             .position(|plugin| plugin.fx == fx)
             .unwrap_or(0);
-        rack.plugins[index].values.insert(param, value);
-        let note = rack
-            .segments
-            .get_mut(segment)
-            .and_then(|segment| segment.session.as_mut())
+        let plugin = &mut rack.plugins[index];
+        if plugin.feedback.echo(param, value) {
+            return;
+        }
+        plugin.values.insert(param, value);
+        plugin.stale.insert(param);
+        let Some(segment) = rack.segments.get_mut(segment) else {
+            return;
+        };
+        if segment.request.is_some() {
+            plugin.unsent.insert(param);
+            return;
+        }
+        let note = (segment.session.as_mut())
             .and_then(|session| write_value(session, local, param, value).err());
         if let Some(error) = note {
             self.note(format!("plug-in value not sent: {error}"));
@@ -1170,19 +1541,28 @@ impl Supervisor {
             .iter()
             .position(|plugin| plugin.fx == fx)
             .unwrap_or(0);
+        let busy = (rack.segments.get(segment)).is_some_and(|segment| segment.request.is_some());
+        let plugin = &mut rack.plugins[index];
         let result = match (
             state::decode(&blob),
             rack.segments
                 .get_mut(segment)
                 .and_then(|s| s.session.as_mut()),
         ) {
-            (Some(restore), Some(session)) => restore_state(session, local, &restore),
+            (Some(_), Some(_)) if busy => {
+                plugin.restore = true;
+                Ok(())
+            }
+            (Some(restore), Some(session)) => {
+                plugin.stale.extend(plugin.read.keys());
+                restore_state(session, local, &restore)
+            }
             (None, _) if !blob.is_empty() => {
                 Err("the state blob is not a Lambda plug-in state".to_owned())
             }
             _ => Ok(()),
         };
-        rack.plugins[index].state = blob;
+        plugin.state = blob;
         if let Err(error) = result {
             self.note(format!("plug-in state not restored: {error}"));
         }
@@ -1190,7 +1570,11 @@ impl Supervisor {
 
     fn save_state(&mut self, fx: FxId) -> Option<Vec<u8>> {
         let (rack, segment, local) = self.find(fx)?;
-        let session = rack.segments.get_mut(segment)?.session.as_mut()?;
+        let segment = rack.segments.get_mut(segment)?;
+        let session = segment
+            .session
+            .as_mut()
+            .filter(|_| segment.request.is_none())?;
         let state = session.client_mut().capture_state(slot(local).ok()?).ok()?;
         let blob = state::encode(&state);
         let index = rack.plugins.iter().position(|plugin| plugin.fx == fx)?;
@@ -1205,6 +1589,7 @@ impl Supervisor {
 /// every core, where the DSP helpers preempt it. Threads that a pinned
 /// thread starts later inherit the set. A failure leaves a thread on any
 /// core; admission already refused racks without cores.
+#[cfg(target_os = "linux")]
 fn pin(process: u64, cores: &[usize]) {
     let Some(set) = super::cpu_set(cores) else {
         return;
@@ -1222,6 +1607,60 @@ fn pin(process: u64, cores: &[usize]) {
             let _ = rustix::thread::sched_setaffinity(Some(tid), &set);
         }
     }
+}
+
+/// Linux: Wine for the Windows plug-ins, if the Windows helpers are there,
+/// and the scanner with the Windows scanner added.
+#[cfg(target_os = "linux")]
+fn windows_side(
+    config: &SupervisorConfig,
+    scanner: Option<Scanner>,
+    notes: &mut Vec<String>,
+) -> (Option<Scanner>, Option<WineEnvironment>) {
+    let windows = config.helpers.join("windows");
+    let wine = if windows.join("sp-plugin-worker.exe").is_file() {
+        WineEnvironment::new(&config.dir, config.helpers.join("wine-bridge"))
+            .map_err(|error| notes.push(format!("Windows plug-ins unavailable: {error}")))
+            .ok()
+    } else {
+        notes.push(format!(
+            "Windows plug-ins unavailable: no Windows worker in {}",
+            windows.display()
+        ));
+        None
+    };
+    let scanner = match (scanner, &wine) {
+        (Some(scanner), Some(wine)) => Some(scanner.with_windows_scanner(
+            windows.join("sp-plugin-scanner.exe"),
+            wine.launcher().clone(),
+        )),
+        (scanner, _) => scanner,
+    };
+    (scanner, wine)
+}
+
+/// The `.vst3` bundles in `folders` (direct children, canonical, sorted), or
+/// in the system's standard folders when there are none.
+fn native_bundles(folders: Option<&[PathBuf]>) -> Vec<PathBuf> {
+    let Some(folders) = folders else {
+        return discover_vst3_bundles(None);
+    };
+    let mut bundles: Vec<PathBuf> = (folders.iter())
+        .filter_map(|folder| std::fs::read_dir(folder).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("vst3"))
+        })
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .collect();
+    bundles.sort();
+    bundles.dedup();
+    bundles
 }
 
 pub(super) fn worker_arguments(
@@ -1293,6 +1732,16 @@ fn rack_plugins(spec: &RackSpec) -> Vec<Plugin> {
                 values: data.values.0.clone(),
                 entry: None,
                 restart: RestartCursor::default(),
+                feedback: Feedback::default(),
+                stale: BTreeSet::new(),
+                read: BTreeMap::new(),
+                complete: false,
+                editor: Editor::Closed,
+                want: None,
+                editor_poll: Instant::now(),
+                preview: 0,
+                unsent: BTreeSet::new(),
+                restore: false,
             })
         })
         .collect()
@@ -1428,6 +1877,322 @@ fn rechain(
     .map_err(|error| error.to_string())?;
     request(session, ControlOperation::Rechain, None, &payload)?;
     request(session, ControlOperation::QueryHealth, None, &[])
+}
+
+/// Starts the next editor request that a plug-in of one worker wants, or
+/// asks whether an open window is still open; a window that closed saves
+/// its state into `states`. Returns the request that started (its rack slot,
+/// from `start`) and whether a window changed.
+fn next_editor_request(
+    session: &mut WorkerControlSession,
+    plugins: &mut [Plugin],
+    start: usize,
+    now: Instant,
+    states: &mut Vec<(FxId, Vec<u8>)>,
+) -> (Option<(usize, ControlOperation)>, bool) {
+    let mut changed = false;
+    for (local, plugin) in plugins.iter_mut().enumerate() {
+        let operation = match plugin.want.take() {
+            Some(true) if plugin.editor == Editor::Open => ControlOperation::FocusNativeEditor,
+            Some(true) if !plugin.complete => {
+                // Window edits need the parameters first.
+                plugin.want = Some(true);
+                continue;
+            }
+            Some(true) => ControlOperation::OpenNativeEditor,
+            Some(false) if plugin.editor == Editor::Open => ControlOperation::CloseNativeEditor,
+            Some(false) => {
+                changed = true;
+                if !matches!(plugin.editor, Editor::Failed(_)) {
+                    plugin.editor = Editor::Closed;
+                }
+                continue;
+            }
+            None => {
+                if plugin.editor == Editor::Open && now >= plugin.editor_poll {
+                    plugin.editor_poll = now + EDITOR_POLL;
+                    if editor_open(session, local, &mut plugin.preview) == Some(false) {
+                        changed = true;
+                        plugin.editor = Editor::Closed;
+                        states.extend(closed_state(session, local, plugin));
+                    }
+                }
+                continue;
+            }
+        };
+        changed = true;
+        let started = slot(local).and_then(|slot| {
+            (session
+                .client_mut()
+                .begin_request(operation, Some(slot), &[]))
+            .map_err(|error| error.to_string())
+        });
+        match started {
+            Ok(()) => {
+                if operation == ControlOperation::OpenNativeEditor {
+                    plugin.editor = Editor::Opening;
+                } else if operation == ControlOperation::CloseNativeEditor {
+                    plugin.editor = Editor::Closing;
+                }
+                return (Some((start + local, operation)), true);
+            }
+            Err(error) => {
+                plugin.editor =
+                    Editor::Failed(format!("The window request did not start: {error}."));
+            }
+        }
+    }
+    (None, changed)
+}
+
+/// The worker and slot of each instance of `racks` that runs, for the
+/// window stream.
+#[cfg(target_os = "linux")]
+fn owners(racks: &[Rack]) -> Vec<Owner> {
+    let mut owners = Vec::new();
+    for rack in racks {
+        for segment in &rack.segments {
+            let Some(pid) = (segment.session.as_ref())
+                .and_then(|session| u32::try_from(session.process_id()).ok())
+            else {
+                continue;
+            };
+            for (local, plugin) in rack.plugins[segment.slots.clone()].iter().enumerate() {
+                owners.push(Owner {
+                    pid,
+                    rack: u32::from(rack.wire),
+                    slot: u32::try_from(local).unwrap_or(u32::MAX),
+                    fx: plugin.fx,
+                });
+            }
+        }
+    }
+    owners
+}
+
+/// Publishes the window of each plug-in to the control thread.
+fn publish(shared: &Mutex<Shared>, plugins: &[Plugin]) {
+    let mut shared = lock(shared);
+    for plugin in plugins {
+        if let Some(view) = shared.live.get_mut(&plugin.fx) {
+            view.editor = plugin.editor_state();
+        }
+    }
+}
+
+/// Reads the parameter feedback of a rack every [`FEEDBACK_POLL`]: a value
+/// that a plug-in changed needs a new display text, and a window edit goes
+/// to the control thread.
+fn follow_feedback(shared: &Mutex<Shared>, rack: &mut Rack, now: Instant) {
+    if now < rack.feedback_poll {
+        return;
+    }
+    rack.feedback_poll = now + FEEDBACK_POLL;
+    let mut edits = Vec::new();
+    for segment in rack
+        .segments
+        .iter()
+        .filter(|segment| segment.session.is_some())
+    {
+        let bank = segment.banks[segment.active].bank();
+        for index in segment.slots.clone() {
+            let local = index - segment.slots.start;
+            let plugin = &mut rack.plugins[index];
+            let Some(snapshot) = bank.feedback.snapshot_changed(
+                local,
+                plugin.feedback.epoch,
+                plugin.feedback.revision,
+            ) else {
+                continue;
+            };
+            let changed =
+                plugin
+                    .feedback
+                    .accept(snapshot.epoch, snapshot.revision, &snapshot.values);
+            plugin.stale.extend(changed.iter().map(|(id, _)| *id));
+            // Until every parameter was read, Lambda does not know the
+            // values that a change would differ from.
+            if !plugin.complete {
+                continue;
+            }
+            let Plugin {
+                fx,
+                feedback,
+                values,
+                read,
+                ..
+            } = plugin;
+            let visible =
+                |id| (read.get(&id)).is_some_and(|(param, _)| !param.read_only && !param.hidden);
+            let known = |id| read.get(&id).map(|(_, value)| *value);
+            for (param, value) in feedback.window_edits(&changed, visible, values, known) {
+                edits.push(((*fx, param), value));
+            }
+        }
+    }
+    if !edits.is_empty() {
+        let mut shared = lock(shared);
+        for ((fx, param), _) in &edits {
+            if let Some(view) = shared.live.get_mut(fx) {
+                view.touched = Some(*param);
+            }
+        }
+        shared.edits.extend(edits);
+    }
+}
+
+/// Reads the stale parameter metadata of a rack until `deadline`: the
+/// flags, the value and the display text. When every parameter of a new
+/// instance was read, its live parameter list replaces the catalogue's.
+fn read_metadata(shared: &Mutex<Shared>, rack: &mut Rack, deadline: Instant) {
+    let mut texts = Vec::new();
+    let mut lists = Vec::new();
+    for segment in &mut rack.segments {
+        let Some(session) = segment
+            .session
+            .as_mut()
+            .filter(|_| segment.request.is_none())
+        else {
+            continue;
+        };
+        for (local, plugin) in rack.plugins[segment.slots.clone()].iter_mut().enumerate() {
+            while Instant::now() < deadline
+                && let Some(id) = plugin.stale.pop_first()
+            {
+                // A parameter that the worker refuses keeps its last text.
+                if let Some((param, value, text)) = metadata(session, local, id) {
+                    plugin.read.insert(id, (param, value));
+                    texts.push((plugin.fx, id, value, text));
+                }
+            }
+            if !plugin.complete
+                && plugin.stale.is_empty()
+                && let Some(entry) = &plugin.entry
+            {
+                plugin.complete = true;
+                let list = (entry.params.iter())
+                    .map(|known| plugin.read.get(&known.id).map_or(known, |(param, _)| param))
+                    .cloned()
+                    .collect();
+                lists.push((plugin.fx, list));
+            }
+        }
+    }
+    if texts.is_empty() && lists.is_empty() {
+        return;
+    }
+    let mut shared = lock(shared);
+    for (fx, id, value, text) in texts {
+        shared.mark += 1;
+        let mark = shared.mark;
+        if let Some(view) = shared.live.get_mut(&fx) {
+            view.texts.insert(id, (value, text, mark));
+        }
+    }
+    for (fx, list) in lists {
+        if let Some(view) = shared.live.get_mut(&fx) {
+            view.params = Some(list);
+        }
+    }
+}
+
+/// The live metadata of one parameter, or `None` if the worker did not
+/// give it.
+fn metadata(
+    session: &mut WorkerControlSession,
+    index: usize,
+    id: PluginParamId,
+) -> Option<(PluginParam, f32, String)> {
+    let payload = ParameterId {
+        value: u64::from(id.0),
+    }
+    .encode()
+    .ok()?;
+    let response = session
+        .client_mut()
+        .request(
+            ControlOperation::ParameterMetadata,
+            Some(slot(index).ok()?),
+            &payload,
+        )
+        .ok()?;
+    if response.status() != ControlResponseStatus::Ok {
+        return None;
+    }
+    live::param(&ParameterMetadata::decode(response.payload()).ok()?)
+}
+
+/// Whether the editor window of slot `index` is open, from the worker's
+/// preview poll; `None` if the worker did not answer. `known` is the newest
+/// picture already seen, so the poll moves no picture; a new one is
+/// released at once.
+fn editor_open(session: &mut WorkerControlSession, index: usize, known: &mut u64) -> Option<bool> {
+    let slot = slot(index).ok()?;
+    let payload = EditorPreviewRequest {
+        known_sequence: *known,
+    }
+    .encode()
+    .ok()?;
+    let response = (session.client_mut())
+        .request(ControlOperation::CaptureEditorPreview, Some(slot), &payload)
+        .ok()?;
+    if response.status() != ControlResponseStatus::Ok {
+        return None;
+    }
+    let descriptor = EditorPreviewDescriptor::decode(response.payload()).ok()?;
+    *known = descriptor.sequence;
+    if let Some(id) = descriptor.transfer_id {
+        let release = StateTransferId { id }.encode().ok()?;
+        request(
+            session,
+            ControlOperation::ReleaseStateTransfer,
+            Some(slot),
+            &release,
+        )
+        .ok()?;
+    }
+    Some(descriptor.editor_open)
+}
+
+/// The plug-in's state after its window closed, for the control thread, if
+/// the show holds a state for it. The supervisor keeps it for a new worker.
+fn closed_state(
+    session: &mut WorkerControlSession,
+    index: usize,
+    plugin: &mut Plugin,
+) -> Option<(FxId, Vec<u8>)> {
+    if plugin.state.is_empty() {
+        return None;
+    }
+    let state = session.client_mut().capture_state(slot(index).ok()?).ok()?;
+    plugin.state = state::encode(&state);
+    Some((plugin.fx, plugin.state.clone()))
+}
+
+/// Sends the states and values that waited for the worker's pipe.
+fn flush(session: &mut WorkerControlSession, plugins: &mut [Plugin]) -> Result<(), String> {
+    for (index, plugin) in plugins.iter_mut().enumerate() {
+        if std::mem::take(&mut plugin.restore)
+            && let Some(restore) = state::decode(&plugin.state)
+        {
+            plugin.stale.extend(plugin.read.keys());
+            restore_state(session, index, &restore)?;
+        }
+        for param in std::mem::take(&mut plugin.unsent) {
+            if let Some(value) = plugin.values.get(&param) {
+                write_value(session, index, param, *value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why the worker refused a request, as it says.
+fn refusal(response: &ControlResponse) -> String {
+    response.error_record().map_or_else(
+        || format!("{:?}", response.status()),
+        |error| error.message().to_owned(),
+    )
 }
 
 /// The plug-in helper directory: `LAMBDA_PLUGIN_HELPERS`, else

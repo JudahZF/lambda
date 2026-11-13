@@ -1,4 +1,5 @@
-//! The Lambda operator UI (egui), in the Quanta Bench style.
+//! The Lambda operator UI (egui), in Superposition's style (after T3
+//! Code's dark theme). `docs/ui-design.md` is its design contract.
 //!
 //! The UI talks to an engine only through an [`EngineLink`]: in-process in
 //! the desktop app, over WebSocket for a remote PC engine or a Qubit. It
@@ -11,14 +12,15 @@
 //! | [`network`] | [`NetworkLink`]: Tunnel devices, endpoints and routes |
 //! | [`session`] | [`Session`]: hello, subscriptions, requests |
 //! | [`mirror`] | [`Mirror`]: the local show copy, meters, notices |
+//! | [`picture`] | [`picture::EditorPicture`]: the pixels of a streamed plug-in editor |
 //! | [`meters`] | Meter ballistics |
 //! | [`fake`] | [`FakeLink`], a test double that answers like an engine |
 //! | [`edits`] | Transactions and requests of the screens |
 //! | [`scope`] | [`ScopeGrid`]: recall scopes as the scope editor shows them |
 //! | [`scale`] | Value scales: tapers, units, readings |
-//! | [`theme`] | Bench tokens, fonts, style and painted primitives |
-//! | [`app`] | [`LambdaApp`], the head, [`Screen`], [`View`], [`Cx`], [`HostState`] |
-//! | [`screens`] | Mixer, strip editor, patch, scenes, setup, network, connect, overlays, fault lines |
+//! | [`theme`] | Tokens, fonts, style and painted primitives |
+//! | [`app`] | [`LambdaApp`], the top bar, [`Screen`], [`View`], [`Cx`], [`HostState`] |
+//! | [`screens`] | Mixer, strip page, patch, scenes, setup, network, connect, overlays, banners, name bar |
 //!
 //! [`LambdaApp::frame`] draws one frame into any `egui::Ui`, so tests run
 //! the UI on an `egui::Context` without a window.
@@ -31,6 +33,7 @@ pub mod link;
 pub mod meters;
 pub mod mirror;
 pub mod network;
+pub mod picture;
 pub mod scale;
 pub mod scope;
 pub mod screens;

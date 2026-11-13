@@ -19,7 +19,7 @@
 ; reference encoding. Each rule names its Rust type in a comment where the
 ; names differ. The tests validate encoded examples against this file.
 
-lambda = client-message / engine-message / show
+lambda = client-message / engine-message / show / preset   ; a preset document is an export
 
 ; ================================================================ messages
 
@@ -73,6 +73,8 @@ backend = {
   1 => tstr,                                  ; device name
   2 => u16,                                   ; most input channels
   3 => u16,                                   ; most output channels
+  4 => [* tstr],                              ; input channel names, in order; empty: none
+  5 => [* tstr],                              ; output channel names, in order; empty: none
 }
 
 fx-support = {
@@ -109,12 +111,32 @@ capabilities = {
                                               ; AES67 clock: includes the receive delay D
   4 => [* backend],
   5 => [* fx-support],                        ; kinds that run; others are placeholders
-  6 => [* insert-count],
   7 => [* bus-profile],
   8 => u16,                                   ; DSP worker count
   9 => budget,
   10 => [* direct-tap],                       ; empty: no channel direct outputs
   ? 11 => aes67-support,                      ; absent: the engine does not run AES67
+  ? 12 => meter-support,                      ; absent: strip meters only (the Qubit role)
+  ? 13 => [* key-lag],                        ; keys used late; absent: none
+  ? 14 => editor-mode,                        ; how it shows plug-in editors; absent: it does not
+}
+
+; Screen: the editor is a window on the engine's screen. Stream: the engine
+; sends the editor's picture to clients and takes their input.
+editor-mode = &( screen: 0, stream: 1 )
+
+; A side-chain key whose tap has more latency than the audio at its
+; instance: the key is used late by `frames` (architecture section 5).
+key-lag = {
+  0 => fx-id,
+  1 => u32,                                   ; frames
+}
+
+; Meters and analysis beyond the strip meters.
+meter-support = {
+  0 => bool,                                  ; FX detail meters (subscribe key 4)
+  1 => bool,                                  ; cue and output meters (subscribe keys 5, 6)
+  2 => u8,                                    ; most spectrum taps at a time; 0: no analyser
 }
 
 ; ---------------------------------------------------------------- requests
@@ -131,7 +153,9 @@ request = [0, subscribe]
         / [6]                                 ; HandOver: ask the Tunnel master to switch the
                                               ; protected group to the other engine (ProtectSelect)
         / [7, peer-request]                   ; between the two engines of a protected group
-        / [8, vm-request]                     ; the host's Windows plug-in VM
+        / [8, host-request]                   ; Host: the host answers it, also while following
+        / [9, preset-request]                 ; Preset: never changes the show; also while following
+        / [10]                                ; ClearSolo: every solo off in one delta; Committed
 
 state-mode = [0]                              ; Off
            / [1]                              ; Snapshot
@@ -142,6 +166,12 @@ subscribe = {
   1 => [* strip-ref],                         ; strips to meter
   2 => bool,                                  ; telemetry
   3 => bool,                                  ; MIDI messages, for MIDI learn
+  ? 4 => [* fx-id],                           ; FX detail meters; absent: none
+  ? 5 => bool,                                ; cue meter; absent: false
+  ? 6 => bool,                                ; output meters; absent: false
+  ? 7 => spectrum-tap,                        ; spectrum of one tap; absent: none
+  ? 8 => fx-id,                               ; key listen: this instance's filtered key on
+                                              ; the cue bus; absent: none
 }
 
 transaction = {
@@ -160,10 +190,64 @@ show-request = [0]                            ; List
              / [2]                            ; Save
              / [3, chunk]                     ; Upload
              / [4, show-id, u64]              ; Download: show, offset
+             / [5, tstr, starter]             ; New: name, content; replaces the running show
+             / [6, tstr]                      ; SaveAs: new ID and name, then stored
+             / [7, show-id]                   ; Delete a stored show; the running show stays
+             / [8, show-id, tstr]             ; Rename a stored show, and the running show
+                                              ; when it has this ID
+
+; The content of a new show. Each has the Standard channel template.
+starter = &( empty: 0, main-only: 1, front-of-house: 2, monitors: 3 )
 
 plugin-request = [0]                          ; Catalog: answer Plugins
                / [1, fx-id]                   ; Params of a plug-in instance: answer PluginParams
                / [2, fx-id]                   ; State: saves it in the show, answer PluginState
+               / [3, fx-id]                   ; OpenEditor: open or bring to front; answer Done;
+                                              ; a streamed editor: this client holds it
+               / [4, fx-id]                   ; CloseEditor: for every client; answer Done
+               / [5, fx-id, bool]             ; Picture: the next picture of the window, true:
+                                              ; every pixel; answer picture when it changed,
+                                              ; at most 30 a second; one per client at a time
+               / [6]                          ; StopPicture: a waiting Picture answers Done
+               / [7, fx-id, editor-input]     ; Input: from the client that holds the window;
+                                              ; else failed not-in-control
+
+; Positions are pixels from the top-left corner of the editor window; over a
+; pop-up they reach the pop-up.
+editor-input = [0, i16, i16]                  ; Move: x, y
+             / [1, i16, i16, editor-button, bool]  ; Button: x, y, button, pressed
+             / [2, i16, i16, i16, i16]        ; Scroll: x, y, notches right, notches down
+             / [3, u32, bool]                 ; Key: X keysym, pressed
+             / [4, tstr]                      ; Text: typed; the engine types 256 bytes at most
+
+editor-button = &( left: 0, middle: 1, right: 2 )
+
+; The picture of a plug-in's window since the client's last picture. A window
+; that is new to the client or has a new size comes with rects that cover it;
+; a window that is not in the list is gone.
+picture = {
+  0 => fx-id,
+  1 => [* picture-window],                    ; the editor first, then its pop-ups, bottom to top
+  ? 2 => [* picture-rect],                    ; new pixels; absent: none
+  ? 3 => true,                                ; this client holds the window; absent: it does not
+}
+
+picture-window = {
+  0 => u32,                                   ; the engine's window ID
+  1 => i16,                                   ; left edge, pixels from the editor's left edge
+  2 => i16,                                   ; top edge, pixels from the editor's top edge
+  3 => u16,                                   ; width, pixels
+  4 => u16,                                   ; height, pixels
+}
+
+picture-rect = {
+  0 => u32,                                   ; the window
+  1 => u16,                                   ; left edge in the window, pixels
+  2 => u16,                                   ; top edge
+  3 => u16,                                   ; width
+  4 => u16,                                   ; height
+  5 => bstr .size (0..786432),                ; RGB rows, raw DEFLATE; MAX_PICTURE_BYTES
+}
 
 ; The engine that follows sends Status after each change. Claim: the Tunnel
 ; master switched the group to it; answer released, peer-not-ready or
@@ -171,21 +255,74 @@ plugin-request = [0]                          ; Catalog: answer Plugins
 peer-request = [0, peer-status]               ; Status
              / [1]                            ; Claim
 
+peer-status = {
+  ? 0 => [run-id, revision],                  ; the show of the engine in control; absent: not synced
+  1 => [* not-ready],                         ; empty: ready
+}
+
+; The engine's host answers these, not the engine. Change is all or none:
+; answer host-settings with one host-effect per change, or host-refused.
+host-request = [0]                            ; Read: answer HostSettings, no effects
+             / [1, [* host-change]]           ; Change
+             / [2]                            ; Devices: list again; Done after the list
+             / [3]                            ; ScanPlugins: Done when the scan ended;
+                                              ; failed unsupported without plug-ins
+             / [4]                            ; Restart: Done, then a new session
+             / [5, vm-request]                ; Vm: the host's Windows plug-in VM; failed no-vm
+                                              ; without one
+
 ; Answer done once the host sent it to the VM; the host report shows the
 ; result. reset: a new C: drive; its plug-ins and licences are lost, so a
 ; client asks the operator to confirm it.
 vm-request = &( restart: 0, reset: 1 )
 
-peer-status = {
-  ? 0 => [run-id, revision],                  ; the show of the engine in control; absent: not synced
-  1 => [* not-ready],                         ; empty: ready
-}
+; Interfaces are IPv4[/PREFIX] text, prefix 0 to 32, 24 by default.
+host-change = [0, 1..1024]                    ; Block: frames to ask a local device for
+            / [1, [* tstr]]                   ; MidiInputs: port names
+            / [2, [* tstr]]                   ; TunnelInterfaces: paths A and B; none: off
+            / [3, ? tstr]                     ; Aes67Interface; absent: none
+            / [4, ? priority1]                ; Aes67Master; absent: only follows
+            / [5, 1..65535]                   ; Workers: DSP pool size, with the lead
+            / [6, 1..100]                     ; Budget: percent of a block period
+            / [7, tstr]                       ; Name: the engine name that clients see
+            / [8, [* tstr]]                   ; MidiOutputs: port names, for feedback
+            / [9, [* tstr]]                   ; Devices: extra local device UIDs, in channel order
+            / [10, rack-platform, 1..256, 1..100000]  ; RackFloor: platform, block, floor in us
+            / [11]                            ; ResetRackFloors: the default table again
+            / [12, 1..64]                     ; PluginWorkers: worker processes per show
+
+; now: at once. new-session: the host starts one after the answer.
+; next-start: when the engine program starts again.
+host-effect = &( now: 0, new-session: 1, next-start: 2 )
+
+priority1 = 0..254                            ; PTP priority1 of an AES67 master
+
+; The engine's presets, outside every show. Get is the export and Save the
+; import. A recall is no request: the client sends edits and sets. Answers:
+; List preset-page, Get preset, the others done; failed read-only for a
+; factory preset or a factory ID, preset-not-found, bad-document for a save
+; that is not valid, storage with no store.
+preset-request = [0, preset-filter, u32]      ; List: filter, offset in the sorted list
+               / [1, preset-id]               ; Get
+               / [2, preset]                  ; Save: new, or in place of the same ID
+               / [3, preset-id, tstr]         ; Rename
+               / [4, preset-id]               ; Delete
+
+preset-filter = [0]                           ; All
+              / [1]                           ; Fx: every FX preset
+              / [2, fx-kind]                  ; Kind: the FX presets of this kind
+              / [3]                           ; Strip: the strip presets
 
 scene-request = [0, scene-id, u16, tstr, ramp, recall-scope]   ; Store
               / [1, scene-id]                                  ; Update
               / [2, scene-id]                                  ; Recall
               / [3, scene-id, recall-scope]                    ; Scope
               / [4, recall-scope]                              ; Safes
+              / [5]                                            ; Go: recall the next scene
+              / [6]                                            ; Next: next scene one up
+              / [7]                                            ; Previous: next scene one down
+              / [8, ? scene-id]                                ; SetNext; absent: clear it
+              / [9]                                            ; Undo: take back the last recall
 
 ; ---------------------------------------------------------------- responses
 
@@ -204,6 +341,11 @@ response = [0]                                ; Done
          / [12, bstr .size (0..262144)]       ; PluginState
          / [13, revision]                     ; Released: control released after this revision
          / [14, [* not-ready]]                ; PeerNotReady: the other engine; empty: no status
+         / [15, host-settings, [* host-effect]]  ; HostSettings: effects per change, in order
+         / [16, tstr]                         ; HostRefused: why; nothing changed
+         / [17, preset-page]                  ; PresetList
+         / [18, preset]                       ; Preset: one preset, its export
+         / [19, picture]                      ; Picture: a plug-in window's new pixels
 
 accepted = {
   0 => revision,
@@ -218,7 +360,7 @@ accepted = {
 ; margin + floor. plugin-workers: worker processes (segments) against the cap.
 ; plugin-cores: racks with no plug-in core set; needed 1, available 0.
 ; vm-ports: racks in the Windows plug-in VM against its live ports.
-limit = &( dsp-budget: 0, io-channels: 1, inserts: 2, bus-inputs: 3,
+limit = &( dsp-budget: 0, io-channels: 1, bus-inputs: 3,
            rate: 4, aes67: 5, racks: 6, rack-plugins: 7, rack-block: 8,
            plugin-platform: 9, rack-window: 10, plugin-workers: 11,
            plugin-cores: 12, vm-ports: 13 )
@@ -245,6 +387,21 @@ show-entry = {
   1 => tstr,
 }
 
+preset-entry = {
+  0 => preset-id,
+  1 => tstr,                                  ; name
+  2 => preset-kind,
+  ? 3 => bool,                                ; factory; absent: false
+}
+
+; Factory presets first, in program order, then user presets by name, then
+; ID. Ask again from offset + entries until total. Past the end: no entries.
+preset-page = {
+  0 => u32,                                   ; offset of the first entry
+  1 => u32,                                   ; total entries in the list
+  2 => [* preset-entry],                      ; at most MAX_PRESET_PAGE = 512
+}
+
 plugin-param = {
   0 => plugin-param-id,
   1 => tstr,                                  ; name
@@ -252,17 +409,23 @@ plugin-param = {
   3 => f32,                                   ; default, normalized 0..1
   4 => u32,                                   ; steps; 0: continuous
   5 => bool,                                  ; read only
+  6 => bool,                                  ; hidden from a generic page
+  7 => bool,                                  ; a list of named choices
+  8 => bool,                                  ; the plug-in's own bypass
 }
 
 ; not-in-control: the engine follows; it refuses requests that change the
 ; show, and HandOver. not-protected: no redundancy role. not-switched: the
 ; master has not switched the group to the engine that claims. no-master:
-; the request could not be sent to the Tunnel master.
-; no-vm: the host has no Windows plug-in VM. vm-control: no QMP answer, and
-; the VM's request file could not be written.
+; the request could not be sent to the Tunnel master. bad-document: also a
+; preset save that is not valid. read-only: a factory preset.
+; nothing-to-recall: Go with no next scene, or Undo with no recall to take
+; back. no-vm: the host has no Windows plug-in VM. vm-control: no QMP answer,
+; and the VM's request file could not be written.
 failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4,
-             not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8, no-vm: 9,
-             vm-control: 10 )
+             not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8,
+             preset-not-found: 9, read-only: 10, nothing-to-recall: 11, no-vm: 12,
+             vm-control: 13 )
 
 ; ---------------------------------------------------------------- pushed
 
@@ -281,8 +444,71 @@ strip-meters = {
   4 => [* fx-reduction],
 }
 
+; spec/dsp/base.md "Engine meters" gives every meter point. Peaks are
+; sample peaks since the last frame, in dBFS; -inf is silence.
+meter-tap = &( input: 0, pre-fader: 1, post-fader: 2 )
+
+fx-meter = [id: u16, value: f32]              ; lambda_dsp MeterDesc ID, in its unit
+
+fx-meters = {
+  0 => fx-id,
+  1 => [* f32],                               ; peaks before the insert, per channel
+  2 => [* f32],                               ; peaks after the insert, per channel
+  3 => [* fx-meter],                          ; the kind's meter values, in list order; a
+                                              ; value with no block since the last frame
+                                              ; is left out
+  ? 4 => plugin-live,                         ; a plug-in instance only
+}
+
+; A running plug-in. Texts: those that changed since the client's last
+; frame; all of them in the first frame after the subscription.
+plugin-live = {
+  0 => editor-state,
+  ? 1 => [* param-text],
+  ? 2 => true,                                ; the parameter list comes from the running
+                                              ; plug-in; absent: from the catalogue
+  ? 3 => plugin-param-id,                     ; the parameter changed last in the plug-in's
+                                              ; window; absent: none yet
+}
+
+editor-state = [0]                            ; None: no editor, or the engine cannot show it
+             / [1]                            ; Closed
+             / [2]                            ; Opening
+             / [3]                            ; Open
+             / [4, tstr]                      ; Failed: why; the window is closed
+
+; The plug-in's display text of a value, without the unit.
+param-text = [id: plugin-param-id, value: f32, text: tstr]
+
+spectrum-tap = [0, strip-ref, meter-tap]      ; a strip; stereo: the mean of its sides
+             / [1]                            ; the cue bus, after the cue level
+
+; A refused tap: every analyser slot is in use. As a reason does, it gives
+; what clients ask for and what the engine has. The tap gets a slot when one
+; frees, with no new subscription.
+tap-limit = {
+  0 => u16,                                   ; needed: different taps that clients ask for
+  1 => u16,                                   ; available: taps at a time (meter-support key 2)
+}
+
+; 61 bands, 1/6 octave apart (IEC 61260-1 base 10). The centre of band k is
+; 1000 * 10^((k - 34) / 20) Hz, 19.95 Hz to 19953 Hz; band 34 is 1 kHz. A
+; band holds the frequencies within a factor 10^(1/40) of its centre. A sine
+; of peak amplitude A in a band reads 20 log10(A) dB there: a full-scale
+; sine reads 0 (below about 90 Hz, up to 3 dB less; architecture section
+; 5.2). -inf is silence. The engine sends it at the meter rate.
+spectrum = {
+  0 => spectrum-tap,
+  ? 1 => [61*61 f32],                         ; band levels, dB; absent while refused
+  ? 2 => tap-limit,                           ; absent while the engine analyses the tap
+}
+
 meter-frame = {
   0 => [* strip-meters],
+  ? 1 => [2*2 f32],                           ; cue bus peaks, left and right
+  ? 2 => [* f32],                             ; peak of each I/O output channel
+  ? 3 => [* fx-meters],                       ; subscribed FX that run
+  ? 4 => spectrum,                            ; the subscribed tap
 }
 
 dsp-time = [mean: u32, max: u32]              ; ns
@@ -321,12 +547,13 @@ host-report = {
   0 => clock-report,
   ? 1 => host-fault,                          ; absent while the engine runs
   2 => [* reason],                            ; why the show does not run; empty: it runs
-  3 => input-report,                          ; MIDI
+  3 => input-report,                          ; MIDI inputs and outputs; either fails it
   4 => input-report,                          ; OSC
   ? 5 => aes67-report,                        ; absent while the show clock is not AES67
   6 => [* rack-report],                       ; racks of the running plan, in strip order
   ? 7 => redundancy-report,                   ; absent on a standalone engine
-  ? 8 => vm-report,                           ; absent on a host without a VM
+  ? 8 => tstr,                                ; why connected extra devices are silent
+  ? 9 => vm-report,                           ; absent on a host without a VM
 }
 
 rack-fault = &( miss: 0, worker: 1, latency: 2 )  ; latency: above the rack's reserve
@@ -408,6 +635,48 @@ host-fault = [0, u32]                         ; Dsp: restart in ms from sending
            / [1]                              ; DspHalted: down until an operator restarts it
            / [2, tstr]                        ; Start: why the engine did not start
 
+host-settings = {
+  0 => tstr,                                  ; engine name
+  1 => 1..1024,                               ; block size asked of a local device, frames
+  ? 2 => [u16, u16],                          ; block sizes the show's local device reports
+  3 => [* tstr],                              ; MIDI inputs to open
+  ? 4 => [* tstr],                            ; MIDI inputs that exist now; absent: unknown
+  5 => [* tstr],                              ; Tunnel interfaces, IPv4/PREFIX; empty: off
+  ? 6 => tstr,                                ; AES67 interface, IPv4/PREFIX
+  ? 7 => priority1,                           ; AES67 master; absent: only follows
+  ? 8 => 1..65535,                            ; DSP pool size; absent: machine default
+  ? 9 => 1..100,                              ; budget percent; absent: 70
+  ? 10 => [* tstr],                           ; MIDI outputs for feedback; absent: none
+  ? 11 => [* tstr],                           ; MIDI outputs that exist now; absent: unknown
+  ? 12 => [+ extra-device],                   ; extra local devices, in channel order; absent: none
+  ? 13 => plugin-limits,                      ; absent: the host runs no plug-ins
+}
+
+; A rack is refused when it has less time in a block than its row's floor.
+plugin-limits = {
+  0 => [* rack-floor],                        ; rows of the platforms the host runs
+  1 => u16,                                   ; most worker processes for one show
+}
+
+rack-floor = {
+  0 => rack-platform,
+  1 => u16,                                   ; block size, frames
+  2 => u32,                                   ; floor, microseconds
+  3 => bool,                                  ; changed by the operator; false: default
+}
+
+rack-platform = &( native: 0, windows: 1, mixed: 2, windows-vm: 3 )  ; windows-vm: in the VM
+
+; Channels follow the clock device's, in list order. The counts are the
+; counts when the device was added, so the layout does not move.
+extra-device = {
+  0 => tstr,                                  ; device UID
+  1 => tstr,                                  ; display name
+  2 => u16,                                   ; input channels in the layout
+  3 => u16,                                   ; output channels in the layout
+  4 => bool,                                  ; listed now; false: its channels are silent
+}
+
 input-report = [0]                            ; Off
              / [1]                            ; Running
              / [2, tstr]                      ; Failed: why
@@ -457,6 +726,7 @@ u8  = uint .size 1
 u16 = uint .size 2
 u32 = uint .size 4
 u64 = uint .size 8
+i16 = -32768..32767
 f32 = float16-32                              ; shortest exact form
 uuid = bstr .size 16                          ; UUIDv7
 
@@ -469,20 +739,27 @@ fx-id       = uuid
 scene-id    = uuid
 template-id = uuid
 stream-id   = uuid                            ; an AES67 receive or send
+layer-id    = uuid
+dca-id      = uuid
+mute-group-id = uuid
+soft-key-id = uuid
+preset-id   = uuid                            ; factory: 6c616d62-6461-8000-8000-00000000xxxx
 
 strip-ref  = [0, channel-id] / [1, bus-id]
 object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
-           / [4, template-id] / [5, stream-id]
+           / [4, template-id] / [5, stream-id] / [6, layer-id] / [7, dca-id]
+           / [8, mute-group-id] / [9, soft-key-id]
+group-ref  = [0, dca-id] / [1, mute-group-id]    ; GroupRef: Dca, Mute
 
 ; ---------------------------------------------------------------- values
 
 rate          = 48000 / 96000                 ; Hz
 width         = 1 / 2                         ; mono, stereo
-fx-kind       = 1..12                         ; 12: Plugin, a hosted VST3 plug-in;
+fx-kind       = 1..27                         ; 12: Plugin, a hosted VST3 plug-in;
                                               ; new kind needs a new major protocol version
 param-id      = u16                           ; catalogue parameter ID
-insert-count  = 4 / 8
 bus-profile   = 32 / 64 / 128 / 256           ; mono input connections
+layer-size    = 8 / 12 / 16                   ; columns that a surface shows
 colour        = 0..16777215                   ; 0xRRGGBB
 io-channel    = u16                           ; 0-based backend channel
 ramp          = 0..600000                     ; ms
@@ -514,6 +791,60 @@ show = {
   13 => midi-map,
   14 => osc,
   ? 15 => aes67,                              ; absent: no AES67 streams, default delay
+  ? 16 => layers,                             ; absent: no layers, size 12
+  ? 17 => [* dca],                            ; operator order, at most 24; absent: none
+  ? 18 => [* mute-group],                     ; operator order, at most 16; absent: none
+  ? 19 => scene-pointers,                     ; absent: no pointers, no undo
+  ? 20 => [* soft-key],                       ; operator order, at most 24; absent: none
+  ? 21 => generator,                          ; absent: the default generator
+  ? 22 => talkback,                           ; absent: the default talkback
+}
+
+; The signal generator and talkback (spec/dsp/generator.md). Each is one
+; part of the show, with no ID. Each is a source of its destination buses,
+; summed before the bus trim. The destinations, the talkback input and dim
+; on talkback are structure (edits 61 to 63); the other values are
+; parameters (param-ref 12 and 13) that scenes never store. The engine
+; clears both on switches in a show that it loads or starts with, and
+; turns talkback off when the client that turned it on detaches.
+signal         = &( generator: 0, talkback: 1 )
+generator-kind = &( sine: 0, white: 1, pink: 2 )
+
+generator = {
+  0 => generator-kind,                        ; default sine
+  1 => f32,                                   ; sine frequency, Hz, 20..20000; default 1000
+  2 => f32,                                   ; level, dBFS, -60..-18: sine peak, noise RMS;
+                                              ; default -20
+  3 => bool,                                  ; on; default false
+  4 => [* bus-id],                            ; destinations, each once
+}
+
+talkback = {
+  ? 0 => io-channel,                          ; the backend input; absent: none
+  1 => f32,                                   ; level, dB, -inf..10; default 0
+  2 => bool,                                  ; on; default false
+  3 => [* bus-id],                            ; destinations, each once
+  4 => bool,                                  ; dim the cue bus while on; default true
+}
+
+; A DCA group and a mute group control the fader and the mute of their
+; members; they have no audio path (spec/dsp/base.md, "DCA groups and mute
+; groups"). Members are strips, each at most once; a strip may be in several
+; groups. Membership is structure: edits change it, scenes never do.
+dca = {
+  0 => dca-id,
+  1 => tstr,                                  ; name
+  2 => colour,
+  3 => [* strip-ref],                         ; members
+  4 => f32,                                   ; fader, dB, -inf..10
+  5 => bool,                                  ; mute
+}
+
+mute-group = {
+  0 => mute-group-id,
+  1 => tstr,                                  ; name
+  2 => [* strip-ref],                         ; members
+  3 => bool,                                  ; on: mutes every member
 }
 
 clock-source = [0, tstr]                      ; Local: device name
@@ -533,7 +864,8 @@ channel = {
   1 => tstr,                                  ; name
   2 => colour,
   3 => width,
-  4 => [* fx-id / null],                      ; inserts; 4 or 8 positions
+  4 => [* fx-id / null],                      ; inserts; 8 positions; a list of
+                                              ; 4 (older shows) reads as 8
   5 => source-side,                           ; active source
   6 => f32,                                   ; trim, dB, -24..24
   7 => [bool, bool],                          ; polarity invert: left, right
@@ -543,7 +875,15 @@ channel = {
   11 => f32,                                  ; pan or balance, -100..100
   12 => [* send],
   13 => solo,
+  ? 14 => stereo-mode,                        ; stereo channel only; absent: left-right
+                                              ; (encoders leave it out)
+  ? 15 => f32,                                ; stereo width, %, 0..100, stereo channel only;
+                                              ; absent: 100 (encoders leave out 100)
 }
+
+; How a stereo channel reads its input sides. mid-side: left is mid, right is side.
+stereo-mode = &( left-right: 0, right-left: 1, mono: 2, left-left: 3, right-right: 4,
+                 mid-side: 5 )
 
 bus = {
   0 => bus-id,
@@ -552,13 +892,23 @@ bus = {
   3 => bus-preset,
   4 => width,
   5 => bus-profile,
-  6 => [* fx-id / null],                      ; inserts; 4 positions
+  6 => [* fx-id / null],                      ; inserts; 8 positions; a list of
+                                              ; 4 (older shows) reads as 8
   7 => bool,                                  ; mute
   8 => f32,                                   ; fader, dB, -inf..10
   9 => f32,                                   ; pan or balance, -100..100
   10 => [* send],
   11 => solo,
+  ? 12 => pre-fader-point,                    ; absent: after-inserts (encoders leave it out)
+  ? 13 => bool,                               ; follow pan, stereo bus only; absent: true
+                                              ; (encoders leave out true)
+  ? 14 => f32,                                ; trim, dB, -24..24; absent: 0
+  ? 15 => [bool, bool],                       ; polarity invert: left, right; absent: both false
+  ? 16 => f32,                                ; delay, ms, 0..680; absent: 0
 }
+
+; Where a bus takes its pre-fader sources on the sending strip.
+pre-fader-point = &( after-inserts: 0, before-inserts: 1 )
 
 ; Keys are param-id values in ascending order. The key type is written as
 ; uint because the cddl 0.10 validator mishandles a named or constrained
@@ -572,6 +922,23 @@ fx = {
   3 => param-values,                          ; empty for a plug-in
   4 => bool,                                  ; bypass
   ? 5 => plugin-fx,                           ; present exactly when fx-kind is 12
+  ? 6 => key-source,                          ; side-chain key; absent: the instance's own input
+  ? 7 => bool,                                ; disabled; absent: false (encoders leave out false)
+}
+
+; A disabled instance keeps its position and every setting, and stays in
+; scenes and presets. The plan treats its position as empty: no DSP, no
+; latency, no rack slot. It is structure: edit 68 sets it; scenes do not
+; hold it.
+
+; A side-chain key: a strip at one of its taps. Only the kinds that take a
+; key (FxKind::takes_key: 5, 6, 7, 17, 18) may hold one. A key from the
+; instance's own strip is at the pre-insert tap only. Sends and keys make no
+; cycle. Removing the strip clears the key. Scenes, templates and presets
+; do not hold it.
+key-source = {
+  0 => strip-ref,
+  1 => direct-tap,                            ; pre-insert, pre-fader or post-fader
 }
 
 plugin-platform = &( native: 0, windows: 1 )  ; windows: hosted under Wine
@@ -601,10 +968,22 @@ plugin-fx = {
 cue-source = [0]                              ; Silent
            / [1, bus-id]
 
+; Order (spec/dsp/base.md): the PFL trim acts on each PFL source as it
+; enters the bus; then mono, the level and dim act on the bus. Encoders
+; leave keys 2 to 6 out at their defaults.
 cue-bus = {
   0 => cue-source,                            ; when no strip is soloed
   1 => f32,                                   ; level, dB, -inf..10
+  ? 2 => solo-mode,                           ; absent: additive
+  ? 3 => bool,                                ; dim on; absent: false
+  ? 4 => f32,                                 ; dim level, dB, -40..0; absent: -20
+  ? 5 => bool,                                ; mono: both sides the mean; absent: false
+  ? 6 => f32,                                 ; PFL trim, dB, -24..0; absent: 0
 }
+
+; exclusive: the engine turns every other solo off in the same delta as a
+; set that turns a solo on, for every client, MIDI and OSC.
+solo-mode = &( additive: 0, exclusive: 1 )
 
 input-patch = {
   0 => channel-id,
@@ -631,6 +1010,8 @@ patch = {
 template-fx = {
   0 => fx-kind,
   1 => param-values,
+  ? 2 => bool,                                ; bypass; absent: false (encoders leave out false)
+  ? 4 => bool,                                ; disabled; absent: false (key 3 is the plug-in of preset-fx)
 }
 
 ; AES67 streams run only with the AES67 clock. The engine has 128 AES67
@@ -659,18 +1040,119 @@ aes67-send = {                                ; L24 at the show rate
                                               ; absent: the host picks one in 239.69.0.0/16
 }
 
+; Layers are the operator's own pages of strips for surfaces, as on a
+; console. No engine runs them; every engine keeps them with the show. A
+; removed strip leaves its columns empty. A layer has no name: a surface
+; calls it by its place, A, B, C and on.
+layers = {
+  0 => layer-size,
+  1 => [* layer],                             ; operator order; at most 64
+}
+
+layer = {
+  0 => layer-id,
+  1 => [* layer-item / null],                 ; columns from the left; at most 16;
+                                              ; columns past the size do not show
+}
+
+; Codes 0 and 1 are those of strip-ref. A removed group, like a removed
+; strip, leaves its columns empty.
+layer-item = [0, channel-id] / [1, bus-id] / [2, dca-id] / [3, mute-group-id]
+
+; Soft keys are the operator's own keys for a show, as on a console. No
+; engine runs them; every engine keeps them with the show, and a surface
+; turns a press into a request or a change of its own state. Removing an
+; object removes the soft keys that name it.
+soft-key = {
+  0 => soft-key-id,
+  1 => tstr,                                  ; label; empty: named by the action
+  ? 2 => colour,                              ; absent: the surface's key colour
+  3 => soft-key-action,
+}
+
+soft-key-action = [0, midi-action]            ; Control: one trigger of the action; not
+                                              ; SetParam (code 0), as a press has no data,
+                                              ; nor ClearSolo (code 6): use [1]
+                / [1]                         ; ClearSolo
+                / [2, layer-item]             ; Mix: mix mode on the strip or group (surface)
+                / [3, dca-id]                 ; Spill: the DCA's members on the surface
+                / [4, source-side]            ; AllSources: every channel to source A or B
+
 template = {
   0 => template-id,
   1 => tstr,                                  ; name
   2 => [* template-fx / null],                ; at most 8 positions
 }
 
+; ---------------------------------------------------------------- presets
+
+; A preset is the settings of one FX or of a strip's processing, kept by
+; the engine outside every show. It holds values, not show references: a
+; recall copies them into the show. Validation refuses a value out of its
+; catalogue range, as for a template. The whole encoded preset is at most
+; MAX_PRESET_BYTES = 983040, so it fits one 1 MiB message.
+preset = {
+  0 => preset-id,
+  1 => tstr .size (1..64),                    ; name, not blank
+  ? 2 => bool,                                ; factory: read-only; absent: false (user)
+  3 => preset-body,
+}
+
+preset-body = [0, preset-fx]                  ; Fx: one FX, for any insert position
+            / [1, strip-preset]               ; Strip: a strip's processing
+
+preset-kind = [0, fx-kind]                    ; Fx
+            / [1]                             ; Strip
+
+; Keys 0 to 2 and 4 are those of template-fx. No ID and no width: a recall
+; makes a new FX at the width of the strip.
+preset-fx = {
+  0 => fx-kind,
+  1 => param-values,                          ; empty for a plug-in
+  ? 2 => bool,                                ; bypass; absent: false
+  ? 3 => plugin-fx,                           ; present exactly when fx-kind is 12
+  ? 4 => bool,                                ; disabled; absent: false
+}
+
+; No sends: they name the buses of one show.
+strip-preset = {
+  0 => [* preset-fx / null],                  ; inserts; at most 8 positions
+  ? 1 => preset-input,                        ; a channel's input values; absent: none
+  ? 2 => preset-label,                        ; name and colour; absent: none
+}
+
+preset-input = {
+  0 => f32,                                   ; trim, dB, -24..24
+  1 => [bool, bool],                          ; polarity invert: left, right
+  2 => f32,                                   ; alignment delay, ms, 0..10
+  3 => f32,                                   ; pan or balance, -100..100
+  ? 4 => stereo-mode,                         ; a stereo channel only takes it;
+                                              ; absent: left-right (encoders leave it out)
+  ? 5 => f32,                                 ; stereo width, %, 0..100, a stereo channel only
+                                              ; takes it; absent: 100 (encoders leave out 100)
+}
+
+preset-label = {
+  0 => tstr,                                  ; strip name
+  1 => colour,
+}
+
 ; ---------------------------------------------------------------- parameters
 
 channel-param = &( source: 0, trim: 1, invert-left: 2, invert-right: 3,
-                   align: 4, mute: 5, fader: 6, pan: 7 )
-bus-param     = &( mute: 0, fader: 1, pan: 2 )
+                   align: 4, mute: 5, fader: 6, pan: 7,
+                   stereo-mode: 8,            ; a Number: the stereo-mode code
+                   stereo-width: 9 )          ; invert-right and both stereo-*: stereo only
+bus-param     = &( mute: 0, fader: 1, pan: 2, trim: 3, invert-left: 4,
+                   invert-right: 5, delay: 6,
+                   follow-pan: 7 )            ; invert-right, follow-pan: stereo bus only
 send-param    = &( level: 0, pan: 1, tap: 2, on: 3 )
+; Cue bus monitor values; scenes do not store them.
+cue-param     = &( dim: 0, dim-level: 1, mono: 2, pfl-trim: 3 )
+; Generator and talkback values; scenes do not store them.
+generator-param = &( on: 0, kind: 1,          ; kind: a Number, the generator-kind code
+                     frequency: 2, level: 3 )
+talkback-param  = &( on: 0, level: 1 )
 
 param-ref = [0, channel-id, channel-param]
           / [1, bus-id, bus-param]
@@ -680,6 +1162,12 @@ param-ref = [0, channel-id, channel-param]
           / [5, strip-ref]                       ; Solo
           / [6]                                  ; CueLevel
           / [7, fx-id, plugin-param-id]          ; Plugin: normalized value, 0..1
+          / [8, dca-id]                          ; DcaFader: dB, -inf..10
+          / [9, dca-id]                          ; DcaMute
+          / [10, mute-group-id]                  ; MuteGroup: the on switch
+          / [11, cue-param]                      ; Cue: dim-level -40..0 dB, pfl-trim -24..0 dB
+          / [12, generator-param]                ; Generator
+          / [13, talkback-param]                 ; Talkback
 
 param-value = [0, f32]                        ; Number
             / [1, bool]                       ; Switch
@@ -695,12 +1183,20 @@ param-set = {
 
 ; ---------------------------------------------------------------- scenes
 
-param-group  = &( input: 0, inserts: 1, fader-mute: 2, sends: 3, pan: 4 )
-group-set    = 0..31                          ; bit n is the group with code n
+; groups: the DCA faders and mutes and the mute group switches. They belong
+; to no strip: only a scope rule with strip-set All holds them.
+param-group  = &( input: 0, inserts: 1, fader-mute: 2, sends: 3, pan: 4, groups: 5 )
+group-set    = 0..63                          ; bit n is the group with code n
+; An FX rule ([2, fx-id]) decides for its instance before the strip rules:
+; groups 2 (inserts only) holds the instance's bypass, parameters and
+; plug-in values; groups 0 holds none of them. Other groups are invalid.
+; A scope names an instance in at most one rule; removing the instance
+; removes the rule.
 strip-set    = [0]                            ; All
              / [1, [* strip-ref]]             ; Only
+             / [2, fx-id]                     ; Fx: one FX instance
 scope-rule   = [strips: strip-set, groups: group-set]
-recall-scope = [* scope-rule]                 ; union of the rules
+recall-scope = [* scope-rule]                 ; union of the rules, after the FX rules
 setting      = [target: param-ref, value: param-value]
 
 scene = {
@@ -710,6 +1206,16 @@ scene = {
   3 => ramp,
   4 => recall-scope,
   5 => [* setting],                           ; each target occurs at most once
+  ? 6 => tstr,                                ; notes; absent: none
+  ? 7 => bool,                                ; locked; absent: false
+}
+
+; Scenes are in number order. Go recalls next, sets last to it and moves
+; next to the scene after it.
+scene-pointers = {
+  ? 0 => scene-id,                            ; last: the scene recalled last
+  ? 1 => scene-id,                            ; next: the scene that Go recalls
+  ? 2 => bool,                                ; undo: the engine can take back the last recall; absent: false
 }
 
 ; ---------------------------------------------------------------- control
@@ -720,9 +1226,16 @@ midi-message = [0, u7]                        ; ControlChange: controller
              / [1, u7]                        ; Note: note number
              / [2, u7]                        ; ProgramChange: program
 midi-pattern = [channel: midi-channel, message: midi-message]
-midi-action  = [0, param-ref, f32, f32]       ; SetParam: target, min, max
-             / [1, strip-ref]                 ; ToggleMute
-             / [2, scene-id]                  ; RecallScene
+; Trigger: a note on, a control change at 64 or above, any program change.
+midi-action  = [0, param-ref, f32, f32]       ; SetParam: target, min, max; a whole-number
+                                              ; target gets the nearest whole number
+             / [1, strip-ref]                 ; ToggleMute: on each trigger
+             / [2, scene-id]                  ; RecallScene: on each trigger
+             / [3, param-ref]                 ; Toggle: a switch, on each trigger
+             / [4, param-ref, param-value]    ; SetTo: target, value, on each trigger
+             / [5, scene-step]                ; Scene: a scene step, on each trigger
+             / [6]                            ; ClearSolo: clears every solo, on each trigger
+scene-step   = &( go: 0, next: 1, previous: 2, undo: 3 )
 
 midi-binding = {
   0 => midi-pattern,
@@ -751,7 +1264,7 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [8, tstr]                              ; RenameShow
      / [9, fx, insert-slot]                   ; CreateFx
      / [10, fx-id]                            ; RemoveFx
-     / [11, fx-id, insert-slot]               ; MoveFx
+     / [11, fx-id, insert-slot]               ; MoveFx: onto an FX, the two swap
      / [12, strip-ref, send]                  ; AddSend
      / [13, strip-ref, bus-id]                ; RemoveSend
      / [14, bus-id, bus-profile]              ; SetBusProfile
@@ -775,6 +1288,37 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [32, receive-delay]                    ; SetReceiveDelay
      / [33, fx-id, bstr .size (0..262144)]    ; SetPluginState
      / [34, fx-id, u32]                       ; SetLatencyReserve: frames, 0..65536
+     / [35, layer]                            ; PutLayer: add at the end, or replace by ID
+     / [36, layer-id]                         ; RemoveLayer
+     / [37, layer-id, u32]                    ; MoveLayer: layer, to
+     / [38, layer-size]                       ; SetLayerSize
+     / [39, strip-ref, width]                 ; SetWidth: the strip keeps its ID
+     / [40, bus-id, pre-fader-point]          ; SetPreFaderPoint
+     / [45, scene-pointers]                   ; SetScenePointers
+     / [48, dca, u32]                         ; AddDca: group, at
+     / [49, mute-group, u32]                  ; AddMuteGroup: group, at
+     / [50, group-ref]                        ; RemoveGroup: also its scene values, MIDI
+                                              ; bindings and layer columns
+     / [51, group-ref, u32]                   ; MoveGroup: group, to (in the order of its kind)
+     / [52, group-ref, strip-ref, bool]       ; SetMember: true adds, false removes; no plan
+     / [53, group-ref, tstr]                  ; RenameGroup
+     / [54, dca-id, colour]                   ; SetDcaColour
+     / [55, solo-mode]                        ; SetSoloMode
+     / [56, fx-id, ? key-source]              ; SetKey: sets the key; without it, clears it;
+                                              ; new plan
+     / [58, soft-key, u32]                    ; PutSoftKey: key, at; a key with the same
+                                              ; ID leaves its old place; no plan
+     / [59, soft-key-id]                      ; RemoveSoftKey; no plan
+     / [60, soft-key-id, u32]                 ; MoveSoftKey: key, to; no plan
+     / [61, signal, bus-id, bool]             ; SetSignalBus: true adds, false removes;
+                                              ; new plan
+     / [62, ? io-channel]                     ; SetTalkbackInput: without it, none; new plan
+     / [63, bool]                             ; SetTalkbackDim; no plan
+     / [68, fx-id, bool]                      ; SetFxDisabled: true disables; new plan
+     / [69, fx-id, [* scene-id]]              ; UpdateFxInScenes: copies the FX's current
+                                              ; values into the scenes; [] is every scene
+                                              ; that is not locked; a named locked scene
+                                              ; refuses the edit; no plan
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -785,7 +1329,7 @@ change = [0, [* edit]]                        ; Edits
 model-error = [0, object-ref]                         ; DuplicateId
             / [1, object-ref]                         ; NotFound
             / [2, object-ref, object-ref]             ; Dangling: from, to
-            / [3, strip-ref, u32]                     ; InsertCount
+            / [3, strip-ref, u32]                     ; InsertCount: not 8 positions
             / [4, insert-slot]                        ; NoSuchSlot
             / [5, insert-slot]                        ; SlotOccupied
             / [6, fx-id]                              ; FxPlacedTwice
@@ -819,3 +1363,17 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [34, fx-id, u32]                        ; PluginStateSize: bytes
             / [35, fx-id, u32]                        ; LatencyReserve: frames
             / [36, template-id, u8]                   ; TemplatePlugin: position
+            / [37, layer-id, u32]                     ; LayerColumns: columns
+            / [38, u32]                               ; TooManyLayers: count
+            / [45, scene-id]                          ; SceneLocked
+            / [46, u32]                               ; TooManyDcas: count
+            / [47, u32]                               ; TooManyMuteGroups: count
+            / [48, group-ref, strip-ref]              ; DuplicateMember
+            / [49, fx-id]                             ; KeyKind: the kind takes no key
+            / [50, fx-id]                             ; KeyCycle: the key makes a cycle
+            / [51, u32]                               ; TooManySoftKeys: count
+            / [52, soft-key-id]                       ; SoftKeyAction: does not fit its target
+            / [53, signal, bus-id]                    ; SignalBus: the destination does not exist
+            / [54, signal, bus-id]                    ; DuplicateSignalBus
+            / [58, fx-id]                             ; FxRule: an FX twice in a scope, or a group
+                                                      ; other than inserts

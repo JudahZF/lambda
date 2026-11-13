@@ -12,19 +12,29 @@
 //!
 //! The plan implements [`Program`](crate::exec::Program):
 //!
-//! - Layer 0: channel batches of [`BATCH_CHANNELS`] channels per task. A
+//! - Layer 0: channel batches of [`BATCH_CHANNELS`] channels per task, and
+//!   the signals task while a bus reads the generator or talkback: it
+//!   renders the generator and takes the talkback input through its level
+//!   and on stages, once per block, into buffers that it owns. A
 //!   channel task runs: patch input (source A or B), trim, polarity,
 //!   alignment delay, inserts in order (bypass selects the delayed dry path), the
 //!   pre-fader tap, mute, fader, post-fader tap, pan or balance, meters.
 //! - Layers 1 to D: one layer per bus depth. Depth 1 holds the buses fed
 //!   only by channels (and buses with no source), depth 2 the buses fed by
-//!   depth-1 buses, and so on. A bus task gathers its own sources in a fixed
+//!   depth-1 buses, and so on. A strip with a side-chain key runs at least
+//!   one layer after its key strip: each strip has a level (a channel 0, a
+//!   bus 1 or more, one more than each strip that sends to it and each key
+//!   strip), and layer L holds the channels and buses of level L. A keyed
+//!   instance reads its key tap with a compensation delay of its own (see
+//!   Latency). A bus task gathers its own sources in a fixed
 //!   order: each channel or bus send at its tap, with its level and pan,
-//!   through a compensation delay so that all sources arrive aligned. Then
-//!   inserts, mute, fader, pan, taps and meters.
+//!   through a compensation delay so that all sources arrive aligned; then
+//!   the generator and talkback where it is their destination, at unity
+//!   with no delay. Then inserts, mute, fader, pan, taps and meters.
 //! - The last layer: parallel tasks. The cue task sums the cue bus (PFL or
-//!   AFL of the soloed strips, or its idle source); it exists only if an
-//!   output plays the cue bus. Each output task takes up to
+//!   AFL of the soloed strips, or its idle source; a PFL source after the
+//!   PFL trim), then runs mono, the cue level and dim; it exists only if
+//!   an output plays the cue bus. Each output task takes up to
 //!   [`OUTPUT_BATCH`] bus or direct entries of the output patch and delays
 //!   each signal by its output compensation.
 //! - After the pool, the lead assembles the output block
@@ -42,6 +52,9 @@
 //! - Use the `lambda_dsp::base` primitives (`GainStage`, `Polarity`,
 //!   `AlignmentDelay`, `Mute`, `Pan`, `Send`, `PeakMeter`, `sum_into`); do
 //!   not reimplement them.
+//! - A plan has no DCA or mute group: every fader and mute target is the
+//!   strip's acting value, with its groups folded in (the control thread
+//!   does it for parameter records).
 //! - Parameters that may change without a compile (source side, send tap,
 //!   send on, bypass, solo) select paths at run time. So a bus gathers every
 //!   strip that has a send to it, and the cue task can read the PFL and AFL
@@ -80,23 +93,39 @@
 //!   be soloed. The runtime adds one block.
 //! - A pre-insert direct tap has zero compensated latency. Other direct
 //!   taps have the channel insert latency. Placeholder inserts have no
-//!   kernel, latency or cost and leave samples unchanged.
+//!   kernel, latency or cost and leave samples unchanged. A disabled insert
+//!   is not in the plan at all: its position is empty.
 //! - Compensation does not cover the alignment delay: that is the
 //!   operator's deliberate offset. It is not part of the plan latency, and a
 //!   change to it does not compile.
 //! - A cue solo delay runs only while its strip is soloed; a new solo starts
 //!   with a clear delay, so it plays silence for its delay length first.
+//! - A side-chain key is delayed by the latency of the audio at its
+//!   instance less the latency of its tap. A tap with more latency than
+//!   the audio is used late; the plan reports it ([`Plan::key_lags`]). The
+//!   audio is never delayed for a key.
+//! - Key listen: the cue task plays the filtered key of one instance in
+//!   place of the solos ([`Plan::request_listen`]).
+//!
+//! Meters (architecture section 5.2): each plan has its meter cells
+//! ([`Meters`]) and its analyser slots. FX detail meters, output meters and
+//! analyser slots run only while a client asks for them; the control
+//! thread sets them in every plan that the lead may run.
 //!
 //! Carry-over: [`Plan::build`] pairs the state of surviving objects with
 //! the previous plan; `Plan::install` swaps it in, so effects, delay
 //! lines (also output and cue compensation) and ramps continue. A new strip
-//! or send fades in.
+//! or send fades in. A strip whose width changed is new in this sense: its
+//! strip state, sends, FX kernels and rack start again at the new width,
+//! and it fades in.
 
+mod analyser;
 mod buffer;
 mod build;
 mod layout;
 mod meters;
 mod rack;
+mod signals;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -106,11 +135,12 @@ use std::time::Duration;
 use lambda_dsp::{MAX_BLOCK_FRAMES, SampleRate};
 use lambda_model::ParamValue;
 
+pub use analyser::{SPECTRUM_TAPS, TapSource};
 pub use buffer::Planar;
 pub use build::Plan;
 pub use layout::Layout;
 pub(crate) use layout::RackPlan;
-pub use meters::{MeterTap, Meters};
+pub use meters::{FxCells, MeteredFx, Meters};
 
 /// The number of channels in one layer-0 task.
 pub const BATCH_CHANNELS: usize = 8;

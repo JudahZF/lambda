@@ -13,7 +13,7 @@ use lambda_engine::control::{ClientId, Origin, Outgoing};
 use lambda_engine::cost::{BudgetPercent, CostModel, Policy, WorkerChoice};
 use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
 use lambda_engine::{DEFAULT_HISTORY, EngineConfig, EngineControl};
-use lambda_model::{ClockSource, Edit, SampleRate, Show, ShowId};
+use lambda_model::{ClockSource, Edit, SampleRate, Show, ShowId, Starter};
 use lambda_protocol::{
     ClientMessage, ClockReport, EngineId, EngineMessage, Failure, HostReport, InputReport,
     NotReady, RedundancyState, Request, Response, ShowRequest, StateMode, Subscribe, Transaction,
@@ -127,6 +127,7 @@ impl Node {
             aes67: None,
             racks: Vec::new(),
             redundancy: self.role.report(),
+            devices: None,
             vm: None,
         }
     }
@@ -584,6 +585,40 @@ fn a_follower_without_a_link_ignores_the_stale_latency() {
     assert!(!pair.backup().sends());
 }
 
+/// Preset requests do not change the running show, so the engine that
+/// follows answers them: it is not refused, and a list gets its page.
+#[test]
+fn a_follower_answers_preset_requests() {
+    use lambda_model::{PresetId, factory_presets};
+    use lambda_protocol::{PresetFilter, PresetRequest};
+
+    let pair = Pair::new(12, 12);
+    pair.settle();
+    let mut backup = pair.backup();
+    assert_eq!(backup.state(), Following);
+    let mut mine = factory_presets().next().unwrap();
+    mine.id = PresetId::generate();
+    mine.factory = false;
+    let list = PresetRequest::List {
+        filter: PresetFilter::All,
+        offset: 0,
+    };
+    for request in [
+        list.clone(),
+        PresetRequest::Get(mine.id),
+        PresetRequest::Save(Box::new(mine.clone())),
+        PresetRequest::Rename {
+            preset: mine.id,
+            name: "Mine".into(),
+        },
+        PresetRequest::Delete(mine.id),
+    ] {
+        assert!(!backup.role.refuses(&Request::Preset(request)));
+    }
+    let answer = backup.handle(OPERATOR, Request::Preset(list), &mut Vec::new());
+    assert!(matches!(answer, Response::PresetList(page) if page.total > 0));
+}
+
 /// Plan section 08, "Edits": the backup accepts edits only after the
 /// master switches the group to it. Loss of the link alone is not a
 /// takeover, and a switch of another group does nothing. With no link,
@@ -597,17 +632,35 @@ fn edits_wait_for_the_switch_and_link_loss_is_not_one() {
         meters: Vec::new(),
         telemetry: false,
         midi: false,
+        ..Subscribe::default()
     });
     {
         let backup = pair.backup();
         assert!(backup.role.refuses(&edit()));
-        assert!(
-            backup
-                .role
-                .refuses(&Request::Show(ShowRequest::Load(ShowId::generate())))
-        );
+        assert!(backup.role.refuses(&Request::ClearSolo), "it changes solos");
+        let id = ShowId::generate();
+        for changes in [
+            ShowRequest::Load(id),
+            ShowRequest::New {
+                name: "New".into(),
+                starter: Starter::Empty,
+            },
+            ShowRequest::SaveAs { name: "As".into() },
+            ShowRequest::Rename {
+                show: id,
+                name: "Renamed".into(),
+            },
+        ] {
+            assert!(backup.role.refuses(&Request::Show(changes)));
+        }
         assert!(!backup.role.refuses(&subscribe), "clients can still watch");
-        assert!(!backup.role.refuses(&Request::Show(ShowRequest::List)));
+        for library in [
+            ShowRequest::List,
+            ShowRequest::Save,
+            ShowRequest::Delete(id),
+        ] {
+            assert!(!backup.role.refuses(&Request::Show(library)));
+        }
     }
 
     // The main dies: the link goes down, and nothing else happens.

@@ -2,31 +2,43 @@
 //! running show and the show library, the clock source, the MIDI map and
 //! the OSC settings.
 //!
-//! The show name, the clock source, the MIDI map and OSC are part of the
-//! show, so each change is a transaction. A new clock source, or a new PTP
-//! domain of the AES67 clock, restarts the engine, so it needs a
-//! confirmation. With the AES67 clock, the clock source shows the PTP
-//! state, the grandmaster and the offset from it. The show library uses show
-//! requests: list, save and load. MIDI learn binds the next MIDI message
-//! that the engine's inputs receive; the host report says if they run. The
-//! VM shows on a host that has one: its state, its live ports, a needed
+//! The show name, the clock source, the rate, the MIDI map and OSC are part
+//! of the show, so each change is a transaction. A new clock source, a new
+//! rate, or a new PTP domain of the AES67 clock, restarts the engine, so it
+//! needs a confirmation. "Audio and I/O" lists the devices as clock
+//! sources, with the rate, the block size and the channels; with the AES67
+//! clock it shows the PTP state, the grandmaster and the offset from it.
+//! The host settings ([`host`]) are host requests: the engine name,
+//! workers and budget, the block size, the MIDI inputs and outputs, the network audio
+//! interfaces, a new plug-in scan and a new session. The show library uses show
+//! requests: list, save, save as, load, rename and delete. New show makes a
+//! show from a starter in place of the running show; like Load and Delete,
+//! it needs a confirmation. MIDI learn binds the next MIDI message that the
+//! engine's inputs receive; the host report says if they run.
+//! The VM shows on a host that has one: its state, its live ports, a needed
 //! update and a running installer, with Restart and Reset. Reset deletes
 //! the plug-ins and licences on C:, so it needs a second click.
+
+mod host;
 
 use std::num::NonZeroU16;
 
 use egui::{Rect, Sense, Ui, Vec2};
+use lambda_dsp::{ParamDesc, ParamId, ParamKind};
 use lambda_model::{
-    BusParam, ChannelParam, ClockSource, Edit, MidiAction, MidiMessage, MidiPattern, OscSettings,
-    ParamRef, PtpDomain, Show, ShowId, Strip, StripRef,
+    BusParam, ChannelParam, ClockSource, CueParam, Edit, FxId, GeneratorParam, MidiAction,
+    MidiMessage, MidiPattern, ObjectRef, OscSettings, ParamRef, ParamValue, PtpDomain, SceneStep,
+    SendParam, Show, ShowId, Solo, SourceSide, Starter, StereoMode, Strip, StripRef, TalkbackParam,
+    Tap, ValueSpec,
 };
 use lambda_protocol::{
-    BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, InputReport, Request, RequestId,
-    Response, ShowEntry, ShowRequest, VmRequest, VmState,
+    BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, HostRequest, InputReport, Request,
+    RequestId, Response, ShowEntry, ShowRequest, VmRequest, VmState,
 };
 
 use crate::app::{Armed, Command, Cx};
-use crate::edits::{MessageKind, MidiControl, NewBinding, bind};
+use crate::edits::{MessageKind, MidiControl, NewBinding, ParamUse, bind, uses};
+use crate::screens::editor::mode_name;
 use crate::screens::notice::object_name;
 use crate::screens::patch::{backend_kind, clock_identity, ptp_state};
 use crate::theme::widgets::{
@@ -36,6 +48,8 @@ use crate::theme::{LINE, Role, Token, space};
 
 /// The width of the engine and clock columns.
 const COLUMN: f32 = 320.0;
+/// The width of the MIDI column: a binding row is wider.
+const MIDI_COLUMN: f32 = 440.0;
 /// The width of a label in a status row.
 const LABEL: f32 = 128.0;
 /// The width of a load bar.
@@ -57,8 +71,48 @@ pub struct SetupView {
     pub clock: Option<ClockSource>,
     /// The name draft while the operator renames the show.
     pub show_name: Option<String>,
+    /// The name draft while the operator saves the show under a new name.
+    pub save_as: Option<String>,
+    /// The new-show form while it is open.
+    pub new_show: Option<NewShow>,
     /// The engine's show library.
     pub library: ShowLibrary,
+    /// The host settings drafts.
+    pub host: host::HostView,
+}
+
+/// What the new-show form asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewShow {
+    /// The name.
+    pub name: String,
+    /// The content.
+    pub starter: Starter,
+}
+
+impl Default for NewShow {
+    fn default() -> Self {
+        Self {
+            name: "New show".to_owned(),
+            starter: Starter::FrontOfHouse,
+        }
+    }
+}
+
+/// The name of a starter, and one line of what it holds.
+pub const fn starter_text(starter: Starter) -> (&'static str, &'static str) {
+    match starter {
+        Starter::Empty => ("Empty", "No strips. The Standard channel template only."),
+        Starter::MainOnly => ("Main only", "A stereo main bus on outputs 1–2."),
+        Starter::FrontOfHouse => (
+            "Front of house",
+            "Main, a channel per input (up to 16), 4 monitor mixes, reverb and delay.",
+        ),
+        Starter::Monitors => (
+            "Monitors",
+            "A channel per input (up to 16), a monitor mix per output (up to 8).",
+        ),
+    }
 }
 
 impl SetupView {
@@ -69,16 +123,19 @@ impl SetupView {
         self.learning = false;
         self.clock = None;
         self.show_name = None;
+        self.save_as = None;
+        self.new_show = None;
         self.library = ShowLibrary::default();
+        self.host = host::HostView::default();
     }
 }
 
-/// What a show request of the library asked.
+/// What a show request of the library asked: the list, or a change after
+/// which the screen asks for the list again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asked {
     List,
-    Save,
-    Load,
+    Change,
 }
 
 /// The engine's stored shows, as the last list gave them.
@@ -91,6 +148,8 @@ pub struct ShowLibrary {
     waiting: Option<(RequestId, Asked)>,
     /// The selected stored show.
     selected: Option<ShowId>,
+    /// The name draft while the operator renames the selected stored show.
+    name: Option<String>,
 }
 
 impl ShowLibrary {
@@ -103,8 +162,12 @@ impl ShowLibrary {
     pub fn sent(&mut self, id: RequestId, request: &ShowRequest) {
         let asked = match request {
             ShowRequest::List => Asked::List,
-            ShowRequest::Save => Asked::Save,
-            ShowRequest::Load(_) => Asked::Load,
+            ShowRequest::Save
+            | ShowRequest::Load(_)
+            | ShowRequest::New { .. }
+            | ShowRequest::SaveAs { .. }
+            | ShowRequest::Delete(_)
+            | ShowRequest::Rename { .. } => Asked::Change,
             ShowRequest::Upload(_) | ShowRequest::Download { .. } => return,
         };
         self.waiting = Some((id, asked));
@@ -133,6 +196,8 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         return;
     };
     learn(cx, show);
+    host::ask(cx);
+    host::escape(ui, cx);
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
@@ -148,13 +213,21 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                     ui.set_width(COLUMN);
                     running_show(ui, cx, show);
                     library(ui, cx, show);
-                    clock(ui, cx, show);
+                    audio_io(ui, cx, show);
                     osc(ui, cx, show);
                 });
                 ui.vertical(|ui| {
-                    ui.set_width((ui.available_width() - space::S16).max(COLUMN));
+                    ui.set_width(MIDI_COLUMN);
                     midi_map(ui, cx, show);
                     new_binding(ui, cx, show);
+                    host::midi_ports(ui, cx, host::Direction::Inputs);
+                    host::midi_ports(ui, cx, host::Direction::Outputs);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(COLUMN);
+                    host::network(ui, cx, show);
+                    host::plugins(ui, cx, show);
+                    host::restart(ui, cx);
                 });
             });
             ui.add_space(space::S24);
@@ -169,8 +242,12 @@ fn learn(cx: &mut Cx<'_>, show: &Show) {
     };
     setup.binding.learn(pattern);
     setup.learning = false;
-    if let Some(control) = setup.binding.control {
-        cx.transact(vec![bind(show, pattern, control)]);
+    if let Some(edit) = setup
+        .binding
+        .control
+        .and_then(|control| bind(show, pattern, control))
+    {
+        cx.transact(vec![edit]);
     }
 }
 
@@ -216,10 +293,12 @@ fn micros(ns: u32) -> String {
     format!("{:.0} µs", f64::from(ns) / 1_000.0)
 }
 
-/// The engine status: capabilities, admitted load, telemetry, backends.
-fn engine(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
+/// The engine status: capabilities, the engine settings, admitted load,
+/// telemetry, backends.
+fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Engine");
-    let Some(caps) = cx.mirror.capabilities() else {
+    let mirror = cx.mirror;
+    let Some(caps) = mirror.capabilities() else {
         text(ui, "No capabilities yet.", Role::Body, Token::Dim);
         return;
     };
@@ -254,13 +333,13 @@ fn engine(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
         &format!("{} samples, {:.2} ms", caps.latency, ms(caps.latency)),
         Token::Text,
     );
-    status(ui, "Workers", &caps.workers.to_string(), Token::Text);
     let basis = match caps.budget.basis {
         BudgetBasis::Estimate => ("Estimated costs", Token::Warn),
         BudgetBasis::Measured => ("Measured on this machine", Token::Text),
     };
     status(ui, "Costs", basis.0, basis.1);
-    if let Some(admitted) = cx.mirror.load().filter(|load| load.budget_ns > 0) {
+    host::engine(ui, cx, show, caps);
+    if let Some(admitted) = mirror.load().filter(|load| load.budget_ns > 0) {
         let share = f64::from(admitted.used_ns) / f64::from(admitted.budget_ns);
         load(
             ui,
@@ -354,7 +433,8 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
         }
     });
     if let Some(request) = request {
-        cx.commands.push(Command::Request(Request::Vm(request)));
+        cx.commands
+            .push(Command::Request(Request::Host(HostRequest::Vm(request))));
     }
     note(
         ui,
@@ -410,28 +490,39 @@ fn telemetry(ui: &mut Ui, cx: &Cx<'_>, caps: &Capabilities, block_ms: f64) {
     }
 }
 
-/// The running show: its name, Rename and Save to the library.
+/// The running show: its name, Rename, Save and Save as to the library,
+/// and New show.
 fn running_show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Show");
     let online = cx.online;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S8;
-        if let Some(draft) = &mut cx.view.setup.show_name {
-            let field = text_field(ui, draft, "Show name", COLUMN - 120.0);
-            let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            if action(ui, "Done", online, false).clicked() || enter {
-                let name = draft.trim().to_owned();
-                cx.view.setup.show_name = None;
-                if !name.is_empty() && name != show.name {
+    let setup = &mut cx.view.setup;
+    if let Some(draft) = &mut setup.show_name {
+        match name_draft(ui, draft, "Show name", "Done", online) {
+            Draft::Typing => {}
+            Draft::Cancel => setup.show_name = None,
+            Draft::Done(name) => {
+                setup.show_name = None;
+                if name != show.name {
                     cx.transact(vec![Edit::RenameShow(name)]);
                 }
-            } else if action(ui, "Cancel", true, false).clicked() {
-                cx.view.setup.show_name = None;
             }
-        } else {
-            cell(ui, &show.name, COLUMN - 136.0, Role::Title, Token::Text);
+        }
+    } else if let Some(draft) = &mut setup.save_as {
+        match name_draft(ui, draft, "New name", "Save", online) {
+            Draft::Typing => {}
+            Draft::Cancel => setup.save_as = None,
+            Draft::Done(name) => {
+                setup.save_as = None;
+                cx.commands
+                    .push(Command::Show(ShowRequest::SaveAs { name }));
+            }
+        }
+    } else {
+        cell(ui, &show.name, COLUMN, Role::Title, Token::Text);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
             if action(ui, "Rename", online, false).clicked() {
-                cx.view.setup.show_name = Some(show.name.clone());
+                setup.show_name = Some(show.name.clone());
             }
             if action(ui, "Save", online, false)
                 .on_hover_text("Store the running show in the engine's show library")
@@ -439,18 +530,121 @@ fn running_show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             {
                 cx.commands.push(Command::Show(ShowRequest::Save));
             }
-        }
-    });
+            if action(ui, "Save as…", online, false)
+                .on_hover_text("Store the running show as a new show, under a new name")
+                .clicked()
+            {
+                setup.save_as = Some(format!("{} copy", show.name));
+            }
+            if action(ui, "New show…", online, setup.new_show.is_some()).clicked() {
+                setup.new_show = match setup.new_show {
+                    Some(_) => None,
+                    None => Some(NewShow::default()),
+                };
+            }
+        });
+    }
     ui.add_space(space::S4);
     note(
         ui,
         "The engine keeps the running show on its own. Save stores a copy in the library.",
         Token::Dim,
     );
+    new_show(ui, cx);
 }
 
-/// The show library: the stored shows, Load with a confirmation, and
-/// Refresh. Asks for the list when it has none.
+/// What the operator did with a name draft this frame.
+enum Draft {
+    /// Still typing.
+    Typing,
+    /// Cancel, or confirm with no name.
+    Cancel,
+    /// Confirm, or Enter, with this name.
+    Done(String),
+}
+
+/// A name field with `confirm` and Cancel.
+fn name_draft(ui: &mut Ui, draft: &mut String, hint: &str, confirm: &str, online: bool) -> Draft {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        let field = text_field(ui, draft, hint, COLUMN - 120.0);
+        let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if action(ui, confirm, online, false).clicked() || (enter && online) {
+            let name = draft.trim().to_owned();
+            if name.is_empty() {
+                Draft::Cancel
+            } else {
+                Draft::Done(name)
+            }
+        } else if action(ui, "Cancel", true, false).clicked() {
+            Draft::Cancel
+        } else {
+            Draft::Typing
+        }
+    })
+    .inner
+}
+
+/// The new-show form: the name, the starters, and Create, which replaces
+/// the running show after a confirmation.
+fn new_show(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let online = cx.online;
+    let Some(form) = &mut cx.view.setup.new_show else {
+        return;
+    };
+    ui.add_space(space::S8);
+    text(ui, "New show", Role::Label, Token::Dim);
+    text_field(ui, &mut form.name, "Show name", COLUMN);
+    ui.add_space(space::S4);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for starter in Starter::ALL {
+        let (name, line) = starter_text(starter);
+        if list_row(ui, name, "", form.starter == starter, true).clicked() {
+            form.starter = starter;
+        }
+        text(ui, line, Role::Label, Token::Dim);
+    }
+    ui.spacing_mut().item_spacing.y = space::S4;
+    ui.add_space(space::S8);
+    let name = form.name.trim().to_owned();
+    let starter = form.starter;
+    let armed = &mut cx.view.armed;
+    let mut close = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        let enabled = online && !name.is_empty();
+        if two_step(
+            ui,
+            armed,
+            Armed::NewShow,
+            "Create",
+            "Confirm new show",
+            enabled,
+        ) {
+            cx.commands
+                .push(Command::Show(ShowRequest::New { name, starter }));
+            close = true;
+        }
+        if action(ui, "Cancel", true, false).clicked() {
+            close = true;
+        }
+    });
+    if close {
+        cx.view.setup.new_show = None;
+        cx.view.armed = None;
+    } else if cx.view.armed == Some(Armed::NewShow) {
+        note(
+            ui,
+            "A new show replaces the running show, with its scenes and patch. \
+             Save first to keep it. Esc cancels.",
+            Token::Warn,
+        );
+    }
+}
+
+/// The show library: the stored shows; Load and Delete with a
+/// confirmation, Rename and Refresh for the selected show. Asks for the
+/// list when it has none.
 fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Show library");
     let online = cx.online;
@@ -484,6 +678,21 @@ fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         .filter(|id| entries.iter().any(|entry| entry.id == *id));
     ui.add_space(space::S8);
     ui.spacing_mut().item_spacing.y = space::S4;
+    if let (Some(id), Some(draft)) = (selected, &mut library.name) {
+        match name_draft(ui, draft, "Show name", "Done", online) {
+            Draft::Typing => {}
+            Draft::Cancel => library.name = None,
+            Draft::Done(name) => {
+                library.name = None;
+                cx.commands
+                    .push(Command::Show(ShowRequest::Rename { show: id, name }));
+            }
+        }
+        return;
+    }
+    let selected_name = selected
+        .and_then(|id| entries.iter().find(|entry| entry.id == id))
+        .map(|entry| entry.name.clone());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         if let Some(id) = selected {
@@ -491,28 +700,53 @@ fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             if two_step(ui, &mut cx.view.armed, load, "Load", "Confirm load", online) {
                 cx.commands.push(Command::Show(ShowRequest::Load(id)));
             }
+            if action(ui, "Rename", online, false).clicked() {
+                cx.view.setup.library.name = selected_name;
+            }
+            let delete = Armed::DeleteShow(id);
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                delete,
+                "Delete",
+                "Confirm delete",
+                online,
+            ) {
+                cx.commands.push(Command::Show(ShowRequest::Delete(id)));
+            }
         } else {
             action(ui, "Load", false, false);
+            action(ui, "Rename", false, false);
+            action(ui, "Delete", false, false);
         }
         if action(ui, "Refresh", online, false).clicked() {
             cx.view.setup.library.entries = None;
         }
     });
-    if selected.is_some_and(|id| cx.view.armed == Some(Armed::LoadShow(id))) {
+    let armed =
+        |this: fn(ShowId) -> Armed| selected.is_some_and(|id| cx.view.armed == Some(this(id)));
+    if armed(Armed::LoadShow) {
         note(
             ui,
             "Load replaces the running show, with its scenes and patch. \
              Save first to keep it. Esc cancels.",
             Token::Warn,
         );
+    } else if armed(Armed::DeleteShow) {
+        note(
+            ui,
+            "Delete removes the stored show. The running show stays. Esc cancels.",
+            Token::Warn,
+        );
     }
 }
 
-/// The clock source: a local device by name, Tunnel, or AES67 with its
-/// PTP domain. AES67 is a choice only when the engine runs it. With the
-/// AES67 clock, the PTP state follows.
-fn clock(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "Clock source");
+/// Audio and I/O: the clock source (a local device by name, Tunnel, or
+/// AES67 with its PTP domain), the extra Core Audio devices, Refresh, the
+/// show rate, the block size and the channels. AES67 is a choice only when the engine runs it. With the
+/// AES67 clock, the PTP state follows the devices.
+fn audio_io(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "Audio and I/O");
     ui.spacing_mut().item_spacing.y = 0.0;
     let caps = cx.mirror.capabilities();
     let mut choices: Vec<(ClockSource, String, String)> = caps
@@ -588,9 +822,11 @@ fn clock(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         ui.add_space(space::S4);
     }
     confirm_clock(ui, cx);
+    host::devices(ui, cx, show);
     if aes67_clock {
         ptp(ui, cx);
     }
+    host::audio(ui, cx, show);
     note(
         ui,
         "One clock domain per show: the other backend is not available in this show.",
@@ -700,29 +936,183 @@ pub fn pattern_text(pattern: MidiPattern) -> String {
     format!("Ch {}  {kind} {}", pattern.channel.get() + 1, number.get())
 }
 
-/// What a MIDI action does, in words: `Kick fader`, `Recall 3 Verse`.
+/// A parameter as the MIDI map names it: what it is, then whose it is:
+/// `bypass`, `Compressor on Vox insert 1`.
+fn param_text(show: &Show, target: ParamRef) -> (String, String) {
+    let name = |object: ObjectRef| object_name(Some(show), &[], object);
+    let what = match target {
+        ParamRef::Channel(_, param) => match param {
+            ChannelParam::Source => "source",
+            ChannelParam::Trim => "trim",
+            ChannelParam::InvertLeft => "polarity",
+            ChannelParam::InvertRight => "right polarity",
+            ChannelParam::Align => "alignment",
+            ChannelParam::Mute => "mute",
+            ChannelParam::Fader => "fader",
+            ChannelParam::Pan => "pan",
+            ChannelParam::StereoMode => "stereo mode",
+            ChannelParam::StereoWidth => "stereo width",
+        }
+        .to_owned(),
+        ParamRef::Bus(_, param) => match param {
+            BusParam::Mute => "mute",
+            BusParam::Fader => "fader",
+            BusParam::Pan => "pan",
+            BusParam::Trim => "trim",
+            BusParam::InvertLeft => "polarity",
+            BusParam::InvertRight => "right polarity",
+            BusParam::Delay => "delay",
+            BusParam::FollowPan => "follow pan",
+        }
+        .to_owned(),
+        ParamRef::Send { to, param, .. } => {
+            let what = match param {
+                SendParam::Level => "level",
+                SendParam::Pan => "pan",
+                SendParam::Tap => "tap",
+                SendParam::On => "on",
+            };
+            format!("send to {} {what}", name(ObjectRef::Bus(to)))
+        }
+        ParamRef::Fx(id, param) => fx_desc(show, id, param).map_or_else(
+            || format!("parameter {}", param.0),
+            |desc| desc.name.to_owned(),
+        ),
+        ParamRef::FxBypass(_) => "bypass".to_owned(),
+        ParamRef::Solo(_) => "solo".to_owned(),
+        ParamRef::CueLevel => "cue level".to_owned(),
+        ParamRef::Plugin(_, param) => format!("parameter {}", param.0),
+        ParamRef::DcaFader(_) => "fader".to_owned(),
+        ParamRef::DcaMute(_) => "mute".to_owned(),
+        ParamRef::MuteGroup(_) => "on".to_owned(),
+        ParamRef::Cue(param) => match param {
+            CueParam::Dim => "dim",
+            CueParam::DimLevel => "dim level",
+            CueParam::Mono => "mono",
+            CueParam::PflTrim => "PFL trim",
+        }
+        .to_owned(),
+        ParamRef::Generator(param) => match param {
+            GeneratorParam::On => "on",
+            GeneratorParam::Kind => "kind",
+            GeneratorParam::Frequency => "frequency",
+            GeneratorParam::Level => "level",
+        }
+        .to_owned(),
+        ParamRef::Talkback(param) => match param {
+            TalkbackParam::On => "on",
+            TalkbackParam::Level => "level",
+        }
+        .to_owned(),
+    };
+    let whose = match target {
+        ParamRef::Fx(id, _) | ParamRef::FxBypass(id) | ParamRef::Plugin(id, _) => {
+            name(ObjectRef::Fx(id))
+        }
+        ParamRef::CueLevel | ParamRef::Cue(_) => "cue".to_owned(),
+        ParamRef::Generator(_) => "generator".to_owned(),
+        ParamRef::Talkback(_) => "talkback".to_owned(),
+        ParamRef::DcaFader(id) | ParamRef::DcaMute(id) => name(ObjectRef::Dca(id)),
+        ParamRef::MuteGroup(id) => name(ObjectRef::MuteGroup(id)),
+        _ => show
+            .owner(&target)
+            .map_or_else(|| "a removed strip".to_owned(), |strip| name(strip.into())),
+    };
+    (what, whose)
+}
+
+/// The catalogue descriptor of an FX parameter.
+fn fx_desc(show: &Show, fx: FxId, param: ParamId) -> Option<&'static ParamDesc> {
+    show.fx(fx)
+        .ok()?
+        .kind
+        .params()
+        .iter()
+        .find(|desc| desc.id == param)
+}
+
+/// A fixed value in words: `on`, `B`, `PFL`, or the label of an FX choice.
+fn value_text(show: &Show, target: ParamRef, value: ParamValue) -> String {
+    match value {
+        ParamValue::Switch(on) => if on { "on" } else { "off" }.to_owned(),
+        ParamValue::Source(SourceSide::A) => "A".to_owned(),
+        ParamValue::Source(SourceSide::B) => "B".to_owned(),
+        ParamValue::Tap(Tap::PreFader) => "pre-fader".to_owned(),
+        ParamValue::Tap(Tap::PostFader) => "post-fader".to_owned(),
+        ParamValue::Solo(Solo::Off) => "off".to_owned(),
+        ParamValue::Solo(Solo::Pfl) => "PFL".to_owned(),
+        ParamValue::Solo(Solo::Afl) => "AFL".to_owned(),
+        ParamValue::Number(n)
+            if matches!(target, ParamRef::Channel(_, ChannelParam::StereoMode)) =>
+        {
+            StereoMode::from_number(n)
+                .map_or_else(|| n.to_string(), |mode| mode_name(mode).to_owned())
+        }
+        ParamValue::Number(n) => {
+            let desc = match target {
+                ParamRef::Fx(fx, param) => fx_desc(show, fx, param),
+                _ => None,
+            };
+            match desc.map(|desc| desc.kind) {
+                Some(ParamKind::Toggle) => if n > 0.0 { "on" } else { "off" }.to_owned(),
+                Some(ParamKind::Choice(labels)) => labels
+                    .iter()
+                    .zip(0_u16..)
+                    .find(|(_, index)| ParamValue::Number(f32::from(*index)) == value)
+                    .map_or_else(|| n.to_string(), |(label, _)| (*label).to_owned()),
+                _ => n.to_string(),
+            }
+        }
+    }
+}
+
+/// What a MIDI action does, in words: `Kick fader`, `Recall 3 Verse`,
+/// `toggle bypass, Compressor on Vox insert 1`, `set source to B, Vox`,
+/// `Scene: Go`, `Clear solo`.
 pub fn action_text(show: &Show, action: &MidiAction) -> String {
     let strip = |strip: StripRef| object_name(Some(show), &[], strip.into());
     match *action {
-        MidiAction::SetParam { target, .. } => {
-            let what = match target {
-                ParamRef::Channel(_, ChannelParam::Fader) | ParamRef::Bus(_, BusParam::Fader) => {
-                    "fader"
-                }
-                ParamRef::Channel(_, ChannelParam::Pan) | ParamRef::Bus(_, BusParam::Pan) => "pan",
-                _ => "parameter",
-            };
-            match (target, show.owner(&target)) {
-                (ParamRef::CueLevel, _) => "Cue level".to_owned(),
-                (_, Some(owner)) => format!("{} {what}", strip(owner)),
-                (_, None) => "A removed parameter".to_owned(),
+        MidiAction::SetParam {
+            target: ParamRef::CueLevel,
+            ..
+        } => "Cue level".to_owned(),
+        MidiAction::SetParam { target, .. } => match (target, show.owner(&target)) {
+            (
+                ParamRef::Channel(_, ChannelParam::Fader | ChannelParam::Pan)
+                | ParamRef::Bus(_, BusParam::Fader | BusParam::Pan),
+                Some(owner),
+            ) => format!("{} {}", strip(owner), param_text(show, target).0),
+            (_, None) => "A removed parameter".to_owned(),
+            _ => {
+                let (what, whose) = param_text(show, target);
+                format!("{what}, {whose}")
             }
-        }
+        },
         MidiAction::ToggleMute(target) => format!("{} mute", strip(target)),
         MidiAction::RecallScene(id) => show.scene(id).map_or_else(
             |_| "Recall a removed scene".to_owned(),
             |scene| format!("Recall {} {}", scene.number, scene.name),
         ),
+        MidiAction::Toggle(target) => {
+            let (what, whose) = param_text(show, target);
+            format!("toggle {what}, {whose}")
+        }
+        MidiAction::SetTo { target, value } => {
+            let (what, whose) = param_text(show, target);
+            format!("set {what} to {}, {whose}", value_text(show, target, value))
+        }
+        MidiAction::Scene(step) => format!("Scene: {}", step_text(step)),
+        MidiAction::ClearSolo => "Clear solo".to_owned(),
+    }
+}
+
+/// A scene step in words.
+const fn step_text(step: SceneStep) -> &'static str {
+    match step {
+        SceneStep::Go => "Go",
+        SceneStep::Next => "Next",
+        SceneStep::Previous => "Previous",
+        SceneStep::Undo => "Undo",
     }
 }
 
@@ -738,14 +1128,14 @@ fn midi_map(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             cell(
                 ui,
                 &pattern_text(binding.pattern),
-                120.0,
+                112.0,
                 Role::Body,
                 Token::Text,
             );
             cell(
                 ui,
-                &action_text(show, &binding.action),
-                240.0,
+                &format!("→ {}", action_text(show, &binding.action)),
+                248.0,
                 Role::Body,
                 Token::Text,
             );
@@ -766,16 +1156,22 @@ enum ControlKind {
     Pan,
     Mute,
     Scene,
+    Step,
     CueLevel,
+    ClearSolo,
+    Param,
 }
 
 impl ControlKind {
-    const ALL: [(Self, &'static str); 5] = [
+    const ALL: [(Self, &'static str); 8] = [
         (Self::Fader, "Fader"),
         (Self::Pan, "Pan"),
         (Self::Mute, "Mute"),
-        (Self::Scene, "Scene"),
+        (Self::Scene, "Recall scene"),
+        (Self::Step, "Scene step"),
         (Self::CueLevel, "Cue level"),
+        (Self::ClearSolo, "Clear solo"),
+        (Self::Param, "Parameter"),
     ];
 
     const fn of(control: MidiControl) -> Self {
@@ -784,11 +1180,15 @@ impl ControlKind {
             MidiControl::Pan(_) => Self::Pan,
             MidiControl::Mute(_) => Self::Mute,
             MidiControl::Scene(_) => Self::Scene,
+            MidiControl::Step(_) => Self::Step,
             MidiControl::CueLevel => Self::CueLevel,
+            MidiControl::ClearSolo => Self::ClearSolo,
+            MidiControl::Param(..) => Self::Param,
         }
     }
 
-    /// The control of this kind on `strip`, or on the first scene.
+    /// The control of this kind on `strip`, or on the first scene, or Go.
+    /// For `Param`, the first parameter of the strip with its default use.
     fn control(self, show: &Show, strip: Option<StripRef>) -> Option<MidiControl> {
         let strip = strip.or_else(|| show.strips().next().map(Strip::strip_ref));
         match self {
@@ -799,18 +1199,40 @@ impl ControlKind {
                 .scenes
                 .first()
                 .map(|scene| MidiControl::Scene(scene.id)),
+            Self::Step => Some(MidiControl::Step(SceneStep::Go)),
             Self::CueLevel => Some(MidiControl::CueLevel),
+            Self::ClearSolo => Some(MidiControl::ClearSolo),
+            Self::Param => param_control(show, *show.strip_params(strip?).first()?),
         }
     }
 }
 
+/// `target` with the first use that it offers.
+fn param_control(show: &Show, target: ParamRef) -> Option<MidiControl> {
+    let (_, spec) = show.param(&target).ok()?;
+    Some(MidiControl::Param(target, *uses(&spec).first()?))
+}
+
 /// The strip of a strip control.
-const fn control_strip(control: Option<MidiControl>) -> Option<StripRef> {
+fn control_strip(show: &Show, control: Option<MidiControl>) -> Option<StripRef> {
     match control {
         Some(MidiControl::Fader(strip) | MidiControl::Pan(strip) | MidiControl::Mute(strip)) => {
             Some(strip)
         }
+        Some(MidiControl::Param(target, _)) => show.owner(&target),
         _ => None,
+    }
+}
+
+/// A use in words, for its toggle: `Range`, `Toggle`, `Set to B`.
+fn use_text(show: &Show, target: ParamRef, how: ParamUse, spec: &ValueSpec) -> String {
+    match how {
+        ParamUse::Range if matches!(spec, ValueSpec::Number { whole: true, .. }) => {
+            "Step".to_owned()
+        }
+        ParamUse::Range => "Range".to_owned(),
+        ParamUse::Toggle => "Toggle".to_owned(),
+        ParamUse::SetTo(value) => format!("Set to {}", value_text(show, target, value.value())),
     }
 }
 
@@ -819,7 +1241,7 @@ const fn control_strip(control: Option<MidiControl>) -> Option<StripRef> {
 fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "New binding");
     let form = &mut cx.view.setup.binding;
-    let strip = control_strip(form.control);
+    let strip = control_strip(show, form.control);
     let kind = form.control.map(ControlKind::of);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
@@ -836,8 +1258,21 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match form.control {
-                Some(MidiControl::Fader(_) | MidiControl::Pan(_) | MidiControl::Mute(_)) => {
+                Some(
+                    MidiControl::Fader(_)
+                    | MidiControl::Pan(_)
+                    | MidiControl::Mute(_)
+                    | MidiControl::Param(..),
+                ) => {
                     let Some(kind) = kind else { return };
+                    // Parameters that no strip holds, first: the list of strips
+                    // can be longer than the box.
+                    if kind == ControlKind::Param
+                        && list_row(ui, GLOBAL_PARAMS, "", strip.is_none(), true).clicked()
+                        && strip.is_some()
+                    {
+                        form.control = global_params(show).into_iter().next();
+                    }
                     for target in show.strips() {
                         let target = target.strip_ref();
                         let name = object_name(Some(show), &[], target.into());
@@ -854,7 +1289,14 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                         }
                     }
                 }
-                Some(MidiControl::CueLevel) => {}
+                Some(MidiControl::Step(current)) => {
+                    for step in SceneStep::ALL {
+                        if list_row(ui, step_text(step), "", current == step, true).clicked() {
+                            form.control = Some(MidiControl::Step(step));
+                        }
+                    }
+                }
+                Some(MidiControl::CueLevel | MidiControl::ClearSolo) => {}
                 None => text(
                     ui,
                     "Pick what the binding controls.",
@@ -863,6 +1305,18 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                 ),
             }
         });
+    if let Some(MidiControl::Param(current, how)) = form.control {
+        let targets = strip.map_or_else(
+            || {
+                global_params(show)
+                    .into_iter()
+                    .filter_map(control_target)
+                    .collect()
+            },
+            |strip| show.strip_params(strip),
+        );
+        param_picker(ui, form, show, &targets, current, how);
+    }
     ui.add_space(space::S8);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S4;
@@ -885,6 +1339,91 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     let pattern = form.pattern();
     let control = form.control;
     learn_and_add(ui, cx, show, pattern, control);
+}
+
+/// The row of the target list for the parameters that no strip holds.
+const GLOBAL_PARAMS: &str = "Groups, monitor and signals";
+
+/// The bindings of the parameters that no strip holds, each with its first
+/// use: every DCA fader and mute, every mute group switch, the cue monitor
+/// values, the generator and talkback. A parameter that MIDI cannot bind is
+/// left out.
+fn global_params(show: &Show) -> Vec<MidiControl> {
+    let cue = [
+        CueParam::Dim,
+        CueParam::DimLevel,
+        CueParam::Mono,
+        CueParam::PflTrim,
+    ]
+    .map(ParamRef::Cue);
+    let generator = [
+        GeneratorParam::On,
+        GeneratorParam::Kind,
+        GeneratorParam::Frequency,
+        GeneratorParam::Level,
+    ]
+    .map(ParamRef::Generator);
+    let talkback = [TalkbackParam::On, TalkbackParam::Level].map(ParamRef::Talkback);
+    (show.group_params().into_iter())
+        .chain(cue)
+        .chain(generator)
+        .chain(talkback)
+        .filter_map(|target| param_control(show, target))
+        .collect()
+}
+
+/// The parameter of a parameter control.
+const fn control_target(control: MidiControl) -> Option<ParamRef> {
+    match control {
+        MidiControl::Param(target, _) => Some(target),
+        _ => None,
+    }
+}
+
+/// The parameters in `targets`, then what the binding does to the one
+/// picked: a range or a step for a number, Toggle or Set to for the other
+/// values.
+fn param_picker(
+    ui: &mut Ui,
+    form: &mut NewBinding,
+    show: &Show,
+    targets: &[ParamRef],
+    current: ParamRef,
+    how: ParamUse,
+) {
+    ui.add_space(space::S8);
+    egui::ScrollArea::vertical()
+        .id_salt("midi-params")
+        .max_height(LINE * 8.0)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for &target in targets {
+                let (what, whose) = param_text(show, target);
+                // A strip's own parameter needs no owner: the strip is
+                // picked above.
+                let label = match target {
+                    ParamRef::Channel(..) | ParamRef::Bus(..) | ParamRef::Send { .. } => what,
+                    ParamRef::Solo(_) if show.owner(&target).is_some() => what,
+                    _ => format!("{what}, {whose}"),
+                };
+                if list_row(ui, &label, "", current == target, true).clicked() {
+                    form.control = param_control(show, target);
+                }
+            }
+        });
+    let Ok((_, spec)) = show.param(&current) else {
+        return;
+    };
+    ui.add_space(space::S8);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
+        for choice in uses(&spec) {
+            let label = use_text(show, current, choice, &spec);
+            if toggle(ui, &label, true, how == choice, Token::Text, None).clicked() {
+                form.control = Some(MidiControl::Param(current, choice));
+            }
+        }
+    });
 }
 
 /// Learn, Add binding, and a hint that says what Learn can hear.
@@ -916,11 +1455,13 @@ fn learn_and_add(
         {
             cx.view.setup.learning = !learning && can_learn;
         }
-        let ready = online && control.is_some() && pattern.is_some();
-        if action(ui, "Add binding", ready, false).clicked()
-            && let (Some(pattern), Some(control)) = (pattern, control)
+        let edit = pattern
+            .zip(control)
+            .and_then(|(pattern, control)| bind(show, pattern, control));
+        if action(ui, "Add binding", online && edit.is_some(), false).clicked()
+            && let Some(edit) = edit
         {
-            cx.transact(vec![bind(show, pattern, control)]);
+            cx.transact(vec![edit]);
         }
     });
     ui.add_space(space::S4);
@@ -928,9 +1469,7 @@ fn learn_and_add(
     if let Some(InputReport::Failed(reason)) = midi {
         note(
             ui,
-            &format!(
-                "An engine MIDI input failed: {reason}. Learn hears only the inputs that run."
-            ),
+            &format!("An engine MIDI port failed: {reason}. Learn hears only the inputs that run."),
             Token::Warn,
         );
     }

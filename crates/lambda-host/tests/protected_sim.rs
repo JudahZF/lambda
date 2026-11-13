@@ -46,7 +46,7 @@ use lambda_host::tunnel::{self, AppLink, Endpoints, EngineApp, TunnelControl};
 use lambda_host::{DataDir, Paths};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, Edit, InputPatch,
-    InsertCount, IoChannel, OutputPatch, OutputSource, Show, ShowId, SourceSide, Tap,
+    IoChannel, OutputPatch, OutputSource, Show, ShowId, SourceSide, Tap,
 };
 use lambda_protocol::{
     ClientMessage, ClockReport, EngineId, EngineMessage, Failure, HostReport, InputReport,
@@ -334,12 +334,8 @@ fn show() -> Show {
             Width::Mono,
             BusProfile::In32,
         );
-        let mut channel = Channel::new(
-            ChannelId::generate(),
-            format!("Input {index}"),
-            Width::Mono,
-            InsertCount::Four,
-        );
+        let mut channel =
+            Channel::new(ChannelId::generate(), format!("Input {index}"), Width::Mono);
         channel.sends.push(BusSend::new(bus.id, Tap::PreFader));
         show.patch.inputs.push(InputPatch {
             channel: channel.id,
@@ -437,6 +433,7 @@ impl Node {
             aes67: None,
             racks: Vec::new(),
             redundancy: self.role.report(),
+            devices: None,
             vm: None,
         }
     }

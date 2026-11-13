@@ -13,8 +13,15 @@
 //!
 //! The AES67 streams run only with the AES67 clock. A show with another
 //! clock keeps them, so the screen shows them while the show has any.
+//!
+//! A switch at the top shows the patch as lists, as a matrix
+//! ([`matrix`]), or as the routing overview ([`super::routing`]). Where
+//! the backend names its channels, every label of an I/O channel has the
+//! name after the number: `In 3 · capture_3`.
 
-use egui::{Ui, Vec2};
+pub mod matrix;
+
+use egui::{Sense, Ui, Vec2};
 use lambda_model::{
     Bus, Channel, ChannelId, ChannelParam, ClockSource, DirectTap, Edit, IoChannel, OutputPatch,
     OutputSource, PacketTime, ParamRef, ParamValue, ReceiveDelay, Show, SourceSide, StreamId,
@@ -22,14 +29,18 @@ use lambda_model::{
 };
 use lambda_protocol::{
     Aes67Report, Backend, BackendKind, Capabilities, ClockIdentity, FoundStream, PtpState,
-    RefClock, StreamEncoding, StreamState,
+    RefClock, Request, StreamEncoding, StreamState,
 };
 
-use crate::app::{Armed, Cx, Overlay};
+use crate::app::{Armed, Command, Cx, Overlay};
 use crate::edits::SendForm;
+use crate::meters::Peak;
+use crate::screens::meters;
 use crate::screens::strip::width_name;
-use crate::theme::widgets::{action, cell, note, number, picker, section, text, toggle, two_step};
-use crate::theme::{LINE, Role, Token, space};
+use crate::theme::widgets::{
+    action, cell, note, number, picker, section, tabs, text, toggle, two_step, vertical_meter,
+};
+use crate::theme::{LINE, ROW, Role, Token, space};
 
 /// The width of the name column.
 const NAME: f32 = 160.0;
@@ -37,6 +48,55 @@ const NAME: f32 = 160.0;
 const WIDTH: f32 = 56.0;
 /// The width of a patch cell.
 const PATCH: f32 = 88.0;
+/// The width of a patch cell when the backend names its channels.
+const NAMED_PATCH: f32 = 176.0;
+/// The most characters of a port name in a label. A longer name keeps its
+/// end, where port names differ.
+const PORT_CHARS: usize = 20;
+
+/// The state of the Patch screen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PatchView {
+    /// The view that shows.
+    pub mode: PatchMode,
+    /// The state of the matrix.
+    pub matrix: matrix::MatrixView,
+    /// The state of the routing overview.
+    pub routing: super::routing::RoutingView,
+}
+
+/// A view of the Patch screen, chosen at its top.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PatchMode {
+    /// The lists of inputs, outputs and streams.
+    #[default]
+    List,
+    /// The cross point grids of inputs and outputs.
+    Matrix,
+    /// The sends of every strip and the bus outputs ([`super::routing`]).
+    Routing,
+}
+
+impl PatchMode {
+    /// Every view, in the order of the switch.
+    const ALL: [Self; 3] = [Self::List, Self::Matrix, Self::Routing];
+
+    /// The switch at the top of the screen: List, Matrix and Routing.
+    fn switch(ui: &mut Ui, view: &mut PatchView) {
+        ui.horizontal(|ui| {
+            ui.add_space(space::S16);
+            let selected = Self::ALL
+                .iter()
+                .position(|mode| *mode == view.mode)
+                .unwrap_or(0);
+            if let Some(index) = tabs(ui, &["List", "Matrix", "Routing"], selected)
+                && let Some(mode) = Self::ALL.get(index)
+            {
+                view.mode = *mode;
+            }
+        });
+    }
+}
 /// The width of a stream state cell.
 const STATE: f32 = 64.0;
 /// The width of the format cell of a found stream.
@@ -99,6 +159,37 @@ pub fn io_label(prefix: &str, first: IoChannel, count: u16) -> String {
         0 | 1 => format!("{prefix} {first}"),
         count => format!("{prefix} {first}–{}", first + u32::from(count) - 1),
     }
+}
+
+/// [`io_label`] with the name of the first channel, where `names` has one:
+/// `In 3 · capture_3`. A long name is cut at its start.
+pub fn port_label(prefix: &str, first: IoChannel, count: u16, names: &[String]) -> String {
+    let label = io_label(prefix, first, count);
+    match names
+        .get(usize::from(first.0))
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => {
+            let chars = name.chars().count();
+            let name: String = if chars > PORT_CHARS {
+                std::iter::once('…')
+                    .chain(name.chars().skip(chars + 1 - PORT_CHARS))
+                    .collect()
+            } else {
+                name.clone()
+            };
+            format!("{label} · {name}")
+        }
+        None => label,
+    }
+}
+
+/// The channel names of the backend of the show's clock source: inputs,
+/// then outputs. Empty where it names none.
+pub fn port_names<'a>(show: &Show, caps: Option<&'a Capabilities>) -> (&'a [String], &'a [String]) {
+    active_backend(show, caps).map_or((&[], &[]), |backend| {
+        (&backend.input_names[..], &backend.output_names[..])
+    })
 }
 
 /// The first channels that an object of `width` can take of `count`:
@@ -185,14 +276,38 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     } else {
         2.0
     };
+    let (names, _) = port_names(show, cx.mirror.capabilities());
+    let patch = if names.is_empty() { PATCH } else { NAMED_PATCH };
+    // The routing grid scrolls on its own, so it is not in the screen's
+    // scroll area.
+    if cx.view.patch.mode == PatchMode::Routing {
+        ui.add_space(space::S8);
+        PatchMode::switch(ui, &mut cx.view.patch);
+        super::routing::show(ui, cx, show);
+        return;
+    }
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
+            ui.add_space(space::S8);
+            PatchMode::switch(ui, &mut cx.view.patch);
+            if cx.view.patch.mode == PatchMode::Matrix {
+                ui.horizontal_top(|ui| {
+                    ui.add_space(space::S16);
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width() - space::S16);
+                        backend_line(ui, cx, show);
+                        matrix::show(ui, cx, show);
+                    });
+                });
+                ui.add_space(space::S24);
+                return;
+            }
             ui.horizontal_top(|ui| {
                 ui.add_space(space::S16);
                 ui.spacing_mut().item_spacing.x = space::S24 * 2.0;
                 ui.vertical(|ui| {
-                    ui.set_width(NAME + WIDTH + 80.0 + PATCH * 2.0 + space::S8 * 4.0);
+                    ui.set_width(NAME + WIDTH + 80.0 + patch * 2.0 + space::S8 * 4.0);
                     backend_line(ui, cx, show);
                     if streams {
                         receives(ui, cx, show);
@@ -272,23 +387,49 @@ fn inputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         text(ui, "No channels yet.", Role::Body, Token::Dim);
         return;
     }
+    all_sources(ui, cx, show);
+    let (names, _) = port_names(show, cx.mirror.capabilities());
+    let patch = if names.is_empty() { PATCH } else { NAMED_PATCH };
     table_row(ui, |ui| {
         for (label, width) in [
             ("Channel", NAME),
             ("Width", WIDTH),
             ("Active", 80.0),
-            ("Source A", PATCH),
-            ("Source B", PATCH),
+            ("Source A", patch),
+            ("Source B", patch),
         ] {
             cell(ui, label, width, Role::Label, Token::Dim);
         }
     });
     for channel in &show.channels {
-        input_row(ui, cx, show, channel);
+        input_row(ui, cx, show, channel, (names, patch));
     }
 }
 
-fn input_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &Channel) {
+/// Every channel to source A or to source B in one batch of parameter
+/// sets: a virtual soundcheck plays the recording on source B.
+fn all_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S4;
+        text(ui, "All channels", Role::Label, Token::Dim);
+        for (label, side) in [("All to A", SourceSide::A), ("All to B", SourceSide::B)] {
+            let on = show.channels.iter().all(|channel| channel.source == side);
+            if toggle(ui, label, cx.online, on, Token::Text, None).clicked() && !on {
+                let sets = crate::edits::all_sources(show, side);
+                cx.commands.push(Command::Request(Request::Set(sets)));
+            }
+        }
+    });
+    ui.add_space(space::S4);
+}
+
+fn input_row(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    channel: &Channel,
+    (names, patch): (&[String], f32),
+) {
     table_row(ui, |ui| {
         cell(ui, &channel.name, NAME, Role::Title, Token::Text);
         cell(ui, width_name(channel.width), WIDTH, Role::Body, Token::Dim);
@@ -311,18 +452,14 @@ fn input_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &Channel) {
                 .inputs
                 .iter()
                 .find(|input| input.channel == channel.id && input.side == side);
+            let label =
+                |input: IoChannel| port_label("In", input, channel_count(channel.width), names);
             let (label, token) = match patched {
-                Some(input) if channel.source == side => (
-                    io_label("In", input.input, channel_count(channel.width)),
-                    Token::Text,
-                ),
-                Some(input) => (
-                    io_label("In", input.input, channel_count(channel.width)),
-                    Token::Dim,
-                ),
+                Some(input) if channel.source == side => (label(input.input), Token::Text),
+                Some(input) => (label(input.input), Token::Dim),
                 None => ("None".to_owned(), Token::Faint),
             };
-            let response = picker(ui, &label, token, PATCH);
+            let response = picker(ui, &label, token, patch).on_hover_text(&label);
             if response.clicked() && cx.online {
                 cx.view.overlay = Some((
                     Overlay::InputPicker(channel.id, side),
@@ -481,7 +618,8 @@ fn tap_choice(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, source: OutputSource, t
 }
 
 /// One output source: the cells of `head`, then a picker per output it
-/// feeds, then Add output.
+/// feeds, each with a small meter of its channels when the engine sends
+/// the output meters, then Add output.
 fn output_row(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
@@ -490,6 +628,9 @@ fn output_row(
     head: impl FnOnce(&mut Ui, &mut Cx<'_>),
 ) {
     let width = source_width(show, source);
+    let (_, names) = port_names(show, cx.mirror.capabilities());
+    let patch = if names.is_empty() { PATCH } else { NAMED_PATCH };
+    let metered = meters::cue_and_outputs(cx.mirror);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(space::S8, space::S4);
         head(ui, cx);
@@ -499,14 +640,18 @@ fn output_row(
             .iter()
             .filter(|output| output.source == source);
         for output in feeds {
-            let label = io_label("Out", output.output, channel_count(width));
-            let response = picker(ui, &label, Token::Text, PATCH)
-                .on_hover_text("Move this output to another, or remove it");
+            let label = port_label("Out", output.output, channel_count(width), names);
+            let response = picker(ui, &label, Token::Text, patch).on_hover_text(format!(
+                "{label}: move this output to another, or remove it"
+            ));
             if response.clicked() && cx.online {
                 cx.view.overlay = Some((
                     Overlay::OutputPicker(source, Some(output.output)),
                     response.rect.left_bottom(),
                 ));
+            }
+            if metered {
+                output_meter(ui, cx, output.output, channel_count(width));
             }
         }
         let add = action(ui, "Add output", cx.online, false);
@@ -515,6 +660,21 @@ fn output_row(
         }
     });
     ui.add_space(space::S4);
+}
+
+/// A small vertical meter of the `count` output channels from `first`, as
+/// they leave the engine.
+fn output_meter(ui: &mut Ui, cx: &Cx<'_>, first: IoChannel, count: u16) {
+    let mut peaks = [Peak::default(); 2];
+    let count = usize::from(count).min(peaks.len());
+    for (offset, peak) in peaks.iter_mut().take(count).enumerate() {
+        if let Some(levels) = cx.mirror.outputs().get(usize::from(first.0) + offset) {
+            *peak = levels.peaks.first().copied().unwrap_or_default();
+        }
+    }
+    let width = if count > 1 { 14.0 } else { 6.0 };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW), Sense::hover());
+    vertical_meter(ui, rect, &peaks[..count], cx.now, cx.online);
 }
 
 /// The state cell of a show stream: Off while the host does not report

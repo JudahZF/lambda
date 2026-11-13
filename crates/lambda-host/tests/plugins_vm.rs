@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use lambda_host::plugin_settings::{PluginSettings, parse_row};
 use lambda_host::{Calibration, Host, HostConfig, Paths};
 use lambda_model::{
-    Channel, ChannelId, ClockSource, Edit, FxId, FxInstance, InsertCount, InsertSlot,
-    PluginPlatform, PluginRef, SampleRate, Show, ShowId, StripRef, Width,
+    Channel, ChannelId, ClockSource, Edit, FxId, FxInstance, InsertSlot, PluginPlatform, PluginRef,
+    SampleRate, Show, ShowId, StripRef, Width,
 };
 use lambda_protocol::{
     PluginRequest, RackState, Request, Response, RuntimeKind, StateMode, Subscribe, Transaction,
@@ -40,8 +40,6 @@ fn empty_show(device: String) -> Show {
 #[ignore = "requires jackd and the phase V0 VM in agent mode (LAMBDA_TEST_VM_DIR)"]
 fn a_windows_rack_runs_in_the_vm_through_the_whole_host() {
     let vm_dir = std::env::var_os("LAMBDA_TEST_VM_DIR").expect("LAMBDA_TEST_VM_DIR is not set");
-    let helpers = std::env::temp_dir().join(format!("lambda-vm-helpers-{}", std::process::id()));
-    std::fs::create_dir_all(&helpers).unwrap();
     // The V0 VM: two ports, one Windows vCPU, any D: image.
     let env: Vec<(&'static str, OsString)> = vec![
         ("LAMBDA_VM_RUN", vm_dir),
@@ -68,7 +66,8 @@ fn a_windows_rack_runs_in_the_vm_through_the_whole_host() {
                 .write_running(&lambda_model::cbor::encode(&empty_show(device)))
                 .unwrap();
             let host = Host::start(HostConfig {
-                plugins: Some(helpers.clone()),
+                // No local helpers: the VM is the only plug-in runtime.
+                plugins: Some(data.0.join("no-helpers")),
                 ..data.config(Calibration::Never)
             })
             .unwrap();
@@ -85,7 +84,7 @@ fn a_windows_rack_runs_in_the_vm_through_the_whole_host() {
                 }
             });
 
-            let channel = Channel::new(ChannelId::generate(), "VM", Width::Mono, InsertCount::Four);
+            let channel = Channel::new(ChannelId::generate(), "VM", Width::Mono);
             let edits = vec![
                 Edit::AddChannel {
                     channel: channel.clone(),
@@ -104,6 +103,7 @@ fn a_windows_rack_runs_in_the_vm_through_the_whole_host() {
                 meters: Vec::new(),
                 telemetry: false,
                 midi: false,
+                ..Subscribe::default()
             })) else {
                 panic!("subscribe failed");
             };
@@ -144,5 +144,4 @@ fn a_windows_rack_runs_in_the_vm_through_the_whole_host() {
             host.shutdown();
         },
     );
-    let _ = std::fs::remove_dir_all(helpers);
 }

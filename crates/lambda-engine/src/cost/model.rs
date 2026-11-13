@@ -9,7 +9,13 @@ use minicbor::{Decode, Encode};
 use super::{Op, TaskCost};
 use crate::plan::BlockFrames;
 
-const FORMAT_VERSION: u16 = 1;
+/// The table format. Version 2 (9 November 2026): a strip op includes the
+/// mute gain that its pre-fader sends read, a source op applies it, and the
+/// bus input and stereo image ops are new. Version 3 (10 November 2026):
+/// the limiter kind (27) is new; an older table has no cost for it.
+/// Version 4 (10 November 2026): the generator and talkback ops are new. A
+/// table of an older version does not decode, so the host measures again.
+const FORMAT_VERSION: u16 = 4;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -47,7 +53,10 @@ impl CostModel {
     /// The numbers are about twice the p99 that a release-build calibration
     /// measured on a desktop x86-64 CPU (Ryzen 5 9600X) at 48 and 96 kHz and
     /// 16 to 1024 frames: a fixed part plus a part per frame. They do not
-    /// depend on the rate; a higher rate has a shorter block period.
+    /// depend on the rate; a higher rate has a shorter block period. The
+    /// kinds from code 13 on, and the November 2026 additions to the older
+    /// kinds, were measured at 48 kHz and 256 frames on a loaded machine,
+    /// so their numbers are rougher.
     pub fn estimate(rate: SampleRate, block: BlockFrames) -> Self {
         /// The fixed part of each DSP op, in nanoseconds.
         const FIXED_NS: u64 = 500;
@@ -59,6 +68,9 @@ impl CostModel {
                 Width::Stereo => stereo,
             };
             ops.insert(Op::Strip(width), FIXED_NS + frames * 70);
+            // Not measured on the reference machine: a guess from the
+            // trim, polarity and delay part of a strip.
+            ops.insert(Op::BusInput(width), FIXED_NS + frames * by_width([30, 45]));
             ops.insert(Op::Source(width), FIXED_NS + frames * 50);
             for kind in FxKind::KERNELS {
                 let ns = by_width(match kind {
@@ -66,20 +78,44 @@ impl CostModel {
                     FxKind::HpLp => [55, 80],
                     FxKind::Eq4 => [350, 370],
                     FxKind::Eq8 => [670, 810],
-                    FxKind::Compressor => [55, 60],
-                    FxKind::Gate => [45, 50],
+                    FxKind::Compressor => [70, 80],
+                    FxKind::Gate => [50, 55],
                     FxKind::Expander => [45, 45],
                     FxKind::DeEsser => [95, 95],
-                    FxKind::ToneSaturation => [165, 260],
-                    FxKind::Reverb => [250, 280],
-                    FxKind::Delay => [65, 75],
+                    FxKind::ToneSaturation => [220, 500],
+                    FxKind::Reverb => [460, 680],
+                    FxKind::Delay => [120, 160],
+                    FxKind::GraphicEq => [1_800, 2_200],
+                    FxKind::ConsoleEq => [600, 900],
+                    FxKind::DynamicEq => [480, 560],
+                    FxKind::Multiband => [340, 420],
+                    FxKind::CharacterCompressor => [290, 420],
+                    FxKind::DualExpander => [60, 65],
+                    FxKind::TransientShaper => [50, 50],
+                    FxKind::GatedReverb => [310, 410],
+                    FxKind::Chorus => [300, 700],
+                    FxKind::Flanger => [150, 260],
+                    FxKind::Phaser => [260, 460],
+                    FxKind::PitchShift => [240, 270],
+                    FxKind::Rotary => [400, 450],
+                    FxKind::BassEnhancer => [120, 130],
+                    // 1.17 times the compressor, timed side by side at
+                    // 48 kHz and 256 frames.
+                    FxKind::Limiter => [85, 95],
                     // Plug-ins run in worker processes; v1 does not cost them.
                     FxKind::Plugin => [0, 0],
                 });
                 ops.insert(Op::Fx(kind, width), FIXED_NS + frames * ns);
             }
         }
+        // Not measured on the reference machine: a guess from the cost of a
+        // stereo strip's per-frame arithmetic.
+        ops.insert(Op::StereoImage, FIXED_NS + frames * 40);
         ops.insert(Op::IoChannel, 50 + frames / 8);
+        // Not measured on the reference machine: a guess from one f64 sine
+        // per frame, and from two gain stages.
+        ops.insert(Op::Generator, FIXED_NS + frames * 40);
+        ops.insert(Op::Talkback, FIXED_NS + frames * 20);
         Self {
             basis: BudgetBasis::Estimate,
             rate,
@@ -288,6 +324,7 @@ impl StoredOp {
             Op::Strip(width) => (0, width, 0),
             Op::Fx(kind, width) => (1, width, u16::from(kind)),
             Op::Source(width) => (2, width, 0),
+            Op::BusInput(width) => (4, width, 0),
             Op::IoChannel => {
                 return Self {
                     tag: 3,
@@ -296,6 +333,9 @@ impl StoredOp {
                     ns,
                 };
             }
+            Op::StereoImage => (5, Width::Stereo, 0),
+            Op::Generator => (6, Width::Mono, 0),
+            Op::Talkback => (7, Width::Mono, 0),
         };
         Self {
             tag,
@@ -323,6 +363,10 @@ impl StoredOp {
                 .map(|kind| Op::Fx(kind, width))
                 .map_err(|error| CalibrationError::Format(error.to_string())),
             (2, 0) => Ok(Op::Source(width)),
+            (4, 0) => Ok(Op::BusInput(width)),
+            (5, 0) if width == Width::Stereo => Ok(Op::StereoImage),
+            (6, 0) if width == Width::Mono => Ok(Op::Generator),
+            (7, 0) if width == Width::Mono => Ok(Op::Talkback),
             _ => Err(CalibrationError::Format("invalid op code".into())),
         }
     }
@@ -377,12 +421,16 @@ mod tests {
         let mut ops = HashMap::new();
         for width in Width::ALL {
             ops.insert(Op::Strip(width), 123);
+            ops.insert(Op::BusInput(width), 321);
             ops.insert(Op::Source(width), 456);
             for kind in FxKind::KERNELS {
                 ops.insert(Op::Fx(kind, width), u64::from(u16::from(kind)) * 789);
             }
         }
+        ops.insert(Op::StereoImage, 654);
         ops.insert(Op::IoChannel, 12);
+        ops.insert(Op::Generator, 987);
+        ops.insert(Op::Talkback, 76);
         let measured = CostModel::measured(SampleRate::Hz96000, block, ops, vec![0, 890, 1_234]);
         for model in [
             &measured,

@@ -1,4 +1,17 @@
 //! Named parameter points from the DSP specifications.
+//!
+//! The kinds from wire code 13 on keep their points, checks and extra
+//! cases in one submodule per spec family.
+
+mod character;
+mod dynamics_extra;
+mod enhancer;
+mod eq_extra;
+mod gated_reverb;
+mod limiter;
+mod modulation;
+mod multiband;
+mod pitch;
 
 use lambda_dsp::{Fx, FxKind, KernelConfig, MAX_BLOCK_FRAMES, SampleRate, Width};
 
@@ -33,6 +46,21 @@ pub(crate) fn render(kind: FxKind) -> Result<(String, Bundle), Error> {
         FxKind::Reverb => ("reverb", "reverb.md"),
         FxKind::Delay => ("delay", "delay.md"),
         FxKind::Plugin => return Err(Error::NoKernel),
+        FxKind::GraphicEq => ("graphic_eq", "graphic_eq.md"),
+        FxKind::ConsoleEq => ("console_eq", "console_eq.md"),
+        FxKind::DualExpander => ("dual_expander", "dynamics.md"),
+        FxKind::CharacterCompressor => ("character_compressor", "character.md"),
+        FxKind::DynamicEq => ("dynamic_eq", "multiband.md"),
+        FxKind::Multiband => ("multiband", "multiband.md"),
+        FxKind::Chorus => ("chorus", "modulation.md"),
+        FxKind::Flanger => ("flanger", "modulation.md"),
+        FxKind::Phaser => ("phaser", "modulation.md"),
+        FxKind::PitchShift => ("pitch_shift", "pitch.md"),
+        FxKind::Rotary => ("rotary", "rotary.md"),
+        FxKind::GatedReverb => ("gated_reverb", "gated_reverb.md"),
+        FxKind::TransientShaper => ("transient_shaper", "enhancer.md"),
+        FxKind::BassEnhancer => ("bass_enhancer", "enhancer.md"),
+        FxKind::Limiter => ("limiter", "limiter.md"),
     };
     let mut cases = Vec::new();
     for rate in SampleRate::ALL {
@@ -139,6 +167,39 @@ fn points(kind: FxKind) -> Vec<Point> {
                 "parallel_makeup",
                 vec![(1, -20.0), (2, 4.0), (5, 0.0), (6, 6.0), (7, 50.0)],
             ),
+            (
+                "rms_hard_knee",
+                vec![
+                    (1, -20.0),
+                    (2, 4.0),
+                    (3, 2.0),
+                    (4, 100.0),
+                    (5, 0.0),
+                    (10, 1.0),
+                ],
+            ),
+            (
+                "slow_opto",
+                vec![
+                    (1, -20.0),
+                    (2, 4.0),
+                    (3, 2.0),
+                    (4, 100.0),
+                    (5, 0.0),
+                    (10, 2.0),
+                ],
+            ),
+            (
+                "punch",
+                vec![
+                    (1, -20.0),
+                    (2, 4.0),
+                    (3, 2.0),
+                    (4, 100.0),
+                    (5, 0.0),
+                    (10, 3.0),
+                ],
+            ),
         ],
         FxKind::Gate => vec![
             (
@@ -161,6 +222,32 @@ fn points(kind: FxKind) -> Vec<Point> {
                     (4, 0.0),
                     (5, 100.0),
                     (6, 0.0),
+                ],
+            ),
+            (
+                "key_low_pass_200hz",
+                vec![
+                    (1, -30.0),
+                    (2, 20.0),
+                    (3, 2.0),
+                    (4, 0.0),
+                    (5, 100.0),
+                    (6, 0.0),
+                    (7, 2.0),
+                    (8, 200.0),
+                ],
+            ),
+            (
+                "key_band_pass_1khz",
+                vec![
+                    (1, -30.0),
+                    (2, 20.0),
+                    (3, 2.0),
+                    (4, 0.0),
+                    (5, 100.0),
+                    (6, 0.0),
+                    (7, 3.0),
+                    (8, 1000.0),
                 ],
             ),
         ],
@@ -191,6 +278,10 @@ fn points(kind: FxKind) -> Vec<Point> {
                 "tone_plus12_minus12_drive12",
                 vec![(1, 12.0), (2, 12.0), (3, -12.0)],
             ),
+            (
+                "dual_drive12_stage_two12",
+                vec![(1, 12.0), (6, 1.0), (7, 12.0)],
+            ),
         ],
         FxKind::Reverb => vec![
             ("room", vec![(1, 0.0), (2, 0.0)]),
@@ -198,6 +289,15 @@ fn points(kind: FxKind) -> Vec<Point> {
             ("plate", vec![(1, 2.0), (2, 0.0)]),
         ],
         FxKind::Plugin => Vec::new(),
+        FxKind::GraphicEq | FxKind::ConsoleEq => eq_extra::points(kind),
+        FxKind::DualExpander => dynamics_extra::points(kind),
+        FxKind::CharacterCompressor => character::points(kind),
+        FxKind::DynamicEq | FxKind::Multiband => multiband::points(kind),
+        FxKind::Chorus | FxKind::Flanger | FxKind::Phaser => modulation::points(kind),
+        FxKind::PitchShift | FxKind::Rotary => pitch::points(kind),
+        FxKind::GatedReverb => gated_reverb::points(kind),
+        FxKind::TransientShaper | FxKind::BassEnhancer => enhancer::points(kind),
+        FxKind::Limiter => limiter::points(),
         FxKind::Delay => vec![
             (
                 "integer_1ms",
@@ -210,6 +310,30 @@ fn points(kind: FxKind) -> Vec<Point> {
             (
                 "nine_repeats",
                 vec![(1, 1.0), (2, 50.0), (3, 20000.0), (8, 0.0)],
+            ),
+            (
+                "bucket_brigade_5ms",
+                vec![
+                    (1, 5.0),
+                    (2, 50.0),
+                    (3, 20000.0),
+                    (8, 0.0),
+                    (10, 1.0),
+                    (11, 50.0),
+                    (12, 1.0),
+                ],
+            ),
+            (
+                "tape_5ms",
+                vec![
+                    (1, 5.0),
+                    (2, 50.0),
+                    (3, 20000.0),
+                    (8, 0.0),
+                    (10, 2.0),
+                    (11, 50.0),
+                    (12, 1.0),
+                ],
             ),
         ],
     };
@@ -247,8 +371,18 @@ fn checks(kind: FxKind, changes: &[(u16, f32)]) -> Vec<Check> {
                     .find_map(|&(key, value)| (key == id).then_some(value))
                     .unwrap_or(0.0)
             };
+            // Stage two adds its small-signal drive gain when it is in.
+            let stage_two_db = if param(6) >= 1.0 {
+                changes
+                    .iter()
+                    .find_map(|&(key, value)| (key == 7).then_some(value))
+                    .unwrap_or(kind.params()[6].default)
+            } else {
+                0.0
+            };
             // The product of independent shelf maxima is a conservative upper bound.
-            let max_gain_db = param(1) + param(4) + param(2).max(0.0) + param(3).max(0.0);
+            let max_gain_db =
+                param(1) + param(4) + param(2).max(0.0) + param(3).max(0.0) + stage_two_db;
             let q_gain = lambda_dsp::db_to_gain(max_gain_db) / 8_388_608.0;
             vec![
                 Check::SampleError {
@@ -268,6 +402,16 @@ fn checks(kind: FxKind, changes: &[(u16, f32)]) -> Vec<Check> {
             },
             Check::RelativeRmsError { limit: 0.005 },
         ],
+        // The analog characters add saturation, an f64 bell and tape
+        // modulation, so they get a relative bound.
+        FxKind::Delay if changes.iter().any(|&(id, value)| id == 10 && value != 0.0) => vec![
+            Check::SampleError {
+                absolute: 2e-5,
+                relative: 2e-3,
+            },
+            Check::RelativeRmsError { limit: 0.005 },
+            Check::ZeroReferenceError { absolute: 1e-7 },
+        ],
         FxKind::Delay => vec![
             Check::SampleError {
                 absolute: 2e-6,
@@ -275,6 +419,15 @@ fn checks(kind: FxKind, changes: &[(u16, f32)]) -> Vec<Check> {
             },
             Check::ZeroReferenceError { absolute: 1e-7 },
         ],
+        FxKind::GraphicEq | FxKind::ConsoleEq => eq_extra::checks(kind, changes),
+        FxKind::DualExpander => dynamics_extra::checks(kind, changes),
+        FxKind::CharacterCompressor => character::checks(kind, changes),
+        FxKind::DynamicEq | FxKind::Multiband => multiband::checks(kind, changes),
+        FxKind::Chorus | FxKind::Flanger | FxKind::Phaser => modulation::checks(kind, changes),
+        FxKind::PitchShift | FxKind::Rotary => pitch::checks(kind, changes),
+        FxKind::GatedReverb => gated_reverb::checks(kind, changes),
+        FxKind::TransientShaper | FxKind::BassEnhancer => enhancer::checks(kind, changes),
+        FxKind::Limiter => limiter::checks(changes),
     }
 }
 
@@ -409,6 +562,19 @@ fn special_cases(
         FxKind::Reverb => reverb_cases(kind, rate, width, cases),
         FxKind::Delay => delay_cases(kind, rate, width, cases),
         FxKind::Plugin => Err(Error::NoKernel),
+        FxKind::GraphicEq | FxKind::ConsoleEq => eq_extra::special_cases(kind, rate, width, cases),
+        FxKind::DualExpander => dynamics_extra::special_cases(kind, rate, width, cases),
+        FxKind::CharacterCompressor => character::special_cases(kind, rate, width, cases),
+        FxKind::DynamicEq | FxKind::Multiband => multiband::special_cases(kind, rate, width, cases),
+        FxKind::Chorus | FxKind::Flanger | FxKind::Phaser => {
+            modulation::special_cases(kind, rate, width, cases)
+        }
+        FxKind::PitchShift | FxKind::Rotary => pitch::special_cases(kind, rate, width, cases),
+        FxKind::GatedReverb => gated_reverb::special_cases(kind, rate, width, cases),
+        FxKind::TransientShaper | FxKind::BassEnhancer => {
+            enhancer::special_cases(kind, rate, width, cases)
+        }
+        FxKind::Limiter => limiter::special_cases(rate, width, cases),
     }
 }
 
@@ -617,6 +783,67 @@ fn saturation_cases(
         }
         cases.push(case);
     }
+    dual_stage_cases(kind, rate, width, cases)
+}
+
+/// The dual-stage preamp: the same latency, and even harmonics.
+fn dual_stage_cases(
+    kind: FxKind,
+    rate: SampleRate,
+    width: Width,
+    cases: &mut Vec<Case>,
+) -> Result<(), Error> {
+    let point = Point {
+        name: "latency32",
+        changes: vec![(6, 1.0)],
+    };
+    let mut case = render_case(
+        kind,
+        rate,
+        width,
+        &point,
+        Stimulus::Impulse {
+            amplitude: 1e-4,
+            side: 0,
+        },
+        128,
+    )?;
+    "latency32-dual".clone_into(&mut case.name);
+    case.checks.push(Check::PeakFrame {
+        channel: 0,
+        frame: 32,
+    });
+    if width == Width::Stereo {
+        case.checks.push(Check::SilentChannel { channel: 1 });
+    }
+    cases.push(case);
+
+    let point = Point {
+        name: "distortion_1khz",
+        changes: vec![(1, 12.0), (6, 1.0), (7, 12.0)],
+    };
+    let mut case = render_case(
+        kind,
+        rate,
+        width,
+        &point,
+        Stimulus::Sine {
+            frequency_hz: 1000,
+            amplitude: 0.125,
+        },
+        4096 + rate.hz() / 10,
+    )?;
+    "distortion_1khz-dual-drive12-stage_two12".clone_into(&mut case.name);
+    // The fundamental and the first even and odd harmonics.
+    for frequency in [1000.0, 2000.0, 3000.0, 4000.0] {
+        case.checks.push(Check::ResponseDb {
+            frequency_hz: frequency,
+            first_frame: 4096,
+            frames: rate.hz() / 10,
+            tolerance_db: 0.5,
+        });
+    }
+    cases.push(case);
     Ok(())
 }
 
@@ -637,6 +864,26 @@ fn reverb_cases(
         exclusive_limit: 8.0,
     });
     cases.push(case);
+    // The appended modes get an impulse only, to keep the file small.
+    for (name, mode) in [("classic", 3.0), ("ambience", 4.0)] {
+        let point = Point {
+            name,
+            changes: vec![(1, mode), (2, 0.0)],
+        };
+        let mut case = render_case(
+            kind,
+            rate,
+            width,
+            &point,
+            Stimulus::Impulse {
+                amplitude: 0.5,
+                side: 0,
+            },
+            2048 * (rate.hz() / 48_000),
+        )?;
+        case.name = format!("{name}-impulse");
+        cases.push(case);
+    }
     Ok(())
 }
 
@@ -801,6 +1048,137 @@ fn dynamics_cases(
         },
     ]);
     cases.push(case);
+    match kind {
+        FxKind::Compressor => compressor_type_cases(kind, rate, width, cases),
+        FxKind::Gate => gate_key_cases(kind, rate, width, cases),
+        _ => Ok(()),
+    }
+}
+
+/// Settled curves of the added compressor types, and their release after a
+/// short and a long burst.
+fn compressor_type_cases(
+    kind: FxKind,
+    rate: SampleRate,
+    width: Width,
+    cases: &mut Vec<Case>,
+) -> Result<(), Error> {
+    for point in &points(kind)[3..] {
+        // The reduction only rises from reset: attack and the 10 ms mean
+        // square set the warm-up.
+        let frames = rate.hz() / 4 + 64;
+        let mut case = render_case(
+            kind,
+            rate,
+            width,
+            point,
+            Stimulus::Constant(lambda_dsp::db_to_gain(-10.0)),
+            frames,
+        )?;
+        case.name = format!("{}-static--10dbfs", point.name);
+        case.checks.push(Check::ReductionDb {
+            first_frame: frames - 64,
+            frames: 64,
+            target_db: 7.5,
+            tolerance_db: 0.2,
+        });
+        "Signed constant samples; includes reset startup. The reduction rises from reset, so 250 ms is above 12*max(attack, 10 ms)."
+            .clone_into(&mut case.note);
+        cases.push(case);
+    }
+    // Mono only: the point cases cover the stereo link of each type.
+    if width == Width::Stereo {
+        return Ok(());
+    }
+    // -40 dBFS, a 20 ms burst at -10 dBFS at 50 ms, -40 dBFS, a 500 ms burst
+    // at 300 ms, then -40 dBFS from 800 ms to 1.1 s.
+    let edges = [
+        rate.hz() / 20,
+        7 * rate.hz() / 100,
+        3 * rate.hz() / 10,
+        8 * rate.hz() / 10,
+    ];
+    let frames = 11 * rate.hz() / 10;
+    let high = lambda_dsp::db_to_gain(-10.0);
+    let low = lambda_dsp::db_to_gain(-40.0);
+    let input: Vec<f32> = (0..frames)
+        .map(|n| {
+            let burst = (edges[0]..edges[1]).contains(&n) || (edges[2]..edges[3]).contains(&n);
+            if burst { high } else { low }
+        })
+        .collect();
+    let input = vec![input];
+    for (name, kind_index) in [("slow_opto", 2.0), ("punch", 3.0)] {
+        let point = Point {
+            name,
+            changes: vec![
+                (1, -20.0),
+                (2, 4.0),
+                (3, 0.5),
+                (4, 100.0),
+                (5, 0.0),
+                (10, kind_index),
+            ],
+        };
+        let mut case = render_input(kind, rate, width, &point, Schedule::default(), &input)?;
+        case.name = format!("{name}-program_release");
+        "constant -40 dBFS; -10 dBFS from 50 to 70 ms and from 300 to 800 ms"
+            .clone_into(&mut case.stimulus);
+        if name == "punch" {
+            let e = std::f32::consts::E.recip();
+            // Short burst: the fast stage (release / 4). Long burst: the memory (release).
+            case.checks.extend([
+                Check::TimeConstant {
+                    first_frame: edges[1],
+                    crossing_db: 7.5 * e,
+                    rising: false,
+                    expected_frames: rate.hz() / 40,
+                    fraction_tolerance: 0.1,
+                },
+                Check::TimeConstant {
+                    first_frame: edges[3],
+                    crossing_db: 7.5 * e,
+                    rising: false,
+                    expected_frames: rate.hz() / 10,
+                    fraction_tolerance: 0.1,
+                },
+            ]);
+        }
+        cases.push(case);
+    }
+    Ok(())
+}
+
+/// Gate key filter cases: a high-pass key keeps a low sine gated and opens
+/// for a high one.
+fn gate_key_cases(
+    kind: FxKind,
+    rate: SampleRate,
+    width: Width,
+    cases: &mut Vec<Case>,
+) -> Result<(), Error> {
+    let point = Point {
+        name: "key_high_pass_1khz",
+        changes: vec![
+            (1, -30.0),
+            (2, 20.0),
+            (3, 2.0),
+            (4, 0.0),
+            (5, 100.0),
+            (6, 0.0),
+            (7, 1.0),
+            (8, 1000.0),
+        ],
+    };
+    for frequency_hz in [100, 5000] {
+        let stimulus = Stimulus::Sine {
+            frequency_hz,
+            amplitude: 0.1,
+        };
+        let mut case = render_case(kind, rate, width, &point, stimulus, rate.hz() / 8)?;
+        case.name = format!("key_high_pass_1khz-sine{frequency_hz}");
+        cases.push(case);
+    }
     Ok(())
 }
 
@@ -814,6 +1192,16 @@ struct AutomationPoint {
 fn automation_points(kind: FxKind) -> Option<AutomationPoint> {
     let (initial, first_targets, retargets, stimulus) = match kind {
         FxKind::EqBand | FxKind::HpLp | FxKind::Eq4 | FxKind::Eq8 | FxKind::Plugin => return None,
+        FxKind::GraphicEq | FxKind::ConsoleEq => return eq_extra::automation(kind),
+        FxKind::DualExpander => return dynamics_extra::automation(kind),
+        FxKind::CharacterCompressor => return character::automation(kind),
+        FxKind::DynamicEq | FxKind::Multiband => return multiband::automation(kind),
+        FxKind::Chorus | FxKind::Flanger | FxKind::Phaser => return modulation::automation(kind),
+        FxKind::PitchShift | FxKind::Rotary => return pitch::automation(kind),
+        FxKind::GatedReverb => return gated_reverb::automation(kind),
+        FxKind::TransientShaper | FxKind::BassEnhancer => return enhancer::automation(kind),
+        FxKind::Limiter => return Some(limiter::automation()),
+
         FxKind::Compressor => (
             vec![],
             vec![(1, -20.0), (2, 4.0), (5, 0.0)],

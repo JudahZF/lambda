@@ -8,17 +8,19 @@
 use std::num::NonZeroU16;
 
 use lambda_model::{
-    Channel, ChannelId, ClockSource, GroupSet, InsertCount, PacketTime, ParamGroup, PtpDomain,
-    RecallScope, SceneId, ScopeRule, ShowId, SourceSide, StripSet,
+    Channel, ChannelId, ClockSource, GroupSet, PacketTime, ParamGroup, PtpDomain, RecallScope,
+    SceneId, ScopeRule, ShowId, SourceSide, StripSet,
 };
-use lambda_protocol::{Chunk, ProtocolVersion, Transaction};
+use lambda_model::{Scene, ScenePointers};
+use lambda_protocol::{Chunk, ProtocolVersion, SceneRequest, Transaction};
 
 use super::*;
 use crate::cost::{BudgetPercent, Op, WorkerChoice};
-use crate::plan::{BlockFrames, IoChannels, MeterTap, ParamSlot};
+use crate::plan::{BlockFrames, IoChannels, ParamSlot};
 use crate::runtime::{PARAM_RING, PLAN_RING, Step};
 use crate::{Engine, start};
 use lambda_model::{ChannelParam, SampleRate, Width};
+use lambda_protocol::MeterTap;
 
 fn empty_show() -> Show {
     Show::new(
@@ -30,7 +32,7 @@ fn empty_show() -> Show {
 }
 
 fn channel(name: &str) -> Channel {
-    Channel::new(ChannelId::generate(), name, Width::Mono, InsertCount::Four)
+    Channel::new(ChannelId::generate(), name, Width::Mono)
 }
 
 fn config(history: usize, store: Option<ShowStore>) -> EngineConfig {
@@ -187,6 +189,7 @@ fn aes67_latency_includes_the_receive_delay() {
         meters: vec![],
         telemetry: false,
         midi: false,
+        ..Subscribe::default()
     });
     engine.control.handle(client, subscribe, now, &mut vec![]);
     let mut out = vec![];
@@ -422,6 +425,7 @@ fn deltas_replay_exactly_and_only_structural_commits_make_transactions_stale() {
             meters: vec![],
             telemetry: false,
             midi: false,
+            ..Subscribe::default()
         }),
         now,
         &mut out,
@@ -546,6 +550,7 @@ fn reconnect_replays_only_missing_deltas_or_returns_a_snapshot() {
                 meters: vec![],
                 telemetry: false,
                 midi: false,
+                ..Subscribe::default()
             }),
             now,
             &mut out,
@@ -629,6 +634,7 @@ fn scene_ramp_emits_intermediate_targets_and_respects_mutes_switches_scope_and_s
             meters: vec![],
             telemetry: false,
             midi: false,
+            ..Subscribe::default()
         }),
         now,
         &mut out,
@@ -897,6 +903,7 @@ fn meters_read_the_installed_plan_once_for_all_clients_and_telemetry_has_a_caden
                 meters: vec![strip, strip],
                 telemetry: true,
                 midi: false,
+                ..Subscribe::default()
             }),
             now,
             &mut vec![],
@@ -1052,6 +1059,137 @@ fn show_library_requests_and_shutdown_autosave_use_the_store() {
     engine.control.shutdown();
     assert_eq!(store.load_running().unwrap(), Some(original));
     std::fs::remove_dir_all(path).unwrap();
+}
+
+/// `New`, `SaveAs`, `Delete` and `Rename`: what each changes in the
+/// library and in the running show, and the delta that clients get.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one walk through the four requests")]
+fn new_save_as_delete_and_rename_keep_library_and_running_show_apart() {
+    let test = crate::store::test_support::TestStore::new();
+    let store = test.store.clone();
+    let original = empty_show();
+    let mut engine = start(config(8, Some(store.clone())), original.clone(), ()).unwrap();
+    let control = &mut engine.control;
+    let now = Instant::now();
+    let client = ClientId(1);
+    let mut out = vec![];
+    control.handle(
+        Origin::Client(client),
+        Request::Subscribe(Subscribe {
+            state: StateMode::Snapshot,
+            meters: vec![],
+            telemetry: false,
+            midi: false,
+            ..Subscribe::default()
+        }),
+        now,
+        &mut out,
+    );
+
+    // New: a new ID, the old rate and clock, the starter sized from the
+    // engine's two inputs and two outputs. It is not stored.
+    let response = request(
+        control,
+        Request::Show(ShowRequest::New {
+            name: "Front".into(),
+            starter: Starter::FrontOfHouse,
+        }),
+        now,
+    );
+    assert_eq!(response, Response::Committed(control.revision()));
+    let new = control.show().clone();
+    assert_ne!(new.id, original.id);
+    assert_eq!(new.name, "Front");
+    assert_eq!((new.rate, &new.clock), (original.rate, &original.clock));
+    assert_eq!(new.patch.inputs.len(), 2);
+    assert!(store.list().unwrap().is_empty());
+
+    // SaveAs: the running show gets a new ID and is stored; the earlier
+    // entry stays.
+    assert_eq!(
+        request(control, Request::Show(ShowRequest::Save), now),
+        Response::Done
+    );
+    let response = request(
+        control,
+        Request::Show(ShowRequest::SaveAs {
+            name: "Front copy".into(),
+        }),
+        now,
+    );
+    assert_eq!(response, Response::Committed(control.revision()));
+    let copy = control.show().clone();
+    assert_ne!(copy.id, new.id);
+    assert_eq!(copy.channels, new.channels);
+    assert_eq!(store.load(copy.id).unwrap(), copy);
+    assert_eq!(store.load(new.id).unwrap().name, "Front");
+
+    // Rename of a stored show that is not running changes only the library.
+    let revision = control.revision();
+    assert_eq!(
+        request(
+            control,
+            Request::Show(ShowRequest::Rename {
+                show: new.id,
+                name: "Front A".into(),
+            }),
+            now,
+        ),
+        Response::Done
+    );
+    assert_eq!(store.load(new.id).unwrap().name, "Front A");
+    assert_eq!(control.revision(), revision);
+
+    // Rename of the running show renames it too, as a RenameShow edit.
+    out.clear();
+    let response = control.handle(
+        Origin::Local,
+        Request::Show(ShowRequest::Rename {
+            show: copy.id,
+            name: "Front B".into(),
+        }),
+        now,
+        &mut out,
+    );
+    assert_eq!(response, Response::Committed(control.revision()));
+    assert_eq!(control.show().name, "Front B");
+    assert_eq!(store.load(copy.id).unwrap().name, "Front B");
+    assert!(matches!(
+        &out[..],
+        [Outgoing { to, message: EngineMessage::Delta(delta) }]
+            if *to == client
+                && delta.change == Change::Edits(vec![Edit::RenameShow("Front B".into())])
+    ));
+
+    // Delete removes the entry, not the running show. A missing ID fails.
+    let running = control.show().clone();
+    assert_eq!(
+        request(control, Request::Show(ShowRequest::Delete(copy.id)), now),
+        Response::Done
+    );
+    assert_eq!(control.show(), &running);
+    assert!(matches!(
+        store.load(copy.id),
+        Err(crate::store::StoreError::NotFound(_))
+    ));
+    assert_eq!(
+        request(control, Request::Show(ShowRequest::Delete(copy.id)), now),
+        Response::Failed(Failure::ShowNotFound)
+    );
+    assert_eq!(
+        request(
+            control,
+            Request::Show(ShowRequest::Rename {
+                show: copy.id,
+                name: "Gone".into(),
+            }),
+            now,
+        ),
+        Response::Failed(Failure::ShowNotFound)
+    );
+    let names: Vec<String> = store.list().unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(names, ["Front A"]);
 }
 
 #[test]
@@ -1320,6 +1458,7 @@ fn meter_intervals_drain_strips_without_subscribers() {
             meters: vec![strip],
             telemetry: false,
             midi: false,
+            ..Subscribe::default()
         }),
         now,
         &mut vec![],
@@ -1461,4 +1600,808 @@ fn unadmitted_budget_start_recovers_after_removing_the_costly_strip() {
         Response::Accepted(_)
     ));
     assert!(engine.control.unadmitted().is_none());
+}
+
+/// A width change that does not fit the DSP budget is refused and names
+/// the strip. The show, the revision and the running plan stay, and the
+/// audio goes on as before.
+#[test]
+fn a_width_change_over_the_budget_keeps_the_running_plan_and_the_audio() {
+    let mut show = show_with_channel(channel("Grows"));
+    let id = show.channels[0].id;
+    show.patch.inputs.push(lambda_model::InputPatch {
+        channel: id,
+        side: SourceSide::A,
+        input: lambda_model::IoChannel(0),
+    });
+    show.patch.outputs.push(lambda_model::OutputPatch {
+        source: OutputSource::Direct {
+            channel: id,
+            tap: lambda_model::DirectTap::PostFader,
+        },
+        output: lambda_model::IoChannel(0),
+    });
+    let mut config = config(8, None);
+    // Every op of the show is free, but a stereo strip needs more than the
+    // budget of a block.
+    let ops = HashMap::from([
+        (Op::Strip(Width::Mono), 0),
+        (Op::Strip(Width::Stereo), 1_000_000_000),
+        (Op::Source(Width::Mono), 0),
+        (Op::Source(Width::Stereo), 0),
+        (Op::IoChannel, 0),
+    ]);
+    config.costs = CostModel::measured(config.plan.rate, config.plan.block, ops, vec![0]);
+    let mut engine = start(config, show.clone(), ()).unwrap();
+    assert_eq!(engine.control.unadmitted(), None);
+    let input = [0.5; 128];
+    let (mut left, mut right) = ([0.0; 128], [0.0; 128]);
+    let mut play = |engine: &mut Engine| {
+        for _ in 0..4 {
+            engine
+                .io
+                .process_planar(&[&input, &input], &mut [&mut left, &mut right]);
+            assert_eq!(engine.lead.step(), Step::Ran);
+        }
+        (left, right)
+    };
+    let before = play(&mut engine);
+    assert_eq!(before.0, [0.5; 128], "the mono channel plays at unity");
+    let running = engine.control.plans.back().unwrap().id();
+
+    let response = request(
+        &mut engine.control,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::SetWidth {
+                strip: StripRef::Channel(id),
+                width: Width::Stereo,
+            }],
+        }),
+        Instant::now(),
+    );
+    let Response::Rejected(rejected) = response else {
+        panic!("expected a budget rejection, got {response:?}");
+    };
+    let budget = rejected
+        .reasons
+        .iter()
+        .find(|reason| reason.limit == Limit::DspBudget)
+        .unwrap();
+    assert_eq!(budget.objects, vec![ObjectRef::Channel(id)]);
+    assert_eq!(engine.control.show(), &show);
+    assert_eq!(engine.control.revision(), Revision(0));
+    assert_eq!(engine.control.plans.len(), 1);
+    assert_eq!(engine.control.plans.back().unwrap().id(), running);
+    assert_eq!(play(&mut engine), before, "the audio goes on as before");
+}
+
+/// Each preset request gets its answer, the running show and its revision
+/// do not change, and an engine with no store still lists and reads the
+/// factory presets.
+#[test]
+fn preset_requests_are_answered_with_and_without_a_store() {
+    use lambda_model::{
+        FxKind, ParamValues, Preset, PresetBody, PresetFx, PresetId, factory_presets,
+    };
+    use lambda_protocol::{PresetFilter, PresetRequest};
+
+    let path = std::env::temp_dir().join(format!("lambda-control-presets-{}", ShowId::generate()));
+    let store = ShowStore::open(&path).unwrap();
+    let show = empty_show();
+    let mut engine = start(config(8, Some(store)), show.clone(), ()).unwrap();
+    let now = Instant::now();
+    let ask =
+        |engine: &mut Engine, preset| request(&mut engine.control, Request::Preset(preset), now);
+    let mine = Preset {
+        id: PresetId::generate(),
+        name: "Vocal comp".into(),
+        factory: false,
+        body: PresetBody::Fx(PresetFx {
+            kind: FxKind::Compressor,
+            params: ParamValues::defaults(FxKind::Compressor),
+            bypass: false,
+            plugin: None,
+            disabled: false,
+        }),
+    };
+    let factory = factory_presets().next().unwrap();
+    let list = PresetRequest::List {
+        filter: PresetFilter::Kind(FxKind::Compressor),
+        offset: 0,
+    };
+    assert_eq!(
+        ask(&mut engine, PresetRequest::Save(Box::new(mine.clone()))),
+        Response::Done
+    );
+    assert!(matches!(
+        ask(&mut engine, list.clone()),
+        Response::PresetList(page) if page.entries.iter().any(|entry| entry.id == mine.id)
+    ));
+    assert_eq!(
+        ask(&mut engine, PresetRequest::Get(mine.id)),
+        Response::Preset(Box::new(mine.clone()))
+    );
+    assert_eq!(
+        ask(
+            &mut engine,
+            PresetRequest::Rename {
+                preset: mine.id,
+                name: "Lead comp".into()
+            }
+        ),
+        Response::Done
+    );
+    assert_eq!(
+        ask(&mut engine, PresetRequest::Delete(mine.id)),
+        Response::Done
+    );
+    assert_eq!(
+        ask(&mut engine, PresetRequest::Get(mine.id)),
+        Response::Failed(Failure::PresetNotFound)
+    );
+    assert_eq!(
+        ask(&mut engine, PresetRequest::Delete(factory.id)),
+        Response::Failed(Failure::ReadOnly)
+    );
+    let mut nameless = mine.clone();
+    nameless.name.clear();
+    assert_eq!(
+        ask(&mut engine, PresetRequest::Save(Box::new(nameless))),
+        Response::Failed(Failure::BadDocument)
+    );
+    assert_eq!(engine.control.show(), &show);
+    assert_eq!(engine.control.revision(), Revision(0));
+    engine.control.shutdown();
+    std::fs::remove_dir_all(path).unwrap();
+
+    let mut alone = start(config(8, None), show, ()).unwrap();
+    assert!(matches!(
+        ask(&mut alone, list),
+        Response::PresetList(page) if page.entries.iter().all(|entry| entry.factory)
+            && !page.entries.is_empty()
+    ));
+    assert_eq!(
+        ask(&mut alone, PresetRequest::Get(factory.id)),
+        Response::Preset(Box::new(factory))
+    );
+    assert_eq!(
+        ask(&mut alone, PresetRequest::Save(Box::new(mine))),
+        Response::Failed(Failure::Storage)
+    );
+}
+
+/// A show with one channel and scenes 1, 2 and 5 that store its fader at
+/// -10, -20 and -30 dB, with `ramp`. The fader is at 0 dB.
+fn pointer_fixture(ramp: Ramp) -> (Show, ParamRef, [SceneId; 3]) {
+    let mut show = show_with_channel(channel("One"));
+    let fader = ParamRef::Channel(show.channels[0].id, ChannelParam::Fader);
+    let scope = RecallScope(vec![ScopeRule {
+        strips: StripSet::All,
+        groups: GroupSet::EMPTY.with(ParamGroup::FaderMute),
+    }]);
+    let scenes = [
+        SceneId::generate(),
+        SceneId::generate(),
+        SceneId::generate(),
+    ];
+    for (id, (number, db)) in scenes.iter().zip([(1, -10.0), (2, -20.0), (5, -30.0)]) {
+        show.channels[0].fader_db = db;
+        let scene = Scene::capture(&show, *id, number, "", ramp, scope.clone());
+        show.scenes.push(scene);
+    }
+    show.channels[0].fader_db = 0.0;
+    (show, fader, scenes)
+}
+
+fn scene(control: &mut EngineControl, scene: SceneRequest, now: Instant) -> Response {
+    request(control, Request::Scene(scene), now)
+}
+
+fn fader_db(control: &EngineControl) -> f32 {
+    control.show().channels[0].fader_db
+}
+
+fn pointers(last: Option<SceneId>, next: Option<SceneId>, undo: bool) -> ScenePointers {
+    ScenePointers { last, next, undo }
+}
+
+/// Go recalls the next scene and moves the pointers in number order, over
+/// the gap from 2 to 5. Past the last scene there is no next scene, and Go
+/// fails and changes nothing. Every client's copy, replayed from its
+/// deltas, follows.
+#[test]
+fn go_recalls_the_next_scene_and_moves_the_pointers_for_every_client() {
+    let now = Instant::now();
+    let (show, _, [one, two, five]) = pointer_fixture(Ramp::ZERO);
+    let mut engine = engine(show.clone(), 32);
+    let mut out = vec![];
+    let clients = [ClientId(1), ClientId(2)];
+    for client in clients {
+        engine.control.handle(
+            Origin::Client(client),
+            Request::Subscribe(Subscribe {
+                state: StateMode::Snapshot,
+                ..Subscribe::default()
+            }),
+            now,
+            &mut out,
+        );
+    }
+    let control = &mut engine.control;
+    assert!(matches!(
+        scene(control, SceneRequest::SetNext(Some(one)), now),
+        Response::Committed(_)
+    ));
+    for (recalled, db, next) in [
+        (one, -10.0, Some(two)),
+        (two, -20.0, Some(five)),
+        (five, -30.0, None),
+    ] {
+        let response = control.handle(
+            Origin::Local,
+            Request::Scene(SceneRequest::Go),
+            now,
+            &mut out,
+        );
+        assert_eq!(response, Response::Committed(control.revision()));
+        assert_eq!(fader_db(control), db);
+        assert_eq!(
+            control.show().pointers,
+            pointers(Some(recalled), next, true)
+        );
+    }
+    let (before, revision) = (control.show().clone(), control.revision());
+    assert_eq!(
+        control.handle(
+            Origin::Local,
+            Request::Scene(SceneRequest::Go),
+            now,
+            &mut out
+        ),
+        Response::Failed(Failure::NothingToRecall)
+    );
+    assert_eq!((control.show(), control.revision()), (&before, revision));
+    for client in clients {
+        let mut copy = show.clone();
+        for outgoing in out.iter().filter(|outgoing| outgoing.to == client) {
+            if let EngineMessage::Delta(delta) = &outgoing.message {
+                copy.apply_change(&delta.change).unwrap();
+            }
+        }
+        assert_eq!(&copy, control.show(), "{client:?}");
+    }
+}
+
+/// Next and Previous move only the next scene. Next goes from none to the
+/// first scene and from the last to none; Previous goes from none to the
+/// last scene and stays on the first. A move that changes nothing commits
+/// nothing and answers `Done`.
+#[test]
+fn next_and_previous_move_the_next_scene_without_a_recall() {
+    let now = Instant::now();
+    let (show, _, [one, two, five]) = pointer_fixture(Ramp::ZERO);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    for expected in [Some(one), Some(two), Some(five), None, Some(one)] {
+        scene(control, SceneRequest::Next, now);
+        assert_eq!(control.show().pointers.next, expected);
+    }
+    scene(control, SceneRequest::SetNext(None), now);
+    for expected in [Some(five), Some(two), Some(one), Some(one)] {
+        scene(control, SceneRequest::Previous, now);
+        assert_eq!(control.show().pointers.next, expected);
+    }
+    let revision = control.revision();
+    assert_eq!(scene(control, SceneRequest::Previous, now), Response::Done);
+    assert_eq!(control.revision(), revision);
+    assert_eq!(fader_db(control), 0.0, "no recall");
+    assert_eq!(control.show().pointers.last, None);
+}
+
+/// A recall from the list sets the same pointers as Go: Go then goes on
+/// after the recalled scene.
+#[test]
+fn a_plain_recall_sets_the_pointers() {
+    let now = Instant::now();
+    let (show, _, [_, two, five]) = pointer_fixture(Ramp::ZERO);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::Recall(two), now);
+    assert_eq!(
+        control.show().pointers,
+        pointers(Some(two), Some(five), true)
+    );
+    scene(control, SceneRequest::Go, now);
+    assert_eq!(fader_db(control), -30.0);
+}
+
+/// Undo sets back what the recall changed, over the scene's ramp, also a
+/// value that the operator changed after the recall, and puts the pointers
+/// back. One level: a second Undo fails and changes nothing.
+#[test]
+fn undo_takes_back_the_last_recall_with_its_ramp_and_pointers() {
+    let now = Instant::now();
+    let (mut show, fader, [one, two, _]) = pointer_fixture(Ramp::from_ms(1_000).unwrap());
+    show.channels[0].fader_db = -6.0;
+    show.pointers = pointers(None, Some(two), false);
+    let mut engine = engine(show, 32);
+    let control = &mut engine.control;
+    // Full rings keep the DSP records here, where the test reads them.
+    fill_params(control);
+    assert_eq!(
+        scene(control, SceneRequest::Undo, now),
+        Response::Failed(Failure::NothingToRecall)
+    );
+    scene(control, SceneRequest::Recall(one), now);
+    control.tick(now + Duration::from_secs(1), &mut vec![]);
+    request(
+        control,
+        Request::Set(vec![set(fader, ParamValue::Number(-3.0))]),
+        now + Duration::from_secs(1),
+    );
+    let at = now + Duration::from_secs(2);
+    assert!(matches!(
+        scene(control, SceneRequest::Undo, at),
+        Response::Committed(_)
+    ));
+    assert_eq!(fader_db(control), -6.0, "the show holds the target at once");
+    assert_eq!(control.show().pointers, pointers(None, Some(two), false));
+    let slot = control.plans.back().unwrap().param_slot(&fader).unwrap();
+    control.tick(at + Duration::from_millis(500), &mut vec![]);
+    let halfway = control
+        .waiting
+        .iter()
+        .find(|record| record.slot == slot)
+        .unwrap();
+    assert_eq!(
+        halfway.value,
+        ParamValue::Number(-4.5),
+        "the ramp runs from -3 dB"
+    );
+    control.tick(at + Duration::from_secs(1), &mut vec![]);
+    let end = control
+        .waiting
+        .iter()
+        .find(|record| record.slot == slot)
+        .unwrap();
+    assert_eq!(end.value, ParamValue::Number(-6.0));
+
+    let (before, revision) = (control.show().clone(), control.revision());
+    assert_eq!(
+        scene(control, SceneRequest::Undo, at),
+        Response::Failed(Failure::NothingToRecall)
+    );
+    assert_eq!((control.show(), control.revision()), (&before, revision));
+}
+
+/// A second recall replaces the record, so Undo goes back to the values
+/// between the two recalls.
+#[test]
+fn a_new_recall_replaces_the_undo_record() {
+    let now = Instant::now();
+    let (show, _, [one, two, five]) = pointer_fixture(Ramp::ZERO);
+    let mut engine = engine(show, 32);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::Recall(one), now);
+    scene(control, SceneRequest::Recall(five), now);
+    scene(control, SceneRequest::Undo, now);
+    assert_eq!(fader_db(control), -10.0);
+    assert_eq!(
+        control.show().pointers,
+        pointers(Some(one), Some(two), false)
+    );
+}
+
+/// The record goes, with the undo flag in the same commit, when an edit
+/// removes an object that it names, and when a show loads. A loaded show
+/// that was saved with the flag set starts without it.
+#[test]
+fn a_removal_or_a_show_load_drops_the_undo_record() {
+    let now = Instant::now();
+    let (show, _, [one, two, _]) = pointer_fixture(Ramp::ZERO);
+    let channel_id = show.channels[0].id;
+    let path = std::env::temp_dir().join(format!("lambda-control-undo-{}", ShowId::generate()));
+    let store = ShowStore::open(&path).unwrap();
+    let mut engine = start(config(32, Some(store)), show, ()).unwrap();
+    let control = &mut engine.control;
+    let transact = |control: &mut EngineControl, edits| {
+        let base = control.revision();
+        request(
+            control,
+            Request::Transaction(Transaction { base, edits }),
+            now,
+        )
+    };
+
+    // The record names the fader and scene 2, the next scene before the
+    // recall. An edit that removes another object keeps it.
+    scene(control, SceneRequest::SetNext(Some(two)), now);
+    scene(control, SceneRequest::Recall(one), now);
+    let other = channel("Other");
+    let other_id = other.id;
+    transact(
+        control,
+        vec![Edit::AddChannel {
+            channel: other,
+            at: 1,
+        }],
+    );
+    transact(control, vec![Edit::RemoveChannel(other_id)]);
+    assert!(control.show().pointers.undo);
+
+    let base = control.revision();
+    assert!(matches!(
+        transact(control, vec![Edit::RemoveScene(two)]),
+        Response::Accepted(_)
+    ));
+    assert!(!control.show().pointers.undo);
+    assert_eq!(control.revision(), base.next(), "one commit");
+    assert_eq!(
+        scene(control, SceneRequest::Undo, now),
+        Response::Failed(Failure::NothingToRecall)
+    );
+
+    // So does a removal of the channel whose fader the recall changed.
+    let fader = ParamRef::Channel(channel_id, ChannelParam::Fader);
+    request(
+        control,
+        Request::Set(vec![set(fader, ParamValue::Number(0.0))]),
+        now,
+    );
+    scene(control, SceneRequest::Recall(one), now);
+    assert!(control.show().pointers.undo);
+    transact(control, vec![Edit::RemoveChannel(channel_id)]);
+    assert!(!control.show().pointers.undo);
+
+    // And a show load, also of a show saved with the flag set.
+    let (show, _, [one, ..]) = pointer_fixture(Ramp::ZERO);
+    let id = show.id;
+    control.install_show(show, now, &mut vec![]);
+    scene(control, SceneRequest::Recall(one), now);
+    assert!(control.show().pointers.undo);
+    assert_eq!(
+        request(control, Request::Show(ShowRequest::Save), now),
+        Response::Done
+    );
+    assert!(matches!(
+        request(control, Request::Show(ShowRequest::Load(id)), now),
+        Response::Committed(_)
+    ));
+    assert!(!control.show().pointers.undo);
+    assert_eq!(
+        scene(control, SceneRequest::Undo, now),
+        Response::Failed(Failure::NothingToRecall)
+    );
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Soft keys are surface state that the engine only keeps: putting,
+/// moving and removing one commits with no new plan, as a layer edit does.
+#[test]
+fn soft_key_edits_commit_without_a_plan() {
+    use lambda_model::{MidiAction, SoftKey, SoftKeyAction, SoftKeyId};
+
+    let mut engine = engine(show_with_channel(channel("One")), 16);
+    let now = Instant::now();
+    let mute = ParamRef::Channel(engine.control.show().channels[0].id, ChannelParam::Mute);
+    let key = |action| SoftKey {
+        id: SoftKeyId::generate(),
+        label: String::new(),
+        colour: None,
+        action,
+    };
+    let (toggle, clear) = (
+        key(SoftKeyAction::Control(MidiAction::Toggle(mute))),
+        key(SoftKeyAction::ClearSolo),
+    );
+    let edits = [
+        vec![
+            Edit::PutSoftKey {
+                key: toggle.clone(),
+                at: 0,
+            },
+            Edit::PutSoftKey {
+                key: clear.clone(),
+                at: 1,
+            },
+        ],
+        vec![Edit::MoveSoftKey {
+            key: clear.id,
+            to: 0,
+        }],
+        vec![Edit::RemoveSoftKey(toggle.id)],
+    ];
+    for (revision, edits) in (1..).zip(edits) {
+        let transaction = Transaction {
+            base: Revision(revision - 1),
+            edits,
+        };
+        let response = request(&mut engine.control, Request::Transaction(transaction), now);
+        assert!(
+            matches!(&response, Response::Accepted(accepted) if accepted.revision == Revision(revision)),
+            "{response:?}"
+        );
+    }
+    assert_eq!(engine.control.show().soft_keys, [clear]);
+    assert_eq!(engine.control.plans.len(), 1, "no new plan");
+}
+
+/// The compressor values of the key listen test: a key high-pass at 2 kHz.
+const LISTEN_VALUES: [(u16, f32); 4] = [(1, -40.0), (2, 20.0), (8, 1.0), (9, 2_000.0)];
+
+/// Music on input 0 with a compressor keyed from the voice on input 1, a
+/// direct output of the music on output 0 and the cue bus on outputs 2 and
+/// 3. Returns the show and the compressor.
+fn listen_show() -> (Show, lambda_model::FxId) {
+    use lambda_dsp::FxKind;
+    use lambda_model::{DirectTap, FxId, FxInstance, KeySource, OutputPatch};
+
+    let mut show = empty_show();
+    let mut music = channel("music");
+    let voice = channel("voice");
+    let mut compressor = FxInstance::new(FxId::generate(), FxKind::Compressor, Width::Mono);
+    for (id, value) in LISTEN_VALUES {
+        compressor.params.0.insert(lambda_dsp::ParamId(id), value);
+    }
+    compressor.key = Some(KeySource {
+        strip: StripRef::Channel(voice.id),
+        tap: DirectTap::PreFader,
+    });
+    music.inserts[0] = Some(compressor.id);
+    for (channel, input) in [(music.id, 0), (voice.id, 1)] {
+        show.patch.inputs.push(lambda_model::InputPatch {
+            channel,
+            side: SourceSide::A,
+            input: lambda_model::IoChannel(input),
+        });
+    }
+    show.patch.outputs.push(OutputPatch {
+        source: OutputSource::Direct {
+            channel: music.id,
+            tap: DirectTap::PostFader,
+        },
+        output: lambda_model::IoChannel(0),
+    });
+    show.patch.outputs.push(OutputPatch {
+        source: OutputSource::Cue,
+        output: lambda_model::IoChannel(2),
+    });
+    let fx = compressor.id;
+    show.channels.extend([music, voice]);
+    show.fx.push(compressor);
+    show.validate().unwrap();
+    (show, fx)
+}
+
+/// Key listen (architecture section 5, "Side-chain keys"): while a client
+/// listens, the cue bus plays the instance's key after its key filter, on
+/// both sides of a mono key; the audience output does not change; a new
+/// subscription without it, or the client's disconnect, ends it.
+#[test]
+fn key_listen_plays_the_filtered_key_on_the_cue_bus_until_the_client_goes() {
+    use lambda_dsp::{Fx, FxKind, KernelConfig};
+
+    const FRAMES: usize = 128;
+    let (show, fx) = listen_show();
+    let start_engine = || {
+        let mut config = config(8, None);
+        config.plan.io.outputs = 4;
+        start(config, show.clone(), ()).unwrap()
+    };
+    let mut listening = start_engine();
+    let mut plain = start_engine();
+    let subscribe = |listen| {
+        Request::Subscribe(Subscribe {
+            listen,
+            ..Subscribe::default()
+        })
+    };
+    let now = Instant::now();
+    let client = ClientId(3);
+    let respond = |engine: &mut Engine, request| {
+        engine
+            .control
+            .handle(Origin::Client(client), request, now, &mut vec![])
+    };
+    assert!(matches!(
+        respond(&mut listening, subscribe(Some(fx))),
+        Response::Subscribed(_)
+    ));
+
+    // The reference kernel: the same instance on the same key.
+    let kernel_config = KernelConfig::new(SampleRate::Hz48000, Width::Mono, FRAMES).unwrap();
+    let mut reference = Fx::new(FxKind::Compressor, &kernel_config).unwrap();
+    for (id, value) in LISTEN_VALUES {
+        reference.set_param(lambda_dsp::ParamId(id), value);
+    }
+    reference.reset();
+
+    let music_in = [0.1_f32; FRAMES];
+    let key = |block: usize| -> Vec<f32> {
+        (0..FRAMES)
+            .map(|n| {
+                if (block * FRAMES + n).is_multiple_of(3) {
+                    0.5
+                } else {
+                    -0.25
+                }
+            })
+            .collect()
+    };
+    let mut expected = [vec![0.0; FRAMES], vec![0.0; FRAMES]];
+    let run = |engine: &mut Engine, block: usize| -> [Vec<f32>; 4] {
+        let mut outputs = [[0.0_f32; FRAMES]; 4];
+        let voice_in = key(block);
+        let [a, b, c, d] = &mut outputs;
+        engine
+            .io
+            .process_planar(&[&music_in, &voice_in], &mut [a, b, c, d]);
+        assert_eq!(engine.lead.step(), Step::Ran);
+        outputs.map(|output| output.to_vec())
+    };
+    for block in 0..8 {
+        let heard = run(&mut listening, block);
+        let audience = run(&mut plain, block);
+        assert_eq!(heard[0], audience[0], "listen never changes another output");
+        // The cue output plays the block before: the engine's one block.
+        if block > 0 {
+            for (side, expected) in heard[2..].iter().zip(&expected) {
+                for (got, want) in side.iter().zip(expected) {
+                    assert!((got - want).abs() < 1e-6, "{got} != {want}");
+                }
+            }
+        }
+        let mut audio = music_in;
+        let voice_in = key(block);
+        let [left, right] = &mut expected;
+        reference.process_keyed(
+            &mut [&mut audio],
+            Some(&[&voice_in]),
+            Some(&mut [left, right]),
+        );
+        right.copy_from_slice(left);
+    }
+    assert!(
+        expected[0]
+            .iter()
+            .zip(key(7))
+            .any(|(filtered, raw)| *filtered != raw)
+    );
+    let cue_after = |engine: &mut Engine, from: usize| {
+        (from..from + 3)
+            .map(|block| run(engine, block))
+            .last()
+            .map(|outputs| outputs[2].iter().all(|sample| *sample == 0.0))
+    };
+
+    // A subscription without listen ends it; with it again, it plays.
+    respond(&mut listening, subscribe(None));
+    assert_eq!(cue_after(&mut listening, 8), Some(true));
+    respond(&mut listening, subscribe(Some(fx)));
+    assert_eq!(cue_after(&mut listening, 11), Some(false));
+    // The client goes: the cue bus is silent again.
+    listening.control.disconnect(client);
+    assert_eq!(cue_after(&mut listening, 14), Some(true));
+}
+
+/// Talkback is held by the client whose set turned it on: when that client
+/// detaches, the next tick turns it off in one commit, also seen by the
+/// other clients. A detach of another client, or talkback from the host
+/// (MIDI, OSC), leaves it on.
+#[test]
+fn talkback_ends_when_the_client_that_turned_it_on_detaches() {
+    use lambda_model::TalkbackParam;
+
+    let mut engine = engine(empty_show(), 8);
+    let now = Instant::now();
+    let talk = |on| {
+        Request::Set(vec![set(
+            ParamRef::Talkback(TalkbackParam::On),
+            ParamValue::Switch(on),
+        )])
+    };
+    let (talker, watcher) = (ClientId(1), ClientId(2));
+    let mut out = Vec::new();
+    let subscribe = Request::Subscribe(Subscribe {
+        state: StateMode::Snapshot,
+        ..Subscribe::default()
+    });
+    engine
+        .control
+        .handle(Origin::Client(watcher), subscribe, now, &mut out);
+    let response = engine
+        .control
+        .handle(Origin::Client(talker), talk(true), now, &mut out);
+    assert!(matches!(response, Response::Committed(_)));
+
+    engine.control.disconnect(watcher);
+    engine.control.tick(now, &mut out);
+    assert!(engine.control.show().talkback.on, "another client went");
+
+    let revision = engine.control.revision();
+    engine.control.disconnect(talker);
+    out.clear();
+    engine.control.tick(now, &mut out);
+    assert!(!engine.control.show().talkback.on);
+    assert_eq!(engine.control.revision(), revision.next());
+
+    request(&mut engine.control, talk(true), now);
+    engine.control.disconnect(talker);
+    engine.control.tick(now, &mut out);
+    assert!(engine.control.show().talkback.on, "a host talkback stays");
+}
+
+/// A show load clears both on switches, as a start does: a stored show
+/// never plays a tone or opens talkback when it loads.
+#[test]
+fn a_show_load_clears_the_generator_and_talkback() {
+    let path = std::env::temp_dir().join(format!("lambda-control-signals-{}", ShowId::generate()));
+    let store = ShowStore::open(&path).unwrap();
+    let mut stored = empty_show();
+    stored.generator.on = true;
+    stored.talkback.on = true;
+    let id = stored.id;
+    store.save(&stored).unwrap();
+    let mut engine = start(config(8, Some(store)), empty_show(), ()).unwrap();
+    let now = Instant::now();
+    let response = request(
+        &mut engine.control,
+        Request::Show(ShowRequest::Load(id)),
+        now,
+    );
+    assert!(matches!(response, Response::Committed(_)), "{response:?}");
+    assert_eq!(engine.control.show().id, id);
+    assert!(!engine.control.show().generator.on);
+    assert!(!engine.control.show().talkback.on);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+/// A disabled FX costs nothing, so a show over budget with it enabled
+/// starts. Enabling it is a recompile with admission: the refusal names the
+/// instance, and the show and the running plan do not change.
+#[test]
+fn enabling_an_fx_over_budget_is_refused_and_names_it() {
+    let mut show = show_with_channel(channel("Vox"));
+    let fx = lambda_model::FxInstance {
+        disabled: true,
+        ..lambda_model::FxInstance::new(
+            lambda_model::FxId::generate(),
+            lambda_dsp::FxKind::Compressor,
+            Width::Mono,
+        )
+    };
+    let id = fx.id;
+    show.channels[0].inserts[0] = Some(id);
+    show.fx.push(fx);
+    let mut config = config(8, None);
+    config.costs = CostModel::measured(
+        config.plan.rate,
+        config.plan.block,
+        HashMap::from([(
+            Op::Fx(lambda_dsp::FxKind::Compressor, Width::Mono),
+            1_000_000_000,
+        )]),
+        vec![0],
+    );
+    let mut engine = start(config, show.clone(), ()).expect("a disabled FX costs nothing");
+    let response = request(
+        &mut engine.control,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::SetFxDisabled {
+                fx: id,
+                disabled: false,
+            }],
+        }),
+        Instant::now(),
+    );
+    let Response::Rejected(rejected) = response else {
+        panic!("expected a budget rejection: {response:?}");
+    };
+    assert_eq!(rejected.reasons.len(), 1);
+    assert_eq!(rejected.reasons[0].limit, Limit::DspBudget);
+    assert_eq!(rejected.reasons[0].objects, [ObjectRef::Fx(id)]);
+    assert_eq!(engine.control.show(), &show);
+    assert_eq!(engine.control.plans.len(), 1, "the running plan stays");
 }

@@ -1,0 +1,243 @@
+//! The plug-in insert in the UI, against the fake engine: its name on the
+//! tiles, the generic page with the plug-in's flags and display texts, and
+//! the editor buttons.
+
+mod support;
+
+use lambda_model::{FxId, FxInstance, PluginParamId, Show, StripRef, Width};
+use lambda_protocol::{
+    ClockReport, EditorMode, EditorState, FxMeters, HostReport, InputReport, MeterFrame, ParamText,
+    PluginLive, PluginRequest, RackReport, RackState,
+};
+use lambda_ui::fake::fake_plugins;
+use lambda_ui::{FakeLink, Screen};
+use support::harness::{Harness, Painted, contains, find, shows};
+use support::{VOX, demo_show};
+
+/// The demo show with Glue Compressor in insert 2 of Vox, its own bypass
+/// at `bypass`.
+fn plugin_show(bypass: f32) -> (Show, FxId) {
+    let mut show = demo_show();
+    let (plugin, _) = fake_plugins().remove(0);
+    let mut fx = FxInstance::plugin(FxId::generate(), Width::Mono, plugin);
+    let data = fx.plugin.as_mut().unwrap();
+    data.values.0.insert(PluginParamId(6), bypass);
+    let id = fx.id;
+    show.channels[1].inserts[1] = Some(id);
+    show.fx.push(fx);
+    (show, id)
+}
+
+/// Opens the Strip screen at the plug-in's insert.
+fn open_page(fake: &FakeLink) -> (Harness, Vec<Painted>) {
+    let mut ui = Harness::new(fake);
+    ui.frames(4);
+    ui.app.view_mut().select(StripRef::Channel(VOX));
+    ui.app.view_mut().insert = Some(1);
+    let painted = ui.open(Screen::Strip);
+    (ui, painted)
+}
+
+/// The engine's live state of `fx` in one frame of detail meters.
+fn live(fake: &FakeLink, fx: FxId, editor: EditorState, texts: Vec<ParamText>) {
+    fake.send_meters(MeterFrame {
+        fx: vec![FxMeters {
+            fx,
+            input: vec![-20.0],
+            output: vec![-20.0],
+            values: vec![],
+            plugin: Some(PluginLive {
+                editor,
+                texts,
+                params: false,
+                touched: None,
+            }),
+        }],
+        ..MeterFrame::default()
+    });
+}
+
+fn text(id: u32, value: f32, text: &str) -> ParamText {
+    ParamText {
+        id: PluginParamId(id),
+        value,
+        text: text.to_owned(),
+    }
+}
+
+/// Spec: every label of a plug-in insert names the plug-in, not the kind:
+/// the strip's insert tile, the insert block and the pop-out title.
+#[test]
+fn a_plugin_insert_shows_the_plugin_name() {
+    let (show, _) = plugin_show(0.0);
+    let fake = FakeLink::new(show);
+    let (mut ui, painted) = open_page(&fake);
+    assert!(
+        painted
+            .iter()
+            .filter(|line| line.text == "Glue Compressor")
+            .count()
+            >= 2,
+        "the block and the page"
+    );
+    assert!(!shows(&painted, "Plug-in"));
+    let mixer = ui.open(Screen::Mixer);
+    assert!(shows(&mixer, "Glue Compressor"), "the strip's insert tile");
+    assert!(!shows(&mixer, "Plug-in"));
+}
+
+/// Spec: the page leaves out a hidden parameter and the plug-in's own
+/// bypass, shows the plug-in's display text with the unit, a 1-step
+/// parameter as a toggle that reads the plug-in's text, and a read-only
+/// one as a value. A note says when the plug-in's own bypass is on.
+#[test]
+fn the_plugin_page_follows_the_plugins_flags_and_texts() {
+    let (show, id) = plugin_show(0.0);
+    let fake = FakeLink::new(show);
+    let (mut ui, painted) = open_page(&fake);
+    assert!(contains(&painted, "Threshold"));
+    assert!(!contains(&painted, "Oversampling"), "hidden");
+    assert!(!contains(&painted, "The plug-in's own bypass is on."));
+    assert!(shows(&painted, "0.50"), "no text yet: the normalized value");
+    assert!(shows(&painted, "Off"), "a 1-step parameter is a toggle");
+
+    live(
+        &fake,
+        id,
+        EditorState::None,
+        vec![
+            text(1, 0.5, "-12.0"),
+            text(2, 1.0, "100 %"),
+            text(3, 0.0, "Slow"),
+            text(5, 0.25, "3.1"),
+        ],
+    );
+    let painted = ui.frames(2);
+    for reading in ["-12.0 dB", "100 %", "Slow", "Gain reduction", "3.1 dB"] {
+        assert!(shows(&painted, reading), "{reading}");
+    }
+    assert!(!shows(&painted, "0.50"), "the plug-in's text replaces it");
+
+    ui.click(find(&painted, "Slow").center());
+    ui.frames(2);
+    let mode = fake
+        .show()
+        .fx(id)
+        .unwrap()
+        .plugin
+        .as_ref()
+        .unwrap()
+        .values
+        .0[&PluginParamId(3)];
+    assert_eq!(mode.to_bits(), 1.0_f32.to_bits(), "the toggle sets it on");
+
+    let (show, _) = plugin_show(1.0);
+    let bypassed = FakeLink::new(show);
+    let (_, painted) = open_page(&bypassed);
+    assert!(contains(&painted, "The plug-in's own bypass is on."));
+}
+
+/// Spec: "Open editor" shows only when the engine shows editors and the
+/// plug-in has one; it sends the request. While the window is open, "Show
+/// editor" and "Close editor" show. A UI on another machine says where the
+/// window opens. A double-click on the insert block opens the editor too.
+#[test]
+fn the_editor_buttons_need_the_capability_and_an_editor() {
+    let (show, id) = plugin_show(0.0);
+    let fake = FakeLink::new(show.clone());
+    let (mut ui, _) = open_page(&fake);
+    live(&fake, id, EditorState::Closed, vec![]);
+    assert!(!contains(&ui.frames(2), "Open editor"), "no capability");
+
+    let fake = FakeLink::new(show);
+    fake.set_editors(Some(EditorMode::Screen));
+    let (mut ui, _) = open_page(&fake);
+    live(&fake, id, EditorState::None, vec![]);
+    assert!(!contains(&ui.frames(2), "Open editor"), "no editor");
+
+    live(&fake, id, EditorState::Closed, vec![]);
+    let painted = ui.frames(2);
+    assert!(shows(&painted, "The window opens on the engine's screen."));
+    ui.click(find(&painted, "Open editor").center());
+    ui.frames(2);
+    assert_eq!(
+        fake.plugin_requests().last(),
+        Some(&PluginRequest::OpenEditor(id))
+    );
+
+    live(&fake, id, EditorState::Open, vec![]);
+    let painted = ui.frames(2);
+    assert!(shows(&painted, "Show editor"));
+    ui.click(find(&painted, "Close editor").center());
+    ui.frames(2);
+    assert_eq!(
+        fake.plugin_requests().last(),
+        Some(&PluginRequest::CloseEditor(id))
+    );
+
+    live(
+        &fake,
+        id,
+        EditorState::Failed("The plug-in did not open its window.".into()),
+        vec![],
+    );
+    assert!(shows(&ui.frames(2), "The plug-in did not open its window."));
+
+    // More than egui's triple-click time after the last click.
+    let block = find(&ui.frames(40), "Insert 2").center();
+    let before = fake.plugin_requests().len();
+    ui.double_click(block);
+    assert_eq!(
+        fake.plugin_requests()[before..],
+        [PluginRequest::OpenEditor(id)]
+    );
+
+    let local = FakeLink::new(plugin_show(0.0).0);
+    local.set_editors(Some(EditorMode::Screen));
+    local.set_local(true);
+    let (mut ui, _) = open_page(&local);
+    let fx = local.show().channels[1].inserts[1].unwrap();
+    live(&local, fx, EditorState::Closed, vec![]);
+    let painted = ui.frames(2);
+    assert!(shows(&painted, "Open editor"));
+    assert!(!shows(&painted, "The window opens on the engine's screen."));
+}
+
+/// Spec: beside the latency reserve, the page shows the latency that the
+/// rack reports and the latency that it declares (one block of 64 frames
+/// and the reserve), in frames and ms; in the warning colour when the
+/// report is above the reserve.
+#[test]
+fn the_plugin_page_shows_the_rack_latency() {
+    let (mut show, id) = plugin_show(0.0);
+    show.fx.last_mut().unwrap().plugin.as_mut().unwrap().reserve = 32;
+    let fake = FakeLink::new(show);
+    let report = |latency| HostReport {
+        clock: ClockReport::Running,
+        fault: None,
+        unadmitted: Vec::new(),
+        midi: InputReport::Off,
+        osc: InputReport::Off,
+        aes67: None,
+        racks: vec![RackReport {
+            fx: vec![id],
+            state: RackState::Running,
+            misses: 0,
+            faults: 0,
+            fallbacks: 0,
+            replacements: 0,
+            latency,
+            runtime: lambda_protocol::RuntimeKind::Linux,
+        }],
+        redundancy: None,
+        devices: None,
+        vm: None,
+    };
+    fake.send_host(report(24));
+    let (mut ui, painted) = open_page(&fake);
+    let line = "Reports 24 frames (0.50 ms) · rack declares 96 frames (2.00 ms)";
+    assert!(shows(&painted, line));
+    assert!(!contains(&painted, "The report is above the reserve"));
+    fake.send_host(report(40));
+    assert!(contains(&ui.frames(2), "The report is above the reserve"));
+}

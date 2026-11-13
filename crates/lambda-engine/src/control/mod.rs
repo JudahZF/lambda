@@ -20,7 +20,20 @@
 //!   hard caps at the new rate, without a plan. The old plan runs on, and
 //!   [`EngineControl::restart`] tells the host to start a new engine.
 //! - Edits that do not change the DSP graph (names, colours, scenes, safes,
-//!   templates, MIDI and OSC settings) commit without a new plan.
+//!   templates, MIDI and OSC settings, groups and their members, the solo
+//!   mode) commit without a new plan.
+//! - Groups: a plan has no DCA or mute group. Every fader and mute target
+//!   that goes to a plan is the acting value of its strip: its own value
+//!   with the values of its groups folded in. A group value, or a member
+//!   edit, becomes new fader and mute targets of the strips it touches.
+//! - Solo: in exclusive mode, a set that turns a solo on also turns every
+//!   other solo off, in the same commit. `ClearSolo` turns every solo off
+//!   in one commit.
+//! - Signals: a start and a show load clear the generator's and
+//!   talkback's on switches. The client whose set turned talkback on holds
+//!   it; when that client detaches, the next tick turns talkback off in one
+//!   commit. The cue dim target is the acting dim, with dim on talkback
+//!   folded in, as a group folds into the fader and mute targets.
 //! - A rejected transaction names, in its `dsp-budget` reason, the strips
 //!   and FX instances that it adds.
 //! - Parameter sets: apply to the show
@@ -38,15 +51,27 @@
 //!   The show and deltas hold final continuous targets; intermediate DSP
 //!   records do not add revisions. A recall changes mute-on at the start;
 //!   mute-off and all other switches change at the end.
+//! - A recall (`Recall` or `Go`, from any origin) commits its sets, then
+//!   one `SetScenePointers` edit, and keeps the undo record. Undo, Next,
+//!   Previous and `SetNext` commit that edit too; when the pointers stay
+//!   the same they commit nothing and answer `Done`.
 //! - Meters: about every [`METER_INTERVAL`], read the meters of the
 //!   installed plan ([`RuntimeLink::installed`](crate::runtime::RuntimeLink::installed))
 //!   once for the union of subscribed strips, and send each client its
-//!   strips.
+//!   strips, and its FX detail, cue, output and spectrum meters
+//!   (architecture section 5.2). A subscription change turns the FX detail
+//!   and output meters and the analyser slots on and off in every plan
+//!   that the lead may run; a new plan gets them before it is sent.
+//!   Spectrum taps get slots in client order; a tap past
+//!   [`SPECTRUM_TAPS`](crate::plan::SPECTRUM_TAPS) is refused
+//!   ([`TapLimit`](lambda_protocol::TapLimit)) until a slot frees.
 //! - Telemetry: about every [`TELEMETRY_INTERVAL`], from the pool telemetry
 //!   and the runtime counters.
 
+mod groups;
 mod history;
 mod ramp;
+mod spectrum;
 
 mod engine_control;
 

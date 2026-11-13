@@ -7,8 +7,8 @@
 //! uses the shortest of half and single precision that holds it exactly.
 //! Decoders ignore unknown map keys.
 //!
-//! The field codecs are for types that `lambda-dsp` owns. Use them with
-//! `#[cbor(with = "...")]`.
+//! The field codecs are for types that `lambda-dsp` owns, and for fields
+//! whose stored form needs a rule. Use them with `#[cbor(with = "...")]`.
 
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::encode::{Encoder, Error as EncodeError, Write};
@@ -131,6 +131,167 @@ pub mod floats {
             .array()?
             .ok_or_else(|| DecodeError::message("indefinite array").at(position))?;
         (0..len).map(|_| float::decode(d, ctx)).collect()
+    }
+}
+
+/// True if `value` is its type's default. Use it with `skip_if`: a key that
+/// holds its default is left out, so a document written before the key
+/// existed loads unchanged.
+pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+/// Codec for a `bool` key whose default is true. Use it with `has_nil`: the
+/// key is left out while true, and a missing key decodes as true.
+pub mod default_true {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+
+    /// Encodes `value`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &bool,
+        e: &mut Encoder<W>,
+        _: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        e.bool(*value)?.ok()
+    }
+
+    /// Decodes a value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<bool, DecodeError> {
+        d.bool()
+    }
+
+    /// The value of a missing key.
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<bool> {
+        Some(true)
+    }
+
+    /// True if the key is left out.
+    pub const fn is_nil(value: &bool) -> bool {
+        *value
+    }
+}
+
+/// Codec for a stereo width in percent whose default is 100. Use it with
+/// `has_nil`: the key is left out while 100, and a missing key decodes as
+/// 100. Values encode as [`float`] does.
+pub mod full_width {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
+
+    /// Encodes `value`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &f32,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        float::encode(value, e, ctx)
+    }
+
+    /// Decodes a value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
+        float::decode(d, ctx)
+    }
+
+    /// The value of a missing key.
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<f32> {
+        Some(100.0)
+    }
+
+    /// True if the key is left out.
+    pub fn is_nil(value: &f32) -> bool {
+        value.to_bits() == 100.0_f32.to_bits()
+    }
+}
+
+/// Codec for the cue bus dim level in dB, whose default is
+/// [`crate::range::DIM_DEFAULT_DB`]. Use it with `has_nil`: the key is left
+/// out at the default, and a missing key decodes as the default. Values
+/// encode as [`float`] does.
+pub mod dim_db {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
+    use crate::range::DIM_DEFAULT_DB;
+
+    /// Encodes `value`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &f32,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        float::encode(value, e, ctx)
+    }
+
+    /// Decodes a value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
+        float::decode(d, ctx)
+    }
+
+    /// The value of a missing key.
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<f32> {
+        Some(DIM_DEFAULT_DB)
+    }
+
+    /// True if the key is left out.
+    pub fn is_nil(value: &f32) -> bool {
+        value.to_bits() == DIM_DEFAULT_DB.to_bits()
+    }
+}
+
+/// Codec for [`lambda_dsp::base::StereoMode`]: its code, 0 to 5. CDDL
+/// `stereo-mode`.
+pub mod stereo_mode {
+    use lambda_dsp::base::StereoMode;
+
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+
+    /// Encodes `mode`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        mode: &StereoMode,
+        e: &mut Encoder<W>,
+        _: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        e.u8(mode.code())?.ok()
+    }
+
+    /// Decodes a mode.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error, or an unknown-variant error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<StereoMode, DecodeError> {
+        let position = d.position();
+        let code = d.u8()?;
+        StereoMode::from_code(code)
+            .ok_or_else(|| DecodeError::unknown_variant(i64::from(code)).at(position))
     }
 }
 
@@ -264,6 +425,52 @@ pub mod param_id {
     /// The decoder error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<ParamId, DecodeError> {
         d.u16().map(ParamId)
+    }
+}
+
+/// Codec for the insert positions of a channel or a bus. A strip has
+/// [`crate::STRIP_INSERTS`] positions. A document written while a strip
+/// could have 4 positions stores 4: they decode as those 4, then 4 empty.
+/// Other lengths decode unchanged, and validation refuses them.
+pub mod inserts {
+    use minicbor::{Decode, Encode};
+
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+    use crate::id::FxId;
+    use crate::strip::STRIP_INSERTS;
+
+    /// The length of an insert list in a document from before every strip
+    /// had [`STRIP_INSERTS`] positions.
+    const OLD_INSERTS: usize = 4;
+
+    /// Encodes `inserts`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        inserts: &[Option<FxId>],
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        inserts.encode(e, ctx)
+    }
+
+    /// Decodes an insert list, and fills a 4-position list to
+    /// [`STRIP_INSERTS`] with empty positions.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(
+        d: &mut Decoder<'_>,
+        ctx: &mut Ctx,
+    ) -> Result<Vec<Option<FxId>>, DecodeError> {
+        let mut inserts = Vec::<Option<FxId>>::decode(d, ctx)?;
+        if inserts.len() == OLD_INSERTS {
+            inserts.resize(usize::from(STRIP_INSERTS), None);
+        }
+        Ok(inserts)
     }
 }
 
