@@ -253,7 +253,11 @@ impl RackLane for Lane {
             }
             let timing = lane.completion_timing();
             if timing.is_valid() && timing.worker_claimed_tick != 0 {
-                let ticks = timing.completion_published_tick - timing.worker_claimed_tick;
+                // The ticks come from the worker's shared memory: a faulty
+                // worker must not make this subtraction overflow.
+                let ticks = timing
+                    .completion_published_tick
+                    .saturating_sub(timing.worker_claimed_tick);
                 self.shared
                     .times
                     .record(self.clock.ticks_to_duration(ticks));
