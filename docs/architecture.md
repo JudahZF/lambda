@@ -1640,6 +1640,17 @@ worker published later than the publication plus the capped window as a
 miss (`Read::Late`, the gate closes, the worker is replaced), as if the
 read came at the deadline. Products leave it `None`.
 
+**Block times.** At each `Ready` read the lane records the worker's time
+for the block, from its claim of the request to its completion (the bank's
+`BlockTiming`), in a histogram of relaxed atomics: 2 µs buckets to
+8.19 ms, the last bucket also holding every longer time, and the largest
+time exactly. No allocation, no lock. The lane also keeps its window
+there. `Plugins::take_block_times(strip)` reads and clears it on the
+control thread (the block count, the largest time, the 99th percentile
+to 2 µs, the window). The lane gives one time for the whole first
+segment, not one for each plug-in. Only the compatibility check reads it
+today.
+
 **Replacement.** A miss or a fault closes the lane's gate, and the lane asks
 for a quiet bank. When it is quiet, the supervisor stops the first
 segment's worker, resets the other bank, starts a new worker there with the
@@ -1813,6 +1824,45 @@ keeps the defaults of a newer Lambda until its operator changes a row.
 `--qualify` and `--plugin-workers` write the same file. A lower floor
 admits more plug-ins and can cause drop-outs.
 
+**Compatibility check** (`plugins::check`, `lambda-engine plugins check
+DIR`). It needs no audio device and opens no window on the desktop. It
+starts a `PluginHost` on a temporary data directory (a new catalogue and
+quarantine) that scans only `DIR` (`SupervisorConfig::folders`), with no
+plug-in cores. Its helper directory links the native helpers and the
+window streamer, and the Windows helpers only when `DIR` has a Windows
+bundle (`Contents/x86_64-win` and no code for this system) that runs here:
+otherwise no Wine prefix is prepared. The Wine scanner scans the prefix
+and `SUPERPOSITION_WINDOWS_VST3_PATH` only, and the workspace forbids the
+`unsafe` call that sets a variable, so the command runs itself again in a
+child process with `DIR` in that variable. On macOS a Windows bundle is
+reported as not run. Each insert-capable class gets its own rack in the
+offline engine (`check::rack_show`: one mono channel, the plug-in in
+insert 1), paced in real time by `check::Paced`, as `plugins_paced` does:
+one block per block period, the pacing thread with the device callback's
+real-time policy, native and Windows racks qualified at the block size
+with no floor. The input is a 1.5 kHz sine at 48 kHz (a 32-frame period)
+at −12 dBFS. The steps: the scan outcome and the quarantine record; the
+load (the rack runs); one block (the rack still runs, every sample
+finite) and the reported latency; the state save and its size against
+`MAX_PLUGIN_STATE_BYTES`; the round trip; the editor (Linux: open and
+close through `RackHost::editor` on the private display, skipped with
+the supervisor's note when the stream or Xvfb is missing; macOS: not
+checked, the window would open on the desktop); and the block times at
+each block size, over N blocks, with the rack's misses, faults and
+replacements. The round trip compares output blocks at the same sine
+phase after one second of audio: before the save, and after the restore.
+Between them it moves the first continuous writable parameter and saves
+again, because a save also stores the state in the show and a restore of
+the stored state changes nothing. It passes when the largest sample
+difference is at most twice the plug-in's own difference between two
+blocks one period apart, and at least 1e-4. A failed step skips the steps
+that need it; a crash, a hang or a load failure is recorded and the run
+goes on; each plug-in has a time limit. The report (`check::Report`,
+format 1) is JSON, with the Lambda version, the platform, the
+Superposition revision (the `rev` of `sp-supervisor` in the workspace
+manifest) and one entry per class, or per bundle without a class to run.
+The command exits with 0 when the check ran, also when plug-ins failed.
+
 **Real-time risk.** In P1, a worker replacement after a miss stalled the
 driver thread for up to 32 ms. Superposition's soak already ran its
 supervision on another thread, so supervision on the driver thread was not
@@ -1897,6 +1947,9 @@ interfaces are set, it attaches the Network screen once
   client change overwrites the same settings.
 - `render` runs a show file through the offline engine (`lambda_engine::offline`)
   from an input WAV to a 32-bit float WAV, with 64-frame blocks.
+- `plugins check DIR` runs the compatibility check of section 8.9
+  (`lambda_host::plugins::check::run`), prints the table and writes the
+  JSON report to `--report`.
 
 **Appliance (`nix/`).** The flake gives `packages.<linux>.lambda-engine`,
 `packages.<linux>.lambda-engine-tarball` and `nixosModules.default`
