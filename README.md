@@ -86,12 +86,15 @@ Dependencies outside this repository:
   builds Superposition's plug-in helpers from it.
 
 The plug-in tests run in the `plugins` shell: the JACK tests on Linux, and
-on macOS the paced tests, which need no audio device:
+on macOS the paced tests, which need no audio device. The check test
+(`plugins check` on the test plug-ins) needs no audio device and runs on
+both:
 
 ```sh
 nix develop .#plugins -c cargo test -p lambda-host --test plugins_jack -- --include-ignored
 nix develop .#plugins -c cargo test -p lambda-host --test plugins_editor -- --include-ignored
 nix develop .#plugins -c cargo test -p lambda-host --test plugins_paced -- --include-ignored
+nix develop .#plugins -c cargo test -p lambda-host --test plugins_check -- --include-ignored
 ```
 
 Some tests are `#[ignore]` because they need more than the build:
@@ -101,6 +104,7 @@ Some tests are `#[ignore]` because they need more than the build:
 | `lambda-host` `host_jack`, `e2e_remote_jack` | `jackd` from the dev shell. Each test starts a private server with the dummy driver. |
 | `lambda-host` `plugins_jack` (JACK tests) | The `plugins` dev shell: `jackd`, the plug-in helpers, the test plug-ins (built from source), the pinned Wine and Xvfb. The Wine prefix is kept in `LAMBDA_TEST_WINE_PREFIX` (default `$TMPDIR/lambda-test-wine`); the first run makes it, which takes a minute. |
 | `lambda-host` `plugins_editor` (Linux) | The `plugins` dev shell: the native plug-in helpers with the window streamer, the native test plug-ins, Xvfb, and `jackd` for the streamed-editor test. No Wine. The window opens on the private display, never on the desktop. |
+| `lambda-host` `plugins_check` | The `plugins` dev shell: the native plug-in helpers and the native test plug-ins; on Linux also Xvfb and the window streamer, for ZamComp's editor. No audio device, no Wine. The scan visits only a temporary folder with links to `LAMBDA_TEST_VST3` and one broken bundle. |
 | `lambda-host` `plugins_paced` (macOS) | The `plugins` dev shell on macOS: the native plug-in helpers and the native test plug-ins (built from source). No audio device. The scan visits only `LAMBDA_TEST_VST3`. |
 | `lambda-host` `midi_osc_control` (ALSA test) | Access to `/dev/snd/seq`. Without it, the test prints a skip message. |
 | `lambda-host` `server_control` (DNS-SD test) | A network interface with multicast. |
@@ -277,6 +281,7 @@ nix develop -c cargo run -p lambda-engine-bin -- calibrate
 nix develop -c cargo run -p lambda-engine-bin -- devices
 nix develop -c cargo run -p lambda-engine-bin -- midi
 nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav --output out.wav
+nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report report.json
 ```
 
 - `serve` runs until Ctrl-C or SIGTERM. Options: `--data-dir D`, `--port P`
@@ -333,6 +338,12 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   names for `--midi-output`.
 - `render` runs a show file through the offline engine and writes a 32-bit
   float WAV at the show's rate.
+- `plugins check DIR` checks each plug-in in `DIR` (see "Plug-ins" below).
+  It needs no audio device. Options: `--report FILE` (the JSON report),
+  `--block 32,64,128` (default 64), `--rate 48000|96000` (default 48000),
+  `--blocks N` (default 2000) and `--timeout SECONDS` for each plug-in
+  (default 120). It exits with 0 when the check ran, also when plug-ins
+  failed, and with 1 when it could not run (no folder, no helpers).
 
 **Plug-ins** (Linux and macOS) are installed on the machine, from the
 console or over SSH; there is no remote installer in v1. On Linux, put
@@ -366,6 +377,34 @@ nix build .#plugin-helpers -o result-helpers
 LAMBDA_PLUGIN_HELPERS=$PWD/result-helpers/libexec/lambda \
     nix develop -c cargo run --release -p lambda-engine-bin -- serve
 ```
+
+To check plug-ins before a show, run `lambda-engine plugins check DIR` on
+the folder that holds them, with the engine's helpers
+(`LAMBDA_PLUGIN_HELPERS`, as for `serve`). It scans only `DIR` into a
+temporary data directory, and runs each plug-in class in its own rack,
+with no audio device: the scan result and the quarantine, the load, one
+block of audio, the latency that the plug-in reports, the state size
+(against the show's limit), a state save and restore that must give the
+same output back, the editor (Linux only, on the private display), and
+the worker's time for a block (largest and 99th percentile) at each
+`--block` size. A plug-in that crashes, hangs or fails to load is
+recorded, and the check goes on. It prints a table, for example on the
+test plug-ins (Linux, `--block 32,64,128`):
+
+```text
+Plug-in         Platform  Scan       Load  Audio  Latency  State       Round trip  Editor  Block time max/p99 µs
+ZamComp         native    supported  pass  pass   0        pass 154 B  pass        pass    32: 6/6, 64: 12/8, 128: 10/10
+Lambda Test FX  native    supported  pass  pass   0        pass 115 B  pass        skip    32: 22/6, 64: 16/6, 128: 9/8
+```
+
+`--report FILE` writes the same as JSON (format 1, documented in
+`lambda_host::plugins::check::Report`): the Lambda version, the platform,
+the Superposition revision, and one entry per plug-in with each step's
+`status` (`pass`, `fail` or `skip`) and `detail`. On Linux, Windows
+plug-ins in `DIR` run under Wine when the helpers have the Windows
+worker. Set `SUPERPOSITION_WINE_PREFIX` to the engine's prefix to use its
+licences; without it the check makes a new prefix, which takes a minute.
+On macOS Windows plug-ins are reported as not run.
 
 On macOS the system places the plug-in workers (there are no plug-in
 cores), and the default DSP pool leaves one more performance core free

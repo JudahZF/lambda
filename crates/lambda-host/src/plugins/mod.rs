@@ -30,6 +30,7 @@
 //!   takes their input. Without the streamer, Linux shows no editors.
 
 mod catalog;
+pub mod check;
 mod lane;
 mod live;
 #[cfg(target_os = "linux")]
@@ -41,13 +42,13 @@ mod supervisor;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use lambda_engine::plan::Planar;
 use lambda_engine::rack::{PluginNews, Publish, RackHost, RackLane, RackSpec, Read};
-use lambda_model::{FxId, PluginParamId, PluginRef};
+use lambda_model::{FxId, PluginParamId, PluginRef, StripRef};
 use lambda_protocol::{EditorState, ParamText, PluginLive, PluginParam};
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
 
@@ -109,6 +110,7 @@ impl PluginHost {
                 shared,
                 generations,
                 next_rack: Arc::new(AtomicU64::new(1)),
+                lanes: Arc::default(),
                 window_cap,
                 #[cfg(target_os = "linux")]
                 stream: stream.as_ref().map(stream::EditorStream::handle),
@@ -138,6 +140,23 @@ impl Drop for PluginHost {
     }
 }
 
+/// The worker's times for a rack's blocks, from its claim of the request
+/// to its completion ([`Plugins::take_block_times`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockTimes {
+    /// The blocks that completed.
+    pub blocks: u64,
+    /// The largest time.
+    pub max: Duration,
+    /// The 99th percentile, to 2 µs.
+    pub p99: Duration,
+    /// The rack's window: how long after the publication the engine reads.
+    pub window: Duration,
+}
+
+/// An open lane and its strip.
+type OpenLane = (StripRef, Weak<LaneShared>);
+
 /// The engine's [`RackHost`]: a handle to the supervisor thread.
 #[derive(Clone)]
 pub struct Plugins {
@@ -145,6 +164,8 @@ pub struct Plugins {
     shared: Arc<Mutex<Shared>>,
     generations: Arc<AtomicU64>,
     next_rack: Arc<AtomicU64>,
+    /// The open lanes, for [`Plugins::take_block_times`].
+    lanes: Arc<Mutex<Vec<OpenLane>>>,
     /// [`SupervisorConfig::window_cap`].
     window_cap: Option<Duration>,
     /// The window stream's relay, when editors stream (Linux).
@@ -189,6 +210,16 @@ impl Plugins {
         lock(&self.shared).completed
     }
 
+    /// The worker's times for the blocks of the rack on `strip` since the
+    /// last take, and clears them. `None` when no lane of `strip` is open.
+    pub fn take_block_times(&self, strip: StripRef) -> Option<BlockTimes> {
+        let lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        let lane = (lanes.iter().rev())
+            .filter(|(on, _)| *on == strip)
+            .find_map(|(_, lane)| lane.upgrade())?;
+        Some(lane.times.take())
+    }
+
     /// The window stream's relay, when the host streams editors (Linux).
     #[cfg(target_os = "linux")]
     pub fn stream(&self) -> Option<&StreamHandle> {
@@ -215,6 +246,10 @@ impl Plugins {
             Arc::clone(&recovery),
         )?;
         let shared = Arc::new(LaneShared::default());
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        lanes.retain(|(_, lane)| lane.strong_count() > 0);
+        lanes.push((spec.strip, Arc::downgrade(&shared)));
+        drop(lanes);
         let lane = Lane::new(
             lane,
             Arc::clone(&shared),

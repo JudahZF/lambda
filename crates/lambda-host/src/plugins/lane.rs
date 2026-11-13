@@ -17,6 +17,10 @@
 //! - `fresh_worker` advances the bank handoff that the supervisor drives and
 //!   reports each worker that it installed once.
 //!
+//! Each ready read records the worker's time for the block, from its claim
+//! of the request to its completion, in a [`Histogram`] (the lane's block
+//! timing; `plugins check` reads it with [`super::Plugins::take_block_times`]).
+//!
 //! A measurement can cap the window (`SupervisorConfig::window_cap`). Then
 //! a completion that the worker published after the publication plus the
 //! window is a miss, as if the read came at that time.
@@ -29,7 +33,7 @@
 //! page fault on them.
 
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -54,6 +58,80 @@ pub(super) struct LaneShared {
     /// True while the first segment's worker process has exited and is not
     /// yet replaced.
     pub(super) exited: AtomicBool,
+    /// The worker's time for each block. The lane writes it.
+    pub(super) times: Histogram,
+}
+
+/// The width of one [`Histogram`] bucket.
+const BUCKET: Duration = Duration::from_micros(2);
+/// The buckets: 2 µs each, to 8.19 ms. The last one also holds every longer
+/// time.
+const BUCKETS: usize = 4096;
+
+/// A histogram of the claim-to-completion times of a lane's blocks. The
+/// lane records with relaxed atomics (real-time safe); the control thread
+/// takes and clears it ([`Histogram::take`]). A block that a take clears
+/// while the lane records it may be lost; that is all.
+#[derive(Debug)]
+pub(super) struct Histogram {
+    buckets: Box<[AtomicU32]>,
+    max_ns: AtomicU64,
+    window_ns: AtomicU64,
+}
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self {
+            buckets: (0..BUCKETS).map(|_| AtomicU32::new(0)).collect(),
+            max_ns: AtomicU64::new(0),
+            window_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Histogram {
+    fn record(&self, time: Duration) {
+        let bucket = usize::try_from(time.as_nanos() / BUCKET.as_nanos()).unwrap_or(usize::MAX);
+        self.buckets[bucket.min(BUCKETS - 1)].fetch_add(1, Ordering::Relaxed);
+        let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        self.max_ns.fetch_max(nanos, Ordering::Relaxed);
+    }
+
+    fn set_window(&self, window: Duration) {
+        let nanos = u64::try_from(window.as_nanos()).unwrap_or(u64::MAX);
+        self.window_ns.store(nanos, Ordering::Relaxed);
+    }
+
+    /// The times since the last take, and clears them.
+    pub(super) fn take(&self) -> super::BlockTimes {
+        let counts: Vec<u64> = (self.buckets.iter())
+            .map(|bucket| u64::from(bucket.swap(0, Ordering::Relaxed)))
+            .collect();
+        let max = Duration::from_nanos(self.max_ns.swap(0, Ordering::Relaxed));
+        let blocks = counts.iter().sum();
+        // The upper edge of the bucket that holds the 99th percentile; the
+        // largest time if that is less, or if the bucket is the last one.
+        let rank = blocks - blocks / 100;
+        let mut seen = 0;
+        let p99 = (counts.iter().enumerate())
+            .find(|(_, count)| {
+                seen += **count;
+                blocks > 0 && seen >= rank
+            })
+            .map_or(Duration::ZERO, |(bucket, _)| {
+                if bucket == BUCKETS - 1 {
+                    max
+                } else {
+                    (BUCKET * u32::try_from(bucket + 1).unwrap_or(u32::MAX)).min(max)
+                }
+            });
+        super::BlockTimes {
+            blocks,
+            max,
+            p99,
+            window: Duration::from_nanos(self.window_ns.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 /// The engine's lane of one rack.
@@ -72,8 +150,8 @@ pub(super) struct Lane {
     plugins: usize,
     /// The least window, in clock ticks.
     window: u64,
-    /// The measurement cap on the window, in clock ticks.
-    cap: Option<u64>,
+    /// The measurement cap on the window.
+    cap: Option<Duration>,
     /// The lane's own block count.
     block: u64,
     /// True once this block has called `begin_block`.
@@ -113,7 +191,8 @@ impl Lane {
         // On macOS std's `Mutex` allocates its pthread mutex at the first
         // lock. Lock it here, so that `wake` on a DSP thread does not.
         drop(inner.try_lock());
-        let cap = cap.map(|cap| clock.duration_to_ticks(cap));
+        let window = cap.map_or(window, |cap| window.min(cap));
+        shared.times.set_window(window);
         let window = clock.duration_to_ticks(window);
         Self {
             inner,
@@ -122,7 +201,7 @@ impl Lane {
             channels,
             frames,
             plugins,
-            window: cap.map_or(window, |cap| window.min(cap)),
+            window,
             cap,
             block: 0,
             begun: false,
@@ -173,6 +252,12 @@ impl RackLane for Lane {
                 }
             }
             let timing = lane.completion_timing();
+            if timing.is_valid() && timing.worker_claimed_tick != 0 {
+                let ticks = timing.completion_published_tick - timing.worker_claimed_tick;
+                self.shared
+                    .times
+                    .record(self.clock.ticks_to_duration(ticks));
+            }
             if self.cap.is_some()
                 && timing.is_valid()
                 && timing.completion_published_tick
@@ -236,8 +321,9 @@ impl RackLane for Lane {
     }
 
     fn set_window(&mut self, window: Duration) {
-        let window = self.clock.duration_to_ticks(window);
-        self.window = self.cap.map_or(window, |cap| window.min(cap));
+        let window = self.cap.map_or(window, |cap| window.min(cap));
+        self.shared.times.set_window(window);
+        self.window = self.clock.duration_to_ticks(window);
     }
 }
 

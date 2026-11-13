@@ -2665,6 +2665,7 @@ dependencies = [
  "lambda-protocol",
  "quanta-audio-io",
  "sd-notify",
+ "serde_json",
  "tempfile",
  "tunnel-types",
 ]
@@ -2694,6 +2695,8 @@ dependencies = [
  "rtrb",
  "rustix 1.1.4",
  "rustls",
+ "serde",
+ "serde_json",
  "socket2",
  "sp-protocol",
  "sp-rack-lane",

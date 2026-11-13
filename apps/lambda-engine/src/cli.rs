@@ -26,6 +26,8 @@ Usage:
   lambda-engine devices
   lambda-engine midi
   lambda-engine render --show S --input in.wav --output out.wav [--workers N]
+  lambda-engine plugins check DIR [--report FILE] [--block 32,64,128] [--rate HZ]
+      [--blocks N] [--timeout SECONDS]
 
 serve runs until Ctrl-C or SIGTERM. In an interactive terminal it prints each new
 pairing code. Under systemd it reports readiness and sends watchdog keep-alives.
@@ -65,6 +67,13 @@ user: with --peer-endpoint, the other engine's Lambda outputs ID, which protect 
 no options prints on that engine. It keeps the system's other groups. Without --master
 it finds the master by mDNS on the Tunnel interface.
 calibrate replaces the cost table for the configured device and format.
+plugins check scans the .vst3 bundles in DIR (only DIR) and checks each plug-in class
+in its own rack, with no audio device: the scan, the load, one block of audio, the
+latency, the state size and a save and restore, the editor (Linux, on a private
+display) and the worker's time for a block at each --block size (default 64) and
+--rate (48000 or 96000, default 48000), over --blocks N blocks (default 2000). Each
+plug-in has --timeout seconds (default 120). It prints a table and writes a JSON
+report to --report. It exits with 0 when the check ran, also when plug-ins failed.
 render writes 32-bit float WAV at the show's rate. It keeps the input duration,
 including the engine's leading latency; it does not drain effect tails.
 LAMBDA_DATA_DIR overrides the default data directory.";
@@ -81,6 +90,18 @@ pub(crate) enum Command {
     Devices,
     Midi,
     Render(Render),
+    PluginsCheck(PluginsCheck),
+}
+
+/// `plugins check`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PluginsCheck {
+    pub folder: PathBuf,
+    pub report: Option<PathBuf>,
+    pub blocks: Vec<u16>,
+    pub rate: u32,
+    pub block_count: u32,
+    pub timeout_seconds: u64,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -212,11 +233,76 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
                 workers: workers.unwrap_or(NonZeroU16::MIN),
             }))
         }
+        Some("plugins") => parse_plugins(args).map(Command::PluginsCheck),
         _ => Err(format!(
             "unknown command or extra arguments: {}",
             command.to_string_lossy()
         )),
     }
+}
+
+fn parse_plugins(mut args: VecDeque<OsString>) -> Result<PluginsCheck, String> {
+    if args.pop_front().is_none_or(|command| command != "check") {
+        return Err("plugins needs a command: plugins check DIR".into());
+    }
+    let folder = args
+        .pop_front()
+        .filter(|folder| !folder.to_string_lossy().starts_with("--"))
+        .ok_or("plugins check needs a folder: plugins check DIR")?;
+    let (mut report, mut blocks, mut rate, mut count, mut timeout) = (None, None, None, None, None);
+    while let Some(flag) = args.pop_front() {
+        let value = value(&mut args, &flag)?;
+        let text = value.to_str().unwrap_or_default();
+        match flag.to_str() {
+            Some("--report") => unique(&mut report, PathBuf::from(&value), "--report")?,
+            Some("--block") => {
+                let sizes = (text.split(','))
+                    .map(|size| size.trim().parse::<u16>().ok().filter(|size| *size > 0))
+                    .collect::<Option<Vec<_>>>()
+                    .filter(|sizes| !sizes.is_empty())
+                    .ok_or("--block must be block sizes in frames, for example 32,64,128")?;
+                unique(&mut blocks, sizes, "--block")?;
+            }
+            Some("--rate") => {
+                let hz = text
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|hz| [48_000, 96_000].contains(hz))
+                    .ok_or("--rate must be 48000 or 96000")?;
+                unique(&mut rate, hz, "--rate")?;
+            }
+            Some("--blocks") => {
+                let blocks = text
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|blocks| *blocks > 0)
+                    .ok_or("--blocks must be a count of blocks")?;
+                unique(&mut count, blocks, "--blocks")?;
+            }
+            Some("--timeout") => {
+                let seconds = text
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|seconds| *seconds > 0)
+                    .ok_or("--timeout must be seconds")?;
+                unique(&mut timeout, seconds, "--timeout")?;
+            }
+            _ => {
+                return Err(format!(
+                    "unknown plugins check option {}",
+                    flag.to_string_lossy()
+                ));
+            }
+        }
+    }
+    Ok(PluginsCheck {
+        folder: PathBuf::from(folder),
+        report,
+        blocks: blocks.unwrap_or_else(|| vec![lambda_host::audio::DEFAULT_FRAMES]),
+        rate: rate.unwrap_or(48_000),
+        block_count: count.unwrap_or(2000),
+        timeout_seconds: timeout.unwrap_or(120),
+    })
 }
 
 /// The options of a command that takes only `--data-dir`.
@@ -581,6 +667,45 @@ mod tests {
             arguments(&["hand-over"]).unwrap(),
             Command::HandOver(DataDir::Default)
         );
+    }
+
+    /// `plugins check DIR` defaults to the engine's block size at 48 kHz and
+    /// takes a list of block sizes.
+    #[test]
+    fn plugins_check_takes_a_folder_block_sizes_and_a_rate() {
+        let Command::PluginsCheck(check) = arguments(&["plugins", "check", "/p"]).unwrap() else {
+            panic!("not plugins check");
+        };
+        assert_eq!(check.folder, PathBuf::from("/p"));
+        assert_eq!(
+            (check.blocks, check.rate, check.report),
+            (vec![lambda_host::audio::DEFAULT_FRAMES], 48_000, None)
+        );
+        let Command::PluginsCheck(check) = arguments(&[
+            "plugins",
+            "check",
+            "/p",
+            "--block",
+            "32,64,128",
+            "--rate",
+            "96000",
+            "--report",
+            "r.json",
+        ])
+        .unwrap() else {
+            panic!("not plugins check");
+        };
+        assert_eq!((check.blocks, check.rate), (vec![32, 64, 128], 96_000));
+        assert_eq!(check.report, Some(PathBuf::from("r.json")));
+        for args in [
+            vec!["plugins"],
+            vec!["plugins", "check"],
+            vec!["plugins", "check", "--block", "64"],
+            vec!["plugins", "check", "/p", "--block", "64,x"],
+            vec!["plugins", "check", "/p", "--rate", "44100"],
+        ] {
+            assert!(arguments(&args).is_err(), "{args:?}");
+        }
     }
 
     /// The operator copies the other engine's endpoint ID as protect
