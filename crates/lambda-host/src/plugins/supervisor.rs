@@ -1518,30 +1518,12 @@ fn configure(session: &mut WorkerControlSession, plugins: &[Plugin]) -> Result<(
                     .any(|known| known.id == *param && known.read_only)
             })
         };
-        let values: Vec<_> = plugin
-            .values
-            .iter()
-            .filter(|(param, _)| !read_only(param))
-            .collect();
-        if values.is_empty() {
-            continue;
-        }
-        // Activation flushes the values before the bank gets live audio.
-        request(
-            session,
-            ControlOperation::DeactivateSlot,
-            Some(slot(index)?),
-            &[],
-        )?;
-        for (param, value) in values {
+        // The slot is active: the values wait in the plug-in's queue for
+        // the first real block. Activation would send them in a process
+        // call with 0 frames, which a plug-in can ignore.
+        for (param, value) in plugin.values.iter().filter(|(param, _)| !read_only(param)) {
             write_value(session, index, *param, *value)?;
         }
-        request(
-            session,
-            ControlOperation::ActivateSlot,
-            Some(slot(index)?),
-            &[],
-        )?;
     }
     let off = Bypass { enabled: false }.encode().map_err(encode)?;
     for index in 0..plugins.len() {
