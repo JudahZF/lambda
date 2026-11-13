@@ -219,6 +219,10 @@ pub const DEFAULT_CHANNEL_DELAY_MS: f32 = 10.0;
 
 /// Codec for [`Capabilities::max_channel_delay_ms`]: the key is left out at
 /// [`DEFAULT_CHANNEL_DELAY_MS`], and a missing key decodes as it.
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the derive passes the field by reference"
+)]
 mod channel_delay {
     use lambda_model::cbor::float;
     use minicbor::decode::{Decoder, Error as DecodeError};

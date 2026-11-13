@@ -1202,6 +1202,7 @@ fn meter_views_round_trip_and_match_the_schema() {
 /// `every_message_round_trips_and_matches_the_schema` checks both forms
 /// against the schema.
 #[test]
+#[allow(clippy::float_cmp, reason = "the values are exact")]
 fn a_missing_channel_delay_key_reads_as_10_ms() {
     let keys = |capabilities: &Capabilities| {
         let bytes = cbor::encode(capabilities);
