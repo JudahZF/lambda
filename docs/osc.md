@@ -58,7 +58,7 @@ has feedback, in the numbered form.
 | `/lambda/<s>/polarity` | `i` | Polarity invert of the left (or mono) side: 0 normal; 1 inverted. | all |
 | `/lambda/<s>/polarity/right` | `i` | Polarity invert of the right side, 0 or 1. | stereo |
 | `/lambda/<s>/solo` | `i` | 0: off; 1: PFL; 2: AFL. | all |
-| `/lambda/<s>/align` | `f` | Alignment delay in ms, 0 to 10. | channels |
+| `/lambda/<s>/align` | `f` | Alignment delay in ms, 0 to 340; the engine clamps it to its own maximum (capabilities key 15). | channels |
 | `/lambda/<s>/source` | `i` | The active source: 0 A; 1 B. | channels |
 | `/lambda/<s>/stereo/mode` | `i` | The stereo mode code, 0 to 5 (`StereoMode::code`). | stereo channels |
 | `/lambda/<s>/stereo/width` | `f` | The stereo width in percent, 0 to 100. | stereo channels |

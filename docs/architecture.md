@@ -112,14 +112,20 @@ call. They match Tunnel `docs/architecture.md` section 10.
   latency is compensated; a bypassed insert keeps its latency. Both the FX
   and delayed dry path run on every block; bypass selects the dry output
   without freezing or resetting either history. An operator's
-  alignment delay (a channel, 0 to 10 ms, before the inserts) or bus delay
-  (0 to 680 ms, after the bus inserts) is a deliberate offset: it is not
+  alignment delay (a channel, before the inserts: 0 to 340 ms on the PC
+  engine) or bus delay (0 to 680 ms, after the bus inserts) is a
+  deliberate offset: it is not
   compensated, it is not part of the declared latency, and changing it does
   not recompile; it crossfades its taps over 5 ms. A bus also has trim and
   polarity on its summed sources, before its inserts. Every bus keeps the
   memory of a full 680 ms delay per side from the plan's start: 130 564
-  bytes per side at 48 kHz and 261 124 at 96 kHz. Admission prices a bus's
-  trim, polarity and delay as one `Op::BusInput` per bus.
+  bytes per side at 48 kHz and 261 124 at 96 kHz. Every channel keeps the
+  memory of a full 340 ms alignment per side from the plan's start: 65 284
+  bytes per side at 48 kHz and 130 564 at 96 kHz. The plan build allocates
+  both on the control thread. The compensation delays are separate: chains
+  of 10 ms stages (`COMPENSATION_STAGE_MS`), whatever the channel range.
+  Admission prices a bus's trim, polarity and delay as one `Op::BusInput`
+  per bus, and a channel's alignment is part of its `Op::Strip`.
 - **Recompile.** A new plan takes over the state of what survives: a strip
   by its ID and width, an FX instance by its ID, kind and width (also after
   `MoveFx`), a bus source by its sending strip, that strip's width and the
@@ -1928,10 +1934,19 @@ a unit file and a README; it needs the glibc version that the README names.
   post-fader taps (section 5). Output sources are buses, the cue bus and
   channel direct outputs. An engine declares its taps in
   `Capabilities::direct_taps`; the PC engine runs all three.
-- Channel alignment is 0 to 10 ms (the Qubit role sizes its channel
-  memory from it). A bus delay is 0 to 680 ms, as on the reference
-  console (9 November 2026); it is the operator's offset, like the
-  alignment. A stereo channel has a stereo mode and width (9 November
+- Channel alignment is 0 to 340 ms in the show model, as on the reference
+  console (13 November 2026; 680 ms would double the memory). The range
+  of an engine is its own: it states its largest channel delay in
+  `Capabilities::max_channel_delay_ms` (key 15), and it clamps a larger
+  show value to it. An absent key means 10 ms, so the Qubit role keeps
+  its channel memory size. The PC engine runs 340 ms. A show from before
+  this change holds at most 10 ms and sounds the same. The UI ends the
+  alignment scale at the engine's value, and shows both delays in ms,
+  metres, feet or samples (`docs/ui-design.md`, §5). Redundancy does not
+  compare the channel delay of the two engines yet: a backup with a
+  smaller maximum clamps a longer delay. A bus delay is 0 to 680 ms, as
+  on the reference console (9 November 2026); it is the operator's
+  offset, like the alignment. A stereo channel has a stereo mode and width (9 November
   2026). Reverb is the eight-line FDN in
   `spec/dsp/reverb.md`; delay is the manual/tempo-sync stereo delay in
   `spec/dsp/delay.md`. Tap tempo and incoming MIDI clock are not implemented.

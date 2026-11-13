@@ -273,7 +273,8 @@ the bar, so the pointer reaches each one.
 A double-click on a fader's level (a strip, send, DCA or cue column) or on
 a slider's reading opens a small text field in its place, with the
 reading as the hint. The operator types a number; the unit is optional
-(`-6`, `-6 dB`; `2k` or `2 kHz` for hertz; `1.5 s` for milliseconds),
+(`-6`, `-6 dB`; `2k` or `2 kHz` for hertz; `1.5 s` for milliseconds; a
+delay in its shown unit, so `12` is 12 m when the delay shows metres),
 `L30`, `C` or `R30` for pan, and `off` or `-inf` for the bottom of a
 fader. Enter sets it, in the control's range, as the same parameter set
 as a drag; Esc or a click elsewhere closes the field with no change. A
@@ -604,15 +605,18 @@ the drag (§5.3).
 
 The selected block opens in a popout under the row, with a caret that
 points at it. `View::insert` selects the block: `None` is the input. The
-input popout of a channel has the source, trim, polarity and alignment; a
-stereo channel also has its stereo mode (L/R, R/L, Mono, L/L, R/R, M/S, one
-lit) and its width (0 to 100 %), between polarity and alignment, as in the
-signal. A mono channel shows neither. The
+input popout of a channel has the source, trim, polarity, the delay unit
+and alignment; a stereo channel also has its stereo mode (L/R, R/L, Mono,
+L/L, R/R, M/S, one lit) and its width (0 to 100 %), between polarity and
+the delay unit, as in the signal. A mono channel shows neither. The
+alignment scale ends at the engine's largest channel delay
+(`Capabilities::max_channel_delay_ms`: 340 ms on the PC engine, 10 ms on
+an engine that does not state one); before the capabilities arrive, at
+the show model's 340 ms. The
 input popout of a bus has its input connections (32, 64, 128 or 256, as
 the engine offers; a pick sends `SetBusProfile`, and a refusal shows as
-usual), then its trim, polarity (Invert, or Invert L and R), and delay (0
-to 680 ms; the label also gives the distance at 343 m/s, `Delay · 34.3 m`,
-a reading and not a second control). "Pre-fader sends" picks After inserts
+usual), then its trim, polarity (Invert, or Invert L and R), the delay
+unit and the delay (0 to 680 ms). "Pre-fader sends" picks After inserts
 or Before inserts: a pick sends `SetPreFaderPoint` (a new plan, so it can
 be refused). A stereo bus has "Post-fader sends: Follow pan", a parameter.
 Then Mix (the bus becomes the active mix and the
@@ -620,7 +624,18 @@ mixer shows), "+ Add source" (a picker of the strips that can send to the
 bus and do not; a click adds the send at the bus's preset tap), and its
 sources: each strip that sends to it, with On, Pre fader, Remove (two
 steps), the level, and the pan when the bus is stereo. A click on a
-source's name selects that strip. An insert
+source's name selects that strip.
+
+"Delay unit" picks ms, m, ft or samples (one lit) for the channel alignment
+and the bus delay: one choice for both, in `View::delay`. The show always
+holds ms. Metres and feet are the distance that sound travels in the
+delay, at c = 331.3 + 0.606·T m/s; with m or ft, "Air temperature" (-20 to
+50 °C, whole degrees, 20 °C at first) follows the pick. Samples are whole
+samples at the show's rate, rounded as the engine rounds. The readings of
+the sliders and of the input block use the unit (`34.3 m`, `113 ft`,
+`4800 samples` for 100 ms at 48 kHz and 20 °C), and a typed value is read
+in it. The UI keeps no settings between runs, so the unit and the
+temperature are session state: a new run starts at ms and 20 °C. An insert
 popout has the FX state and the effect view of the FX (§5.1). An
 empty insert's popout offers Add FX. A plug-in insert's tile, block and
 popout title show the plug-in's name, not "Plug-in"; a long name ends in
