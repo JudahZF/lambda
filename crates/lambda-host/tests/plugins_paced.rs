@@ -1,10 +1,12 @@
-//! Plug-in racks with Superposition's real workers on macOS, with no audio
-//! device (product plan section 04; architecture sections 5.1 and 8.9).
+//! Plug-in racks with Superposition's real workers on macOS and Linux, with
+//! no audio device (product plan section 04; architecture sections 5.1 and
+//! 8.9).
 //!
 //! The offline engine runs the real plug-in supervisor and lane. The test
 //! is the clock: it renders one block per block period, in real time, so a
 //! worker has a whole period for each block as with a device. Outputs are
-//! exact frames, so the latency check is exact. Core Audio is not used.
+//! exact frames, so the latency check is exact. No audio server or device
+//! is used (not Core Audio, not JACK).
 //!
 //! The tests need the `plugins` dev shell, which sets:
 //!
@@ -13,10 +15,10 @@
 //!   `LambdaTestFx.vst3` and `ZamComp.vst3`).
 //!
 //! The supervisor scans only `LAMBDA_TEST_VST3`
-//! (`SupervisorConfig::folders`): the standard folders of macOS hold the
-//! user's own plug-ins. Each test checks that the catalogue holds only that
-//! folder's bundles.
-#![cfg(target_os = "macos")]
+//! (`SupervisorConfig::folders`): the standard folders hold the user's own
+//! plug-ins. Each test checks that the catalogue holds only that folder's
+//! bundles. On Linux the workers are not pinned to plug-in cores.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 #[allow(dead_code, reason = "this test starts no private jackd")]
 mod support;
@@ -87,8 +89,9 @@ struct Rig {
 
 /// Starts the supervisor on the test folder and an engine with one rack:
 /// channel A (input 1) through Lambda Test FX to output 1, and channel B
-/// (input 2) without a rack to output 2. Returns when the rack plays.
-fn start() -> Rig {
+/// (input 2) without a rack to output 2. The plug-in has `state` and no
+/// values. Returns when the rack plays.
+fn start(state: Vec<u8>) -> Rig {
     let data = DataRoot::new();
     let dir = data.0.join("plugins");
     std::fs::create_dir_all(&dir).unwrap();
@@ -97,6 +100,8 @@ fn start() -> Rig {
         helpers: var("LAMBDA_PLUGIN_HELPERS"),
         folders: Some(vec![folder.clone()]),
         dir: dir.clone(),
+        #[cfg(target_os = "linux")]
+        cores: Vec::new(),
         window_cap: None,
     })
     .unwrap();
@@ -114,7 +119,7 @@ fn start() -> Rig {
             .unwrap_or_else(|| panic!("no {name} in {params:?}"))
             .id
     });
-    let (show, fx) = rack_show(plugin);
+    let (show, fx) = rack_show(plugin, state);
     let rules = RackRules {
         qualified: vec![Qualification {
             platform: PluginPlatform::Native,
@@ -146,7 +151,8 @@ fn start() -> Rig {
     assert_eq!(offline.control().latency(), u32::try_from(LATENCY).unwrap());
     // A device callback has this policy, and so does the thread that wakes
     // the workers. A waker at normal priority wakes a new worker late
-    // (5 to 10 ms on Apple Silicon), and its first block misses.
+    // (5 to 10 ms on Apple Silicon), and its first block misses. On Linux
+    // it is `SCHED_FIFO` if the limits permit it, else normal priority.
     let mut policy = sp_shared_memory_os::AudioThreadPolicy::new().unwrap();
     policy.enter(u32::from(BLOCK), 48_000).unwrap();
     let mut rig = Rig {
@@ -198,14 +204,17 @@ fn assert_scanned_only(catalog: &std::path::Path, folder: &std::path::Path) {
     );
 }
 
-fn rack_show(plugin: PluginRef) -> (Show, FxId) {
+fn rack_show(plugin: PluginRef, state: Vec<u8>) -> (Show, FxId) {
     let mut show = Show::new(
         ShowId::generate(),
         "Racks",
         SampleRate::Hz48000,
         ClockSource::Local("lambda-test-no-device".into()),
     );
-    let fx = FxInstance::plugin(FxId::generate(), Width::Mono, plugin);
+    let mut fx = FxInstance::plugin(FxId::generate(), Width::Mono, plugin);
+    if let Some(data) = fx.plugin.as_deref_mut() {
+        data.state = state;
+    }
     let mut a = Channel::new(ChannelId::generate(), "A", Width::Mono);
     let b = Channel::new(ChannelId::generate(), "B", Width::Mono);
     a.inserts[0] = Some(fx.id);
@@ -254,7 +263,11 @@ impl Rig {
     /// Renders DC blocks until `done` holds for a rack output block and the
     /// rack report. The output without a rack stays exact all the while.
     /// Returns the rack states that the report showed on the way.
-    fn until(&mut self, what: &str, done: impl Fn(&[f32], &RackReport) -> bool) -> Vec<RackState> {
+    fn until(
+        &mut self,
+        what: &str,
+        mut done: impl FnMut(&[f32], &RackReport) -> bool,
+    ) -> Vec<RackState> {
         let (rack, plain) = ([RACK_IN; FRAMES], [PLAIN_IN; FRAMES]);
         let deadline = Instant::now() + EVENT;
         let mut states = Vec::new();
@@ -291,6 +304,26 @@ impl Rig {
         })
     }
 
+    /// Renders from the fallback (the dry level) until a new worker plays
+    /// `wet` for a whole block. On the way the output only fades down from
+    /// the dry level to `wet`, with no step. The test plug-in at its default
+    /// gain (unity) is as loud as the dry signal, so a new worker that
+    /// played its defaults first would show as a step down from the dry
+    /// level after the fade.
+    fn recover(&mut self, what: &str, wet: f32) {
+        let mut last = RACK_IN;
+        self.until(what, |out, _| {
+            for &sample in out {
+                assert!(
+                    (wet..=last).contains(&sample) && last - sample < (RACK_IN - wet) / 2.0,
+                    "{what}: the output went from {last} to {sample}: {out:?}"
+                );
+                last = sample;
+            }
+            out.iter().all(|s| s.to_bits() == wet.to_bits())
+        });
+    }
+
     fn report(&self) -> RackReport {
         self.offline.control().racks().remove(0)
     }
@@ -320,7 +353,7 @@ impl Rig {
 #[test]
 #[ignore = "requires the plug-in helpers and the test plug-ins (nix develop .#plugins)"]
 fn a_native_rack_plays_the_plugin_at_its_declared_latency_with_its_value_and_state() {
-    let mut rig = start();
+    let mut rig = start(Vec::new());
     // Half gain tells the wet path from the dry fallback.
     rig.set(0, HALF);
     rig.until_level("half gain", RACK_IN * 0.5);
@@ -386,19 +419,24 @@ fn a_native_rack_plays_the_plugin_at_its_declared_latency_with_its_value_and_sta
     );
 }
 
-/// Spec (product plan section 04, failure): a crash and a hang of the test
-/// plug-in each send the rack to its fallback at once, the dry signal; the
-/// report counts the fault; the supervisor replaces the worker, and wet
-/// audio from the new worker returns. The output without a rack stays
-/// exact throughout.
+/// Spec (product plan section 04, failure; architecture 8.9, values and
+/// states): a crash and a hang of the test plug-in each send the rack to
+/// its fallback at once, the dry signal; the report counts the fault; the
+/// supervisor replaces the worker, and wet audio from the new worker
+/// returns at the show's half gain with no second write of the value. The
+/// output without a rack stays exact throughout.
+///
+/// The show keeps Crash and Hang at 1, so each new worker gets them before
+/// its first block. The test plug-in ignores them there (it acts only on a
+/// change after its first block), so one new worker per fault is enough.
 #[test]
 #[ignore = "requires the plug-in helpers and the test plug-ins (nix develop .#plugins)"]
-fn a_crash_and_a_hang_fall_back_to_the_dry_signal_and_the_rack_recovers() {
-    let mut rig = start();
+fn a_crash_and_a_hang_fall_back_to_the_dry_signal_and_the_new_worker_plays_the_show_values() {
+    let mut rig = start(Vec::new());
     let wet = RACK_IN * 0.5;
+    rig.set(0, HALF);
+    rig.until_level("half gain", wet);
     for (round, param) in [(1, 1), (2, 2)] {
-        rig.set(0, HALF);
-        rig.until_level("half gain", wet);
         let before = rig.report();
         rig.set(param, 1.0);
         let states = rig.until_level("the dry fallback", RACK_IN);
@@ -408,18 +446,44 @@ fn a_crash_and_a_hang_fall_back_to_the_dry_signal_and_the_rack_recovers() {
                 .any(|state| matches!(state, RackState::Fallback(_))),
             "{states:?}"
         );
-        rig.until("a new worker", |_, report| {
-            report.replacements == round && report.state == RackState::Running
-        });
-        rig.set(param, 0.0);
+        rig.recover("half gain from the new worker", wet);
         let report = rig.report();
+        assert_eq!(
+            (report.state, report.replacements),
+            (RackState::Running, round),
+            "{report:?}"
+        );
         assert!(
             report.misses + report.faults > before.misses + before.faults,
             "the fault is not counted: {report:?}"
         );
         assert!(report.fallbacks > before.fallbacks, "{report:?}");
     }
-    // Wet audio from the second new worker.
-    rig.set(0, HALF);
-    rig.until_level("half gain from the new worker", wet);
+}
+
+/// Spec (architecture 8.9, values and states): a new worker restores the
+/// plug-in's state. The show holds a state saved at half gain and no gain
+/// value, so only the state sets the gain. The first worker and the worker
+/// that replaces it after a crash both play at half gain.
+#[test]
+#[ignore = "requires the plug-in helpers and the test plug-ins (nix develop .#plugins)"]
+fn a_new_worker_restores_the_saved_state() {
+    let wet = RACK_IN * 0.5;
+    let saved = {
+        let mut rig = start(Vec::new());
+        rig.set(0, HALF);
+        rig.until_level("half gain", wet);
+        rig.save()
+    };
+    let mut rig = start(saved);
+    rig.until_level("the saved state at half gain", wet);
+    rig.set(1, 1.0);
+    rig.until_level("the dry fallback", RACK_IN);
+    rig.recover("the saved state from the new worker", wet);
+    let report = rig.report();
+    assert_eq!(
+        (report.state, report.replacements),
+        (RackState::Running, 1),
+        "{report:?}"
+    );
 }
