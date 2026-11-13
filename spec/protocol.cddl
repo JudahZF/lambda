@@ -352,10 +352,12 @@ accepted = {
 ; the block size, available 0. rack-window: ns, needed (segments - 1) x hop
 ; margin + floor. plugin-workers: worker processes (segments) against the cap.
 ; plugin-cores: racks with no plug-in core set; needed 1, available 0.
+; message: bytes of the show's snapshot or of the change's delta, at most
+; MAX_MESSAGE_BYTES = 1048576, so every client can still subscribe.
 limit = &( dsp-budget: 0, io-channels: 1, bus-inputs: 3,
            rate: 4, aes67: 5, racks: 6, rack-plugins: 7, rack-block: 8,
            plugin-platform: 9, rack-window: 10, plugin-workers: 11,
-           plugin-cores: 12 )
+           plugin-cores: 12, message: 13 )
 
 reason = {
   0 => limit,
@@ -412,10 +414,11 @@ plugin-param = {
 ; the request could not be sent to the Tunnel master. bad-document: also a
 ; preset save that is not valid. read-only: a factory preset.
 ; nothing-to-recall: Go with no next scene, or Undo with no recall to take
-; back.
+; back. too-large: the answer is over MAX_MESSAGE_BYTES; the server sends
+; this in its place.
 failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4,
              not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8,
-             preset-not-found: 9, read-only: 10, nothing-to-recall: 11 )
+             preset-not-found: 9, read-only: 10, nothing-to-recall: 11, too-large: 12 )
 
 ; ---------------------------------------------------------------- pushed
 
@@ -459,7 +462,12 @@ plugin-live = {
                                               ; plug-in; absent: from the catalogue
   ? 3 => plugin-param-id,                     ; the parameter changed last in the plug-in's
                                               ; window; absent: none yet
+  ? 4 => state-refusal,                       ; why the engine did not keep the last state
+                                              ; that the plug-in saved; absent: none
 }
+
+state-refusal = [0, model-error]              ; Invalid: a model rule, for example the size
+              / [1, [+ reason]]               ; Rejected: it does not fit the engine
 
 editor-state = [0]                            ; None: no editor, or the engine cannot show it
              / [1]                            ; Closed

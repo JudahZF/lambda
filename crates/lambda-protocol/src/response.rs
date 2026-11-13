@@ -83,6 +83,11 @@ pub enum Limit {
     /// plug-in workers. Needed 1, available 0.
     #[n(12)]
     PluginCores,
+    /// The show's snapshot, or the change's delta, in encoded bytes: at
+    /// most [`crate::MAX_MESSAGE_BYTES`], so that every client can still
+    /// subscribe and follow.
+    #[n(13)]
+    Message,
 }
 
 /// One reason for a rejection. CDDL `reason`.
@@ -202,6 +207,10 @@ pub enum Failure {
     /// changed.
     #[n(11)]
     NothingToRecall,
+    /// The answer does not fit one message ([`crate::MAX_MESSAGE_BYTES`]).
+    /// The server sends this in its place.
+    #[n(12)]
+    TooLarge,
 }
 
 /// The engine's response to a request. CDDL `response`.

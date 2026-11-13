@@ -47,6 +47,7 @@ fn live(fake: &FakeLink, fx: FxId, editor: EditorState, touched: Option<u32>) {
                 }],
                 params: false,
                 touched: touched.map(PluginParamId),
+                refused: None,
             }),
         }],
         ..MeterFrame::default()

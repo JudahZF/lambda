@@ -41,10 +41,10 @@ pub use host::{
     ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, NotReady,
     PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState,
 };
-pub use message::{ClientMessage, EngineMessage};
+pub use message::{ClientMessage, EngineMessage, MAX_MESSAGE_BYTES};
 pub use plugin::{
     EditorState, ParamText, PluginLive, PluginParam, PluginRequest, RackFault, RackReport,
-    RackState,
+    RackState, StateRefusal,
 };
 pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
 pub use request::{

@@ -708,6 +708,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 (Limit::RackWindow, 137_500, 37_500),
                 (Limit::PluginWorkers, 17, 16),
                 (Limit::PluginCores, 1, 0),
+                (Limit::Message, 1_200_000, 1_048_576),
             ]
             .map(|(limit, needed, available)| Reason {
                 limit,
@@ -1230,6 +1231,7 @@ fn plugin_live_state_round_trips_and_matches_the_schema() {
                         ],
                         params: true,
                         touched: Some(PluginParamId(7)),
+                        refused: None,
                     }),
                 }],
                 ..MeterFrame::default()
@@ -1247,10 +1249,41 @@ fn plugin_live_state_round_trips_and_matches_the_schema() {
                 texts: vec![],
                 params: false,
                 touched: None,
+                refused: None,
             }),
         }],
         ..MeterFrame::default()
     }));
+    let refusals = [
+        lambda_protocol::StateRefusal::Invalid(ModelError::PluginStateSize {
+            fx: PLUGIN,
+            bytes: 16_777_217,
+        }),
+        lambda_protocol::StateRefusal::Rejected(vec![Reason {
+            limit: Limit::Message,
+            needed: 1_200_000,
+            available: 1_048_576,
+            objects: vec![ObjectRef::Fx(PLUGIN)],
+        }]),
+    ];
+    for refused in refusals {
+        engines.push(EngineMessage::Meters(MeterFrame {
+            fx: vec![FxMeters {
+                fx: PLUGIN,
+                input: vec![],
+                output: vec![],
+                values: vec![],
+                plugin: Some(PluginLive {
+                    editor: EditorState::Open,
+                    texts: vec![],
+                    params: true,
+                    touched: None,
+                    refused: Some(refused),
+                }),
+            }],
+            ..MeterFrame::default()
+        }));
+    }
     let EngineMessage::Capabilities(mut capabilities) = engine_messages()
         .into_iter()
         .find(|message| matches!(message, EngineMessage::Capabilities(_)))
@@ -1827,6 +1860,10 @@ fn scene_pointers_and_undo_round_trip_and_match_the_schema() {
         "nothing-to-recall",
     );
     assert_eq!(cbor::encode(&Failure::NothingToRecall), [11]);
+    let too_large =
+        EngineMessage::Response(RequestId(8), Box::new(Response::Failed(Failure::TooLarge)));
+    round_trip(&too_large);
+    assert_matches_schema("engine-message", &cbor::encode(&too_large), "too-large");
 
     let pointers = ScenePointers {
         last: Some(VERSE),

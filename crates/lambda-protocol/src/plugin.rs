@@ -1,10 +1,11 @@
 //! Plug-in messages: the catalogue, parameter lists, state, the plug-in
 //! editor, the live state of a running plug-in, and the rack report.
 
-use lambda_model::{FxId, PluginParamId};
+use lambda_model::{FxId, ModelError, PluginParamId};
 use minicbor::{Decode, Encode};
 
 use crate::editor::EditorInput;
+use crate::response::Reason;
 
 /// A request about plug-ins. CDDL `plugin-request`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -167,6 +168,24 @@ pub struct PluginLive {
     /// window, if any (the newest window edit).
     #[n(3)]
     pub touched: Option<PluginParamId>,
+    /// Key 4: why the engine did not keep the last state that the plug-in
+    /// saved by itself (at a window close) or on a client's request. The
+    /// show keeps its earlier state. Absent after the next state that the
+    /// engine keeps.
+    #[n(4)]
+    pub refused: Option<StateRefusal>,
+}
+
+/// Why the engine refused a plug-in state. CDDL `state-refusal`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(flat)]
+pub enum StateRefusal {
+    /// The state breaks a model rule, for example its size.
+    #[n(0)]
+    Invalid(#[n(0)] ModelError),
+    /// The state does not fit the engine, for these reasons.
+    #[n(1)]
+    Rejected(#[n(0)] Vec<Reason>),
 }
 
 /// Why a rack plays its fallback. CDDL `rack-fault`.

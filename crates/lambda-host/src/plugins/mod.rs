@@ -304,6 +304,7 @@ impl RackHost for Plugins {
             texts,
             params: view.params.is_some(),
             touched: view.touched,
+            refused: None,
         };
         Some((live, shared.mark))
     }

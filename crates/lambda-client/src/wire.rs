@@ -15,8 +15,9 @@ use tokio_tungstenite::tungstenite::{Error, Message, protocol::WebSocketConfig};
 
 /// Default TLS control port.
 pub const DEFAULT_PORT: u16 = 5190;
-/// Maximum payload of a WebSocket frame or assembled message (1 MiB).
-pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Maximum payload of a WebSocket frame or assembled message
+/// ([`lambda_protocol::MAX_MESSAGE_BYTES`], 1 MiB).
+pub const MAX_FRAME_BYTES: usize = lambda_protocol::MAX_MESSAGE_BYTES;
 /// The DNS-SD service type that engines advertise.
 pub const SERVICE: &str = "_lambda._tcp.local.";
 

@@ -723,7 +723,13 @@ async fn bridge(
                 for _ in 0..64 {
                     let Some(message) = handle.try_recv().map_err(|_| ServerError::WorkerFailed)? else { break };
                     let refused = matches!(message, EngineMessage::Refused(_));
-                    wire::write_binary(&mut socket, cbor::encode(&message)).await.map_err(|_| ServerError::WebSocket)?;
+                    let mut bytes = cbor::encode(&message);
+                    // An answer that does not fit one message fails; the
+                    // client stays connected.
+                    if let EngineMessage::Response(id, _) = &message && bytes.len() > MAX_FRAME_BYTES {
+                        bytes = cbor::encode(&EngineMessage::Response(*id, Box::new(lambda_protocol::Response::Failed(lambda_protocol::Failure::TooLarge))));
+                    }
+                    wire::write_binary(&mut socket, bytes).await.map_err(|_| ServerError::WebSocket)?;
                     if refused {
                         let _ = socket.close(None).await;
                         return Ok(());

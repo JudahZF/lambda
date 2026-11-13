@@ -246,6 +246,7 @@ impl RackHost for FakeRacks {
                 texts,
                 params: true,
                 touched: None,
+                refused: None,
             },
             mark,
         ))

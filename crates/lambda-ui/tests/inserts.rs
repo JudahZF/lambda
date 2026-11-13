@@ -124,6 +124,7 @@ fn live(fake: &FakeLink, fx: FxId, editor: EditorState) {
                 texts: vec![],
                 params: false,
                 touched: None,
+                refused: None,
             }),
         }],
         ..MeterFrame::default()

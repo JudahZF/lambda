@@ -12,9 +12,10 @@ use lambda_model::{
 use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, ClientHello, Delta,
     DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxMeters, FxSupport, Limit,
-    MeterFrame, MeterSupport, PROTOCOL_VERSION, PluginRequest, PresetRequest, RackReport, Reason,
-    Refusal, RefusalReason, Rejected, Request, Response, Revision, RunId, SPECTRUM_BANDS,
-    ShowRequest, Spectrum, SpectrumTap, StateMode, Subscribe, Subscribed, TapLimit, Telemetry,
+    MAX_MESSAGE_BYTES, MeterFrame, MeterSupport, PROTOCOL_VERSION, PluginRequest, PresetRequest,
+    RackReport, Reason, Refusal, RefusalReason, Rejected, Request, Response, Revision, RunId,
+    SPECTRUM_BANDS, ShowRequest, Spectrum, SpectrumTap, StateMode, StateRefusal, Subscribe,
+    Subscribed, TapLimit, Telemetry,
 };
 
 use self::scenes::UndoRecord;
@@ -29,6 +30,10 @@ use crate::plan::{Layout, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS};
 use crate::rack::RackConfig;
 use crate::runtime::RuntimeLink;
 use crate::store::{Autosave, PresetStore, ShowStore, StoreError, Upload};
+
+/// The most bytes that a snapshot response or a delta adds around the show
+/// or the edits that it carries: the message, response and delta envelopes.
+const ENVELOPE_BYTES: usize = 64;
 
 /// What one client receives.
 #[derive(Debug, Default)]
@@ -133,6 +138,9 @@ pub struct EngineControl {
     listen: Option<FxId>,
     /// Who holds talkback on. The holder's disconnect turns it off.
     talker: Talker,
+    /// Why the engine did not keep the last state of each plug-in that it
+    /// refused, for the plug-in's live state.
+    refused_states: HashMap<FxId, StateRefusal>,
 }
 
 impl EngineControl {
@@ -210,6 +218,7 @@ impl EngineControl {
             analyser: Analyser::new(config.plan.rate),
             listen: None,
             talker: Talker::Nobody,
+            refused_states: HashMap::new(),
         }
     }
 
@@ -562,6 +571,31 @@ impl EngineControl {
         }
     }
 
+    /// Refuses a change after which the snapshot of `show`, or a delta of
+    /// `delta` encoded bytes, would not fit one message: a client could not
+    /// subscribe or follow (architecture section 8.2). `objects` names
+    /// what the operator must change.
+    fn check_size(
+        &self,
+        show: &Show,
+        delta: usize,
+        objects: impl FnOnce() -> Vec<ObjectRef>,
+    ) -> Result<(), Response> {
+        let needed = (lambda_model::cbor::encode(show).len()).max(delta) + ENVELOPE_BYTES;
+        if needed <= MAX_MESSAGE_BYTES {
+            return Ok(());
+        }
+        Err(Response::Rejected(Rejected {
+            revision: self.revision,
+            reasons: vec![Reason {
+                limit: Limit::Message,
+                needed: needed as u64,
+                available: MAX_MESSAGE_BYTES as u64,
+                objects: objects(),
+            }],
+        }))
+    }
+
     fn edits(
         &mut self,
         edits: Vec<Edit>,
@@ -575,6 +609,19 @@ impl EngineControl {
         }
         let mut edits = edits;
         let undo_lost = self.undo_lost(&mut candidate, &mut edits);
+        let delta = lambda_model::cbor::encode(&edits).len();
+        if let Err(response) = self.check_size(&candidate, delta, || {
+            let mut objects = added_objects(&self.show, &candidate);
+            objects.extend(edits.iter().filter_map(|edit| match edit {
+                Edit::SetPluginState { fx, .. } => Some(ObjectRef::Fx(*fx)),
+                _ => None,
+            }));
+            objects.sort_unstable();
+            objects.dedup();
+            objects
+        }) {
+            return response;
+        }
         let replan = self.unadmitted.is_some() || edits.iter().any(needs_plan);
         // A new receive delay changes the declared latency, not the plan.
         let previous_capabilities = (replan
@@ -598,6 +645,13 @@ impl EngineControl {
         if undo_lost {
             self.undo = None;
         }
+        for edit in &edits {
+            if let Edit::SetPluginState { fx, .. } = edit {
+                self.refused_states.remove(fx);
+            }
+        }
+        let show = &self.show;
+        self.refused_states.retain(|fx, _| show.fx(*fx).is_ok());
         if !replan {
             // A member edit changes fader and mute targets, not the plan.
             let changes = groups::changed_gains(&before, &self.show, |show, target| {
@@ -765,8 +819,36 @@ impl EngineControl {
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
-        if let Err(error) = self.show.apply_sets(&sets) {
-            return self.invalid(error);
+        // Only a plug-in value that the show does not hold yet makes the
+        // show larger.
+        let mut grows: Vec<ObjectRef> = (sets.iter())
+            .filter_map(|set| match set.target {
+                ParamRef::Plugin(fx, param) => self
+                    .show
+                    .fx(fx)
+                    .ok()
+                    .and_then(|instance| instance.plugin.as_deref())
+                    .is_some_and(|data| !data.values.0.contains_key(&param))
+                    .then_some(ObjectRef::Fx(fx)),
+                _ => None,
+            })
+            .collect();
+        grows.sort_unstable();
+        grows.dedup();
+        if grows.is_empty() {
+            if let Err(error) = self.show.apply_sets(&sets) {
+                return self.invalid(error);
+            }
+        } else {
+            let mut candidate = self.show.clone();
+            if let Err(error) = candidate.apply_sets(&sets) {
+                return self.invalid(error);
+            }
+            let delta = lambda_model::cbor::encode(&sets).len();
+            if let Err(response) = self.check_size(&candidate, delta, || grows) {
+                return response;
+            }
+            self.show = candidate;
         }
         for (set, previous) in sets.iter().zip(previous) {
             self.cancel_target(&set.target);
@@ -938,11 +1020,7 @@ impl EngineControl {
                     .and_then(|racks| racks.host.save_state(fx));
                 match saved {
                     Some(state) if state != data.state => {
-                        let edit = Edit::SetPluginState {
-                            fx,
-                            state: state.clone(),
-                        };
-                        match self.edits(vec![edit], now, out, false) {
+                        match self.keep_state(fx, state.clone(), now, out) {
                             Response::Committed(_) => Response::PluginState(state),
                             refused => refused,
                         }
@@ -978,19 +1056,34 @@ impl EngineControl {
         if !sets.is_empty() {
             self.sets(sets, now, out);
         }
-        let edits: Vec<Edit> = (news.states.into_iter())
-            .filter(|(fx, state)| {
-                self.show
-                    .fx(*fx)
-                    .ok()
-                    .and_then(|instance| instance.plugin.as_deref())
-                    .is_some_and(|data| !data.state.is_empty() && data.state != *state)
-            })
-            .map(|(fx, state)| Edit::SetPluginState { fx, state })
-            .collect();
-        if !edits.is_empty() {
-            self.edits(edits, now, out, false);
+        for (fx, state) in news.states {
+            let changed = (self.show.fx(fx).ok())
+                .and_then(|instance| instance.plugin.as_deref())
+                .is_some_and(|data| !data.state.is_empty() && data.state != state);
+            if changed {
+                self.keep_state(fx, state, now, out);
+            }
         }
+    }
+
+    /// Commits a state that plug-in `fx` saved, as its own edit. A refusal
+    /// stays in the plug-in's live state until the engine keeps a state
+    /// of it, so the operator sees that the show kept the earlier one.
+    fn keep_state(
+        &mut self,
+        fx: FxId,
+        state: Vec<u8>,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        let response = self.edits(vec![Edit::SetPluginState { fx, state }], now, out, false);
+        let refusal = match &response {
+            Response::Invalid { error, .. } => StateRefusal::Invalid(error.clone()),
+            Response::Rejected(rejected) => StateRefusal::Rejected(rejected.reasons.clone()),
+            _ => return response,
+        };
+        self.refused_states.insert(fx, refusal);
+        response
     }
 
     /// Sends the plug-in states and values that a client transaction or a
@@ -1161,6 +1254,9 @@ impl EngineControl {
         if let Err(error) = candidate.validate() {
             return self.invalid(error);
         }
+        if let Err(response) = self.check_size(&candidate, 0, Vec::new) {
+            return response;
+        }
         let previous_capabilities = self.capabilities();
         let added = added_objects(&self.show, &candidate);
         // Show loads cancel all ramps. Do not carry their values to the loaded show.
@@ -1172,6 +1268,7 @@ impl EngineControl {
         self.recall_ends.clear();
         self.undo = None;
         self.talker = Talker::Nobody;
+        self.refused_states.clear();
         let before = std::mem::replace(&mut self.show, candidate);
         self.sync_plugins(&before);
         self.commit(Change::Show(Box::new(self.show.clone())), now, out);
@@ -1278,8 +1375,9 @@ impl EngineControl {
                 };
                 for meter in &mut fx {
                     let since = client.texts.get(&meter.fx).copied().unwrap_or(0);
-                    if let Some((live, mark)) = racks.host.live(meter.fx, since) {
+                    if let Some((mut live, mark)) = racks.host.live(meter.fx, since) {
                         client.texts.insert(meter.fx, mark);
+                        live.refused = self.refused_states.get(&meter.fx).cloned();
                         meter.plugin = Some(live);
                     }
                 }

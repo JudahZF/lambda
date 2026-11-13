@@ -12,7 +12,11 @@ loopback with advertisement disabled, except the ignored discovery test.
 "Pairing on a service"). The default TCP port is
 **5190**; the host settings keep the port (`--port` on both apps). Each binary
 message contains exactly one CBOR item. The server caps both a frame and a
-reassembled message at **1 MiB**.
+reassembled message at **1 MiB** (`MAX_MESSAGE_BYTES`). So that every client
+can still subscribe, the engine refuses a change after which its snapshot or
+the change's delta would be larger: `Rejected` with `Limit::Message` (needed
+and available in bytes). An answer that is larger anyway comes as
+`Failed(TooLarge)`, and the client stays connected.
 
 ## Operators
 
@@ -497,7 +501,11 @@ the static catalogue: the engine gives them.
   `PluginLive::touched` names the parameter of the newest such change (a
   client can give it a large control: "touch and slide"). When the window
   closes and the show holds a state for the instance, the engine stores the
-  new state (`Edit::SetPluginState` in a `Delta`).
+  new state (`Edit::SetPluginState` in a `Delta`). A state that the engine
+  refuses there (or at `PluginRequest::State`) leaves the show's earlier
+  state, and `PluginLive::refused` gives the reason (`StateRefusal`: a model
+  error, or rejection reasons) until the engine keeps a state of the
+  instance.
 - **Streamed editors** (`Stream`). A client asks for the picture of one
   instance's window with `PluginRequest::Picture { fx, full }` and keeps
   one such request in flight. The engine answers `Response::Picture` when

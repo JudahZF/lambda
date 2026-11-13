@@ -842,6 +842,13 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
   `Host::heartbeat`; the headless app's service watchdog (section 9) uses
   it. Each check also follows the show's OSC
   settings and, every 2 s (`RECONNECT_INTERVAL`), reconnects MIDI.
+- One message is at most 1 MiB (`MAX_MESSAGE_BYTES`, the WebSocket
+  limit). The engine refuses a transaction, a parameter set that adds a
+  plug-in value, or a show load after which the snapshot (the show) or the
+  delta would be larger: `Rejected` with `Limit::Message`, and nothing
+  changes. So no change leaves the engine in a state where a client, or the
+  engine that follows, cannot subscribe. The server answers a response that
+  is larger anyway with `Failed(TooLarge)` and keeps the client.
 - A request from a client without an accepted hello gets
   `Refused(Unauthorized)`. The transport authenticates a client before it
   forwards the hello; in-process clients need no token.
@@ -1704,8 +1711,12 @@ was read once, so a window edit always has a known value. Every 250 ms
 (`EDITOR_POLL`) the supervisor asks the worker whether an open window is
 still open (the preview poll, with no picture moved), so a window that the
 operator closes reads closed. When a window closes and the plug-in has a
-state in the show, the supervisor saves the state for the engine. A
-refusal is the reason in the editor state (`EditorState::Failed`). A
+state in the show, the supervisor saves the state for the engine. The
+engine commits it as its own edit; when it refuses one (a model rule or
+`Limit::Message`), the show keeps the earlier state and the plug-in's live
+state gives the reason (`PluginLive::refused`), which the plug-in page
+shows, until the engine keeps a state of that instance. A refused open is
+the reason in the editor state (`EditorState::Failed`). A
 request that the worker does not answer leaves its pipe closed: the
 supervisor stops that worker, without blame in the quarantine, and the
 rack gets a new worker as after a fault. A window dies with its worker: a

@@ -41,8 +41,11 @@ use lambda_model::{
     Edit, FxId, FxInstance, FxKind, MAX_LATENCY_RESERVE, ParamRef, ParamValue, PluginFx,
     PluginParamId, PluginPlatform, PluginRef, Show,
 };
-use lambda_protocol::{EditorMode, EditorState, PluginParam, PluginRequest, RequestId, Response};
+use lambda_protocol::{
+    EditorMode, EditorState, PluginParam, PluginRequest, RequestId, Response, StateRefusal,
+};
 
+use super::notice::{model_error_text, reason_text};
 use crate::app::{Armed, Command, Cx};
 use crate::scale::{Curve, Format, Scale};
 use crate::theme::widgets::{
@@ -476,6 +479,24 @@ fn parameters(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, ed
         .clicked()
     {
         cx.view.plugins.ask(request, &mut cx.commands);
+    }
+    if let Some(refused) = mirror.plugin(fx.id).and_then(|live| live.refused.as_ref()) {
+        let show = mirror.show();
+        let reason = match refused {
+            StateRefusal::Invalid(error) => model_error_text(error, show),
+            StateRefusal::Rejected(reasons) => reasons
+                .iter()
+                .map(reason_text)
+                .collect::<Vec<_>>()
+                .join("; "),
+        };
+        note(
+            ui,
+            &format!(
+                "The engine did not keep the plug-in's last state, so the show has the one before. {reason}"
+            ),
+            Token::Fault,
+        );
     }
     ui.add_space(space::S8);
     let Some(params) = parameter_list(ui, cx, fx.id) else {

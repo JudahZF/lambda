@@ -51,6 +51,7 @@ fn live(fake: &FakeLink, fx: FxId, editor: EditorState, texts: Vec<ParamText>) {
                 texts,
                 params: false,
                 touched: None,
+                refused: None,
             }),
         }],
         ..MeterFrame::default()
@@ -238,4 +239,40 @@ fn the_plugin_page_shows_the_rack_latency() {
     assert!(!contains(&painted, "The report is above the reserve"));
     fake.send_host(report(40));
     assert!(contains(&ui.frames(2), "The report is above the reserve"));
+}
+
+/// Spec (architecture section 8.9, "Editors"): a state that the engine
+/// did not keep shows on the plug-in page with the reason, so the operator
+/// knows that the show has the earlier state.
+#[test]
+fn the_plugin_page_shows_a_refused_state() {
+    use lambda_model::ModelError;
+    use lambda_protocol::StateRefusal;
+
+    let (show, id) = plugin_show(0.0);
+    let fake = FakeLink::new(show);
+    let (mut ui, painted) = open_page(&fake);
+    assert!(!contains(&painted, "did not keep"));
+    fake.send_meters(MeterFrame {
+        fx: vec![FxMeters {
+            fx: id,
+            input: vec![],
+            output: vec![],
+            values: vec![],
+            plugin: Some(PluginLive {
+                editor: EditorState::None,
+                texts: vec![],
+                params: false,
+                touched: None,
+                refused: Some(StateRefusal::Invalid(ModelError::PluginStateSize {
+                    fx: id,
+                    bytes: 20_000_000,
+                })),
+            }),
+        }],
+        ..MeterFrame::default()
+    });
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "did not keep the plug-in's last state"));
+    assert!(contains(&painted, "20000000"), "the reason gives the size");
 }
