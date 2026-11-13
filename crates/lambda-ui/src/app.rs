@@ -258,6 +258,9 @@ pub struct View {
     /// The AES67 receive delay draft in microseconds, while it differs
     /// from the show.
     pub receive_delay: Option<u32>,
+    /// How the channel delay and the bus delay read: the unit and the air
+    /// temperature. It lasts for the session.
+    pub delay: crate::scale::DelayView,
     /// The plug-in catalogue and parameter lists.
     pub plugins: PluginView,
     /// The open preset library popover.
@@ -632,6 +635,7 @@ impl Default for View {
             connect: ConnectView::default(),
             direct_tap: None,
             receive_delay: None,
+            delay: crate::scale::DelayView::default(),
             plugins: PluginView::default(),
             library: LibraryView::default(),
             layer: 0,
