@@ -129,6 +129,62 @@ fn run(command: cli::Command) -> Result<()> {
                 rendered.frames, rendered.channels, rendered.latency
             );
         }
+        #[cfg(unix)]
+        cli::Command::PluginsCheck(options) => plugins_check(&options)?,
+        #[cfg(not(unix))]
+        cli::Command::PluginsCheck(_) => return Err("plug-ins run on Linux and macOS only".into()),
+    }
+    Ok(())
+}
+
+/// `plugins check`: runs the check, prints the table and writes the report.
+#[cfg(unix)]
+fn plugins_check(options: &cli::PluginsCheck) -> Result<()> {
+    use lambda_host::plugins::check::{self, CheckConfig};
+
+    let config = CheckConfig {
+        folder: options.folder.clone(),
+        helpers: lambda_host::plugins::helper_dir(),
+        rate: lambda_model::SampleRate::try_from(options.rate)?,
+        blocks: (options.blocks.iter())
+            .map(|&block| {
+                lambda_engine::plan::BlockFrames::new(block)
+                    .ok_or_else(|| format!("block size {block} is not valid"))
+            })
+            .collect::<std::result::Result<_, _>>()?,
+        block_count: options.block_count,
+        timeout: Duration::from_secs(options.timeout_seconds),
+    };
+    // The Wine scanner scans the prefix and the folders of this variable
+    // only. The check sets it for itself in a child process: a process
+    // cannot change its own environment without `unsafe`.
+    if check::needs_windows_path(&config) {
+        let mut paths = vec![std::fs::canonicalize(&config.folder)?];
+        if let Some(more) = std::env::var_os(check::WINDOWS_VST3_PATH) {
+            paths.extend(std::env::split_paths(&more));
+        }
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(std::env::args_os().skip(1))
+            .env(check::WINDOWS_VST3_PATH, std::env::join_paths(paths)?)
+            .status()?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(format!("the check stopped: {status}").into())
+        };
+    }
+    eprintln!("Checking the plug-ins in {} ...", config.folder.display());
+    let report = check::run(&config, |entry| {
+        let name = entry.plugin.as_ref().map_or_else(
+            || entry.bundle.display().to_string(),
+            |plugin| plugin.name.clone(),
+        );
+        eprintln!("  {name}: {:.1} s", entry.seconds);
+    })?;
+    print!("{}", report.table());
+    if let Some(path) = &options.report {
+        std::fs::write(path, serde_json::to_string_pretty(&report)?)?;
+        println!("Report: {}", path.display());
     }
     Ok(())
 }
