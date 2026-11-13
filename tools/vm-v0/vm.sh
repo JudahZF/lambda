@@ -75,7 +75,10 @@ payload() {
   for file in "$here"/guest/*.cmd; do
     sed 's/$/\r/' "$file" >"$root/lambda-v0/$(basename "$file")"
   done
-  sed 's/$/\r/' "$here/guest/autounattend.xml" >"$root/autounattend.xml"
+  # The product guest's answer file, with this harness's payload folder.
+  sed -e 's/\\lambda\\firstlogon/\\lambda-v0\\firstlogon/g' -e 's/$/\r/' \
+    "$here/../../nix/lambda-vm/guest/autounattend.xml" >"$root/autounattend.xml"
+  grep -q 'lambda-v0\\firstlogon' "$root/autounattend.xml"
   cp "$SP_PROBE_EXE" "$root/lambda-v0/vm-probe.exe"
   if [[ ${V0_MODE:-probe} == agent ]]; then
     : "${SP_WINDOWS_BIN:?set SP_WINDOWS_BIN for agent mode}"

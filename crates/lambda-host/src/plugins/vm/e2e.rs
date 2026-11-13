@@ -1,5 +1,8 @@
-//! The whole VM path with a real Windows worker: the phase V0 VM in agent mode
-//! (`tools/vm-v0`, `V0_MODE=agent`, with the Lambda test plug-in installed).
+//! The VM path below the host, with a real Windows worker: the agent, a port and its lane
+//! at the block size of the gate (32 frames at 96 kHz), with the worst round trip. It needs
+//! the phase V0 VM in agent mode (`tools/vm-v0`, `V0_MODE=agent`, with the Lambda test
+//! plug-in installed). `tests/plugins_vm.rs` runs the same VM through the whole host, at a
+//! block size that the JACK dummy driver can pace.
 //!
 //! `LAMBDA_TEST_VM_DIR=~/.local/share/lambda-vm-v0 cargo test -p lambda-host vm::e2e --
 //! --ignored --nocapture`

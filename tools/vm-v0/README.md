@@ -46,7 +46,27 @@ kernel, SMT off, cores 3-5 isolated for the vCPUs, 8 GiB of 1 GiB pages. Import 
 devbox's configuration, switch, and pick the entry at boot. The default entry does not
 change. Variant screening and the 8-hour soak run in this entry.
 
+## Screening results (6 November 2026)
+
+devbox, the default boot entry (no PREEMPT_RT, no isolated cores), 32 frames at 96 kHz
+(window 333 µs), both ports at once. Round trip per block, port 0 / port 1:
+
+| Run | Blocks per port | p50 µs | p99 µs | p99.99 µs | Worst ms | Late blocks |
+|---|---|---|---|---|---|---|
+| vCPU threads not real-time, 27 s | 81,000 | 51 / 33 | 287 / 148 | 8,704 / 7,501 | 191 / 159 | 754 / 516 |
+| `pin --fifo`, 60 s | 176,000 | 53 / 46 | 105 / 103 | 10,000 / 10,000 | 127 / 127 | 131 / 127 |
+| `pin --fifo`, 60 s | 180,000 | 40 / 17 | 83 / 63 | 313 / 313 | 100 / 98 | 16 / 17 |
+| `pin --fifo`, 120 s | 359,000 | 58 / 39 | 98 / 98 | 675 / 768 | 58 / 36 | 95 / 108 |
+
+No block was lost and no ring failed. The late blocks are stalls of 8 to 191 ms that both
+ports see at the same time: the host preempts the vCPU threads. They screen the design;
+they do not pass the gate. The gate (no late block in 8 hours) needs the V0a boot entry.
+
 ## Limits of this harness
+
+- `guest/` holds this harness's own logon scripts (they copy the payload to C: and can
+  run the probe). The answer file is the product's (`nix/lambda-vm/guest/`), with the
+  payload folder renamed.
 
 - The answer file wipes disk 0. The VM's only disk is its own `disk.qcow2`.
 - On btrfs, `$V0_DIR` is no-copy-on-write (`chattr +C`). Without it, QEMU's `O_DIRECT`

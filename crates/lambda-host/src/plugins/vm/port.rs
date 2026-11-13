@@ -266,4 +266,39 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&run);
     }
+
+    /// The NixOS module and the V0 harness start the port servers and QEMU, so each
+    /// repeats two numbers of Superposition's port layout: the size of a port's region and
+    /// the PCI device of port 0. They must stay equal to the library's.
+    #[test]
+    fn the_vm_scripts_use_the_port_layout_of_superposition() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let number = |file: &str, before: &str| -> u64 {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            let (_, rest) = (text.split_once(before)).unwrap_or_else(|| panic!("{file}: {before}"));
+            let digits: String = (rest.trim_start_matches('"').chars())
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse().unwrap()
+        };
+        for (file, bytes, device) in [
+            (
+                "nix/vm-module.nix",
+                "LAMBDA_VM_REGION_BYTES = ",
+                "LAMBDA_VM_FIRST_PCI_DEVICE = ",
+            ),
+            ("tools/vm-v0/vm.sh", "region_bytes=", "first_port_device="),
+        ] {
+            assert_eq!(
+                number(file, bytes),
+                sp_shared_memory_os::port_region_bytes(),
+                "{file}"
+            );
+            assert_eq!(
+                number(file, device),
+                u64::from(sp_shared_memory_os::VM_PORT_FIRST_PCI_DEVICE),
+                "{file}"
+            );
+        }
+    }
 }
