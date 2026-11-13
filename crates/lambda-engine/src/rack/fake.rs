@@ -70,6 +70,8 @@ struct Shared {
     /// The runtime of the racks that hold each plug-in.
     runtimes: Vec<(FxId, RackRuntime)>,
     vm_ports: usize,
+    /// The racks of the last built plan ([`RackHost::planned`]).
+    planned: Vec<(RackKey, RackRuntime)>,
 }
 
 impl FakeRacks {
@@ -115,6 +117,12 @@ impl FakeRacks {
         let mut shared = self.shared();
         shared.runtimes.retain(|(id, _)| *id != fx);
         shared.runtimes.push((fx, runtime));
+    }
+
+    /// The racks of the last plan that the engine built
+    /// ([`RackHost::planned`]).
+    pub fn planned(&self) -> Vec<(RackKey, RackRuntime)> {
+        self.shared().planned.clone()
     }
 
     /// From now on, the host has `ports` live VM ports.
@@ -232,6 +240,10 @@ impl RackHost for FakeRacks {
         (shared.runtimes.iter().rev())
             .find(|(fx, _)| key.fx.contains(fx))
             .map_or(RackRuntime::LINUX, |(_, runtime)| *runtime)
+    }
+
+    fn planned(&mut self, racks: &[(RackKey, RackRuntime)]) {
+        self.shared().planned = racks.to_vec();
     }
 
     fn live_vm_ports(&mut self) -> usize {

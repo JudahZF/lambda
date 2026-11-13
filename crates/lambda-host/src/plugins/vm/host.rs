@@ -11,6 +11,7 @@ use lambda_protocol::{VmReport, VmState};
 use sp_protocol::control::ControlTarget;
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal};
 use sp_supervisor::{PluginCatalog, WorkerControlSession};
+use sp_vm_agent::{Event, Request};
 
 use super::super::catalog::{self, Entry};
 use super::super::supervisor::{CONTROL_TIMEOUT, RackId};
@@ -90,6 +91,9 @@ pub(crate) struct VmHost {
     catalogue: PluginCatalog,
     entries: Vec<Entry>,
     agent: Option<AgentLink>,
+    /// A connection that QEMU accepted, whose agent did not answer the hello yet: Windows
+    /// still boots.
+    greeting: Option<AgentLink>,
     /// The agent's D: image ID.
     image: Option<String>,
     heartbeat: Option<Instant>,
@@ -114,6 +118,7 @@ impl VmHost {
             catalogue,
             entries,
             agent: None,
+            greeting: None,
             image: None,
             heartbeat: None,
             next_connect: None,
@@ -168,13 +173,18 @@ impl VmHost {
         }
     }
 
-    /// Reaches the agent when it is not connected (once a second), then reads its events.
-    /// A new connection scans the guest and saves the VM catalogue.
+    /// Reaches the agent when it is not connected (a hello once a second), then reads its
+    /// events. It does not wait for the agent, except for the scan of the guest after a
+    /// new connection: like the scan of the host's plug-in folders, that scan runs on the
+    /// supervisor thread.
     pub(crate) fn service(&mut self, now: Instant) -> Serviced {
         let mut serviced = Serviced::default();
-        if self.agent.is_none() && self.next_connect.is_none_or(|next| now >= next) {
-            self.next_connect = Some(now + CONNECT_INTERVAL);
-            if let Some(changed) = self.connect(now) {
+        if self.agent.is_none() {
+            if self.next_connect.is_none_or(|next| now >= next) {
+                self.next_connect = Some(now + CONNECT_INTERVAL);
+                self.greet(now);
+            }
+            if let Some(changed) = self.greeted() {
                 serviced.connected = true;
                 serviced.catalogue = changed;
             }
@@ -184,9 +194,9 @@ impl VmHost {
         };
         for event in agent.drain() {
             match event {
-                sp_vm_agent::Event::Heartbeat { .. } => self.heartbeat = Some(now),
-                sp_vm_agent::Event::Exited { port, .. } => serviced.exited.push(port),
-                sp_vm_agent::Event::Ran { name, code } => serviced.installed.push((name, code)),
+                Event::Heartbeat { .. } => self.heartbeat = Some(now),
+                Event::Exited { port, .. } => serviced.exited.push(port),
+                Event::Ran { name, code } => serviced.installed.push((name, code)),
                 _ => {}
             }
         }
@@ -202,23 +212,42 @@ impl VmHost {
         serviced
     }
 
-    /// Connects to the agent, checks its image and scans the guest. `Some(changed)` on a
-    /// connection, with whether the catalogue changed.
-    fn connect(&mut self, now: Instant) -> Option<bool> {
-        let agent = AgentLink::connect(&self.config.run.join("agent.sock"));
-        self.qemu = agent.is_ok();
-        if self.qemu {
-            self.off_since = None;
-        } else {
-            self.off_since.get_or_insert(now);
+    /// Connects to the agent's port if no connection waits, and sends a hello. While
+    /// Windows boots, QEMU accepts the connection and nothing answers, so the hello goes
+    /// again with each call.
+    fn greet(&mut self, now: Instant) {
+        if self.greeting.is_none() {
+            self.greeting = AgentLink::connect(&self.config.run.join("agent.sock")).ok();
+            self.qemu = self.greeting.is_some();
+            if self.qemu {
+                self.off_since = None;
+            } else {
+                self.off_since.get_or_insert(now);
+            }
         }
-        let mut agent = agent.ok()?;
-        let (image, _) = agent.hello().ok()?;
-        self.image = Some(image);
-        self.heartbeat = Some(now);
+        if (self.greeting.as_mut()).is_some_and(|link| link.send(&Request::Hello).is_err()) {
+            self.greeting = None;
+        }
+    }
+
+    /// Takes the agent's answer to the hello, if it came: its image, then a scan of the
+    /// guest. `Some(changed)` on a new connection, with whether the catalogue changed.
+    fn greeted(&mut self) -> Option<bool> {
+        let link = self.greeting.as_mut()?;
+        let image = link.drain().into_iter().find_map(|event| match event {
+            Event::Hello { image_id, .. } => Some(image_id),
+            _ => None,
+        });
+        if image.is_none() && link.closed() {
+            self.greeting = None;
+        }
+        self.image = Some(image?);
+        let mut agent = self.greeting.take()?;
         let changed = agent
             .scan()
             .is_ok_and(|scans| self.replace_catalogue(scans));
+        // The scan can take longer than the heartbeat timeout.
+        self.heartbeat = Some(Instant::now());
         self.agent = Some(agent);
         Some(changed)
     }
@@ -304,9 +333,13 @@ impl VmHost {
     }
 
     /// Ends the worker of `port` before a replacement on the same port. False if it did not
-    /// exit: the port is dead.
+    /// exit: the port is dead. Without an agent it is false too, and the port stays as it
+    /// is: the VM stopped, and its workers with it.
     pub(crate) fn stop_worker(&mut self, port: u32) -> bool {
-        let stopped = self.agent.as_mut().is_some_and(|agent| agent.stop(port));
+        let Some(agent) = &mut self.agent else {
+            return false;
+        };
+        let stopped = agent.stop(port);
         if !stopped {
             self.dead.insert(port);
         }
@@ -326,10 +359,11 @@ impl VmHost {
     }
 
     /// Ends the worker of `port` and frees the port. A worker that does not exit makes the
-    /// port dead.
+    /// port dead. A dead port's worker gets no second stop: the agent would not answer.
     pub(crate) fn release(&mut self, port: u32) {
         self.owners.remove(&port);
-        if let Some(agent) = &mut self.agent
+        if !self.dead.contains(&port)
+            && let Some(agent) = &mut self.agent
             && !agent.stop(port)
         {
             self.dead.insert(port);

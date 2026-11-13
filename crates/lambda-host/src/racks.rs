@@ -158,29 +158,27 @@ impl PluginSide {
         None
     }
 
-    /// Runs a host-started recompile when the plug-in supervisor asks for one: the VM
-    /// catalogue, the VM generation or a port changed (plan section 08). A refused
-    /// recompile runs again with the required changes only, so it cannot be refused: racks
-    /// that a promotion would add stay without a runtime.
+    /// Runs a host-started recompile when the plug-in supervisor asks for one
+    /// ([`crate::plugins::Plugins::follow`]; plan section 08).
     pub(crate) fn follow(
         &self,
         control: &mut lambda_engine::EngineControl,
         now: std::time::Instant,
         out: &mut Vec<lambda_engine::control::Outgoing>,
     ) {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if let Some(supervisor) = &self.supervisor {
-            let plugins = supervisor.handle();
-            if plugins.take_recompile() && control.recompile_racks(now, out).is_err() {
-                plugins.set_promotions(false);
-                let _ = control.recompile_racks(now, out);
-                plugins.set_promotions(true);
-            }
+            (supervisor.handle()).follow(|| control.recompile_racks(now, out).is_ok());
         }
+        #[cfg(not(unix))]
         let _ = (control, now, out);
     }
 
     /// The Windows plug-in VM for the host report, if the host has one.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only a Linux host has the VM")
+    )]
     pub(crate) fn vm_report(&self) -> Option<lambda_protocol::VmReport> {
         #[cfg(target_os = "linux")]
         if let Some(supervisor) = &self.supervisor {
@@ -190,6 +188,10 @@ impl PluginSide {
     }
 
     /// The answer to an operator's VM restart or reset: `Done` once it went to the VM.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only a Linux host has the VM")
+    )]
     pub(crate) fn vm_request(&self, request: lambda_protocol::VmRequest) -> Response {
         #[cfg(target_os = "linux")]
         if let Some(supervisor) = &self.supervisor {

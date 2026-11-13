@@ -833,7 +833,8 @@ fn a_vm_rack_needs_a_vm_row_but_no_linux_workers_or_cores() {
 
 /// Spec (plug-in VM plan, sections 08 and 11): with 4 live VM ports, a
 /// fifth VM rack is refused with `VmPorts`, and the four keep their lanes.
-/// An unrelated edit is accepted and keeps the four.
+/// An unrelated edit is accepted and keeps the four. The host hears of the
+/// racks of each built plan, and not of a refused candidate.
 #[test]
 fn a_fifth_vm_rack_on_four_ports_is_refused_and_an_unrelated_edit_keeps_the_four() {
     let (mut show, _) = show(&[]);
@@ -878,10 +879,18 @@ fn a_fifth_vm_rack_on_four_ports_is_refused_and_an_unrelated_edit_keeps_the_four
     );
     assert_eq!(rejected.reasons[0].objects.len(), 5);
     assert_eq!(opened, 4, "no lane for a refused rack");
+    assert_eq!(
+        fake.planned().len(),
+        4,
+        "a refused candidate is not planned"
+    );
 
     let (response, opened) = create(0, RackRuntime::LINUX);
     assert!(matches!(response, Response::Accepted(_)), "{response:?}");
     assert_eq!(opened, 5, "one new Linux lane; the four VM racks carry");
+    let planned = fake.planned();
+    assert_eq!(planned.len(), 5, "every rack of the built plan");
+    assert_eq!(planned.iter().filter(|(_, run)| *run == VM).count(), 4);
 }
 
 /// The detail meters of `fx` in the meter frames to `client`, in order.

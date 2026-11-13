@@ -84,7 +84,8 @@ pub(super) fn entries<'a>(scans: impl Iterator<Item = &'a CachedScan>, vm: bool)
                 outputs,
                 events: class.buses.inputs.iter().any(|bus| bus.event),
                 vm,
-                editor: class.editor_supported,
+                // A VM plug-in's window opens on the VM screen, which no client shows yet.
+                editor: class.editor_supported && !vm,
                 params: class
                     .parameters
                     .iter()

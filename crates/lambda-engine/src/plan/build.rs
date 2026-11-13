@@ -18,7 +18,7 @@ use lambda_protocol::{KeyLag, MeterTap, RackReport, SpectrumTap};
 use rtrb::Producer;
 
 use crate::exec::{Program, Task};
-use crate::rack::{RackHost, RackSpec, RuntimeKind};
+use crate::rack::{RackHost, RackKey, RackRuntime, RackSpec, RuntimeKind};
 
 use super::analyser::{Analyser, TapSource};
 use super::layout::{Job, OutputPlan, OutputSignal, Target, side_index};
@@ -1073,6 +1073,18 @@ impl Racks {
                 ))
             })
             .collect();
+        if let Some(host) = &mut host {
+            let planned: Vec<(RackKey, RackRuntime)> = (layout.racks.iter())
+                .map(|plan| {
+                    let key = RackKey {
+                        strip: layout.strips[plan.strip].strip,
+                        fx: plan.ids.clone(),
+                    };
+                    (key, plan.runtime)
+                })
+                .collect();
+            host.planned(&planned);
+        }
         let layers = (0..layout.layers.len())
             .map(|layer| {
                 (layout.racks.iter().enumerate())

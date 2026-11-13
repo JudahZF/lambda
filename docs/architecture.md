@@ -442,7 +442,10 @@ code.
 - **Runtime.** When the compiler groups a rack, it asks the host where the
   rack runs: `RackHost::runtime` with the rack's `RackKey` (strip and
   plug-in IDs in signal order) and its plug-in references. It asks for
-  every compiled show, also for a candidate that admission then refuses.
+  every compiled show, also for a candidate that admission then refuses,
+  so the query changes nothing in the host. When a plan is built, the host
+  gets the runtime of every rack in it (`RackHost::planned`): that is what
+  a host may remember of a rack.
   The answer, `RackRuntime { kind, epoch }`, is in `RackPlan::runtime` and
   in `RackSpec::runtime`. The kind is `Linux` (native and Wine segments),
   `Vm` (one worker in the Windows plug-in VM) or `None` with a reason
@@ -1869,32 +1872,53 @@ With `LAMBDA_VM_RUN` (the NixOS module sets it, with `LAMBDA_VM_PORTS`,
 `LAMBDA_VM_WINDOWS_VCPUS` and `LAMBDA_VM_IMAGE_ID`), the supervisor has a
 `VmHost`. `lambda-vm.service` runs QEMU and one `sp-ivshmem-server` per VM
 port; an engine restart does not restart it. `VmHost` connects to the guest
-agent (`agent.sock`, JSON lines over virtio-serial) once a second until it
-answers, checks the agent's D: image ID against `LAMBDA_VM_IMAGE_ID`, scans
-the guest's VST3 folder through the agent and saves the VM catalogue in
-`plugins/vm-catalog.json`, so a rack's runtime is known before the VM boots.
-A heartbeat older than 2 s means the agent is gone.
+agent (`agent.sock`, JSON lines over virtio-serial) and sends a hello once a
+second until the agent answers; it does not wait for the answer, so a VM
+that boots or hangs does not hold the supervisor. Then it checks the
+agent's D: image ID against `LAMBDA_VM_IMAGE_ID`, scans the guest's VST3
+folder through the agent (on the supervisor thread, like the scan of the
+host's folders) and saves the VM catalogue in `plugins/vm-catalog.json`, so
+a rack's runtime is known before the VM boots. A heartbeat older than 2 s
+means the agent is gone. A VM start and a VM stop each begin a new VM
+generation.
 
-- *Runtime.* `RackHost::runtime` keeps a sticky runtime by rack key. A new
-  rack runs in the VM when every plug-in is a Windows plug-in in the VM
-  catalogue, else on Linux. A VM rack gets a new epoch with each new VM
-  generation, and runtime none for a dead port (until the next generation)
-  or a D: image update. A rack with runtime none goes to the VM again when
-  the reason has gone, unless promotions are off. `live_vm_ports` is the
-  configured ports less the dead ones.
-- *Host-started recompile.* When the VM catalogue, the VM generation or a
-  port changes, the supervisor sets a flag that the control loop takes
-  after each tick: it runs `EngineControl::recompile_racks`, and if that is
-  refused, runs it again with promotions off. Required changes add no load,
-  so the second run is admitted.
+- *Runtime* (`plugins::runtime`). The answer of `RackHost::runtime` is a
+  pure function of three things: the table (the runtime of each rack of the
+  last built plan, from `RackHost::planned`), the VM view (report,
+  catalogue, generation and the open VM lanes, from the supervisor) and the
+  pass (who compiles). A rack keeps the kind that the table has. A new rack
+  runs in the VM when every plug-in is a Windows plug-in in the VM
+  catalogue, else on Linux. A VM rack whose lane is open on a live port
+  keeps its epoch. A VM rack without such a lane gets the epoch of now (the
+  VM generation and a count of port events), so it opens a lane again after
+  a VM start, a dead port or a port that came free, and not before. A dead
+  port moves its rack to a free port, else the rack has runtime none until
+  the next VM generation. With more VM racks than live ports, the racks
+  without a lane get runtime none. A D: image of another release gives
+  runtime none. `live_vm_ports` is the configured ports less the dead ones.
+- *Host-started recompile* (`Plugins::follow`). The supervisor sets a flag
+  when the VM catalogue, the VM generation or the dead ports change, and
+  when a VM rack that found no free port can try again. An operator's edit
+  that leaves a rack "not admitted" sets it too. The control loop takes the
+  flag after each tick and runs `EngineControl::recompile_racks` in the
+  pass *promote*: racks with runtime none go to the VM again if the reason
+  has gone. If admission refuses that, it runs again in the pass *hold*:
+  the required changes only, which add no load, so it is admitted; those
+  racks stay "not admitted". In an operator's edit a rack with runtime none
+  stays so: a promotion cannot refuse an edit that has nothing to do with
+  it.
 - *Open.* For a rack with runtime VM, `open` asks the supervisor thread and
   waits (10 s at most): it claims a free live port, has the agent end any
   worker there and confirm its exit (500 ms; else the port is dead), and
   writes the port's two banks (`RackLane::over_vm_port`). The lane is the
   same `plugins::lane::Lane`; its wake is one eventfd write to the guest's
   doorbell. The supervisor keeps its own mapping of both banks
-  (`attach_port_bank`) for the resets of a replacement. Without a VM, the
-  rack gets a lane that never has a worker: it plays its fallback.
+  (`attach_port_bank`) for the resets of a replacement. A rack that gets no
+  port (the VM is not ready, or the lane that it replaces still holds the
+  port) gets a lane that never has a worker: it plays its fallback until
+  the next VM generation or until a rack frees a port. If the supervisor
+  does not answer in time, the control thread closes the rack, and it tries
+  again in the same way.
 - *Workers.* A VM rack has one segment. The agent starts the worker in the
   guest user's session with the worker arguments of a local worker (the
   bank is `vmport-N-bank-B`), its real-time vCPU and the Windows vCPU mask.
@@ -1902,11 +1926,14 @@ A heartbeat older than 2 s means the agent is gone.
   (`WorkerControlSession::attach_remote`). A VM worker's process ID is the
   guest's: only the agent stops it. Exits come from the agent's events.
   Replacement is the local one, with the agent's stop first; a worker that
-  does not exit makes the port dead and the rack's runtime none.
+  does not exit makes the port dead. While the VM is not ready, a VM rack
+  tries no replacement; the lanes of a VM that stopped are never used again.
+  A VM plug-in has no editor window in the clients yet: its window would
+  open on the VM screen.
 - *Installs.* `Plugins::install_in_vm` uploads a file through the agent and
   runs it in the guest user's session. VM racks play their fallback until
   it exits; then the supervisor scans again.
-- *Restart and reset* (`plugins::vm::control`, `Request::Vm`). The control
+- *Restart and reset* (`plugins::vm::control`, `HostRequest::Vm`). The control
   thread answers them, not the supervisor, which can wait on the agent. A
   restart sends QMP `quit` on `qmp.sock`; systemd starts the unit again. If
   QEMU does not answer, the host writes the request file `recover`, and the

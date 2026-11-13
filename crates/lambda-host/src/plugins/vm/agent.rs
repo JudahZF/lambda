@@ -50,7 +50,8 @@ impl AgentLink {
         })
     }
 
-    fn send(&mut self, request: &Request) -> io::Result<()> {
+    /// Sends `request`. The answer is an event.
+    pub(crate) fn send(&mut self, request: &Request) -> io::Result<()> {
         self.writer.write_all(&request.to_line())
     }
 
@@ -93,18 +94,6 @@ impl AgentLink {
     /// True once the agent's port has closed: the VM stopped or restarted.
     pub(crate) fn closed(&self) -> bool {
         self.closed
-    }
-
-    /// The agent's image ID and the ports that have a worker.
-    pub(crate) fn hello(&mut self) -> io::Result<(String, Vec<u32>)> {
-        self.send(&Request::Hello)?;
-        match self.wait(START_TIMEOUT, |event| matches!(event, Event::Hello { .. })) {
-            Some(Event::Hello { image_id, workers }) => Ok((image_id, workers)),
-            _ => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the agent did not answer",
-            )),
-        }
     }
 
     /// Starts a worker on `port` and returns its guest process ID. The agent first ends any

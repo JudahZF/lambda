@@ -277,6 +277,17 @@ pub trait RackHost: Send + 'static {
         RackRuntime::LINUX
     }
 
+    /// The runtime of every rack of a plan that the engine built, `open`
+    /// calls included: the racks that run now, or after the plan's install.
+    /// A candidate that admission refused never gets here, so the host keeps
+    /// what it must remember of a rack (its sticky runtime) from this call
+    /// and not from [`Self::runtime`].
+    ///
+    /// The default does nothing.
+    fn planned(&mut self, racks: &[(RackKey, RackRuntime)]) {
+        let _ = racks;
+    }
+
     /// The live VM ports: the configured ports less the dead ones. A VM
     /// that is down, booting or failed does not reduce them. Admission
     /// refuses more VM racks than this ([`Limit::VmPorts`]).
