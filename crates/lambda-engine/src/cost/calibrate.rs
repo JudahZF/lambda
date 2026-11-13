@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lambda_dsp::base::{
-    AlignmentDelay, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, PeakMeter, Polarity,
-    Send, StereoImage, StereoMode, sum_into,
+    AlignmentDelay, COMPENSATION_STAGE_MS, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute,
+    Pan, PeakMeter, Polarity, Send, StereoImage, StereoMode, sum_into,
 };
 use lambda_dsp::generator::{Generator, GeneratorKind, MAX_LEVEL_DB, MIN_LEVEL_DB};
 use lambda_dsp::{Fx, FxKind, KernelConfig, ParamKind, SampleRate, Width, flush_subnormal};
@@ -535,7 +535,7 @@ impl SourceWorkload {
             audio: Audio::new(block),
             output: Audio::new(block),
             delays: (0..width.channels())
-                .map(|_| AlignmentDelay::new(rate, MAX_ALIGNMENT_MS))
+                .map(|_| AlignmentDelay::new(rate, COMPENSATION_STAGE_MS))
                 .collect(),
             send: Send::new(rate),
             mute: Mute::new(rate),

@@ -24,7 +24,7 @@ between `-inf` and a finite value. It selects off explicitly.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `trim_db` | Trim | dB | -24 | +24 | 0 | linear | continuous | 10 ms, linear gain |
 | 2 | `polarity_invert` | Polarity invert (mono/left) | none | 0 | 1 | 0 | linear | toggle | none |
-| 3 | `delay_ms` | Alignment delay | ms | 0 | 10 | 0 | linear | continuous | whole-sample quantization, then 5 ms linear tap crossfade |
+| 3 | `delay_ms` | Alignment delay | ms | 0 | 340 | 0 | linear | continuous | whole-sample quantization, then 5 ms linear tap crossfade |
 | 4 | `mute` | Mute | none | 0 | 1 | 0 | linear | toggle | 5 ms, linear gain |
 | 5 | `fader_db` | Fader | dB | -inf | +10 | 0 | linear | continuous | 10 ms, linear gain |
 | 6 | `pan_percent` | Pan or balance | percent | -100 | +100 | 0 | linear | continuous | 20 ms, linear position |
@@ -41,7 +41,7 @@ The direct operations do not have FX parameter IDs. Their controls are:
 | --- | --- | --- | --- |
 | `GainStage` | `set_gain_db(dB)` | -inf..+24 dB; creation chooses its settled initial gain | 10 ms linear gain |
 | `Polarity` | `Normal` / `Inverted` | default normal | immediate sign change |
-| `AlignmentDelay` | `set_delay_samples(n)` | Channel alignment (10 ms ring): 0..480 at 48 kHz, 0..960 at 96 kHz. Bus delay (680 ms ring): 0..32640 at 48 kHz, 0..65280 at 96 kHz. Default 0 | 5 ms linear tap crossfade |
+| `AlignmentDelay` | `set_delay_samples(n)` | Channel alignment, PC engine (340 ms ring): 0..16320 at 48 kHz, 0..32640 at 96 kHz; Qubit role (10 ms ring): 0..480 at 48 kHz, 0..960 at 96 kHz. Bus delay (680 ms ring): 0..32640 at 48 kHz, 0..65280 at 96 kHz. Default 0 | 5 ms linear tap crossfade |
 | `Mute` | `set_muted(bool)` | default false | 5 ms linear gain |
 | `StereoImage` | `set_mode(mode)`, `set_width(w)` | mode L/R, R/L, mono, L/L, R/R or M/S, default L/R; `w` 0..1, default 1 | mode: 5 ms linear crossfade, queued as the alignment delay; width: 20 ms linear |
 | `Pan` | `set_position(p)` | -1..+1; default 0 | 20 ms linear position |
@@ -188,8 +188,16 @@ audio. They are deliberately not represented as a gain ramp or delay.
 
 The Base millisecond control becomes
 `D = floor(clamp(delay_ms,0,Max) * Fs / 1000 + 0.5)` samples, computed in
-`f64`, with `Max` 10 ms for a channel alignment and 680 ms for a bus delay.
-Thus ties round upward. The PC helper `delay_samples(rate, delay_ms, max_ms)`
+`f64`, with `Max` the engine's channel alignment maximum for a channel and
+680 ms for a bus delay. Thus ties round upward.
+
+The channel maximum belongs to the engine, and the engine states it in its
+capabilities (`Capabilities` key 15, in ms; see `spec/protocol.cddl`). The
+PC engine and `Base` run 340 ms (`MAX_ALIGNMENT_MS`). An engine that does
+not state a maximum runs 10 ms: the Qubit role keeps 10 ms and its memory
+size. An engine clamps a larger show value to its own maximum. For every
+value up to 10 ms, both maximums give the same samples, so a show made
+for 10 ms sounds the same on both. The PC helper `delay_samples(rate, delay_ms, max_ms)`
 implements this rule for both the executor and the compiler. It maps NaN to
 zero and clamps infinities to the range endpoints. The Base delay setter
 ignores nonfinite controls. The direct delay API already receives whole samples.
@@ -370,7 +378,8 @@ sample peak. Reset also clears both peaks.
 
 **The requested alignment offset is separate from fixed FX latency.** Unlike
 an FX kind, alignment delay is intentionally variable: its settled signal
-offset is `D` frames, 0..480 at 48 kHz and 0..960 at 96 kHz. During a crossfade
+offset is `D` frames, up to the channel maximum (16320 frames at 48 kHz and
+32640 at 96 kHz on the PC engine; 480 and 960 on the Qubit role). During a crossfade
 there are two taps and no single group delay. `Base::latency` reports no fixed
 algorithmic latency.
 
@@ -381,7 +390,9 @@ not recompile the plan. A channel with offset `D` reaches its buses and
 outputs `D` frames after the other paths, as the operator asked; a bus with
 delay `D` plays and sends `D` frames after its sources arrive. The delay
 memory of every bus exists from the plan's start: `680 ms * Fs + 1` samples
-per side. The compiler compensates only fixed FX
+per side. The alignment memory of every channel also exists from the plan's
+start: `Max * Fs + 1` samples per side (on the PC engine 16321 samples,
+65 284 bytes, at 48 kHz and 32641 samples, 130 564 bytes, at 96 kHz). The compiler compensates only fixed FX
 latency (`FxKind::latency`, also while an insert is bypassed), so that every
 output plays at the declared latency. These operations do not insert block
 latency. Ramp duration and crossfade duration are transition times, not

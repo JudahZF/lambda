@@ -24,7 +24,7 @@ use lambda_model::{
 
 use crate::app::{Armed, Cx, Overlay, Target};
 use crate::edits::{can_send, fx_safe, sources};
-use crate::scale::{Curve, Format, Scale, fader_label};
+use crate::scale::{Curve, DelayUnit, Format, Scale, fader_label};
 use crate::screens::mixer::{self, strip_label};
 use crate::screens::notice::reason_text;
 use crate::screens::strip::{
@@ -48,13 +48,6 @@ const BLOCK: f32 = 80.0;
 const CARET: f32 = 8.0;
 /// The narrowest inside of an insert block that draws the small curve.
 const BLOCK_CURVE_MIN: f32 = 72.0;
-/// The delay of a bus.
-const BUS_DELAY: Scale = Scale {
-    min: *range::BUS_DELAY_MS.start(),
-    max: *range::BUS_DELAY_MS.end(),
-    curve: Curve::Linear,
-    format: Format::Ms,
-};
 /// The stereo width of a channel.
 const STEREO_WIDTH: Scale = Scale {
     min: *range::STEREO_WIDTH.start(),
@@ -62,9 +55,6 @@ const STEREO_WIDTH: Scale = Scale {
     curve: Curve::Linear,
     format: Format::Percent,
 };
-/// The speed of sound, in metres per millisecond: a delay reads also as a
-/// distance.
-const METRES_PER_MS: f32 = 0.343;
 
 /// Strip colours: muted tones that read on graphite. The first is "none".
 pub const PALETTE: [Colour; 9] = [
@@ -470,7 +460,11 @@ fn input_block(ui: &Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, rect: Rect) -
                 vec![
                     ("Trim", Scale::TRIM.label(ch.trim_db)),
                     ("Polarity", polarity.to_owned()),
-                    ("Align", Scale::ALIGN.label(ch.align_ms)),
+                    (
+                        "Align",
+                        Scale::align(cx.mirror.capabilities(), cx.view.delay.format(show.rate))
+                            .label(ch.align_ms),
+                    ),
                 ]
             },
         ),
@@ -1002,12 +996,14 @@ fn input_page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
     if channel.width == Width::Stereo {
         stereo_image(ui, cx, channel, id);
     }
+    delay_unit(ui, cx);
+    let scale = Scale::align(cx.mirror.capabilities(), cx.view.delay.format(show.rate));
     if let Some(value) = slider(
         ui,
         id.with("align"),
         "Alignment",
         channel.align_ms,
-        Scale::ALIGN,
+        scale,
         0.0,
         cx.online,
         None,
@@ -1080,8 +1076,37 @@ pub(crate) const fn mode_name(mode: StereoMode) -> &'static str {
     }
 }
 
-/// The input of a bus: trim and polarity of its sum, its delay (in ms, and
-/// the distance at the speed of sound), where its pre-fader sends are taken
+/// The unit of the channel delay and the bus delay, one choice for both,
+/// and for a distance the air temperature.
+fn delay_unit(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let view = &mut cx.view.delay;
+    row(ui, "Delay unit", |ui| {
+        for unit in DelayUnit::ALL {
+            let on = view.unit == unit;
+            if toggle(ui, unit.symbol(), true, on, Token::Text, None).clicked() {
+                view.unit = unit;
+            }
+        }
+    });
+    if matches!(view.unit, DelayUnit::Metres | DelayUnit::Feet) {
+        if let Some(value) = slider(
+            ui,
+            Id::new("delay-temperature"),
+            "Air temperature",
+            view.temperature_c,
+            Scale::TEMPERATURE,
+            20.0,
+            true,
+            None,
+        ) {
+            view.temperature_c = value.round();
+        }
+        ui.add_space(space::S8);
+    }
+}
+
+/// The input of a bus: trim and polarity of its sum, its delay (in the unit
+/// of [`delay_unit`]), where its pre-fader sends are taken
 /// (a pick sends `SetPreFaderPoint`), and follow pan for a stereo bus.
 fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
     let Ok(bus) = show.bus(bus_id) else {
@@ -1118,13 +1143,13 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
             }
         }
     });
-    let metres = bus.delay_ms * METRES_PER_MS;
+    delay_unit(ui, cx);
     if let Some(value) = slider(
         ui,
         id.with("delay"),
-        &format!("Delay · {metres:.1} m"),
+        "Delay",
         bus.delay_ms,
-        BUS_DELAY,
+        Scale::bus_delay(cx.view.delay.format(show.rate)),
         0.0,
         cx.online,
         None,

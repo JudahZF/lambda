@@ -10,8 +10,14 @@ pub const GAIN_RAMP_MS: f32 = 10.0;
 pub const MUTE_RAMP_MS: f32 = 5.0;
 /// The alignment tap crossfade time, in milliseconds.
 pub const DELAY_CROSSFADE_MS: f32 = 5.0;
-/// The largest alignment delay of a channel, in milliseconds.
-pub const MAX_ALIGNMENT_MS: f32 = 10.0;
+/// The largest alignment delay of a channel on the PC engine, in
+/// milliseconds. An engine states its own maximum in its capabilities; the
+/// Qubit role keeps 10 ms.
+pub const MAX_ALIGNMENT_MS: f32 = 340.0;
+/// The largest delay of one stage of a compensation chain, in milliseconds.
+/// This is not the channel range: a change to that range does not change
+/// the memory or the stage count of a compensation delay.
+pub const COMPENSATION_STAGE_MS: f32 = 10.0;
 /// The largest delay of a bus, in milliseconds.
 pub const MAX_BUS_DELAY_MS: f32 = 680.0;
 
@@ -196,7 +202,8 @@ impl Polarity {
 
 /// A mono integer-sample delay, with a 5 ms linear tap crossfade.
 /// Changes during a crossfade queue the latest target for the next crossfade.
-/// The channel alignment delay holds up to 10 ms, the bus delay up to 680 ms.
+/// The channel alignment delay holds up to 340 ms on the PC engine, the bus
+/// delay up to 680 ms.
 #[derive(Debug)]
 pub struct AlignmentDelay {
     history: Vec<f32>,
@@ -757,7 +764,15 @@ impl Kernel for Base {
     const PARAMS: &'static [ParamDesc] = &[
         ParamDesc::linear(1, "trim_db", "Trim", Unit::Db, -24.0, 24.0, 0.0),
         ParamDesc::toggle(2, "polarity_invert", "Polarity invert (mono/left)", false),
-        ParamDesc::linear(3, "delay_ms", "Alignment delay", Unit::Ms, 0.0, 10.0, 0.0),
+        ParamDesc::linear(
+            3,
+            "delay_ms",
+            "Alignment delay",
+            Unit::Ms,
+            0.0,
+            MAX_ALIGNMENT_MS,
+            0.0,
+        ),
         ParamDesc::toggle(4, "mute", "Mute", false),
         ParamDesc::linear(
             5,
@@ -1008,15 +1023,15 @@ mod tests {
             let config = KernelConfig::new(rate, Width::Mono, 32).unwrap();
             let mut base = Base::new(&config);
             let (hz, half_sample_tie_ms, maximum) = match rate {
-                SampleRate::Hz48000 => (48_000.0, 0.03125, 480),
-                SampleRate::Hz96000 => (96_000.0, 0.015_625, 960),
+                SampleRate::Hz48000 => (48_000.0, 0.03125, 16_320),
+                SampleRate::Hz96000 => (96_000.0, 0.015_625, 32_640),
             };
             assert_eq!(base.delay[0].max_delay_samples(), maximum);
             assert_eq!(delay_samples(rate, half_sample_tie_ms, MAX_ALIGNMENT_MS), 2);
             for delay_ms in [f32::NEG_INFINITY, -1.0, 0.0, f32::NAN] {
                 assert_eq!(delay_samples(rate, delay_ms, MAX_ALIGNMENT_MS), 0);
             }
-            for delay_ms in [MAX_ALIGNMENT_MS, 11.0, f32::INFINITY] {
+            for delay_ms in [MAX_ALIGNMENT_MS, 341.0, f32::INFINITY] {
                 assert_eq!(delay_samples(rate, delay_ms, MAX_ALIGNMENT_MS), maximum);
             }
             for (sample_time, expected_index) in [(23.49_f32, 23), (23.51, 24)] {
@@ -1059,10 +1074,13 @@ mod tests {
 
     #[test]
     fn integer_delay_moves_an_impulse_by_exactly_the_requested_samples() {
-        // The channel alignment ring and the bus delay ring.
+        // A compensation stage, the channel alignment ring and the bus delay
+        // ring.
         for (rate, max_ms, maximum) in [
-            (SampleRate::Hz48000, MAX_ALIGNMENT_MS, 480),
-            (SampleRate::Hz96000, MAX_ALIGNMENT_MS, 960),
+            (SampleRate::Hz48000, COMPENSATION_STAGE_MS, 480),
+            (SampleRate::Hz96000, COMPENSATION_STAGE_MS, 960),
+            (SampleRate::Hz48000, MAX_ALIGNMENT_MS, 16_320),
+            (SampleRate::Hz96000, MAX_ALIGNMENT_MS, 32_640),
             (SampleRate::Hz48000, MAX_BUS_DELAY_MS, 32_640),
             (SampleRate::Hz96000, MAX_BUS_DELAY_MS, 65_280),
         ] {

@@ -12,7 +12,7 @@ use egui::{
 
 use super::{CHIP, CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, fit, radius, shadow, space};
 use crate::meters::{Peak, fraction};
-use crate::scale::{Format, Scale};
+use crate::scale::{DelayUnit, Format, Scale};
 
 /// Lays out one line of text, cut with an ellipsis at `max_width`.
 pub fn galley(
@@ -1098,7 +1098,8 @@ pub fn typed_reading(
 /// The value that `text` gives on `scale`, in its range: a number with an
 /// optional unit (`-6`, `-6 dB`, `2k` or `2 kHz` for hertz, `1.5 s` for
 /// milliseconds), `L30`, `C` or `R30` for pan, and `off` or `-inf` for
-/// the bottom of a scale that goes to off. `None` when it does not read.
+/// the bottom of a scale that goes to off. A delay reads in its shown unit
+/// (`12 m` when it shows metres). `None` when it does not read.
 pub fn parse_value(scale: &Scale, text: &str) -> Option<f32> {
     let text = text.trim().to_lowercase();
     if scale.min == f32::NEG_INFINITY && matches!(text.as_str(), "off" | "-inf" | "-∞") {
@@ -1120,7 +1121,12 @@ pub fn parse_value(scale: &Scale, text: &str) -> Option<f32> {
                 _ => return None,
             }
         }
-        (Format::Hz, "k" | "khz") | (Format::Ms, "s") => number.parse::<f32>().ok()? * 1000.0,
+        (Format::Hz, "k" | "khz") | (Format::Ms | Format::Delay(DelayUnit::Ms, _), "s") => {
+            number.parse::<f32>().ok()? * 1000.0
+        }
+        (Format::Delay(unit, per_ms), _) if unit != DelayUnit::Ms => {
+            number.parse::<f32>().ok()? / per_ms
+        }
         _ => number.parse().ok()?,
     };
     value.is_finite().then(|| value.clamp(scale.min, scale.max))
@@ -1374,7 +1380,7 @@ pub fn reduction_meter(ui: &Ui, rect: Rect, db: f32) {
 #[cfg(test)]
 mod tests {
     use super::parse_value;
-    use crate::scale::{Curve, Format, Scale};
+    use crate::scale::{Curve, DelayUnit, Format, Scale};
 
     /// A typed value reads with or without its unit, in the scale's own
     /// words (off, L and R, k, s), and stays in the range.
@@ -1400,10 +1406,8 @@ mod tests {
         };
         assert_eq!(parse_value(&hz, "2k"), Some(2000.0));
         assert_eq!(parse_value(&hz, "2.5 kHz"), Some(2500.0));
-        assert_eq!(
-            parse_value(&Scale::ALIGN, "0.5 s"),
-            parse_value(&Scale::ALIGN, "500")
-        );
+        let delay = Scale::bus_delay(Format::Delay(DelayUnit::Ms, 1.0));
+        assert_eq!(parse_value(&delay, "0.5 s"), parse_value(&delay, "500"));
         for text in ["", "loud", "x1"] {
             assert_eq!(parse_value(&fader, text), None, "{text:?}");
         }

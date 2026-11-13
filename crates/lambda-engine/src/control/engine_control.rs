@@ -293,6 +293,7 @@ impl EngineControl {
                 .back()
                 .map_or_else(Vec::new, |plan| plan.key_lags()),
             plugin_editors: self.racks.as_ref().and_then(|racks| racks.editors),
+            max_channel_delay_ms: lambda_dsp::base::MAX_ALIGNMENT_MS,
         }
     }
 

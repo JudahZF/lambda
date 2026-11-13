@@ -563,7 +563,7 @@ mod tests {
             input: Some(PresetInput {
                 trim_db: 0.0,
                 invert: [false; 2],
-                align_ms: 11.0,
+                align_ms: 341.0,
                 pan: 0.0,
                 stereo_mode: StereoMode::LeftRight,
                 stereo_width: 100.0,

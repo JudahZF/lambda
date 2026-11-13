@@ -7,8 +7,8 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use atomic_refcell::AtomicRefCell;
 use lambda_dsp::base::{
-    AlignmentDelay, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, Polarity, Send,
-    StereoImage, delay_samples, sum_into,
+    AlignmentDelay, COMPENSATION_STAGE_MS, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute,
+    Pan, Polarity, Send, StereoImage, delay_samples, sum_into,
 };
 use lambda_dsp::{Fx, KernelConfig, ParamId, SampleRate, Width, flush_subnormal};
 use lambda_model::{
@@ -826,7 +826,7 @@ impl CueDelay {
 }
 
 /// A whole-sample delay of any length: a chain of [`AlignmentDelay`]s,
-/// each up to its 10 ms maximum. A change crossfades.
+/// each up to [`COMPENSATION_STAGE_MS`]. A change crossfades.
 #[derive(Debug)]
 pub(super) struct Compensation {
     stages: Box<[AlignmentDelay]>,
@@ -837,7 +837,7 @@ impl Compensation {
     pub(super) fn new(rate: SampleRate, frames: u32) -> Self {
         let mut delay = Self {
             stages: (0..Self::stages(rate, frames))
-                .map(|_| AlignmentDelay::new(rate, MAX_ALIGNMENT_MS))
+                .map(|_| AlignmentDelay::new(rate, COMPENSATION_STAGE_MS))
                 .collect(),
         };
         delay.set(frames);
@@ -849,7 +849,11 @@ impl Compensation {
     pub(super) fn stages(rate: SampleRate, frames: u32) -> usize {
         let frames = usize::try_from(frames).unwrap_or(usize::MAX);
         frames
-            .div_ceil(delay_samples(rate, MAX_ALIGNMENT_MS, MAX_ALIGNMENT_MS))
+            .div_ceil(delay_samples(
+                rate,
+                COMPENSATION_STAGE_MS,
+                COMPENSATION_STAGE_MS,
+            ))
             .max(1)
     }
 
