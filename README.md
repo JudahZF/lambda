@@ -28,6 +28,11 @@ through the control protocol. The repository was spelled `lamda` until
   state on Setup) are done. The AES67 interface and the PTP master settings
   are on Setup → Network audio and on the command line. The checks with
   real devices (A6) are not done.
+- [Faults and console features plan](plans/2026-11-13-lambda-faults-and-console-features-plan.html)
+ : the known plug-in and
+  click faults, a longer channel delay with alignment groups, loudness,
+  true-peak and correlation meters, LCR and surround buses, and remote
+  preamp control. Status: draft 1 of 13 November 2026, not built.
 - [Quanta product split](../plans/2026-10-02-quanta-product-split.html)
  : Lambda owns all mixing
   and effects, including later effects racks and bus placement across
