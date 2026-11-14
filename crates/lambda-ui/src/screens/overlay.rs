@@ -98,6 +98,9 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             }
             (Overlay::AddDirect(tap), Some(show)) => direct_form(ui, cx, show, tap),
             (Overlay::CueSource, Some(show)) => cue_source_picker(ui, cx, show),
+            (Overlay::OutputGroup(output), Some(show)) => {
+                output_group_picker(ui, cx, show, *output)
+            }
             (Overlay::ReceiveInput { id, session }, Some(show)) => {
                 receive_input_picker(ui, cx, show, *id, session)
             }
@@ -1471,9 +1474,16 @@ fn output_picker(
                     crate::screens::patch::port_names(show, cx.mirror.capabilities()).1,
                 );
                 if list_row(ui, &label, &detail, feeds_here, cx.online && !feeds_here).clicked() {
+                    // A moved output keeps its alignment group.
+                    let group = current.and_then(|old| {
+                        (show.patch.outputs.iter())
+                            .find(|output| output.output == old)
+                            .and_then(|output| output.group)
+                    });
                     let patch = Edit::PatchOutput(OutputPatch {
                         source,
                         output: first,
+                        group,
                     });
                     outcome = Outcome::Commit(match current {
                         Some(old) => vec![Edit::UnpatchOutput(old), patch],
@@ -1555,6 +1565,27 @@ fn cue_source_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show) -> Outcome {
         let current = show.cue.idle == source;
         if list_row(ui, &label, detail, current, cx.online).clicked() && !current {
             outcome = Outcome::Commit(vec![Edit::SetCueSource(source)]);
+        }
+    }
+    cancel(ui, outcome)
+}
+
+/// The alignment group of the output that starts at `output`: the default
+/// group or one of the show's groups.
+fn output_group_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show, output: IoChannel) -> Outcome {
+    let label = crate::screens::patch::io_label("Out", output, 1);
+    popover_title(ui, "Alignment group", &label);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let current = (show.patch.outputs.iter())
+        .find(|patch| patch.output == output)
+        .map(|patch| patch.group);
+    let choices = std::iter::once((None, "Default"))
+        .chain((show.patch.groups.iter()).map(|group| (Some(group.id), group.name.as_str())));
+    let mut outcome = Outcome::Open;
+    for (group, name) in choices {
+        let here = current == Some(group);
+        if list_row(ui, name, "", here, cx.online && current.is_some()).clicked() && !here {
+            outcome = Outcome::Commit(vec![Edit::SetOutputGroup { output, group }]);
         }
     }
     cancel(ui, outcome)

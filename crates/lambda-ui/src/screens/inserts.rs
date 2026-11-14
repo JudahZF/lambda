@@ -211,6 +211,30 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
         }]);
         return None;
     }
+    // A native kind with latency at the show rate, or a plug-in (its rack
+    // has latency). The switch is structure: a new plan.
+    let latency = fx.kind == FxKind::Plugin || fx.kind.latency(show.rate) > 0;
+    if latency && !fx.disabled {
+        let mark = if fx.uncompensated { "" } else { "✓" };
+        if list_row(ui, "Latency compensation", mark, false, online)
+            .on_hover_text("On: the other paths wait for this FX, so every sum stays aligned")
+            .clicked()
+        {
+            cx.transact(vec![Edit::SetFxUncompensated {
+                fx: id,
+                uncompensated: !fx.uncompensated,
+            }]);
+            return None;
+        }
+        if fx.uncompensated {
+            note(
+                ui,
+                "Off: the strip arrives late by this FX's latency. Where the same \
+                 signal reaches a sum by two paths, it can comb.",
+                Token::Warn,
+            );
+        }
+    }
     if list_row(ui, "Copy", "", false, true).clicked() {
         copy(cx, show, slot);
         return None;

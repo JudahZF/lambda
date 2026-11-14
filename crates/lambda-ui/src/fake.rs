@@ -61,9 +61,9 @@ use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
     ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EditorInput,
     EditorMode, EngineHello, EngineId, EngineKind, EngineMessage, ExtraDevice, Failure,
-    FoundStream, FxSupport, HostChange, HostReport, HostRequest, HostSettings, InputReport, Limit,
-    MAX_PRESET_PAGE, MeterFrame, MeterSupport, PROTOCOL_VERSION, Picture, PictureRect,
-    PictureWindow, PluginLimits, PluginParam, PluginRequest, PresetEntry, PresetPage,
+    FoundStream, FxSupport, GroupLatency, HostChange, HostReport, HostRequest, HostSettings,
+    InputReport, Limit, MAX_PRESET_PAGE, MeterFrame, MeterSupport, PROTOCOL_VERSION, Picture,
+    PictureRect, PictureWindow, PluginLimits, PluginParam, PluginRequest, PresetEntry, PresetPage,
     PresetRequest, PtpState, RackFloor, RackPlatform, Reason, RefClock, Refusal, RefusalReason,
     Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest,
     StateMode, StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
@@ -298,9 +298,14 @@ impl FakeLink {
     /// The change does not apply to the running show (a test error).
     pub fn commit(&self, change: Change) {
         let mut engine = self.0.borrow_mut();
+        let groups = FakeLink::group_latencies(&engine.show);
         let applied = engine.show.apply_change(&change);
         assert_eq!(applied, Ok(()), "a fake commit must apply");
         engine.commit(change);
+        if FakeLink::group_latencies(&engine.show) != groups {
+            let capabilities = engine.capabilities_message();
+            engine.outbox.push_back(capabilities);
+        }
         engine.flush();
         engine.report_aes67();
     }
@@ -503,7 +508,30 @@ impl FakeLink {
             key_lags: Vec::new(),
             plugin_editors: None,
             max_channel_delay_ms: *lambda_model::range::ALIGN_MS.end(),
+            groups: FakeLink::group_latencies(show),
         }
+    }
+
+    /// The latency of each alignment group of `show`, as an engine with no
+    /// path latency gives it: one block, or the fixed latency if that is
+    /// longer; "over" when the fixed latency is under one block.
+    pub fn group_latencies(show: &Show) -> Vec<GroupLatency> {
+        let block = u32::from(BLOCK_FRAMES);
+        let group = |group, fixed_us: Option<u32>| {
+            let fixed = fixed_us.map(|us| {
+                let frames = (u64::from(us) * u64::from(show.rate.hz())).div_ceil(1_000_000);
+                u32::try_from(frames).unwrap_or(u32::MAX)
+            });
+            GroupLatency {
+                group,
+                latency: fixed.map_or(block, |fixed| fixed.max(block)),
+                fixed,
+                over: fixed.is_some_and(|fixed| fixed < block),
+            }
+        };
+        std::iter::once(group(None, show.patch.default_fixed_us))
+            .chain((show.patch.groups.iter()).map(|g| group(Some(g.id), g.fixed_us)))
+            .collect()
     }
 }
 
@@ -827,8 +855,13 @@ impl FakeEngine {
                 }],
             });
         }
+        let groups_before = FakeLink::group_latencies(&self.show);
         self.show = candidate;
         self.commit(Change::Edits(transaction.edits));
+        if FakeLink::group_latencies(&self.show) != groups_before {
+            let capabilities = self.capabilities_message();
+            self.outbox.push_back(capabilities);
+        }
         Response::Accepted(Accepted {
             revision: self.revision,
             load: DspLoad {

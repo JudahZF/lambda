@@ -121,6 +121,9 @@ pub enum Overlay {
     /// A new channel direct output: the tap, then the channel. The channel
     /// opens the [`Overlay::OutputPicker`] of that direct output.
     AddDirect(DirectTap),
+    /// The alignment group of the output patch entry that starts at this
+    /// output channel.
+    OutputGroup(IoChannel),
     /// The source of the cue bus when no strip is soloed.
     CueSource,
     /// The first AES67 input of a receive of the stream that SAP announces
@@ -214,6 +217,9 @@ pub enum Armed {
     RemoveGroup(GroupRef),
     /// Remove a soft key.
     RemoveSoftKey(SoftKeyId),
+    /// Remove an output alignment group; its outputs return to the default
+    /// group.
+    RemoveAlignmentGroup(lambda_model::AlignmentGroupId),
 }
 
 /// UI state that is not engine state.

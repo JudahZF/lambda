@@ -256,6 +256,7 @@ fn patch_editor_patches_inputs_and_outputs() {
     let main = OutputPatch {
         source: OutputSource::Bus(MAIN),
         output: IoChannel(0),
+        group: None,
     };
     assert_eq!(fake.show().patch.outputs, vec![main]);
     // The cue bus takes the same pair: it replaces Main there.
@@ -269,6 +270,7 @@ fn patch_editor_patches_inputs_and_outputs() {
         vec![OutputPatch {
             source: OutputSource::Cue,
             output: IoChannel(0),
+            group: None,
         }]
     );
     // One click on a patched output opens its picker and changes nothing:
@@ -607,6 +609,7 @@ fn direct_outputs_patch_change_tap_and_unpatch() {
     let direct = |tap| OutputPatch {
         source: OutputSource::Direct { channel: VOX, tap },
         output: IoChannel(2),
+        group: None,
     };
     assert_eq!(fake.show().patch.outputs, vec![direct(DirectTap::PreFader)]);
 
@@ -1502,6 +1505,7 @@ fn a_new_main_bus_gets_the_sends_and_the_outputs_in_one_transaction() {
     assert!(show.patch.outputs.contains(&OutputPatch {
         source: OutputSource::Bus(main.id),
         output: IoChannel(0),
+        group: None,
     }));
 }
 

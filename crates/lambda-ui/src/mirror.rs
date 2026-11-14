@@ -128,7 +128,8 @@ impl Rejection {
                 | ObjectRef::Layer(_)
                 | ObjectRef::Dca(_)
                 | ObjectRef::MuteGroup(_)
-                | ObjectRef::SoftKey(_) => None,
+                | ObjectRef::SoftKey(_)
+                | ObjectRef::AlignmentGroup(_) => None,
             })
             .collect()
     }

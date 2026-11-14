@@ -76,12 +76,14 @@ pub fn demo_show() -> Show {
                 params: ParamValues::default(),
                 bypass: false,
                 disabled: false,
+                uncompensated: false,
             }),
             Some(TemplateFx {
                 kind: FxKind::Compressor,
                 params: ParamValues::default(),
                 bypass: false,
                 disabled: false,
+                uncompensated: false,
             }),
         ],
     }];

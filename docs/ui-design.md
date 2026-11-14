@@ -936,6 +936,11 @@ insert menu. Its entries, in order, each only where it applies:
   placeholder.
 - Disable (`No DSP, no latency`), or Enable: one `SetFxDisabled`. A
   refused Enable shows the engine's reason on the banner.
+- Latency compensation, `✓` while on: an FX with latency (a native kind
+  with latency at the show rate, or a plug-in) that is not disabled. A
+  click sends one `SetFxUncompensated`. While it is off, a warn line under
+  it says that the strip arrives late by the FX's latency and can comb
+  where the same signal reaches a sum by two paths (architecture §5).
 - Copy, into the clipboard of §3.1. For a plug-in whose state is not in
   the show, a dim line says that a copy holds its values only; "Store
   state in show" on its page (§5) puts the state in the show.
@@ -1116,6 +1121,23 @@ In the list, each output that a bus, the cue bus or a direct output feeds
 has a small vertical meter after its picker, one bar per channel, of the
 signal as it leaves the engine, when the engine sends the output meters.
 The matrix has no meters.
+
+**Alignment groups** (architecture §5). The list ends with an "Alignment
+groups" part: a dim line says what a group does, then one row per group,
+the default group first. A row has the name (a text field for a show
+group: Enter or a click elsewhere renames it), the latency now from the
+capabilities (`2.83 ms · 136`; in warn with `, over` while the longest
+path is over the fixed latency, and a hover gives both numbers; `–`
+before the engine says), and the fixed latency: Fix holds the group at its
+latency now (less the AES67 receive delay, which the fixed value leaves
+out); a fixed group has its value in ms with Apply, and Auto. A show group
+has Remove, then Confirm remove; its outputs return to the default group.
+Add group makes `Group N`, up to 16. While the show has a group, each
+output in the lists has a group picker after its output picker (and
+meter): `Default` in dim, or the group's name. It opens a popover of the
+groups; a pick sends one `SetOutputGroup`. A moved output and a new tap of
+a direct output keep the output's group; a new patch from the matrix is
+in the default group.
 
 The matrix has two grids in scroll areas: channels against backend inputs
 (Source A or B, chosen over the grid), and output sources (buses, the cue
