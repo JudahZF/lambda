@@ -6,8 +6,9 @@ mod support;
 
 use lambda_model::{FxId, FxInstance, PluginParamId, Show, StripRef, Width};
 use lambda_protocol::{
-    ClockReport, EditorMode, EditorState, FxMeters, HostReport, InputReport, MeterFrame, ParamText,
-    PluginLive, PluginRequest, RackReport, RackState, RackTime,
+    ClockReport, CostKind, EditorMode, EditorState, FxMeters, HostReport, HostRequest, InputReport,
+    MeterFrame, ParamText, PluginCostLine, PluginLive, PluginRequest, RackReport, RackState,
+    RackTime, StoredCost,
 };
 use lambda_ui::fake::fake_plugins;
 use lambda_ui::{FakeLink, Screen};
@@ -231,6 +232,8 @@ fn the_plugin_page_shows_the_rack_latency() {
             window_ns: 0,
             time: None,
             unmeasured: Vec::new(),
+            costs: Vec::new(),
+            need_ns: 0,
         }],
         redundancy: None,
         devices: None,
@@ -312,6 +315,8 @@ fn the_plugin_page_shows_the_rack_time_and_warns_above_70_percent() {
                 Vec::new()
             },
             time,
+            costs: Vec::new(),
+            need_ns: 0,
         }],
         redundancy: None,
         devices: None,
@@ -352,4 +357,112 @@ fn the_plugin_page_shows_the_rack_time_and_warns_above_70_percent() {
         "Rack time (all 2 plug-ins) 212 µs of 300 µs, 70 % · peak 251 µs, 83 %"
     ));
     assert!(contains(&painted, warning));
+}
+
+/// Spec (architecture 8.9, "Plug-in costs"; review of 14 November,
+/// findings 2 and 5): the page shows the plug-in's stored costs and their
+/// kind. A learned cost is advisory; the page warns when it is above the
+/// imported one, and when the rack needs more than its window with it
+/// ("measured 450 µs of a 600 µs window"). A plug-in with a learned cost
+/// is not "not measured".
+#[test]
+fn the_plugin_page_shows_the_stored_costs_and_warns_for_a_learned_one() {
+    let (show, id) = plugin_show(0.0);
+    let fake = FakeLink::new(show);
+    fake.send_host(HostReport {
+        clock: ClockReport::Running,
+        fault: None,
+        unadmitted: Vec::new(),
+        midi: InputReport::Off,
+        osc: InputReport::Off,
+        aes67: None,
+        racks: vec![RackReport {
+            fx: vec![id],
+            state: RackState::Running,
+            misses: 0,
+            faults: 0,
+            fallbacks: 0,
+            replacements: 0,
+            latency: 0,
+            window_ns: 600_000,
+            time: None,
+            unmeasured: vec![id],
+            costs: vec![PluginCostLine {
+                fx: id,
+                imported_ns: Some(300_000),
+                foreign: true,
+                learned_ns: Some(450_000),
+            }],
+            need_ns: 662_500,
+        }],
+        redundancy: None,
+        devices: None,
+        preamps: Vec::new(),
+        compensation: None,
+    });
+    let (_ui, painted) = open_page(&fake);
+    for line in [
+        "Imported cost 300 µs from another machine: admission counts it",
+        "Learned cost 450 µs: advisory, admission does not count it",
+    ] {
+        assert!(shows(&painted, line), "the page lacks {line:?}");
+    }
+    assert!(contains(
+        &painted,
+        "This machine measured 450 µs, more than the imported 300 µs"
+    ));
+    assert!(contains(&painted, "Measured 450 µs of a 600 µs window"));
+    assert!(contains(&painted, "needs 663 µs, so it may miss"));
+    assert!(!contains(&painted, "CPU cost not measured"));
+}
+
+/// Spec (review of 14 November, finding 2): Setup, Plug-ins lists each
+/// stored cost with its kind; "Clear" of a plug-in sends
+/// `ClearPluginCosts` with its class ID on the second click, then reads
+/// the settings again, and the list is empty after it.
+#[test]
+fn setup_lists_the_stored_costs_and_clears_them_on_a_second_click() {
+    let (show, _) = plugin_show(0.0);
+    let fake = FakeLink::new(show);
+    let mut settings = fake.host_settings();
+    let class = "FA4E0000000000000000000000000001".to_owned();
+    settings
+        .plugins
+        .as_mut()
+        .expect("the fake runs plug-ins")
+        .costs = vec![StoredCost {
+        class_id: class.clone(),
+        name: "Glue Compressor".into(),
+        version: "1.2.0".into(),
+        platform: lambda_model::PluginPlatform::Native,
+        block: 64,
+        rate: 48_000,
+        time_ns: 450_000,
+        kind: CostKind::Learned,
+    }];
+    fake.set_host_settings(settings);
+    let mut ui = support::harness::Harness::new(&fake);
+    ui.frames(4);
+    ui.open(Screen::Setup);
+    let painted = ui.frames(2);
+    assert!(shows(&painted, "Glue Compressor 1.2.0 · Native"));
+    assert!(shows(
+        &painted,
+        "64 frames, 48000 Hz · 450 µs · learned, advisory"
+    ));
+    let before = fake.host_requests().len();
+    ui.click_text("Clear");
+    assert_eq!(fake.host_requests().len(), before, "one click asks");
+    ui.click_text("Confirm clear");
+    ui.frames(2);
+    let sent = fake.host_requests();
+    assert_eq!(
+        sent[before..],
+        [
+            HostRequest::ClearPluginCosts(Some(class)),
+            HostRequest::Read
+        ]
+    );
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "None stored"));
 }

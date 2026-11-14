@@ -31,8 +31,11 @@
 //! number field; a new reserve recompiles the show, so it needs a second
 //! click. Beside it, the latency that the rack's plug-ins report and the
 //! latency that the rack declares, the rack's time for a block as a part
-//! of its window, with a warning above 70 %, and "not measured" for a
-//! plug-in that has no measured cost.
+//! of its window, with a warning above 70 %, and the plug-in's stored
+//! costs: the imported one, which admission counts, and the learned one,
+//! which only warns (when the rack needs more than its window with it, or
+//! when it is above the imported one). "Not measured" for a plug-in with
+//! no stored cost.
 //!
 //! [`Mirror::plugin`]: crate::mirror::Mirror::plugin
 
@@ -355,7 +358,8 @@ fn latency(ui: &mut Ui, cx: &Cx<'_>, show: &Show, fx: FxId) {
         );
     }
     rack_time(ui, rack);
-    if rack.unmeasured.contains(&fx) {
+    costs(ui, rack, fx);
+    if rack.unmeasured.contains(&fx) && rack.costs.iter().all(|line| line.fx != fx) {
         text(
             ui,
             "CPU cost not measured: admission does not count this plug-in's time",
@@ -414,6 +418,66 @@ fn rack_time(ui: &mut Ui, rack: &RackReport) {
             ui,
             "The rack uses more than 70 % of its time: a slower block is a miss and the \
              rack plays its fallback. Use a larger block or fewer plug-ins in this rack.",
+            Token::Warn,
+        );
+    }
+}
+
+/// The stored costs of plug-in `fx` in its rack: the imported one, which
+/// admission counts, and the learned one, which is advisory. Warns when the
+/// learned cost is above the imported one, and when the rack needs more
+/// than its window with every stored cost (a learned one among them): the
+/// rack may miss, although admission let it run.
+fn costs(ui: &mut Ui, rack: &RackReport, fx: FxId) {
+    let Some(line) = rack.costs.iter().find(|line| line.fx == fx) else {
+        return;
+    };
+    let us = |ns: u32| (u64::from(ns) + 500) / 1000;
+    if let Some(imported) = line.imported_ns {
+        let (from, token) = if line.foreign {
+            (" from another machine", Token::Warn)
+        } else {
+            ("", Token::Dim)
+        };
+        let words = format!(
+            "Imported cost {} µs{from}: admission counts it",
+            us(imported)
+        );
+        text(ui, words, Role::Body, token);
+    }
+    if let Some(learned) = line.learned_ns {
+        let words = format!(
+            "Learned cost {} µs: advisory, admission does not count it",
+            us(learned)
+        );
+        text(ui, words, Role::Body, Token::Dim);
+        if let Some(imported) = line.imported_ns.filter(|imported| learned > *imported) {
+            note(
+                ui,
+                &format!(
+                    "This machine measured {} µs, more than the imported {} µs. Run plugins check \
+                     here and import its report.",
+                    us(learned),
+                    us(imported)
+                ),
+                Token::Warn,
+            );
+        }
+    }
+    let learned = rack.costs.iter().any(|line| line.learned_ns.is_some());
+    if learned && rack.window_ns > 0 && rack.need_ns > rack.window_ns {
+        let measured: u32 = (rack.costs.iter())
+            .map(|line| line.imported_ns.max(line.learned_ns).unwrap_or(0))
+            .fold(0, u32::saturating_add);
+        note(
+            ui,
+            &format!(
+                "Measured {} µs of a {} µs window: with the floor and the 25 % margin the rack \
+                 needs {} µs, so it may miss. Use a larger block or fewer plug-ins in this rack.",
+                us(measured),
+                us(rack.window_ns),
+                us(rack.need_ns)
+            ),
             Token::Warn,
         );
     }

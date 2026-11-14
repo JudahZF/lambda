@@ -534,7 +534,7 @@ pub fn reason_text(reason: &Reason) -> String {
             available / 1024
         ),
         Limit::PluginCost => format!(
-            "Plug-in CPU: the measured time needs {:.3} ms per block, the rack has {:.3} ms. Use a larger block, or fewer plug-ins in this rack",
+            "Plug-in CPU: the imported costs need {:.3} ms per block, the rack has {:.3} ms. Use a larger block or fewer plug-ins in this rack, or clear the imported cost in Setup, Plug-ins",
             ms(needed),
             ms(available)
         ),
