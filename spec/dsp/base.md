@@ -685,8 +685,10 @@ differ.
 ## Structure changes
 
 A structure change (an FX enabled, disabled, added, removed or moved; a
-strip added or removed; a width change) makes a new plan. The PC engine
-makes it click-free with two rules; a Qubit engine SHOULD follow them.
+strip added or removed; a width change; a send, an output patch entry or
+a side-chain key added, removed or changed; a pre-fader point) makes a
+new plan. The PC engine makes it click-free with the rules below; a Qubit
+engine SHOULD follow them.
 
 - **Inserts with no latency.** A new instance of a kind with no latency
   starts at `g = 0` and crosses to wet with the bypass rule. One that goes
@@ -701,10 +703,21 @@ makes it click-free with two rules; a Qubit engine SHOULD follow them.
   change of a strip's path uses it: an FX with latency or a plug-in comes
   or goes, an FX moves, the strip is removed or changes width, or a delay
   that reads the strip (a bus source, an output, a cue source) changes its
-  memory size and starts empty. The old plan fades the strip to 0. The new
-  plan takes effect when every delay after the fade that it drops holds
-  only silence. The new path stays at 0 until its new delays (its insert
+  memory size and starts empty, a send changes between the pre-insert tap
+  and the tap after the inserts (then the fade acts on the pre-insert tap
+  too), or the side-chain key of an instance of the strip changes. The
+  old plan fades the strip to 0. The new plan takes effect when every
+  delay after the fade that it drops holds only silence. The new path stays at 0 until its new delays (its insert
   latency, a new alignment or bus delay) are full, then fades to 1.
+- **New and removed paths.** A new bus source and a new output patch
+  entry apply one more 5 ms ramp from 0 to 1 (the mute rule) at the input
+  of their delay, so the delay fills with silence first. A bus source that
+  the new plan leaves out closes its on/off gate (the 5 ms mute ramp after
+  its delay) before the new plan takes effect. An output entry that the
+  new plan leaves out ramps to 0 at the input of its delay, and the new
+  plan takes effect when that delay holds only silence.
+- **Keys.** A new key delay starts empty. Until it holds only key, the
+  instance's detector reads the instance's own input, as with no key.
 
-While the strip fade is settled at unity it passes samples unchanged, so a
+While these ramps are settled at unity they pass samples unchanged, so a
 show with no structure change renders as before, bit for bit.
