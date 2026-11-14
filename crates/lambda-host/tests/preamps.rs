@@ -19,10 +19,12 @@ use lambda_host::preamp::{FakePreamps, fake_target};
 use lambda_host::server::{Server, ServerConfig};
 use lambda_host::{Calibration, Host, HostConfig, Paths, Settings};
 use lambda_model::{
-    ClockSource, Edit, Preamp, PreampId, PreampValue, PreampValues, SampleRate, Show, ShowId, cbor,
+    ClockSource, Edit, IoChannel, Preamp, PreampId, PreampValue, PreampValues, SampleRate, Show,
+    ShowId, cbor,
 };
 use lambda_protocol::{
-    EngineMessage, HostChange, HostRequest, Request, Response, StateMode, Subscribe, Transaction,
+    EngineMessage, HostChange, HostRequest, InputOffset, Request, Response, StateMode, Subscribe,
+    Transaction,
 };
 use support::{DataRoot, TestClient, in_private_jack};
 
@@ -92,6 +94,49 @@ fn a_remote_client_sets_a_preamp_gain_and_reads_the_true_value() {
             };
             let show = subscribed.snapshot.unwrap();
             assert_eq!(show.preamp(id).unwrap().values.gain_db, 75.0);
+
+            drop(client);
+            server.stop().unwrap();
+            host.shutdown();
+        },
+    );
+}
+
+/// Plan F2 end to end: another controller steps the gain of a preamp that
+/// this engine does not own; the host report gives the input's offset.
+/// `ClearCompensation` takes it away.
+#[test]
+fn a_step_by_another_controller_shows_an_offset_until_it_is_cleared() {
+    in_private_jack(
+        "a_step_by_another_controller_shows_an_offset_until_it_is_cleared",
+        "compensation",
+        |_| {
+            let root = DataRoot::new();
+            let device = FakePreamps::with_ramp(2, Duration::ZERO);
+            let (host, mut server, mut client) = start(&root, &device);
+            device.step_gain(1, 6.0, 4_800);
+            let offsets = client.expect(|message| match message {
+                EngineMessage::Host(report) => report
+                    .compensation
+                    .as_ref()
+                    .map(|compensation| compensation.offsets.clone()),
+                _ => None,
+            });
+            assert_eq!(
+                offsets,
+                [InputOffset {
+                    input: IoChannel(1),
+                    db: -6.0
+                }]
+            );
+            assert_eq!(
+                client.request(Request::Host(HostRequest::ClearCompensation(IoChannel(1)))),
+                Response::Done
+            );
+            client.expect(|message| match message {
+                EngineMessage::Host(report) => report.compensation.is_none().then_some(()),
+                _ => None,
+            });
 
             drop(client);
             server.stop().unwrap();

@@ -435,6 +435,7 @@ impl Node {
             redundancy: self.role.report(),
             devices: None,
             preamps: Vec::new(),
+            compensation: None,
         }
     }
 

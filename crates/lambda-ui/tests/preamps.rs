@@ -108,6 +108,7 @@ fn report(state: Option<PreampValues>) -> HostReport {
         redundancy: None,
         devices: None,
         preamps: vec![preamp(0, true), preamp(1, false)],
+        compensation: None,
     }
 }
 

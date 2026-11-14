@@ -171,6 +171,7 @@ impl FakeLink {
                 redundancy: None,
                 devices: None,
                 preamps: Vec::new(),
+                compensation: None,
             },
             fx: FxKind::ALL.to_vec(),
             local: false,
@@ -659,7 +660,9 @@ impl FakeEngine {
                 then.push(self.capabilities_message());
                 Response::Done
             }
-            HostRequest::ScanPlugins | HostRequest::Restart => Response::Done,
+            HostRequest::ScanPlugins | HostRequest::Restart | HostRequest::ClearCompensation(_) => {
+                Response::Done
+            }
         }
     }
 

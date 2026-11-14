@@ -256,6 +256,9 @@ pub struct HostStatus {
     pub racks: Vec<lambda_protocol::RackReport>,
     /// The preamp targets that the backend knows, and their true state.
     pub preamps: Vec<lambda_protocol::PreampReport>,
+    /// The gain compensation offsets of the engine inputs, and the late
+    /// compensations of the running engine.
+    pub compensation: Option<lambda_protocol::CompensationReport>,
 }
 
 impl HostStatus {
@@ -286,6 +289,7 @@ impl HostStatus {
                 ClockStatus::Waiting { .. } => None,
             },
             preamps: self.preamps.clone(),
+            compensation: self.compensation.clone(),
         }
     }
 }
@@ -964,6 +968,7 @@ impl Session {
             redundancy: None,
             racks: engine.control.racks(),
             preamps: Vec::new(),
+            compensation: None,
         };
         let mut session = Self {
             control: engine.control,
@@ -1538,7 +1543,18 @@ impl ControlLoop {
             self.finish_host_work(&mut state);
             let in_control = self.redundancy.in_control();
             let owners = &self.context.settings.preamp_owner;
-            if (self.preamps).follow(&show_of(&state).preamps, owners, in_control) {
+            let mut changed = (self.preamps).follow(&show_of(&state).preamps, owners, in_control);
+            if let State::Running(session) = &mut state {
+                for gain in self.preamps.take_gains(session.status.plan.rate) {
+                    session.control.set_input_gain(gain);
+                }
+                let counters = session.control.runtime_counters();
+                let compensation =
+                    (self.preamps).compensation(counters.late_gains, counters.late_frames);
+                changed |= compensation != session.status.compensation;
+                session.status.compensation = compensation;
+            }
+            if changed {
                 self.publish(&state, Instant::now());
             }
             self.send_midi(Instant::now());
@@ -1578,6 +1594,10 @@ impl ControlLoop {
             },
             HostRequest::Restart => {
                 self.manual.store(true, Ordering::Release);
+                Response::Done
+            }
+            HostRequest::ClearCompensation(input) => {
+                self.preamps.clear(input);
                 Response::Done
             }
         };
@@ -1793,6 +1813,9 @@ impl ControlLoop {
         *status = self.inputs.report(current);
         status.redundancy = self.redundancy.report();
         status.preamps = self.preamps.report().to_vec();
+        if matches!(state, State::Down { .. }) {
+            status.compensation = None;
+        }
         let report = status.report();
         let retry = match (state, &report.fault) {
             (State::Down { retry, .. }, Some(HostFault::Dsp { .. })) => *retry,
@@ -1827,6 +1850,9 @@ impl ControlLoop {
         let clock = clock.map_or_else(|| self.context.open_clock(&show), Ok);
         match Session::start(&mut self.context, show.clone(), clock, self.restarts) {
             Ok(session) => {
+                // The new engine's inputs start at unity: the gain now is
+                // the reference.
+                self.preamps.engine_started();
                 self.inputs.follow(session.control.show().osc);
                 let mut status = self.inputs.report(&session.status);
                 status.redundancy = self.redundancy.report();
@@ -2681,6 +2707,7 @@ mod tests {
             redundancy: None,
             devices: None,
             preamps: Vec::new(),
+            compensation: None,
         };
         let mut clients = Clients {
             inbox,
@@ -2769,6 +2796,7 @@ mod tests {
             redundancy: None,
             devices: None,
             preamps: Vec::new(),
+            compensation: None,
         };
         let mut clients = Clients {
             inbox,

@@ -1,6 +1,9 @@
 //! A fake preamp device for tests and development: N preamps on the
 //! first N engine inputs, with Phonon's ranges (Phonon 16·8 spec,
 //! section 07) and switches that a test flips.
+//!
+//! Its media time is the engine input frame count: a gain step at media
+//! time T is a step at engine input frame T.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -9,7 +12,7 @@ use std::time::{Duration, Instant};
 use lambda_model::{IoChannel, PreampTarget, PreampValue, PreampValues};
 use lambda_protocol::{GainSpan, HighPassRange, PreampOffer};
 
-use super::{PreampBackend, PreampInfo, PreampState};
+use super::{GainStep, PreampBackend, PreampInfo, PreampState};
 
 /// The device UID of the fake preamps' targets.
 pub const FAKE_DEVICE: &str = "lambda-fake-preamps";
@@ -38,6 +41,8 @@ struct Device {
     received: Vec<(u16, PreampValue)>,
     /// State reports that wait for a poll.
     reports: Vec<u16>,
+    /// Gain step reports that wait for a poll, in order.
+    steps: Vec<(u16, GainStep)>,
 }
 
 /// The offer of a Phonon input: gain 5.6 dB, then 13.6 to 68.6 dB in
@@ -102,6 +107,7 @@ impl FakePreamps {
             refusing: false,
             received: Vec::new(),
             reports: (0..count).collect(),
+            steps: Vec::new(),
         })))
     }
 
@@ -135,6 +141,28 @@ impl FakePreamps {
         self.device().refusing = refusing;
     }
 
+    /// Lets another controller step the gain of preamp `index` by `db` at
+    /// media time `time`: engine input frame `time`. The device reports
+    /// the step. Nothing happens while it is offline.
+    pub fn step_gain(&self, index: u16, db: f32, time: u64) {
+        let mut device = self.device();
+        let slot = usize::from(index);
+        if !device.online || slot >= device.values.len() {
+            return;
+        }
+        let old_db = device.values[slot].gain_db;
+        let new_db = old_db + db;
+        device.values[slot].gain_db = new_db;
+        device.steps.push((
+            index,
+            GainStep {
+                old_db,
+                new_db,
+                frame: time,
+            },
+        ));
+    }
+
     /// Every value that the device received, by preamp index, in order.
     pub fn received(&self) -> Vec<(u16, PreampValue)> {
         self.device().received.clone()
@@ -162,7 +190,7 @@ impl Device {
                 .then(|| self.values.get(usize::from(index)).copied())
                 .flatten(),
             accepts: !self.taken,
-            media_time: None,
+            step: None,
         }
     }
 }
@@ -241,9 +269,15 @@ impl PreampBackend for FakePreamps {
         }
         let mut reports = std::mem::take(&mut device.reports);
         reports.dedup();
-        reports
+        let mut states: Vec<_> = reports
             .into_iter()
             .map(|index| (fake_target(index), device.state(index)))
-            .collect()
+            .collect();
+        for (index, step) in std::mem::take(&mut device.steps) {
+            let mut state = device.state(index);
+            state.step = Some(step);
+            states.push((fake_target(index), state));
+        }
+        states
     }
 }
