@@ -435,3 +435,81 @@ impl Editors {
         Vec::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use lambda_engine::plan::{BlockFrames, IoChannels};
+    use lambda_engine::rack::fake::fake_catalog;
+    use lambda_model::{ClockSource, FxInstance, SampleRate, ShowId, Width};
+
+    use super::*;
+    use crate::paths::DataDir;
+
+    /// Spec (review of 14 November, finding 4): the show refers to version
+    /// 1.0.0 and the supervisor runs 2.0.0 for it. A measurement is learned
+    /// under 2.0.0, and the cost lines of the rack read the 2.0.0 costs: a
+    /// cost stored for 1.0.0 does not show for the newer build.
+    #[test]
+    fn a_measurement_is_learned_under_the_version_that_runs() {
+        let root = std::env::temp_dir().join(format!("lambda-versions-{}", uuid::Uuid::now_v7()));
+        let paths = Paths::open(&DataDir::At(root.clone())).unwrap();
+        let mut side = PluginSide::fake(PluginSettings::default());
+        side.versions = Some(PluginVersions::new(|_| Some("2.0.0".to_owned())));
+        let mut show = Show::new(
+            ShowId::generate(),
+            "V",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        let fx = FxInstance::plugin(FxId::generate(), Width::Mono, fake_catalog().remove(0));
+        let id = fx.id;
+        show.fx.push(fx);
+        let plan = PlanConfig {
+            rate: SampleRate::Hz48000,
+            block: BlockFrames::new(64).unwrap(),
+            io: IoChannels {
+                inputs: 1,
+                outputs: 1,
+            },
+        };
+        let old = CostKey {
+            version: "1.0.0".into(),
+            ..side.key(&fake_catalog()[0], plan)
+        };
+        if let Some(settings) = &mut side.settings {
+            settings.learn(old, "Fake gain", Duration::from_micros(10), true);
+        }
+        let mut racks = vec![RackReport {
+            fx: vec![id],
+            state: lambda_protocol::RackState::Running,
+            misses: 0,
+            faults: 0,
+            fallbacks: 0,
+            replacements: 0,
+            latency: 0,
+            window_ns: 1_333_333,
+            time: None,
+            unmeasured: Vec::new(),
+            costs: Vec::new(),
+            need_ns: 0,
+        }];
+        side.follow_racks(&paths, &show, &mut racks, &[], plan);
+        assert!(racks[0].costs.is_empty(), "no 2.0.0 cost yet");
+        side.follow_racks(
+            &paths,
+            &show,
+            &mut racks,
+            &[(id, Duration::from_micros(300))],
+            plan,
+        );
+        let stored = PluginSettings::load(&paths).unwrap();
+        let versions: Vec<_> = stored
+            .learned
+            .keys()
+            .map(|key| key.version.as_str())
+            .collect();
+        assert_eq!(versions, ["1.0.0", "2.0.0"]);
+        assert_eq!(racks[0].costs[0].learned_ns, Some(300_000));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
