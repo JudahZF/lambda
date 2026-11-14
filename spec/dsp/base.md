@@ -145,7 +145,8 @@ rates, these lengths are exact integers:
 | Ramp | T | N at 48 kHz | N at 96 kHz |
 | --- | --- | --- | --- |
 | Trim, fader, send gain | 10 ms | 480 | 960 |
-| Mute / unmute | 5 ms | 240 | 480 |
+| Insert bypass crossfade | 10 ms | 480 | 960 |
+| Mute / unmute, strip fade | 5 ms | 240 | 480 |
 | Alignment tap crossfade | 5 ms | 240 | 480 |
 | Pan / balance position | 20 ms | 960 | 1920 |
 
@@ -410,7 +411,7 @@ Each strip has these taps:
 | Tap | Position | Width |
 | --- | --- | --- |
 | Pre-insert | Before the inserts: after trim, polarity, stereo mode and width, and alignment of a channel; after the sum, trim and polarity of a bus | Strip width |
-| Pre-fader (PFL) | After the inserts (and the delay of a bus), before mute | Strip width |
+| Pre-fader (PFL) | After the inserts (and the delay of a bus) and the strip fade (section Structure changes), before mute | Strip width |
 | Post-fader | After mute and fader, before pan | Strip width |
 | Panned (AFL) | After mono pan or stereo balance | Always stereo |
 
@@ -567,7 +568,7 @@ two reads, and a meter frame gives it in dBFS, `20 log10(P)`; a zero peak is
 | Strip input | Channel: after source selection, before trim. Bus: the summed sources, before the inserts | Strip width |
 | Strip pre-fader | After the inserts, before mute: the pre-fader tap | Strip width |
 | Strip post-fader | After mute and fader: before pan on a mono strip, after balance on a stereo strip | Strip width |
-| Insert input and output | Before and after one insert. A bypassed insert's output is its delayed dry signal. A plug-in insert reads the input and output of its rack | Strip width |
+| Insert input and output | Before and after one insert. A bypassed insert's output is its delayed dry signal once the bypass crossfade ends. A plug-in insert reads the input and output of its rack | Strip width |
 | Cue | The cue bus, after mono, the cue level and dim | Stereo |
 | Output | Each I/O output channel, as the engine writes it (after the output patch) | One per channel |
 
@@ -641,6 +642,58 @@ precision; this helper cannot set a graph-wide precision budget. There is no
 allocation-checking allocator in this module because the workspace forbids
 unsafe code. The engine's allocation-checking tests cover these operations.
 
-An insert's bypass runs both the kernel and its latency-matched dry path on
-every block. Bypass selects the delayed dry output. It does not freeze or
-reset histories or parameter smoothers.
+## Insert bypass
+
+An insert runs its kernel and its latency-matched dry path on every block,
+bypassed or not. Bypass does not freeze or reset either history or any
+parameter smoother, and a bypassed insert keeps its latency.
+
+The output is a crossfade with the wet share `g`:
+
+```text
+y[n] = F(w[n] * g[n] + d[n] * (1 - g[n]))
+```
+
+`w` is the kernel's output, `d` the dry path (the input delayed by the
+kernel's latency) and `F` the flush. `g` is a linear ramp with the common
+ramp rule (section Linear ramps) over 10 ms: target 1 while the insert is
+not bypassed, 0 while it is. One `g[n]` acts on both sides of a frame. While
+`g` is settled at 1 the output is `w`, and at 0 it is `d`, bit for bit: a
+steady insert plays as a hard select did. A toggle during a ramp starts a
+full 10 ms ramp from the current `g`. Each sample is evaluated in `f32`.
+
+A plug-in rack applies the same rule to its whole output, with `d` the
+rack's dry signal delayed to the declared latency: `g` goes to 0 while every
+plug-in of the rack is bypassed. The bypass of a single plug-in is the
+plug-in's own: the worker receives it as an event.
+
+Before 13 November 2026 the PC engine selected `d` at once (decision 1 of
+the faults and console features plan). Only the 10 ms after a toggle
+differ.
+
+## Structure changes
+
+A structure change (an FX enabled, disabled, added, removed or moved; a
+strip added or removed; a width change) makes a new plan. The PC engine
+makes it click-free with two rules; a Qubit engine SHOULD follow them.
+
+- **Inserts with no latency.** A new instance of a kind with no latency
+  starts at `g = 0` and crosses to wet with the bypass rule. One that goes
+  crosses to dry first (`g` to 0 over 10 ms, whatever its bypass), so a
+  reverb tail fades and is not cut; then the new plan takes effect.
+- **The strip fade.** Each strip has one more ramp, with the mute rule
+  (5 ms, linear, `y = F(x*M)`, stereo-linked), after the inserts and the
+  delay of a bus, before the pre-fader tap. So every send, direct output,
+  key and solo after the inserts follows it. It also acts on the
+  pre-insert tap when the change reaches that tap (a new strip, a width
+  change, or a delay that reads that tap and starts empty). Every other
+  change of a strip's path uses it: an FX with latency or a plug-in comes
+  or goes, an FX moves, the strip is removed or changes width, or a delay
+  that reads the strip (a bus source, an output, a cue source) changes its
+  memory size and starts empty. The old plan fades the strip to 0. The new
+  plan takes effect when every delay after the fade that it drops holds
+  only silence. The new path stays at 0 until its new delays (its insert
+  latency, a new alignment or bus delay) are full, then fades to 1.
+
+While the strip fade is settled at unity it passes samples unchanged, so a
+show with no structure change renders as before, bit for bit.
