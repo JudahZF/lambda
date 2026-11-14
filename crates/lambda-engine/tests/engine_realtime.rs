@@ -16,7 +16,8 @@
 //!   stereo, so a width change swaps the plan too. Its compressor keys
 //!   from another channel and its gate from its own pre-insert tap, with
 //!   key listen on the compressor: a plan swap that adds side-chain keys
-//!   and a later channel layer.
+//!   and a later channel layer. Its removal fades its sends, its direct
+//!   output and the key listen out before the plan without them installs.
 //! - One block of latency (section 5): the simulated device waits for the
 //!   lead after each block, so no block is late. A unity-gain path (input 0
 //!   to the main bus to output 0) must then play every input block exactly
@@ -131,7 +132,7 @@ impl IoBlock for AudioBlock<'_> {
 fn io_thread(mut io: IoSide, probe: &Probe) {
     let frames = io.frames();
     let mut input = [vec![0.0_f32; frames], vec![0.0_f32; frames]];
-    let mut output: [Vec<f32>; 5] = std::array::from_fn(|_| vec![0.0_f32; frames]);
+    let mut output: [Vec<f32>; 6] = std::array::from_fn(|_| vec![0.0_f32; frames]);
     let mut noise = 0x2545_f491_u32;
     let mut block = 0_u64;
     let frames_u64 = u64::try_from(frames).unwrap_or(u64::MAX);
@@ -479,6 +480,16 @@ impl Driver {
             tap: metered(id),
             on: true,
         });
+        // A direct output (outputs 4 and 5 once stereo) that fades in here
+        // and out when the channel goes.
+        edits.push(Edit::PatchOutput(OutputPatch {
+            source: OutputSource::Direct {
+                channel: id,
+                tap: DirectTap::PostFader,
+            },
+            output: IoChannel(4),
+            group: None,
+        }));
         self.accept(edits);
         inserts
     }
@@ -773,7 +784,7 @@ fn start_live(fixture: Fixture, probe: &Arc<Probe>) -> (Driver, [JoinHandle<()>;
         block: BlockFrames::new(BLOCK).expect("a valid block size"),
         io: IoChannels {
             inputs: 2,
-            outputs: 5,
+            outputs: 6,
         },
     };
     let config = EngineConfig {
