@@ -74,7 +74,8 @@ use lambda_engine::runtime::Lead;
 use lambda_engine::store::{ShowStore, StoreError};
 use lambda_engine::{DEFAULT_HISTORY, EngineConfig, EngineControl, StartError};
 use lambda_model::{
-    ClockSource, MidiPattern, OscSettings, PluginPlatform, SampleRate, Show, ShowId, Starter,
+    ClockSource, Edit, MidiPattern, OscSettings, PluginPlatform, PreampId, PreampValue, SampleRate,
+    Show, ShowId, Starter,
 };
 use lambda_protocol::{
     Aes67Report, BudgetBasis, ClientMessage, ClockReport, EngineMessage, Failure, HostChange,
@@ -444,6 +445,7 @@ impl Host {
                 pending: Vec::new(),
                 out: Vec::new(),
                 editors,
+                phantom: Vec::new(),
             },
             status: Arc::clone(&status),
             stop: Arc::clone(&stop),
@@ -1136,6 +1138,9 @@ struct Clients {
     /// The streamed editor: picture and input requests, and who holds an
     /// editor (architecture section 8.9).
     editors: Editors,
+    /// Operators' phantom power actions since the last pass: the preamp
+    /// and the new value (architecture 8.10).
+    phantom: Vec<(PreampId, bool)>,
 }
 
 /// A host request that waits for the control loop: the client, the request
@@ -1220,8 +1225,27 @@ impl Clients {
                         self.midi.remove(&id);
                     }
                 }
+                // A committed transaction of one phantom edit is an
+                // operator's phantom action; nothing else switches phantom.
+                let phantom = match &body {
+                    Request::Transaction(transaction) => match transaction.edits.as_slice() {
+                        [
+                            Edit::SetPreamp {
+                                preamp,
+                                value: PreampValue::Phantom(on),
+                            },
+                        ] => Some((*preamp, *on)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let response =
                     control.handle(Origin::Client(id), body, Instant::now(), &mut self.out);
+                if let Some(action) = phantom
+                    && matches!(response, Response::Committed(_) | Response::Accepted(_))
+                {
+                    self.phantom.push(action);
+                }
                 self.inbox
                     .send(id, EngineMessage::Response(request, Box::new(response)));
                 self.inbox.deliver(self.out.drain(..));
@@ -1553,11 +1577,30 @@ impl ControlLoop {
             }
             self.finish_host_work(&mut state);
             let in_control = self.redundancy.in_control();
+            let show = show_of(&state);
+            // With the draft option, a backend can only be the draft's.
+            if self.phonon_draft.is_some()
+                && self.preamps.has_backend()
+                && show.clock != ClockSource::Tunnel
+            {
+                // The draft's targets and routes are Tunnel's: off the
+                // Tunnel clock it must change no engine input.
+                self.preamps.remove_backend();
+                self.phonon_draft = Some(Weak::new());
+            }
+            for (id, on) in self.clients.phantom.drain(..) {
+                if let Ok(preamp) = show.preamp(id) {
+                    self.preamps.phantom_action(preamp.target.clone(), on);
+                }
+            }
             let owners = &self.context.settings.preamp_owner;
-            let mut changed = (self.preamps).follow(&show_of(&state).preamps, owners, in_control);
+            let mut changed =
+                (self.preamps).follow(&show.preamps, owners, in_control, Instant::now());
             if let State::Running(session) = &mut state {
                 for gain in self.preamps.take_gains(session.status.plan.rate) {
-                    session.control.set_input_gain(gain);
+                    // `Preamps` bounds every offset to the device's gain
+                    // span, so the engine refuses none.
+                    let _ = session.control.set_input_gain(gain);
                 }
                 let counters = session.control.runtime_counters();
                 let compensation =
@@ -1772,7 +1815,9 @@ impl ControlLoop {
 
     /// Starts the draft Phonon backend on the Tunnel I/O, once it is
     /// adopted, and again when the host makes a new Tunnel I/O. Only with
-    /// the development setting and on the Tunnel clock.
+    /// the development setting and on the Tunnel clock: each control pass
+    /// removes it, with every offset that it made, when the show leaves the
+    /// Tunnel clock.
     fn follow_phonon_draft(&mut self, state: &State) {
         let Some(used) = &self.phonon_draft else {
             return;
@@ -1800,11 +1845,17 @@ impl ControlLoop {
         };
         let frames = tunnel.frame_map();
         let start = Instant::now();
+        let group = match &self.context.settings.role {
+            crate::redundancy::Role::Protected { group, .. } => Some(*group),
+            crate::redundancy::Role::Standalone => None,
+        };
+        let owner = crate::preamp::phonon_draft::owner_identity(group, control.endpoints().inputs);
         let backend = crate::preamp::PhononDraft::new(
             port,
             control,
             Box::new(move |time| frames.frame(time)),
             Box::new(move || start.elapsed()),
+            owner,
         );
         drop(tunnel);
         if let Ok(backend) = backend {
@@ -2482,6 +2533,7 @@ mod tests {
                 pending: Vec::new(),
                 out: Vec::new(),
                 editors: Editors::default(),
+                phantom: Vec::new(),
             },
             stop: Arc::new(AtomicBool::new(false)),
             manual: Arc::new(AtomicBool::new(false)),
@@ -2775,6 +2827,7 @@ mod tests {
             pending: Vec::new(),
             out: Vec::new(),
             editors: Editors::default(),
+            phantom: Vec::new(),
         };
         let client = hub.attach();
         client.send(subscribe_midi(true)).unwrap();
@@ -2864,6 +2917,7 @@ mod tests {
             pending: Vec::new(),
             out: Vec::new(),
             editors: Editors::default(),
+            phantom: Vec::new(),
         };
         let halfway = start + Duration::from_secs(1);
         clients.publish(report.clone(), clients.retry, halfway);

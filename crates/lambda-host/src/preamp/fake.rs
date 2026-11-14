@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use lambda_model::{IoChannel, PreampTarget, PreampValue, PreampValues};
 use lambda_protocol::{GainSpan, HighPassRange, PreampOffer};
 
-use super::{GainStep, PreampBackend, PreampInfo, PreampState};
+use super::{GainStep, Holder, PreampBackend, PreampInfo, PreampState};
 
 /// The device UID of the fake preamps' targets.
 pub const FAKE_DEVICE: &str = "lambda-fake-preamps";
@@ -26,19 +26,37 @@ const PHANTOM_RAMP: Duration = Duration::from_millis(500);
 #[derive(Clone)]
 pub struct FakePreamps(Arc<Mutex<Device>>);
 
+/// A value that the device took and applies at `due`.
+#[derive(Clone, Copy, Debug)]
+struct Due {
+    index: u16,
+    value: PreampValue,
+    due: Instant,
+}
+
 struct Device {
     /// The values of each preamp, as the device holds them.
     values: Vec<PreampValues>,
-    /// A phantom switch that waits for its ramp, per preamp.
-    ramps: Vec<Option<(bool, Instant)>>,
+    /// The phantom ramp time.
     ramp: Duration,
+    /// How long after its set a gain applies; pad and high-pass apply at
+    /// once.
+    gain_lead: Duration,
+    /// Values that wait for their time: a phantom ramp or a gain lead.
+    waiting: Vec<Due>,
+    /// The boot number: one more at each boot.
+    boot: u64,
     online: bool,
     /// True while another controller holds every preamp.
     taken: bool,
     /// True while the device refuses every value.
     refusing: bool,
+    /// True while every set is lost on the way.
+    losing: bool,
     /// Every value that the device received, in order.
     received: Vec<(u16, PreampValue)>,
+    /// The values of a preamp after each change that the device applied.
+    applied: Vec<(u16, PreampValues)>,
     /// State reports that wait for a poll.
     reports: Vec<u16>,
     /// Gain step reports that wait for a poll, in order.
@@ -97,15 +115,18 @@ impl FakePreamps {
 
     /// [`FakePreamps::new`] with another phantom ramp time.
     pub fn with_ramp(count: u16, ramp: Duration) -> Self {
-        let count_usize = usize::from(count);
         Self(Arc::new(Mutex::new(Device {
-            values: vec![boot(); count_usize],
-            ramps: vec![None; count_usize],
+            values: vec![boot(); usize::from(count)],
             ramp,
+            gain_lead: Duration::ZERO,
+            waiting: Vec::new(),
+            boot: 1,
             online: true,
             taken: false,
             refusing: false,
+            losing: false,
             received: Vec::new(),
+            applied: Vec::new(),
             reports: (0..count).collect(),
             steps: Vec::new(),
         })))
@@ -115,15 +136,22 @@ impl FakePreamps {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the device off the network, or brings it back. It comes back
-    /// at its boot state, as after a power cut.
+    /// Cuts the control link to the device, or brings it back. The device
+    /// keeps running at its values: it reads offline while the link is
+    /// down, and every set is lost.
     pub fn set_online(&self, online: bool) {
         let mut device = self.device();
         device.online = online;
-        if online {
-            device.values.fill(boot());
-            device.ramps.fill(None);
-        }
+        device.report_all();
+    }
+
+    /// A power cycle: the device boots at its boot state with a new boot
+    /// number and forgets the values that wait.
+    pub fn reboot(&self) {
+        let mut device = self.device();
+        device.values.fill(boot());
+        device.waiting.clear();
+        device.boot += 1;
         device.report_all();
     }
 
@@ -139,6 +167,19 @@ impl FakePreamps {
     /// value leaves the device as it was; it reports its true state.
     pub fn set_refusing(&self, refusing: bool) {
         self.device().refusing = refusing;
+    }
+
+    /// Makes every set get lost on the way, or arrive again. A lost set
+    /// does not reach the device: it neither applies nor reports it.
+    pub fn set_losing(&self, losing: bool) {
+        self.device().losing = losing;
+    }
+
+    /// Makes a gain apply `lead` after its set, as a device that schedules
+    /// a gain step at a media time ahead does. Pad and high-pass still
+    /// apply at once.
+    pub fn set_gain_lead(&self, lead: Duration) {
+        self.device().gain_lead = lead;
     }
 
     /// Lets another controller step the gain of preamp `index` by `db` at
@@ -168,6 +209,12 @@ impl FakePreamps {
         self.device().received.clone()
     }
 
+    /// The values of each preamp after each change that the device
+    /// applied, in order.
+    pub fn applied(&self) -> Vec<(u16, PreampValues)> {
+        self.device().applied.clone()
+    }
+
     /// The values that preamp `index` holds now.
     pub fn values(&self, index: u16) -> Option<PreampValues> {
         self.device().values.get(usize::from(index)).copied()
@@ -189,9 +236,33 @@ impl Device {
                 .online
                 .then(|| self.values.get(usize::from(index)).copied())
                 .flatten(),
-            accepts: !self.taken,
+            holder: if self.taken {
+                Holder::Other
+            } else {
+                Holder::Nobody
+            },
+            boot: self.boot,
             step: None,
+            restore: false,
         }
+    }
+
+    /// Applies `value` to preamp `index`, clamped to the offer, and queues
+    /// its report.
+    fn apply(&mut self, index: u16, value: PreampValue) {
+        let offer = phonon_offer();
+        let Some(values) = self.values.get_mut(usize::from(index)) else {
+            return;
+        };
+        match value {
+            PreampValue::Gain(db) => values.gain_db = offer.nearest_gain(db),
+            PreampValue::Pad(on) => values.pad = on,
+            PreampValue::HighPass(hz) => values.high_pass_hz = offer.nearest_high_pass(hz),
+            PreampValue::Phantom(on) => values.phantom = on,
+        }
+        let values = *values;
+        self.applied.push((index, values));
+        self.reports.push(index);
     }
 }
 
@@ -229,43 +300,45 @@ impl PreampBackend for FakePreamps {
             return;
         };
         let mut device = self.device();
-        let index = usize::from(*input);
-        if uid != FAKE_DEVICE || index >= device.values.len() {
+        if uid != FAKE_DEVICE || usize::from(*input) >= device.values.len() {
+            return;
+        }
+        if !device.online || device.losing {
             return;
         }
         device.received.push((*input, value));
-        if !device.online || device.taken {
+        if device.taken {
             return;
         }
-        if !device.refusing {
-            let offer = phonon_offer();
-            match value {
-                PreampValue::Gain(db) => device.values[index].gain_db = offer.nearest_gain(db),
-                PreampValue::Pad(on) => device.values[index].pad = on,
-                PreampValue::HighPass(hz) => {
-                    device.values[index].high_pass_hz = offer.nearest_high_pass(hz);
-                }
-                PreampValue::Phantom(on) => {
-                    let due = Instant::now() + device.ramp;
-                    device.ramps[index] = Some((on, due));
-                }
-            }
+        if device.refusing {
+            device.reports.push(*input);
+            return;
         }
-        device.reports.push(*input);
+        let wait = match value {
+            PreampValue::Phantom(_) => device.ramp,
+            PreampValue::Gain(_) => device.gain_lead,
+            PreampValue::Pad(_) | PreampValue::HighPass(_) => Duration::ZERO,
+        };
+        if wait.is_zero() {
+            device.apply(*input, value);
+        } else {
+            device.waiting.push(Due {
+                index: *input,
+                value,
+                due: Instant::now() + wait,
+            });
+        }
     }
 
     fn poll(&mut self) -> Vec<(PreampTarget, PreampState)> {
         let mut device = self.device();
         let now = Instant::now();
-        for index in 0..device.count() {
-            let slot = usize::from(index);
-            if let Some((on, due)) = device.ramps[slot]
-                && now >= due
-            {
-                device.ramps[slot] = None;
-                device.values[slot].phantom = on;
-                device.reports.push(index);
-            }
+        let (due, waiting): (Vec<Due>, Vec<Due>) = std::mem::take(&mut device.waiting)
+            .into_iter()
+            .partition(|value| value.due <= now);
+        device.waiting = waiting;
+        for value in due {
+            device.apply(value.index, value.value);
         }
         let mut reports = std::mem::take(&mut device.reports);
         reports.dedup();
