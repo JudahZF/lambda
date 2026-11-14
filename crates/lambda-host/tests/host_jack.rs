@@ -64,6 +64,7 @@ fn passthrough() -> Vec<Edit> {
         Edit::PatchOutput(OutputPatch {
             source: OutputSource::Bus(bus.id),
             output: IoChannel(0),
+            group: None,
         }),
     ]
 }

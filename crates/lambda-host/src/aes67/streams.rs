@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
 use lambda_model::{
-    AES67_CHANNELS, Aes67, MulticastGroup, PacketTime, PtpDomain, SampleRate, StreamId,
+    AES67_CHANNELS, Aes67, Aes67Send, AlignmentGroupId, MulticastGroup, OutputSource, PacketTime,
+    PtpDomain, SampleRate, Show, StreamId, channel_count,
 };
 use lambda_protocol::EngineId;
 use quanta_aes67::sdp::StreamDescription;
@@ -52,7 +53,7 @@ pub(super) enum Want {
     Send(SendSpec),
     /// A receive whose session SAP does not announce.
     Waiting,
-    /// A receive that cannot run, and why.
+    /// A stream that cannot run, and why.
     Failed(String),
 }
 
@@ -72,8 +73,10 @@ pub(super) struct Network<'a> {
 /// domain, and with every channel within the AES67 inputs and before the
 /// first input of any other receive. A reference to another grandmaster
 /// on the same domain does not stop it: after a grandmaster change, some
-/// senders announce the new one late.
-pub(super) fn plan(aes67: &Aes67, network: &Network<'_>) -> Vec<(StreamId, Want)> {
+/// senders announce the new one late. A send runs when its outputs are in
+/// one alignment group: its packets carry the latency of that group.
+pub(super) fn plan(show: &Show, network: &Network<'_>) -> Vec<(StreamId, Want)> {
+    let aes67 = &show.aes67;
     let latency = u64::from(aes67.delay.frames(network.rate));
     let receives = aes67.receives.iter().map(|receive| {
         let found = network
@@ -122,6 +125,9 @@ pub(super) fn plan(aes67: &Aes67, network: &Network<'_>) -> Vec<(StreamId, Want)
                 },
                 MulticastGroup::get,
             );
+            if let Some(reason) = check_send(send, show) {
+                return (send.id, Want::Failed(reason));
+            }
             let spec = SendSpec {
                 session: send.session.clone(),
                 channels: u16::from(send.channels.get()),
@@ -183,6 +189,41 @@ fn check_receive(
                 other.session
             )
         })
+}
+
+/// Why `send` cannot run, or `None`: the patched outputs that it carries
+/// are in two alignment groups, which play at different latencies, so no
+/// one packet time stamp fits them.
+fn check_send(send: &Aes67Send, show: &Show) -> Option<String> {
+    let first = u32::from(send.output.0);
+    let end = first + u32::from(send.channels.get());
+    let width = |source: OutputSource| match source {
+        OutputSource::Bus(id) => show.bus(id).map_or(1, |bus| channel_count(bus.width)),
+        OutputSource::Cue => 2,
+        OutputSource::Direct { channel, .. } => {
+            (show.channel(channel)).map_or(1, |channel| channel_count(channel.width))
+        }
+    };
+    let mut groups = (show.patch.outputs.iter())
+        .filter(|output| {
+            let start = u32::from(output.output.0);
+            start < end && first < start + u32::from(width(output.source))
+        })
+        .map(|output| output.group);
+    let one = groups.next()?;
+    let other = groups.find(|group| *group != one)?;
+    let name = |group: Option<AlignmentGroupId>| match group {
+        None => "the default group".to_owned(),
+        Some(id) => show.patch.group(id).map_or_else(
+            |_| format!("group {id}"),
+            |group| format!("{:?}", group.name),
+        ),
+    };
+    Some(format!(
+        "its outputs are in two alignment groups, {} and {}, which play at different latencies",
+        name(one),
+        name(other)
+    ))
 }
 
 /// A group in 239.69.0.0/16 for the send `stream`: the same for the same
@@ -273,6 +314,20 @@ mod tests {
         }
     }
 
+    /// A show with `aes67` and nothing else.
+    fn show(aes67: Aes67) -> Show {
+        let mut show = Show::new(
+            lambda_model::ShowId::generate(),
+            "Streams",
+            SampleRate::Hz48000,
+            lambda_model::ClockSource::Aes67 {
+                domain: PtpDomain::default(),
+            },
+        );
+        show.aes67 = aes67;
+        show
+    }
+
     fn failed(want: &Want) -> &str {
         match want {
             Want::Failed(reason) => reason,
@@ -320,7 +375,7 @@ mod tests {
             sends: Vec::new(),
             delay: ReceiveDelay::DEFAULT,
         };
-        let wants = plan(&aes67, &network(&found));
+        let wants = plan(&show(aes67), &network(&found));
         assert!(failed(&wants[0].1).contains("cover input 5"), "{wants:?}");
         assert!(failed(&wants[1].1).contains("pass the last AES67 input"));
         assert_eq!(
@@ -356,7 +411,7 @@ mod tests {
             ..Aes67::default()
         };
         let groups = |aes67: &Aes67, found: &[Announced]| -> Vec<Ipv4Addr> {
-            plan(aes67, &network(found))
+            plan(&show(aes67.clone()), &network(found))
                 .into_iter()
                 .map(|(_, want)| match want {
                     Want::Send(spec) => spec.group,
@@ -377,5 +432,50 @@ mod tests {
         let explicit = groups(&aes67, &taken);
         assert_eq!(explicit[1], moved[0]);
         assert!(!explicit.contains(&first[0]) && explicit[0] != moved[0]);
+    }
+
+    /// A send carries the latency of one alignment group: a send whose
+    /// outputs are in two groups does not run, and says why.
+    #[test]
+    fn a_send_over_two_alignment_groups_does_not_run() {
+        let send = Aes67Send {
+            id: id(1),
+            session: "Mix".into(),
+            channels: NonZeroU8::new(4).unwrap(),
+            output: IoChannel(0),
+            packet_time: PacketTime::Ms1,
+            group: None,
+        };
+        let mut show = show(Aes67 {
+            sends: vec![send],
+            ..Aes67::default()
+        });
+        let main = lambda_model::BusId::generate();
+        show.buses.push(lambda_model::Bus::new(
+            main,
+            lambda_model::BusPreset::Main,
+            lambda_model::Width::Stereo,
+            lambda_model::BusProfile::In32,
+        ));
+        show.patch.outputs = vec![
+            lambda_model::OutputPatch::new(OutputSource::Bus(main), IoChannel(0)),
+            lambda_model::OutputPatch::new(OutputSource::Cue, IoChannel(2)),
+        ];
+        let runs = |show: &Show| matches!(plan(show, &network(&[]))[0].1, Want::Send(_));
+        assert!(runs(&show));
+        let wedges = AlignmentGroupId::generate();
+        show.patch.groups.push(lambda_model::AlignmentGroup {
+            id: wedges,
+            name: "Wedges".into(),
+            fixed_us: None,
+        });
+        show.patch.outputs[1].group = Some(wedges);
+        let wants = plan(&show, &network(&[]));
+        assert_eq!(
+            failed(&wants[0].1),
+            "its outputs are in two alignment groups, the default group and \"Wedges\", which play at different latencies"
+        );
+        show.patch.outputs[0].group = Some(wedges);
+        assert!(runs(&show));
     }
 }

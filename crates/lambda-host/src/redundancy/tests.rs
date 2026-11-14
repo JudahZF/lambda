@@ -208,14 +208,16 @@ impl Node {
 
     /// An operator renames the show here.
     fn rename(&mut self, name: &str) -> Response {
+        self.commit(vec![Edit::RenameShow(name.into())])
+    }
+
+    /// An operator commits `edits` here.
+    fn commit(&mut self, edits: Vec<Edit>) -> Response {
         let mut out = Vec::new();
         let base = self.control.revision();
         let response = self.handle(
             OPERATOR,
-            Request::Transaction(Transaction {
-                base,
-                edits: vec![Edit::RenameShow(name.into())],
-            }),
+            Request::Transaction(Transaction { base, edits }),
             &mut out,
         );
         self.deliver(out);
@@ -505,6 +507,37 @@ fn a_follower_with_another_latency_is_not_ready() {
     assert_eq!(
         pair.backup().not_ready(),
         vec![NotReady::Latency { control, own }]
+    );
+    assert!(!pair.backup().sends());
+}
+
+/// A follower whose declared latency is the same but one of whose output
+/// alignment groups plays at another latency is not ready: a receiver's
+/// cut would move that group's audio in time. A fixed latency of 3 ms holds
+/// both engines' declared latency at 144 frames; the default group plays
+/// at one block, 12 or 24 frames.
+#[test]
+fn a_follower_with_another_group_latency_is_not_ready() {
+    let pair = Pair::new(12, 24);
+    pair.settle();
+    let group = lambda_model::AlignmentGroup {
+        id: lambda_model::AlignmentGroupId::generate(),
+        name: "House".into(),
+        fixed_us: Some(3_000),
+    };
+    let response = pair.main().commit(vec![Edit::AddAlignmentGroup(group)]);
+    assert!(matches!(response, Response::Accepted(_)), "{response:?}");
+    pair.settle();
+    assert!(pair.synced());
+    assert_eq!(pair.main().control.latency(), 144);
+    assert_eq!(pair.backup().control.latency(), 144);
+    assert_eq!(
+        pair.backup().not_ready(),
+        vec![NotReady::GroupLatency {
+            group: None,
+            control: 12,
+            own: 24,
+        }]
     );
     assert!(!pair.backup().sends());
 }

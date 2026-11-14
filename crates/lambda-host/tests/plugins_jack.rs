@@ -153,6 +153,7 @@ fn rack_edits(racks: &[Vec<FxInstance>]) -> (Vec<Edit>, Vec<ChannelId>) {
                 tap: DirectTap::PostFader,
             },
             output: input,
+            group: None,
         }));
     }
     (edits, ids)

@@ -43,8 +43,8 @@ use lambda_client::{FileStore, PairingCode, RemoteError, RemoteLink};
 use lambda_engine::EngineControl;
 use lambda_engine::control::{ClientId, Outgoing};
 use lambda_protocol::{
-    Capabilities, Failure, NotReady, PeerRequest, PeerStatus, RedundancyReport, RedundancyState,
-    Request, Response, ShowRequest,
+    Capabilities, Failure, GroupLatency, NotReady, PeerRequest, PeerStatus, RedundancyReport,
+    RedundancyState, Request, Response, ShowRequest,
 };
 
 pub use follow::{CLAIM_RETRY, LinkState, PeerLink, RETRY, RemotePeer, SYNC_TIMEOUT};
@@ -252,7 +252,8 @@ impl Redundancy {
             if let (Some(leader), Some(control), true) =
                 (follower.leader(), control, follower.link_up())
             {
-                if !same_inventory(leader, &control.capabilities()) {
+                let capabilities = control.capabilities();
+                if !same_inventory(leader, &capabilities) {
                     self.not_ready.push(NotReady::Inventory);
                 }
                 let own = control.latency();
@@ -261,6 +262,8 @@ impl Redundancy {
                         control: leader.latency,
                         own,
                     });
+                } else if let Some(reason) = group_latency_difference(leader, &capabilities) {
+                    self.not_ready.push(reason);
                 }
             }
             if !health.inputs_valid() {
@@ -555,6 +558,27 @@ impl PeerLink for NoLink {
 /// can load. The plug-in state is in the show, which the follower follows.
 fn same_inventory(leader: &Capabilities, own: &Capabilities) -> bool {
     leader.fx == own.fx
+}
+
+/// The first output alignment group whose latency differs between the
+/// engine in control and this one, in the leader's order, then this
+/// engine's: every group must play at the same latency, or a receiver's
+/// cut moves that group's audio in time. A group that one engine does not
+/// have counts 0 there.
+fn group_latency_difference(leader: &Capabilities, own: &Capabilities) -> Option<NotReady> {
+    let latency = |groups: &[GroupLatency], group| {
+        (groups.iter())
+            .find(|entry| entry.group == group)
+            .map_or(0, |entry| entry.latency)
+    };
+    (leader.groups.iter().chain(&own.groups))
+        .map(|entry| entry.group)
+        .map(|group| NotReady::GroupLatency {
+            group,
+            control: latency(&leader.groups, group),
+            own: latency(&own.groups, group),
+        })
+        .find(|reason| matches!(reason, NotReady::GroupLatency { control, own, .. } if control != own))
 }
 
 /// An engine did not pair with the other engine of its group.
