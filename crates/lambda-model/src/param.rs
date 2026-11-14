@@ -256,17 +256,23 @@ pub enum ParamGroup {
     /// strip: only a scope rule for every strip holds them.
     #[n(5)]
     Groups,
+    /// The gain and pad of every preamp (`Scene::preamps`). They belong to
+    /// no strip: only a scope rule for every strip holds them. Phantom
+    /// power and the high-pass filter are in no group.
+    #[n(6)]
+    Preamps,
 }
 
 impl ParamGroup {
     /// Every group.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Input,
         Self::Inserts,
         Self::FaderMute,
         Self::Sends,
         Self::Pan,
         Self::Groups,
+        Self::Preamps,
     ];
 }
 

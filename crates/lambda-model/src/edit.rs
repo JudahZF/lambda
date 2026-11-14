@@ -13,12 +13,13 @@ use crate::error::ModelError;
 use crate::fx::{FxInstance, KeySource, PluginFx};
 use crate::groups::{Dca, MuteGroup, SoloMode};
 use crate::id::{
-    BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, SceneId, SoftKeyId,
-    StreamId, StripRef, TemplateId,
+    BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, PreampId, SceneId,
+    SoftKeyId, StreamId, StripRef, TemplateId,
 };
 use crate::layer::{Layer, LayerItem, LayerSize};
 use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
+use crate::preamp::{Preamp, PreampValue};
 use crate::scene::{RecallScope, Scene, ScenePointers, StripSet};
 use crate::show::{ClockSource, CueSource, Show};
 use crate::signals::Signal;
@@ -462,6 +463,24 @@ pub enum Edit {
         #[n(1)]
         scenes: Vec<SceneId>,
     },
+    /// Adds a preamp for a target that no preamp names. No new plan.
+    #[n(90)]
+    AddPreamp(#[n(0)] Preamp),
+    /// Sets one value of a preamp. The owner's host pushes it to the
+    /// device. No new plan.
+    #[n(91)]
+    SetPreamp {
+        /// The preamp.
+        #[n(0)]
+        preamp: PreampId,
+        /// The new value.
+        #[n(1)]
+        value: PreampValue,
+    },
+    /// Removes a preamp and its values in every scene. The device keeps
+    /// its state. No new plan.
+    #[n(92)]
+    RemovePreamp(#[n(0)] PreampId),
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -929,6 +948,12 @@ impl Show {
                 Ok(())
             }
             Edit::UpdateFxInScenes { fx, scenes } => self.update_fx_in_scenes(*fx, scenes),
+            Edit::AddPreamp(preamp) => {
+                self.preamps.push(preamp.clone());
+                Ok(())
+            }
+            Edit::SetPreamp { preamp, value } => self.set_preamp(*preamp, *value),
+            Edit::RemovePreamp(id) => self.remove_preamp(*id),
         }
     }
 

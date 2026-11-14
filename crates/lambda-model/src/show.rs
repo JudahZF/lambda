@@ -13,6 +13,7 @@ use crate::groups::{Dca, MuteGroup, SoloMode};
 use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StripRef};
 use crate::layer::Layers;
 use crate::patch::Patch;
+use crate::preamp::Preamp;
 use crate::scene::{RecallScope, Scene, ScenePointers};
 use crate::signals::{Generator, Talkback};
 use crate::softkey::SoftKey;
@@ -215,6 +216,10 @@ pub struct Show {
     /// Key 22: talkback. Absent in the document at its default.
     #[cbor(n(22), default, skip_if = "crate::cbor::is_default")]
     pub talkback: Talkback,
+    /// Key 43: the remote preamps, at most one per target. Absent in the
+    /// document while empty.
+    #[cbor(n(43), default, skip_if = "Vec::is_empty")]
+    pub preamps: Vec<Preamp>,
 }
 
 impl Show {
@@ -244,6 +249,7 @@ impl Show {
             soft_keys: Vec::new(),
             generator: Generator::default(),
             talkback: Talkback::default(),
+            preamps: Vec::new(),
         }
     }
 

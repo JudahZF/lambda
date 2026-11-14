@@ -8,12 +8,16 @@
 //! were just before it, and the pointers before it. Undo recalls those
 //! values over the scene's ramp time and puts the pointers back. One
 //! level: a new recall replaces the record, and Undo uses it up.
+//!
+//! A recall of preamp gain and pad (`Show::plan_preamp_recall`) commits its
+//! `SetPreamp` edits in the same transaction as the pointers, at the start
+//! of the recall; the record keeps the values before it.
 
 use std::time::{Duration, Instant};
 
 use lambda_model::{
-    Edit, ModelError, ObjectRef, ParamSet, ParamValue, Ramp, RecallPlan, RecallScope, Scene,
-    SceneId, ScenePointers, Setting, Show,
+    Edit, ModelError, ObjectRef, ParamSet, ParamValue, PreampSetting, Ramp, RecallPlan,
+    RecallScope, Scene, SceneId, ScenePointers, Setting, Show,
 };
 use lambda_protocol::{Failure, Response, SceneRequest};
 
@@ -25,6 +29,8 @@ pub(super) struct UndoRecord {
     /// One value per parameter that the recall set, from the show (a
     /// running ramp counts as its target).
     values: Vec<Setting>,
+    /// The gain and pad of each preamp that the recall changed.
+    preamps: Vec<PreampSetting>,
     /// The pointers before the recall.
     pointers: ScenePointers,
     /// The ramp time of the recalled scene.
@@ -38,6 +44,7 @@ impl UndoRecord {
         self.values
             .iter()
             .all(|setting| show.param(&setting.target).is_ok())
+            && (self.preamps.iter()).all(|setting| show.preamp(setting.preamp).is_ok())
             && scenes
                 .into_iter()
                 .flatten()
@@ -73,6 +80,7 @@ impl EngineControl {
                 };
                 Edit::PutScene(Scene {
                     values: self.show.capture(&scene.scope),
+                    preamps: self.show.capture_preamps(&scene.scope),
                     ..scene.clone()
                 })
             }
@@ -119,12 +127,15 @@ impl EngineControl {
             Err(error) => return self.invalid(error),
         };
         let before = self.show.pointers;
+        let preamps = self.show.plan_preamp_recall(&scene);
+        let preamps_before = self.preamps_before(&preamps);
         let (response, values) = self.recall(&scene, now, out);
         if !matches!(response, Response::Committed(_)) {
             return response;
         }
         self.undo = Some(UndoRecord {
             values,
+            preamps: preamps_before,
             pointers: ScenePointers {
                 undo: false,
                 ..before
@@ -136,7 +147,25 @@ impl EngineControl {
             next: self.show.scene_after(Some(id)),
             undo: true,
         };
-        self.set_pointers(pointers, now, out)
+        self.set_pointers(preamps, pointers, now, out)
+    }
+
+    /// The show's gain and pad of each preamp that `edits` change.
+    fn preamps_before(&self, edits: &[Edit]) -> Vec<PreampSetting> {
+        let mut before: Vec<PreampSetting> = Vec::new();
+        for edit in edits {
+            if let Edit::SetPreamp { preamp, .. } = edit
+                && !before.iter().any(|setting| setting.preamp == *preamp)
+                && let Ok(preamp) = self.show.preamp(*preamp)
+            {
+                before.push(PreampSetting {
+                    preamp: preamp.id,
+                    gain_db: preamp.values.gain_db,
+                    pad: preamp.values.pad,
+                });
+            }
+        }
+        before
     }
 
     /// Takes back the last recall: a recall of the record's values, in
@@ -154,25 +183,33 @@ impl EngineControl {
             values: record.values,
             notes: String::new(),
             locked: false,
+            preamps: record.preamps,
         };
+        let preamps = self.show.plan_preamp_recall(&scene);
         let (response, _) = self.recall(&scene, now, out);
         if !matches!(response, Response::Committed(_)) {
             return response;
         }
-        self.set_pointers(record.pointers, now, out)
+        self.set_pointers(preamps, record.pointers, now, out)
     }
 
-    /// Commits `pointers` as one edit, if they differ from the show's.
+    /// Commits the preamp edits of a recall and `pointers` as one
+    /// transaction. The pointers are in it only if they differ from the
+    /// show's.
     fn set_pointers(
         &mut self,
+        mut edits: Vec<Edit>,
         pointers: ScenePointers,
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
-        if pointers == self.show.pointers {
+        if pointers != self.show.pointers {
+            edits.push(Edit::SetScenePointers(pointers));
+        }
+        if edits.is_empty() {
             Response::Committed(self.revision)
         } else {
-            self.edits(vec![Edit::SetScenePointers(pointers)], now, out, false)
+            self.edits(edits, now, out, false)
         }
     }
 

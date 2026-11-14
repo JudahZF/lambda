@@ -100,6 +100,43 @@ pub mod float {
     }
 }
 
+/// Codec for an `Option<f32>` field: `Some` as [`float`] encodes it. The
+/// derive leaves a `None` field out (a map key, or the last element of an
+/// array); a `null` decodes as `None`.
+pub mod float_or_nil {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+
+    /// Encodes `value`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &Option<f32>,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        match value {
+            Some(value) => super::float::encode(value, e, ctx),
+            None => e.null().map(|_| ()),
+        }
+    }
+
+    /// Decodes a value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<Option<f32>, DecodeError> {
+        if d.datatype()? == minicbor::data::Type::Null {
+            d.null()?;
+            Ok(None)
+        } else {
+            d.f32().map(Some)
+        }
+    }
+}
+
 /// Codec for a list of `f32` values, each as [`float`] encodes it.
 pub mod floats {
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};

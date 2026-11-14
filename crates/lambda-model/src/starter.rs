@@ -9,6 +9,7 @@ use crate::error::ModelError;
 use crate::fx::{FxInstance, ParamValues};
 use crate::id::{BusId, ChannelId, FxId, StripRef, TemplateId};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
+use crate::scene::RecallScope;
 use crate::strip::{Bus, BusPreset, BusProfile, BusSend, Channel, SourceSide};
 use crate::template::{ChannelTemplate, TemplateFx};
 
@@ -47,7 +48,8 @@ impl Starter {
     ];
 
     /// The edits that fill an empty show with this starter, for a backend
-    /// with `inputs` input and `outputs` output channels. A count of 0
+    /// with `inputs` input and `outputs` output channels. Every starter
+    /// sets the recall safes to [`RecallScope::new_show_safes`]. A count of 0
     /// means "not known". Every object gets a new ID. Objects that the
     /// backend has no I/O channel for stay unpatched.
     ///
@@ -151,12 +153,17 @@ impl Starter {
         let buses = (0u32..)
             .zip(buses)
             .map(|(at, bus)| Edit::AddBus { bus, at });
-        Ok(std::iter::once(Edit::PutTemplate(template))
-            .chain(buses)
-            .chain(channels)
-            .chain(inserts)
-            .chain(patches)
-            .collect())
+        // Preamps are recall-safe in a new show (decision 10).
+        Ok([
+            Edit::PutTemplate(template),
+            Edit::SetSafes(RecallScope::new_show_safes()),
+        ]
+        .into_iter()
+        .chain(buses)
+        .chain(channels)
+        .chain(inserts)
+        .chain(patches)
+        .collect())
     }
 }
 

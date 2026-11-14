@@ -407,6 +407,11 @@ pub enum HostChange {
     /// The most plug-in worker processes for one show: 1 to 64.
     #[n(12)]
     PluginWorkers(#[n(0)] u16),
+    /// The preamp targets that this engine owns: the complete new list,
+    /// each target once. An engine of a protected pair pushes only while
+    /// it is in control.
+    #[n(13)]
+    PreampOwner(#[n(0)] Vec<lambda_model::PreampTarget>),
 }
 
 /// The platform of a row of the plug-in qualification table: one worker

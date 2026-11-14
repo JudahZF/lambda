@@ -5,8 +5,8 @@ use minicbor::{Decode, Encode};
 
 use crate::edit::InsertSlot;
 use crate::id::{
-    BusId, ChannelId, FxId, GroupRef, LayerId, ObjectRef, SceneId, SoftKeyId, StreamId, StripRef,
-    TemplateId,
+    BusId, ChannelId, FxId, GroupRef, LayerId, ObjectRef, PreampId, SceneId, SoftKeyId, StreamId,
+    StripRef, TemplateId,
 };
 use crate::param::ParamRef;
 use crate::patch::IoChannel;
@@ -405,4 +405,13 @@ pub enum ModelError {
     #[error("a scope rule for {0:?} is not valid")]
     #[n(58)]
     FxRule(#[n(0)] FxId),
+    /// A preamp names a target that an earlier preamp names.
+    #[error("{0:?} names a target that another preamp names")]
+    #[n(79)]
+    PreampTarget(#[n(0)] PreampId),
+    /// A preamp value, or its value in a scene, is outside the model's
+    /// range (`lambda_model::preamp_range`).
+    #[error("a value of {0:?} is out of range")]
+    #[n(80)]
+    PreampRange(#[n(0)] PreampId),
 }

@@ -12,6 +12,13 @@
 //! The show's scene pointers name the last recalled scene and the next
 //! scene, in number order. A locked scene keeps its scope and values.
 //!
+//! A scene also stores the gain and pad of each preamp (`Scene::preamps`)
+//! when its scope holds [`ParamGroup::Preamps`]; a recall changes them by
+//! `SetPreamp` edits ([`Show::plan_preamp_recall`]). A new show's recall
+//! safes hold that group, so no recall moves a preamp until the operator
+//! changes the safes. Phantom power and the high-pass filter are never in
+//! a scene.
+//!
 //! A scope rule names strips or one FX instance. An FX rule decides for its
 //! instance, before the strip rules: with [`ParamGroup::Inserts`] the scope
 //! holds the instance's values (bypass, parameters and plug-in values);
@@ -26,6 +33,7 @@ use std::collections::HashMap;
 use crate::error::ModelError;
 use crate::id::{FxId, SceneId, StripRef};
 use crate::param::{BusParam, ChannelParam, ParamGroup, ParamRef, ParamSet, ParamValue, Ramp};
+use crate::preamp::PreampSetting;
 use crate::show::Show;
 
 /// A set of parameter groups. CDDL `group-set`: a bit mask where bit `n`
@@ -37,7 +45,7 @@ impl GroupSet {
     /// No group.
     pub const EMPTY: Self = Self(0);
     /// Every group.
-    pub const ALL: Self = Self(0b11_1111);
+    pub const ALL: Self = Self(0b111_1111);
     /// Only [`ParamGroup::Inserts`]: the groups of an FX rule that holds its
     /// instance.
     pub const INSERTS: Self = Self::EMPTY.with(ParamGroup::Inserts);
@@ -210,6 +218,12 @@ pub struct Scene {
     /// usual. Left out of the document while false.
     #[cbor(n(7), default, skip_if = "std::ops::Not::not")]
     pub locked: bool,
+    /// Key 8: the gain and pad of each preamp, when the scope holds
+    /// [`ParamGroup::Preamps`] at capture ([`Show::capture_preamps`]). A
+    /// lock keeps them as it keeps `values`. Left out of the document
+    /// while empty.
+    #[cbor(n(8), default, skip_if = "Vec::is_empty")]
+    pub preamps: Vec<PreampSetting>,
 }
 
 /// The scene pointers of a show. CDDL `scene-pointers`.
@@ -367,6 +381,7 @@ impl Scene {
             name: name.into(),
             ramp,
             values: show.capture(&scope),
+            preamps: show.capture_preamps(&scope),
             scope,
             notes: String::new(),
             locked: false,
@@ -379,7 +394,12 @@ impl Show {
     /// locked scene's scope and stored values.
     pub(crate) fn check_put_scene(&self, scene: &Scene) -> Result<(), ModelError> {
         match self.scene(scene.id) {
-            Ok(old) if old.locked && (old.scope != scene.scope || old.values != scene.values) => {
+            Ok(old)
+                if old.locked
+                    && (old.scope != scene.scope
+                        || old.values != scene.values
+                        || old.preamps != scene.preamps) =>
+            {
                 Err(ModelError::SceneLocked(scene.id))
             }
             _ => Ok(()),

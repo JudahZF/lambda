@@ -1446,6 +1446,9 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::MoveSoftKey { .. }
             | Edit::SetTalkbackDim(_)
             | Edit::UpdateFxInScenes { .. }
+            | Edit::AddPreamp(_)
+            | Edit::SetPreamp { .. }
+            | Edit::RemovePreamp(_)
     )
 }
 
