@@ -56,14 +56,19 @@ has feedback, in the numbered form.
 | `/lambda/<s>/pan` | `f` | -1: left; 0: centre; +1: right. Stereo strips use balance. | all |
 | `/lambda/<s>/trim` | `f` | Trim in dB, -24 to +24. On a bus, the trim of the summed sources. | all |
 | `/lambda/<s>/polarity` | `i` | Polarity invert of the left (or mono) side: 0 normal; 1 inverted. | all |
-| `/lambda/<s>/polarity/right` | `i` | Polarity invert of the right side, 0 or 1. | stereo |
+| `/lambda/<s>/polarity/right` | `i` | Polarity invert of the right side, 0 or 1. A surround bus has one switch, `polarity`, for every channel. | stereo |
 | `/lambda/<s>/solo` | `i` | 0: off; 1: PFL; 2: AFL. | all |
 | `/lambda/<s>/align` | `f` | Alignment delay in ms, 0 to 340; the engine clamps it to its own maximum (capabilities key 15). | channels |
 | `/lambda/<s>/source` | `i` | The active source: 0 A; 1 B. | channels |
 | `/lambda/<s>/stereo/mode` | `i` | The stereo mode code, 0 to 5 (`StereoMode::code`). | stereo channels |
 | `/lambda/<s>/stereo/width` | `f` | The stereo width in percent, 0 to 100. | stereo channels |
 | `/lambda/<s>/delay` | `f` | Bus delay in ms, 0 to 680. | buses |
-| `/lambda/<s>/followpan` | `i` | 1: a post-fader source arrives through the sending strip's pan; 0: not. | stereo buses |
+| `/lambda/<s>/followpan` | `i` | 1: a post-fader source arrives through the sending strip's pan (and position, into a surround bus); 0: not. | stereo and surround buses |
+| `/lambda/<s>/position/azimuth` | `f` | The azimuth of the channel's position for surround sends, in degrees, -180 to 180, 0 at the front, positive to the right. | channels that send to a surround bus |
+| `/lambda/<s>/position/elevation` | `f` | The elevation, in degrees, 0 to 90. | channels that send to a surround bus |
+| `/lambda/<s>/position/divergence` | `f` | The divergence, in percent, 0 to 100. | channels that send to a surround bus |
+| `/lambda/<s>/position/centre` | `f` | The centre share, in percent, 0 to 100 (also the LCR control with the pan). | channels that send to a surround bus |
+| `/lambda/<s>/position/spread` | `f` | The spread of a stereo channel, in degrees, 0 to 90. | channels that send to a surround bus |
 | `/lambda/<s>/send/<b>/level` | `f` | The level of the send to bus `<b>` in dB, at most +10. Negative infinity means off. | all |
 | `/lambda/<s>/send/<b>/on` | `i` | The send to bus `<b>`: 0 off; 1 on. | all |
 
@@ -128,8 +133,8 @@ switches and choices also use float32 arguments, but their values must be
 whole numbers accepted by the catalogue. OSC pan values are converted to the
 model's -100 to +100 scale.
 
-OSC cannot address a send's pan and tap or plug-in parameters. MIDI and
-the WebSocket protocol can.
+OSC cannot address a send's pan and tap, a send's own surround position
+and LFE level, or plug-in parameters. MIDI and the WebSocket protocol can.
 
 The strip keys are one table in `lambda-host` (`osc::KEYS`): key, channel
 parameter, bus parameter and argument type. Both the parsing of an address

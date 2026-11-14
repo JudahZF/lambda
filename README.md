@@ -533,6 +533,19 @@ Verified by tests on Linux (x86_64):
   changes (an FX with latency, a plug-in, a removed channel, a width
   change) fade the strip 5 ms down and up. Offline renders of each edit
   keep every sample step within the signal's own (`engine_fades`).
+- LCR and surround buses (package E1 of the faults and console features
+  plan): a bus is mono, stereo, LCR, 5.1, 7.1, 5.1.4 or 7.1.4, one object
+  with N outputs. Offline renders: a mono send on 5.1 plays from C, L, R,
+  Ls or Rs alone at their azimuths, the power sum of a send is 1 over a
+  grid of positions, an LCR send at centre share 0 equals a stereo send
+  bit for bit, a stereo channel lands on L and R, LFE plays only through
+  the send's LFE level, AFL and a send to a stereo bus play the BS.775
+  fold, a compressor on a 5.1 bus links its channel groups, and renders
+  are bit-identical for 1, 2 and 8 workers; the median block time of a
+  7.1.4 show stays under its admitted cost. A plug-in on a surround bus is
+  a placeholder. Not built: object positions to a renderer (E2); dynamics
+  kinds without a key input run their groups unlinked; nobody has
+  listened.
 - Remote preamps (package F1 of the faults and console features plan),
   against a fake device only: a show holds a preamp per physical input
   (gain, pad, phantom, high-pass), and the owner's host pushes its values
