@@ -526,10 +526,17 @@ fn a_disable_keeps_the_rack_and_the_enable_plays_the_value_set_meanwhile() {
     rig.set(first, 0, 0.75);
     for _ in 0..20 {
         let [out, _] = rig.block([&[RACK_IN; FRAMES], &[PLAIN_IN; FRAMES]]);
-        assert!(out.iter().all(|s| *s == RACK_IN * 0.5), "the value of a disabled plug-in is not heard");
+        assert!(
+            out.iter().all(|s| *s == RACK_IN * 0.5),
+            "the value of a disabled plug-in is not heard"
+        );
     }
     disabled(&mut rig, false);
-    below(&mut rig, "the value set while disabled", RACK_IN * 1.5 * 0.5);
+    below(
+        &mut rig,
+        "the value set while disabled",
+        RACK_IN * 1.5 * 0.5,
+    );
 
     let report = rig.report();
     assert_eq!(report.fx, [first, second], "the same rack");
