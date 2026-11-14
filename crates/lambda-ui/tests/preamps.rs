@@ -1,6 +1,7 @@
 //! The remote preamp part of the strip page and the mixer's gain readout,
 //! in each state: owner, not owner, offline, no preamp and a split input;
-//! and the held press that phantom power needs.
+//! the held press that phantom power needs, which a drag away cancels;
+//! and the "48 V differs" and "Not confirmed" states.
 
 #![allow(clippy::float_cmp, reason = "the gains are exact device steps")]
 
@@ -97,6 +98,8 @@ fn report(state: Option<PreampValues>) -> HostReport {
         offer: offer(),
         state,
         owner,
+        unconfirmed: Vec::new(),
+        phantom_differs: None,
     };
     HostReport {
         clock: ClockReport::Running,
@@ -215,6 +218,105 @@ fn phantom_switches_only_on_a_held_press() {
     assert_eq!(phantom_edits, 1, "one held press switches once");
 }
 
+/// The phantom edits that the client sent, in order.
+fn phantom_edits(fake: &FakeLink) -> Vec<bool> {
+    (fake.history().iter())
+        .filter_map(|delta| match &delta.change {
+            lambda_model::Change::Edits(edits) => match edits.as_slice() {
+                [
+                    Edit::SetPreamp {
+                        value: PreampValue::Phantom(on),
+                        ..
+                    },
+                ] => Some(*on),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Review of plan F1, finding 11: a press on 48V that drags off the button
+/// with the button still down is cancelled: held well past a second,
+/// with a return onto the button, it switches nothing. A key press does
+/// nothing either.
+#[test]
+fn a_press_that_drags_off_48v_is_cancelled() {
+    let fake = FakeLink::new(show());
+    fake.send_host(report(Some(VALUES)));
+    let mut ui = Harness::new(&fake);
+    let painted = open(&mut ui, KICK);
+    let rect = find(&painted, "48V");
+    let away = rect.center() + egui::Vec2::new(0.0, 80.0);
+    ui.drag(rect.center(), away, 4, true);
+    ui.frames(70);
+    ui.drag(away, rect.center(), 2, true);
+    ui.frames(10);
+    ui.release(rect.center());
+    ui.frames(2);
+    assert_eq!(
+        phantom_edits(&fake),
+        [],
+        "a press that left switches nothing"
+    );
+
+    for key in [egui::Key::Enter, egui::Key::Space] {
+        for _ in 0..70 {
+            ui.key(key);
+        }
+    }
+    assert_eq!(phantom_edits(&fake), [], "a key does not hold it");
+
+    ui.drag(rect.center(), rect.center(), 1, true);
+    ui.frames(70);
+    ui.release(rect.center());
+    ui.frames(2);
+    assert_eq!(phantom_edits(&fake), [true], "a press that stays switches");
+}
+
+/// Review of plan F1, finding 1: the show says phantom on and the device
+/// is off (a show load, for example), so the host switched nothing. The
+/// part reads "48 V differs" and "Not confirmed"; the held press applies
+/// the show's value as an edit of its own, and "Keep the device's 48 V"
+/// sets the show to off.
+#[test]
+fn a_phantom_difference_reads_48v_differs_and_the_press_applies_the_show() {
+    let mut show = show();
+    show.preamps[0].values.phantom = true;
+    let fake = FakeLink::new(show);
+    let mut differs = report(Some(VALUES));
+    differs.preamps[0].phantom_differs = Some(true);
+    differs.preamps[0].unconfirmed = vec![PreampValue::Gain(40.6)];
+    fake.send_host(differs);
+    let mut ui = Harness::new(&fake);
+    let painted = open(&mut ui, KICK);
+    assert!(
+        contains(&painted, "48 V differs: show on, device off"),
+        "the difference is shown"
+    );
+    assert!(contains(
+        &painted,
+        "Not confirmed by the device: gain 40.6 dB"
+    ));
+
+    let button = find(&painted, "48V").center();
+    ui.drag(button, button, 1, true);
+    ui.frames(70);
+    ui.release(button);
+    ui.frames(2);
+    assert_eq!(
+        phantom_edits(&fake),
+        [true],
+        "the show's value, not a toggle"
+    );
+
+    let painted = ui.frames(2);
+    ui.click(find(&painted, "Keep the device's 48 V").center());
+    ui.frames(2);
+    assert_eq!(phantom_edits(&fake), [true, false]);
+    assert!(!fake.show().preamp(STAGE_1).unwrap().values.phantom);
+}
+
 /// Setup lists the preamp targets; the owner switch sends the whole new
 /// owner list as one host settings change.
 #[test]
@@ -254,6 +356,7 @@ fn a_compensated_input_shows_gain_offset_and_trim_and_clears() {
         }],
         late: 0,
         late_frames: 0,
+        rejected: 0,
     });
     fake.send_host(stepped);
     let mut ui = Harness::new(&fake);
