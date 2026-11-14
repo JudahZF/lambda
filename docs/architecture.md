@@ -344,11 +344,13 @@ call. They match Tunnel `docs/architecture.md` section 10.
   - A disabled instance keeps its position and every setting (values,
     plug-in state, latency reserve, key), and stays in scenes and presets.
     The compiler leaves it out of the layout, as an empty position: no
-    kernel, no latency, no cost, no parameter slot and no rack slot, so
-    admission, the load report and the declared latency do not count it.
-    A side-chain key that another instance takes from a strip's tap does
-    not change, but a tap after the inserts loses the disabled instance's
-    latency.
+    kernel, no latency, no cost and no parameter slot, so admission, the
+    load report and the declared latency do not count it. A side-chain key
+    that another instance takes from a strip's tap does not change, but a
+    tap after the inserts loses the disabled instance's latency. The one
+    exception is a disabled plug-in in a rack that has an enabled plug-in:
+    it stays in the rack as a slot that is off, with its latency reserve
+    (section 5.1, "Slots that are off").
   - Disable is structure, as the key is: an edit and a new plan, so
     enabling can be refused (a DSP budget refusal names the instance).
     Scenes do not hold it, so a recall never changes the structure. A
@@ -493,14 +495,12 @@ code.
   (`PluginRequest::Params`), from the running plug-in when it runs, else
   from the scan. Every label of the instance is the plug-in's name
   (`FxInstance::name`); `FxKind::name` stays the name of the kind.
-- A **rack** is each contiguous run of plug-in inserts on one strip. Empty
-  insert positions do not split a run; another FX kind does, also a
-  placeholder. A disabled instance is an empty position (section 5): a
-  disabled plug-in is not in a rack, and a disabled instance of any kind
-  does not split a run, so the plug-ins on both sides of it make one rack.
-  Its reserve is not in the rack's latency. A change of the disabled state
-  in a rack changes the rack's plug-in IDs, so the rack starts again (the
-  carry-over rule below). The strip
+- A **rack** is each contiguous run of plug-in inserts on one strip, with
+  at least one enabled. Empty insert positions do not split a run; another
+  FX kind does, also a placeholder. A disabled instance of another kind is
+  an empty position (section 5) and does not split a run. A disabled
+  plug-in that runs is a slot of its run that is off ("Slots that are off"
+  below); a run whose plug-ins are all disabled is no rack. The strip
   task runs the rack at its insert position: it reads the rack output of
   the last block (`RackLane::read`), then publishes this block's input
   (`RackLane::publish`) with the bypass of each plug-in. It touches only
@@ -526,9 +526,44 @@ code.
   which is `Capabilities::plugin_editors`) and the plan runs the plug-in.
   The pictures and the input of a streamed editor never reach the engine:
   the host answers them (section 8.9, "Streamed editors"). A rack carries over a
-  recompile (same strip, width and plug-in IDs) with its lane and counters;
-  the lane gets the new plan's window (`RackLane::set_window`, at plan
-  install). A dropped lane ends the rack.
+  recompile (same strip, width and plug-in IDs, the disabled ones included)
+  with its lane, counters, delays and the bypass and slots that its worker
+  has; the lane gets the new plan's window (`RackLane::set_window`, at plan
+  install). A dropped lane ends the rack. An editor request and a state
+  save need an enabled plug-in (`Plan::runs_plugin`).
+- **Slots that are off** (the faults and console features plan, item A2
+  and decision 2). A disabled plug-in stays in its rack while another
+  plug-in of the rack is enabled: `RackPlan::ids` holds it and
+  `RackPlan::off` marks it. So a disable or an enable keeps the rack's key,
+  workers, lane, delays and counters. The worker loads the plug-in, passes
+  audio through its slot and does no processing for it. Its reserve stays
+  in the rack's latency, and it counts for compensation off as an enabled
+  plug-in, so no latency and no compensation moves; the worker's report
+  loses the plug-in's own latency, and the wet delay grows by as much. A
+  native FX still loses its latency when disabled. The **order rule**: the
+  slot switch is a host control operation (`DeactivateSlot`,
+  `ActivateSlot`) that is not timed with the blocks, so
+  1. the edit fades the strip down (a plug-in comes or goes: section 5,
+     "The strip fade") and the lead installs the new plan after the fade;
+  2. at its first block the carried rack reads the request in flight, then
+     asks its lane for the plan's slots (`RackLane::switch`, real-time; the
+     host lane writes them to an atomic that the supervisor polls). Until
+     the lane answers `Done` the rack publishes nothing (so a worker that
+     stalls in `setActive` causes no miss) and plays dry, and the strip
+     task holds the strip fade at zero (`StripFade::hold`);
+  3. the strip waits one block plus its insert latency after the last
+     block that waited, counted in frames of blocks: the first request with
+     the new slots and the wet delay after it are full; then it rises.
+
+  `Done` means that the workers run exactly that request: the lane numbers
+  each new set of slots, and the supervisor answers with the number after
+  its last command. A worker that fails a switch is replaced with the new
+  slots (`Switch::Fault`, the fallback rules below). A rack with no worker
+  holds nothing: it plays its fallback, and a new worker starts with the
+  slots asked last. A switch that waits for a scan of the supervisor holds
+  the strip down until the scan ends. Add, remove and move of a plug-in
+  still change the plug-in IDs and start the rack again (section 10, "Make
+  the new rack before the old one stops").
 - **Window.** `RackSpec::window` is the rack's least worker window, from
   admission: one block period less the schedule bound up to the end of the
   rack's layer, at the admitted worker count (`RackPlan::window`). A
@@ -536,7 +571,7 @@ code.
   its publication, while the schedule holds. The host's lane sends it as
   the read deadline (section 8.9).
 - **Latency.** A rack declares one block plus its reserve (the sum of its
-  plug-ins' reserves). The compiler compensates it like other FX latency.
+  plug-ins' reserves, the disabled ones included). The compiler compensates it like other FX latency.
   The rack delays the wet output by the reserve minus the latency that the
   plug-ins report, so a change inside the reserve is silent. A report
   above the reserve sends the rack to its fallback (`RackFault::Latency`)
@@ -552,11 +587,20 @@ code.
   (`RackLane::fresh_worker`). Wet audio returns after three valid blocks
   (`WET_RECOVERY_BLOCKS`), with a 16-frame fade in; the cut to the fallback
   is at once. A new rack starts the same way. A fault stays in its rack.
-  When every plug-in of a rack is bypassed, the rack crossfades to the
-  delayed dry signal over 10 ms (the bypass rule) and keeps running. A
-  rack that ends or opens with a plug-in that comes or goes (disable,
-  enable, a new plug-in) is a change of structure: the strip fade covers
-  it.
+  A rack that ends or opens with a plug-in that comes or goes (the first
+  enable, the last disable, a new plug-in) is a change of structure: the
+  strip fade covers it.
+- **Bypass.** When every enabled plug-in of a rack is bypassed, the rack
+  crossfades to its own delayed dry signal over 10 ms (the bypass rule)
+  and keeps running. The worker bypasses its slots itself, so the rack
+  orders the two: when the bypass turns on, it keeps sending the worker
+  the bypass that it had until its crossfade has reached dry, then sends
+  the new one; when it turns off, it sends it at once and stays dry for one
+  block plus its wet delay (`reserve − latency`), until the worker's
+  output of that request plays, then crossfades to wet. A bypass of some
+  plug-ins only is the worker's own crossfade of each slot, between the
+  plug-in and its input delayed by its latency, over 16 frames
+  (Superposition's `SLOT_FADE_FRAMES`): no step, but shorter than 10 ms.
 - **Report.** The engine counts misses, worker faults, fallbacks and
   replacements per rack, with the reported latency and the state
   (`EngineControl::racks`, `HostReport::racks`). The report also has the
@@ -589,7 +633,10 @@ code.
   of a block, at least 100 µs. A rack's insert costs two sources (its
   delays) in the DSP budget.
 - **Plug-in cost.** Admission counts plug-in CPU only where it is
-  measured. `RackRules::costs` holds a cost for each plug-in class,
+  measured. A slot that is off does no processing: it has no cost and is
+  not in `unmeasured`. It still has its worker slot: the plug-in count of
+  a rack (`RackPlugins`) and the worker count (`PluginWorkers`, one per
+  segment) count it. `RackRules::costs` holds a cost for each plug-in class,
   version, platform, block size and rate: the 99th percentile of the
   worker's time for one block, claim to completion, of a rack that held
   only that plug-in. A rack needs
@@ -633,7 +680,8 @@ code.
   run inside the wake, so offline renders with racks are deterministic for
   any worker count. It can crash, hang, change its latency and take a
   time for each block (`FakeRack::set_time`: a time over the window is a
-  miss).
+  miss). A slot that is off passes audio with no gain; a switch applies at
+  once or after a number of blocks (`FakeRack::set_switch_wait`).
 
 ### 5.2 Meters and the analyser
 
@@ -1868,6 +1916,7 @@ its own gate, dry delay and fades):
 | `read(output)` | `consume`: a completion is `Ready` with `worker_latency_samples`; a deadline miss is `Late`; a malformed completion, or a miss after the supervisor saw the worker exit, is `Fault` |
 | `wake` | the lane's futex wake |
 | `set_window` | the window for the deadline |
+| `switch(off)` | writes `sequence << 8 \| off` to `LaneShared::wanted` (a new sequence for each new set); `Done` when `LaneShared::running` holds that value; `Fault` (and the lane's gate closes) when the first worker exited |
 
 The engine's trait needs `Sync` because `wake` runs on the thread that ends
 the strip's layer, and Superposition's lane is only `Send`. The lane sits in
@@ -1921,7 +1970,7 @@ quarantine (a crash if the process exited, else a hang).
 **Latency changes.** VST3 reads a plug-in's latency at activation. When a
 plug-in asks for a restart with `kLatencyChanged`, the supervisor
 re-activates that slot (`DeactivateSlot`, `ActivateSlot`), and the worker
-reports the new latency. The engine compares it with the reserve (section
+reports the new latency; a slot that is off is left off. The engine compares it with the reserve (section
 5.1): inside the reserve the rack keeps playing at the declared latency;
 the re-activation can click. Above it the rack plays its fallback.
 
@@ -1950,6 +1999,23 @@ so a new worker survives them. Limits: the queue holds 4096 changes per
 block (vst3-host); a plug-in whose latency depends on a value reports the
 new latency after its first block, and the supervisor then re-activates
 it (latency changes, above).
+
+**Slots that are off** (section 5.1). `RackSpec::plugins` holds the
+disabled plug-ins of a rack too. A new worker loads them, restores their
+states and then deactivates them (`DeactivateSlot`); their values wait.
+Every pass the supervisor compares `LaneShared::wanted` with the request
+that it applied: for each slot that changes it sends `DeactivateSlot`, or
+`ActivateSlot` and then the state that came while the slot was off (if
+one did: the restore above) and the values that changed while it was off
+(every value after a state or a new worker), so the values reach an
+active slot (the rule of the values above). Then it writes
+`LaneShared::running`. The engine publishes no block meanwhile, so each
+command waits for the worker's idle poll (8 ms at most) and a stalled
+`setActive` is no miss. A worker whose pipe runs an editor request waits
+for the next pass. A slot that goes off asks its open window to close. A
+command that fails stops the worker: its replacement starts with the
+asked slots. While a plug-in is off, `set_value` and `set_state` keep the
+value and the state for the activation and send nothing.
 
 **Live state** (`plugins::live`). After a worker starts, the supervisor
 reads each parameter's live metadata from the running instance
@@ -2530,10 +2596,10 @@ a unit file and a README; it needs the glibc version that the README names.
   look at the Waves eMotion LV1. Disable is a second state beside bypass:
   the instance keeps its settings and its place, and the plan treats the
   position as empty, so it costs nothing. It is structure, as on LV1,
-  where scenes never change rack structure. A disabled plug-in leaves its
-  rack, and the plug-ins on both sides join one rack: this keeps the rack
-  rule of section 5.1 ("empty positions do not split a run") without a
-  new case, and a disabled plug-in needs no worker slot. A recall-safe or
+  where scenes never change rack structure. A disabled plug-in left its
+  rack, and the plug-ins on both sides joined one rack; since 14 November
+  it stays in the rack as a slot that is off (the entry "Disable with no
+  rack restart" below). A recall-safe or
   scoped instance is a scope rule (`StripSet::Fx`) that decides before the
   strip rules, not a second mechanism. `UpdateFxInScenes` refuses a named
   locked scene and skips locked scenes only for "every scene", because an
@@ -2559,6 +2625,51 @@ a unit file and a README; it needs the glibc version that the README names.
   into the new delay was not chosen: a longer delay needs older history
   than the old one kept. Not done: a click-free send removal, output
   unpatch and key delay.
+- Disable with no rack restart (14 November 2026, the faults and console
+  features plan, item A2 and decision 2; section 5.1, "Slots that are
+  off"). A disabled plug-in keeps its worker slot and its latency reserve
+  while another plug-in of its rack runs, so a disable is a dip of the
+  strip and no restart: the neighbours keep their tails and envelopes. The
+  switch goes through the rack's lane, not through a `RackHost` call on
+  the control thread: the lane is timed with the blocks, so the rack asks
+  for it exactly after the strip fade and the install, and stops
+  publishing until it is applied. A control-thread call is not ordered
+  with the install. A full-rack bypass now tells the worker after the
+  engine's crossfade, and back before it (section 5.1, "Bypass"); before,
+  the worker bypassed at once and the crossfade jumped.
+  - **Make the new rack before the old one stops** (design note, not
+    built). Add, remove and move of a plug-in still open a new rack: the
+    strip dips, the new workers load every plug-in, and wet audio returns
+    three valid blocks later; the plug-ins that stay lose their tails. The
+    fix is an install that waits for the host: the lead holds the new plan
+    while the old rack keeps playing, and the strip task of the old plan
+    also publishes its input to the new rack's lane (no output used), so
+    the new workers start, load, warm up and fill their delays on live
+    audio. The new plan installs when the new rack has had its three valid
+    blocks, counted in blocks (the fake is ready at once, so offline
+    renders stay deterministic), or after a time limit, when it installs
+    as today. The lead needs a "wait for rack" state beside the hold of
+    the strip fade, and the old plan must give the new plan's lanes a
+    place to publish. The supervisor runs two racks for one strip for a
+    time: the worker cap, the plug-in cores and the bank count must hold
+    both, and admission must price the strip's layer with both racks (two
+    windows) or refuse the overlap and restart as today. The new rack still
+    starts the plug-ins that stay from the show's state, not from their
+    live state, so their tails are still lost: only a crossfade from the
+    old rack's output to the new one hides that.
+  - **A plug-in into a free slot of a running worker.** Read in the
+    pinned worker source (`sp-plugin-worker` `main.rs`,
+    `worker_runtime.rs`; not run from Lambda): yes. `LoadPlugin`,
+    `UnloadSlot` and `ReorderRack` are chain edits "while the rack keeps
+    processing": the loading thread loads and activates the plug-in off the
+    processing thread, a `LoadPlugin` needs an empty slot, and the
+    processing thread inserts it between blocks and warms it up for three
+    good blocks behind its input delayed by its latency, then fades it in
+    over 16 frames. So an add, remove or move inside one segment can keep
+    the worker and the other plug-ins' state, with the rack carried by a
+    map of slots as the switch here does; a change of segments (a new
+    platform) still needs another worker. The supervisor does not use
+    them yet.
 - Remote preamps (14 November 2026, the faults and console features plan,
   package F1, section 8.10). Preamp values are edits, not parameters: a
   parameter would need a slot in the engine's plan, and a preamp has no
