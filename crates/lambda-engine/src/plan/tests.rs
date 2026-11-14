@@ -790,7 +790,8 @@ fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
             instance.params.0.insert(ParamId(1), 1000.0);
             instance.params.0.insert(ParamId(2), 0.0);
             instance.params.0.insert(ParamId(4), 50.0);
-            let mut insert = super::state::Insert::new(rate, 64, &instance, false);
+            let mut insert =
+                super::state::Insert::new(rate, 64, &instance, instance.width.into(), false);
             let mut signal = Planar::new(width.channels(), 64);
             signal.fill(0.5);
             insert.process(&mut signal, None, None);
@@ -815,7 +816,8 @@ fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
                 .unwrap()
                 .id;
             instance.params.0.insert(mix, 0.0);
-            let mut insert = super::state::Insert::new(rate, 64, &instance, false);
+            let mut insert =
+                super::state::Insert::new(rate, 64, &instance, instance.width.into(), false);
             for _ in 0..100 {
                 signal.fill(0.5);
                 insert.process(&mut signal, None, None);
@@ -849,10 +851,11 @@ fn a_bypass_toggle_crossfades_linearly_over_the_gain_ramp() {
             .unwrap()
             .id;
         instance.params.0.insert(gain, 6.0);
-        let mut toggled = super::state::Insert::new(rate, 64, &instance, false);
-        let mut wet = super::state::Insert::new(rate, 64, &instance, false);
+        let mut toggled =
+            super::state::Insert::new(rate, 64, &instance, instance.width.into(), false);
+        let mut wet = super::state::Insert::new(rate, 64, &instance, instance.width.into(), false);
         instance.bypass = true;
-        let mut dry = super::state::Insert::new(rate, 64, &instance, false);
+        let mut dry = super::state::Insert::new(rate, 64, &instance, instance.width.into(), false);
         for block in 0..ramp / 64 + 2 {
             if block == 1 {
                 toggled.set_bypass(true);
@@ -1302,4 +1305,44 @@ fn meter_slots_copy_stereo_and_read_silence_for_a_missing_tap() {
     }
     assert_eq!(rx.dropped(0), 5 * u64::from(FRAMES));
     assert_eq!(rx.dropped(3), 0);
+}
+
+/// A plug-in on a surround bus is a placeholder (decision 8): no rack runs
+/// it and the plan reports it as not running; the same plug-in on a stereo
+/// bus has a rack. A native FX on the surround bus runs one kernel per
+/// channel group and is priced per group.
+#[test]
+fn a_plugin_on_a_surround_bus_is_a_placeholder() {
+    for (format, racks) in [
+        (lambda_dsp::BusFormat::Stereo, 1),
+        (lambda_dsp::BusFormat::Surround51, 0),
+    ] {
+        let mut show = new_show();
+        let bus = BusId::generate();
+        let mut wide = Bus::new(bus, BusPreset::Group, format, BusProfile::In32);
+        let plugin = FxInstance::plugin(
+            FxId::generate(),
+            format.kernel_width(),
+            crate::rack::fake::fake_catalog()[0].clone(),
+        );
+        let eq = FxInstance::new(FxId::generate(), FxKind::Eq4, format.kernel_width());
+        wide.inserts[0] = Some(plugin.id);
+        wide.inserts[1] = Some(eq.id);
+        let plugin_id = plugin.id;
+        show.fx.extend([plugin, eq]);
+        show.buses.push(wide);
+        show.validate().expect("valid show");
+        let layout = Layout::new(&show, plan_config(2, 6), crate::FxKinds::ALL);
+        assert_eq!(layout.racks.len(), racks, "{format:?}");
+        let plan = compile(1, &show, plan_config(2, 6), 1, None);
+        assert_eq!(plan.runs_plugin(plugin_id), racks == 1, "{format:?}");
+        let eq_ops: u32 = (layout.costs().iter().flatten())
+            .flat_map(|task| &task.ops)
+            .filter(|item| matches!(item.op, Op::Fx(FxKind::Eq4, _)))
+            .map(|item| item.count)
+            .sum();
+        // 5.1: L R, C, LFE, Ls Rs.
+        let groups = if format.is_surround() { 4 } else { 1 };
+        assert_eq!(eq_ops, groups, "{format:?}");
+    }
 }

@@ -911,7 +911,11 @@ fn meters_read_the_installed_plan_once_for_all_clients_and_telemetry_has_a_caden
         );
     }
     let meters = engine.control.plans[0].meters();
-    meters.peak(meters.index(strip).unwrap(), MeterTap::Input, [0.5, 0.0]);
+    meters.peak(
+        meters.index(strip).unwrap(),
+        MeterTap::Input,
+        wide([0.5, 0.0]),
+    );
     let revision = engine.control.revision();
     request(
         &mut engine.control,
@@ -1450,7 +1454,11 @@ fn meter_intervals_drain_strips_without_subscribers() {
     let strip = StripRef::Channel(engine.control.show().channels[0].id);
     let now = Instant::now();
     let meters = engine.control.plans[0].meters();
-    meters.peak(meters.index(strip).unwrap(), MeterTap::Input, [1.0, 0.0]);
+    meters.peak(
+        meters.index(strip).unwrap(),
+        MeterTap::Input,
+        wide([1.0, 0.0]),
+    );
     engine.control.tick(now, &mut vec![]);
     engine.control.handle(
         Origin::Client(ClientId(1)),
@@ -2807,4 +2815,11 @@ fn partial_uploads_share_one_budget_and_expire() {
         Response::Failed(Failure::UploadExpired)
     );
     assert_eq!(put(control, 2, 0, now + UPLOAD_EXPIRY), Response::Done);
+}
+
+/// Two peaks in the meter's channel order, padded with zeros.
+fn wide(peaks: [f32; 2]) -> [f32; lambda_dsp::MAX_BUS_CHANNELS] {
+    let mut out = [0.0; lambda_dsp::MAX_BUS_CHANNELS];
+    out[..2].copy_from_slice(&peaks);
+    out
 }

@@ -617,53 +617,9 @@ impl Show {
         use ParamValue::{Number, Switch};
         let no_param = || ModelError::NoSuchParam(*target);
         Ok(match *target {
-            ParamRef::Channel(id, param) => {
-                let ch = self.channel(id)?;
-                match param {
-                    ChannelParam::Source => (ParamValue::Source(ch.source), ValueSpec::Source),
-                    ChannelParam::Trim => (Number(ch.trim_db), ValueSpec::number(range::TRIM_DB)),
-                    ChannelParam::InvertLeft => (Switch(ch.invert[0]), ValueSpec::Switch),
-                    ChannelParam::InvertRight if ch.width == Width::Stereo => {
-                        (Switch(ch.invert[1]), ValueSpec::Switch)
-                    }
-                    ChannelParam::StereoMode if ch.width == Width::Stereo => (
-                        Number(f32::from(ch.stereo_mode.code())),
-                        ValueSpec::Number {
-                            range: range::STEREO_MODE,
-                            whole: true,
-                        },
-                    ),
-                    ChannelParam::StereoWidth if ch.width == Width::Stereo => (
-                        Number(ch.stereo_width),
-                        ValueSpec::number(range::STEREO_WIDTH),
-                    ),
-                    ChannelParam::InvertRight
-                    | ChannelParam::StereoMode
-                    | ChannelParam::StereoWidth => return Err(no_param()),
-                    ChannelParam::Align => {
-                        (Number(ch.align_ms), ValueSpec::number(range::ALIGN_MS))
-                    }
-                    ChannelParam::Mute => (Switch(ch.mute), ValueSpec::Switch),
-                    ChannelParam::Fader => {
-                        (Number(ch.fader_db), ValueSpec::number(range::FADER_DB))
-                    }
-                    ChannelParam::Pan => (Number(ch.pan), ValueSpec::number(range::PAN)),
-                    ChannelParam::Azimuth
-                    | ChannelParam::Elevation
-                    | ChannelParam::Divergence
-                    | ChannelParam::CentreShare
-                    | ChannelParam::Spread
-                        if self.sends_to_surround(&ch.sends) =>
-                    {
-                        position_param(&ch.position, param)
-                    }
-                    ChannelParam::Azimuth
-                    | ChannelParam::Elevation
-                    | ChannelParam::Divergence
-                    | ChannelParam::CentreShare
-                    | ChannelParam::Spread => return Err(no_param()),
-                }
-            }
+            ParamRef::Channel(id, param) => self
+                .channel_param(self.channel(id)?, param)
+                .ok_or_else(no_param)?,
             ParamRef::Bus(id, param) => {
                 let bus = self.bus(id)?;
                 match param {
@@ -742,6 +698,56 @@ impl Show {
             }
             ParamRef::Cue(param) => cue_param(&self.cue, param),
             ParamRef::Generator(_) | ParamRef::Talkback(_) => self.signal_param(target)?,
+        })
+    }
+
+    /// The current value of a parameter of channel `ch` and the values
+    /// that it accepts, or `None` if the channel does not have it.
+    fn channel_param(
+        &self,
+        ch: &crate::strip::Channel,
+        param: ChannelParam,
+    ) -> Option<(ParamValue, ValueSpec)> {
+        use ParamValue::{Number, Switch};
+        Some(match param {
+            ChannelParam::Source => (ParamValue::Source(ch.source), ValueSpec::Source),
+            ChannelParam::Trim => (Number(ch.trim_db), ValueSpec::number(range::TRIM_DB)),
+            ChannelParam::InvertLeft => (Switch(ch.invert[0]), ValueSpec::Switch),
+            ChannelParam::InvertRight if ch.width == Width::Stereo => {
+                (Switch(ch.invert[1]), ValueSpec::Switch)
+            }
+            ChannelParam::StereoMode if ch.width == Width::Stereo => (
+                Number(f32::from(ch.stereo_mode.code())),
+                ValueSpec::Number {
+                    range: range::STEREO_MODE,
+                    whole: true,
+                },
+            ),
+            ChannelParam::StereoWidth if ch.width == Width::Stereo => (
+                Number(ch.stereo_width),
+                ValueSpec::number(range::STEREO_WIDTH),
+            ),
+            ChannelParam::Align => (Number(ch.align_ms), ValueSpec::number(range::ALIGN_MS)),
+            ChannelParam::Mute => (Switch(ch.mute), ValueSpec::Switch),
+            ChannelParam::Fader => (Number(ch.fader_db), ValueSpec::number(range::FADER_DB)),
+            ChannelParam::Pan => (Number(ch.pan), ValueSpec::number(range::PAN)),
+            ChannelParam::Azimuth
+            | ChannelParam::Elevation
+            | ChannelParam::Divergence
+            | ChannelParam::CentreShare
+            | ChannelParam::Spread
+                if self.sends_to_surround(&ch.sends) =>
+            {
+                position_param(&ch.position, param)
+            }
+            ChannelParam::InvertRight
+            | ChannelParam::StereoMode
+            | ChannelParam::StereoWidth
+            | ChannelParam::Azimuth
+            | ChannelParam::Elevation
+            | ChannelParam::Divergence
+            | ChannelParam::CentreShare
+            | ChannelParam::Spread => return None,
         })
     }
 
@@ -950,11 +956,8 @@ impl Show {
                     ChannelParam::Pan => Slot::Number(&mut ch.pan),
                     ChannelParam::StereoMode => Slot::Mode(&mut ch.stereo_mode),
                     ChannelParam::StereoWidth => Slot::Number(&mut ch.stereo_width),
-                    ChannelParam::Azimuth
-                    | ChannelParam::Elevation
-                    | ChannelParam::Divergence
-                    | ChannelParam::CentreShare
-                    | ChannelParam::Spread => Slot::Number(position_slot(&mut ch.position, param)),
+                    // The position values.
+                    _ => Slot::Number(position_slot(&mut ch.position, param)),
                 }
             }
             ParamRef::Bus(id, param) => {

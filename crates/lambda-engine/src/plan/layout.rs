@@ -4,14 +4,14 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
 
-use lambda_dsp::{FxKind, ParamId, Width};
+use lambda_dsp::{BusFormat, FxKind, ParamId, Width};
 use lambda_model::{
     AlignmentGroupId, BusId, BusParam, ChannelParam, CueParam, CueSource, DirectTap, FxId,
     FxInstance, GeneratorParam, OutputSource, ParamRef, ParamValue, PluginFx, PluginPlatform,
     PreFaderPoint, SendParam, Show, Signal, SourceSide, StripRef, TalkbackParam, Tap,
 };
 
-use crate::cost::{Op, OpCount, TaskCost};
+use crate::cost::{Op, OpCount, TaskCost, WideOp};
 
 use super::signals::{Reads, SignalsPlan};
 use super::{BATCH_CHANNELS, OUTPUT_BATCH, ParamSlot, PlanConfig};
@@ -84,7 +84,11 @@ pub struct Layout {
 #[derive(Debug)]
 pub(super) struct StripPlan {
     pub(super) strip: StripRef,
+    /// The width of the strip's FX instances (stereo on a surround bus).
     pub(super) width: Width,
+    /// The format: a channel is mono or stereo. Its channel count is the
+    /// width of the strip's taps.
+    pub(super) format: BusFormat,
     /// The FX instances of the strip in [`Layout::fx`], in insert order.
     pub(super) inserts: Range<usize>,
     /// The racks of the strip in [`Layout::racks`], in insert order.
@@ -124,6 +128,9 @@ pub(super) struct FxPlan {
     pub(super) kind: FxKind,
     pub(super) active: bool,
     pub(super) width: Width,
+    /// The format of the strip that holds the instance: on a surround bus
+    /// it runs one kernel per channel group.
+    pub(super) format: BusFormat,
     /// The side-chain key in [`Layout::keys`], if one runs.
     pub(super) key: Option<usize>,
 }
@@ -148,7 +155,8 @@ pub(super) struct KeyPlan {
     pub(super) from: usize,
     /// The tap of the key strip.
     pub(super) tap: DirectTap,
-    /// The key width: the width of the key strip.
+    /// The key width: the width of the key strip, stereo for a surround
+    /// bus (its fold).
     pub(super) width: Width,
     /// The key compensation delay, in frames: the latency of the audio at
     /// the instance less the latency of the key tap, or 0.
@@ -216,6 +224,8 @@ pub(super) struct SourcePlan {
     pub(super) from: usize,
     /// The receiving bus.
     pub(super) bus: BusId,
+    /// The strip index of the receiving bus.
+    pub(super) to: usize,
     /// The compensation delay, in frames, so that all sources of the bus
     /// arrive aligned.
     pub(super) delay: u32,
@@ -418,6 +428,7 @@ impl Layout {
                 sources.push(SourcePlan {
                     from,
                     bus: bus.id,
+                    to: plan,
                     delay: arrival[plan].saturating_sub(strips[from].aligned),
                     pre_delay: arrival[plan].saturating_sub(pre_latency),
                     pre_insert,
@@ -539,8 +550,12 @@ fn strip_plans(
         let mut excluded = 0_u32;
         let mut run = Run::default();
         for instance in (view.inserts().iter().flatten()).filter_map(|id| show.fx(*id).ok()) {
+            // A plug-in on a surround bus is a placeholder: the worker ABI
+            // has two channels (decision 8).
             let active = match instance.plugin.as_deref() {
-                Some(data) => supported.runs_plugins(data.plugin.platform),
+                Some(data) => {
+                    supported.runs_plugins(data.plugin.platform) && !view.format().is_surround()
+                }
                 None => supported.contains(instance.kind),
             };
             let plugin = instance.plugin.as_deref().filter(|_| active);
@@ -556,6 +571,7 @@ fn strip_plans(
                 kind: instance.kind,
                 active,
                 width: instance.width,
+                format: view.format(),
                 key: None,
             });
             if let Some(plugin) = plugin {
@@ -578,6 +594,7 @@ fn strip_plans(
         strips.push(StripPlan {
             strip: view.strip_ref(),
             width: view.width(),
+            format: view.format(),
             inserts: start..fx.len(),
             racks: first_rack..racks.len(),
             sources: 0..0,
@@ -830,7 +847,7 @@ fn patch(
             continue;
         };
         let first = usize::from(patch.input.0);
-        if first + strips[i].width.channels() <= io_inputs {
+        if first + strips[i].format.channels() <= io_inputs {
             strips[i].inputs[side_index(patch.side)] = Some(first);
         }
     }
@@ -841,19 +858,19 @@ fn patch(
     };
     (show.patch.outputs.iter())
         .filter_map(|patch| {
-            let (source, width) = match patch.source {
+            let (source, format) = match patch.source {
                 OutputSource::Bus(id) => {
                     let i = *index.get(&StripRef::Bus(id))?;
-                    (OutputSignal::Bus(i), strips[i].width)
+                    (OutputSignal::Bus(i), strips[i].format)
                 }
-                OutputSource::Cue => (OutputSignal::Cue, Width::Stereo),
+                OutputSource::Cue => (OutputSignal::Cue, BusFormat::Stereo),
                 OutputSource::Direct { channel, tap } => {
                     let i = *index.get(&StripRef::Channel(channel))?;
-                    (OutputSignal::Direct { channel: i, tap }, strips[i].width)
+                    (OutputSignal::Direct { channel: i, tap }, strips[i].format)
                 }
             };
             let first = usize::from(patch.output.0);
-            let channels = width.channels().min(io_outputs.saturating_sub(first));
+            let channels = format.channels().min(io_outputs.saturating_sub(first));
             if channels > 0
                 && let OutputSignal::Direct {
                     channel,
@@ -1168,6 +1185,12 @@ struct Plans<'a> {
 /// keyed instance costs one source at the key width: the key copy and its
 /// compensation delay. The generator and talkback cost their own ops in
 /// the signals task, and a mono source in each bus that sums them.
+///
+/// A surround bus is priced per channel ([`Op::Wide`]): its strip and input
+/// stages, each source into it (source channels × bus channels, which
+/// covers each delay channel and each gain of the panner), each fold
+/// (one source per channel of the bus), and each FX instance as one kernel
+/// per channel group with a fold for a keyed kind.
 fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
     let Plans {
         strips,
@@ -1180,13 +1203,17 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
     } = *plans;
     let mut ops = Vec::new();
     let strip_ops = |ops: &mut Vec<OpCount>, strip: &StripPlan| {
-        add(ops, Op::Strip(strip.width), 1);
+        add(ops, strip_op(WideOp::Strip, strip.format), 1);
         for insert in &fx[strip.inserts.clone()] {
             if insert.active && insert.kind.has_kernel() {
-                add(ops, Op::Fx(insert.kind, insert.width), 1);
+                insert_cost(ops, strip.format, insert);
             }
             if let Some(key) = insert.key {
                 add(ops, Op::Source(keys[key].width), 1);
+                let from = &strips[keys[key].from];
+                if from.format.is_surround() {
+                    add(ops, wide_op(WideOp::Source, from.format.channels()), 1);
+                }
             }
         }
         add(
@@ -1195,7 +1222,7 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
             2 * racks[strip.racks.clone()].len(),
         );
         if strip.pre_insert {
-            add(ops, Op::IoChannel, strip.width.channels());
+            add(ops, Op::IoChannel, strip.format.channels());
         }
     };
     match job {
@@ -1209,17 +1236,26 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
             }
         }
         Job::Bus(bus) => {
+            let to = strips[*bus].format;
             strip_ops(&mut ops, &strips[*bus]);
-            add(&mut ops, Op::BusInput(strips[*bus].width), 1);
+            add(&mut ops, strip_op(WideOp::BusInput, to), 1);
             for source in &sources[strips[*bus].sources.clone()] {
-                add(&mut ops, Op::Source(strips[source.from].width), 1);
+                source_cost(&mut ops, &strips[source.from], to);
             }
             let Reads {
                 generator,
                 talkback,
             } = strips[*bus].signals;
             let signal_sums = usize::from(generator) + usize::from(talkback);
-            add(&mut ops, Op::Source(Width::Mono), signal_sums);
+            if to.is_surround() {
+                add(
+                    &mut ops,
+                    wide_op(WideOp::Source, to.channels()),
+                    signal_sums,
+                );
+            } else {
+                add(&mut ops, Op::Source(Width::Mono), signal_sums);
+            }
         }
         Job::Signals => {
             add(&mut ops, Op::Generator, usize::from(signals.generator));
@@ -1229,36 +1265,17 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
                 usize::from(signals.talkback.is_some()),
             );
         }
-        Job::Cue => {
-            // Any strip may be soloed without a compile. A channel may solo
-            // its stereo AFL tap; a bus solos at its width.
-            for strip in strips {
-                let width = match strip.strip {
-                    StripRef::Channel(_) => Width::Stereo,
-                    StripRef::Bus(_) => strip.width,
-                };
-                add(&mut ops, Op::Source(width), 1);
-            }
-            if cue_idle.is_some() {
-                add(&mut ops, Op::Source(Width::Stereo), 1);
-            }
-            // The monitor stages: mono is a stereo image; a stereo strip
-            // op bounds the PFL trim and dim gain stages and the level. A
-            // source op bounds a PFL source with its trim: the cue path has
-            // no send gain, pan or on/off ramp.
-            add(&mut ops, Op::StereoImage, 1);
-            add(&mut ops, Op::Strip(Width::Stereo), 1);
-        }
+        Job::Cue => cue_cost(&mut ops, strips, cue_idle),
         Job::Outputs(range) => {
             // A source op covers the copy and the compensation delay.
             for output in &outputs[range.clone()] {
                 if output.source != OutputSignal::Cue {
-                    let width = if output.channels == 1 {
-                        Width::Mono
-                    } else {
-                        Width::Stereo
+                    let op = match output.channels {
+                        1 => Op::Source(Width::Mono),
+                        2 => Op::Source(Width::Stereo),
+                        channels => wide_op(WideOp::Source, channels),
                     };
-                    add(&mut ops, Op::Source(width), 1);
+                    add(&mut ops, op, 1);
                 }
             }
         }
@@ -1276,6 +1293,98 @@ fn assembly_cost(outputs: &[OutputPlan]) -> TaskCost {
         outputs.iter().map(|output| output.channels).sum(),
     );
     TaskCost { ops }
+}
+
+/// The cost items of the cue task: any strip may be soloed without a
+/// compile, so every strip counts, with the fold of a surround bus.
+fn cue_cost(ops: &mut Vec<OpCount>, strips: &[StripPlan], cue_idle: Option<usize>) {
+    // Any strip may be soloed without a compile. A channel may solo
+    // its stereo AFL tap; a bus solos at its width.
+    for strip in strips {
+        let width = match strip.strip {
+            StripRef::Channel(_) => Width::Stereo,
+            StripRef::Bus(_) => strip.width,
+        };
+        add(ops, Op::Source(width), 1);
+        // A surround bus plays its fold.
+        if strip.format.is_surround() {
+            add(ops, wide_op(WideOp::Source, strip.format.channels()), 1);
+        }
+    }
+    if let Some(idle) = cue_idle {
+        add(ops, Op::Source(Width::Stereo), 1);
+        if strips[idle].format.is_surround() {
+            add(
+                ops,
+                wide_op(WideOp::Source, strips[idle].format.channels()),
+                1,
+            );
+        }
+    }
+    // The monitor stages: mono is a stereo image; a stereo strip
+    // op bounds the PFL trim and dim gain stages and the level. A
+    // source op bounds a PFL source with its trim: the cue path has
+    // no send gain, pan or on/off ramp.
+    add(ops, Op::StereoImage, 1);
+    add(ops, Op::Strip(Width::Stereo), 1);
+}
+
+/// The cost items of one source into a bus of format `to`: channel for
+/// channel into its own format, each source channel into each bus channel
+/// into another surround format, the fold and a stereo source into a
+/// stereo or mono bus, else the measured source op.
+fn source_cost(ops: &mut Vec<OpCount>, from: &StripPlan, to: BusFormat) {
+    let format = from.format;
+    if to.is_surround() && format == to {
+        add(ops, wide_op(WideOp::Source, to.channels()), 1);
+    } else if to.is_surround() {
+        add(
+            ops,
+            wide_op(WideOp::Source, format.channels() * to.channels()),
+            1,
+        );
+    } else if format.is_surround() {
+        add(ops, wide_op(WideOp::Source, format.channels()), 1);
+        add(ops, Op::Source(Width::Stereo), 1);
+    } else {
+        add(ops, Op::Source(from.width), 1);
+    }
+}
+
+/// The cost items of one running kernel on a strip of `format`: on a
+/// surround bus one kernel per channel group, and the fold of a keyed kind.
+fn insert_cost(ops: &mut Vec<OpCount>, format: BusFormat, insert: &FxPlan) {
+    if !format.is_surround() {
+        add(ops, Op::Fx(insert.kind, insert.width), 1);
+        return;
+    }
+    for group in format.groups() {
+        let width = if group.len() == 2 {
+            Width::Stereo
+        } else {
+            Width::Mono
+        };
+        add(ops, Op::Fx(insert.kind, width), 1);
+    }
+    if insert.kind.takes_key() {
+        add(ops, wide_op(WideOp::Source, format.channels()), 1);
+    }
+}
+
+/// The op of a strip stage at `format`: the measured op of a mono or
+/// stereo strip, the per-channel price of a surround bus.
+fn strip_op(op: WideOp, format: BusFormat) -> Op {
+    match (op, format.width()) {
+        (WideOp::Strip, Some(width)) => Op::Strip(width),
+        (WideOp::BusInput, Some(width)) => Op::BusInput(width),
+        (WideOp::Source, Some(width)) => Op::Source(width),
+        (op, None) => wide_op(op, format.channels()),
+    }
+}
+
+/// `channels` channels of `op`, at the per-channel price.
+fn wide_op(op: WideOp, channels: usize) -> Op {
+    Op::Wide(op, u16::try_from(channels).unwrap_or(u16::MAX))
 }
 
 /// Adds `count` times `op` to `ops`, with one entry per op.

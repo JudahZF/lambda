@@ -628,7 +628,6 @@ impl Gone {
             (Self::StereoParams(StripRef::Bus(gone)), ParamRef::Bus(id, param)) => {
                 gone == id && stereo_only_bus(param)
             }
-            (Self::RightPolarity(gone), ParamRef::Bus(id, BusParam::InvertRight)) => gone == id,
             (Self::SurroundSends(gone, lfe_only), ParamRef::Send { to, param, .. }) => {
                 gone == to
                     && match param {
@@ -645,7 +644,8 @@ impl Gone {
                     ..
                 },
             ) => gone == id,
-            (Self::Strip(StripRef::Bus(gone)), ParamRef::Bus(id, _)) => gone == id,
+            (Self::Strip(StripRef::Bus(gone)), ParamRef::Bus(id, _))
+            | (Self::RightPolarity(gone), ParamRef::Bus(id, BusParam::InvertRight)) => gone == id,
             (Self::Strip(StripRef::Bus(gone)), ParamRef::Send { from, to, .. }) => {
                 from == StripRef::Bus(gone) || to == gone
             }
