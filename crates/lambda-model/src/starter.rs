@@ -131,25 +131,8 @@ impl Starter {
         }
         if self == Self::FrontOfHouse {
             for (name, kind) in [("Reverb", FxKind::Reverb), ("Delay", FxKind::Delay)] {
-                let mut bus = Bus::new(
-                    BusId::generate(),
-                    BusPreset::FxReturn,
-                    Width::Stereo,
-                    BusProfile::In64,
-                );
-                name.clone_into(&mut bus.name);
-                bus.sends.extend(main_send);
-                let mut fx = FxInstance::new(FxId::generate(), kind, Width::Stereo);
-                if let Some(mix) = kind.params().iter().find(|p| p.key == "mix_percent") {
-                    fx.params.0.insert(mix.id, 100.0);
-                }
-                inserts.push(Edit::CreateFx {
-                    fx,
-                    slot: InsertSlot {
-                        strip: StripRef::Bus(bus.id),
-                        index: 0,
-                    },
-                });
+                let (bus, insert) = fx_return(name, kind, main_send);
+                inserts.push(insert);
                 buses.push(bus);
             }
         }
@@ -167,6 +150,31 @@ impl Starter {
             .chain(metered)
             .collect())
     }
+}
+
+/// A stereo FX return bus named `name` with a fully wet `kind` in its first
+/// insert and `send` to the main bus, and the edit that makes the FX.
+fn fx_return(name: &str, kind: FxKind, send: Option<BusSend>) -> (Bus, Edit) {
+    let mut bus = Bus::new(
+        BusId::generate(),
+        BusPreset::FxReturn,
+        Width::Stereo,
+        BusProfile::In64,
+    );
+    name.clone_into(&mut bus.name);
+    bus.sends.extend(send);
+    let mut fx = FxInstance::new(FxId::generate(), kind, Width::Stereo);
+    if let Some(mix) = kind.params().iter().find(|p| p.key == "mix_percent") {
+        fx.params.0.insert(mix.id, 100.0);
+    }
+    let insert = Edit::CreateFx {
+        fx,
+        slot: InsertSlot {
+            strip: StripRef::Bus(bus.id),
+            index: 0,
+        },
+    };
+    (bus, insert)
 }
 
 /// The edit that meters the main bus `bus` after its fader: loudness, true
