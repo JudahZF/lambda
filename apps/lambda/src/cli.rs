@@ -45,6 +45,7 @@ pub(crate) struct Options {
     pub fake_preamps: Option<u16>,
 }
 
+#[allow(clippy::too_many_lines, reason = "one branch per option")]
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> {
     let mut options = Options::default();
     let mut directory = None;

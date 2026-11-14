@@ -2659,6 +2659,6 @@ fn preamp_messages_round_trip_and_match_the_schema() {
         "the preamp report",
     );
     assert_eq!(offer.gain_steps().len(), 57);
-    assert_eq!(offer.nearest_gain(75.0), 68.6);
-    assert_eq!(offer.nearest_gain(9.0), 5.6);
+    assert_eq!(offer.nearest_gain(75.0).to_bits(), 68.6_f32.to_bits());
+    assert_eq!(offer.nearest_gain(9.0).to_bits(), 5.6_f32.to_bits());
 }

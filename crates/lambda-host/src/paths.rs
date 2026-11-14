@@ -402,6 +402,7 @@ impl Settings {
     /// # Errors
     ///
     /// The file cannot be read, decoded or written.
+    #[allow(clippy::too_many_lines, reason = "one field per setting")]
     pub fn load(paths: &Paths) -> Result<Self, PathsError> {
         let path = paths.settings();
         match fs::read(path) {

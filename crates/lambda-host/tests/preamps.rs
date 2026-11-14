@@ -4,6 +4,8 @@
 //! a JACK server name that does not exist, so no test touches the user's
 //! audio server.
 
+#![allow(clippy::float_cmp, reason = "the fake device's values are exact")]
+
 #[allow(dead_code, reason = "this test starts no private jackd")]
 mod support;
 
@@ -34,50 +36,8 @@ fn a_remote_client_sets_a_preamp_gain_and_reads_the_true_value() {
         "preamp",
         |_| {
             let root = DataRoot::new();
-            let config = root.config(Calibration::Never);
-            let paths = Paths::open(&config.data).unwrap();
-            let mut settings = Settings::load(&paths).unwrap();
-            settings.workers = Some(NonZeroU16::MIN);
-            settings.save(&paths).unwrap();
-            let show = Show::new(
-                ShowId::generate(),
-                "Preamps",
-                SampleRate::Hz48000,
-                ClockSource::Tunnel,
-            );
-            ShowStore::open(paths.shows())
-                .unwrap()
-                .write_running(&cbor::encode(&show))
-                .unwrap();
             let device = FakePreamps::with_ramp(2, Duration::ZERO);
-            let host = Host::start(HostConfig {
-                fake_preamps: Some(device.clone()),
-                ..config
-            })
-            .unwrap();
-            let mut server = Server::start(
-                host.hub(),
-                ServerConfig {
-                    bind: Ipv4Addr::LOCALHOST,
-                    advertise: false,
-                    pairing: true,
-                    data_dir: root.0.join("server"),
-                    port: 0,
-                    engine_name: "Preamp test".into(),
-                    engine_id: settings.engine,
-                    web: None,
-                },
-            )
-            .unwrap();
-            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, server.local_addr().port()));
-            let store = FileStore::new(root.0.join("client"));
-            assert!(matches!(
-                RemoteLink::connect(address, None, "Operator", &store),
-                Err(RemoteError::PairingRequired)
-            ));
-            let code = server.recv_pairing_timeout(support::TIMEOUT).unwrap().code;
-            let link = RemoteLink::connect(address, Some(code), "Operator", &store).unwrap();
-            let (mut client, _) = TestClient::hello(link);
+            let (host, mut server, mut client) = start(&root, &device);
 
             let owner = HostChange::PreampOwner(vec![fake_target(0)]);
             let Response::HostSettings { settings, .. } =
@@ -138,4 +98,53 @@ fn a_remote_client_sets_a_preamp_gain_and_reads_the_true_value() {
             host.shutdown();
         },
     );
+}
+
+/// A clockless host on `root` with the fake `device`, its server on
+/// loopback, and a remote client that has paired and said hello.
+fn start(root: &DataRoot, device: &FakePreamps) -> (Host, Server, TestClient<RemoteLink>) {
+    let config = root.config(Calibration::Never);
+    let paths = Paths::open(&config.data).unwrap();
+    let mut settings = Settings::load(&paths).unwrap();
+    settings.workers = Some(NonZeroU16::MIN);
+    settings.save(&paths).unwrap();
+    let show = Show::new(
+        ShowId::generate(),
+        "Preamps",
+        SampleRate::Hz48000,
+        ClockSource::Tunnel,
+    );
+    ShowStore::open(paths.shows())
+        .unwrap()
+        .write_running(&cbor::encode(&show))
+        .unwrap();
+    let host = Host::start(HostConfig {
+        fake_preamps: Some(device.clone()),
+        ..config
+    })
+    .unwrap();
+    let server = Server::start(
+        host.hub(),
+        ServerConfig {
+            bind: Ipv4Addr::LOCALHOST,
+            advertise: false,
+            pairing: true,
+            data_dir: root.0.join("server"),
+            port: 0,
+            engine_name: "Preamp test".into(),
+            engine_id: settings.engine,
+            web: None,
+        },
+    )
+    .unwrap();
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, server.local_addr().port()));
+    let store = FileStore::new(root.0.join("client"));
+    assert!(matches!(
+        RemoteLink::connect(address, None, "Operator", &store),
+        Err(RemoteError::PairingRequired)
+    ));
+    let code = server.recv_pairing_timeout(support::TIMEOUT).unwrap().code;
+    let link = RemoteLink::connect(address, Some(code), "Operator", &store).unwrap();
+    let (client, _) = TestClient::hello(link);
+    (host, server, client)
 }

@@ -232,7 +232,7 @@ impl Show {
                 continue;
             };
             let changes = [
-                (preamp.values.gain_db != setting.gain_db)
+                (preamp.values.gain_db.to_bits() != setting.gain_db.to_bits())
                     .then_some(PreampValue::Gain(setting.gain_db)),
                 (preamp.values.pad != setting.pad).then_some(PreampValue::Pad(setting.pad)),
             ];

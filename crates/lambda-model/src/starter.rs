@@ -153,17 +153,14 @@ impl Starter {
         let buses = (0u32..)
             .zip(buses)
             .map(|(at, bus)| Edit::AddBus { bus, at });
-        // Preamps are recall-safe in a new show (decision 10).
-        Ok([
-            Edit::PutTemplate(template),
-            Edit::SetSafes(RecallScope::new_show_safes()),
-        ]
-        .into_iter()
-        .chain(buses)
-        .chain(channels)
-        .chain(inserts)
-        .chain(patches)
-        .collect())
+        let safes = Edit::SetSafes(RecallScope::new_show_safes());
+        Ok([Edit::PutTemplate(template), safes]
+            .into_iter()
+            .chain(buses)
+            .chain(channels)
+            .chain(inserts)
+            .chain(patches)
+            .collect())
     }
 }
 

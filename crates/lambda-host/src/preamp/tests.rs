@@ -1,5 +1,7 @@
 //! The control thread's preamp part against the fake device.
 
+#![allow(clippy::float_cmp, reason = "the fake device's values are exact")]
+
 use std::time::Duration;
 
 use lambda_model::{Preamp, PreampId, PreampValue, PreampValues};
