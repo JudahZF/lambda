@@ -81,6 +81,9 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
         data: options.data,
         #[cfg(unix)]
         plugins: Some(lambda_host::plugins::helper_dir()),
+        fake_preamps: options
+            .fake_preamps
+            .map(lambda_host::preamp::FakePreamps::new),
         ..HostConfig::default()
     })?);
     let server = Server::start(

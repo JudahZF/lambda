@@ -46,6 +46,17 @@ pub fn budget(text: &str) -> Result<u8, String> {
         .ok_or_else(|| "--budget must be between 1 and 100".into())
 }
 
+/// Parses the preamp count of the development option `--fake-preamps N`.
+///
+/// # Errors
+/// The count is outside 1 to 64.
+pub fn fake_preamps(text: &str) -> Result<u16, String> {
+    text.parse::<u16>()
+        .ok()
+        .filter(|count| (1..=64).contains(count))
+        .ok_or_else(|| "--fake-preamps must be between 1 and 64".into())
+}
+
 /// Checks an engine name: 1 to 128 bytes, no control characters.
 ///
 /// # Errors
@@ -257,6 +268,12 @@ pub fn change(
                 ));
             }
             plugins.max_workers = *workers;
+        }
+        HostChange::PreampOwner(targets) => {
+            if (1..targets.len()).any(|index| targets[..index].contains(&targets[index])) {
+                return Err("a preamp target is listed twice".into());
+            }
+            settings.preamp_owner.clone_from(targets);
         }
     }
     Ok(())

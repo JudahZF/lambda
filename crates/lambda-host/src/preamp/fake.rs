@@ -1,0 +1,249 @@
+//! A fake preamp device for tests and development: N preamps on the
+//! first N engine inputs, with Phonon's ranges (Phonon 16·8 spec,
+//! section 07) and switches that a test flips.
+
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use lambda_model::{IoChannel, PreampTarget, PreampValue, PreampValues};
+use lambda_protocol::{GainSpan, HighPassRange, PreampOffer};
+
+use super::{PreampBackend, PreampInfo, PreampState};
+
+/// The device UID of the fake preamps' targets.
+pub const FAKE_DEVICE: &str = "lambda-fake-preamps";
+
+/// Phonon's phantom power ramp.
+const PHANTOM_RAMP: Duration = Duration::from_millis(500);
+
+/// The fake device. Clones share it: the host holds one as its backend
+/// and a test holds another to flip the switches and read what the device
+/// received.
+#[derive(Clone)]
+pub struct FakePreamps(Arc<Mutex<Device>>);
+
+struct Device {
+    /// The values of each preamp, as the device holds them.
+    values: Vec<PreampValues>,
+    /// A phantom switch that waits for its ramp, per preamp.
+    ramps: Vec<Option<(bool, Instant)>>,
+    ramp: Duration,
+    online: bool,
+    /// True while another controller holds every preamp.
+    taken: bool,
+    /// True while the device refuses every value.
+    refusing: bool,
+    /// Every value that the device received, in order.
+    received: Vec<(u16, PreampValue)>,
+    /// State reports that wait for a poll.
+    reports: Vec<u16>,
+}
+
+/// The offer of a Phonon input: gain 5.6 dB, then 13.6 to 68.6 dB in
+/// 1 dB steps; a pad; phantom power; a high-pass filter of 20 to 400 Hz.
+fn phonon_offer() -> PreampOffer {
+    PreampOffer {
+        gain: vec![
+            GainSpan {
+                min: 5.6,
+                max: 5.6,
+                step: 0.0,
+            },
+            GainSpan {
+                min: 13.6,
+                max: 68.6,
+                step: 1.0,
+            },
+        ],
+        pad: true,
+        phantom: true,
+        high_pass: Some(HighPassRange {
+            min_hz: 20.0,
+            max_hz: 400.0,
+        }),
+    }
+}
+
+/// Phonon's boot state: phantom off, pad in, minimum gain.
+fn boot() -> PreampValues {
+    PreampValues {
+        gain_db: 5.6,
+        pad: true,
+        phantom: false,
+        high_pass_hz: None,
+    }
+}
+
+/// The fake target of preamp `index`.
+pub fn fake_target(index: u16) -> PreampTarget {
+    PreampTarget::Local {
+        device: FAKE_DEVICE.into(),
+        input: index,
+    }
+}
+
+impl FakePreamps {
+    /// `count` preamps at their boot state, online. Phantom power changes
+    /// after Phonon's ramp of 0.5 s.
+    pub fn new(count: u16) -> Self {
+        Self::with_ramp(count, PHANTOM_RAMP)
+    }
+
+    /// [`FakePreamps::new`] with another phantom ramp time.
+    pub fn with_ramp(count: u16, ramp: Duration) -> Self {
+        let count_usize = usize::from(count);
+        Self(Arc::new(Mutex::new(Device {
+            values: vec![boot(); count_usize],
+            ramps: vec![None; count_usize],
+            ramp,
+            online: true,
+            taken: false,
+            refusing: false,
+            received: Vec::new(),
+            reports: (0..count).collect(),
+        })))
+    }
+
+    fn device(&self) -> std::sync::MutexGuard<'_, Device> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the device off the network, or brings it back. It comes back
+    /// at its boot state, as after a power cut.
+    pub fn set_online(&self, online: bool) {
+        let mut device = self.device();
+        device.online = online;
+        if online {
+            device.values.fill(boot());
+            device.ramps.fill(None);
+        }
+        device.report_all();
+    }
+
+    /// Lets another controller hold every preamp, or not. While it does,
+    /// the device ignores this controller's values.
+    pub fn set_taken(&self, taken: bool) {
+        let mut device = self.device();
+        device.taken = taken;
+        device.report_all();
+    }
+
+    /// Makes the device refuse every value, or take them again. A refused
+    /// value leaves the device as it was; it reports its true state.
+    pub fn set_refusing(&self, refusing: bool) {
+        self.device().refusing = refusing;
+    }
+
+    /// Every value that the device received, by preamp index, in order.
+    pub fn received(&self) -> Vec<(u16, PreampValue)> {
+        self.device().received.clone()
+    }
+
+    /// The values that preamp `index` holds now.
+    pub fn values(&self, index: u16) -> Option<PreampValues> {
+        self.device().values.get(usize::from(index)).copied()
+    }
+}
+
+impl Device {
+    fn report_all(&mut self) {
+        self.reports = (0..self.count()).collect();
+    }
+
+    fn count(&self) -> u16 {
+        u16::try_from(self.values.len()).unwrap_or(u16::MAX)
+    }
+
+    fn state(&self, index: u16) -> PreampState {
+        PreampState {
+            values: self
+                .online
+                .then(|| self.values.get(usize::from(index)).copied())
+                .flatten(),
+            accepts: !self.taken,
+            media_time: None,
+        }
+    }
+}
+
+impl fmt::Debug for FakePreamps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("FakePreamps")
+            .field(&self.device().count())
+            .finish()
+    }
+}
+
+impl PartialEq for FakePreamps {
+    /// Two handles are equal if they share one device.
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for FakePreamps {}
+
+impl PreampBackend for FakePreamps {
+    fn targets(&self) -> Vec<PreampInfo> {
+        (0..self.device().count())
+            .map(|index| PreampInfo {
+                target: fake_target(index),
+                name: format!("Fake preamp {}", index + 1),
+                inputs: vec![IoChannel(index)],
+                offer: phonon_offer(),
+            })
+            .collect()
+    }
+
+    fn set(&mut self, target: &PreampTarget, value: PreampValue) {
+        let PreampTarget::Local { device: uid, input } = target else {
+            return;
+        };
+        let mut device = self.device();
+        let index = usize::from(*input);
+        if uid != FAKE_DEVICE || index >= device.values.len() {
+            return;
+        }
+        device.received.push((*input, value));
+        if !device.online || device.taken {
+            return;
+        }
+        if !device.refusing {
+            let offer = phonon_offer();
+            match value {
+                PreampValue::Gain(db) => device.values[index].gain_db = offer.nearest_gain(db),
+                PreampValue::Pad(on) => device.values[index].pad = on,
+                PreampValue::HighPass(hz) => {
+                    device.values[index].high_pass_hz = offer.nearest_high_pass(hz);
+                }
+                PreampValue::Phantom(on) => {
+                    let due = Instant::now() + device.ramp;
+                    device.ramps[index] = Some((on, due));
+                }
+            }
+        }
+        device.reports.push(*input);
+    }
+
+    fn poll(&mut self) -> Vec<(PreampTarget, PreampState)> {
+        let mut device = self.device();
+        let now = Instant::now();
+        for index in 0..device.count() {
+            let slot = usize::from(index);
+            if let Some((on, due)) = device.ramps[slot]
+                && now >= due
+            {
+                device.ramps[slot] = None;
+                device.values[slot].phantom = on;
+                device.reports.push(index);
+            }
+        }
+        let mut reports = std::mem::take(&mut device.reports);
+        reports.dedup();
+        reports
+            .into_iter()
+            .map(|index| (fake_target(index), device.state(index)))
+            .collect()
+    }
+}

@@ -331,6 +331,9 @@ fn serve(options: cli::Serve) -> Result<()> {
         calibration: Calibration::IfMissing,
         #[cfg(unix)]
         plugins: Some(lambda_host::plugins::helper_dir()),
+        fake_preamps: options
+            .fake_preamps
+            .map(lambda_host::preamp::FakePreamps::new),
         ..HostConfig::default()
     })?;
     let web = options.web.is_some();

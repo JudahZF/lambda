@@ -765,6 +765,7 @@ mod tests {
             values: Vec::new(),
             notes: String::new(),
             locked: false,
+            preamps: Vec::new(),
         });
         bind(&mut show, &[0xc3, 16], MidiAction::RecallScene(id));
         assert_eq!(

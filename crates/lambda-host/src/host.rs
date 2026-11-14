@@ -89,6 +89,7 @@ use crate::clients::{ClientHandle, Hub, Inbound, Inbox};
 use crate::midi::{LEARN_CAPACITY, MidiError, MidiEvent, MidiPorts, RECONNECT_INTERVAL};
 use crate::osc::{OscError, OscServer};
 use crate::paths::{self, DataDir, Paths, PathsError, Settings};
+use crate::preamp::{FakePreamps, Preamps};
 use crate::racks::{Editors, PluginSide};
 use crate::redundancy::{Health, Redundancy};
 use crate::tunnel::clock::TunnelClock;
@@ -161,6 +162,9 @@ pub struct HostConfig {
     /// Measurement only: the cap on each rack's window
     /// (`plugins::SupervisorConfig::window_cap`). `None` in a product.
     pub rack_window_cap: Option<Duration>,
+    /// Development and tests only: a fake preamp device as the preamp
+    /// backend (`--fake-preamps N`). `None`: no preamp backend.
+    pub fake_preamps: Option<FakePreamps>,
 }
 
 /// Where the cost model of the running engine comes from.
@@ -250,6 +254,8 @@ pub struct HostStatus {
     pub redundancy: Option<lambda_protocol::RedundancyReport>,
     /// The plug-in racks and their counters, read at each check.
     pub racks: Vec<lambda_protocol::RackReport>,
+    /// The preamp targets that the backend knows, and their true state.
+    pub preamps: Vec<lambda_protocol::PreampReport>,
 }
 
 impl HostStatus {
@@ -279,6 +285,7 @@ impl HostStatus {
                 ClockStatus::Running(info) => info.devices.clone(),
                 ClockStatus::Waiting { .. } => None,
             },
+            preamps: self.preamps.clone(),
         }
     }
 }
@@ -365,6 +372,7 @@ impl Host {
             plugins,
             vst3_folders,
             rack_window_cap,
+            fake_preamps,
         } = config;
         let paths = Paths::open(&data)?;
         let settings = Settings::load(&paths)?;
@@ -438,6 +446,9 @@ impl Host {
             redundancy,
             devices: DeviceList::default(),
             scans: Vec::new(),
+            preamps: Preamps::new(
+                fake_preamps.map(|fake| Box::new(fake) as Box<dyn crate::preamp::PreampBackend>),
+            ),
         };
         let control = thread::Builder::new()
             .name("lambda-control".into())
@@ -644,6 +655,7 @@ impl Context {
                 .plugins
                 .settings()
                 .map(crate::plugin_settings::PluginSettings::limits),
+            preamp_owner: settings.preamp_owner.clone(),
             devices: settings
                 .devices
                 .iter()
@@ -951,6 +963,7 @@ impl Session {
             aes67: None,
             redundancy: None,
             racks: engine.control.racks(),
+            preamps: Vec::new(),
         };
         let mut session = Self {
             control: engine.control,
@@ -1439,6 +1452,8 @@ struct ControlLoop {
     /// The plug-in scans that clients wait for: the client, the request
     /// and the scan count at which it ended.
     scans: Vec<(ClientId, RequestId, u64)>,
+    /// The preamp backend and the owner's push.
+    preamps: Preamps,
 }
 
 /// A device listing on its own thread, and the `Devices` requests that
@@ -1515,6 +1530,11 @@ impl ControlLoop {
                 self.host_request(&mut state, (from, request), host);
             }
             self.finish_host_work(&mut state);
+            let in_control = self.redundancy.in_control();
+            let owners = &self.context.settings.preamp_owner;
+            if (self.preamps).follow(&show_of(&state).preamps, owners, in_control) {
+                self.publish(&state, Instant::now());
+            }
             self.send_midi(Instant::now());
             if self.manual.swap(false, Ordering::AcqRel) {
                 state = self.manual_restart(state, Instant::now());
@@ -1766,6 +1786,7 @@ impl ControlLoop {
         };
         *status = self.inputs.report(current);
         status.redundancy = self.redundancy.report();
+        status.preamps = self.preamps.report().to_vec();
         let report = status.report();
         let retry = match (state, &report.fault) {
             (State::Down { retry, .. }, Some(HostFault::Dsp { .. })) => *retry,
@@ -1803,6 +1824,7 @@ impl ControlLoop {
                 self.inputs.follow(session.control.show().osc);
                 let mut status = self.inputs.report(&session.status);
                 status.redundancy = self.redundancy.report();
+                status.preamps = self.preamps.report().to_vec();
                 self.clients.report = status.report();
                 self.clients.retry = None;
                 *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
@@ -2392,6 +2414,7 @@ mod tests {
             ),
             devices: DeviceList::default(),
             scans: Vec::new(),
+            preamps: Preamps::new(None),
         };
         (control, session, hub, learn_tx)
     }
@@ -2651,6 +2674,7 @@ mod tests {
             racks: Vec::new(),
             redundancy: None,
             devices: None,
+            preamps: Vec::new(),
         };
         let mut clients = Clients {
             inbox,
@@ -2738,6 +2762,7 @@ mod tests {
             racks: Vec::new(),
             redundancy: None,
             devices: None,
+            preamps: Vec::new(),
         };
         let mut clients = Clients {
             inbox,
