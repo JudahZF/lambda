@@ -750,7 +750,7 @@ fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
             instance.params.0.insert(ParamId(1), 1000.0);
             instance.params.0.insert(ParamId(2), 0.0);
             instance.params.0.insert(ParamId(4), 50.0);
-            let mut insert = super::state::Insert::new(rate, 64, &instance);
+            let mut insert = super::state::Insert::new(rate, 64, &instance, false);
             let mut signal = Planar::new(width.channels(), 64);
             signal.fill(0.5);
             insert.process(&mut signal, None, None);
@@ -775,7 +775,7 @@ fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
                 .unwrap()
                 .id;
             instance.params.0.insert(mix, 0.0);
-            let mut insert = super::state::Insert::new(rate, 64, &instance);
+            let mut insert = super::state::Insert::new(rate, 64, &instance, false);
             for _ in 0..100 {
                 signal.fill(0.5);
                 insert.process(&mut signal, None, None);
@@ -790,6 +790,67 @@ fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
                         .flatten()
                         .all(|&sample| (sample - 0.5).abs() < 1e-6)
                 );
+            }
+        }
+    }
+}
+
+/// The bypass law of `spec/dsp/base.md` ("Insert bypass"), bit for bit: a
+/// toggle crossfades over the 10 ms gain ramp, frame `k` is
+/// `F(wet * g + dry * (1 - g))` with `g` the linear ramp value, and from
+/// frame `N` the output is the dry path. Wet and dry come from two inserts
+/// that never toggle.
+#[test]
+fn a_bypass_toggle_crossfades_linearly_over_the_gain_ramp() {
+    for (rate, ramp) in [(SampleRate::Hz48000, 480_usize), (SampleRate::Hz96000, 960)] {
+        let mut instance = FxInstance::new(FxId::generate(), FxKind::Eq4, Width::Mono);
+        let gain = (instance.kind.params().iter())
+            .find(|param| param.key == "band2_gain_db")
+            .unwrap()
+            .id;
+        instance.params.0.insert(gain, 6.0);
+        let mut toggled = super::state::Insert::new(rate, 64, &instance, false);
+        let mut wet = super::state::Insert::new(rate, 64, &instance, false);
+        instance.bypass = true;
+        let mut dry = super::state::Insert::new(rate, 64, &instance, false);
+        for block in 0..ramp / 64 + 2 {
+            if block == 1 {
+                toggled.set_bypass(true);
+            }
+            let mut signals = [0; 3].map(|_| Planar::new(1, 64));
+            for signal in &mut signals {
+                for (i, sample) in signal.channel_mut(0).iter_mut().enumerate() {
+                    #[allow(clippy::cast_precision_loss, reason = "small frame counts")]
+                    let t = (block * 64 + i) as f32 / 1000.0;
+                    *sample = 0.5 * (t * std::f32::consts::TAU).sin();
+                }
+            }
+            let [out, wet_out, dry_out] = &mut signals;
+            toggled.process(out, None, None);
+            wet.process(wet_out, None, None);
+            dry.process(dry_out, None, None);
+            let frames = out
+                .channel(0)
+                .iter()
+                .zip(wet_out.channel(0))
+                .zip(dry_out.channel(0));
+            for (i, ((&out, &wet), &dry)) in frames.enumerate() {
+                // Frame k after the toggle, from 1 (the spec's ramp rule).
+                let k = (block * 64 + i + 1).saturating_sub(64);
+                let expected = match k {
+                    0 => wet,
+                    k if k < ramp => {
+                        #[allow(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_precision_loss,
+                            reason = "the spec rounds the f64 ramp to f32"
+                        )]
+                        let g = (1.0 - k as f64 / ramp as f64) as f32;
+                        lambda_dsp::flush_subnormal(wet * g + dry * (1.0 - g))
+                    }
+                    _ => dry,
+                };
+                assert_eq!(out.to_bits(), expected.to_bits(), "{rate:?} frame {k}");
             }
         }
     }

@@ -13,7 +13,7 @@ use rtrb::{Consumer, Producer};
 
 use super::{RING_BLOCKS, Shared};
 use crate::exec::{Pool, Priority};
-use crate::plan::{ParamRecord, Plan};
+use crate::plan::{ParamRecord, Plan, PlanId};
 
 /// The lead's ring ends.
 pub(super) struct Rings {
@@ -56,6 +56,9 @@ pub struct Lead {
     published: u64,
     /// True if the last block had an analyser slot.
     analysing: bool,
+    /// The plan at the front of the plan ring that waits for the installed
+    /// plan to hand over ([`Plan::prepare`]), and the frames left.
+    hold: Option<(PlanId, u32)>,
 }
 
 impl Lead {
@@ -75,6 +78,7 @@ impl Lead {
             taken: 0,
             published: 0,
             analysing: false,
+            hold: None,
         }
     }
 
@@ -108,7 +112,11 @@ impl Lead {
     ///
     /// 1. Install every plan in the plan ring, in order, while the return
     ///    ring has room: `new.install(&current)`, `pool.install(new)`, push
-    ///    the old plan into the return ring, update `installed`.
+    ///    the old plan into the return ring, update `installed`. A plan that
+    ///    changes the structure of a strip ([`Plan::hold_frames`]) first
+    ///    asks the current plan to hand over and waits that many frames of
+    ///    blocks; the plans behind it wait too. Before the first block (or
+    ///    with no clock) nothing plays, so a plan installs at once.
     /// 2. Apply parameter records: a record for an older plan is dropped (the
     ///    new plan already holds the show value); a record for a newer plan
     ///    stays in the ring until that plan is installed.
@@ -138,6 +146,10 @@ impl Lead {
         self.analysing = self.current.latch_taps(self.analysing);
         self.take_input();
         self.pool.run_block();
+        if let Some((_, frames)) = &mut self.hold {
+            let block = u32::try_from(self.current.config().block.frames()).unwrap_or(u32::MAX);
+            *frames = frames.saturating_sub(block);
+        }
         self.publish_output();
         if self.analysing {
             self.current.push_taps(&mut self.rings.spectrum);
@@ -164,6 +176,23 @@ impl Lead {
     /// a place to go and is never dropped here.
     fn install_plans(&mut self) {
         while let Ok(slot) = self.rings.returns.write_chunk_uninit(1) {
+            let Ok(next) = self.rings.plans.peek() else {
+                return;
+            };
+            if self.taken > 0
+                && let Some(frames) = next.hold_frames(&self.current)
+            {
+                match self.hold {
+                    Some((id, 0)) if id == next.id() => {}
+                    Some((id, _)) if id == next.id() => return,
+                    _ => {
+                        next.prepare(&self.current);
+                        self.hold = Some((next.id(), frames));
+                        return;
+                    }
+                }
+            }
+            self.hold = None;
             let Ok(new) = self.rings.plans.pop() else {
                 return;
             };

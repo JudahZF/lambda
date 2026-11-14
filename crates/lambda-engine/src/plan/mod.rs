@@ -17,8 +17,9 @@
 //!   renders the generator and takes the talkback input through its level
 //!   and on stages, once per block, into buffers that it owns. A
 //!   channel task runs: patch input (source A or B), trim, polarity,
-//!   alignment delay, inserts in order (bypass selects the delayed dry path), the
-//!   pre-fader tap, mute, fader, post-fader tap, pan or balance, meters.
+//!   alignment delay, inserts in order (bypass crossfades to the delayed dry
+//!   path), the strip fade, the pre-fader tap, mute, fader, post-fader tap,
+//!   pan or balance, meters.
 //! - Layers 1 to D: one layer per bus depth. Depth 1 holds the buses fed
 //!   only by channels (and buses with no source), depth 2 the buses fed by
 //!   depth-1 buses, and so on. A strip with a side-chain key runs at least
@@ -116,8 +117,10 @@
 //! the previous plan; `Plan::install` swaps it in, so effects, delay
 //! lines (also output and cue compensation) and ramps continue. A new strip
 //! or send fades in. A strip whose width changed is new in this sense: its
-//! strip state, sends, FX kernels and rack start again at the new width,
-//! and it fades in.
+//! strip state, sends, FX kernels and rack start again at the new width.
+//! A change of a strip's structure first fades the strip down in the plan
+//! before ([`Plan::build`], architecture section 5, "Recompile"); the lead
+//! holds the new plan until then.
 
 mod analyser;
 mod buffer;

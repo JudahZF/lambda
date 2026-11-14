@@ -830,7 +830,8 @@ fn a_disabled_plugin_leaves_its_rack_and_joins_it_when_enabled() {
         2 * u32::from(BLOCK)
     );
     assert_eq!((fake.opened(), rig.report().fx), (2, ids.clone()));
-    assert!(all(&rig.render(10, dc)[9][0], 0.5), "enabled, it plays");
+    // The strip fades down before the new rack installs (8 blocks of 32).
+    assert!(all(&rig.render(20, dc)[19][0], 0.5), "enabled, it plays");
 
     transact(&mut rig, set_disabled(ids[1], true));
     assert_eq!((fake.opened(), rig.report().fx), (3, vec![ids[0], ids[2]]));
@@ -879,8 +880,9 @@ fn a_recall_sets_a_disabled_plugin_and_enabling_plays_the_recalled_value() {
 
     transact(&mut rig, set_disabled(ids[0], false));
     assert_eq!(fake.opened(), 1);
+    // The strip fades down before the new rack installs (8 blocks of 32).
     assert!(
-        all(&rig.render(10, dc)[9][0], 0.5),
+        all(&rig.render(20, dc)[19][0], 0.5),
         "the recalled gain plays"
     );
 }

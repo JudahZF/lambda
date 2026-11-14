@@ -14,11 +14,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
-use lambda_dsp::{SampleRate, Width};
+use lambda_dsp::{FxKind, SampleRate, Width};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam, ClockSource,
-    InputPatch, IoChannel, OutputPatch, OutputSource, ParamRef, ParamValue, Show, ShowId,
-    SourceSide, Tap,
+    FxId, FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, ParamRef, ParamValue, Show,
+    ShowId, SourceSide, Tap,
 };
 
 use super::{IoSide, PLAN_RING, RuntimeLink, Step, start};
@@ -59,9 +59,12 @@ impl WorkerHooks for NoAlloc {
 }
 
 /// A show that routes inputs 1 and 2 through one stereo channel and the
-/// main bus to outputs 1 and 2.
+/// main bus to outputs 1 and 2, and the same show with a limiter on the
+/// channel: a plan change between the two fades the channel (a held
+/// install).
 struct Fixture {
     show: Show,
+    limited: Show,
     channel: ChannelId,
     config: PlanConfig,
 }
@@ -91,8 +94,14 @@ impl Fixture {
             output: IoChannel(0),
         });
         show.validate().expect("the fixture show is valid");
+        let mut limited = show.clone();
+        let fx = FxInstance::new(FxId::generate(), FxKind::Limiter, Width::Stereo);
+        limited.channels[0].inserts[0] = Some(fx.id);
+        limited.fx.push(fx);
+        limited.validate().expect("the limited show is valid");
         Self {
             show,
+            limited,
             channel,
             config: PlanConfig {
                 rate,
@@ -106,11 +115,15 @@ impl Fixture {
     }
 
     fn plan(&self, id: u64, workers: usize, previous: Option<&Plan>) -> Arc<Plan> {
-        let layout = Layout::new(&self.show, self.config, crate::FxKinds::ALL);
+        self.plan_of(&self.show, id, workers, previous)
+    }
+
+    fn plan_of(&self, show: &Show, id: u64, workers: usize, previous: Option<&Plan>) -> Arc<Plan> {
+        let layout = Layout::new(show, self.config, crate::FxKinds::ALL);
         Arc::new(Plan::build(
             PlanId(id),
             layout,
-            &self.show,
+            show,
             workers,
             previous,
             None,
@@ -346,12 +359,38 @@ fn returned_plans_are_dropped_on_the_control_side() {
     assert_eq!(link.collect_returned(), 1);
 }
 
+/// A plan that changes a strip's structure waits until the strip has faded
+/// down in the plan before it: 240 frames (5 ms at 48 kHz), so it installs
+/// before the fifth block of 64. A plan queued behind it waits too and
+/// installs after it, in order, after its own fade. The lead does not
+/// allocate while it holds and installs.
+#[test]
+fn a_plan_that_changes_a_strip_waits_for_its_fade_and_keeps_the_order() {
+    let fixture = Fixture::new();
+    let first = fixture.plan(1, 1, None);
+    let limited = fixture.plan_of(&fixture.limited, 2, 1, Some(&first));
+    let plain = fixture.plan(3, 1, Some(&limited));
+    let (mut link, mut io, mut lead) = start(first, pool(1), ()).expect("runtime starts");
+    cycle(&mut io, &SILENT);
+    assert_eq!(assert_no_alloc(|| lead.step()), Step::Ran);
+    assert!(link.send_plan(limited).is_ok() && link.send_plan(plain).is_ok());
+    let mut installed = Vec::new();
+    for _ in 0..10 {
+        cycle(&mut io, &SILENT);
+        assert_eq!(assert_no_alloc(|| lead.step()), Step::Ran);
+        installed.push(link.installed().0);
+    }
+    assert_eq!(installed, [1, 1, 1, 1, 2, 2, 2, 2, 3, 3]);
+    assert_eq!(link.collect_returned(), 2);
+}
+
 /// Real-time rules 1 and 4 under load: a simulated I/O thread and the lead
 /// thread run 10 000 blocks while the control thread swaps plans (with
-/// different worker counts) and sends parameter records. Neither real-time
-/// thread nor any pool helper allocates or frees. Every input block runs or
-/// counts as an overrun, the last plan sent is installed, and every plan
-/// is freed in the end.
+/// different worker counts, and a limiter that comes and goes, so that
+/// installs wait for the strip fade) and sends parameter records. Neither
+/// real-time thread nor any pool helper allocates or frees. Every input
+/// block runs or counts as an overrun, the last plan sent is installed, and
+/// every plan is freed in the end.
 #[test]
 fn real_time_threads_do_not_allocate_under_plan_swaps_and_parameters() {
     const BLOCKS: usize = 10_000;
@@ -397,7 +436,12 @@ fn real_time_threads_do_not_allocate_under_plan_swaps_and_parameters() {
         } else {
             usize::from(POOL)
         };
-        let plan = fixture.plan(u64::from(round) + 1, workers, Some(&last));
+        let show = if round.is_multiple_of(3) {
+            &fixture.limited
+        } else {
+            &fixture.show
+        };
+        let plan = fixture.plan_of(show, u64::from(round) + 1, workers, Some(&last));
         if link.send_plan(Arc::clone(&plan)).is_ok() {
             plans.push(Arc::downgrade(&plan));
             last = plan;
