@@ -193,7 +193,8 @@ impl TruePeak {
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    reason = "test signals are short"
+    clippy::float_cmp,
+    reason = "test signals are short; silence is an exact reading"
 )]
 mod tests {
     use super::*;
@@ -267,7 +268,7 @@ mod tests {
             transient[0] = 0.9;
             meter.process(transient);
             meter.reset();
-            meter.process([0.0; 4_800]);
+            meter.process(std::iter::repeat_n(0.0, 4_800));
             let max = gain_to_db(meter.max());
             let read = gain_to_db(meter.read());
             if before == 100 {

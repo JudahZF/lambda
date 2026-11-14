@@ -598,6 +598,10 @@ impl EngineControl {
             }
             Request::Loudness(request) => {
                 if self.metered.act(request.tap, request.action) {
+                    // The new mark fences the action in the tap's frames.
+                    for plan in &self.plans {
+                        self.request_plan_meters(plan);
+                    }
                     Response::Done
                 } else {
                     Response::Failed(Failure::Unsupported)
@@ -652,7 +656,6 @@ impl EngineControl {
         let installed = self.link.installed();
         self.plan_revisions.retain(|&(plan, _)| plan > installed);
         self.analyser.drain(self.link.spectrum_rings());
-        self.metered.drain(self.link.meter_rings());
         self.send_plans();
         let mut intermediate = Vec::new();
         self.ramps.step(now, |target, value| {
@@ -678,6 +681,8 @@ impl EngineControl {
         self.send_params();
         self.expire_uploads(now);
         self.send_input_gains();
+        // After the parameters: the meters have a fixed amount of work.
+        self.metered.drain(self.link.meter_rings());
         if interval_due(self.last_meters, now, METER_INTERVAL) {
             self.last_meters = Some(now);
             self.follow_plugins(now, out);
@@ -1796,7 +1801,7 @@ impl EngineControl {
                 plan.tap_source(SpectrumTap::Strip(tap.strip, tap.tap))
                     .map_or(MeterSource::Silent, MeterSource::Tap)
             });
-            plan.request_meter(slot, source);
+            plan.request_meter(slot, source, self.metered.mark(slot));
         }
     }
 

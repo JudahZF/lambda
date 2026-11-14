@@ -1234,7 +1234,8 @@ fn a_disabled_insert_between_two_plugins_does_not_split_their_rack() {
 /// keeps its sides apart in its ring, a mono tap writes its signal on both
 /// sides, a slot whose tap the plan lacks pushes silence of the same length
 /// and does not stop the others, and a full ring drops whole blocks and
-/// counts their frames.
+/// counts their frames. Each block's header holds the request's mark, the
+/// width that the task copied (0: silence) and the frame count.
 #[test]
 fn meter_slots_copy_stereo_and_read_silence_for_a_missing_tap() {
     use lambda_protocol::{MeterTap, SpectrumTap};
@@ -1248,9 +1249,9 @@ fn meter_slots_copy_stereo_and_read_silence_for_a_missing_tap() {
         MeterSource::Tap(rig.plan.tap_source(tap).expect("the plan has the strip"))
     };
     let (first, third) = (source(stereo), source(mono));
-    rig.plan.request_meter(0, first);
-    rig.plan.request_meter(1, MeterSource::Silent);
-    rig.plan.request_meter(2, third);
+    rig.plan.request_meter(0, first, 7);
+    rig.plan.request_meter(1, MeterSource::Silent, 5);
+    rig.plan.request_meter(2, third, 9);
     let (mut tx, mut rx) = meter_rings();
     let mut input = Planar::new(3, usize::from(FRAMES));
     for (channel, value) in [0.25, -0.5, 0.75].into_iter().enumerate() {
@@ -1265,38 +1266,54 @@ fn meter_slots_copy_stereo_and_read_silence_for_a_missing_tap() {
         block(&mut rig, &mut tx);
     }
     let frames = 3 * usize::from(FRAMES);
-    let mut read = |slot: usize| -> Vec<f32> {
+    let mut read = |slot: usize| -> (Vec<[u32; METER_HEADER]>, Vec<f32>) {
         let consumer = rx.ring(slot).expect("a meter slot");
         let chunk = consumer.read_chunk(consumer.slots()).expect("whole blocks");
         let (a, b) = chunk.as_slices();
         let samples = [a, b].concat();
         chunk.commit_all();
-        samples
+        let (mut headers, mut frames) = (Vec::new(), Vec::new());
+        let mut rest = &samples[..];
+        while let Some((header, after)) = rest.split_first_chunk::<METER_HEADER>() {
+            let header = header.map(f32::to_bits);
+            let (block, after) = after.split_at(2 * header[2] as usize);
+            headers.push(header);
+            frames.extend_from_slice(block);
+            rest = after;
+        }
+        (headers, frames)
     };
+    let block_frames = u32::from(FRAMES);
     let pairs = |samples: &[f32]| {
         samples
             .chunks_exact(2)
             .map(|p| (p[0], p[1]))
             .collect::<Vec<_>>()
     };
+    let (headers, samples) = read(0);
+    assert_eq!(headers, vec![[7, 2, block_frames]; 3]);
     assert_eq!(
-        pairs(&read(0)),
+        pairs(&samples),
         vec![(0.25, -0.5); frames],
         "stereo sides apart"
     );
+    let (headers, samples) = read(1);
+    assert_eq!(headers, vec![[5, 0, block_frames]; 3]);
     assert_eq!(
-        pairs(&read(1)),
+        pairs(&samples),
         vec![(0.0, 0.0); frames],
         "a missing tap is silence"
     );
+    let (headers, samples) = read(2);
+    assert_eq!(headers, vec![[9, 1, block_frames]; 3]);
     assert_eq!(
-        pairs(&read(2)),
+        pairs(&samples),
         vec![(0.75, 0.75); frames],
         "mono on both sides"
     );
-    assert!(read(3).is_empty(), "an idle slot pushes nothing");
+    assert!(read(3).0.is_empty(), "an idle slot pushes nothing");
 
-    let room = METER_RING / (2 * usize::from(FRAMES));
+    let room = METER_RING / (METER_HEADER + 2 * usize::from(FRAMES));
     for _ in 0..room + 5 {
         block(&mut rig, &mut tx);
     }

@@ -16,12 +16,15 @@
 //! (`spec/dsp/meters.md`), after the spectrum slots: slot
 //! `SPECTRUM_TAPS + k` is meter slot k. A meter slot keeps the sides
 //! apart, as interleaved (left, right) frames; a mono tap writes its signal
-//! on both sides. After the push the lead clears its staging buffer, so a
-//! slot whose source no task writes (a tap that the plan lacks) pushes
+//! on both sides. Each block in a meter ring starts with a header of
+//! [`METER_HEADER`] values: the control thread's mark of the request that
+//! the lead latched, the width that the task copied (0: no task wrote it)
+//! and the frame count. After the push the lead clears its staging buffer,
+//! so a slot whose source no task writes (a tap that the plan lacks) pushes
 //! silence and keeps its time.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use atomic_refcell::AtomicRefCell;
@@ -41,6 +44,11 @@ pub const METER_TAPS: usize = lambda_model::MAX_LOUDNESS_TAPS;
 /// 2 s at 48 kHz. The control thread drains the rings at every tick; a full
 /// ring drops a block and counts its frames.
 pub const METER_RING: usize = 2 * 96_000;
+
+/// The header of a block in a meter ring: the mark, the width (1 or 2, or
+/// 0 for silence that no task wrote) and the frame count, each as the bits
+/// of an `f32`. The block's interleaved frames follow.
+pub const METER_HEADER: usize = 3;
 
 /// Every slot: the spectrum slots, then the meter slots.
 const SLOTS: usize = SPECTRUM_TAPS + METER_TAPS;
@@ -135,6 +143,9 @@ pub(super) struct Analyser {
     /// The sources that the lead latched for the running block.
     running: [AtomicU32; SLOTS],
     running_mask: AtomicU32,
+    /// The mark of each meter slot's request, and the latched mark.
+    requested_marks: [AtomicU32; METER_TAPS],
+    running_marks: [AtomicU32; METER_TAPS],
     /// One block per slot: mono for a spectrum slot, interleaved stereo for
     /// a meter slot. Only the task that owns the source writes it, during
     /// the block; the lead reads it after.
@@ -148,26 +159,35 @@ impl Analyser {
             requested_mask: AtomicU32::new(0),
             running: Default::default(),
             running_mask: AtomicU32::new(0),
+            requested_marks: Default::default(),
+            running_marks: Default::default(),
             staging: std::array::from_fn(|slot| {
-                let width = if slot < SPECTRUM_TAPS { 1 } else { 2 };
-                AtomicRefCell::new(vec![0.0; width * frames])
+                if slot < SPECTRUM_TAPS {
+                    return AtomicRefCell::new(vec![0.0; frames]);
+                }
+                let mut staging = vec![0.0; METER_HEADER + 2 * frames];
+                staging[2] = f32::from_bits(u32::try_from(frames).unwrap_or(u32::MAX));
+                AtomicRefCell::new(staging)
             }),
         }
     }
 
-    /// Asks meter slot `slot` to read `source`, from the next block.
-    /// Control thread; no allocation.
-    pub(super) fn request_meter(&self, slot: usize, source: MeterSource) {
-        let slot = SPECTRUM_TAPS + slot;
-        if slot >= SLOTS {
+    /// Asks meter slot `slot` to read `source`, from the next block, and
+    /// to write `mark` in the header of each block that it pushes. Control
+    /// thread; no allocation.
+    pub(super) fn request_meter(&self, slot: usize, source: MeterSource, mark: u32) {
+        let Some(marks) = self.requested_marks.get(slot) else {
             return;
-        }
+        };
+        let slot = SPECTRUM_TAPS + slot;
         let code = match source {
             MeterSource::Off => 0,
             MeterSource::Silent => SILENT,
             MeterSource::Tap(tap) => tap.code(),
         };
         self.requested[slot].store(code, Relaxed);
+        // After the source: a lead that sees the mark sees the source.
+        marks.store(mark, Release);
         let bit = 1 << slot;
         if code == 0 {
             self.requested_mask.fetch_and(!bit, Relaxed);
@@ -198,6 +218,11 @@ impl Analyser {
     pub(super) fn latch(&self, active: bool) -> bool {
         let mask = self.requested_mask.load(Relaxed);
         if mask != 0 || active {
+            // Before the sources: a block never has a newer mark than its
+            // source.
+            for (running, requested) in self.running_marks.iter().zip(&self.requested_marks) {
+                running.store(requested.load(Acquire), Relaxed);
+            }
             for (running, requested) in self.running.iter().zip(&self.requested) {
                 running.store(requested.load(Relaxed), Relaxed);
             }
@@ -230,8 +255,11 @@ impl Analyser {
             if slot >= SPECTRUM_TAPS {
                 let left = sides.next();
                 if let Some(left) = left {
-                    let right = sides.next().unwrap_or(left);
-                    for ((out, l), r) in staging.chunks_exact_mut(2).zip(left).zip(right) {
+                    let right = sides.next();
+                    staging[1] = f32::from_bits(if right.is_some() { 2 } else { 1 });
+                    let right = right.unwrap_or(left);
+                    let frames = staging[METER_HEADER..].chunks_exact_mut(2);
+                    for ((out, l), r) in frames.zip(left).zip(right) {
                         out[0] = *l;
                         out[1] = *r;
                     }
@@ -272,11 +300,13 @@ impl Analyser {
                 continue;
             }
             let mut staging = self.staging[slot].borrow_mut();
+            staging[0] = f32::from_bits(self.running_marks[index].load(Relaxed));
             if ring.push_entire_slice(&staging).is_err() {
-                let frames = u64::try_from(staging.len() / 2).unwrap_or(u64::MAX);
+                let frames = u64::try_from((staging.len() - METER_HEADER) / 2).unwrap_or(u64::MAX);
                 meters.dropped[index].fetch_add(frames, Relaxed);
             }
-            staging.fill(0.0);
+            staging[1] = 0.0;
+            staging[METER_HEADER..].fill(0.0);
         }
     }
 }

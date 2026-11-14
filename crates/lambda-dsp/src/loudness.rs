@@ -400,17 +400,14 @@ impl Loudness {
         self.running = running;
     }
 
-    /// Clears the integrated loudness, the range and every window: the
-    /// next frame starts a new block, and the blocks before it count as
-    /// silence. The filters keep their state, so a signal that goes on
-    /// has no edge.
+    /// Clears the integrated loudness and the range, and starts the gating
+    /// windows empty: a window counts once every block of it lies after
+    /// the reset, so the block in which the reset falls does not count.
+    /// Momentary and short-term loudness show the signal on; the filters
+    /// keep their state, so a signal that goes on has no edge.
     pub fn reset(&mut self) {
-        self.filled = 0;
-        self.sum = 0.0;
-        self.blocks = [0.0; SHORT_TERM_BLOCKS];
-        self.next = 0;
         self.counted = 0;
-        self.started_late = false;
+        self.started_late = self.filled > 0;
         self.integrated.clear();
         self.range.clear();
         self.cached = None;
@@ -431,17 +428,6 @@ impl Loudness {
             self.filled += 1;
             if self.filled == self.block {
                 self.end_block();
-            }
-        }
-    }
-
-    /// Runs frames through the filters only: no block, window or reading
-    /// takes them. For audio that comes before a reset.
-    pub fn warm(&mut self, left: &[f32], right: &[f32]) {
-        for (n, &l) in left.iter().enumerate() {
-            self.filters[0].process(f64::from(l));
-            if self.channels == 2 {
-                self.filters[1].process(f64::from(right.get(n).copied().unwrap_or(0.0)));
             }
         }
     }
@@ -467,7 +453,7 @@ impl Loudness {
     }
 
     /// The mean energy of the last `count` blocks. Blocks before creation
-    /// or the last reset count as silence.
+    /// count as silence.
     fn window(&self, count: usize) -> f64 {
         let sum: f64 = (1..=count)
             .map(|back| self.blocks[(self.next + SHORT_TERM_BLOCKS - back) % SHORT_TERM_BLOCKS])
@@ -778,13 +764,13 @@ mod tests {
     fn gating_matches_the_block_by_block_reference_on_random_levels() {
         let mut exact_cases = 0;
         for seed in 0..40 {
-            let centres: &[f64] = match seed % 4 {
+            let clusters: &[f64] = match seed % 4 {
                 0 => &[-23.0],
                 1 => &[-40.0, -18.0],
                 2 => &[-60.0, -35.0, -12.0],
                 _ => &[-75.0, -30.0],
             };
-            let blocks = random_levels(500 + 97 * seed as usize, centres, seed);
+            let blocks = random_levels(500 + 97 * seed as usize, clusters, seed);
             let held = histogram(&blocks);
             let centred = quantised(&blocks);
             for (what, value, on_centres, exact, gate) in [
@@ -844,22 +830,25 @@ mod tests {
         assert_eq!(meter.read().integrated, f32::NEG_INFINITY);
     }
 
-    /// A reset starts every window empty: after 10.05 s at -10 dBFS, a
-    /// reset and 400 ms at -40 dBFS, the first gating block holds only
-    /// the new audio (before the fix it held 300 ms of the old and read
-    /// about -11.25 LUFS), and momentary loudness right after the reset
-    /// reads -inf. The filters keep their state, so the first block also
-    /// holds the K-weighting's response to the 30 dB step: +0.24 LU.
+    /// A reset starts the gating windows empty: after 10.05 s at
+    /// -10 dBFS, a reset and 450 ms at -40 dBFS, the first gating block
+    /// holds only the new audio (before the fix it held 300 ms of the old
+    /// and read about -11.25 LUFS): the block in which the reset falls does
+    /// not count, so the first gating block is the 400 ms after it.
+    /// Momentary loudness shows the signal on. The filters keep their
+    /// state, so the first block also holds the K-weighting's response to
+    /// the 30 dB step.
     #[test]
-    fn a_reset_starts_every_window_empty() {
+    fn a_reset_starts_the_gating_windows_empty() {
         let rate = SampleRate::Hz48000;
         let mut meter = stereo(rate, &sine(rate, 1_000.0, -10.0, 10.05, 0));
         meter.reset();
-        assert_eq!(meter.read().momentary, f32::NEG_INFINITY);
-        let quiet = sine(rate, 1_000.0, -40.0, 0.4, 482_400);
+        assert!((meter.read().momentary + 10.0).abs() <= 0.1);
+        assert_eq!(meter.read().integrated, f32::NEG_INFINITY);
+        let quiet = sine(rate, 1_000.0, -40.0, 0.45, 482_400);
         meter.process(&quiet, &quiet);
         let integrated = meter.read().integrated;
-        assert!((integrated + 40.0).abs() <= 0.3, "{integrated}");
+        assert!((integrated + 40.0).abs() <= 0.1, "{integrated}");
     }
 
     /// After a start, a gating block counts only when it lies wholly after

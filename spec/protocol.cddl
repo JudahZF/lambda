@@ -575,8 +575,9 @@ meter-frame = {
 }
 
 ; The meters of a metered tap (spec/dsp/meters.md). Loudness in LUFS and
-; LU, true peaks in dBTP; -inf is silence or no value yet. LUFS is not a
-; sound level.
+; LU, true peaks in dBTP; -inf is silence or no value yet; +inf in keys 3
+; and 4 is over range (a block at or above +61.072 LUFS since the reset).
+; LUFS is not a sound level.
 loudness-meter = {
   0 => loudness-tap,
   1 => f32,                                   ; momentary loudness, 400 ms

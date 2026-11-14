@@ -174,12 +174,13 @@ LRA. A stop takes effect at the next 100 ms block end: a gating block
 counts if the meter runs when it ends.
 
 Reset clears I, LRA, the held true-peak maximum and the true peak since
-the last frame, and empties every window: the partial block, the 30 blocks
-of M and S, and the counts of blocks seen. M and S read `-inf` until new
-audio comes, and the first gating block after a reset holds only audio
-after it. The K-weighting filters and the true-peak history keep their
-state, so a signal that goes on through a reset has no edge. Reset does
-not change the running state. A new metered tap runs.
+the last frame, and starts the gating windows empty, as a start does: a
+gating block (and a short-term value) counts once all of its 100 ms blocks
+lie wholly after the reset, so the first gating block after a reset holds
+only audio after it. M and S are readings of the signal and show it on.
+The K-weighting filters and the true-peak history keep their state, so a
+signal that goes on through a reset has no edge. Reset does not change the
+running state. A new metered tap runs.
 
 The engine applies Start, Stop and Reset at a defined point of the tap's
 frame stream (architecture section 5.2, "Metered taps"): from the first
@@ -282,7 +283,7 @@ The tests in the three files check, with generated signals:
 | K-weighting away from 1 kHz | Sine at 100 Hz, 1 kHz and 10 kHz through the filter, both rates | The prototype's gain at the warped frequency (the table at 48 kHz) within 0.002 dB |
 | Gating | Gating blocks: 49.5 % at -50.09, 49.5 % at -50.01, 1 % at -20.50 LUFS; 40 random level sequences | I within 0.001 LU of block-by-block gating; I and LRA equal to block-by-block gating on the bin centres within 1e-9, and within 0.001 (I) and 0.002 LU (LRA) of the exact blocks when no block is within 0.001 LU of a gate |
 | Loud and over range | 20 s at +45 dBFS, then 20 s at +35 dBFS; then 1 s at +70 dBFS | LRA 10 ±0.1 LU; then I and LRA `+inf` |
-| Reset and start | 10.05 s at -10 dBFS, reset, 400 ms at -40 dBFS; 2.05 s at -10 dBFS stopped, start, 1 s at -40 dBFS | I within 0.3 LU (the filter's response to the step) and 0.1 LU of -40 |
+| Reset and start | 10.05 s at -10 dBFS, reset, 450 ms at -40 dBFS; 2.05 s at -10 dBFS stopped, start, 1 s at -40 dBFS | I within 0.1 LU of -40 (before the fix: -11.25 after the reset) |
 | True peak | Sine at fs/4, 45° of phase, both rates | 3.01 ±0.2 dB over the sample peak |
 | True peak at 96 kHz | Sine of peak 0.5 at fs/4 and 45°, and at 20 kHz over 64 phases, after 200 samples | 0.045 ±0.005 dB over the peak; 20 kHz at worst 0.12 dB under, and 96 kHz no worse than 48 kHz |
 | True-peak reset | 0.1 for 50 samples, a read, a 0.9 impulse 100 or 1 samples before a reset, then silence | Held maximum `-inf`; below -12 dBTP |
