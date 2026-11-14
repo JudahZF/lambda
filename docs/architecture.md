@@ -110,8 +110,9 @@ call. They match Tunnel `docs/architecture.md` section 10.
   receives its sources aligned, and every output plays at the declared
   latency: one block plus the longest compensated path to any output. FX
   latency is compensated; a bypassed insert keeps its latency. Both the FX
-  and delayed dry path run on every block; bypass selects the dry output
-  without freezing or resetting either history. An operator's
+  and delayed dry path run on every block; bypass crossfades to the dry
+  output over 10 ms (`spec/dsp/base.md`, "Insert bypass") without freezing
+  or resetting either history. An operator's
   alignment delay (a channel, 0 to 10 ms, before the inserts) or bus delay
   (0 to 680 ms, after the bus inserts) is a deliberate offset: it is not
   compensated, it is not part of the declared latency, and changing it does
@@ -127,9 +128,41 @@ call. They match Tunnel `docs/architecture.md` section 10.
   and ramps continue. A new strip or send fades in from off (the 10 ms
   gain ramp). A width change (`Edit::SetWidth`) keeps the strip's ID in
   the model but rebuilds its path: its strip state, sends, kernels (with
-  the show's values) and rack start again at the new width and fade in.
-  The old path stops at the swap, as a removed strip's path does, and a
-  direct output, which has no fade, changes at once.
+  the show's values) and rack start again at the new width. A change of
+  structure does not click (`spec/dsp/base.md`, "Structure changes"):
+  - **Inserts with no latency.** A new instance on a strip that does not
+    fade starts dry and crosses to wet over 10 ms (the bypass crossfade).
+    One that the new plan leaves out (removed, disabled, or now a
+    placeholder) crosses to dry first, and the new plan waits 10 ms.
+  - **The strip fade.** `Plan::build` (control thread) marks the strips
+    of the plan before that the change affects: a strip that does not
+    carry (removed, or a width change), a strip where an FX with latency
+    or a plug-in comes or goes or an FX moves, and a strip with a delay
+    (bus source, output, cue source) that keeps its identity but changes
+    its `Compensation` stage count, so that it starts empty. The lead
+    holds the new plan and asks the plan before to fade those strips down:
+    the 5 ms mute ramp after the inserts and the bus delay, on every tap
+    after them, and on the pre-insert tap too when the path before the
+    inserts changes. It installs the new plan after the fade and the
+    longest dropped old delay that reads a faded strip, counted in frames
+    of blocks, never in wall time, so offline renders stay deterministic.
+    Plans behind it wait, in order. The new plan holds those strips at
+    zero until their new delays are full (the insert latency, and a new
+    alignment or bus delay), then fades them up. So the affected strip
+    dips (5 ms down, the flush, the fill, 5 ms up), and the change takes
+    effect about 5 ms later. A change that affects no strip installs at
+    once, as before. Before the first block (or with no clock) the lead
+    installs at once: nothing plays.
+  - **The longest path.** A change of the longest path (a limiter on the
+    main bus) moves the compensation of every other output. An output or
+    bus source whose delay keeps its stage count crossfades two taps over
+    5 ms: for 5 ms the listener hears the old and the new alignment mixed
+    (a short comb), with no step. One whose stage count changes dips with
+    its strip's fade. Alignment groups (plan package C) will give a group
+    a fixed latency, so that such a change does not move it.
+  - **Not covered.** Removing a send or an output patch entry cuts that
+    path at once. A key delay that starts empty feeds its detector silence
+    for its length.
 - A stereo channel has a **stereo mode** (L/R, R/L, mono, L/L, R/R, M/S)
   and a **width** (0 to 100 %), after trim and polarity and before the
   alignment delay (`spec/dsp/base.md`, "Stereo mode and width"). Both are
@@ -460,8 +493,11 @@ code.
   (`RackLane::fresh_worker`). Wet audio returns after three valid blocks
   (`WET_RECOVERY_BLOCKS`), with a 16-frame fade in; the cut to the fallback
   is at once. A new rack starts the same way. A fault stays in its rack.
-  When every plug-in of a rack is bypassed, the rack plays the delayed dry
-  signal and keeps running.
+  When every plug-in of a rack is bypassed, the rack crossfades to the
+  delayed dry signal over 10 ms (the bypass rule) and keeps running. A
+  rack that ends or opens with a plug-in that comes or goes (disable,
+  enable, a new plug-in) is a change of structure: the strip fade covers
+  it.
 - **Report.** The engine counts misses, worker faults, fallbacks and
   replacements per rack, with the reported latency and the state
   (`EngineControl::racks`, `HostReport::racks`).
@@ -2078,6 +2114,20 @@ a unit file and a README; it needs the glibc version that the README names.
 - Every channel and every bus has 8 insert positions (10 November 2026).
   This replaces the product plan's choice of four or eight positions per
   channel and the four positions of a bus. Older shows load (section 6).
+- Click-free structure changes (13 November 2026, the faults and console
+  features plan, package B and decision 1). Bypass is a 10 ms linear
+  crossfade, in the base contract that the Qubit role shares
+  (`spec/dsp/base.md`, "Insert bypass"); only the 10 ms after a toggle
+  differ from the hard select before, and no reference vector toggles
+  bypass. A structure change fades the affected strip, 5 ms down and up.
+  Running the old and the new strip side by side for the fade would need
+  no dip, but the strip would cost twice during the fade, admission would
+  have to price it, and it needs a second plan swap. A delay that changes
+  its stage count starts empty and the strip fade covers it: the lead
+  waits until the dropped old delays hold silence. Moving the old content
+  into the new delay was not chosen: a longer delay needs older history
+  than the old one kept. Not done: a click-free send removal, output
+  unpatch and key delay.
 - Presets (9 November 2026, plan P3 item 3f): presets live in the engine's
   data directory, not in the show, so every show on that engine has them,
   with export (`Get`) and import (`Save`) of one CBOR document. A recall

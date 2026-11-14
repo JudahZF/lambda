@@ -473,6 +473,11 @@ Verified by tests on Linux (x86_64):
 - Channel direct outputs at the pre-insert, pre-fader and post-fader taps
   play their signal at the declared latency, never panned. The Patch
   screen patches them ("Direct outputs").
+- A change of structure in a running show does not click: an FX with no
+  latency crosses from or to dry over 10 ms (also bypass), and other
+  changes (an FX with latency, a plug-in, a removed channel, a width
+  change) fade the strip 5 ms down and up. Offline renders of each edit
+  keep every sample step within the signal's own (`engine_fades`).
 - An FX kind that the engine does not run stays in the show as a
   placeholder: it keeps its settings and passes audio through unchanged.
   The UI shows it as "Not running". The PC engine runs every catalogue
