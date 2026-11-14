@@ -35,6 +35,18 @@
 //! opened again. A worker failure of a one-plug-in segment counts against
 //! that plug-in in the persistent quarantine.
 //!
+//! # Slots that are off
+//!
+//! A disabled plug-in of a rack is a slot that is off: the worker loads it,
+//! passes audio through it and does no processing. The engine asks for the
+//! slots through its lane ([`LaneShared::wanted`]); every pass the
+//! supervisor applies a new request with `DeactivateSlot` or `ActivateSlot`
+//! and then sets [`LaneShared::running`]. While a slot is off, its values
+//! and its state wait here: a value written to an inactive slot reaches the
+//! plug-in in a process call with 0 frames at the activation, which a
+//! plug-in can ignore. A slot that comes on gets its state (if a new one
+//! came), then the values, after the activation.
+//!
 //! # Live state
 //!
 //! For each running plug-in the supervisor reads the live parameter
@@ -288,10 +300,13 @@ struct Plugin {
     /// The newest editor picture that the worker has, so a poll moves no
     /// picture.
     preview: u64,
-    /// Values that wait for the worker's pipe.
+    /// Values that wait for the worker's pipe, or for the slot to come on.
     unsent: BTreeSet<PluginParamId>,
-    /// True when the state waits for the worker's pipe.
+    /// True when the state waits for the worker's pipe, or for the slot to
+    /// come on.
     restore: bool,
+    /// True while the plug-in is disabled: its slot is off.
+    off: bool,
 }
 
 /// The editor window of one plug-in.
@@ -320,7 +335,8 @@ impl Plugin {
     }
 
     /// A new worker runs the plug-in: its window is closed, and every
-    /// parameter is read again.
+    /// parameter is read again. A slot that is off gets every value when it
+    /// comes on.
     fn fresh(&mut self) {
         self.feedback = Feedback::default();
         self.stale = (self.entry.iter())
@@ -332,6 +348,9 @@ impl Plugin {
         self.want = None;
         self.preview = 0;
         self.unsent.clear();
+        if self.off {
+            self.unsent.extend(self.values.keys());
+        }
         self.restore = false;
     }
 }
@@ -378,6 +397,8 @@ struct Rack {
     given_up: bool,
     /// When to read the parameter feedback next.
     feedback_poll: Instant,
+    /// The [`LaneShared::wanted`] request that the plug-ins' `off` follow.
+    applied: u64,
 }
 
 /// The supervisor thread's state.
@@ -648,6 +669,7 @@ impl Supervisor {
                     preview: 0,
                     unsent: BTreeSet::new(),
                     restore: false,
+                    off: fx.disabled,
                 })
             })
             .collect::<Vec<_>>();
@@ -668,13 +690,14 @@ impl Supervisor {
             rate: spec.rate.hz(),
             plugins,
             recovery,
-            shared,
             first_banks: Some(banks),
             segments: Vec::new(),
             retry: None,
             restarts: VecDeque::new(),
             given_up: false,
             feedback_poll: Instant::now(),
+            applied: shared.wanted.load(Ordering::Acquire),
+            shared,
         });
     }
 
@@ -747,6 +770,7 @@ impl Supervisor {
             }
             _ => {}
         }
+        self.follow_switch(rack);
         self.follow_latency(rack);
         self.follow_editors(rack, now);
         follow_feedback(&self.shared, rack, now);
@@ -769,6 +793,65 @@ impl Supervisor {
                     ));
                 }
             }
+        }
+    }
+
+    /// Turns slots off or on as the engine's lane asks ([`LaneShared::wanted`];
+    /// "Slots that are off" above), then tells the lane
+    /// ([`LaneShared::running`]). A worker whose pipe is busy with an editor
+    /// request waits for the next pass. A worker that refuses a switch
+    /// stops: its replacement starts with the asked slots.
+    fn follow_switch(&mut self, rack: &mut Rack) {
+        let wanted = rack.shared.wanted.load(Ordering::Acquire);
+        if wanted == rack.applied {
+            return;
+        }
+        let off = |index: usize| wanted & (1 << index) != 0;
+        let busy = (rack.segments.iter()).any(|segment| {
+            segment.request.is_some()
+                && segment
+                    .slots
+                    .clone()
+                    .any(|index| off(index) != rack.plugins[index].off)
+        });
+        if busy {
+            return;
+        }
+        let mut notes = Vec::new();
+        for (position, segment) in rack.segments.iter_mut().enumerate() {
+            for index in segment.slots.clone() {
+                let plugin = &mut rack.plugins[index];
+                if off(index) == plugin.off {
+                    continue;
+                }
+                plugin.off = off(index);
+                let Some(session) = segment.session.as_mut() else {
+                    continue;
+                };
+                let local = index - segment.slots.start;
+                let switched = if plugin.off {
+                    switch_off(session, local, plugin)
+                } else {
+                    switch_on(session, local, plugin)
+                };
+                if let Err(error) = switched {
+                    notes.push(format!(
+                        "{}: slot not switched ({error}); a new worker starts",
+                        plugin.reference.name
+                    ));
+                    let _ = self.processes.stop(session.process_id());
+                    segment.session = None;
+                    if position == 0 {
+                        rack.shared.exited.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+        rack.applied = wanted;
+        rack.shared.running.store(wanted, Ordering::Release);
+        publish(&self.shared, &rack.plugins);
+        for note in notes {
+            self.note(note);
         }
     }
 
@@ -796,6 +879,10 @@ impl Supervisor {
                     continue;
                 }
                 plugin.restart.ack(&snapshot, LATENCY_CHANGED);
+                if plugin.off {
+                    // The activation when it comes on reads the latency.
+                    continue;
+                }
                 let reactivated = slot(local).and_then(|slot| {
                     request(session, ControlOperation::DeactivateSlot, Some(slot), &[])?;
                     request(session, ControlOperation::ActivateSlot, Some(slot), &[])
@@ -953,6 +1040,11 @@ impl Supervisor {
         let Some(first_banks) = rack.first_banks.take() else {
             return Err("the rack has no banks".to_owned());
         };
+        // The workers start with the slots that the engine wants now.
+        rack.applied = rack.shared.wanted.load(Ordering::Acquire);
+        for (index, plugin) in rack.plugins.iter_mut().enumerate() {
+            plugin.off = rack.applied & (1 << index) != 0;
+        }
         let mut segments: Vec<Segment> = Vec::with_capacity(plans.len());
         let mut first_banks = Some(first_banks);
         for (position, (slots, platform)) in plans.into_iter().enumerate().rev() {
@@ -1000,6 +1092,7 @@ impl Supervisor {
         segments.reverse();
         rack.segments = segments;
         rack.shared.exited.store(false, Ordering::Release);
+        rack.shared.running.store(rack.applied, Ordering::Release);
         rack.shared.installed.fetch_add(1, Ordering::AcqRel);
         for plugin in &mut rack.plugins {
             plugin.fresh();
@@ -1050,6 +1143,7 @@ impl Supervisor {
         first.blameless = false;
         let slots = first.slots.clone();
         rack.shared.exited.store(false, Ordering::Release);
+        rack.shared.running.store(rack.applied, Ordering::Release);
         rack.shared.installed.fetch_add(1, Ordering::AcqRel);
         rack.recovery.publish_replacement(replacement, generation);
         rack.plugins[slots].iter_mut().for_each(Plugin::fresh);
@@ -1279,7 +1373,7 @@ impl Supervisor {
         let Some(segment) = rack.segments.get_mut(segment) else {
             return;
         };
-        if segment.request.is_some() {
+        if segment.request.is_some() || plugin.off {
             plugin.unsent.insert(param);
             return;
         }
@@ -1299,7 +1393,9 @@ impl Supervisor {
             .iter()
             .position(|plugin| plugin.fx == fx)
             .unwrap_or(0);
-        let busy = (rack.segments.get(segment)).is_some_and(|segment| segment.request.is_some());
+        let plugin = &rack.plugins[index];
+        let busy = plugin.off
+            || (rack.segments.get(segment)).is_some_and(|segment| segment.request.is_some());
         let plugin = &mut rack.plugins[index];
         let result = match (
             state::decode(&blob),
@@ -1479,7 +1575,8 @@ fn request(
 
 /// Loads the segment's plug-ins, then restores each state and value. The
 /// bypass comes with the first block (the lane sends every bypass to a new
-/// worker), so every plug-in starts active here.
+/// worker), so every plug-in starts active here. Then each plug-in that is
+/// off goes inactive; its values wait until it comes on.
 fn configure(session: &mut WorkerControlSession, plugins: &[Plugin]) -> Result<(), String> {
     let encode = |error: sp_protocol::control::ControlProtocolError| error.to_string();
     let topology = RackTopology {
@@ -1518,6 +1615,9 @@ fn configure(session: &mut WorkerControlSession, plugins: &[Plugin]) -> Result<(
                     .any(|known| known.id == *param && known.read_only)
             })
         };
+        if plugin.off {
+            continue;
+        }
         // The slot is active: the values wait in the plug-in's queue for
         // the first real block. Activation would send them in a process
         // call with 0 frames, which a plug-in can ignore.
@@ -1534,6 +1634,73 @@ fn configure(session: &mut WorkerControlSession, plugins: &[Plugin]) -> Result<(
             &off,
         )?;
     }
+    for (index, plugin) in plugins.iter().enumerate() {
+        if plugin.off {
+            request(
+                session,
+                ControlOperation::DeactivateSlot,
+                Some(slot(index)?),
+                &[],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Turns the slot of `plugin` off, and asks its window to close.
+fn switch_off(
+    session: &mut WorkerControlSession,
+    index: usize,
+    plugin: &mut Plugin,
+) -> Result<(), String> {
+    request(
+        session,
+        ControlOperation::DeactivateSlot,
+        Some(slot(index)?),
+        &[],
+    )?;
+    if matches!(plugin.editor, Editor::Open | Editor::Opening) {
+        plugin.want = Some(false);
+    }
+    Ok(())
+}
+
+/// Turns the slot of `plugin` on, then restores the state that came while
+/// it was off and writes the values that changed (every value after a
+/// state), so the plug-in plays the show's values from its first block.
+fn switch_on(
+    session: &mut WorkerControlSession,
+    index: usize,
+    plugin: &mut Plugin,
+) -> Result<(), String> {
+    request(
+        session,
+        ControlOperation::ActivateSlot,
+        Some(slot(index)?),
+        &[],
+    )?;
+    let mut values = std::mem::take(&mut plugin.unsent);
+    if std::mem::take(&mut plugin.restore)
+        && let Some(restore) = state::decode(&plugin.state)
+    {
+        restore_state(session, index, &restore)?;
+        plugin.stale.extend(plugin.read.keys());
+        values.extend(plugin.values.keys());
+    }
+    let read_only = |param: &PluginParamId| {
+        (plugin.entry.as_ref()).is_some_and(|entry| {
+            entry
+                .params
+                .iter()
+                .any(|known| known.id == *param && known.read_only)
+        })
+    };
+    for param in values.iter().filter(|param| !read_only(param)) {
+        if let Some(value) = plugin.values.get(param) {
+            write_value(session, index, *param, *value)?;
+        }
+    }
+    plugin.stale.extend(values);
     Ok(())
 }
 
@@ -1884,6 +2051,9 @@ fn closed_state(
 /// Sends the states and values that waited for the worker's pipe.
 fn flush(session: &mut WorkerControlSession, plugins: &mut [Plugin]) -> Result<(), String> {
     for (index, plugin) in plugins.iter_mut().enumerate() {
+        if plugin.off {
+            continue;
+        }
         if std::mem::take(&mut plugin.restore)
             && let Some(restore) = state::decode(&plugin.state)
         {

@@ -16,6 +16,10 @@
 //!   `os_sync_wake_by_address_any` on macOS.
 //! - `fresh_worker` advances the bank handoff that the supervisor drives and
 //!   reports each worker that it installed once.
+//! - `switch` writes the slots that the engine wants off
+//!   ([`LaneShared::wanted`], with a new sequence number for each new set)
+//!   and is done when the supervisor has applied that very request
+//!   ([`LaneShared::running`]). The supervisor polls it every 2 ms.
 //!
 //! Each ready read gives the engine the worker's time for the block, from
 //! its claim of the request to its completion (the engine's rack report
@@ -40,7 +44,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use lambda_engine::plan::Planar;
-use lambda_engine::rack::{Publish, RackLane, Read};
+use lambda_engine::rack::{Publish, RackLane, Read, Switch};
 use sp_protocol::{BLOCK_EVENT_SLOT_BYPASS, BlockEvent, BlockRequest, BlockSlot};
 use sp_rack_lane::{FallbackReason, RackGateState};
 use sp_shared_memory::SharedBank;
@@ -61,6 +65,24 @@ pub(super) struct LaneShared {
     pub(super) exited: AtomicBool,
     /// The worker's time for each block. The lane writes it.
     pub(super) times: Histogram,
+    /// The slots that the engine wants off, as `sequence << 8 | mask` (bit
+    /// `i` for plug-in `i`). The lane writes it.
+    pub(super) wanted: AtomicU64,
+    /// The `wanted` value that the workers run. The supervisor writes it
+    /// after the last `DeactivateSlot` or `ActivateSlot` (and the values)
+    /// of that request, and before it counts a new worker.
+    pub(super) running: AtomicU64,
+}
+
+impl LaneShared {
+    /// The shared state of a new rack whose slots in `off` are off.
+    pub(super) fn new(off: u8) -> Self {
+        Self {
+            wanted: AtomicU64::new(u64::from(off)),
+            running: AtomicU64::new(u64::from(off)),
+            ..Self::default()
+        }
+    }
 }
 
 /// The width of one [`Histogram`] bucket.
@@ -163,6 +185,8 @@ pub(super) struct Lane {
     latency: u32,
     /// The bypass that the current worker has, or `None` for a new worker.
     bypass: Option<u8>,
+    /// The last [`LaneShared::wanted`] that the lane wrote.
+    wanted: u64,
     /// Tells the supervisor when the engine drops the lane.
     close: Option<(RackId, Sender<Command>)>,
 }
@@ -195,6 +219,7 @@ impl Lane {
         let window = cap.map_or(window, |cap| window.min(cap));
         shared.times.set_window(window);
         let window = clock.duration_to_ticks(window);
+        let wanted = shared.wanted.load(Ordering::Acquire);
         Self {
             inner,
             shared,
@@ -209,6 +234,7 @@ impl Lane {
             seen: 0,
             latency: 0,
             bypass: None,
+            wanted,
             close: Some(close),
         }
     }
@@ -319,6 +345,26 @@ impl RackLane for Lane {
         self.seen = installed;
         self.bypass = None;
         true
+    }
+
+    fn switch(&mut self, off: u8) -> Switch {
+        if self.wanted & u64::from(u8::MAX) != u64::from(off) {
+            self.wanted = ((self.wanted >> 8) + 1) << 8 | u64::from(off);
+            self.shared.wanted.store(self.wanted, Ordering::Release);
+        }
+        if self.shared.exited.load(Ordering::Acquire) {
+            // Closes the gate, so the supervisor replaces the worker.
+            self.begin();
+            let block = self.block;
+            self.lane().close_invalid(block);
+            self.end();
+            return Switch::Fault;
+        }
+        if self.shared.running.load(Ordering::Acquire) == self.wanted {
+            Switch::Done
+        } else {
+            Switch::Waiting
+        }
     }
 
     fn wake(&self) {
