@@ -229,6 +229,7 @@ fn the_plugin_page_shows_the_rack_latency() {
             latency,
             window_ns: 0,
             time: None,
+            unmeasured: Vec::new(),
         }],
         redundancy: None,
         devices: None,
@@ -245,7 +246,7 @@ fn the_plugin_page_shows_the_rack_latency() {
 /// Spec: the page shows the rack's time for a block as a part of its
 /// window (99th percentile and peak of the last second), and warns when
 /// the peak is above 70 %. A rack of more plug-ins says that the time is
-/// the whole rack's.
+/// the whole rack's. A plug-in with no measured cost is "not measured".
 #[test]
 fn the_plugin_page_shows_the_rack_time_and_warns_above_70_percent() {
     let (show, id) = plugin_show(0.0);
@@ -258,7 +259,7 @@ fn the_plugin_page_shows_the_rack_time_and_warns_above_70_percent() {
         osc: InputReport::Off,
         aes67: None,
         racks: vec![RackReport {
-            fx,
+            fx: fx.clone(),
             state: RackState::Running,
             misses: 0,
             faults: 0,
@@ -266,18 +267,25 @@ fn the_plugin_page_shows_the_rack_time_and_warns_above_70_percent() {
             replacements: 0,
             latency: 0,
             window_ns: 300_000,
+            unmeasured: if time.is_none() {
+                vec![fx[0]]
+            } else {
+                Vec::new()
+            },
             time,
         }],
         redundancy: None,
         devices: None,
     };
     let warning = "The rack uses more than 70 % of its time";
+    let unmeasured = "CPU cost not measured: admission does not count this plug-in's time";
     fake.send_host(report(vec![id], None));
     let (mut ui, painted) = open_page(&fake);
     assert!(shows(
         &painted,
         "Rack time: no block time yet · window 300 µs"
     ));
+    assert!(shows(&painted, unmeasured));
 
     let light = RackTime {
         p99_ns: 150_000,
@@ -290,6 +298,7 @@ fn the_plugin_page_shows_the_rack_time_and_warns_above_70_percent() {
         "Rack time 150 µs of 300 µs, 50 % · peak 180 µs, 60 %"
     ));
     assert!(!contains(&painted, warning));
+    assert!(!shows(&painted, unmeasured));
 
     let heavy = RackTime {
         p99_ns: 212_000,

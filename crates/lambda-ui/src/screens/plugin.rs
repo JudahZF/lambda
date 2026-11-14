@@ -30,8 +30,9 @@
 //! state as `Edit::SetPluginState` when it changed. The latency reserve is a
 //! number field; a new reserve recompiles the show, so it needs a second
 //! click. Beside it, the latency that the rack's plug-ins report and the
-//! latency that the rack declares, and the rack's time for a block as a
-//! part of its window, with a warning above 70 %.
+//! latency that the rack declares, the rack's time for a block as a part
+//! of its window, with a warning above 70 %, and "not measured" for a
+//! plug-in that has no measured cost.
 //!
 //! [`Mirror::plugin`]: crate::mirror::Mirror::plugin
 
@@ -349,6 +350,14 @@ fn latency(ui: &mut Ui, cx: &Cx<'_>, show: &Show, fx: FxId) {
         );
     }
     rack_time(ui, rack);
+    if rack.unmeasured.contains(&fx) {
+        text(
+            ui,
+            "CPU cost not measured: admission does not count this plug-in's time",
+            Role::Body,
+            Token::Dim,
+        );
+    }
     ui.add_space(space::S8);
 }
 
