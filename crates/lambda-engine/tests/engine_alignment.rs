@@ -6,15 +6,15 @@
 
 use std::num::NonZeroU16;
 
-use lambda_dsp::{FxKind, SampleRate, Width};
+use lambda_dsp::{FxKind, ParamId, SampleRate, Width};
 use lambda_engine::FxKinds;
 use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     AlignmentGroup, AlignmentGroupId, Bus, BusId, BusPreset, BusProfile, BusSend, Channel,
-    ChannelId, ClockSource, Edit, FxId, FxInstance, InputPatch, InsertSlot, IoChannel, OutputPatch,
-    OutputSource, ParamRef, ParamSet, ParamValue, PreFaderPoint, SendParam, Show, ShowId,
-    SourceSide, StripRef, Tap,
+    ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertSlot, IoChannel,
+    KeySource, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PreFaderPoint, SendParam,
+    Show, ShowId, SourceSide, StripRef, Tap,
 };
 use lambda_protocol::{GroupLatency, Request, Response, Transaction};
 
@@ -103,6 +103,25 @@ impl Build {
         inserts[0] = Some(fx.id);
         self.show.fx.push(fx.clone());
         fx.id
+    }
+
+    /// A gate (threshold −30 dB, range 80 dB, attack 0.05 ms, no hold) in
+    /// the first insert position of bus `bus`, keyed from the pre-fader tap
+    /// of channel `key`.
+    fn keyed_gate(&mut self, bus: BusId, key: ChannelId) {
+        let mut fx = FxInstance::new(FxId::generate(), FxKind::Gate, Width::Mono);
+        for (id, value) in [(1, -30.0), (2, 80.0), (3, 0.05), (4, 0.0)] {
+            fx.params.0.insert(ParamId(id), value);
+        }
+        fx.key = Some(KeySource {
+            strip: StripRef::Channel(key),
+            tap: DirectTap::PreFader,
+        });
+        let bus = (self.show.buses.iter_mut())
+            .find(|b| b.id == bus)
+            .expect("bus");
+        bus.inserts[0] = Some(fx.id);
+        self.show.fx.push(fx);
     }
 
     fn group(&mut self, name: &str, fixed_us: Option<u32>) -> AlignmentGroupId {
@@ -510,4 +529,55 @@ fn a_fixed_latency_holds_the_group_through_an_edit() {
         assert_eq!(capabilities.latency, 64 + 72);
     };
     render(&show, 2, sine, 1, &[(0, &over)]);
+}
+
+/// The input frame of the step of [`step`].
+const STEP: usize = 5 * FRAMES + 10;
+
+/// Input 0 holds 0.5; input 1 steps from 0 to 0.5 at [`STEP`].
+fn step(side: usize, frame: usize) -> f32 {
+    match side {
+        0 => 0.5,
+        _ if frame >= STEP => 0.5,
+        _ => 0.0,
+    }
+}
+
+/// The first frame of `output` from [`STEP`] that is over the level it has
+/// at [`STEP`] (a closed gate).
+fn opening(render: &Planar, output: usize) -> usize {
+    let samples = render.channel(output);
+    let closed = samples[STEP];
+    assert!(closed.abs() < 0.01, "the gate is closed: {closed}");
+    (STEP..samples.len())
+        .find(|&frame| samples[frame].abs() > closed.abs() * 1.01)
+        .expect("the gate opens")
+}
+
+/// Finding: a side-chain key aligns with the latency that the audio at the
+/// instance really has, also when compensation is off upstream. Channel A
+/// (input 0) has a limiter with compensation off and reaches bus D through
+/// bus B. D's gate takes its key from the pre-fader tap of a clean channel
+/// (input 1). D's audio arrives 72 frames late, so its key delay is 72
+/// frames: the gate opens where the step of the key plays at the output,
+/// one block and 72 frames after it enters, not 72 frames early.
+#[test]
+fn a_key_aligns_with_upstream_uncompensated_latency() {
+    let mut build = Build::new();
+    let a = build.channel();
+    let key = build.channel();
+    let b = build.bus();
+    let d = build.bus();
+    build.send(StripRef::Channel(a), b, Tap::PostFader);
+    build.send(StripRef::Bus(b), d, Tap::PostFader);
+    build.limiter(StripRef::Channel(a), true);
+    build.keyed_gate(d, key);
+    build.output(OutputSource::Bus(d), 0, None);
+    let show = build.done();
+    let check = |offline: &mut Offline| {
+        assert_eq!(offline.control().capabilities().latency, 64);
+        assert!(offline.control().capabilities().key_lags.is_empty());
+    };
+    let render = render(&show, 1, step, 10, &[(0, &check)]);
+    assert_eq!(opening(&render, 0), STEP + FRAMES + LIMITER);
 }

@@ -99,16 +99,23 @@ pub(super) struct StripPlan {
     /// if the side is not patched or does not fit in the I/O.
     pub(super) inputs: [Option<usize>; 2],
     /// The latency from the I/O input to the taps of the strip, in frames:
-    /// the real delay of the audio there.
+    /// the real delay of the audio there, `heard_input` plus the latency
+    /// of the inserts.
     pub(super) latency: u32,
-    /// The latency that alignment counts at the taps of the strip: `latency`
-    /// less the latency of uncompensated FX (architecture section 5,
-    /// "Compensation off"). Bus arrivals, outputs and the cue bus align to
-    /// it; side-chain keys and fills use `latency`.
+    /// The latency that alignment counts at the taps of the strip:
+    /// `input_latency` plus the latency of the inserts less that of
+    /// uncompensated FX (architecture section 5, "Compensation off"). Bus
+    /// arrivals, outputs and the cue bus align to it; side-chain keys and
+    /// fills use `latency`.
     pub(super) aligned: u32,
-    /// The latency from the I/O input to the pre-insert tap, in frames: 0
-    /// for a channel, the arrival latency of its sources for a bus.
+    /// The latency that alignment counts at the pre-insert tap, in frames:
+    /// 0 for a channel, the arrival latency of its sources for a bus.
     pub(super) input_latency: u32,
+    /// The real latency at the pre-insert tap, in frames: 0 for a channel;
+    /// for a bus, the real latency of its latest source after its
+    /// compensation delay. It is over `input_latency` when an
+    /// uncompensated FX lies upstream.
+    pub(super) heard_input: u32,
     /// The compensation delay of the strip's path into the cue bus (solo,
     /// or idle source), in frames. Zero when no output plays the cue bus.
     pub(super) cue_delay: u32,
@@ -602,6 +609,7 @@ fn strip_plans(
             latency,
             aligned: latency - excluded,
             input_latency: 0,
+            heard_input: 0,
             cue_delay: 0,
             pre_insert: false,
             sends: !view.sends().is_empty(),
@@ -690,7 +698,14 @@ pub(super) const fn side_index(side: SourceSide) -> usize {
 /// it, and adds the arrival latency to the bus's own latency. Depth 1 is a
 /// bus fed by channels only, or by nothing. `feeds` holds the sources of
 /// each bus, with true for a source that the bus takes before the sending
-/// strip's inserts: its aligned latency is the strip's input latency.
+/// strip's inserts: its latency is that of the strip's pre-insert tap.
+///
+/// The aligned arrival is the latest aligned latency of the sources. Each
+/// source is delayed to it, so it really arrives as late as it is over
+/// its aligned latency (uncompensated FX upstream): the real arrival
+/// ([`StripPlan::heard_input`]) is the latest of those, and the bus's real
+/// latency grows by it. So the real latency carries through a chain of
+/// buses of any depth apart from the aligned one.
 fn visit(
     bus: usize,
     feeds: &[Vec<(usize, bool)>],
@@ -706,23 +721,27 @@ fn visit(
     depth[bus] = 1;
     let mut level = 1;
     let mut latest = 0;
+    let mut late = 0;
     for &(from, before_inserts) in &feeds[bus] {
         if from >= channels {
             visit(from, feeds, channels, strips, depth, arrival);
             level = level.max(depth[from] + 1);
         }
-        let tap = if before_inserts {
-            strips[from].input_latency
+        let strip = &strips[from];
+        let (aligned, heard) = if before_inserts {
+            (strip.input_latency, strip.heard_input)
         } else {
-            strips[from].aligned
+            (strip.aligned, strip.latency)
         };
-        latest = latest.max(tap);
+        latest = latest.max(aligned);
+        late = late.max(heard.saturating_sub(aligned));
     }
     depth[bus] = level;
     arrival[bus] = latest;
-    strips[bus].latency += latest;
+    strips[bus].latency += latest + late;
     strips[bus].aligned += latest;
     strips[bus].input_latency = latest;
+    strips[bus].heard_input = latest + late;
 }
 
 /// Sets the layer of each rack: the layer of its strip's task.
@@ -744,7 +763,8 @@ fn set_rack_layers(layers: &[Vec<Job>], racks: &mut [RackPlan]) {
 /// The side-chain keys that run, by keyed strip then insert order. A key
 /// runs on an active kernel of a kind that takes a key, from a strip of the
 /// plan. Each gets the delay that aligns its tap with the audio at the
-/// instance, or the lag of a tap that is later than the audio. A key from
+/// instance, or the lag of a tap that is later than the audio. Both sides
+/// count their real latency, uncompensated FX included. A key from
 /// the pre-insert tap makes the key strip keep that tap.
 fn key_plans(
     show: &Show,
@@ -768,8 +788,8 @@ fn key_plans(
             let Some(&from) = index.get(&source.strip) else {
                 continue;
             };
-            // The latency of the audio at the instance: the strip input,
-            // the kernels and the racks before it.
+            // The real latency of the audio at the instance: the strip
+            // input, the kernels and the racks before it.
             let kernels: u32 = (fx[inserts.start..position].iter())
                 .filter(|before| before.active && before.kind.has_kernel())
                 .map(|before| before.kind.latency(config.rate))
@@ -778,11 +798,11 @@ fn key_plans(
                 .filter(|rack| rack.fx.end <= position)
                 .map(|rack| u32::from(config.block.get()).saturating_add(rack.reserve))
                 .sum();
-            let audio = strips[strip].input_latency + kernels + rack_latency;
+            let audio = strips[strip].heard_input + kernels + rack_latency;
             let tap = match source.tap {
                 DirectTap::PreInsert => {
                     strips[from].pre_insert = true;
-                    strips[from].input_latency
+                    strips[from].heard_input
                 }
                 DirectTap::PreFader | DirectTap::PostFader => strips[from].latency,
             };

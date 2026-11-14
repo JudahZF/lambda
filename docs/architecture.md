@@ -268,9 +268,11 @@ call. They match Tunnel `docs/architecture.md` section 10.
     latency. Where the same signal reaches a sum by two paths, it combs.
     For a plug-in rack, the switch on a plug-in leaves out that plug-in's
     reserve; the rack's one block is left out only when every plug-in of
-    the rack has the switch on. Keys and the strip fade keep using the
-    real latency. Structure, as Disable: not in scenes; templates and
-    presets keep it.
+    the rack has the switch on. The compiler carries the real latency of
+    every strip and bus through the graph apart from the aligned one: a
+    bus that a late source feeds is late by as much, and so is every bus
+    after it, at any depth. Keys and the strip fade use the real latency.
+    Structure, as Disable: not in scenes; templates and presets keep it.
   - **Multi-channel.** The groups do not depend on a strip's width: a
     group latency is per output entry, whatever its channel count.
 - A stereo channel has a **stereo mode** (L/R, R/L, mono, L/L, R/R, M/S)
@@ -483,13 +485,15 @@ call. They match Tunnel `docs/architecture.md` section 10.
     the pre-fader or post-fader tap: those taps come after the instance. A
     key from its own strip's pre-insert tap is allowed: the strip task
     keeps that tap before its inserts.
-  - **Alignment.** Let A be the latency of the audio at the instance: the
-    strip's input latency (0 for a channel, the arrival latency for a bus)
-    plus the fixed latency of every insert before it (also when bypassed
-    or uncompensated; a rack has one block plus its reserve). Let K be the
-    latency of the key
-    tap: the key strip's input latency at pre-insert, its strip latency at
-    pre-fader and post-fader. If A is at least K, the instance delays the
+  - **Alignment.** Both sides count the real latency of the audio, with
+    the latency of uncompensated FX ("Compensation off" above). Let A be
+    the latency of the audio at the instance: the strip's real input
+    latency (0 for a channel; for a bus, the real latency of its latest
+    source after its compensation delay) plus the fixed latency of every
+    insert before it (also when bypassed or uncompensated; a rack has one
+    block plus its reserve). Let K be the real latency of the key
+    tap: the key strip's real input latency at pre-insert, its real strip
+    latency at pre-fader and post-fader. If A is at least K, the instance delays the
     key by A − K frames, sized at plan time, so key and audio are aligned.
     The audio is never delayed for a key, so the declared latency does not
     grow. If K is more than A, the key arrives K − A frames late and is
@@ -3160,6 +3164,12 @@ a unit file and a README; it needs the glibc version that the README names.
   latency makes a new plan and goes to it, not to the old plan, so no
   block plays a tap at the old alignment. Not done: an AES67 send over two
   groups is refused, not split.
+- Compensation review (14 November 2026, review of item C2 with bus
+  formats). The compiler keeps two latencies per strip, the aligned one
+  and the real one, and carries both through every bus: a bus is as late
+  as its latest source after its delay (the latest, not a mix, when its
+  sources differ; with one source it is exact). Keys align against the
+  real one.
 - Gain compensation and the draft Phonon backend (14 November 2026,
   packages F2 and F3, section 8.10). The offset is a gain of the engine
   input, applied by the lead before every task, on its own ring: a plan

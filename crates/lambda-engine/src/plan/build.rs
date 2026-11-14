@@ -519,7 +519,7 @@ fn insert_change(
 
 /// The latency of the inserts of `strip`, in frames.
 fn insert_latency(strip: &super::layout::StripPlan) -> u32 {
-    strip.latency - strip.input_latency
+    strip.latency - strip.heard_input
 }
 
 /// The identity of a bus source: (sending strip, its format, bus, its
