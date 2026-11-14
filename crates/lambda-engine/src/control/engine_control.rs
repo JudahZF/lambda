@@ -5,27 +5,31 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lambda_model::{
-    Change, ClockSource, DirectTap, Edit, FxId, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, ModelError,
-    ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, Ramp, Show, ShowId,
-    Starter, StripRef, TalkbackParam,
+    Change, ClockSource, DirectTap, Edit, FxId, LoudnessTap, MAX_LOUDNESS_TAPS, MAX_PAYLOAD_BYTES,
+    MAX_STREAM_CHANNELS, ModelError, ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet,
+    ParamValue, Ramp, Show, ShowId, Starter, StripRef, TalkbackParam,
 };
 use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, ClientHello, Delta,
-    DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxMeters, FxSupport, Limit,
-    MeterFrame, MeterSupport, PROTOCOL_VERSION, PluginRequest, PresetRequest, RackReport, Reason,
-    Refusal, RefusalReason, Rejected, Request, Response, Revision, RunId, SPECTRUM_BANDS,
-    ShowRequest, Spectrum, SpectrumTap, StateMode, Subscribe, Subscribed, TapLimit, Telemetry,
+    DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxMeters, FxSupport,
+    GONIOMETER_PAIRS, Limit, LoudnessSupport, MeterFrame, MeterSupport, PROTOCOL_VERSION,
+    PluginRequest, PresetRequest, RackReport, Reason, Refusal, RefusalReason, Rejected, Request,
+    Response, Revision, RunId, SPECTRUM_BANDS, ShowRequest, Spectrum, SpectrumTap, StateMode,
+    Subscribe, Subscribed, TapLimit, Telemetry,
 };
 
 use self::scenes::UndoRecord;
 use super::groups;
 use super::history::History;
+use super::loudness::Metered;
 use super::ramp::Ramps;
 use super::spectrum::Analyser;
 use super::{ClientId, METER_INTERVAL, Origin, Outgoing, Restart, TELEMETRY_INTERVAL};
 use crate::cost::{self, Admission, BUS_PROFILES, CostModel, Policy};
 use crate::engine::{EngineConfig, FxKinds};
-use crate::plan::{Layout, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS};
+use crate::plan::{
+    Layout, METER_TAPS, MeterSource, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS,
+};
 use crate::rack::RackConfig;
 use crate::runtime::RuntimeLink;
 use crate::store::{Autosave, PresetStore, ShowStore, StoreError, Upload};
@@ -48,6 +52,10 @@ struct Client {
     spectrum: Option<SpectrumTap>,
     /// The instance whose key the client listens to.
     listen: Option<FxId>,
+    /// True for the meters of the metered taps.
+    loudness: bool,
+    /// The metered tap whose goniometer the client wants.
+    goniometer: Option<LoudnessTap>,
     /// The display text mark of each subscribed plug-in instance
     /// ([`crate::rack::RackHost::live`]).
     texts: HashMap<FxId, u64>,
@@ -61,6 +69,8 @@ impl Client {
             || self.cue
             || self.outputs
             || self.spectrum.is_some()
+            || self.loudness
+            || self.goniometer.is_some()
     }
 }
 
@@ -129,6 +139,8 @@ pub struct EngineControl {
     /// The different spectrum taps that clients ask for.
     spectrum_wanted: usize,
     analyser: Analyser,
+    /// The meters of the metered taps of the show.
+    metered: Metered,
     /// The key listen of the first client in client order that asks.
     listen: Option<FxId>,
     /// Who holds talkback on. The holder's disconnect turns it off.
@@ -160,7 +172,7 @@ impl EngineControl {
         show.pointers.undo = false;
         show.generator.on = false;
         show.talkback.on = false;
-        Self {
+        let mut control = Self {
             engine: config.engine,
             run: RunId::generate(),
             show,
@@ -208,9 +220,13 @@ impl EngineControl {
             meter_outputs: false,
             spectrum_wanted: 0,
             analyser: Analyser::new(config.plan.rate),
+            metered: Metered::new(config.plan.rate),
             listen: None,
             talker: Talker::Nobody,
-        }
+        };
+        // The show's metered taps run from the start, with no client.
+        control.sync_metered();
+        control
     }
 
     /// The engine hello. Capabilities follow on the host's link.
@@ -294,6 +310,10 @@ impl EngineControl {
                 .map_or_else(Vec::new, |plan| plan.key_lags()),
             plugin_editors: self.racks.as_ref().and_then(|racks| racks.editors),
             max_channel_delay_ms: lambda_dsp::base::MAX_ALIGNMENT_MS,
+            loudness: Some(LoudnessSupport {
+                taps: u8::try_from(MAX_LOUDNESS_TAPS).unwrap_or(u8::MAX),
+                goniometer_pairs: u16::try_from(GONIOMETER_PAIRS).unwrap_or(u16::MAX),
+            }),
         }
     }
 
@@ -405,6 +425,13 @@ impl EngineControl {
                     self.sets(sets, now, out)
                 }
             }
+            Request::Loudness(request) => {
+                if self.metered.act(request.tap, request.action) {
+                    Response::Done
+                } else {
+                    Response::Failed(Failure::Unsupported)
+                }
+            }
         }
     }
 
@@ -452,6 +479,7 @@ impl EngineControl {
             self.plans.pop_front();
         }
         self.analyser.drain(self.link.spectrum_rings());
+        self.metered.drain(self.link.meter_rings());
         self.send_plans();
         let mut intermediate = Vec::new();
         self.ramps.step(now, |target, value| {
@@ -534,6 +562,8 @@ impl EngineControl {
         entry.outputs = subscribe.outputs;
         entry.spectrum = subscribe.spectrum;
         entry.listen = subscribe.listen;
+        entry.loudness = subscribe.loudness;
+        entry.goniometer = subscribe.goniometer;
         self.request_meters();
         let snapshot = match subscribe.state {
             StateMode::Off => None,
@@ -734,6 +764,7 @@ impl EngineControl {
         if let Some(autosave) = &mut self.autosave {
             autosave.committed(now);
         }
+        self.sync_metered();
     }
 
     fn publish_capabilities(&self, out: &mut Vec<Outgoing>) {
@@ -1215,6 +1246,23 @@ impl EngineControl {
             let source = self.analyser.tap(slot).and_then(|tap| plan.tap_source(tap));
             plan.request_tap(slot, source);
         }
+        for slot in 0..METER_TAPS {
+            let source = self.metered.tap(slot).map_or(MeterSource::Off, |tap| {
+                plan.tap_source(SpectrumTap::Strip(tap.strip, tap.tap))
+                    .map_or(MeterSource::Silent, MeterSource::Tap)
+            });
+            plan.request_meter(slot, source);
+        }
+    }
+
+    /// Matches the meter slots to the metered taps of the show, and asks
+    /// every plan for the new sources if a slot changed.
+    fn sync_metered(&mut self) {
+        if self.metered.sync(&self.show, self.link.meter_rings()) {
+            for plan in &self.plans {
+                self.request_plan_meters(plan);
+            }
+        }
     }
 
     fn publish_meters(&mut self, out: &mut Vec<Outgoing>) {
@@ -1246,6 +1294,7 @@ impl EngineControl {
             };
             spectra.push((tap, bands));
         }
+        let loudness = self.metered.meters(&self.show.loudness.taps);
         let refused = TapLimit {
             needed: u16::try_from(self.spectrum_wanted).unwrap_or(u16::MAX),
             available: u16::try_from(SPECTRUM_TAPS).unwrap_or(u16::MAX),
@@ -1299,6 +1348,14 @@ impl EngineControl {
                 },
                 fx,
                 spectrum,
+                loudness: if client.loudness {
+                    loudness.clone()
+                } else {
+                    Vec::new()
+                },
+                goniometer: client
+                    .goniometer
+                    .and_then(|tap| self.metered.goniometer(tap)),
             };
             out.push(Outgoing {
                 to,

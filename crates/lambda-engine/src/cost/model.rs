@@ -13,9 +13,11 @@ use crate::plan::BlockFrames;
 /// mute gain that its pre-fader sends read, a source op applies it, and the
 /// bus input and stereo image ops are new. Version 3 (10 November 2026):
 /// the limiter kind (27) is new; an older table has no cost for it.
-/// Version 4 (10 November 2026): the generator and talkback ops are new. A
+/// Version 4 (10 November 2026): the generator and talkback ops are new.
+/// Version 5 (14 November 2026): the limiter has a true-peak mode, which
+/// costs more than the sample mode that a version 4 table measured. A
 /// table of an older version does not decode, so the host measures again.
-const FORMAT_VERSION: u16 = 4;
+const FORMAT_VERSION: u16 = 5;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -99,9 +101,12 @@ impl CostModel {
                     FxKind::PitchShift => [240, 270],
                     FxKind::Rotary => [400, 450],
                     FxKind::BassEnhancer => [120, 130],
-                    // 1.17 times the compressor, timed side by side at
-                    // 48 kHz and 256 frames.
-                    FxKind::Limiter => [85, 95],
+                    // True-peak mode, the costlier choice: the sample mode
+                    // (1.17 times the compressor, timed side by side at
+                    // 48 kHz and 256 frames) plus 48 multiply-adds per
+                    // channel and frame for the 4× detector. A guess, not
+                    // measured on the reference machine.
+                    FxKind::Limiter => [150, 220],
                     // Plug-ins run in worker processes; v1 does not cost them.
                     FxKind::Plugin => [0, 0],
                 });

@@ -13,7 +13,7 @@ use rtrb::{Consumer, Producer};
 
 use super::{RING_BLOCKS, Shared};
 use crate::exec::{Pool, Priority};
-use crate::plan::{ParamRecord, Plan};
+use crate::plan::{MeterTx, ParamRecord, Plan};
 
 /// The lead's ring ends.
 pub(super) struct Rings {
@@ -24,6 +24,8 @@ pub(super) struct Rings {
     pub(super) output: Vec<Producer<f32>>,
     /// One per analyser slot.
     pub(super) spectrum: Vec<Producer<f32>>,
+    /// One per meter slot.
+    pub(super) meters: MeterTx,
 }
 
 /// What one [`Lead::step`] did.
@@ -140,7 +142,8 @@ impl Lead {
         self.pool.run_block();
         self.publish_output();
         if self.analysing {
-            self.current.push_taps(&mut self.rings.spectrum);
+            self.current
+                .push_taps(&mut self.rings.spectrum, &mut self.rings.meters);
         }
         let elapsed = start.elapsed();
 

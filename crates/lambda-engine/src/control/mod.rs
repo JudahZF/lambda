@@ -70,6 +70,7 @@
 
 mod groups;
 mod history;
+mod loudness;
 mod ramp;
 mod spectrum;
 

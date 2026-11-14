@@ -20,7 +20,7 @@ use rtrb::Producer;
 use crate::exec::{Program, Task};
 use crate::rack::{RackHost, RackSpec};
 
-use super::analyser::{Analyser, TapSource};
+use super::analyser::{Analyser, MeterSource, MeterTx, TapSource};
 use super::layout::{Job, OutputPlan, OutputSignal, Target, side_index};
 use super::meters::MeteredFx;
 use super::rack::{Rack, RackStats};
@@ -415,6 +415,12 @@ impl Plan {
         self.analyser.request(slot, source);
     }
 
+    /// Asks the meter slot `slot` to read `source` in this plan, from the
+    /// next block. Control thread; no allocation.
+    pub fn request_meter(&self, slot: usize, source: MeterSource) {
+        self.analyser.request_meter(slot, source);
+    }
+
     /// Asks key listen to play the filtered key of `fx` on the cue bus in
     /// this plan, or nothing, from the next block. An instance that does
     /// not run a kernel that takes a key plays nothing. Control thread; no
@@ -442,11 +448,11 @@ impl Plan {
         self.analyser.latch(active)
     }
 
-    /// Pushes the block of each latched analyser slot into its ring. The
-    /// lead calls it after a block for which [`Plan::latch_taps`] returned
-    /// true. No allocation.
-    pub(crate) fn push_taps(&self, rings: &mut [Producer<f32>]) {
-        self.analyser.push(rings);
+    /// Pushes the block of each latched analyser and meter slot into its
+    /// ring. The lead calls it after a block for which [`Plan::latch_taps`]
+    /// returned true. No allocation.
+    pub(crate) fn push_taps(&self, rings: &mut [Producer<f32>], meters: &mut MeterTx) {
+        self.analyser.push(rings, meters);
     }
 
     /// The state and counters of each rack, in strip order. Control
