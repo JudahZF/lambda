@@ -320,6 +320,10 @@ host-request = [0]                            ; Read: answer HostSettings, no ef
              / [4]                            ; Restart: Done, then a new session
              / [25, io-channel]               ; ClearCompensation: the offset to 0 over
                                               ; 10 ms; Done
+             / [65, ? tstr]                   ; ClearPluginCosts: of one class ID; absent:
+                                              ; every plug-in. Done; a new session when an
+                                              ; imported cost went; failed unsupported
+                                              ; without plug-ins
 
 ; Interfaces are IPv4[/PREFIX] text, prefix 0 to 32, 24 by default.
 host-change = [0, 1..1024]                    ; Block: frames to ask a local device for
@@ -700,8 +704,22 @@ rack-report = {
   7 => u32,                                   ; worker window, ns; 0: not sent
   ? 8 => rack-time,                           ; last period of about 1 s; absent:
                                               ; no block time yet
-  ? 9 => [+ fx-id],                           ; plug-ins with no measured cost:
+  ? 9 => [+ fx-id],                           ; plug-ins with no imported cost:
                                               ; admission does not count their CPU
+  ? 49 => [+ plugin-cost-line],               ; stored costs of its enabled plug-ins
+                                              ; (from the host)
+  ? 50 => 1..4294967295,                      ; ns it needs with every stored cost, learned
+                                              ; ones included (from the host)
+}
+
+; The stored costs of one enabled plug-in of a running rack, at the plan's
+; block size and rate (architecture 8.9, "Plug-in costs"). Only an imported
+; cost counts for admission; a learned one is advisory.
+plugin-cost-line = {
+  0 => fx-id,
+  ? 1 => u32,                                 ; imported cost, ns
+  ? 2 => true,                                ; the imported cost is from another machine
+  ? 3 => u32,                                 ; learned cost, ns: lowest of the last sessions
 }
 
 ; The worker's time for one block of the whole rack, claim to completion.
@@ -773,7 +791,26 @@ host-settings = {
 plugin-limits = {
   0 => [* rack-floor],                        ; rows of the platforms the host runs
   1 => u16,                                   ; most worker processes for one show
+  ? 41 => [+ stored-cost],                    ; stored plug-in costs; absent: none
 }
+
+; One plug-in cost: the worker's time for one block of a rack that held
+; only this plug-in, for one build at one block size and rate.
+stored-cost = {
+  0 => tstr,                                  ; VST3 class ID
+  1 => tstr,                                  ; plug-in name
+  2 => tstr,                                  ; plug-in version that ran
+  3 => plugin-platform,
+  4 => u16,                                   ; block size, frames
+  5 => u32,                                   ; rate, Hz
+  6 => u32,                                   ; cost, ns
+  7 => cost-kind,
+}
+
+; imported: from a plugins check report of this machine, admission counts
+; it; foreign: from another machine, forced by the operator, counted too;
+; learned: from a running rack, advisory, it never refuses a show.
+cost-kind = &( imported: 0, foreign: 1, learned: 2 )
 
 rack-floor = {
   0 => rack-platform,

@@ -41,7 +41,7 @@ pub use hello::{
 };
 pub use host::{
     ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, NotReady,
-    PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState,
+    PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState, StoredCost,
 };
 pub use lambda_model::MeterTap;
 pub use loudness::{
@@ -49,8 +49,8 @@ pub use loudness::{
 };
 pub use message::{ClientMessage, EngineMessage, MAX_MESSAGE_BYTES};
 pub use plugin::{
-    EditorState, ParamText, PluginLive, PluginParam, PluginRequest, RackFault, RackReport,
-    RackState, RackTime, StateRefusal,
+    CostKind, EditorState, ParamText, PluginCostLine, PluginLive, PluginParam, PluginRequest,
+    RackFault, RackReport, RackState, RackTime, StateRefusal,
 };
 pub use preamp::{
     CompensationReport, GainSpan, HighPassRange, InputOffset, PreampOffer, PreampReport,

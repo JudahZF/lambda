@@ -69,15 +69,19 @@
 //! [`MAX_RACK_PLUGINS`], [`MAX_RACK_FRAMES`]), when it needs more worker
 //! processes than the cap, or when no plug-in core is set.
 //!
-//! Plug-in CPU counts only where the host has measured it
+//! Plug-in CPU counts only where the operator imported a measured cost
 //! ([`RackRules::costs`]): a rack needs `(segments − 1) × hop margin +
 //! floor + Σ cost × 1.25` ([`COST_MARGIN_PERCENT`]), else it is refused
-//! ([`lambda_protocol::Limit::PluginCost`]). A plug-in with no stored cost
-//! adds nothing; the rack report lists it as not measured.
+//! ([`lambda_protocol::Limit::PluginCost`]). A plug-in with no such cost
+//! adds nothing; the rack report lists it as not measured. A cost that the
+//! host learned from a running rack is advisory: the host does not pass it
+//! here. A cost is looked up under the version that the host runs for the
+//! show's reference ([`RackRules::versions`]), not the show's version.
 
 pub mod fake;
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use lambda_dsp::{SampleRate, Width};
@@ -356,7 +360,8 @@ pub struct MixedQualification {
 
 /// The measured cost of one plug-in: the worker's time for one block (the
 /// 99th percentile, claim to completion) of a rack that holds only this
-/// plug-in, for one build at one block size and rate.
+/// plug-in, for one build at one block size and rate. Admission counts it,
+/// so the host passes only the costs that the operator imported.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginCost {
     /// The VST3 class ID.
@@ -390,10 +395,47 @@ pub struct RackRules {
     /// cores are set; a host whose system places them sets it always.
     /// False: racks are refused ([`lambda_protocol::Limit::PluginCores`]).
     pub worker_cores: bool,
-    /// The measured plug-in costs. A plug-in with no cost here is admitted
+    /// The imported plug-in costs. A plug-in with no cost here is admitted
     /// and its CPU is not counted.
     pub costs: Vec<PluginCost>,
+    /// The version that the host runs for a plug-in reference. `None`, or
+    /// no answer: the show's version.
+    pub versions: Option<PluginVersions>,
 }
+
+/// Finds the version of a plug-in that the host will run for a show's
+/// reference, by the host's catalogue rule (the same class and platform;
+/// the build in the catalogue). The host's catalogue can change with a
+/// scan, so admission asks at each check. Control thread; it may lock.
+#[derive(Clone)]
+pub struct PluginVersions(Arc<dyn Fn(&PluginRef) -> Option<String> + Send + Sync>);
+
+impl PluginVersions {
+    /// Versions from `find`: the version that runs for a reference, or
+    /// `None` if the host does not know the class (yet).
+    pub fn new(find: impl Fn(&PluginRef) -> Option<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(find))
+    }
+
+    /// The version that the host runs for `plugin`, if it knows the class.
+    pub fn find(&self, plugin: &PluginRef) -> Option<String> {
+        (self.0)(plugin)
+    }
+}
+
+impl fmt::Debug for PluginVersions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PluginVersions")
+    }
+}
+
+impl PartialEq for PluginVersions {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PluginVersions {}
 
 impl RackRules {
     /// The window floor of `platform` at `block`, or `None` if it is not
@@ -406,18 +448,21 @@ impl RackRules {
     }
 
     /// The stored cost of `plugin` at `block` and `rate`, without the
-    /// margin, or `None` if it is not measured.
+    /// margin, or `None` if it is not measured: the cost of the version
+    /// that the host runs for it ([`RackRules::versions`]).
     pub fn cost(
         &self,
         plugin: &PluginRef,
         block: BlockFrames,
         rate: SampleRate,
     ) -> Option<Duration> {
+        let running = (self.versions.as_ref()).and_then(|versions| versions.find(plugin));
+        let version = running.as_deref().unwrap_or(&plugin.version);
         self.costs
             .iter()
             .find(|cost| {
                 cost.class_id == plugin.class_id
-                    && cost.version == plugin.version
+                    && cost.version == version
                     && cost.platform == plugin.platform
                     && cost.block == block
                     && cost.rate == rate

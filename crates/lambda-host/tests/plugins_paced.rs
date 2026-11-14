@@ -146,6 +146,7 @@ fn start(state: PluginState, neighbour: bool) -> Rig {
         max_workers: 16,
         worker_cores: true,
         costs: Vec::new(),
+        versions: None,
     };
     let offline = Offline::with_racks(
         show,

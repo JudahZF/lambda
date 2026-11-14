@@ -47,7 +47,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use lambda_engine::plan::Planar;
-use lambda_engine::rack::{PluginNews, Publish, RackHost, RackLane, RackSpec, Read, Switch};
+use lambda_engine::rack::{
+    PluginNews, PluginVersions, Publish, RackHost, RackLane, RackSpec, Read, Switch,
+};
 use lambda_model::{FxId, PluginParamId, PluginRef, StripRef};
 use lambda_protocol::{EditorState, ParamText, PluginLive, PluginParam};
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
@@ -188,6 +190,16 @@ impl Plugins {
             .skip(from)
             .cloned()
             .collect()
+    }
+
+    /// The version that the supervisor runs for a plug-in reference, by
+    /// its catalogue rule (the same class and platform): for admission and
+    /// for learned costs. No answer before the first scan ends.
+    pub fn versions(&self) -> PluginVersions {
+        let shared = Arc::clone(&self.shared);
+        PluginVersions::new(move |plugin| {
+            catalog::find(&lock(&shared).entries, plugin).map(|entry| entry.plugin.version.clone())
+        })
     }
 
     /// True once the first scan ended.

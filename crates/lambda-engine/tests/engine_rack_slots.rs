@@ -106,6 +106,7 @@ fn start(show: Show, workers: u16) -> (Offline, FakeRacks) {
         max_workers: 16,
         worker_cores: true,
         costs: Vec::new(),
+        versions: None,
     };
     let config = OfflineConfig {
         block,
