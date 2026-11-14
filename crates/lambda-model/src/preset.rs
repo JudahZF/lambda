@@ -62,9 +62,9 @@ pub const MAX_PRESET_NAME_BYTES: usize = 64;
 pub const MAX_PRESET_BYTES: usize = 960 * 1024;
 
 /// The settings of one FX: its kind, every parameter value, the bypass
-/// state, the disabled state, and for a plug-in its plug-in data. No ID and
+/// state, the disabled and compensation states, and for a plug-in its plug-in data. No ID and
 /// no width: a recall makes a new FX at the width of the strip. CDDL
-/// `preset-fx`; keys 0 to 2 and 4 are those of `template-fx`.
+/// `preset-fx`; keys 0 to 2, 4 and 5 are those of `template-fx`.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
 pub struct PresetFx {
@@ -86,6 +86,10 @@ pub struct PresetFx {
     /// its inserts. Absent while false.
     #[cbor(n(4), default, skip_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// Key 5: true if latency compensation is off
+    /// ([`FxInstance::uncompensated`]). Absent while false.
+    #[cbor(n(5), default, skip_if = "std::ops::Not::not")]
+    pub uncompensated: bool,
 }
 
 impl PresetFx {
@@ -97,6 +101,7 @@ impl PresetFx {
             bypass: fx.bypass,
             plugin: fx.plugin.clone(),
             disabled: fx.disabled,
+            uncompensated: fx.uncompensated,
         }
     }
 
@@ -111,6 +116,7 @@ impl PresetFx {
             plugin: self.plugin.clone(),
             key: None,
             disabled: self.disabled,
+            uncompensated: self.uncompensated,
         }
     }
 }
@@ -406,6 +412,7 @@ mod tests {
             bypass: true,
             plugin: Some(Box::new(plugin)),
             disabled: false,
+            uncompensated: false,
         }
     }
 
@@ -418,6 +425,7 @@ mod tests {
             bypass: false,
             plugin: None,
             disabled: false,
+            uncompensated: false,
         }
     }
 

@@ -308,6 +308,12 @@ fn engine_messages() -> Vec<EngineMessage> {
             key_lags: Vec::new(),
             plugin_editors: None,
             max_channel_delay_ms: 340.0,
+            groups: vec![lambda_protocol::GroupLatency {
+                group: None,
+                latency: 160,
+                fixed: Some(192),
+                over: false,
+            }],
         })),
         EngineMessage::Capabilities(Box::new(Capabilities {
             kind: EngineKind::Qubit,
@@ -328,6 +334,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             key_lags: Vec::new(),
             plugin_editors: None,
             max_channel_delay_ms: DEFAULT_CHANNEL_DELAY_MS,
+            groups: Vec::new(),
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -1176,6 +1183,7 @@ fn meter_views_round_trip_and_match_the_schema() {
             key_lags: Vec::new(),
             plugin_editors: None,
             max_channel_delay_ms: 340.0,
+            groups: Vec::new(),
         })),
     ];
     for message in &clients {
@@ -1612,6 +1620,7 @@ mod presets {
             bypass: true,
             plugin: None,
             disabled: false,
+            uncompensated: false,
         }
     }
 
@@ -2469,4 +2478,143 @@ fn disabled_fx_and_fx_scope_rules_round_trip_and_match_the_schema() {
     let error = ModelError::FxRule(COMP);
     round_trip(&error);
     assert_matches_schema("model-error", &cbor::encode(&error), "the FX rule error");
+}
+
+// ------------------------------- alignment groups and compensation off
+
+/// A show with alignment groups, an output in one, fixed latencies and an
+/// uncompensated FX (also in a template and a preset); the group and
+/// compensation edits and errors; a capabilities message with group
+/// latencies; and the redundancy reason for a group latency: each
+/// round-trips and matches the schema.
+#[test]
+fn alignment_groups_round_trip_and_match_the_schema() {
+    use lambda_model::{AlignmentGroup, AlignmentGroupId, PresetBody, PresetFx, StripPreset};
+    use lambda_protocol::GroupLatency;
+
+    const HOUSE: AlignmentGroupId = AlignmentGroupId(Uuid::from_u128(0x91));
+    let mut show = example_show();
+    show.apply(&[
+        Edit::AddAlignmentGroup(AlignmentGroup {
+            id: HOUSE,
+            name: "House".into(),
+            fixed_us: Some(3_000),
+        }),
+        Edit::SetOutputGroup {
+            output: IoChannel(0),
+            group: Some(HOUSE),
+        },
+        Edit::SetGroupLatency {
+            group: None,
+            fixed_us: Some(1_500),
+        },
+        Edit::SetFxUncompensated {
+            fx: COMP,
+            uncompensated: true,
+        },
+    ])
+    .unwrap();
+    if let Some(Some(template)) = show.templates[0].inserts.first_mut() {
+        template.uncompensated = true;
+    }
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with alignment groups");
+    let strip = PresetBody::Strip(StripPreset {
+        inserts: vec![Some(PresetFx::of(show.fx(COMP).unwrap()))],
+        input: None,
+        label: None,
+    });
+    round_trip(&strip);
+    assert_matches_schema("preset-body", &cbor::encode(&strip), "an uncompensated preset FX");
+
+    let edits = vec![
+        Edit::AddAlignmentGroup(AlignmentGroup {
+            id: HOUSE,
+            name: "House".into(),
+            fixed_us: None,
+        }),
+        Edit::RenameAlignmentGroup {
+            group: HOUSE,
+            name: "Monitors".into(),
+        },
+        Edit::RemoveAlignmentGroup(HOUSE),
+        Edit::SetOutputGroup {
+            output: IoChannel(2),
+            group: Some(HOUSE),
+        },
+        Edit::SetOutputGroup {
+            output: IoChannel(2),
+            group: None,
+        },
+        Edit::SetGroupLatency {
+            group: Some(HOUSE),
+            fixed_us: Some(2_000),
+        },
+        Edit::SetGroupLatency {
+            group: Some(HOUSE),
+            fixed_us: None,
+        },
+        Edit::SetGroupLatency {
+            group: None,
+            fixed_us: Some(2_000),
+        },
+        Edit::SetGroupLatency {
+            group: None,
+            fixed_us: None,
+        },
+        Edit::SetFxUncompensated {
+            fx: COMP,
+            uncompensated: false,
+        },
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "alignment edits");
+    let errors = vec![
+        ModelError::TooManyAlignmentGroups(17),
+        ModelError::FixedLatency(100_001),
+        ModelError::NotPatched(IoChannel(9)),
+        ModelError::NotFound(ObjectRef::AlignmentGroup(HOUSE)),
+    ];
+    for error in &errors {
+        round_trip(error);
+    }
+    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "alignment errors");
+
+    let groups = vec![
+        GroupLatency {
+            group: None,
+            latency: 136,
+            fixed: None,
+            over: false,
+        },
+        GroupLatency {
+            group: Some(HOUSE),
+            latency: 136,
+            fixed: Some(96),
+            over: true,
+        },
+    ];
+    for group in &groups {
+        round_trip(group);
+    }
+    assert_matches_schema("[* group-latency]", &cbor::encode(&groups), "group latencies");
+    let reasons = vec![
+        NotReady::GroupLatency {
+            group: Some(HOUSE),
+            control: 136,
+            own: 64,
+        },
+        NotReady::GroupLatency {
+            group: None,
+            control: 136,
+            own: 0,
+        },
+    ];
+    for reason in &reasons {
+        round_trip(reason);
+    }
+    assert_matches_schema("[* not-ready]", &cbor::encode(&reasons), "group latency reasons");
 }

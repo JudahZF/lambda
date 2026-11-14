@@ -355,6 +355,7 @@ fn validation_names_each_fault() {
                 s.patch.outputs.push(OutputPatch {
                     source: OutputSource::Cue,
                     output: IoChannel(1),
+                    group: None,
                 });
             }),
             ModelError::OutputConflict(IoChannel(1)),
@@ -573,6 +574,7 @@ fn validation_names_each_fault() {
                     params: lambda_model::ParamValues::default(),
                     bypass: false,
                     disabled: false,
+                    uncompensated: false,
                 });
             }),
             ModelError::TemplatePlugin {
@@ -821,6 +823,7 @@ fn applying_changes_is_deterministic() {
             Edit::PatchOutput(OutputPatch {
                 source: OutputSource::Bus(new_bus),
                 output: IoChannel(1),
+                group: None,
             }),
         ]),
         Change::Sets(vec![
@@ -862,10 +865,12 @@ fn applying_changes_is_deterministic() {
             OutputPatch {
                 source: OutputSource::Cue,
                 output: IoChannel(4),
+                group: None,
             },
             OutputPatch {
                 source: OutputSource::Bus(new_bus),
                 output: IoChannel(1),
+                group: None,
             },
         ]
     );
@@ -1183,6 +1188,7 @@ fn template_fills_inserts_on_creation() {
         params: lambda_model::ParamValues::default(),
         bypass: false,
         disabled: false,
+        uncompensated: false,
     }));
     assert_eq!(
         long.edits(Channel::new(lead, "Lead", Width::Mono), 0, &mut new_id),

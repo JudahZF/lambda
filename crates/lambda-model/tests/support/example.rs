@@ -130,6 +130,7 @@ pub fn example_show() -> Show {
     let output = |source, n| OutputPatch {
         source,
         output: IoChannel(n),
+        group: None,
     };
     show.patch.outputs = vec![
         output(OutputSource::Bus(MAIN), 0),
@@ -153,6 +154,7 @@ pub fn example_show() -> Show {
                 params: ParamValues::default(),
                 bypass: false,
                 disabled: false,
+                uncompensated: false,
             }),
             None,
             Some(TemplateFx {
@@ -160,6 +162,7 @@ pub fn example_show() -> Show {
                 params: ParamValues::defaults(FxKind::Compressor),
                 bypass: true,
                 disabled: false,
+                uncompensated: false,
             }),
         ],
     }];

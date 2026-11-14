@@ -252,6 +252,7 @@ fn refused_width_changes_leave_the_show_unchanged() {
             tap: DirectTap::PostFader,
         },
         output: IoChannel(7),
+        group: None,
     });
     // Output 3, the pair of Mon at 2, feeds Vox too.
     base.patch.outputs.push(OutputPatch {
@@ -260,6 +261,7 @@ fn refused_width_changes_leave_the_show_unchanged() {
             tap: DirectTap::PreFader,
         },
         output: IoChannel(3),
+        group: None,
     });
     // Vox's source B starts at the last input.
     base.patch.inputs[2].input = last;

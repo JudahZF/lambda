@@ -13,12 +13,12 @@ use crate::error::ModelError;
 use crate::fx::{FxInstance, KeySource, PluginFx};
 use crate::groups::{Dca, MuteGroup, SoloMode};
 use crate::id::{
-    BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, SceneId, SoftKeyId,
-    StreamId, StripRef, TemplateId,
+    AlignmentGroupId, BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef,
+    SceneId, SoftKeyId, StreamId, StripRef, TemplateId,
 };
 use crate::layer::{Layer, LayerItem, LayerSize};
 use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet};
-use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
+use crate::patch::{AlignmentGroup, InputPatch, IoChannel, OutputPatch, OutputSource};
 use crate::scene::{RecallScope, Scene, ScenePointers, StripSet};
 use crate::show::{ClockSource, CueSource, Show};
 use crate::signals::Signal;
@@ -461,6 +461,57 @@ pub enum Edit {
         /// The scenes, or none for every scene that is not locked.
         #[n(1)]
         scenes: Vec<SceneId>,
+    },
+    /// Adds an output alignment group at the end of the group order. A
+    /// new plan (it changes no output until an output names it).
+    #[n(80)]
+    AddAlignmentGroup(#[n(0)] AlignmentGroup),
+    /// Renames an alignment group. No new plan.
+    #[n(81)]
+    RenameAlignmentGroup {
+        /// The group.
+        #[n(0)]
+        group: AlignmentGroupId,
+        /// The new name.
+        #[n(1)]
+        name: String,
+    },
+    /// Removes an alignment group. The outputs that named it return to
+    /// the default group. A new plan.
+    #[n(82)]
+    RemoveAlignmentGroup(#[n(0)] AlignmentGroupId),
+    /// Puts the output patch entry that starts at `output` in an alignment
+    /// group, or in the default group (`None`). A new plan.
+    #[n(83)]
+    SetOutputGroup {
+        /// The first output channel of the entry.
+        #[n(0)]
+        output: IoChannel,
+        /// The group, or `None` for the default group.
+        #[n(1)]
+        group: Option<AlignmentGroupId>,
+    },
+    /// Sets the fixed latency of an alignment group (`None`: the default
+    /// group), in µs, or makes it automatic (`None`). A new plan.
+    #[n(84)]
+    SetGroupLatency {
+        /// The group, or `None` for the default group.
+        #[n(0)]
+        group: Option<AlignmentGroupId>,
+        /// The fixed latency in µs, or `None`: automatic.
+        #[n(1)]
+        fixed_us: Option<u32>,
+    },
+    /// Leaves the latency of an FX instance out of the alignment, or puts
+    /// it back. The instance still delays its own audio. A new plan.
+    #[n(85)]
+    SetFxUncompensated {
+        /// The FX instance.
+        #[n(0)]
+        fx: FxId,
+        /// True to leave its latency out of the alignment.
+        #[n(1)]
+        uncompensated: bool,
     },
 }
 
@@ -929,7 +980,58 @@ impl Show {
                 Ok(())
             }
             Edit::UpdateFxInScenes { fx, scenes } => self.update_fx_in_scenes(*fx, scenes),
+            Edit::AddAlignmentGroup(group) => {
+                self.patch.groups.push(group.clone());
+                Ok(())
+            }
+            Edit::RenameAlignmentGroup { group, name } => {
+                let index = self.alignment_group_index(*group)?;
+                name.clone_into(&mut self.patch.groups[index].name);
+                Ok(())
+            }
+            Edit::RemoveAlignmentGroup(id) => {
+                let index = self.alignment_group_index(*id)?;
+                self.patch.groups.remove(index);
+                for output in &mut self.patch.outputs {
+                    output.group = output.group.filter(|group| group != id);
+                }
+                Ok(())
+            }
+            Edit::SetOutputGroup { output, group } => {
+                if let Some(group) = group {
+                    self.alignment_group_index(*group)?;
+                }
+                let entry = (self.patch.outputs.iter_mut())
+                    .find(|entry| entry.output == *output)
+                    .ok_or(ModelError::NotPatched(*output))?;
+                entry.group = *group;
+                Ok(())
+            }
+            Edit::SetGroupLatency { group, fixed_us } => {
+                let slot = match group {
+                    Some(group) => {
+                        let index = self.alignment_group_index(*group)?;
+                        &mut self.patch.groups[index].fixed_us
+                    }
+                    None => &mut self.patch.default_fixed_us,
+                };
+                *slot = *fixed_us;
+                Ok(())
+            }
+            Edit::SetFxUncompensated { fx, uncompensated } => {
+                let index = self.fx_index(*fx)?;
+                self.fx[index].uncompensated = *uncompensated;
+                Ok(())
+            }
         }
+    }
+
+    fn alignment_group_index(&self, id: AlignmentGroupId) -> Result<usize, ModelError> {
+        self.patch
+            .groups
+            .iter()
+            .position(|group| group.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::AlignmentGroup(id)))
     }
 
     fn soft_key_index(&self, id: SoftKeyId) -> Result<usize, ModelError> {
