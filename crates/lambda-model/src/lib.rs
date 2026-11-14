@@ -56,7 +56,8 @@ pub use edit::{Change, Edit, InsertSlot};
 pub use error::ModelError;
 pub use fx::{
     FxInstance, KeySource, MAX_CLASS_ID_BYTES, MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES,
-    ParamValues, PluginFx, PluginParamId, PluginPlatform, PluginRef, PluginValues,
+    MAX_SHOW_STATE_BYTES, ParamValues, PluginFx, PluginParamId, PluginPlatform, PluginRef,
+    PluginState, PluginValues, StateHash, StateRef,
 };
 pub use groups::{Dca, MAX_DCAS, MAX_MUTE_GROUPS, MuteGroup, SoloMode, combined_fader_db};
 pub use id::{

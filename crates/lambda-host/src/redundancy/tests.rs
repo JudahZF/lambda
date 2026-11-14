@@ -96,6 +96,10 @@ impl ProtectSelect for Selects {
 }
 
 /// One engine with its role, and its end of the other engine's link.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one independent test switch"
+)]
 struct Node {
     control: EngineControl,
     role: Redundancy,
@@ -114,6 +118,10 @@ struct Node {
     /// Drops the next delta to the other engine, as a lost message would.
     drop_delta: bool,
     snapshots: usize,
+    /// Answers to state chunk requests that wait until the test sends
+    /// them, while `hold_states` is true.
+    hold_states: bool,
+    held_states: VecDeque<EngineMessage>,
 }
 
 impl Node {
@@ -189,10 +197,18 @@ impl Node {
                 if matches!(request, Request::Subscribe(_)) {
                     self.snapshots += 1;
                 }
+                let fetch = matches!(
+                    request,
+                    Request::Plugin(lambda_protocol::PluginRequest::GetState { .. })
+                );
                 let mut out = Vec::new();
                 let response = self.handle(PEER, request, &mut out);
-                self.queue
-                    .push_back(EngineMessage::Response(id, Box::new(response)));
+                let answer = EngineMessage::Response(id, Box::new(response));
+                if fetch && self.hold_states {
+                    self.held_states.push_back(answer);
+                } else {
+                    self.queue.push_back(answer);
+                }
                 self.deliver(out);
             }
         }
@@ -337,6 +353,8 @@ fn node(side: Side, frames: u16, dir: &std::path::Path, peer: &Arc<OnceLock<Shar
         held: false,
         drop_delta: false,
         snapshots: 0,
+        hold_states: false,
+        held_states: VecDeque::new(),
     }
 }
 
@@ -922,4 +940,118 @@ fn control_goes_back_and_forth_with_no_lost_edit() {
         assert!(pair.synced());
         in_control = 1 - in_control;
     }
+}
+
+/// Architecture section 8.8, "Ready" 1: the follower is ready only when it
+/// has every plug-in state that the show names, by hash. A new 4 MiB state
+/// on the engine in control reaches the follower in chunks before the
+/// follower counts the edit that names it, so a hand-over waits for it,
+/// and after the takeover the new engine in control has the state.
+#[test]
+fn a_large_plugin_state_reaches_the_follower_before_it_is_ready() {
+    use lambda_model::{FxId, FxInstance, InsertSlot, PluginRef, StripRef, Width};
+    use lambda_protocol::{Chunk, MAX_CHUNK, PluginRequest};
+
+    let pair = Pair::new(12, 12);
+    pair.settle();
+    let operator = |node: &mut Node, request: Request| {
+        let mut out = Vec::new();
+        let response = node.handle(OPERATOR, request, &mut out);
+        node.deliver(out);
+        response
+    };
+    let new = Request::Show(ShowRequest::New {
+        name: "Front".into(),
+        starter: Starter::FrontOfHouse,
+    });
+    assert!(matches!(
+        operator(&mut pair.main(), new),
+        Response::Committed(_)
+    ));
+    pair.settle();
+    assert!(pair.synced());
+
+    // The operator's client sends the state up, then names it.
+    let bytes: Vec<u8> = (0..4 * 1024 * 1024_u32)
+        .map(|i| u8::try_from(i % 241).unwrap())
+        .collect();
+    let mut state = None;
+    for (n, data) in bytes.chunks(MAX_CHUNK).enumerate() {
+        let chunk = Chunk {
+            offset: (n * MAX_CHUNK) as u64,
+            total: bytes.len() as u64,
+            data: data.to_vec(),
+        };
+        let put = Request::Plugin(PluginRequest::PutState(chunk));
+        if let Response::PluginState(named) = operator(&mut pair.main(), put) {
+            state = Some(named);
+        }
+    }
+    let state = state.expect("the reference after the last chunk");
+    let mut fx = FxInstance::plugin(
+        FxId::generate(),
+        Width::Mono,
+        PluginRef {
+            class_id: "565354416D7031746F6E650000000000".into(),
+            name: "Sampler".into(),
+            ..PluginRef::default()
+        },
+    );
+    fx.plugin.as_deref_mut().unwrap().state = state.clone();
+    let strip = StripRef::Channel(pair.main().control.show().channels[0].id);
+    let base = pair.main().control.revision();
+    let create = Request::Transaction(Transaction {
+        base,
+        edits: vec![Edit::CreateFx {
+            fx: fx.clone(),
+            slot: InsertSlot { strip, index: 7 },
+        }],
+    });
+    pair.main().hold_states = true;
+    assert!(matches!(
+        operator(&mut pair.main(), create),
+        Response::Accepted(_)
+    ));
+
+    pair.settle();
+    assert_eq!(pair.backup().not_ready(), vec![NotReady::States(1)]);
+    assert!(
+        matches!(pair.main().hand_over(), Response::PeerNotReady(reasons)
+            if reasons == [NotReady::States(1)]),
+        "the follower does not count the edit yet"
+    );
+    let hash = state.reference().unwrap().hash;
+    {
+        let mut main = pair.main();
+        main.hold_states = false;
+        let held = std::mem::take(&mut main.held_states);
+        main.queue.extend(held);
+    }
+    pair.settle();
+    assert_eq!(pair.backup().not_ready(), Vec::new());
+    assert!(pair.synced());
+    assert_eq!(pair.backup().control.state(&hash), Some(&bytes[..]));
+
+    assert_eq!(pair.main().hand_over(), Response::Done);
+    pair.switch(Side::Backup);
+    pair.settle();
+    pair.tick(CLAIM_RETRY);
+    pair.settle();
+    assert_eq!(pair.states(), (Following, InControl));
+    let backup = pair.backup();
+    let kept = &backup
+        .control
+        .show()
+        .fx(fx.id)
+        .unwrap()
+        .plugin
+        .as_ref()
+        .unwrap()
+        .state;
+    assert_eq!(kept, &state);
+    assert_eq!(
+        backup.control.state(&hash),
+        Some(&bytes[..]),
+        "no state lost"
+    );
 }

@@ -12,7 +12,11 @@ loopback with advertisement disabled, except the ignored discovery test.
 "Pairing on a service"). The default TCP port is
 **5190**; the host settings keep the port (`--port` on both apps). Each binary
 message contains exactly one CBOR item. The server caps both a frame and a
-reassembled message at **1 MiB**.
+reassembled message at **1 MiB** (`MAX_MESSAGE_BYTES`). So that every client
+can still subscribe, the engine refuses a change after which its snapshot or
+the change's delta would be larger: `Rejected` with `Limit::Message` (needed
+and available in bytes). An answer that is larger anyway comes as
+`Failed(TooLarge)`, and the client stays connected.
 
 ## Operators
 
@@ -268,7 +272,8 @@ WebSocket is invalid. Responses and broadcasts preserve the hub's order.
 Unknown top-level ClientMessage variants are optional extensions and are ignored.
 A known Request with an unknown inner enum value receives a matching
 `Response::Failed(Failure::Unsupported)`; it is not silently dropped. Show uploads
-have a total document cap of 16 MiB, separate from the 64 KiB chunk cap.
+have a total document cap of 128 MiB (`MAX_SHOW_BYTES`), separate from the
+64 KiB chunk cap.
 
 ### Rust remote client API
 
@@ -497,7 +502,11 @@ the static catalogue: the engine gives them.
   `PluginLive::touched` names the parameter of the newest such change (a
   client can give it a large control: "touch and slide"). When the window
   closes and the show holds a state for the instance, the engine stores the
-  new state (`Edit::SetPluginState` in a `Delta`).
+  new state (`Edit::SetPluginState` in a `Delta`). A state that the engine
+  refuses there (or at `PluginRequest::State`) leaves the show's earlier
+  state, and `PluginLive::refused` gives the reason (`StateRefusal`: a model
+  error, or rejection reasons) until the engine keeps a state of the
+  instance.
 - **Streamed editors** (`Stream`). A client asks for the picture of one
   instance's window with `PluginRequest::Picture { fx, full }` and keeps
   one such request in flight. The engine answers `Response::Picture` when
@@ -527,8 +536,24 @@ the static catalogue: the engine gives them.
   `Failed(NotInControl)`; a client that goes holds nothing.
 - `Request::Plugin(PluginRequest::State(fx))` saves the plug-in's current
   state blob into the show (as a committed `Edit::SetPluginState` delta when
-  it changed) and answers `Response::PluginState`. `Edit::SetPluginState`
-  loads a state, for example a preset. A state blob is at most 256 KiB.
+  it changed) and answers `Response::PluginState` with the state by
+  reference. `Edit::SetPluginState` loads a state, for example a preset. A
+  state blob is at most 16 MiB; the different states of one show at most
+  120 MiB together.
+- **States by reference** (architecture section 6). In every message a
+  plug-in state is its SHA-256 and size (`state-ref`), never its bytes: the
+  snapshot, deltas, edits and presets. Show documents (download, upload)
+  and preset files hold the bytes. To set a new state, send its bytes
+  first: `PluginRequest::PutState(Chunk)` in order from offset 0, at most
+  64 KiB each (answer `Done`, then `Response::PluginState` with the
+  reference after the last chunk), then name the reference in the edit or
+  the preset save. Bytes inside an edit or a preset save fail with
+  `Unsupported`; a reference that the engine does not have fails with
+  `StateNotFound`. The engine keeps the show's states, and the most recent
+  64 MiB of others (uploads, states of presets that a client read, replaced
+  states), so a paste or a preset recall can name them for a while. To read
+  the bytes, ask `PluginRequest::GetState { state, offset }` for each
+  chunk (`Response::StateChunk`). A UI needs neither for normal work.
 - An engine that does not run plug-ins answers an empty catalogue and
   `Failed(Unsupported)` for parameters; it keeps plug-in instances as
   placeholders that pass audio through. An engine that runs no workers

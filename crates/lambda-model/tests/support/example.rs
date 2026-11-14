@@ -49,7 +49,7 @@ pub fn example_plugin() -> FxInstance {
         },
     );
     let data = fx.plugin.as_mut().expect("a plug-in instance");
-    data.state = vec![1, 2, 3, 4];
+    data.state = vec![1, 2, 3, 4].into();
     data.values.0.insert(PluginParamId(7), 0.75);
     data.reserve = 32;
     fx

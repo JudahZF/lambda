@@ -21,8 +21,10 @@ pub const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
 /// to save a commit that is still inside the debounce interval.
 #[derive(Debug)]
 pub struct Autosave {
-    /// Encoded shows for the storage thread. Only the newest one matters.
-    documents: Option<Sender<Vec<u8>>>,
+    /// Show documents for the storage thread, which encodes them. Only the
+    /// newest one matters. A document's plug-in states share their bytes
+    /// with the engine's store, so a copy is cheap.
+    documents: Option<Sender<Show>>,
     thread: Option<JoinHandle<()>>,
     /// When a save is due, if a commit is not saved yet.
     due: Option<Instant>,
@@ -39,7 +41,7 @@ impl Autosave {
     ///
     /// The OS did not make the thread.
     pub fn start(store: ShowStore) -> io::Result<Self> {
-        let (documents, receiver) = mpsc::channel::<Vec<u8>>();
+        let (documents, receiver) = mpsc::channel::<Show>();
         let failures = Arc::new(AtomicU64::new(0));
         let worker_failures = Arc::clone(&failures);
         let retry = Arc::new(AtomicBool::new(false));
@@ -52,7 +54,7 @@ impl Autosave {
                     for newer in receiver.try_iter() {
                         document = newer;
                     }
-                    if store.write_running(&document).is_err() {
+                    if store.write_running(&cbor::encode(&document)).is_err() {
                         worker_failures.fetch_add(1, Relaxed);
                         worker_retry.store(true, Relaxed);
                     }
@@ -73,14 +75,15 @@ impl Autosave {
         self.due.get_or_insert(now + AUTOSAVE_DELAY);
     }
 
-    /// If a save is due, encodes `show` and sends it to storage.
-    /// Does not wait for file I/O. The control thread calls it on each tick.
-    pub fn poll(&mut self, now: Instant, show: &Show) {
+    /// If a save is due, sends the show document that `document` makes to
+    /// storage. Does not wait for encoding or file I/O. The control thread
+    /// calls it on each tick.
+    pub fn poll(&mut self, now: Instant, document: impl FnOnce() -> Show) {
         if self.retry.swap(false, Relaxed) {
             self.committed(now);
         }
         if self.due.is_some_and(|due| now >= due) {
-            self.submit(show);
+            self.submit(document());
         }
     }
 
@@ -88,7 +91,7 @@ impl Autosave {
     /// and waits for all submitted writes. Failures are counted, not raised.
     pub fn flush(mut self, show: &Show) {
         if self.due.is_some() || self.retry.swap(false, Relaxed) {
-            self.submit(show);
+            self.submit(show.clone());
         }
         self.stop();
     }
@@ -98,9 +101,9 @@ impl Autosave {
         self.failures.load(Relaxed)
     }
 
-    fn submit(&mut self, show: &Show) {
+    fn submit(&mut self, show: Show) {
         if let Some(documents) = &self.documents
-            && documents.send(cbor::encode(show)).is_ok()
+            && documents.send(show).is_ok()
         {
             self.due = None;
         } else {
@@ -146,16 +149,16 @@ mod tests {
             let now = start + Duration::from_millis(millis);
             current.name = format!("At {millis}");
             autosave.committed(now);
-            autosave.poll(now, &current);
+            autosave.poll(now, || current.clone());
         }
-        autosave.poll(start + Duration::from_millis(999), &current);
+        autosave.poll(start + Duration::from_millis(999), || current.clone());
         assert!(matches!(
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Empty)
         ));
-        autosave.poll(start + Duration::from_secs(1), &current);
-        assert_eq!(receiver.try_recv().unwrap(), cbor::encode(&current));
-        autosave.poll(start + Duration::from_secs(4), &current);
+        autosave.poll(start + Duration::from_secs(1), || current.clone());
+        assert_eq!(receiver.try_recv().unwrap(), current);
+        autosave.poll(start + Duration::from_secs(4), || current.clone());
         assert!(matches!(
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Empty)
@@ -184,9 +187,9 @@ mod tests {
             let now = start + Duration::from_millis(millis);
             current.name = format!("At {millis}");
             autosave.committed(now);
-            autosave.poll(now, &current);
+            autosave.poll(now, || current.clone());
             if let Ok(document) = receiver.try_recv() {
-                assert_eq!(document, cbor::encode(&current));
+                assert_eq!(document, current);
                 saved += 1;
             }
         }
@@ -201,7 +204,7 @@ mod tests {
         let start = Instant::now();
         let mut current = show("Failed");
         autosave.committed(start);
-        autosave.poll(start + AUTOSAVE_DELAY, &current);
+        autosave.poll(start + AUTOSAVE_DELAY, || current.clone());
         let deadline = Instant::now() + Duration::from_secs(5);
         while !autosave.retry.load(Relaxed) {
             assert!(
@@ -213,8 +216,8 @@ mod tests {
         assert_eq!(autosave.failures(), 1);
         std::fs::create_dir_all(&test.directory).unwrap();
         current.name = "Latest".into();
-        autosave.poll(start + Duration::from_secs(2), &current);
-        autosave.poll(start + Duration::from_secs(3), &current);
+        autosave.poll(start + Duration::from_secs(2), || current.clone());
+        autosave.poll(start + Duration::from_secs(3), || current.clone());
         autosave.flush(&current);
         assert_eq!(test.store.load_running().unwrap(), Some(current));
     }
@@ -226,7 +229,7 @@ mod tests {
         let mut autosave = Autosave::start(test.store.clone()).unwrap();
         let start = Instant::now();
         autosave.committed(start);
-        autosave.poll(start + AUTOSAVE_DELAY, &current);
+        autosave.poll(start + AUTOSAVE_DELAY, || current.clone());
         current.name = "Final".into();
         autosave.committed(start + AUTOSAVE_DELAY);
         let failures = Arc::clone(&autosave.failures);

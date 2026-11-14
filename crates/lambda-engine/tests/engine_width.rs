@@ -286,7 +286,7 @@ fn a_width_change_ends_the_rack_and_opens_one_at_the_new_width() {
     let data = fx.plugin.as_mut().unwrap();
     // Gain 0.5, so wet audio differs from the dry fallback.
     data.values.0.insert(FAKE_GAIN, 0.25);
-    data.state = vec![7, 7];
+    data.state = vec![7, 7].into();
     channel.inserts[0] = Some(fx.id);
     let id = fx.id;
     show.fx.push(fx);

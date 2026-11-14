@@ -295,14 +295,33 @@ pub(super) fn write_atomic(
     directory_file.sync_all()
 }
 
-/// One show upload in progress. The control thread keeps one per client.
-#[derive(Debug, Default)]
+/// One show or plug-in state upload in progress. The control thread keeps
+/// one of each per client.
+#[derive(Debug)]
 pub struct Upload {
     document: Vec<u8>,
     total: Option<u64>,
+    /// The largest total.
+    limit: u64,
+}
+
+impl Default for Upload {
+    /// A show upload: at most [`lambda_protocol::MAX_SHOW_BYTES`].
+    fn default() -> Self {
+        Self::with_limit(lambda_protocol::MAX_SHOW_BYTES)
+    }
 }
 
 impl Upload {
+    /// An upload of at most `limit` bytes.
+    pub fn with_limit(limit: u64) -> Self {
+        Self {
+            document: Vec::new(),
+            total: None,
+            limit,
+        }
+    }
+
     /// Adds the next chunk and returns the document after the last chunk.
     /// The first chunk sets the total; later chunks must follow in order.
     /// An empty chunk is valid only at the end. Completion resets the upload.
@@ -317,7 +336,7 @@ impl Upload {
         let end = chunk.offset.checked_add(chunk.data.len() as u64);
         if chunk.offset != offset
             || self.total.is_some_and(|total| total != chunk.total)
-            || chunk.total > lambda_protocol::MAX_SHOW_BYTES
+            || chunk.total > self.limit
             || chunk.data.len() > MAX_CHUNK
             || end.is_none_or(|end| end > chunk.total)
             || usize::try_from(chunk.total).is_err()

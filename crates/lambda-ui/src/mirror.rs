@@ -35,7 +35,7 @@ use lambda_protocol::{
     Aes67Report, Capabilities, Delta, DspLoad, EditorState, EngineHello, EngineMessage, Failure,
     HostEffect, HostReport, HostRequest, HostSettings, MeterFrame, NotReady, PluginRequest, Reason,
     RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, Spectrum, SpectrumTap,
-    StateMode, TapLimit, Telemetry,
+    StateMode, StateRefusal, TapLimit, Telemetry,
 };
 
 use crate::meters::{FxLevels, Levels, MeterId, Peak, StripLevels};
@@ -268,6 +268,8 @@ pub struct PluginState {
     /// The parameter that the operator changed last in the plug-in's
     /// window.
     pub touched: Option<PluginParamId>,
+    /// Why the engine did not keep the plug-in's last saved state.
+    pub refused: Option<StateRefusal>,
 }
 
 /// The latest spectrum of one tap.
@@ -629,6 +631,7 @@ impl Mirror {
             | Response::Committed(_)
             | Response::ShowList(_)
             | Response::ShowChunk(_)
+            | Response::StateChunk(_)
             | Response::Plugins(_)
             | Response::PluginParams(_)
             | Response::PluginState(_)
@@ -697,10 +700,12 @@ impl Mirror {
                         texts: HashMap::new(),
                         params: false,
                         touched: None,
+                        refused: None,
                     });
                 state.editor = live.editor.clone();
                 state.params = live.params;
                 state.touched = live.touched;
+                state.refused.clone_from(&live.refused);
                 for text in &live.texts {
                     state.texts.insert(text.id, (text.value, text.text.clone()));
                 }

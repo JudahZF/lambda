@@ -142,7 +142,7 @@ impl RackHost for FakeRacks {
             .map(|fx| {
                 fx.plugin
                     .as_deref()
-                    .map(|data| data.state.clone())
+                    .map(|data| data.state.to_vec())
                     .unwrap_or_default()
             })
             .collect();
@@ -246,6 +246,7 @@ impl RackHost for FakeRacks {
                 texts,
                 params: true,
                 touched: None,
+                refused: None,
             },
             mark,
         ))

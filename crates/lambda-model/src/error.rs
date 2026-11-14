@@ -405,4 +405,9 @@ pub enum ModelError {
     #[error("a scope rule for {0:?} is not valid")]
     #[n(58)]
     FxRule(#[n(0)] FxId),
+    /// The different plug-in states of the show have more bytes together
+    /// than `MAX_SHOW_STATE_BYTES`.
+    #[error("the plug-in states of the show have {0} bytes together, too many")]
+    #[n(59)]
+    ShowStateSize(#[n(0)] u64),
 }

@@ -1,10 +1,12 @@
 //! Plug-in messages: the catalogue, parameter lists, state, the plug-in
 //! editor, the live state of a running plug-in, and the rack report.
 
-use lambda_model::{FxId, PluginParamId};
+use lambda_model::{FxId, ModelError, PluginParamId, StateHash};
 use minicbor::{Decode, Encode};
 
 use crate::editor::EditorInput;
+use crate::request::Chunk;
+use crate::response::Reason;
 
 /// A request about plug-ins. CDDL `plugin-request`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -19,10 +21,10 @@ pub enum PluginRequest {
     /// instance. The answer is [`crate::Response::PluginParams`].
     #[n(1)]
     Params(#[n(0)] FxId),
-    /// Saves the current state of a plug-in instance into the show and
-    /// sends it back. The engine commits it as
-    /// [`lambda_model::Edit::SetPluginState`] when it changed. The answer
-    /// is [`crate::Response::PluginState`].
+    /// Saves the current state of a plug-in instance into the show. The
+    /// engine commits it as [`lambda_model::Edit::SetPluginState`] when it
+    /// changed. The answer is [`crate::Response::PluginState`]: the state
+    /// by reference.
     #[n(2)]
     State(#[n(0)] FxId),
     /// Opens the plug-in's own window (its editor), or brings it to the
@@ -67,6 +69,28 @@ pub enum PluginRequest {
     /// when the engine does not stream editors.
     #[n(7)]
     Input(#[n(0)] FxId, #[n(1)] EditorInput),
+    /// Sends the next chunk of a plug-in state to the engine, before an
+    /// edit names it. Chunks come in order from offset 0; offset 0 starts
+    /// a new upload. The answer is `Done`, and after the last chunk
+    /// [`crate::Response::PluginState`] with the state's reference, which
+    /// an edit or a preset save then names. The engine keeps a state that
+    /// no show names among its recent states (architecture section 6).
+    /// `Failed(ChunkOrder)` for a chunk out of order or a total over
+    /// [`lambda_model::MAX_PLUGIN_STATE_BYTES`].
+    #[n(8)]
+    PutState(#[n(0)] Chunk),
+    /// Asks for the chunk of a plug-in state that starts at `offset`, by
+    /// hash. The answer is [`crate::Response::StateChunk`], or
+    /// `Failed(StateNotFound)` when the engine does not have the state.
+    #[n(9)]
+    GetState {
+        /// The state.
+        #[n(0)]
+        state: StateHash,
+        /// The byte offset.
+        #[n(1)]
+        offset: u64,
+    },
 }
 
 /// One parameter of a plug-in, as the plug-in declares it. Values on the
@@ -167,6 +191,24 @@ pub struct PluginLive {
     /// window, if any (the newest window edit).
     #[n(3)]
     pub touched: Option<PluginParamId>,
+    /// Key 4: why the engine did not keep the last state that the plug-in
+    /// saved by itself (at a window close) or on a client's request. The
+    /// show keeps its earlier state. Absent after the next state that the
+    /// engine keeps.
+    #[n(4)]
+    pub refused: Option<StateRefusal>,
+}
+
+/// Why the engine refused a plug-in state. CDDL `state-refusal`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(flat)]
+pub enum StateRefusal {
+    /// The state breaks a model rule, for example its size.
+    #[n(0)]
+    Invalid(#[n(0)] ModelError),
+    /// The state does not fit the engine, for these reasons.
+    #[n(1)]
+    Rejected(#[n(0)] Vec<Reason>),
 }
 
 /// Why a rack plays its fallback. CDDL `rack-fault`.

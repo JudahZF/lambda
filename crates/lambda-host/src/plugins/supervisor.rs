@@ -634,7 +634,7 @@ impl Supervisor {
                 Some(Plugin {
                     fx: fx.id,
                     reference: data.plugin.clone(),
-                    state: data.state.clone(),
+                    state: data.state.to_vec(),
                     values: data.values.0.clone(),
                     entry: None,
                     restart: RestartCursor::default(),

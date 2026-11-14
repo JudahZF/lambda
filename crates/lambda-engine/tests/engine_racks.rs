@@ -25,11 +25,11 @@ use lambda_engine::{FxKinds, StartError};
 use lambda_model::{
     Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, IoChannel,
     ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PluginParamId,
-    PluginPlatform, Show, ShowId, SourceSide,
+    PluginPlatform, PluginState, Show, ShowId, SourceSide,
 };
 use lambda_protocol::{
-    EditorMode, Failure, Limit, PluginRequest, RackFault, RackReport, RackState, Reason, Request,
-    Response, Transaction,
+    Chunk, EditorMode, Failure, Limit, PluginRequest, RackFault, RackReport, RackState, Reason,
+    Request, Response, Transaction,
 };
 
 const BLOCK: u16 = 32;
@@ -656,18 +656,34 @@ fn plugin_requests_reach_the_host_and_values_reach_the_worker() {
     assert_eq!(
         rig.offline
             .request(Request::Plugin(PluginRequest::State(ids[0]))),
-        Response::PluginState(b"edited".to_vec())
+        Response::PluginState(PluginState::from(&b"edited"[..]))
     );
     assert_eq!(rig.offline.control().revision(), revision.next());
     let saved = rig.offline.control().show().fx(ids[0]).unwrap();
-    assert_eq!(saved.plugin.as_ref().unwrap().state, b"edited");
+    assert_eq!(
+        saved.plugin.as_ref().unwrap().state,
+        PluginState::from(&b"edited"[..])
+    );
     assert!(fake.states().is_empty(), "a saved state is not sent back");
 
+    // A client sends a new state up first, then names it.
+    let Response::PluginState(preset) =
+        rig.offline
+            .request(Request::Plugin(PluginRequest::PutState(Chunk {
+                offset: 0,
+                total: 6,
+                data: b"preset".to_vec(),
+            })))
+    else {
+        panic!("the uploaded state's reference");
+    };
+    assert_eq!(preset, PluginState::from(&b"preset"[..]));
+    assert_eq!(preset.bytes(), None, "by reference");
     let response = rig.offline.request(Request::Transaction(Transaction {
         base: rig.offline.control().revision(),
         edits: vec![Edit::SetPluginState {
             fx: ids[0],
-            state: b"preset".to_vec(),
+            state: preset,
         }],
     }));
     assert!(matches!(response, Response::Accepted(_)), "{response:?}");
@@ -707,7 +723,7 @@ fn plugin_editor_state_and_window_edits_reach_the_show() {
     use lambda_protocol::{EditorState, Subscribe};
 
     let (mut show, ids) = show(&[NATIVE]);
-    show.fx[0].plugin.as_mut().unwrap().state = b"stored".to_vec();
+    show.fx[0].plugin.as_mut().unwrap().state = PluginState::from(&b"stored"[..]);
     let (offline, fake) = start(show, 2, rules(BLOCK));
     let mut rig = Rig { offline, frame: 0 };
     let client = ClientId(1);
@@ -757,7 +773,10 @@ fn plugin_editor_state_and_window_edits_reach_the_show() {
     );
     assert_eq!(frames(&mut rig)[0].editor, EditorState::Closed);
     let saved = rig.offline.control().show().fx(ids[0]).unwrap();
-    assert_eq!(saved.plugin.as_ref().unwrap().state, b"edited");
+    assert_eq!(
+        saved.plugin.as_ref().unwrap().state,
+        PluginState::from(&b"edited"[..])
+    );
     assert!(fake.states().is_empty(), "a saved state is not sent back");
 
     rig.offline
@@ -765,6 +784,92 @@ fn plugin_editor_state_and_window_edits_reach_the_show() {
     assert!(fake_rack(&fake, &ids).editor_open(ids[0]));
     fake_rack(&fake, &ids).replace();
     assert_eq!(frames(&mut rig)[0].editor, EditorState::Closed);
+}
+
+/// Spec (architecture section 8.2, the message limit): a change after
+/// which the snapshot would not fit one message is refused with the
+/// reason, and a client still subscribes; before, the engine took it and
+/// the server dropped every client at its snapshot. A state that the
+/// engine refuses at a window close shows in the plug-in's live state,
+/// and the show keeps the earlier state.
+#[test]
+fn a_change_too_large_for_a_snapshot_is_refused_and_a_refused_state_is_reported() {
+    use lambda_engine::control::ClientId;
+    use lambda_model::{MAX_PLUGIN_STATE_BYTES, ModelError};
+    use lambda_protocol::{MAX_MESSAGE_BYTES, StateRefusal, Subscribe};
+
+    let (mut show, ids) = show(&[NATIVE]);
+    show.fx[0].plugin.as_mut().unwrap().state = PluginState::from(&b"stored"[..]);
+    let (offline, fake) = start(show, 2, rules(BLOCK));
+    let mut rig = Rig { offline, frame: 0 };
+    rig.render(2, dc);
+
+    // About 10 bytes for each new plug-in value: 1.2 MiB of them.
+    let sets: Vec<ParamSet> = (1..130_000)
+        .map(|param| ParamSet {
+            target: ParamRef::Plugin(ids[0], PluginParamId(param)),
+            value: ParamValue::Number(0.5),
+            ramp: None,
+        })
+        .collect();
+    let revision = rig.offline.control().revision();
+    let Response::Rejected(rejected) = rig.offline.request(Request::Set(sets)) else {
+        panic!("the sets are refused");
+    };
+    assert_eq!(rejected.reasons[0].limit, Limit::Message);
+    assert!(rejected.reasons[0].needed > MAX_MESSAGE_BYTES as u64);
+    assert_eq!(rejected.reasons[0].objects, [ObjectRef::Fx(ids[0])]);
+    assert_eq!(
+        rig.offline.control().revision(),
+        revision,
+        "nothing changed"
+    );
+    let client = ClientId(1);
+    let Response::Subscribed(subscribed) = rig.offline.client(
+        client,
+        Request::Subscribe(Subscribe {
+            state: lambda_protocol::StateMode::Snapshot,
+            fx: vec![ids[0]],
+            ..Subscribe::default()
+        }),
+    ) else {
+        panic!("a snapshot");
+    };
+    let snapshot = lambda_model::cbor::encode(&subscribed.snapshot.expect("a snapshot"));
+    assert!(snapshot.len() < MAX_MESSAGE_BYTES);
+
+    let large = vec![1; MAX_PLUGIN_STATE_BYTES + 1];
+    rig.offline
+        .request(Request::Plugin(PluginRequest::OpenEditor(ids[0])));
+    fake_rack(&fake, &ids).edit_state(ids[0], &large);
+    rig.offline
+        .request(Request::Plugin(PluginRequest::CloseEditor(ids[0])));
+    rig.render(110, dc);
+    let live = plugin_frames(rig.offline.take_messages(), client, ids[0]);
+    let size = ModelError::PluginStateSize {
+        fx: ids[0],
+        bytes: u32::try_from(large.len()).unwrap(),
+    };
+    assert_eq!(
+        live.last().unwrap().refused,
+        Some(StateRefusal::Invalid(size))
+    );
+    let kept = rig.offline.control().show().fx(ids[0]).unwrap();
+    assert_eq!(
+        kept.plugin.as_ref().unwrap().state,
+        PluginState::from(&b"stored"[..])
+    );
+
+    // A state that the engine keeps clears the refusal.
+    fake_rack(&fake, &ids).edit_state(ids[0], b"smaller");
+    assert_eq!(
+        rig.offline
+            .request(Request::Plugin(PluginRequest::State(ids[0]))),
+        Response::PluginState(PluginState::from(&b"smaller"[..]))
+    );
+    rig.render(110, dc);
+    let live = plugin_frames(rig.offline.take_messages(), client, ids[0]);
+    assert_eq!(live.last().unwrap().refused, None);
 }
 
 /// Spec: an engine whose host cannot show editors refuses an editor

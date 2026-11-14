@@ -2405,3 +2405,138 @@ fn enabling_an_fx_over_budget_is_refused_and_names_it() {
     assert_eq!(engine.control.show(), &show);
     assert_eq!(engine.control.plans.len(), 1, "the running plan stays");
 }
+
+/// Architecture section 6, "Plug-in states by reference": a stored show
+/// with a 4 MiB plug-in state loads; the running show and a client's
+/// snapshot hold the state by reference, far under one message; a fetch
+/// by hash gives the bytes back; a save writes them into the show file. A
+/// client edit names states by reference only.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one walk through the state's paths")]
+fn a_show_with_a_large_plugin_state_loads_and_moves_by_reference() {
+    use lambda_model::{FxInstance, InsertSlot, PluginRef, PluginState};
+
+    let test = crate::store::test_support::TestStore::new();
+    let bytes: Vec<u8> = (0..4 * 1024 * 1024_u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let mut stored = empty_show();
+    let mut strip = channel("Keys");
+    let reference = PluginRef {
+        class_id: "565354416D7031746F6E650000000000".into(),
+        name: "Sampler".into(),
+        ..PluginRef::default()
+    };
+    let mut fx = FxInstance::plugin(FxId::generate(), Width::Mono, reference.clone());
+    fx.plugin.as_deref_mut().unwrap().state = PluginState::new(bytes.clone());
+    strip.inserts[0] = Some(fx.id);
+    stored.channels.push(strip);
+    stored.fx.push(fx.clone());
+    test.store.save(&stored).unwrap();
+
+    let mut engine = start(config(8, Some(test.store.clone())), empty_show(), ()).unwrap();
+    let control = &mut engine.control;
+    let now = Instant::now();
+    let load = request(control, Request::Show(ShowRequest::Load(stored.id)), now);
+    assert!(matches!(load, Response::Committed(_)), "{load:?}");
+    let state = &control
+        .show()
+        .fx(fx.id)
+        .unwrap()
+        .plugin
+        .as_ref()
+        .unwrap()
+        .state;
+    assert_eq!(state.bytes(), None, "the running show holds a reference");
+    let named = state.reference().unwrap();
+    assert_eq!(named.size, 4 * 1024 * 1024);
+    // A new session starts from the document, with the bytes.
+    let document = control.document();
+    let attached = &document.fx(fx.id).unwrap().plugin.as_ref().unwrap().state;
+    assert_eq!(attached.bytes().map(AsRef::as_ref), Some(&bytes[..]));
+
+    let client = ClientId(1);
+    let mut out = Vec::new();
+    let Response::Subscribed(subscribed) = control.handle(
+        Origin::Client(client),
+        Request::Subscribe(Subscribe {
+            state: StateMode::Snapshot,
+            ..Subscribe::default()
+        }),
+        now,
+        &mut out,
+    ) else {
+        panic!("a snapshot");
+    };
+    let snapshot = lambda_model::cbor::encode(&EngineMessage::Response(
+        lambda_protocol::RequestId(1),
+        Box::new(Response::Subscribed(subscribed)),
+    ));
+    assert!(snapshot.len() < 16 * 1024, "{} bytes", snapshot.len());
+
+    let mut fetched = Vec::new();
+    loop {
+        let get = PluginRequest::GetState {
+            state: named.hash,
+            offset: fetched.len() as u64,
+        };
+        let Response::StateChunk(chunk) = request(control, Request::Plugin(get), now) else {
+            panic!("a chunk");
+        };
+        assert!(chunk.data.len() <= MAX_CHUNK);
+        fetched.extend(chunk.data);
+        if fetched.len() as u64 == chunk.total {
+            break;
+        }
+    }
+    assert_eq!(fetched, bytes);
+
+    let renamed = Request::Transaction(Transaction {
+        base: control.revision(),
+        edits: vec![Edit::RenameShow("Saved".into())],
+    });
+    assert!(matches!(
+        request(control, renamed, now),
+        Response::Accepted(_)
+    ));
+    assert_eq!(
+        request(control, Request::Show(ShowRequest::Save), now),
+        Response::Done
+    );
+    let file = test.store.load(stored.id).unwrap();
+    let kept = &file.fx(fx.id).unwrap().plugin.as_ref().unwrap().state;
+    assert_eq!(
+        kept.bytes().map(AsRef::as_ref),
+        Some(&bytes[..]),
+        "the file is complete"
+    );
+
+    // One path: bytes in an edit fail; a reference the engine lacks fails;
+    // a reference the engine has (a paste) works.
+    let slot = InsertSlot {
+        strip: StripRef::Channel(control.show().channels[0].id),
+        index: 1,
+    };
+    let create = |state: PluginState, base| {
+        let mut copy = fx.clone();
+        copy.id = FxId::generate();
+        copy.plugin.as_deref_mut().unwrap().state = state;
+        Request::Transaction(Transaction {
+            base,
+            edits: vec![Edit::CreateFx { fx: copy, slot }],
+        })
+    };
+    let base = control.revision();
+    let inline = create(PluginState::new(vec![1, 2, 3]), base);
+    assert_eq!(
+        request(control, inline, now),
+        Response::Failed(Failure::Unsupported)
+    );
+    let unknown = PluginState::named(lambda_model::StateRef::of(&[1, 2, 3]));
+    assert_eq!(
+        request(control, create(unknown, base), now),
+        Response::Failed(Failure::StateNotFound)
+    );
+    let paste = request(control, create(PluginState::named(named), base), now);
+    assert!(matches!(paste, Response::Accepted(_)), "{paste:?}");
+}

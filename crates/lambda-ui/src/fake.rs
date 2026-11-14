@@ -961,7 +961,9 @@ impl FakeEngine {
             }
             PluginRequest::Picture { .. }
             | PluginRequest::StopPicture
-            | PluginRequest::Input(..) => Response::Failed(Failure::Unsupported),
+            | PluginRequest::Input(..)
+            | PluginRequest::PutState(_)
+            | PluginRequest::GetState { .. } => Response::Failed(Failure::Unsupported),
             PluginRequest::Params(fx) => {
                 let params = plugin_of(fx).and_then(|data| {
                     let (_, params) = fake_plugins()

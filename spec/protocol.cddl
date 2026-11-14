@@ -21,6 +21,15 @@
 
 lambda = client-message / engine-message / show / preset   ; a preset document is an export
 
+; Two forms of a show and a preset differ only in plugin-state:
+; - The document form (a show file, a downloaded or uploaded show, a preset
+;   file) holds each state's bytes: plugin-state-bytes. Every document
+;   from before states by reference is in this form.
+; - The wire form (a snapshot, a delta, an edit, a preset in a message)
+;   holds each state by reference: state-ref. The bytes move only as
+;   chunks of PutState and GetState.
+; No state is an empty bstr in both forms.
+
 ; ================================================================ messages
 
 client-message = [0, client-hello]             ; ClientMessage::Hello
@@ -183,7 +192,9 @@ transaction = {
 
 chunk = {
   0 => u64,                                   ; offset
-  1 => u64,                                   ; total size; uploads capped at MAX_SHOW_BYTES = 16777216
+  1 => u64,                                   ; total size: a show at most MAX_SHOW_BYTES =
+                                              ; 134217728, a plug-in state at most
+                                              ; MAX_PLUGIN_STATE_BYTES = 16777216
   2 => bstr .size (0..65536),                 ; data, at most MAX_CHUNK
 }
 
@@ -213,6 +224,10 @@ plugin-request = [0]                          ; Catalog: answer Plugins
                / [6]                          ; StopPicture: a waiting Picture answers Done
                / [7, fx-id, editor-input]     ; Input: from the client that holds the window;
                                               ; else failed not-in-control
+               / [8, chunk]                   ; PutState: the next chunk of a state, from offset
+                                              ; 0; answer Done, after the last PluginState
+               / [9, state-hash, u64]         ; GetState: the chunk at this offset; answer
+                                              ; StateChunk, or failed state-not-found
 
 ; Positions are pixels from the top-left corner of the editor window; over a
 ; pop-up they reach the pop-up.
@@ -333,7 +348,7 @@ response = [0]                                ; Done
          / [9, failure]                       ; Failed
          / [10, [* plugin-ref]]               ; Plugins: the catalogue
          / [11, [* plugin-param]]             ; PluginParams
-         / [12, bstr .size (0..262144)]       ; PluginState
+         / [12, plugin-state]                 ; PluginState: by reference (wire form)
          / [13, revision]                     ; Released: control released after this revision
          / [14, [* not-ready]]                ; PeerNotReady: the other engine; empty: no status
          / [15, host-settings, [* host-effect]]  ; HostSettings: effects per change, in order
@@ -341,6 +356,7 @@ response = [0]                                ; Done
          / [17, preset-page]                  ; PresetList
          / [18, preset]                       ; Preset: one preset, its export
          / [19, picture]                      ; Picture: a plug-in window's new pixels
+         / [20, chunk]                        ; StateChunk: part of a plug-in state
 
 accepted = {
   0 => revision,
@@ -354,10 +370,12 @@ accepted = {
 ; the block size, available 0. rack-window: ns, needed (segments - 1) x hop
 ; margin + floor. plugin-workers: worker processes (segments) against the cap.
 ; plugin-cores: racks with no plug-in core set; needed 1, available 0.
+; message: bytes of the show's snapshot or of the change's delta, at most
+; MAX_MESSAGE_BYTES = 1048576, so every client can still subscribe.
 limit = &( dsp-budget: 0, io-channels: 1, bus-inputs: 3,
            rate: 4, aes67: 5, racks: 6, rack-plugins: 7, rack-block: 8,
            plugin-platform: 9, rack-window: 10, plugin-workers: 11,
-           plugin-cores: 12 )
+           plugin-cores: 12, message: 13 )
 
 reason = {
   0 => limit,
@@ -414,10 +432,14 @@ plugin-param = {
 ; the request could not be sent to the Tunnel master. bad-document: also a
 ; preset save that is not valid. read-only: a factory preset.
 ; nothing-to-recall: Go with no next scene, or Undo with no recall to take
-; back.
+; back. too-large: the answer is over MAX_MESSAGE_BYTES; the server sends
+; this in its place. state-not-found: the engine does not have a state that
+; the request or an edit names by hash. unsupported: also state bytes in a
+; client's edit or preset save (states go up with PutState).
 failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4,
              not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8,
-             preset-not-found: 9, read-only: 10, nothing-to-recall: 11 )
+             preset-not-found: 9, read-only: 10, nothing-to-recall: 11, too-large: 12,
+             state-not-found: 13 )
 
 ; ---------------------------------------------------------------- pushed
 
@@ -461,7 +483,12 @@ plugin-live = {
                                               ; plug-in; absent: from the catalogue
   ? 3 => plugin-param-id,                     ; the parameter changed last in the plug-in's
                                               ; window; absent: none yet
+  ? 4 => state-refusal,                       ; why the engine did not keep the last state
+                                              ; that the plug-in saved; absent: none
 }
+
+state-refusal = [0, model-error]              ; Invalid: a model rule, for example the size
+              / [1, [+ reason]]               ; Rejected: it does not fit the engine
 
 editor-state = [0]                            ; None: no editor, or the engine cannot show it
              / [1]                            ; Closed
@@ -591,6 +618,7 @@ not-ready = [0, tstr]                         ; Link: no link to the engine in c
           / [3]                               ; Inventory: FX kinds or plug-ins differ
           / [4, control: u32, own: u32]       ; Latency: declared latencies differ, samples
           / [5]                               ; Inputs: no clock, engine down or show not admitted
+          / [6, u32]                          ; States: plug-in states still to fetch by hash
 
 clock-report = [0]                            ; Running
              / [1, tstr]                      ; Waiting: why the clock did not open
@@ -925,10 +953,21 @@ plugin-values = { * uint => f32 }
 
 plugin-fx = {
   0 => plugin-ref,
-  1 => bstr .size (0..262144),                ; state blob, at most MAX_PLUGIN_STATE_BYTES
+  1 => plugin-state,                          ; the plug-in's own state
   2 => plugin-values,
   3 => 0..65536,                              ; latency reserve, frames
 }
+
+; A plug-in state: its bytes (document form) or its reference (wire form).
+; One state is at most MAX_PLUGIN_STATE_BYTES = 16777216 bytes; the
+; different states of one show at most MAX_SHOW_STATE_BYTES = 125829120.
+plugin-state = plugin-state-bytes / state-ref
+plugin-state-bytes = bstr .size (0..16777216)
+state-ref = {
+  0 => state-hash,
+  1 => 1..16777216,                           ; size in bytes
+}
+state-hash = bstr .size 32                    ; SHA-256 of the bytes
 
 cue-source = [0]                              ; Silent
            / [1, bus-id]
@@ -1251,7 +1290,7 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [30, aes67-send]                       ; PutSend: add, or replace by ID
      / [31, stream-id]                        ; RemoveStream
      / [32, receive-delay]                    ; SetReceiveDelay
-     / [33, fx-id, bstr .size (0..262144)]    ; SetPluginState
+     / [33, fx-id, plugin-state]              ; SetPluginState: by reference from a client
      / [34, fx-id, u32]                       ; SetLatencyReserve: frames, 0..65536
      / [35, layer]                            ; PutLayer: add at the end, or replace by ID
      / [36, layer-id]                         ; RemoveLayer
@@ -1342,3 +1381,4 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [54, signal, bus-id]                    ; DuplicateSignalBus
             / [58, fx-id]                             ; FxRule: an FX twice in a scope, or a group
                                                       ; other than inserts
+            / [59, u64]                               ; ShowStateSize: bytes of all states

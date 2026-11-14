@@ -682,6 +682,50 @@ are atomics in the plan; the control thread reads them about every 33 ms
   pointers with the main's edits, but no record.
 - The show document and every protocol message are CBOR (`minicbor`, integer
   map keys, deterministic encoding). `spec/protocol.cddl` is the schema.
+- **Plug-in states by reference.** A plug-in's state (`PluginFx::state`,
+  a `PluginState`) is identified by the SHA-256 of its bytes and its size
+  (`StateRef`). It has two encodings, and only states differ between them:
+  - The *document form* holds the bytes (a bstr). Show files, downloaded
+    and uploaded shows and preset files are in this form, so a show file
+    stays complete. Every document from before this rule is in it, so old
+    shows load unchanged, with no migration.
+  - The *wire form* holds the reference (`state-ref`). Snapshots, deltas,
+    edits and presets in messages are in this form, so a snapshot stays
+    small whatever the states weigh.
+  - No state is an empty bstr in both forms. A decoded bstr has its bytes
+    attached; two states are equal when they name the same bytes.
+
+  The engine's running show is always in the wire form; the engine keeps
+  the bytes by hash in its state store (`store::States`): every state that
+  the show names, and up to 64 MiB of recent ones (`RECENT_STATE_BYTES`:
+  uploads that no edit named yet, states of presets that a client read,
+  states that an edit replaced), oldest dropped first. It attaches the
+  bytes for a show file (autosave, Save, Save As), for the plan (a rack
+  opens with them), for a preset file and for the engine of a new session
+  (`EngineControl::document`). A client sends a new state up in
+  64 KiB chunks (`PluginRequest::PutState`), gets its reference
+  (`Response::PluginState`) and names it in an edit; it fetches one by
+  hash in chunks (`GetState`, `Response::StateChunk`). This is the one
+  path for every size: a client edit or preset save that carries bytes
+  fails with `Unsupported`, and one that names a state that the engine
+  does not have fails with `StateNotFound`. A UI never moves state bytes:
+  copy and paste of an FX, Paste settings and preset recall name states
+  that the engine has; a preset read puts its states in the store, a
+  preset save takes them from it, and a show download and upload are
+  documents. A paste or recall of a state that the store has dropped fails
+  with `StateNotFound`.
+- Limits: one state at most 16 MiB (`MAX_PLUGIN_STATE_BYTES`); the
+  different states of one show at most 120 MiB together
+  (`MAX_SHOW_STATE_BYTES`, `ModelError::ShowStateSize`); a show document at
+  most 128 MiB (`MAX_SHOW_BYTES`: the states plus a wire form that fits one
+  message), for a file, an upload and a download. Why these figures: large
+  plug-ins (samplers, convolution, multi-instrument hosts) save states of a
+  few MiB, and a live show holds a few of them; the bounds keep the
+  engine's memory for states under about 200 MiB (the show's, the recent
+  ones and one state upload per client), plus the copy that a load or an
+  autosave encodes. The autosave encodes the document on its storage
+  thread, not on the control thread; it still writes the whole document,
+  states included, at most once a second while the show changes.
 - The show format version is 1. A show section that holds only defaults is
   left out of the document (the AES67 section, key 15, the layers,
   key 16, the DCA and mute groups, keys 17 and 18, the scene pointers,
@@ -737,7 +781,9 @@ are atomics in the plan; the control thread reads them about every 33 ms
   show, so every show on that engine can use them. A recall copies values
   into the show: the client gets the preset and sends edits and parameter
   sets, as Paste does. A show never refers to a preset, so it stays
-  complete without them.
+  complete without them. A preset file holds its states' bytes; a preset
+  in a message holds them by reference (see "Plug-in states by
+  reference").
   - Factory presets are a table in `lambda-model` (`preset/factory.rs`),
     not files. They are read-only. Their IDs are fixed:
     `6c616d62-6461-8000-8000-00000000xxxx`, where `xxxx` is the FX kind's
@@ -751,8 +797,8 @@ are atomics in the plan; the control thread reads them about every 33 ms
     presets only, and a save fails with `Storage`.
   - Validation refuses a value outside its catalogue range, as for a
     template, and a name that is blank or over 64 bytes. An encoded preset
-    is at most 960 KiB, so it fits one 1 MiB message: one plug-in state
-    (256 KiB) always fits; a strip preset holds three full ones.
+    in the wire form (states by reference) is at most 960 KiB, so it fits
+    one 1 MiB message; the file, with the states' bytes, can be larger.
 - Every other file in the data directory (section 8.6) is also written
   atomically. A library delete is one file removal, then a sync of the
   directory.
@@ -884,6 +930,13 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
   `Host::heartbeat`; the headless app's service watchdog (section 9) uses
   it. Each check also follows the show's OSC
   settings and, every 2 s (`RECONNECT_INTERVAL`), reconnects MIDI.
+- One message is at most 1 MiB (`MAX_MESSAGE_BYTES`, the WebSocket
+  limit). The engine refuses a transaction, a parameter set that adds a
+  plug-in value, or a show load after which the snapshot (the show) or the
+  delta would be larger: `Rejected` with `Limit::Message`, and nothing
+  changes. So no change leaves the engine in a state where a client, or the
+  engine that follows, cannot subscribe. The server answers a response that
+  is larger anyway with `Failed(TooLarge)` and keeps the client.
 - A request from a client without an accepted hello gets
   `Refused(Unauthorized)`. The transport authenticates a client before it
   forwards the hello; in-process clients need no token.
@@ -1363,7 +1416,14 @@ snapshot (no meters, no telemetry) only while the other engine's host
 report says that it is in control, and it stops applying changes when a
 report says otherwise. So two engines never follow each other. It applies
 the snapshot and each delta to its own engine with `EngineControl::follow`,
-with admission as for a client's edit. The revisions of the two engines
+with admission as for a client's edit. The snapshot and the deltas name
+plug-in states by reference (section 6). Before it applies a change, the
+follower fetches each state that the change names and its engine does not
+have (`EngineControl::missing_states`), by hash in 64 KiB chunks
+(`GetState`, one request at a time), checks the hash and puts it in its
+engine's store (`put_state`). The change, and every later change, waits
+until then, in order; a state that does not come or has another hash
+makes a new snapshot follow, as a change that does not apply. The revisions of the two engines
 are separate. It takes a new snapshot after a delta whose revision is not
 the next one, after each engine hello (a new link or a new run of the
 other engine), 2 s (`RETRY`) after a change that did not apply, and when no
@@ -1377,11 +1437,16 @@ The host sends its report at once when the role's report changes.
 host report gives each one that is false (`not-ready`):
 
 1. The link is open and the show is that of the engine in control: a
-   snapshot, then contiguous deltas, each applied.
+   snapshot, every plug-in state that it names (checked by hash), then
+   contiguous deltas, each applied after the states that it names. A
+   change that waits for a state does not count (`NotReady::States`): the
+   follower's status names only the revision up to which it applied every
+   change, so the engine in control releases control only after the
+   follower has the states of every edit.
 2. The same inventory: the capabilities of the engine in control give the
    same FX kinds that run (not placeholders). Plugin FX adds the plug-in
-   inventory to `same_inventory`. The plug-in state is in the show, which
-   the follower follows.
+   inventory to `same_inventory`. The plug-in states are in the follower's
+   store (1), so a takeover loses none.
 3. The same declared latency.
 4. Valid inputs: a session runs on its clock, and its show is admitted.
 
@@ -1714,7 +1779,12 @@ the re-activation can click. Above it the rack plays its fallback.
 
 **Values and states.** `set_value` writes the value with `WriteParameter`.
 `set_state` decodes the show's state blob and restores it
-(`DeactivateSlot`, the state transfer, `ActivateSlot`). `save_state`
+(`DeactivateSlot`, the state transfer, `ActivateSlot`). The engine gives
+the host each state's bytes from its store: `RackSpec::plugins` has them
+attached, and `set_state` gets the bytes. A worker's control frame holds
+about 1 MB, so the transfer moves each VST3 stream in 256 KiB chunks
+(`sp-protocol` `MAX_STATE_TRANSFER_CHUNK_BYTES`, at most 32 MiB for one
+stream); a 16 MiB state fits. `save_state`
 captures both VST3 streams. The blob is CBOR `[1, component, controller]`.
 The supervisor keeps each plug-in's last state and values for a new worker.
 A new worker loads the plug-ins (they start active), restores each state,
@@ -1772,8 +1842,12 @@ was read once, so a window edit always has a known value. Every 250 ms
 (`EDITOR_POLL`) the supervisor asks the worker whether an open window is
 still open (the preview poll, with no picture moved), so a window that the
 operator closes reads closed. When a window closes and the plug-in has a
-state in the show, the supervisor saves the state for the engine. A
-refusal is the reason in the editor state (`EditorState::Failed`). A
+state in the show, the supervisor saves the state for the engine. The
+engine commits it as its own edit; when it refuses one (a model rule or
+`Limit::Message`), the show keeps the earlier state and the plug-in's live
+state gives the reason (`PluginLive::refused`), which the plug-in page
+shows, until the engine keeps a state of that instance. A refused open is
+the reason in the editor state (`EditorState::Failed`). A
 request that the worker does not answer leaves its pipe closed: the
 supervisor stops that worker, without blame in the quarantine, and the
 rack gets a new worker as after a fault. A window dies with its worker: a
@@ -2160,9 +2234,14 @@ a unit file and a README; it needs the glibc version that the README names.
   plug-in dialog windows without a slot, a picture of more than one
   editor at a time per client.
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
-  plug-ins. A plug-in state blob is at most 256 KiB; a show snapshot is one
-  WebSocket message of at most 1 MiB, so a show with large states needs a
-  chunked snapshot later. On Linux the host runs racks through the plug-in
+  plug-ins. Plug-in states are by reference on the wire (13 November 2026,
+  section 6): a state is at most 16 MiB, the snapshot stays one message of
+  at most 1 MiB, and the engine refuses a change after which it would not
+  (`Limit::Message`, section 8.2). The other choice, a chunked snapshot,
+  sends every state to every client at each connect. Not done: the
+  running show's file is written whole at each autosave (a store of states
+  by hash beside it would write each state once); a show list and a preset
+  list read each file whole. On Linux the host runs racks through the plug-in
   supervisor (section 8.9) and gives them to each session.
 - The plug-in rack limits are host settings with measured defaults
   (10 November 2026). The operator changes the rack time floor of a row

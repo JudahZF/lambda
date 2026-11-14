@@ -9,7 +9,9 @@ use crate::aes67::AES67_CHANNELS;
 use crate::control::MidiAction;
 use crate::edit::overlaps;
 use crate::error::ModelError;
-use crate::fx::{MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES};
+use crate::fx::{
+    MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES, MAX_SHOW_STATE_BYTES, PluginState, StateHash,
+};
 use crate::id::{BusId, FxId, ObjectRef, StripRef};
 use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
 use crate::param::{BusParam, ChannelParam, CueParam, ParamRef, ParamValue, ValueSpec};
@@ -226,6 +228,15 @@ impl Show {
                     });
                 }
             }
+        }
+        // The engine keeps one copy of each different state.
+        let mut sizes: HashMap<StateHash, u64> = HashMap::new();
+        for reference in self.states().filter_map(PluginState::reference) {
+            sizes.insert(reference.hash, u64::from(reference.size));
+        }
+        let total: u64 = sizes.values().sum();
+        if total > MAX_SHOW_STATE_BYTES {
+            return Err(ModelError::ShowStateSize(total));
         }
         Ok(())
     }
