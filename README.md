@@ -517,6 +517,16 @@ Verified by tests on Linux (x86_64):
   changes (an FX with latency, a plug-in, a removed channel, a width
   change) fade the strip 5 ms down and up. Offline renders of each edit
   keep every sample step within the signal's own (`engine_fades`).
+- Output alignment groups: the outputs of a group arrive on the same
+  sample, and a faster group exactly its latency difference earlier; a
+  fixed group latency keeps the group's other outputs bit-identical
+  through an edit inside it, and the capabilities say "over" above it. A
+  monitor bus that takes its sends before the inserts is not padded for
+  them, and a limiter with latency compensation off arrives 72 frames late
+  with nothing else padded (`engine_alignment`, impulse renders). The
+  Patch screen groups outputs; the insert menu switches compensation. A
+  redundant pair compares each group's latency, and an AES67 send over two
+  groups does not run.
 - An FX kind that the engine does not run stays in the show as a
   placeholder: it keeps its settings and passes audio through unchanged.
   The UI shows it as "Not running". The PC engine runs every catalogue
