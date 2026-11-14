@@ -92,6 +92,7 @@ impl Fixture {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Bus(main),
             output: IoChannel(0),
+            group: None,
         });
         show.validate().expect("the fixture show is valid");
         let mut limited = show.clone();

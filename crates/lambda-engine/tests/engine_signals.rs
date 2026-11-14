@@ -42,6 +42,7 @@ fn add_bus(show: &mut Show, width: Width, output: u16) -> BusId {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Bus(id),
         output: IoChannel(output),
+        group: None,
     });
     id
 }
@@ -295,6 +296,7 @@ fn talkback_dims_the_cue_bus_when_the_option_is_set() {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: IoChannel(1),
+        group: None,
     });
     show.talkback.input = Some(IoChannel(1));
     show.talkback.buses = vec![main];

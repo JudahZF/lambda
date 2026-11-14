@@ -65,6 +65,7 @@ fn template() -> ChannelTemplate {
             params,
             bypass: false,
             disabled: false,
+            uncompensated: false,
         })
     };
     ChannelTemplate {
@@ -133,6 +134,7 @@ fn add_buses(show: &mut Show) -> Routing {
         show.patch.outputs.push(OutputPatch {
             source,
             output: IoChannel(output),
+            group: None,
         });
         output += match source {
             OutputSource::Bus(id) if routing.auxes.contains(&id) => 1,

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use lambda_model::{
     Change, ClockSource, DirectTap, Edit, FxId, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, ModelError,
-    ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, Ramp, Show, ShowId,
-    Starter, StripRef, TalkbackParam,
+    ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, Ramp, SendParam, Show,
+    ShowId, Starter, StripRef, TalkbackParam,
 };
 use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, ClientHello, Delta,
@@ -294,6 +294,8 @@ impl EngineControl {
                 .map_or_else(Vec::new, |plan| plan.key_lags()),
             plugin_editors: self.racks.as_ref().and_then(|racks| racks.editors),
             max_channel_delay_ms: lambda_dsp::base::MAX_ALIGNMENT_MS,
+            groups: (self.plans.back())
+                .map_or_else(Vec::new, |plan| plan.group_latencies(self.receive_delay())),
         }
     }
 
@@ -327,18 +329,23 @@ impl EngineControl {
     }
 
     /// One block plus the longest compensated path of the latest committed
-    /// graph. With the AES67 clock, also the receive delay D: the host reads
-    /// each received sample D after its media time.
+    /// graph: the largest latency of its alignment groups. With the AES67
+    /// clock, also the receive delay D: the host reads each received
+    /// sample D after its media time.
     pub fn latency(&self) -> u32 {
-        let receive = match self.show.clock {
+        u32::from(self.plan_config.block.get())
+            + self.plans.back().map_or(0, |plan| plan.latency())
+            + self.receive_delay()
+    }
+
+    /// The AES67 receive delay D in frames with the AES67 clock, else 0.
+    fn receive_delay(&self) -> u32 {
+        match self.show.clock {
             ClockSource::Aes67 { .. } if self.aes67 => {
                 self.show.aes67.delay.frames(self.plan_config.rate)
             }
             _ => 0,
-        };
-        u32::from(self.plan_config.block.get())
-            + self.plans.back().map_or(0, |plan| plan.latency())
-            + receive
+        }
     }
 
     /// The plug-in racks of the latest committed graph, in strip order: their
@@ -769,8 +776,23 @@ impl EngineControl {
         if let Err(error) = self.show.apply_sets(&sets) {
             return self.invalid(error);
         }
-        for (set, previous) in sets.iter().zip(previous) {
+        // A send tap change that moves the alignment (architecture section
+        // 5, "Pre-fader point") goes to a new plan, not to the old one.
+        let retap = |set: &ParamSet| match set.target {
+            ParamRef::Send {
+                from,
+                to,
+                param: SendParam::Tap,
+            } => (self.plans.back()).is_some_and(|plan| plan.tap_moves_alignment(from, to)),
+            _ => false,
+        };
+        let retaps: Vec<bool> = sets.iter().map(retap).collect();
+        let replan = retaps.contains(&true) && self.restart().is_none();
+        for ((set, previous), retap) in sets.iter().zip(previous).zip(&retaps) {
             self.cancel_target(&set.target);
+            if *retap && replan {
+                continue;
+            }
             if let (Some(ramp), Some(ParamValue::Number(from)), ParamValue::Number(to)) =
                 (set.ramp, previous, set.value)
                 && ramp != Ramp::ZERO
@@ -787,8 +809,21 @@ impl EngineControl {
                 self.queue_param(set.target, set.value, now);
             }
         }
+        let previous_capabilities = replan.then(|| self.capabilities());
+        if replan && self.compile(&self.show.clone(), &[], now).is_err() {
+            // The tap needs no admission; if the plan still does not build,
+            // the old plan takes the tap as before.
+            for (set, _) in (sets.iter().zip(&retaps)).filter(|(_, retap)| **retap) {
+                self.queue_param(set.target, set.value, now);
+            }
+        }
         self.send_params();
         self.commit(Change::Sets(sets), now, out);
+        if let Some(previous) = previous_capabilities
+            && previous != self.capabilities()
+        {
+            self.publish_capabilities(out);
+        }
         Response::Committed(self.revision)
     }
 
@@ -1446,6 +1481,7 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::MoveSoftKey { .. }
             | Edit::SetTalkbackDim(_)
             | Edit::UpdateFxInScenes { .. }
+            | Edit::RenameAlignmentGroup { .. }
     )
 }
 
@@ -1494,7 +1530,8 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
             Edit::MoveFx { fx, .. }
             | Edit::RemoveFx(fx)
             | Edit::SetKey { fx, .. }
-            | Edit::SetFxDisabled { fx, .. } => {
+            | Edit::SetFxDisabled { fx, .. }
+            | Edit::SetFxUncompensated { fx, .. } => {
                 objects.push(ObjectRef::Fx(*fx));
             }
             Edit::PatchOutput(patch) => match patch.source {

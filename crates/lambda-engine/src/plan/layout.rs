@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use lambda_dsp::{FxKind, ParamId, Width};
 use lambda_model::{
-    BusId, BusParam, ChannelParam, CueParam, CueSource, DirectTap, FxId, GeneratorParam,
-    OutputSource, ParamRef, ParamValue, PluginPlatform, PreFaderPoint, SendParam, Show, Signal,
-    SourceSide, StripRef, TalkbackParam,
+    AlignmentGroupId, BusId, BusParam, ChannelParam, CueParam, CueSource, DirectTap, FxId,
+    GeneratorParam, OutputSource, ParamRef, ParamValue, PluginPlatform, PreFaderPoint, SendParam,
+    Show, Signal, SourceSide, StripRef, TalkbackParam, Tap,
 };
 
 use crate::cost::{Op, OpCount, TaskCost};
@@ -63,6 +63,9 @@ pub struct Layout {
     pub(super) keys: Vec<KeyPlan>,
     /// The output patch.
     pub(super) outputs: Vec<OutputPlan>,
+    /// The alignment groups: the default group, then the show's groups in
+    /// order.
+    pub(super) groups: Vec<GroupPlan>,
     /// The strip index of the cue bus idle source, if it is a bus.
     pub(super) cue_idle: Option<usize>,
     /// What the signals task runs.
@@ -91,8 +94,14 @@ pub(super) struct StripPlan {
     /// The first input channel of source A and source B of a channel. `None`
     /// if the side is not patched or does not fit in the I/O.
     pub(super) inputs: [Option<usize>; 2],
-    /// The latency from the I/O input to the taps of the strip, in frames.
+    /// The latency from the I/O input to the taps of the strip, in frames:
+    /// the real delay of the audio there.
     pub(super) latency: u32,
+    /// The latency that alignment counts at the taps of the strip: `latency`
+    /// less the latency of uncompensated FX (architecture section 5,
+    /// "Compensation off"). Bus arrivals, outputs and the cue bus align to
+    /// it; side-chain keys and fills use `latency`.
+    pub(super) aligned: u32,
     /// The latency from the I/O input to the pre-insert tap, in frames: 0
     /// for a channel, the arrival latency of its sources for a bus.
     pub(super) input_latency: u32,
@@ -208,6 +217,22 @@ impl SourcePlan {
     }
 }
 
+/// One output alignment group (architecture section 5, "Alignment
+/// groups").
+#[derive(Debug)]
+pub(super) struct GroupPlan {
+    /// The group, or `None` for the default group.
+    pub(super) id: Option<AlignmentGroupId>,
+    /// The fixed latency in frames (one block and the path), if set.
+    pub(super) fixed: Option<u32>,
+    /// The compensated path latency that the group's outputs play at, in
+    /// frames: the longest path of the group, or the fixed latency less one
+    /// block if that is longer.
+    pub(super) latency: u32,
+    /// True if the longest path is over the fixed latency.
+    pub(super) over: bool,
+}
+
 /// One output patch entry, clipped to the I/O outputs.
 #[derive(Debug)]
 pub(super) struct OutputPlan {
@@ -218,6 +243,8 @@ pub(super) struct OutputPlan {
     /// The output compensation delay. A cue output uses zero: the cue bus
     /// compensates each of its sources.
     pub(super) delay: u32,
+    /// The alignment group in [`Layout::groups`].
+    pub(super) group: usize,
     /// The first output channel.
     pub(super) first: usize,
     /// The output channels that the entry writes.
@@ -233,6 +260,8 @@ pub(super) enum OutputSignal {
 }
 
 impl OutputSignal {
+    /// The latency that alignment counts at the tapped signal: a
+    /// pre-insert tap has no insert latency.
     fn latency(self, strips: &[StripPlan]) -> u32 {
         match self {
             Self::Cue => 0,
@@ -240,7 +269,7 @@ impl OutputSignal {
                 channel,
                 tap: DirectTap::PreInsert,
             } => strips[channel].input_latency,
-            Self::Bus(strip) | Self::Direct { channel: strip, .. } => strips[strip].latency,
+            Self::Bus(strip) | Self::Direct { channel: strip, .. } => strips[strip].aligned,
         }
     }
 }
@@ -300,9 +329,11 @@ impl Layout {
     ///
     /// Latency compensation covers the fixed FX latency of each path
     /// (`FxKind::latency`, also when an insert is bypassed), and one block
-    /// plus the reserve of each plug-in rack, so every output plays at
-    /// [`Layout::latency`]. It does not cover the alignment delay of a
-    /// channel or the delay of a bus: they are the operator's offset.
+    /// plus the reserve of each plug-in rack, so every output plays at the
+    /// latency of its alignment group ([`GroupPlan`]). It does not
+    /// cover the alignment delay of a channel or the delay of a bus: they
+    /// are the operator's offset; nor the latency of an uncompensated FX.
+    /// A bus source is aligned at the tap that its send uses now.
     /// Kinds outside `supported` are pass-through placeholders with no
     /// latency or DSP cost. A disabled FX instance is not in the layout:
     /// its position is empty.
@@ -317,26 +348,35 @@ impl Layout {
 
         let (mut strips, mut fx, mut racks) = strip_plans(show, config, supported);
 
-        // The sources of each bus, in strip order.
+        // The sources of each bus, in strip order, and true for a source
+        // that the bus takes before the sending strip's inserts now.
         let mut feeds = vec![Vec::new(); views.len()];
+        let mut taps = vec![Vec::new(); views.len()];
         for (from, view) in views.iter().enumerate() {
             for send in view.sends() {
                 if let Some(&to) = index.get(&StripRef::Bus(send.bus)) {
+                    let before_inserts = show.buses[to - channels].pre_point
+                        == PreFaderPoint::BeforeInserts
+                        && send.tap == Tap::PreFader;
                     feeds[to].push(from);
+                    taps[to].push((from, before_inserts));
                 }
             }
         }
         let mut depth = vec![0; views.len()];
         let mut arrival = vec![0; views.len()];
         for bus in channels..views.len() {
-            visit(bus, &feeds, channels, &mut strips, &mut depth, &mut arrival);
+            visit(bus, &taps, channels, &mut strips, &mut depth, &mut arrival);
         }
         let keys = key_plans(show, config, &index, &mut strips, &mut fx, &racks);
         let level = levels(channels, &feeds, &keys);
 
-        // The arrival latency of a bus is that of its latest post-fader
-        // tap: a send may change its tap without a new plan. A pre-insert
-        // tap has the strip's input latency, so it gets a longer delay.
+        // The arrival latency of a bus is that of its latest source at the
+        // tap that the source uses now. A pre-insert tap has the strip's
+        // input latency. Each source keeps the delay of both of its taps; a
+        // tap that is later than the arrival gets no delay. A tap change
+        // that moves the alignment makes a new plan
+        // ([`Plan::tap_moves_alignment`](super::Plan::tap_moves_alignment)).
         let mut sources = Vec::new();
         let mut source_index = HashMap::new();
         for (bus, plan) in show.buses.iter().zip(channels..) {
@@ -348,13 +388,13 @@ impl Layout {
                     strips[from].pre_insert = true;
                     strips[from].input_latency
                 } else {
-                    strips[from].latency
+                    strips[from].aligned
                 };
                 sources.push(SourcePlan {
                     from,
                     bus: bus.id,
-                    delay: arrival[plan] - strips[from].latency,
-                    pre_delay: arrival[plan] - pre_latency,
+                    delay: arrival[plan].saturating_sub(strips[from].aligned),
+                    pre_delay: arrival[plan].saturating_sub(pre_latency),
                     pre_insert,
                 });
             }
@@ -369,7 +409,8 @@ impl Layout {
         let cue = outputs
             .iter()
             .any(|output| output.source == OutputSignal::Cue);
-        let latency = compensate_outputs(&mut outputs, &mut strips, cue);
+        let mut groups = group_plans(show, config);
+        let latency = compensate_outputs(&mut outputs, &mut strips, &mut groups, config);
         let signals = signal_plans(show, config, &index, &mut strips);
 
         let layers = layers(channels, &level, signals.runs(), cue, &outputs);
@@ -402,6 +443,7 @@ impl Layout {
             sources,
             keys,
             outputs,
+            groups,
             cue_idle,
             signals,
             layers,
@@ -433,10 +475,8 @@ impl Layout {
             .map(|key| (self.fx[key.fx].id, key.lag))
     }
 
-    /// The longest compensated path from an input to an output, in frames.
-    /// Every output plays at this latency. The paths are those of the bus
-    /// and channel taps with an output and, if an output plays the cue bus, those of every
-    /// strip (any strip can be soloed). The declared engine latency is one
+    /// The largest compensated path latency of the alignment groups, in
+    /// frames ([`Plan::group_latencies`](super::Plan::group_latencies)). The declared engine latency is one
     /// block plus this.
     pub fn latency(&self) -> u32 {
         self.latency
@@ -448,6 +488,11 @@ impl Layout {
 /// each contiguous run of plug-ins that run; empty positions (also those of
 /// disabled instances) do not split a run, a placeholder does. It has one
 /// block of latency plus its reserve.
+///
+/// The aligned latency of a strip leaves out the latency of each
+/// uncompensated instance; in a rack, the reserve of each uncompensated
+/// plug-in, and the rack's block only when every plug-in of the rack is
+/// uncompensated.
 fn strip_plans(
     show: &Show,
     config: PlanConfig,
@@ -460,6 +505,10 @@ fn strip_plans(
         let start = fx.len();
         let first_rack = racks.len();
         let mut latency = 0_u32;
+        let mut excluded = 0_u32;
+        // By rack of the strip: the reserve that alignment leaves out, and
+        // true while every plug-in of the rack is uncompensated.
+        let mut rack_excluded: Vec<(u32, bool)> = Vec::new();
         for instance in view
             .inserts()
             .iter()
@@ -482,31 +531,56 @@ fn strip_plans(
             let Some(plugin) = instance.plugin.as_deref().filter(|_| active) else {
                 if active {
                     latency += instance.kind.latency(config.rate);
+                    if instance.uncompensated {
+                        excluded += instance.kind.latency(config.rate);
+                    }
                 }
                 continue;
             };
             let strip_racks = racks.len() - first_rack;
+            let left_out = if instance.uncompensated {
+                plugin.reserve
+            } else {
+                0
+            };
             match racks.last_mut() {
                 Some(rack) if strip_racks > 0 && rack.fx.end == index => {
                     rack.fx.end = index + 1;
                     rack.ids.push(instance.id);
                     rack.platforms.push(plugin.plugin.platform);
                     rack.reserve = rack.reserve.saturating_add(plugin.reserve);
+                    if let Some((reserve, all)) = rack_excluded.last_mut() {
+                        *reserve = reserve.saturating_add(left_out);
+                        *all &= instance.uncompensated;
+                    }
                 }
-                _ => racks.push(RackPlan {
-                    strip: strips.len(),
-                    fx: index..index + 1,
-                    ids: vec![instance.id],
-                    platforms: vec![plugin.plugin.platform],
-                    reserve: plugin.reserve,
-                    layer: 0,
-                    window: config.period(),
-                }),
+                _ => {
+                    rack_excluded.push((left_out, instance.uncompensated));
+                    racks.push(RackPlan {
+                        strip: strips.len(),
+                        fx: index..index + 1,
+                        ids: vec![instance.id],
+                        platforms: vec![plugin.plugin.platform],
+                        reserve: plugin.reserve,
+                        layer: 0,
+                        window: config.period(),
+                    });
+                }
             }
         }
+        let block = u32::from(config.block.get());
         latency += racks[first_rack..]
             .iter()
-            .map(|rack| u32::from(config.block.get()).saturating_add(rack.reserve))
+            .map(|rack| block.saturating_add(rack.reserve))
+            .sum::<u32>();
+        excluded += (rack_excluded.iter())
+            .map(|&(reserve, all)| {
+                if all {
+                    block.saturating_add(reserve)
+                } else {
+                    reserve
+                }
+            })
             .sum::<u32>();
         strips.push(StripPlan {
             strip: view.strip_ref(),
@@ -516,6 +590,7 @@ fn strip_plans(
             sources: 0..0,
             inputs: [None; 2],
             latency,
+            aligned: latency - excluded,
             input_latency: 0,
             cue_delay: 0,
             pre_insert: false,
@@ -537,10 +612,12 @@ pub(super) const fn side_index(side: SourceSide) -> usize {
 
 /// Sets the depth and arrival latency of `bus`, after every bus that feeds
 /// it, and adds the arrival latency to the bus's own latency. Depth 1 is a
-/// bus fed by channels only, or by nothing.
+/// bus fed by channels only, or by nothing. `feeds` holds the sources of
+/// each bus, with true for a source that the bus takes before the sending
+/// strip's inserts: its aligned latency is the strip's input latency.
 fn visit(
     bus: usize,
-    feeds: &[Vec<usize>],
+    feeds: &[Vec<(usize, bool)>],
     channels: usize,
     strips: &mut [StripPlan],
     depth: &mut [usize],
@@ -553,16 +630,22 @@ fn visit(
     depth[bus] = 1;
     let mut level = 1;
     let mut latest = 0;
-    for &from in &feeds[bus] {
+    for &(from, before_inserts) in &feeds[bus] {
         if from >= channels {
             visit(from, feeds, channels, strips, depth, arrival);
             level = level.max(depth[from] + 1);
         }
-        latest = latest.max(strips[from].latency);
+        let tap = if before_inserts {
+            strips[from].input_latency
+        } else {
+            strips[from].aligned
+        };
+        latest = latest.max(tap);
     }
     depth[bus] = level;
     arrival[bus] = latest;
     strips[bus].latency += latest;
+    strips[bus].aligned += latest;
     strips[bus].input_latency = latest;
 }
 
@@ -693,6 +776,10 @@ fn patch(
         }
     }
     let io_outputs = usize::from(config.io.outputs);
+    let group = |id: Option<AlignmentGroupId>| {
+        id.and_then(|id| show.patch.groups.iter().position(|group| group.id == id))
+            .map_or(0, |index| index + 1)
+    };
     (show.patch.outputs.iter())
         .filter_map(|patch| {
             let (source, width) = match patch.source {
@@ -720,6 +807,7 @@ fn patch(
                 source,
                 origin: patch.source,
                 delay: 0,
+                group: group(patch.group),
                 first,
                 channels,
             })
@@ -727,32 +815,76 @@ fn patch(
         .collect()
 }
 
-/// Delays every output path to the longest one and returns that latency.
-/// Bus and direct outputs delay their tapped signal. With `cue` (an output plays the cue
-/// bus), the cue bus delays each of its sources ([`StripPlan::cue_delay`]),
-/// so the cue output needs no delay.
-fn compensate_outputs(outputs: &mut [OutputPlan], strips: &mut [StripPlan], cue: bool) -> u32 {
-    let output_latency = outputs
-        .iter()
-        .map(|output| output.source.latency(strips))
-        .max()
-        .unwrap_or(0);
-    let latency = if cue {
-        output_latency.max(strips.iter().map(|strip| strip.latency).max().unwrap_or(0))
-    } else {
-        output_latency
+/// The alignment groups of `show`: the default group, then the show's
+/// groups in order, with their fixed latency in frames (rounded up).
+fn group_plans(show: &Show, config: PlanConfig) -> Vec<GroupPlan> {
+    let frames = |us: u32| {
+        let frames = (u64::from(us) * u64::from(config.rate.hz())).div_ceil(1_000_000);
+        u32::try_from(frames).unwrap_or(u32::MAX)
     };
+    let group = |id, fixed: Option<u32>| GroupPlan {
+        id,
+        fixed: fixed.map(frames),
+        latency: 0,
+        over: false,
+    };
+    std::iter::once(group(None, show.patch.default_fixed_us))
+        .chain((show.patch.groups.iter()).map(|g| group(Some(g.id), g.fixed_us)))
+        .collect()
+}
+
+/// Delays every output path to the latency of its alignment group and
+/// returns the largest group latency. A group plays at its longest path,
+/// or at its fixed latency less one block if that is longer. Bus and
+/// direct outputs delay their tapped signal. If an output plays the cue
+/// bus, the paths of its group include every strip, and the cue bus delays
+/// each of its sources ([`StripPlan::cue_delay`]), so the cue output needs
+/// no delay. The cue bus has one alignment: every group with a cue output
+/// plays at the largest latency of those groups.
+fn compensate_outputs(
+    outputs: &mut [OutputPlan],
+    strips: &mut [StripPlan],
+    groups: &mut [GroupPlan],
+    config: PlanConfig,
+) -> u32 {
+    let block = u32::from(config.block.get());
+    let mut cue = vec![false; groups.len()];
+    let mut longest = vec![0; groups.len()];
+    for output in outputs.iter() {
+        longest[output.group] = longest[output.group].max(output.source.latency(strips));
+        cue[output.group] |= output.source == OutputSignal::Cue;
+    }
+    let strip_latency = strips.iter().map(|strip| strip.aligned).max().unwrap_or(0);
+    for (index, group) in groups.iter_mut().enumerate() {
+        if cue[index] {
+            longest[index] = longest[index].max(strip_latency);
+        }
+        let fixed = group.fixed.map_or(0, |fixed| fixed.saturating_sub(block));
+        group.latency = longest[index].max(fixed);
+    }
+    let cue_latency = (groups.iter().zip(&cue))
+        .filter(|(_, cue)| **cue)
+        .map(|(group, _)| group.latency)
+        .max();
+    for (index, group) in groups.iter_mut().enumerate() {
+        if cue[index] {
+            group.latency = cue_latency.unwrap_or(group.latency);
+        }
+        group.over = group
+            .fixed
+            .is_some_and(|fixed| block.saturating_add(group.latency) > fixed);
+    }
     for output in outputs {
         if output.source != OutputSignal::Cue {
-            output.delay = latency - output.source.latency(strips);
+            output.delay = groups[output.group].latency - output.source.latency(strips);
         }
     }
-    if cue {
+    if let Some(cue_latency) = cue_latency {
         for strip in strips {
-            strip.cue_delay = latency - strip.latency;
+            strip.cue_delay = cue_latency - strip.aligned;
         }
     }
-    latency
+    groups.iter().map(|group| group.latency).max().unwrap_or(0)
 }
 
 /// The signals task, and which buses read the generator and talkback:

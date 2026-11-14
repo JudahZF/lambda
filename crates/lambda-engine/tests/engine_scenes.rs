@@ -47,6 +47,7 @@ fn show() -> (Show, SceneId) {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Bus(main),
         output: IoChannel(0),
+        group: None,
     });
     let scope = RecallScope(vec![ScopeRule {
         strips: StripSet::All,

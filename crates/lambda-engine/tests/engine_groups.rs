@@ -51,6 +51,7 @@ fn add_bus(show: &mut Show, width: Width, output: u16) -> BusId {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Bus(id),
         output: IoChannel(output),
+        group: None,
     });
     id
 }
@@ -60,6 +61,7 @@ fn patch_cue(show: &mut Show, output: u16) {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: IoChannel(output),
+        group: None,
     });
 }
 

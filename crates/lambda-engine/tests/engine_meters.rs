@@ -72,10 +72,12 @@ impl Fixture {
             OutputPatch {
                 source: OutputSource::Bus(main.id),
                 output: IoChannel(0),
+                group: None,
             },
             OutputPatch {
                 source: OutputSource::Cue,
                 output: IoChannel(1),
+                group: None,
             },
         ]);
         show.cue.idle = CueSource::Bus(main.id);

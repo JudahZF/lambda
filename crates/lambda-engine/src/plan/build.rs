@@ -13,9 +13,10 @@ use lambda_dsp::base::{
 };
 use lambda_dsp::{MAX_METERS, SampleRate, Width};
 use lambda_model::{
-    BusSend, CueParam, DirectTap, FxId, FxInstance, ParamRef, ParamValue, Show, Solo, Tap,
+    BusId, BusSend, CueParam, DirectTap, FxId, FxInstance, ParamRef, ParamValue, Show, Solo,
+    StripRef, Tap,
 };
-use lambda_protocol::{KeyLag, MeterTap, RackReport, SpectrumTap};
+use lambda_protocol::{GroupLatency, KeyLag, MeterTap, RackReport, SpectrumTap};
 use rtrb::Producer;
 
 use crate::exec::{Program, Task};
@@ -675,6 +676,41 @@ impl Plan {
         (self.layout.key_lags())
             .map(|(fx, frames)| KeyLag { fx, frames })
             .collect()
+    }
+
+    /// The latency of each output alignment group, the default group first
+    /// (architecture section 5, "Alignment groups"): one block, the path
+    /// latency that its outputs play at and `receive` (the AES67 receive
+    /// delay), and its fixed latency plus `receive`. The paths of a group
+    /// are those of the taps that its outputs play and, with a cue output,
+    /// those of every strip. Every group with a cue output plays at the
+    /// largest latency of those groups. Control thread; allocates.
+    pub fn group_latencies(&self, receive: u32) -> Vec<GroupLatency> {
+        let block = u32::from(self.layout.config().block.get());
+        (self.layout.groups.iter())
+            .map(|group| GroupLatency {
+                group: group.id,
+                latency: block.saturating_add(group.latency).saturating_add(receive),
+                fixed: group.fixed.map(|fixed| fixed.saturating_add(receive)),
+                over: group.over,
+            })
+            .collect()
+    }
+
+    /// True if a change of the tap of the send from `from` to `to` (a
+    /// parameter) moves the alignment, so that it needs a new plan: the bus
+    /// takes its pre-fader sources before the inserts, and the inserts of
+    /// the sending strip have latency that alignment counts. Control
+    /// thread; no allocation.
+    pub fn tap_moves_alignment(&self, from: StripRef, to: BusId) -> bool {
+        let layout = &self.layout;
+        (layout.sources.iter()).any(|source| {
+            let strip = &layout.strips[source.from];
+            source.bus == to
+                && strip.strip == from
+                && source.pre_insert
+                && strip.aligned != strip.input_latency
+        })
     }
 
     /// Latches the analyser and key listen requests for the next block.
