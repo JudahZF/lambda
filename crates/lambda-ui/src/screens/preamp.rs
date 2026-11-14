@@ -1,0 +1,315 @@
+//! Remote preamps on the strip page and the mixer column.
+//!
+//! A channel's preamp is the one of the input of its active source: the
+//! host report says which engine inputs each known target feeds, and the
+//! show holds at most one preamp per target. A stereo channel uses the
+//! preamp of its first input. The values shown are the device's true
+//! values from the host report; offline, the show's values, faint.
+//!
+//! Only the owner changes a preamp (decision 11). Elsewhere the part is
+//! read-only and the channel's trim is the control. Phantom power needs a
+//! held press of [`HOLD`] seconds, with its progress on the button; a
+//! click alone does nothing (decision 10).
+
+use egui::{Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
+use lambda_model::{Channel, Edit, IoChannel, Preamp, PreampValue, PreampValues, Show, StripRef};
+use lambda_protocol::{PreampOffer, PreampReport};
+
+use crate::app::Cx;
+use crate::theme::widgets::{ButtonKind, button, note, paint_text, text, toggle, toggle_at};
+use crate::theme::{ROW, Role, Token, radius, space};
+
+/// How long phantom power needs a press, in seconds.
+pub const HOLD: f64 = 1.0;
+
+/// The high-pass frequencies that − and + step through, Hz. A device's
+/// range limits them.
+const HIGH_PASS_STEPS: [f32; 13] = [
+    20.0, 30.0, 40.0, 50.0, 60.0, 80.0, 100.0, 120.0, 150.0, 200.0, 250.0, 300.0, 400.0,
+];
+
+/// The width of a row label, as on the input popout.
+const LABEL: f32 = 96.0;
+
+/// The preamp of a channel, as the strip page shows it.
+pub struct ChannelPreamp<'a> {
+    /// The show's preamp.
+    pub preamp: &'a Preamp,
+    /// The host's report of its target.
+    pub report: &'a PreampReport,
+    /// The channels that the input feeds, this one too.
+    pub channels: usize,
+}
+
+impl ChannelPreamp<'_> {
+    /// True if the device answers.
+    pub const fn online(&self) -> bool {
+        self.report.state.is_some()
+    }
+
+    /// The values to show: the device's, or the show's while offline.
+    pub fn values(&self) -> PreampValues {
+        self.report.state.unwrap_or(self.preamp.values)
+    }
+}
+
+/// The first engine input of a channel's active source.
+fn active_input(show: &Show, channel: &Channel) -> Option<IoChannel> {
+    show.patch
+        .inputs
+        .iter()
+        .find(|input| input.channel == channel.id && input.side == channel.source)
+        .map(|input| input.input)
+}
+
+/// The preamp of `channel`'s active source, if its input has one.
+pub fn of_channel<'a>(
+    show: &'a Show,
+    reports: &'a [PreampReport],
+    channel: &Channel,
+) -> Option<ChannelPreamp<'a>> {
+    let input = active_input(show, channel)?;
+    let report = reports
+        .iter()
+        .find(|report| report.inputs.contains(&input))?;
+    let preamp = show.preamp_for(&report.target)?;
+    let channels = show
+        .channels
+        .iter()
+        .filter(|other| active_input(show, other).is_some_and(|io| report.inputs.contains(&io)))
+        .count();
+    Some(ChannelPreamp {
+        preamp,
+        report,
+        channels,
+    })
+}
+
+/// A gain in words: `39.6 dB`.
+pub fn gain_text(db: f32) -> String {
+    format!("{db:.1} dB")
+}
+
+/// The gain next to `db` in the device's steps, one step up or down.
+fn gain_step(offer: &PreampOffer, db: f32, up: bool) -> Option<f32> {
+    let steps = offer.gain_steps();
+    let (index, _) = (steps.iter().enumerate())
+        .min_by(|(_, a), (_, b)| (*a - db).abs().total_cmp(&(*b - db).abs()))?;
+    let next = if up {
+        index.checked_add(1)?
+    } else {
+        index.checked_sub(1)?
+    };
+    steps.get(next).copied()
+}
+
+/// The high-pass frequency next to `hz`, one step up or down, inside the
+/// device's range.
+fn high_pass_step(offer: &PreampOffer, hz: f32, up: bool) -> Option<f32> {
+    let range = offer.high_pass?;
+    let mut inside = HIGH_PASS_STEPS
+        .into_iter()
+        .filter(|step| (range.min_hz..=range.max_hz).contains(step));
+    if up {
+        inside.find(|step| *step > hz + 0.5)
+    } else {
+        inside.rfind(|step| *step < hz - 0.5)
+    }
+}
+
+/// Draws the preamp part of the strip page at `at`, `width` wide, for a
+/// channel. Returns the top of what comes under it. A bus has no part.
+pub fn part(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    strip: StripRef,
+    at: Pos2,
+    width: f32,
+) -> f32 {
+    let StripRef::Channel(id) = strip else {
+        return at.y;
+    };
+    let Ok(channel) = show.channel(id) else {
+        return at.y;
+    };
+    let reports = cx
+        .mirror
+        .host()
+        .map_or(&[][..], |(report, _)| report.preamps.as_slice());
+    let found = of_channel(show, reports, channel);
+    let rect = Rect::from_min_size(at, Vec2::new(width, 3.0 * ROW + space::S8));
+    let mut inner = ui.new_child(UiBuilder::new().max_rect(rect));
+    inner.spacing_mut().item_spacing = Vec2::new(space::S4, space::S4);
+    match found {
+        None => {
+            inner.horizontal(|ui| {
+                label(ui, "Preamp");
+                text(ui, "Digital trim only", Role::Body, Token::Dim);
+            });
+        }
+        Some(found) => controls(&mut inner, cx, &found),
+    }
+    inner.min_rect().bottom() + space::S10
+}
+
+fn label(ui: &mut Ui, words: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(LABEL, ROW), Sense::hover());
+    paint_text(
+        ui,
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        words,
+        Role::Body,
+        Token::Dim,
+        rect.width(),
+    );
+}
+
+/// The title row, the value row and the note of a channel's preamp.
+fn controls(ui: &mut Ui, cx: &mut Cx<'_>, found: &ChannelPreamp<'_>) {
+    let report = found.report;
+    let preamp = found.preamp;
+    let online = found.online();
+    let enabled = cx.online && online && report.owner;
+    let values = found.values();
+    let value_token = if online { Token::Text } else { Token::Faint };
+    ui.horizontal(|ui| {
+        label(ui, "Preamp");
+        text(ui, report.name.clone(), Role::Body, Token::Text);
+        if !online {
+            text(ui, "Offline", Role::Body, Token::Warn);
+        } else if !report.owner {
+            text(ui, "Read-only", Role::Body, Token::Dim);
+        }
+        if found.channels > 1 {
+            let words = format!("Shared: this input feeds {} channels", found.channels);
+            text(ui, words, Role::Body, Token::Dim);
+        }
+    });
+    let set = |cx: &mut Cx<'_>, value| {
+        cx.transact(vec![Edit::SetPreamp {
+            preamp: preamp.id,
+            value,
+        }]);
+    };
+    ui.horizontal(|ui| {
+        label(ui, "Gain");
+        let offer = &report.offer;
+        if !offer.gain.is_empty() {
+            let gain = preamp.values.gain_db;
+            if let Some(db) = step_button(ui, "−", gain_step(offer, gain, false), enabled) {
+                set(cx, PreampValue::Gain(db));
+            }
+            text(ui, gain_text(values.gain_db), Role::Mono, value_token);
+            if let Some(db) = step_button(ui, "+", gain_step(offer, gain, true), enabled) {
+                set(cx, PreampValue::Gain(db));
+            }
+        }
+        ui.add_space(space::S8);
+        if offer.pad && toggle(ui, "Pad", enabled, values.pad, Token::Text, None).clicked() {
+            set(cx, PreampValue::Pad(!preamp.values.pad));
+        }
+        if offer.phantom && phantom(ui, Id::new(("phantom", preamp.id)), enabled, values.phantom) {
+            set(cx, PreampValue::Phantom(!preamp.values.phantom));
+        }
+        if offer.high_pass.is_some() {
+            ui.add_space(space::S8);
+            let on = values.high_pass_hz.is_some();
+            if toggle(ui, "HPF", enabled, on, Token::Text, None).clicked() {
+                let hz = match preamp.values.high_pass_hz {
+                    Some(_) => None,
+                    None => offer.nearest_high_pass(Some(80.0)),
+                };
+                set(cx, PreampValue::HighPass(hz));
+            }
+            if let (Some(hz), Some(shown)) = (preamp.values.high_pass_hz, values.high_pass_hz) {
+                if let Some(next) = step_button(ui, "−", high_pass_step(offer, hz, false), enabled)
+                {
+                    set(cx, PreampValue::HighPass(Some(next)));
+                }
+                text(ui, format!("{shown:.0} Hz"), Role::Mono, value_token);
+                if let Some(next) = step_button(ui, "+", high_pass_step(offer, hz, true), enabled) {
+                    set(cx, PreampValue::HighPass(Some(next)));
+                }
+            }
+        }
+    });
+    if !online {
+        note(
+            ui,
+            "Offline. The show keeps these values; the owner sends them when the device is back.",
+            Token::Dim,
+        );
+    } else if !report.owner {
+        note(
+            ui,
+            "Another controller sets this preamp. Use the channel's trim here.",
+            Token::Dim,
+        );
+    }
+}
+
+/// A − or + button that gives `next` on a click, if there is one.
+fn step_button(ui: &mut Ui, word: &str, next: Option<f32>, enabled: bool) -> Option<f32> {
+    let enabled = enabled && next.is_some();
+    button(ui, word, ButtonKind::Outline, enabled)
+        .clicked()
+        .then_some(next)
+        .flatten()
+}
+
+/// The phantom power button: lit while `on`. A press that is held for
+/// [`HOLD`] seconds returns true once; the button fills as the press goes
+/// on. A click alone returns false.
+fn phantom(ui: &mut Ui, id: Id, enabled: bool, on: bool) -> bool {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(56.0, ROW), Sense::hover());
+    toggle_at(ui, rect, id, "48V", enabled, on, Token::Warn);
+    // Drag sense: egui ends a click-only press after its click time.
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let response = ui
+        .interact(rect, id.with("hold"), sense)
+        .on_hover_text("Hold for 1 s to switch phantom power");
+    let now = ui.input(|input| input.time);
+    // The time the press started, and true once it has switched.
+    let mut press: Option<(f64, bool)> = ui.data(|data| data.get_temp(id));
+    let mut switched = false;
+    if enabled && response.is_pointer_button_down_on() {
+        let (start, done) = press.get_or_insert((now, false));
+        let progress = ((now - *start) / HOLD).clamp(0.0, 1.0);
+        if progress >= 1.0 && !*done {
+            *done = true;
+            switched = true;
+        }
+        #[allow(clippy::cast_possible_truncation, reason = "a fraction from 0 to 1")]
+        let fill = Rect::from_min_size(
+            rect.left_bottom() - Vec2::new(0.0, 3.0),
+            Vec2::new(rect.width() * progress as f32, 3.0),
+        );
+        ui.painter()
+            .rect_filled(fill, radius::SMALL, Token::Accent.color());
+        ui.ctx().request_repaint();
+    } else {
+        press = None;
+    }
+    ui.data_mut(|data| match press {
+        Some(press) => {
+            data.insert_temp(id, press);
+        }
+        None => data.remove::<(f64, bool)>(id),
+    });
+    switched
+}
+
+/// The gain readout of a mixer column, in dB with no unit (`39.6`): the
+/// preamp gain of the channel's input, or `None` without a preamp.
+/// Offline, the show's value, and false.
+pub fn readout(cx: &Cx<'_>, show: &Show, channel: &Channel) -> Option<(String, bool)> {
+    let (report, _) = cx.mirror.host()?;
+    let found = of_channel(show, &report.preamps, channel)?;
+    Some((format!("{:.1}", found.values().gain_db), found.online()))
+}

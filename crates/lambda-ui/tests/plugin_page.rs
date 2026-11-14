@@ -230,6 +230,7 @@ fn the_plugin_page_shows_the_rack_latency() {
         }],
         redundancy: None,
         devices: None,
+        preamps: Vec::new(),
     };
     fake.send_host(report(24));
     let (mut ui, painted) = open_page(&fake);

@@ -407,7 +407,7 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
     body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
     let [input, _, post] = peaks(cx, view.strip, view.width);
     chips(&mut body, cx, show, &view);
-    input_meter(&mut body, cx, &input);
+    input_meter(&mut body, cx, show, view.strip, &input);
     slots(&mut body, cx, show, &view);
     toggles(&mut body, cx, show, &view);
     mix_toggle(&mut body, cx, show, &view);
@@ -1343,8 +1343,10 @@ fn chips(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
     }
 }
 
-/// `in` and a horizontal segmented meter of the input tap.
-fn input_meter(ui: &mut Ui, cx: &Cx<'_>, input: &[Peak]) {
+/// `in` and a horizontal segmented meter of the input tap. A channel
+/// whose input has a remote preamp reads its gain at the right, in dB
+/// (faint while the device is offline).
+fn input_meter(ui: &mut Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, input: &[Peak]) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), LINE), Sense::hover());
     let label = paint_text(
         ui,
@@ -1355,9 +1357,33 @@ fn input_meter(ui: &mut Ui, cx: &Cx<'_>, input: &[Peak]) {
         Token::Dim,
         f32::INFINITY,
     );
+    let channel = match strip {
+        StripRef::Channel(id) => show.channel(id).ok(),
+        StripRef::Bus(_) => None,
+    };
+    let gain = channel.and_then(|channel| crate::screens::preamp::readout(cx, show, channel));
+    let right = gain.map_or(rect.right(), |(gain, online)| {
+        let token = if online { Token::Dim } else { Token::Faint };
+        let reading = paint_text(
+            ui,
+            rect.right_center(),
+            Align2::RIGHT_CENTER,
+            &gain,
+            Role::Mono,
+            token,
+            f32::INFINITY,
+        );
+        ui.interact(
+            reading,
+            ui.id().with(("preamp-gain", strip)),
+            Sense::hover(),
+        )
+        .on_hover_text("Preamp gain, dB");
+        reading.left() - space::S4
+    });
     let meter = Rect::from_min_max(
         Pos2::new(label.right() + space::S6, rect.center().y - 3.0),
-        Pos2::new(rect.right(), rect.center().y + 3.0),
+        Pos2::new(right, rect.center().y + 3.0),
     );
     horizontal_meter(ui, meter, input, cx.now, cx.online);
 }

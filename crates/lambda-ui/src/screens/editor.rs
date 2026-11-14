@@ -13,7 +13,8 @@
 //! with its send. A stereo channel's input popout also has its stereo mode
 //! and width.
 //! [`View::insert`](crate::app::View::insert) selects the block: `None` is
-//! the input.
+//! the input. Under the header, a channel has its remote preamp part
+//! ([`preamp::part`]).
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
@@ -31,7 +32,7 @@ use crate::screens::strip::{
     Base, FaderLook, SlotState, base_param, fader, find_send, input_label, paint_rail, peaks,
     placeholder_text, rail_colour, reduction, rejected, safe_mark, verb_target, width_name,
 };
-use crate::screens::{fx, inserts, plugin};
+use crate::screens::{fx, inserts, plugin, preamp};
 use crate::theme::widgets::{
     ButtonKind, ChipTone, button, card, chip, dashed_rect, galley, inline_slider, note,
     paint_state, paint_text, slider, text, text_field, toggle, toggle_at, two_step,
@@ -133,6 +134,14 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     header_row(ui, cx, show, strip, header);
     let mut top = header.bottom() + space::S10;
     top = reasons(
+        ui,
+        cx,
+        show,
+        strip,
+        Pos2::new(area.left(), top),
+        area.width(),
+    );
+    top = preamp::part(
         ui,
         cx,
         show,
