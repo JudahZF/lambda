@@ -31,9 +31,13 @@ pub struct FakePreamps(Arc<Mutex<Device>>);
 struct Due {
     index: u16,
     value: PreampValue,
-    due: Instant,
+    at: Instant,
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is a test switch of its own"
+)]
 struct Device {
     /// The values of each preamp, as the device holds them.
     values: Vec<PreampValues>,
@@ -325,7 +329,7 @@ impl PreampBackend for FakePreamps {
             device.waiting.push(Due {
                 index: *input,
                 value,
-                due: Instant::now() + wait,
+                at: Instant::now() + wait,
             });
         }
     }
@@ -335,7 +339,7 @@ impl PreampBackend for FakePreamps {
         let now = Instant::now();
         let (due, waiting): (Vec<Due>, Vec<Due>) = std::mem::take(&mut device.waiting)
             .into_iter()
-            .partition(|value| value.due <= now);
+            .partition(|value| value.at <= now);
         device.waiting = waiting;
         for value in due {
             device.apply(value.index, value.value);

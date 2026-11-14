@@ -248,10 +248,7 @@ fn controls(ui: &mut Ui, cx: &mut Cx<'_>, found: &ChannelPreamp<'_>, trim_db: f3
         }
         if offer.phantom && phantom(ui, Id::new(("phantom", preamp.id)), enabled, values.phantom) {
             // While the device differs, the press applies the show's value.
-            let on = match report.phantom_differs {
-                Some(show) => show,
-                None => !preamp.values.phantom,
-            };
+            let on = report.phantom_differs.unwrap_or(!preamp.values.phantom);
             set(cx, PreampValue::Phantom(on));
         }
         if offer.high_pass.is_some() {
@@ -290,31 +287,8 @@ fn controls(ui: &mut Ui, cx: &mut Cx<'_>, found: &ChannelPreamp<'_>, trim_db: f3
         text(ui, "Trim", Role::Body, Token::Dim);
         text(ui, offset_text(trim_db), Role::Mono, Token::Text);
     });
-    if let (Some(show), true) = (report.phantom_differs, online) {
-        ui.horizontal(|ui| {
-            label(ui, "");
-            let words = format!(
-                "48 V differs: show {}, device {}. Hold 48V to apply the show's value.",
-                on_off(show),
-                on_off(values.phantom)
-            );
-            text(ui, words, Role::Body, Token::Warn);
-            if button(ui, "Keep the device's 48 V", ButtonKind::Outline, enabled).clicked() {
-                set(cx, PreampValue::Phantom(values.phantom));
-            }
-        });
-    }
-    if !report.unconfirmed.is_empty() && online {
-        let words: Vec<String> = report
-            .unconfirmed
-            .iter()
-            .map(|value| value_text(*value))
-            .collect();
-        let words = format!(
-            "Not confirmed by the device: {}. The host sends it again.",
-            words.join(", ")
-        );
-        note(ui, &words, Token::Warn);
+    if online {
+        device_notes(ui, cx, found, enabled);
     }
     if !online {
         note(
@@ -328,6 +302,41 @@ fn controls(ui: &mut Ui, cx: &mut Cx<'_>, found: &ChannelPreamp<'_>, trim_db: f3
             "Another controller sets this preamp. Use the channel's trim here.",
             Token::Dim,
         );
+    }
+}
+
+/// The rows of a device that differs from what the show and the host
+/// want: "48 V differs", with "Keep the device's 48 V", and the values that
+/// the device has not confirmed.
+fn device_notes(ui: &mut Ui, cx: &mut Cx<'_>, found: &ChannelPreamp<'_>, enabled: bool) {
+    let report = found.report;
+    let values = found.values();
+    if let Some(show) = report.phantom_differs {
+        ui.horizontal(|ui| {
+            label(ui, "");
+            let words = format!(
+                "48 V differs: show {}, device {}. Hold 48V to apply the show's value.",
+                on_off(show),
+                on_off(values.phantom)
+            );
+            text(ui, words, Role::Body, Token::Warn);
+            if button(ui, "Keep the device's 48 V", ButtonKind::Outline, enabled).clicked() {
+                cx.transact(vec![Edit::SetPreamp {
+                    preamp: found.preamp.id,
+                    value: PreampValue::Phantom(values.phantom),
+                }]);
+            }
+        });
+    }
+    if !report.unconfirmed.is_empty() {
+        let words: Vec<String> = (report.unconfirmed.iter())
+            .map(|value| value_text(*value))
+            .collect();
+        let words = format!(
+            "Not confirmed by the device: {}. The host sends it again.",
+            words.join(", ")
+        );
+        note(ui, &words, Token::Warn);
     }
 }
 

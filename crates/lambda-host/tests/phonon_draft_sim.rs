@@ -12,6 +12,8 @@
 //! it is in effect, of the pad at once. A test can make it lose every set
 //! or send malformed messages.
 
+#![allow(clippy::float_cmp, reason = "the Phonon's gains are exact tenths")]
+
 use std::collections::BTreeMap;
 use std::num::NonZeroU16;
 use std::sync::Arc;

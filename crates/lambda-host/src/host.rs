@@ -3534,6 +3534,7 @@ mod tests {
     /// edits is refused; a committed transaction of one phantom edit is
     /// the operator's action, and the device switches.
     #[test]
+    #[allow(clippy::float_cmp, reason = "the fake device's gains are exact")]
     fn only_a_lone_phantom_transaction_switches_the_device() {
         without_jack(
             "host::tests::only_a_lone_phantom_transaction_switches_the_device",
@@ -3628,6 +3629,7 @@ mod tests {
     /// Tunnel clock, the pass removes the backend and clears the offset; a
     /// later step changes no engine input.
     #[test]
+    #[allow(clippy::float_cmp, reason = "the fake device's gains are exact")]
     fn the_draft_backend_goes_when_the_show_leaves_the_tunnel_clock() {
         without_jack(
             "host::tests::the_draft_backend_goes_when_the_show_leaves_the_tunnel_clock",
