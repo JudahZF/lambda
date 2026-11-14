@@ -89,6 +89,7 @@ fn show(plugins: &[Plug]) -> (Show, Vec<FxId>) {
                 tap: DirectTap::PreFader,
             },
             output: IoChannel(u16::try_from(input).unwrap()),
+            group: None,
         });
     }
     show.channels = vec![a, b];

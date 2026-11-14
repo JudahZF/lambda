@@ -75,6 +75,7 @@ fn add_bus(show: &mut Show, width: Width, output: Option<u16>) -> BusId {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Bus(id),
             output: IoChannel(output),
+            group: None,
         });
     }
     id
@@ -479,6 +480,7 @@ fn mixer_show() -> (Show, u16) {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: IoChannel(3),
+        group: None,
     });
     add_fx(&mut show, StripRef::Bus(fx_return), FxKind::Reverb, &[]);
     add_fx(&mut show, StripRef::Bus(main), FxKind::Compressor, &[]);
@@ -553,6 +555,7 @@ fn mixer_show() -> (Show, u16) {
                 tap,
             },
             output: IoChannel(output),
+            group: None,
         });
     }
     (show, input)
@@ -618,6 +621,7 @@ fn every_output_plays_at_the_declared_latency() {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: IoChannel(2),
+        group: None,
     });
     let config = plan_config(1, 4);
     let mut rig = Rig::new(compile(1, &show, config, 2, None), 2);
@@ -657,6 +661,40 @@ fn every_output_plays_at_the_declared_latency() {
     let output = rig.block(&impulse);
     assert_eq!(arrivals(&output), [Some(32); 4]);
     assert!(output.iter().all(|side| (side[32] - 0.5).abs() < 1e-6));
+
+    // In its own alignment group, the fast bus plays at its own latency;
+    // the default group keeps the delayed bus and the cue bus at 32.
+    rig.plan.apply(
+        solo.expect("solo slot"),
+        lambda_model::ParamValue::Solo(Solo::Off),
+    );
+    let group = lambda_model::AlignmentGroupId::generate();
+    show.apply(&[
+        lambda_model::Edit::AddAlignmentGroup(lambda_model::AlignmentGroup {
+            id: group,
+            name: "Fast".into(),
+            fixed_us: None,
+        }),
+        lambda_model::Edit::SetOutputGroup {
+            output: IoChannel(1),
+            group: Some(group),
+        },
+    ])
+    .expect("group edits");
+    rig.switch(compile(3, &show, config, 2, Some(&rig.plan)));
+    let latencies: Vec<_> = (rig.plan.group_latencies(0).iter())
+        .map(|group| (group.group, group.latency))
+        .collect();
+    assert_eq!(latencies, [(None, 64 + 32), (Some(group), 64)]);
+    assert_eq!(rig.plan.latency(), 32);
+    // The fast bus's output delay changes its stage count: the strip fades
+    // up after the install (5 ms, under 5 blocks).
+    for _ in 0..8 {
+        rig.block(&silence);
+    }
+    let output = rig.block(&impulse);
+    assert_eq!(arrivals(&output), [Some(32), Some(0), Some(32), Some(32)]);
+    assert!((output.channel(1)[0] - 0.5).abs() < 1e-6);
 }
 
 /// Any strip can be soloed, so an output of the cue bus makes the declared
@@ -674,6 +712,7 @@ fn a_cue_output_makes_latency_cover_every_strip() {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: IoChannel(1),
+        group: None,
     });
     let layout = Layout::new(&show, config, crate::FxKinds::ALL);
     assert_eq!(layout.latency(), 32);
@@ -693,6 +732,7 @@ fn bus_input_meters_and_mono_afl_use_the_bus_signal() {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: IoChannel(1),
+        group: None,
     });
     let mut rig = Rig::new(compile(1, &show, plan_config(1, 3), 1, None), 1);
     let mut input = Planar::new(1, usize::from(FRAMES));
@@ -881,6 +921,7 @@ fn channel_direct_taps_have_their_signal_and_the_declared_latency() {
                     tap,
                 },
                 output: IoChannel(output),
+                group: None,
             });
         }
         // A second channel without a pre-insert output keeps no extra buffer.
@@ -982,6 +1023,7 @@ fn direct_output_compensation_carries_by_channel_tap_and_destination() {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Direct { channel: id, tap },
             output: IoChannel(output),
+            group: None,
         });
     }
     let config = plan_config(2, 7);

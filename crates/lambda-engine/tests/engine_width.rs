@@ -94,6 +94,7 @@ fn show(channel: ChannelId, width: Width) -> Show {
     let output = |source, n| OutputPatch {
         source,
         output: IoChannel(n),
+        group: None,
     };
     show.patch.outputs = vec![
         output(
@@ -302,6 +303,7 @@ fn a_width_change_ends_the_rack_and_opens_one_at_the_new_width() {
             tap: DirectTap::PreFader,
         },
         output: IoChannel(0),
+        group: None,
     });
     let fake = FakeRacks::new();
     let block = BlockFrames::new(BLOCK).unwrap();

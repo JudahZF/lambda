@@ -60,10 +60,12 @@ fn show(limited: bool) -> Show {
         OutputPatch {
             source: OutputSource::Bus(main.id),
             output: IoChannel(0),
+            group: None,
         },
         OutputPatch {
             source: OutputSource::Bus(aux.id),
             output: IoChannel(1),
+            group: None,
         },
     ]);
     show.channels.push(vox);

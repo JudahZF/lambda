@@ -30,7 +30,7 @@ pub use aes67::{
 };
 pub use capabilities::{
     Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
-    DEFAULT_CHANNEL_DELAY_MS, DspLoad, EngineKind, FxSupport, KeyLag, MeterSupport,
+    DEFAULT_CHANNEL_DELAY_MS, DspLoad, EngineKind, FxSupport, GroupLatency, KeyLag, MeterSupport,
 };
 pub use editor::{
     EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,

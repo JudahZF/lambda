@@ -119,6 +119,7 @@ fn show(ids: Ids, eq_disabled: bool, limiter_disabled: bool) -> Show {
     let output = |source, n| OutputPatch {
         source,
         output: IoChannel(n),
+        group: None,
     };
     show.patch.outputs = vec![
         output(OutputSource::Bus(ids.main), 0),

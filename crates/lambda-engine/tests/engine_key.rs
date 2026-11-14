@@ -95,6 +95,7 @@ fn direct(show: &mut Show, channel: ChannelId, output: u16) {
             tap: DirectTap::PostFader,
         },
         output: IoChannel(output),
+        group: None,
     });
 }
 
@@ -372,6 +373,7 @@ fn keyed_show() -> Show {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Bus(main_id),
         output: IoChannel(0),
+        group: None,
     });
     direct(&mut show, a, 1);
     show.validate().expect("the keyed show is valid");

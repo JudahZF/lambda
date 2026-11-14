@@ -73,6 +73,7 @@ fn show() -> (Show, Vec<FxId>) {
                 tap: DirectTap::PreFader,
             },
             output: IoChannel(index),
+            group: None,
         });
         show.channels.push(channel);
     }

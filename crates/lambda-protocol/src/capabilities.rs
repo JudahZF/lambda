@@ -1,6 +1,6 @@
 //! Engine capabilities: what an engine runs and what it admits.
 
-use lambda_model::{BusProfile, DirectTap, FxId, FxKind, PacketTime, SampleRate};
+use lambda_model::{AlignmentGroupId, BusProfile, DirectTap, FxId, FxKind, PacketTime, SampleRate};
 use minicbor::{Decode, Encode};
 
 use crate::editor::EditorMode;
@@ -163,7 +163,8 @@ pub struct Capabilities {
     /// Key 2: the block size, in frames.
     #[n(2)]
     pub block_frames: u16,
-    /// Key 3: the declared engine latency, input to output, in samples.
+    /// Key 3: the declared engine latency, input to output, in samples:
+    /// the largest latency of the alignment groups ([`Capabilities::groups`]).
     /// With the AES67 clock it includes the receive delay D.
     /// Path alignment and Tunnel flow budgets use it.
     #[n(3)]
@@ -217,6 +218,33 @@ pub struct Capabilities {
     /// not, as on the Qubit role; the show keeps its taps.
     #[n(20)]
     pub loudness: Option<LoudnessSupport>,
+    /// Key 16: the latency of each output alignment group, the default
+    /// group first, then the show's groups in order. Empty: the engine has
+    /// no alignment groups, and every output plays at key 3.
+    #[cbor(n(16), default, skip_if = "Vec::is_empty")]
+    pub groups: Vec<GroupLatency>,
+}
+
+/// The latency of one output alignment group. CDDL `group-latency`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct GroupLatency {
+    /// Key 0: the group, or `None`: the default group.
+    #[n(0)]
+    pub group: Option<AlignmentGroupId>,
+    /// Key 1: the latency that the group's outputs play at, input to
+    /// output, in samples, as [`Capabilities::latency`].
+    #[n(1)]
+    pub latency: u32,
+    /// Key 2: the fixed latency of the group, in samples, with the AES67
+    /// receive delay as key 1. Absent: automatic.
+    #[n(2)]
+    pub fixed: Option<u32>,
+    /// Key 3: true if the longest path of the group is over its fixed
+    /// latency: the group plays at `latency`, more than `fixed`. Absent
+    /// while false.
+    #[cbor(n(3), default, skip_if = "std::ops::Not::not")]
+    pub over: bool,
 }
 
 /// The largest channel alignment delay of an engine that does not state one

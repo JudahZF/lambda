@@ -778,6 +778,37 @@ edit needs a new plan, so enabling can be `Rejected` (a DSP budget reason
 names the instance). Scenes do not hold the state. Show an insert as
 disabled from this flag, before placeholder and bypass.
 
+### Alignment groups and compensation off
+
+The engine aligns every bus's sources, and aligns the outputs of each
+output alignment group among themselves (architecture section 5,
+"Alignment groups"). The patch holds the groups (`Patch` key 2, at most 16,
+each with a stable ID, a name and an optional fixed latency in µs) and the
+default group's fixed latency (key 3); an output patch entry names its
+group (`OutputPatch` key 2, absent: the default group). The edits, each in
+a transaction:
+
+- `AddAlignmentGroup` (80), `RenameAlignmentGroup` (81, no plan) and
+  `RemoveAlignmentGroup` (82: its outputs return to the default group);
+- `SetOutputGroup` (83): the output patch entry that starts at an output
+  channel, into a group or the default group; `NotPatched` (71) if no
+  entry starts there;
+- `SetGroupLatency` (84): a fixed latency in µs (0 to 100 000, else
+  `FixedLatency`, 70), or automatic, for a group or the default group;
+- `SetFxUncompensated` (85): `FxInstance` key 8. The FX still delays its
+  own audio, but no other path waits for it, so its strip arrives late by
+  that latency. Structure, as disabled: scenes do not hold it.
+
+More than 16 groups is `TooManyAlignmentGroups` (69); a group that does
+not exist is `NotFound` with `object-ref` 20. The capabilities list the
+latency of each group (key 16, the default group first): the latency that
+its outputs play at, its fixed latency, and `over` while the longest path
+is over the fixed latency; key 3 stays the largest. Show a group's latency
+from that list. A send's tap is a parameter; where the bus takes its
+pre-fader sources before the inserts and the sending strip's inserts have
+latency, a change of the tap makes a new plan, so the capabilities can
+change after the `Set`.
+
 ### Signal generator and talkback
 
 The show holds one generator (`Show` key 21) and one talkback (key 22),

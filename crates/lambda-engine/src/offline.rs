@@ -224,6 +224,7 @@ mod tests {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Bus(main.id),
             output: IoChannel(0),
+            group: None,
         });
         show.buses.push(main);
         show

@@ -295,6 +295,7 @@ pub fn add_bus(show: &Show, form: NewBus, outputs: u16) -> Vec<Edit> {
         edits.push(Edit::PatchOutput(OutputPatch {
             source: OutputSource::Bus(id),
             output,
+            group: None,
         }));
     }
     edits
@@ -994,6 +995,7 @@ pub fn template_of(
                 params: fx.params.clone(),
                 bypass: fx.bypass,
                 disabled: fx.disabled,
+                uncompensated: fx.uncompensated,
             }))
         })
         .collect::<Result<Vec<_>, ModelError>>()?;
@@ -1630,6 +1632,7 @@ mod tests {
                     params: ParamValues::default(),
                     bypass: false,
                     disabled: false,
+                    uncompensated: false,
                 }),
                 None,
                 Some(TemplateFx {
@@ -1637,6 +1640,7 @@ mod tests {
                     params: ParamValues::default(),
                     bypass: false,
                     disabled: false,
+                    uncompensated: false,
                 }),
             ],
         };
@@ -1846,6 +1850,7 @@ mod tests {
                     params: eq.params,
                     bypass: true,
                     disabled: false,
+                    uncompensated: false,
                 })
             ],
             "the plug-in's position and the empty ones after it go"

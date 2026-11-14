@@ -84,14 +84,18 @@
 //!
 //! - The latency of a strip is the fixed FX latency of its inserts (also
 //!   when bypassed: a bypassed insert delays by its latency) plus, for a
-//!   bus, the latest arrival of its sources.
+//!   bus, the latest arrival of its sources. Its aligned latency leaves out
+//!   uncompensated FX: alignment uses it; keys and fills use the real one.
 //! - Each bus source has a compensation delay, so that all sources of a bus
-//!   arrive aligned.
-//! - Every output plays at the plan latency ([`Layout::latency`]): the
-//!   longest path to any output. A bus or direct output delays its signal; the
-//!   cue bus delays each solo source and its idle source. If an output plays
-//!   the cue bus, the plan latency covers every strip, because any strip can
-//!   be soloed. The runtime adds one block.
+//!   arrive aligned, each at the tap that its send uses now.
+//! - Every output plays at the latency of its alignment group
+//!   ([`Plan::group_latencies`]): the longest path to an output of the
+//!   group, or the group's fixed latency less one block if that is longer.
+//!   A bus or direct output delays its signal; the cue bus delays each solo
+//!   source and its idle source. If an output of a group plays the cue bus,
+//!   the group's paths cover every strip, because any strip can be soloed.
+//!   The plan latency ([`Layout::latency`]) is the largest group latency.
+//!   The runtime adds one block.
 //! - A pre-insert direct tap has zero compensated latency. Other direct
 //!   taps have the channel insert latency. Placeholder inserts have no
 //!   kernel, latency or cost and leave samples unchanged. A disabled insert

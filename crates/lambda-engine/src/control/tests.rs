@@ -376,6 +376,7 @@ fn direct_output_budget_rejections_name_the_channel() {
         let patch = lambda_model::OutputPatch {
             source: OutputSource::Direct { channel: id, tap },
             output: lambda_model::IoChannel(0),
+            group: None,
         };
         let mut out = Vec::new();
         let response = engine.control.handle(
@@ -1501,6 +1502,7 @@ fn unadmitted_start_keeps_the_show_runs_silence_and_recovers_after_an_edit() {
         show.patch.outputs.push(lambda_model::OutputPatch {
             source: OutputSource::Bus(bus_id),
             output: lambda_model::IoChannel(output),
+            group: None,
         });
     }
     show.buses.push(bus);
@@ -1620,6 +1622,7 @@ fn a_width_change_over_the_budget_keeps_the_running_plan_and_the_audio() {
             tap: lambda_model::DirectTap::PostFader,
         },
         output: lambda_model::IoChannel(0),
+        group: None,
     });
     let mut config = config(8, None);
     // Every op of the show is free, but a stereo strip needs more than the
@@ -1703,6 +1706,7 @@ fn preset_requests_are_answered_with_and_without_a_store() {
             bypass: false,
             plugin: None,
             disabled: false,
+            uncompensated: false,
         }),
     };
     let factory = factory_presets().next().unwrap();
@@ -2162,10 +2166,12 @@ fn listen_show() -> (Show, lambda_model::FxId) {
             tap: DirectTap::PostFader,
         },
         output: lambda_model::IoChannel(0),
+        group: None,
     });
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: lambda_model::IoChannel(2),
+        group: None,
     });
     let fx = compressor.id;
     show.channels.extend([music, voice]);

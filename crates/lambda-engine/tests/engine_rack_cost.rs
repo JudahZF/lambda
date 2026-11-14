@@ -56,6 +56,7 @@ fn show() -> (Show, FxId) {
             tap: DirectTap::PreFader,
         },
         output: IoChannel(0),
+        group: None,
     });
     show.channels.push(channel);
     show.validate().expect("a valid show");

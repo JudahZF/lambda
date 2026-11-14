@@ -984,6 +984,7 @@ mod tests {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Bus(main.id),
             output: IoChannel(0),
+            group: None,
         });
         let (main_id, aux_id) = (main.id, aux.id);
         show.channels.push(kick);

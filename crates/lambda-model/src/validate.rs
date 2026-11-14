@@ -16,7 +16,7 @@ use crate::id::{BusId, FxId, ObjectRef, StripRef};
 use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
 use crate::loudness::{LOUDNESS_TARGET_LUFS, MAX_LOUDNESS_TAPS, TRUE_PEAK_LIMIT_DB};
 use crate::param::{BusParam, ChannelParam, CueParam, ParamRef, ParamValue, ValueSpec};
-use crate::patch::DirectTap;
+use crate::patch::{DirectTap, MAX_ALIGNMENT_GROUPS, MAX_FIXED_LATENCY_US};
 use crate::scene::{GroupSet, RecallScope, StripSet};
 use crate::show::{CueSource, Show};
 use crate::softkey::{MAX_SOFT_KEYS, SoftKeyAction};
@@ -42,7 +42,9 @@ impl Show {
     /// each side-chain key is on a kind
     /// that takes one, names a strip that exists and makes no cycle through
     /// sends and keys, the AES67 streams fit the AES67
-    /// channels without overlap, the layers are in their limits and name
+    /// channels without overlap, the alignment groups are at most
+    /// [`MAX_ALIGNMENT_GROUPS`] with fixed latencies in range and outputs
+    /// name only groups that exist, the layers are in their limits and name
     /// only strips that exist, the destinations of the generator and
     /// talkback exist and occur once, the scene pointers name scenes that
     /// exist, and each soft key's action fits a target that exists. The
@@ -134,7 +136,13 @@ impl Show {
             .chain(self.dcas.iter().map(|dca| ObjectRef::Dca(dca.id)))
             .chain(self.mute_groups.iter().map(|g| ObjectRef::MuteGroup(g.id)))
             .chain(self.soft_keys.iter().map(|key| ObjectRef::SoftKey(key.id)))
-            .chain(self.preamps.iter().map(|p| ObjectRef::Preamp(p.id)));
+            .chain(self.preamps.iter().map(|p| ObjectRef::Preamp(p.id)))
+            .chain(
+                self.patch
+                    .groups
+                    .iter()
+                    .map(|g| ObjectRef::AlignmentGroup(g.id)),
+            );
         let mut seen = HashSet::new();
         for object in objects {
             if !seen.insert(object.uuid()) {
@@ -378,6 +386,20 @@ impl Show {
                     return Err(ModelError::OutputConflict(crate::patch::IoChannel(channel)));
                 }
             }
+            if let Some(group) = output.group {
+                self.patch.group(group)?;
+            }
+        }
+        let groups = &self.patch.groups;
+        if groups.len() > MAX_ALIGNMENT_GROUPS {
+            return Err(ModelError::TooManyAlignmentGroups(
+                u32::try_from(groups.len()).unwrap_or(u32::MAX),
+            ));
+        }
+        let fixed =
+            (groups.iter().map(|group| group.fixed_us)).chain([self.patch.default_fixed_us]);
+        if let Some(us) = fixed.flatten().find(|&us| us > MAX_FIXED_LATENCY_US) {
+            return Err(ModelError::FixedLatency(us));
         }
         Ok(())
     }

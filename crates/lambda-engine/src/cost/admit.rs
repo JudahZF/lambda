@@ -646,6 +646,7 @@ mod tests {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Bus(bus.id),
             output: IoChannel(u16::MAX),
+            group: None,
         });
         let bus_id = bus.id;
         show.buses.push(bus);
@@ -693,6 +694,7 @@ mod tests {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Cue,
             output: IoChannel(0),
+            group: None,
         });
         for _ in 0..16 {
             let mut source = channel.clone();

@@ -246,6 +246,7 @@ fn best_path_show(device: &str, rate: SampleRate, front_of_house: bool) -> Resul
             tap,
         },
         output: channel(WIRING.from_engine),
+        group: None,
     });
     show.validate().map_err(|e| e.to_string())?;
     Ok(show)

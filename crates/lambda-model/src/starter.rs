@@ -76,6 +76,7 @@ impl Starter {
                 patches.push(Edit::PatchOutput(OutputPatch {
                     source: OutputSource::Bus(main.id),
                     output: IoChannel(0),
+                    group: None,
                 }));
             }
             let id = main.id;
@@ -123,6 +124,7 @@ impl Starter {
                 patches.push(Edit::PatchOutput(OutputPatch {
                     source: OutputSource::Bus(aux.id),
                     output: IoChannel(index),
+                    group: None,
                 }));
             }
             buses.push(aux);
@@ -190,6 +192,7 @@ pub fn standard_template(id: TemplateId) -> ChannelTemplate {
             params: ParamValues::default(),
             bypass,
             disabled: false,
+            uncompensated: false,
         })
     };
     ChannelTemplate {

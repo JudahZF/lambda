@@ -499,6 +499,15 @@ pub struct FxInstance {
     /// and scenes do not hold it. Left out of the document while false.
     #[cbor(n(7), default, skip_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// Key 8: true if the compiler leaves the instance's latency out of
+    /// the alignment ("latency compensation off"). The instance still
+    /// delays its own audio, so its strip arrives late by that latency and
+    /// no other path is padded for it. Structure, as `disabled`: an edit
+    /// sets it ([`crate::Edit::SetFxUncompensated`]), scenes do not hold
+    /// it, templates and presets keep it. Left out of the document while
+    /// false.
+    #[cbor(n(8), default, skip_if = "std::ops::Not::not")]
+    pub uncompensated: bool,
 }
 
 /// Where a side-chain key comes from: a strip at one of its taps. CDDL
@@ -517,8 +526,8 @@ pub struct KeySource {
 }
 
 impl FxInstance {
-    /// A new instance with every parameter at its default, not bypassed and
-    /// not disabled.
+    /// A new instance with every parameter at its default, not bypassed,
+    /// not disabled and compensated.
     /// A [`FxKind::Plugin`] instance gets empty plug-in data; use
     /// [`FxInstance::plugin`] to name the plug-in.
     pub fn new(id: FxId, kind: FxKind, width: Width) -> Self {
@@ -531,6 +540,7 @@ impl FxInstance {
             plugin: (kind == FxKind::Plugin).then(Box::default),
             key: None,
             disabled: false,
+            uncompensated: false,
         }
     }
 

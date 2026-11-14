@@ -46,6 +46,7 @@ fn add_bus(show: &mut Show, width: Width, output: u16) -> BusId {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Bus(id),
         output: IoChannel(output),
+        group: None,
     });
     id
 }
@@ -87,6 +88,7 @@ fn a_mute_silences_a_pre_fader_send_but_not_its_pfl() {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: IoChannel(1),
+        group: None,
     });
     show.channels[0]
         .sends

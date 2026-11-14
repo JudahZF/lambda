@@ -140,7 +140,11 @@ pub fn output_click(show: &Show, source: OutputSource, output: IoChannel) -> Vec
     if patched {
         vec![Edit::UnpatchOutput(output)]
     } else {
-        vec![Edit::PatchOutput(OutputPatch { source, output })]
+        vec![Edit::PatchOutput(OutputPatch {
+            source,
+            output,
+            group: None,
+        })]
     }
 }
 
@@ -155,7 +159,13 @@ pub fn output_range(
         .iter()
         .map(|source| (*source, source_width(show, *source)));
     ranges(widths, first, count)
-        .map(|(source, output)| Edit::PatchOutput(OutputPatch { source, output }))
+        .map(|(source, output)| {
+            Edit::PatchOutput(OutputPatch {
+                source,
+                output,
+                group: None,
+            })
+        })
         .collect()
 }
 
@@ -820,11 +830,13 @@ mod tests {
             [
                 Edit::PatchOutput(OutputPatch {
                     source: main,
-                    output: IoChannel(0)
+                    output: IoChannel(0),
+                    group: None,
                 }),
                 Edit::PatchOutput(OutputPatch {
                     source: aux,
-                    output: IoChannel(2)
+                    output: IoChannel(2),
+                    group: None,
                 }),
             ]
         );

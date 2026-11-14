@@ -242,6 +242,7 @@ impl Fixture {
             show.patch.outputs.push(OutputPatch {
                 source: OutputSource::Bus(bus),
                 output: IoChannel(output),
+                group: None,
             });
         }
         show.patch.outputs.push(OutputPatch {
@@ -250,6 +251,7 @@ impl Fixture {
                 tap: DirectTap::PreInsert,
             },
             output: IoChannel(2),
+            group: None,
         });
         let mut stage = Bus::new(
             BusId::generate(),
@@ -285,6 +287,7 @@ impl Fixture {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Cue,
             output: IoChannel(3),
+            group: None,
         });
         let mut dca = Dca::new(DcaId::generate(), "Kit");
         dca.members = vec![
@@ -714,6 +717,7 @@ fn template() -> ChannelTemplate {
             params: ParamValues::defaults(kind),
             bypass: false,
             disabled: false,
+            uncompensated: false,
         })
     };
     ChannelTemplate {

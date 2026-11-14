@@ -429,4 +429,18 @@ pub enum ModelError {
     #[error("a value of {0:?} is out of range")]
     #[n(80)]
     PreampRange(#[n(0)] PreampId),
+    /// The show has more alignment groups than a show may hold
+    /// ([`crate::MAX_ALIGNMENT_GROUPS`]).
+    #[error("the show has {0} alignment groups")]
+    #[n(69)]
+    TooManyAlignmentGroups(#[n(0)] u32),
+    /// A fixed group latency, in µs, is above
+    /// [`crate::MAX_FIXED_LATENCY_US`].
+    #[error("a fixed latency of {0} µs is out of range")]
+    #[n(70)]
+    FixedLatency(#[n(0)] u32),
+    /// No output patch entry starts at this output channel.
+    #[error("no output is patched at {0:?}")]
+    #[n(71)]
+    NotPatched(#[n(0)] IoChannel),
 }

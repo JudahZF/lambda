@@ -451,6 +451,7 @@ pub fn rack_show(plugin: PluginRef, rate: SampleRate) -> (Show, FxId) {
                 tap: DirectTap::PreFader,
             },
             output: IoChannel(index),
+            group: None,
         });
     }
     show.channels = vec![a, b];

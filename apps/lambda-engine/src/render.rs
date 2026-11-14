@@ -234,6 +234,7 @@ mod tests {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Bus(bus.id),
             output: IoChannel(0),
+            group: None,
         });
         show.channels.push(channel);
         show.buses.push(bus);
@@ -404,6 +405,7 @@ mod tests {
                 tap: lambda_model::DirectTap::PostFader,
             },
             output: IoChannel(3),
+            group: None,
         });
         assert_eq!(output_channels(&show).unwrap(), 4);
         show.channels[0].width = Width::Stereo;

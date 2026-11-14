@@ -108,6 +108,10 @@ object_id!(
     /// The ID of a preamp. CDDL `preamp-id`.
     PreampId
 );
+object_id!(
+    /// The ID of an output alignment group. CDDL `alignment-group-id`.
+    AlignmentGroupId
+);
 
 /// A channel or a bus. CDDL `strip-ref`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
@@ -159,6 +163,9 @@ pub enum ObjectRef {
     /// A preamp.
     #[n(30)]
     Preamp(#[n(0)] PreampId),
+    /// An output alignment group.
+    #[n(20)]
+    AlignmentGroup(#[n(0)] AlignmentGroupId),
 }
 
 impl ObjectRef {
@@ -175,7 +182,8 @@ impl ObjectRef {
             | Self::Dca(DcaId(id))
             | Self::MuteGroup(MuteGroupId(id))
             | Self::SoftKey(SoftKeyId(id))
-            | Self::Preamp(PreampId(id)) => id,
+            | Self::Preamp(PreampId(id))
+            | Self::AlignmentGroup(AlignmentGroupId(id)) => id,
         }
     }
 }

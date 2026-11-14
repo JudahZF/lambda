@@ -158,6 +158,20 @@ pub enum NotReady {
     /// counts only once the state is here.
     #[n(6)]
     States(#[n(0)] u32),
+    /// The latencies of an output alignment group differ, in samples. 0
+    /// for a group that one engine does not have.
+    #[n(16)]
+    GroupLatency {
+        /// The group, or `None`: the default group.
+        #[n(0)]
+        group: Option<lambda_model::AlignmentGroupId>,
+        /// The group's latency on the engine in control.
+        #[n(1)]
+        control: u32,
+        /// The group's latency on this engine.
+        #[n(2)]
+        own: u32,
+    },
 }
 
 /// The state of the engine's clock. CDDL `clock-report`.

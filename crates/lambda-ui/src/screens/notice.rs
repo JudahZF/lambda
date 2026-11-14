@@ -101,6 +101,12 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
                 |index| format!("soft key {}", index + 1),
             ),
         ObjectRef::Preamp(id) => format!("preamp {}", short_id(id.0)),
+        ObjectRef::AlignmentGroup(id) => {
+            show.and_then(|show| show.patch.group(id).ok()).map_or_else(
+                || format!("alignment group {}", short_id(id.0)),
+                |group| group.name.clone(),
+            )
+        }
     }
 }
 
@@ -449,6 +455,16 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
                 name(ObjectRef::Preamp(*id))
             )
         }
+        ModelError::TooManyAlignmentGroups(count) => format!(
+            "the show has {count} alignment groups, at most {}",
+            lambda_model::MAX_ALIGNMENT_GROUPS
+        ),
+        ModelError::FixedLatency(us) => format!(
+            "a fixed latency of {:.2} ms is over {} ms",
+            f64::from(*us) / 1000.0,
+            lambda_model::MAX_FIXED_LATENCY_US / 1000
+        ),
+        ModelError::NotPatched(output) => format!("Out {} has no source", io(*output)),
     };
     capitalized(text)
 }
@@ -811,6 +827,11 @@ fn not_ready_text(reason: &NotReady) -> String {
         }
         NotReady::Inputs => "its inputs are not valid".to_owned(),
         NotReady::States(count) => format!("it fetches {count} plug-in states"),
+        NotReady::GroupLatency {
+            group: _,
+            control,
+            own,
+        } => format!("an alignment group's latency is {own} samples, the other engine's {control}"),
     }
 }
 

@@ -63,8 +63,8 @@ pub use fx::{
 };
 pub use groups::{Dca, MAX_DCAS, MAX_MUTE_GROUPS, MuteGroup, SoloMode, combined_fader_db};
 pub use id::{
-    BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, PreampId, SceneId,
-    ShowId, SoftKeyId, StreamId, StripRef, TemplateId,
+    AlignmentGroupId, BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef,
+    PreampId, SceneId, ShowId, SoftKeyId, StreamId, StripRef, TemplateId,
 };
 pub use layer::{Layer, LayerItem, LayerSize, Layers, MAX_LAYER_COLUMNS, MAX_LAYERS};
 pub use loudness::{
@@ -76,7 +76,10 @@ pub use param::{
     BusParam, ChannelParam, CueParam, MAX_RAMP_MS, ParamGroup, ParamRef, ParamSet, ParamValue,
     Ramp, SendParam, ValueSpec, range,
 };
-pub use patch::{DirectTap, InputPatch, IoChannel, OutputPatch, OutputSource, Patch};
+pub use patch::{
+    AlignmentGroup, DirectTap, InputPatch, IoChannel, MAX_ALIGNMENT_GROUPS, MAX_FIXED_LATENCY_US,
+    OutputPatch, OutputSource, Patch,
+};
 pub use preamp::{
     Preamp, PreampSetting, PreampTarget, PreampValue, PreampValues, range as preamp_range,
 };
