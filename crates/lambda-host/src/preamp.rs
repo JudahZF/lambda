@@ -35,6 +35,7 @@
 //! Phonon schema ([`phonon_draft`]). Core Audio is later work.
 
 mod fake;
+pub mod phonon_draft;
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -45,6 +46,7 @@ use lambda_model::{IoChannel, Preamp, PreampTarget, PreampValue, PreampValues};
 use lambda_protocol::{CompensationReport, InputOffset, PreampOffer, PreampReport};
 
 pub use fake::{FAKE_DEVICE, FakePreamps, fake_target};
+pub use phonon_draft::PhononDraft;
 
 /// The ramp of [`Preamps::clear`]: as an insert's mix ramp.
 pub const CLEAR_RAMP: Duration = Duration::from_millis(10);

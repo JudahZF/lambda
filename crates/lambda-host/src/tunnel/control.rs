@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tunnel_device::{Client, ClientError, Device, Pending};
 use tunnel_types::cbor::{self, CborError};
 use tunnel_types::{
-    ChannelRef, DeviceRecord, EndpointRecord, ProtectGroups, ProtectRecord, QueryKind, Route,
-    RouteOp, RouteOpKind, RouteRange, TxnReply,
+    ChannelRef, DeviceRecord, EndpointRecord, FlowRecord, ProtectGroups, ProtectRecord, QueryKind,
+    Route, RouteOp, RouteOpKind, RouteRange, TxnReply,
 };
 
 use super::app::Shared;
@@ -102,6 +102,11 @@ impl TunnelControl {
         query(&self.client, QueryKind::Endpoints, |bytes| {
             cbor::decode(bytes)
         })
+    }
+
+    /// Every flow of the system, with its declared latency.
+    pub fn flows(&self) -> Query<Vec<FlowRecord>> {
+        query(&self.client, QueryKind::Flows, |bytes| cbor::decode(bytes))
     }
 
     /// Every route of the system, in sink channel order.

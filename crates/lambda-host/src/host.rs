@@ -62,7 +62,7 @@ use std::fs;
 use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -165,6 +165,10 @@ pub struct HostConfig {
     /// Development and tests only: a fake preamp device as the preamp
     /// backend (`--fake-preamps N`). `None`: no preamp backend.
     pub fake_preamps: Option<FakePreamps>,
+    /// Development only (`--phonon-draft`): on the Tunnel clock, the
+    /// Phonon preamp backend against the draft schema
+    /// ([`crate::preamp::PhononDraft`]). Ignored with `fake_preamps`.
+    pub phonon_draft: bool,
 }
 
 /// Where the cost model of the running engine comes from.
@@ -369,6 +373,7 @@ impl Host {
     /// The data directory, the settings or the running show cannot be
     /// read, calibration or the engine did not start, or a thread did not
     /// start.
+    #[allow(clippy::too_many_lines, reason = "one part per host thread and state")]
     pub fn start(config: HostConfig) -> Result<Self, HostError> {
         let HostConfig {
             data,
@@ -377,6 +382,7 @@ impl Host {
             vst3_folders,
             rack_window_cap,
             fake_preamps,
+            phonon_draft,
         } = config;
         let paths = Paths::open(&data)?;
         let settings = Settings::load(&paths)?;
@@ -450,6 +456,7 @@ impl Host {
             redundancy,
             devices: DeviceList::default(),
             scans: Vec::new(),
+            phonon_draft: (phonon_draft && fake_preamps.is_none()).then(Weak::new),
             preamps: Preamps::new(
                 fake_preamps.map(|fake| Box::new(fake) as Box<dyn crate::preamp::PreampBackend>),
             ),
@@ -870,6 +877,7 @@ impl Session {
     /// Starts an engine for `show` on `clock`, or without a clock at the
     /// show's rate if it did not open. An empty show takes the clock's
     /// rate: nothing in it depends on the rate.
+    #[allow(clippy::too_many_lines, reason = "one field per status value")]
     fn start(
         context: &mut Context,
         mut show: Show,
@@ -1465,6 +1473,9 @@ struct ControlLoop {
     scans: Vec<(ClientId, RequestId, u64)>,
     /// The preamp backend and the owner's push.
     preamps: Preamps,
+    /// With the development setting `phonon_draft`: the Tunnel I/O that the
+    /// draft Phonon backend uses (empty before it has one).
+    phonon_draft: Option<Weak<Mutex<TunnelIo>>>,
 }
 
 /// A device listing on its own thread, and the `Devices` requests that
@@ -1759,9 +1770,54 @@ impl ControlLoop {
         }
     }
 
+    /// Starts the draft Phonon backend on the Tunnel I/O, once it is
+    /// adopted, and again when the host makes a new Tunnel I/O. Only with
+    /// the development setting and on the Tunnel clock.
+    fn follow_phonon_draft(&mut self, state: &State) {
+        let Some(used) = &self.phonon_draft else {
+            return;
+        };
+        if show_of(state).clock != ClockSource::Tunnel {
+            return;
+        }
+        let slot = self
+            .context
+            .tunnel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(io) = slot.as_ref() else {
+            return;
+        };
+        if used.upgrade().is_some_and(|used| Arc::ptr_eq(&used, io)) {
+            return;
+        }
+        let mut tunnel = io.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(control) = tunnel.control() else {
+            return;
+        };
+        let Some(port) = tunnel.take_product_port() else {
+            return;
+        };
+        let frames = tunnel.frame_map();
+        let start = Instant::now();
+        let backend = crate::preamp::PhononDraft::new(
+            port,
+            control,
+            Box::new(move |time| frames.frame(time)),
+            Box::new(move || start.elapsed()),
+        );
+        drop(tunnel);
+        if let Ok(backend) = backend {
+            self.phonon_draft = Some(Arc::downgrade(io));
+            drop(slot);
+            self.preamps.set_backend(Box::new(backend));
+        }
+    }
+
     /// Checks the session, restarts it if needed or due, and publishes the
     /// status.
     fn check(&mut self, state: State, now: Instant) -> State {
+        self.follow_phonon_draft(&state);
         self.redundancy.check();
         let state = match state {
             State::Running(mut session) => match session.check(&mut self.context) {
@@ -2447,6 +2503,7 @@ mod tests {
             devices: DeviceList::default(),
             scans: Vec::new(),
             preamps: Preamps::new(None),
+            phonon_draft: None,
         };
         (control, session, hub, learn_tx)
     }

@@ -346,6 +346,7 @@ fn serve(options: cli::Serve) -> Result<()> {
         fake_preamps: options
             .fake_preamps
             .map(lambda_host::preamp::FakePreamps::new),
+        phonon_draft: options.phonon_draft.unwrap_or(false),
         ..HostConfig::default()
     })?;
     let web = options.web.is_some();

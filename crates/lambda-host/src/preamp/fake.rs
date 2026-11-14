@@ -47,7 +47,7 @@ struct Device {
 
 /// The offer of a Phonon input: gain 5.6 dB, then 13.6 to 68.6 dB in
 /// 1 dB steps; a pad; phantom power; a high-pass filter of 20 to 400 Hz.
-fn phonon_offer() -> PreampOffer {
+pub(super) fn phonon_offer() -> PreampOffer {
     PreampOffer {
         gain: vec![
             GainSpan {

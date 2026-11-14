@@ -76,6 +76,13 @@ impl IoSide {
         self.frames
     }
 
+    /// The engine input frame of the first sample of the next input block
+    /// that the lead gets: frame 0 is the first input frame of the runtime.
+    /// A dropped block (an overrun) has no frames. Real-time.
+    pub fn next_frame(&self) -> u64 {
+        self.captured * self.frames as u64
+    }
+
     /// Runs one I/O block. The host's I/O callback calls it once per block
     /// with an [`IoBlock`] of [`IoSide::frames`] frames per channel.
     ///
