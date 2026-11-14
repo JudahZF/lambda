@@ -2654,7 +2654,11 @@ a unit file and a README; it needs the glibc version that the README names.
   vectors list the new parameter in every case and add the point
   `true_peak`; the audio of every older case is unchanged. A stored
   calibration table of format 4 measured only the sample mode and does not
-  load (format 5); the host measures again.
+  load (format 5); the host measures again. A change of `detect` applies to the
+  frames that enter after it (review of 14 November 2026): each frame
+  keeps its mode through the delay, so True peak going on ramps the gain
+  as an attack (at most 0.033 dB per frame on the spec's sine, where the
+  first version stepped 0.23 dB). The vectors did not change.
 - Loudness, true-peak and correlation meters (14 November 2026, plan D1,
   decision 6): the show names at most 4 metered taps (show key 24, edits
   72 and 73, model errors 62 and 63; gaps before them for parallel work),
