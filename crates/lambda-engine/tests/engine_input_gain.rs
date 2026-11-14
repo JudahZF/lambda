@@ -1,6 +1,9 @@
 //! Gain compensation in the offline engine (plan F2, architecture 8.10):
 //! an input gain record applies at its exact frame, before every channel
 //! that reads the input, stays through plan swaps, and counts when late.
+//! A record of one input does not hold another input's records; a gain
+//! that is not sane never reaches the audio; due records that wait fold
+//! into one.
 
 use std::num::NonZeroU16;
 
@@ -123,7 +126,8 @@ fn a_step_applies_from_its_exact_frame_on_every_channel_of_the_input() {
         let step = u64::try_from(STEP).unwrap();
         runner
             .control_mut()
-            .set_input_gain(gain(minus_six(), GainAt::Frame(step), 0));
+            .set_input_gain(gain(minus_six(), GainAt::Frame(step), 0))
+            .unwrap();
         let render = runner.render(&signal);
         let source = signal.channel(0);
         for output in [0, 1] {
@@ -168,11 +172,14 @@ fn a_matching_analogue_step_leaves_the_channel_level_unchanged() {
     for sample in &mut stepped.channel_mut(0)[STEP..] {
         *sample *= rise;
     }
-    runner.control_mut().set_input_gain(gain(
-        minus_six(),
-        GainAt::Frame(u64::try_from(STEP).unwrap()),
-        0,
-    ));
+    runner
+        .control_mut()
+        .set_input_gain(gain(
+            minus_six(),
+            GainAt::Frame(u64::try_from(STEP).unwrap()),
+            0,
+        ))
+        .unwrap();
     let render = runner.render(&stepped);
     for output in [0, 1] {
         let samples = &render.channel(output)[FRAMES..];
@@ -196,7 +203,8 @@ fn a_late_record_applies_from_the_next_block_and_is_counted() {
     let first = runner.render(&slice(&signal, 0, 5));
     runner
         .control_mut()
-        .set_input_gain(gain(minus_six(), GainAt::Frame(10), 0));
+        .set_input_gain(gain(minus_six(), GainAt::Frame(10), 0))
+        .unwrap();
     let second = runner.render(&slice(&signal, 5, BLOCKS));
     let counters = runner.control().runtime_counters();
     assert_eq!(counters.late_gains, 1);
@@ -222,7 +230,8 @@ fn a_gain_survives_a_plan_swap_and_a_clear_ramps_back_to_unity() {
     let signal = input(FRAMES * BLOCKS);
     runner
         .control_mut()
-        .set_input_gain(gain(minus_six(), GainAt::Frame(0), 0));
+        .set_input_gain(gain(minus_six(), GainAt::Frame(0), 0))
+        .unwrap();
     runner.render(&slice(&signal, 0, 2));
     let before = runner.control().runtime_counters().installed;
     let added = Channel::new(ChannelId::generate(), "New", Width::Mono);
@@ -247,7 +256,8 @@ fn a_gain_survives_a_plan_swap_and_a_clear_ramps_back_to_unity() {
 
     runner
         .control_mut()
-        .set_input_gain(gain(1.0, GainAt::Next, 48));
+        .set_input_gain(gain(1.0, GainAt::Next, 48))
+        .unwrap();
     let cleared = runner.render(&slice(&signal, 6, BLOCKS));
     let out = &cleared.channel(0)[FRAMES..];
     let ramp: Vec<f32> = (0..48)
@@ -267,4 +277,113 @@ fn slice(signal: &Planar, from: usize, to: usize) -> Planar {
         destination.copy_from_slice(&source[from * FRAMES..to * FRAMES]);
     }
     part
+}
+
+/// Review of plan F2, finding 7: input 1 has a record 1.9 s ahead; a
+/// record of input 2 for frame 64, sent after it, applies at frame 64,
+/// and a clear of input 2 (from the next block) is not held either.
+#[test]
+fn a_record_far_ahead_on_one_input_does_not_hold_another_input() {
+    let mut runner = engine(1);
+    let signal = input(FRAMES * BLOCKS);
+    let far = GainAt::Frame(91_200);
+    runner
+        .control_mut()
+        .set_input_gain(gain(0.5, far, 0))
+        .unwrap();
+    let second = |gain, at| InputGain {
+        input: IoChannel(1),
+        gain,
+        at,
+        ramp: 0,
+    };
+    runner
+        .control_mut()
+        .set_input_gain(second(minus_six(), GainAt::Frame(64)))
+        .unwrap();
+    let render = runner.render(&slice(&signal, 0, 4));
+    runner
+        .control_mut()
+        .set_input_gain(second(1.0, GainAt::Next))
+        .unwrap();
+    let after = runner.render(&slice(&signal, 4, 6));
+    let source = signal.channel(1);
+    let out = aligned(&render, 2);
+    for frame in 0..3 * FRAMES {
+        let want = if frame < 64 {
+            source[frame]
+        } else {
+            source[frame] * minus_six()
+        };
+        assert_eq!(out[frame], want.to_bits(), "frame {frame}");
+    }
+    assert_eq!(
+        aligned(&render, 0),
+        signal.channel(0)[..3 * FRAMES]
+            .iter()
+            .map(|sample| sample.to_bits())
+            .collect::<Vec<_>>(),
+        "input 1 waits for its frame"
+    );
+    // Input frame 4 · 32 is output frame 32 of the second render.
+    let out = &after.channel(2)[FRAMES..];
+    assert_eq!(out[0].to_bits(), source[4 * FRAMES].to_bits());
+}
+
+/// Review of plan F2, finding 3: a gain that is not finite or is outside
+/// ±72 dB is refused and changes nothing; ±72 dB itself is taken.
+#[test]
+fn a_gain_that_is_not_finite_or_out_of_range_is_refused() {
+    let mut runner = engine(1);
+    let signal = input(FRAMES * 4);
+    for wrong in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0, 1.0e5] {
+        let refused = runner
+            .control_mut()
+            .set_input_gain(gain(wrong, GainAt::Next, 0));
+        assert!(refused.is_err(), "{wrong} is refused");
+    }
+    let render = runner.render(&signal);
+    assert_eq!(
+        aligned(&render, 0),
+        signal.channel(0)[..3 * FRAMES]
+            .iter()
+            .map(|sample| sample.to_bits())
+            .collect::<Vec<_>>()
+    );
+    let edge = 10.0_f32.powf(lambda_engine::runtime::MAX_INPUT_GAIN_DB / 20.0);
+    let control = runner.control_mut();
+    assert!(control.set_input_gain(gain(edge, GainAt::Next, 0)).is_ok());
+    assert!(
+        control
+            .set_input_gain(gain(1.0 / edge, GainAt::Next, 0))
+            .is_ok()
+    );
+}
+
+/// Review of plan F2, finding 12: 300 due records of input 1 at once.
+/// 256 fill the ring; the 44 that wait fold into the last one, which
+/// holds the input's whole offset, and count as late. The lead takes 64
+/// records per block, so the last record applies at block 4.
+#[test]
+fn due_records_that_wait_fold_into_the_last_one_and_the_lead_takes_64_per_block() {
+    let mut runner = engine(1);
+    let signal = input(FRAMES * 8);
+    for index in 0..300_u16 {
+        let level = if index == 299 { minus_six() } else { 0.25 };
+        runner
+            .control_mut()
+            .set_input_gain(gain(level, GainAt::Next, 0))
+            .unwrap();
+    }
+    let render = runner.render(&signal);
+    let source = signal.channel(0);
+    for (frame, bits) in aligned(&render, 0).into_iter().enumerate() {
+        let level = if frame < 4 * FRAMES {
+            0.25
+        } else {
+            minus_six()
+        };
+        assert_eq!(bits, (source[frame] * level).to_bits(), "frame {frame}");
+    }
+    assert_eq!(runner.control().runtime_counters().late_gains, 43);
 }

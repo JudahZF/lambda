@@ -209,8 +209,8 @@ pub struct EngineControl {
     limits: Limits,
     ramps: Ramps,
     waiting: Vec<ParamRecord>,
-    /// Input gain records that wait for room in their ring, in order.
-    gains: VecDeque<crate::runtime::InputGain>,
+    /// Input gain records that wait to go to the lead.
+    gains: input_gains::InputGains,
     recall_ends: Vec<(Instant, Vec<ParamSet>)>,
     /// What the last recall changed, for Undo. In memory only.
     undo: Option<UndoRecord>,
@@ -307,7 +307,7 @@ impl EngineControl {
             limits: Limits::default(),
             ramps: Ramps::default(),
             waiting: Vec::new(),
-            gains: VecDeque::new(),
+            gains: input_gains::InputGains::default(),
             recall_ends: Vec::new(),
             presets: config
                 .store
