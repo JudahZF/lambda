@@ -148,7 +148,7 @@ fn a_windows_worker_in_the_vm_runs_the_test_plugin_through_a_vm_port() {
     println!("3000 blocks of {FRAMES} frames; worst round trip {worst:?}");
     vm.release(port);
     assert!(
-        vm.report(Instant::now(), false).dead_ports.is_empty(),
+        vm.report(Instant::now()).dead_ports.is_empty(),
         "the worker did not exit"
     );
     let _ = std::fs::remove_dir_all(&catalogue);

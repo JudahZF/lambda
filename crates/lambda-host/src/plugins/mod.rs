@@ -43,10 +43,10 @@ mod supervisor;
 mod vm;
 
 #[cfg(target_os = "linux")]
-pub use vm::VmConfig;
+pub use vm::{ScreenHandle, VmConfig};
 
 #[cfg(target_os = "linux")]
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -94,6 +94,9 @@ pub struct PluginHost {
     /// The display of the plug-in windows, which outlives the workers.
     #[cfg(target_os = "linux")]
     _display: Option<sp_supervisor::PrivateDisplay>,
+    /// The relay of the VM screen, on a host with a VM.
+    #[cfg(target_os = "linux")]
+    _vm_screen: Option<vm::VmScreen>,
 }
 
 impl PluginHost {
@@ -109,7 +112,18 @@ impl PluginHost {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let generations = Arc::new(AtomicU64::new(1));
         #[cfg(target_os = "linux")]
-        let vm_run = config.vm.as_ref().map(|vm| Arc::from(vm.run.as_path()));
+        let vm = config.vm.as_ref().map(|vm| {
+            Arc::new(VmSide {
+                run: vm.run.clone(),
+                uploads: config.dir.join("vm-install"),
+                spool: Mutex::new(None),
+            })
+        });
+        #[cfg(target_os = "linux")]
+        let vm_screen = match &vm {
+            Some(vm) => Some(vm::VmScreen::start(vm.run.join("vnc.sock"))?),
+            None => None,
+        };
         let (commands, receiver) = mpsc::channel();
         let window_cap = config.window_cap;
         #[cfg(target_os = "linux")]
@@ -131,7 +145,9 @@ impl PluginHost {
                 commands,
                 shared,
                 #[cfg(target_os = "linux")]
-                vm_run,
+                vm,
+                #[cfg(target_os = "linux")]
+                vm_screen: vm_screen.as_ref().map(vm::VmScreen::handle),
                 generations,
                 next_rack: Arc::new(AtomicU64::new(1)),
                 window_cap,
@@ -143,6 +159,8 @@ impl PluginHost {
             stream,
             #[cfg(target_os = "linux")]
             _display: display,
+            #[cfg(target_os = "linux")]
+            _vm_screen: vm_screen,
         })
     }
 
@@ -163,14 +181,28 @@ impl Drop for PluginHost {
     }
 }
 
+/// What the control thread needs for the requests to the VM.
+#[cfg(target_os = "linux")]
+struct VmSide {
+    /// The VM's runtime directory, for operator restarts and resets.
+    run: PathBuf,
+    /// Where the host keeps an installer while its chunks come.
+    uploads: PathBuf,
+    /// The installer whose chunks come now.
+    spool: Mutex<Option<vm::Spool>>,
+}
+
 /// The engine's [`RackHost`]: a handle to the supervisor thread.
 #[derive(Clone)]
 pub struct Plugins {
     commands: Sender<Command>,
     shared: Arc<Mutex<Shared>>,
-    /// The VM's runtime directory, for operator restarts and resets. `None`: no VM.
+    /// What the VM's requests need. `None`: the host has no VM.
     #[cfg(target_os = "linux")]
-    vm_run: Option<Arc<Path>>,
+    vm: Option<Arc<VmSide>>,
+    /// The relay of the VM screen, on a host with a VM.
+    #[cfg(target_os = "linux")]
+    vm_screen: Option<ScreenHandle>,
     generations: Arc<AtomicU64>,
     next_rack: Arc<AtomicU64>,
     /// [`SupervisorConfig::window_cap`].
@@ -222,22 +254,35 @@ impl Plugins {
         lock(&self.shared).pass = Pass::Operator;
     }
 
-    /// Uploads `bytes` as the file `name` to the Windows VM and runs it in the guest user's
-    /// session: an installer, whose windows show on the VM screen. VM racks play their
-    /// fallback until it exits; then the supervisor scans the VM again.
+    /// Takes the next chunk of an installer for the VM (`HostRequest::VmInstall`). After
+    /// the last chunk, the supervisor copies the file to the guest and runs it in the
+    /// guest user's session: its windows show on the VM screen. VM racks play their
+    /// fallback while it runs; then the supervisor scans the VM again.
     ///
     /// # Errors
     ///
-    /// The host has no running VM, or the upload failed.
+    /// [`Failure::NoVm`] on a host without a VM; [`Failure::VmControl`] if a new file
+    /// starts while the VM is not ready or another install goes on; else as
+    /// [`vm::Spool::push`].
     #[cfg(target_os = "linux")]
-    pub fn install_in_vm(&self, name: &str, bytes: Vec<u8>) -> Result<(), String> {
-        let (reply, answer) = mpsc::sync_channel(1);
-        self.commands
-            .send(Command::InstallVm(name.to_owned(), bytes, reply))
-            .map_err(|_| "the plug-in supervisor stopped".to_owned())?;
-        answer
-            .recv_timeout(Duration::from_mins(10))
-            .map_err(|_| "the plug-in supervisor did not answer".to_owned())?
+    pub fn vm_install(&self, name: &str, chunk: &lambda_protocol::Chunk) -> Result<(), Failure> {
+        let vm = self.vm.as_deref().ok_or(Failure::NoVm)?;
+        let free = |report: &VmReport| {
+            report.state == lambda_protocol::VmState::Ready && !report.installing
+        };
+        if chunk.offset == 0 && !lock(&self.shared).vm.report.as_ref().is_some_and(free) {
+            return Err(Failure::VmControl);
+        }
+        let mut spool = vm
+            .spool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(path) = vm::Spool::push(&mut spool, &vm.uploads, name, chunk)? {
+            (self.commands)
+                .send(Command::InstallVm(name.to_owned(), path))
+                .map_err(|_| Failure::VmControl)?;
+        }
+        Ok(())
     }
 
     /// The Windows plug-in VM for the host report. `None` on a host without a VM.
@@ -255,8 +300,8 @@ impl Plugins {
     /// not reach QEMU or write the request file.
     #[cfg(target_os = "linux")]
     pub fn vm_request(&self, request: VmRequest) -> Result<(), Failure> {
-        let run = self.vm_run.as_deref().ok_or(Failure::NoVm)?;
-        vm::send_request(run, request).map_err(|error| {
+        let vm = self.vm.as_deref().ok_or(Failure::NoVm)?;
+        vm::send_request(&vm.run, request).map_err(|error| {
             lock(&self.shared)
                 .notes
                 .push(format!("VM {request:?} failed: {error}"));
@@ -324,6 +369,12 @@ impl Plugins {
     #[cfg(target_os = "linux")]
     pub fn stream(&self) -> Option<&StreamHandle> {
         self.stream.as_ref()
+    }
+
+    /// The relay of the VM screen, on a host with a VM.
+    #[cfg(target_os = "linux")]
+    pub fn vm_screen(&self) -> Option<&ScreenHandle> {
+        self.vm_screen.as_ref()
     }
 
     /// Makes the first segment's bank pair and the lane that maps it.
@@ -605,7 +656,9 @@ mod tests {
             commands,
             shared: Arc::default(),
             #[cfg(target_os = "linux")]
-            vm_run: None,
+            vm: None,
+            #[cfg(target_os = "linux")]
+            vm_screen: None,
             generations: Arc::default(),
             next_rack: Arc::default(),
             window_cap: None,

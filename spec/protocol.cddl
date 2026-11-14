@@ -181,7 +181,7 @@ transaction = {
 
 chunk = {
   0 => u64,                                   ; offset
-  1 => u64,                                   ; total size; uploads capped at MAX_SHOW_BYTES = 16777216
+  1 => u64,                                   ; total size; show uploads capped at MAX_SHOW_BYTES = 16777216
   2 => bstr .size (0..65536),                 ; data, at most MAX_CHUNK
 }
 
@@ -226,7 +226,7 @@ editor-button = &( left: 0, middle: 1, right: 2 )
 ; that is new to the client or has a new size comes with rects that cover it;
 ; a window that is not in the list is gone.
 picture = {
-  0 => fx-id,
+  ? 0 => fx-id,                               ; absent: the screen of the Windows plug-in VM
   1 => [* picture-window],                    ; the editor first, then its pop-ups, bottom to top
   ? 2 => [* picture-rect],                    ; new pixels; absent: none
   ? 3 => true,                                ; this client holds the window; absent: it does not
@@ -270,11 +270,27 @@ host-request = [0]                            ; Read: answer HostSettings, no ef
              / [4]                            ; Restart: Done, then a new session
              / [5, vm-request]                ; Vm: the host's Windows plug-in VM; failed no-vm
                                               ; without one
+             / [6, screen-request]            ; VmScreen: the screen of that VM; failed no-vm
+                                              ; without one
+             / [7, tstr .size (1..128), chunk]  ; VmInstall: the next chunk of a file to run in
+                                              ; the VM, by its plain file name; chunks in order
+                                              ; from offset 0, at most MAX_INSTALLER_BYTES =
+                                              ; 2147483648 in all; Done for each; the host runs
+                                              ; the file after the last one
 
 ; Answer done once the host sent it to the VM; the host report shows the
 ; result. reset: a new C: drive; its plug-ins and licences are lost, so a
 ; client asks the operator to confirm it.
 vm-request = &( restart: 0, reset: 1 )
+
+; The screen of the VM works as a streamed editor: the picture has no fx-id
+; and one window, and positions are pixels of the screen.
+screen-request = [0]                          ; Open: this client holds the screen; answer Done
+               / [1, bool]                    ; Picture: the next picture, true: every pixel;
+                                              ; answer picture when it changed; one per client
+               / [2]                          ; StopPicture: answer Done
+               / [3, editor-input]            ; Input: from the client that holds the screen;
+                                              ; else failed not-in-control
 
 ; Interfaces are IPv4[/PREFIX] text, prefix 0 to 32, 24 by default.
 host-change = [0, 1..1024]                    ; Block: frames to ask a local device for

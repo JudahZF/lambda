@@ -1564,6 +1564,16 @@ impl ControlLoop {
                 Response::Done
             }
             HostRequest::Vm(request) => self.context.plugins.vm_request(request),
+            HostRequest::VmInstall { name, chunk } => {
+                self.context.plugins.vm_install(&name, &chunk)
+            }
+            HostRequest::VmScreen(request) => {
+                match self.clients.editors.screen(to.0, to.1, request) {
+                    Some(answer) => answer,
+                    // The relay of the VM screen answers it.
+                    None => return,
+                }
+            }
         };
         self.clients.answer(to, answer);
     }

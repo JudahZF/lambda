@@ -11,16 +11,23 @@
 //! - [`VmPort`]: one VM port. A peer of `portN.sock` gives the rack's banks and the guest's
 //!   doorbell; `workerN.sock` carries the worker's control session through the agent.
 //! - [`control`]: the operator's restart and reset, over `qmp.sock` and the request files.
+//! - [`VmScreen`]: the guest's screen for the clients, from QEMU's VNC server on `vnc.sock`.
 
 mod agent;
 mod control;
 #[cfg(test)]
 mod e2e;
 mod host;
+mod install;
 mod port;
+mod rfb;
+mod screen;
 
 pub(crate) use agent::AgentLink;
 pub(crate) use control::send as send_request;
 pub use host::VmConfig;
 pub(crate) use host::VmHost;
+pub(crate) use install::Spool;
 pub(crate) use port::VmPort;
+pub use screen::ScreenHandle;
+pub(super) use screen::VmScreen;

@@ -51,6 +51,7 @@ use lambda_protocol::{
 };
 
 use crate::app::{Armed, Command, Cx};
+use crate::picture::Shown;
 use crate::scale::{Curve, Format, Scale};
 use crate::theme::widgets::{
     ButtonKind, action, button, note, number, paint_text, slider, tabs, text, toggle_at, two_step,
@@ -59,6 +60,7 @@ use crate::theme::widgets::{
 mod editor;
 
 use crate::theme::{LINE, ROW, Role, Token, radius, space};
+pub(super) use editor::docked;
 pub use editor::holds_keys;
 
 /// The scale of a normalized plug-in value.
@@ -413,7 +415,8 @@ pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, edit
 /// touch-and-slide fader, or the parameters. A failed open shows the
 /// reason and the parameters.
 fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &EditorState) {
-    let control = (cx.mirror.picture()).is_some_and(|picture| picture.fx == fx && picture.control);
+    let control = (cx.mirror.picture())
+        .is_some_and(|picture| picture.shown == Shown::Editor(fx) && picture.control);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         let selected = usize::from(cx.view.plugins.parameters);
@@ -463,7 +466,7 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
     }
     match state {
         EditorState::Open => {
-            editor::docked(ui, cx, fx);
+            editor::docked(ui, cx, Shown::Editor(fx));
             ui.add_space(space::S8);
             let params = parameter_list(ui, cx, fx).unwrap_or_default();
             editor::touch_fader(ui, cx, fx, data, &params, true);

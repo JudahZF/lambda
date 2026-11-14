@@ -574,6 +574,39 @@ the VM.
   image. The plug-ins and licences on C: are lost; licences on the iLok
   key stay. A client must ask the operator to confirm it.
 
+`Request::Host(HostRequest::VmScreen(..))` is the screen of that VM:
+installers, licence managers and the windows of VM plug-ins show there. It
+works as a streamed editor (above), with one window:
+
+- `ScreenRequest::Open`: this client holds the screen. Only its input
+  reaches the guest, until another client opens the screen.
+- `ScreenRequest::Picture { full }`: the next picture. The answer is
+  `Response::Picture` without an `fx`, when the screen changed since this
+  client's last picture, at most 30 times a second. The host holds the
+  request until then, also while the VM is away. One per client at a time.
+- `ScreenRequest::StopPicture`: ends this client's pictures. When no
+  client watches, the host closes its connection to the screen.
+- `ScreenRequest::Input`: the editor input (`EditorInput`), from the client
+  that holds the screen; positions are pixels of the screen. Another client
+  gets `Failed(NotInControl)`.
+
+`Request::Host(HostRequest::VmInstall { name, chunk })` sends a file to run
+in the VM: the installer of a plug-in or of a licence manager. Any paired
+client can send one. The chunks come in order from offset 0, as for a show
+upload (`Chunk`, at most 64 KiB of data each), with the file's size in
+each; offset 0 starts a new file. The name is a plain file name of at most
+128 bytes, and the file is at most 2 GiB (`MAX_INSTALLER_BYTES`). The
+answer to each chunk is `Done`. After the last chunk the host copies the
+file to the guest and runs it in the guest user's session (an `.msi`
+through the Windows installer), so its windows show on the VM screen. From
+then until the program ends, the host report's `vm.installing` is true and
+the VM racks play their fallback. Then the host scans the VM's plug-ins
+again. Failures: `NoVm` on a host without a VM; `VmControl` when a new file
+starts while the VM is not ready or `installing` is true; `ChunkOrder` for
+a chunk out of order, a wrong name or a file that is too large; `Storage`
+when the host could not keep the file. After a failure, start again at
+offset 0.
+
 ### Presets
 
 The engine keeps presets outside every show (architecture section 6). A

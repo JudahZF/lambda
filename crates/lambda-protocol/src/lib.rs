@@ -48,9 +48,9 @@ pub use plugin::{
 };
 pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
 pub use request::{
-    Chunk, HostChange, HostEffect, HostRequest, MAX_CHUNK, MAX_SHOW_BYTES, PeerRequest, PeerStatus,
-    RackPlatform, Request, RequestId, SceneRequest, ShowRequest, StateMode, Subscribe, Transaction,
-    VmRequest,
+    Chunk, HostChange, HostEffect, HostRequest, MAX_CHUNK, MAX_INSTALLER_BYTES, MAX_SHOW_BYTES,
+    PeerRequest, PeerStatus, RackPlatform, Request, RequestId, SceneRequest, ScreenRequest,
+    ShowRequest, StateMode, Subscribe, Transaction, VmRequest,
 };
 pub use response::{
     Accepted, Failure, Limit, Reason, Rejected, Response, Revision, ShowEntry, Subscribed,

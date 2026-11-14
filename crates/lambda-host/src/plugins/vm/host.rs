@@ -2,7 +2,8 @@
 //! ports and their owners, dead ports, and the persisted VM catalogue.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -72,6 +73,10 @@ impl VmConfig {
 
 /// What one [`VmHost::service`] found.
 #[derive(Debug, Default, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one thing that a pass can find, apart from the others"
+)]
 pub(crate) struct Serviced {
     /// The agent connected: a new VM generation. Every VM lane needs a fresh worker.
     pub(crate) connected: bool,
@@ -81,8 +86,22 @@ pub(crate) struct Serviced {
     pub(crate) catalogue: bool,
     /// Ports whose worker exited by itself.
     pub(crate) exited: Vec<u32>,
-    /// Installers that exited, with their exit codes.
+    /// A program started in the guest: an installer whose file is there now.
+    pub(crate) started: bool,
+    /// Programs that exited, with their exit codes.
     pub(crate) installed: Vec<(String, Option<i32>)>,
+    /// Files that did not reach the guest, with the reason.
+    pub(crate) failed: Vec<String>,
+}
+
+/// A file on its way to the guest, which runs it when it is whole.
+struct Upload {
+    name: String,
+    path: PathBuf,
+    file: File,
+    offset: u64,
+    /// True while a part waits for the agent's answer.
+    waiting: bool,
 }
 
 /// The VM as the supervisor sees it.
@@ -105,6 +124,10 @@ pub(crate) struct VmHost {
     ports: BTreeMap<u32, VmPort>,
     owners: BTreeMap<u32, RackId>,
     dead: BTreeSet<u32>,
+    upload: Option<Upload>,
+    /// The programs that run in the guest, from uploads. VM racks play their fallback
+    /// meanwhile (decision 14.3).
+    pub(crate) running: usize,
 }
 
 impl VmHost {
@@ -127,6 +150,8 @@ impl VmHost {
             ports: BTreeMap::new(),
             owners: BTreeMap::new(),
             dead: BTreeSet::new(),
+            upload: None,
+            running: 0,
         })
     }
 
@@ -160,8 +185,8 @@ impl VmHost {
         }
     }
 
-    /// The VM for the host report. `installing` comes from the supervisor.
-    pub(crate) fn report(&self, now: Instant, installing: bool) -> VmReport {
+    /// The VM for the host report.
+    pub(crate) fn report(&self, now: Instant) -> VmReport {
         VmReport {
             state: self.state(now),
             ports: u16::try_from(self.config.ports).unwrap_or(u16::MAX),
@@ -169,7 +194,7 @@ impl VmHost {
                 .filter_map(|port| u16::try_from(*port).ok())
                 .collect(),
             update_needed: self.update_needed(),
-            installing,
+            installing: self.upload.is_some() || self.running > 0,
         }
     }
 
@@ -196,17 +221,50 @@ impl VmHost {
             match event {
                 Event::Heartbeat { .. } => self.heartbeat = Some(now),
                 Event::Exited { port, .. } => serviced.exited.push(port),
-                Event::Ran { name, code } => serviced.installed.push((name, code)),
+                Event::Ran { name, code } => {
+                    self.running = self.running.saturating_sub(1);
+                    serviced.installed.push((name, code));
+                }
+                Event::Uploaded { name, .. } => {
+                    if let Some(upload) = (self.upload.as_mut()).filter(|up| up.name == name) {
+                        upload.waiting = false;
+                    }
+                }
+                Event::Error {
+                    port: None,
+                    message,
+                } => {
+                    if let Some(upload) = self.upload.take() {
+                        let _ = std::fs::remove_file(upload.path);
+                        serviced.failed.push(message);
+                    }
+                }
                 _ => {}
             }
         }
+        match upload_next(agent, &mut self.upload) {
+            Ok(started) => {
+                serviced.started = started;
+                self.running += usize::from(started);
+            }
+            Err(error) => {
+                if let Some(upload) = self.upload.take() {
+                    let _ = std::fs::remove_file(upload.path);
+                    serviced.failed.push(format!("{}: {error}", upload.name));
+                }
+            }
+        }
         if agent.closed() {
-            // A new VM generation: its ports and workers are new too.
+            // A new VM generation: its ports, workers and programs are new too.
             self.agent = None;
             self.image = None;
             self.heartbeat = None;
             self.ports.clear();
             self.dead.clear();
+            self.running = 0;
+            if let Some(upload) = self.upload.take() {
+                let _ = std::fs::remove_file(upload.path);
+            }
             serviced.lost = true;
         }
         serviced
@@ -303,14 +361,31 @@ impl VmHost {
         vm_port.control(pid, arguments, target, CONTROL_TIMEOUT)
     }
 
-    /// Uploads an installer to the guest and runs it there (part A's "Install into the VM").
-    /// Its windows show on the VM screen; [`Serviced::installed`] reports its exit. Rescan
-    /// after it with [`Self::rescan`].
-    pub(crate) fn install(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
-        self.agent
-            .as_mut()
-            .ok_or("the VM is not running")?
-            .install(name, bytes)
+    /// Starts the copy of the file at `path` to the guest as `name`. [`Self::service`]
+    /// sends it part by part, without a wait, and then runs it in the guest user's
+    /// session: its windows show on the VM screen. [`Serviced::started`] and
+    /// [`Serviced::installed`] report its start and its exit. The file at `path` is
+    /// deleted at the end.
+    ///
+    /// # Errors
+    ///
+    /// The VM does not run, another file is on its way, or the file cannot be read.
+    pub(crate) fn install(&mut self, name: &str, path: PathBuf) -> Result<(), String> {
+        if self.agent.is_none() {
+            return Err("the VM is not running".to_owned());
+        }
+        if self.upload.is_some() {
+            return Err("another file is on its way to the VM".to_owned());
+        }
+        let file = File::open(&path).map_err(|error| error.to_string())?;
+        self.upload = Some(Upload {
+            name: name.to_owned(),
+            path,
+            file,
+            offset: 0,
+            waiting: false,
+        });
+        Ok(())
     }
 
     /// Scans the guest again and saves the VM catalogue. True if it changed.
@@ -371,9 +446,44 @@ impl VmHost {
     }
 }
 
+/// Sends the next part of `upload` when the agent took the one before, or runs the file
+/// after its last part. Returns true when the file runs: the upload is over then.
+fn upload_next(agent: &mut AgentLink, upload: &mut Option<Upload>) -> io::Result<bool> {
+    use base64::Engine as _;
+
+    let Some(next) = upload.as_mut().filter(|upload| !upload.waiting) else {
+        return Ok(false);
+    };
+    let mut part = vec![0; sp_vm_agent::UPLOAD_CHUNK];
+    let length = next.file.read(&mut part)?;
+    // An empty file is one empty part, so the file exists in the guest.
+    if length > 0 || next.offset == 0 {
+        agent.send(&Request::Upload {
+            name: next.name.clone(),
+            offset: next.offset,
+            data: base64::engine::general_purpose::STANDARD.encode(&part[..length]),
+        })?;
+        next.offset += length as u64;
+        next.waiting = true;
+        // The agent's answer starts the next part; an empty file has no next part.
+        if length > 0 {
+            return Ok(false);
+        }
+    }
+    agent.send(&Request::Run {
+        name: next.name.clone(),
+    })?;
+    let _ = std::fs::remove_file(&next.path);
+    *upload = None;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+    use std::thread;
 
     use super::*;
 
@@ -391,14 +501,14 @@ mod tests {
         };
         let mut vm = VmHost::new(config, &run).unwrap();
         let start = Instant::now();
-        assert_eq!(vm.report(start, false).state, VmState::Off);
+        assert_eq!(vm.report(start).state, VmState::Off);
         vm.service(start);
-        assert_eq!(vm.report(start, false).state, VmState::Off);
+        assert_eq!(vm.report(start).state, VmState::Off);
         let later = start + FAILED_AFTER;
         vm.service(later);
-        let report = vm.report(later, true);
+        let report = vm.report(later);
         assert_eq!(report.state, VmState::Failed);
-        assert_eq!((report.ports, report.installing), (2, true));
+        assert_eq!((report.ports, report.installing), (2, false));
 
         // QEMU accepts and closes at once: the agent does not answer yet.
         let listener = UnixListener::bind(run.join("agent.sock")).unwrap();
@@ -406,7 +516,133 @@ mod tests {
         let again = later + CONNECT_INTERVAL;
         vm.service(again);
         qemu.join().unwrap();
-        assert_eq!(vm.report(again, false).state, VmState::Starting);
+        assert_eq!(vm.report(again).state, VmState::Starting);
+        std::fs::remove_dir_all(run).unwrap();
+    }
+
+    /// A stand-in for the guest agent on `agent.sock`. It reads nothing until `go` says
+    /// so (Windows still boots); then it answers the hello, the scan and each upload, and
+    /// reports each program that it "ran". Returns the requests that it got.
+    fn agent(listener: UnixListener, go: mpsc::Receiver<()>) -> thread::JoinHandle<Vec<Request>> {
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            go.recv().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut requests = Vec::new();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let request = Request::from_line(&line).unwrap();
+                let answer = match &request {
+                    Request::Hello => Some(Event::Hello {
+                        image_id: "image-1".into(),
+                        workers: Vec::new(),
+                    }),
+                    Request::Scan => Some(Event::ScanDone { bundles: 0 }),
+                    Request::Upload { name, offset, .. } => Some(Event::Uploaded {
+                        name: name.clone(),
+                        size: *offset,
+                    }),
+                    Request::Run { name } => Some(Event::Ran {
+                        name: name.clone(),
+                        code: Some(0),
+                    }),
+                    _ => None,
+                };
+                requests.push(request);
+                if let Some(answer) = answer
+                    && writer.write_all(&answer.to_line()).is_err()
+                {
+                    break;
+                }
+            }
+            requests
+        })
+    }
+
+    /// Defect: the supervisor waited up to 10 s for the agent's hello about once a second
+    /// while Windows booted. A service pass never waits for the agent: not for the hello,
+    /// and not for the parts of an installer, which go to the guest one per answer.
+    #[test]
+    fn a_pass_does_not_wait_for_the_agent_and_an_installer_goes_up_in_parts() {
+        use base64::Engine as _;
+
+        let run = std::env::temp_dir().join(format!("lambda-vm-agent-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&run).unwrap();
+        let (go, wait) = mpsc::channel();
+        let guest = agent(UnixListener::bind(run.join("agent.sock")).unwrap(), wait);
+        let config = VmConfig {
+            run: run.clone(),
+            ports: 2,
+            windows_vcpus: 1,
+            image_id: Some("image-1".into()),
+        };
+        let mut vm = VmHost::new(config, &run).unwrap();
+        // Passes at the supervisor's pace, until `done` or 5 s.
+        let pass = |vm: &mut VmHost, done: &dyn Fn(&Serviced) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let serviced = vm.service(Instant::now());
+                if done(&serviced) {
+                    return serviced;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the pass did not come: {serviced:?}"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+        let before = Instant::now();
+        assert_eq!(vm.service(before), Serviced::default());
+        assert!(
+            before.elapsed() < Duration::from_millis(500),
+            "the hello waited"
+        );
+        assert_eq!(vm.report(Instant::now()).state, VmState::Starting);
+        go.send(()).unwrap();
+        pass(&mut vm, &|serviced| serviced.connected);
+        assert!(vm.ready(Instant::now()));
+
+        // 100 KiB: three parts.
+        let bytes: Vec<u8> = (0..100 * 1024_u32).map(|i| (i % 251) as u8).collect();
+        let path = run.join("Setup.exe");
+        std::fs::write(&path, &bytes).unwrap();
+        vm.install("Setup.exe", path.clone()).unwrap();
+        assert!(
+            vm.install("Other.exe", path.clone()).is_err(),
+            "one at a time"
+        );
+        assert!(vm.report(Instant::now()).installing);
+        pass(&mut vm, &|serviced| serviced.started);
+        assert_eq!(vm.running, 1);
+        assert!(!path.exists(), "the host's copy is deleted");
+        let ended = pass(&mut vm, &|serviced| !serviced.installed.is_empty());
+        assert_eq!(ended.installed, [("Setup.exe".to_owned(), Some(0))]);
+        assert!(!vm.report(Instant::now()).installing);
+
+        drop(vm);
+        let requests = guest.join().unwrap();
+        let mut sent = Vec::new();
+        let mut offsets = Vec::new();
+        for request in &requests {
+            if let Request::Upload { offset, data, .. } = request {
+                offsets.push(*offset);
+                sent.extend(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .unwrap(),
+                );
+            }
+        }
+        assert_eq!(offsets, [0, 48 * 1024, 96 * 1024]);
+        assert_eq!(sent, bytes);
+        assert_eq!(
+            requests.last(),
+            Some(&Request::Run {
+                name: "Setup.exe".into()
+            })
+        );
         std::fs::remove_dir_all(run).unwrap();
     }
 }

@@ -33,11 +33,14 @@ use lambda_model::{
 };
 use lambda_protocol::{
     BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, HostRequest, InputReport, Request,
-    RequestId, Response, ShowEntry, ShowRequest, VmRequest, VmState,
+    RequestId, Response, ScreenRequest, ShowEntry, ShowRequest, VmRequest, VmState,
 };
 
 use crate::app::{Armed, Command, Cx};
 use crate::edits::{MessageKind, MidiControl, NewBinding, ParamUse, bind, uses};
+use crate::install::{InstallSource, Installer};
+use crate::mirror::Notice;
+use crate::picture::Shown;
 use crate::screens::editor::mode_name;
 use crate::screens::notice::object_name;
 use crate::screens::patch::{backend_kind, clock_identity, ptp_state};
@@ -79,6 +82,8 @@ pub struct SetupView {
     pub library: ShowLibrary,
     /// The host settings drafts.
     pub host: host::HostView,
+    /// True while the VM section shows the VM screen.
+    pub vm_screen: bool,
 }
 
 /// What the new-show form asks for.
@@ -366,8 +371,58 @@ fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     }
 }
 
+/// An installer for the VM: the file that the operator drops on the window
+/// goes to the engine, which runs it in the VM when `free` (the VM is ready
+/// and runs no other installer). Shows how far the upload is.
+fn install(ui: &mut Ui, cx: &mut Cx<'_>, free: bool) {
+    let megabytes = |bytes: u64| bytes.div_ceil(1024 * 1024);
+    if let Some(progress) = cx.mirror.install() {
+        let line = format!(
+            "Sending {}: {} of {} MB",
+            progress.name,
+            megabytes(progress.sent),
+            megabytes(progress.total)
+        );
+        note(ui, &line, Token::Text);
+        ui.ctx().request_repaint();
+        return;
+    }
+    note(
+        ui,
+        "To install a plug-in or a licence manager, drop its installer (.exe or .msi) on \
+         this window. It runs on the VM screen.",
+        Token::Dim,
+    );
+    let Some(file) = ui.input(|input| input.raw.dropped_files.first().cloned()) else {
+        return;
+    };
+    if !(free && cx.online) {
+        cx.commands.push(Command::Note(Notice::Note {
+            title: "Install",
+            line: "The VM is not ready for an installer.".to_owned(),
+            refused: true,
+        }));
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let path = file.path.clone();
+    #[cfg(target_arch = "wasm32")]
+    let path: Option<std::path::PathBuf> = None;
+    let name = (path.as_deref())
+        .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or(file.name);
+    let source = match (file.bytes, path) {
+        (Some(bytes), _) => InstallSource::Bytes(bytes),
+        #[cfg(not(target_arch = "wasm32"))]
+        (None, Some(path)) => InstallSource::Path(path),
+        _ => return,
+    };
+    (cx.commands).push(Command::Install(Installer { name, source }));
+}
+
 /// The Windows plug-in VM, on a host that has one: its state, its live
-/// ports, a needed update and a running installer, then Restart and Reset.
+/// ports, a needed update and a running installer, then Restart and Reset,
+/// the VM screen and the installer drop.
 fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
     let Some(report) = cx.mirror.vm() else {
         return;
@@ -416,8 +471,16 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
         );
     }
     let mut request = None;
+    // This client takes the screen when it opens it.
+    let mut take = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
+        let shown = cx.view.setup.vm_screen;
+        let label = if shown { "Hide screen" } else { "Show screen" };
+        if action(ui, label, cx.online || shown, shown).clicked() {
+            cx.view.setup.vm_screen = !shown;
+            take = !shown;
+        }
         if action(ui, "Restart VM", cx.online, false).clicked() {
             request = Some(VmRequest::Restart);
         }
@@ -441,6 +504,25 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
         "VM plug-ins pass dry audio while the VM restarts.",
         Token::Dim,
     );
+    install(ui, cx, report.state == VmState::Ready && !report.installing);
+    if cx.view.setup.vm_screen {
+        let held = (cx.mirror.picture())
+            .is_some_and(|picture| picture.shown == Shown::VmScreen && !picture.control);
+        if held && action(ui, "Take control", cx.online, false).clicked() {
+            take = true;
+        }
+        note(
+            ui,
+            "The VM screen: installers, licence managers and the windows of VM plug-ins. \
+             Click it to type in it; Esc gives the keys back.",
+            Token::Dim,
+        );
+        super::plugin::docked(ui, cx, Shown::VmScreen);
+    }
+    if take {
+        let open = HostRequest::VmScreen(ScreenRequest::Open);
+        cx.commands.push(Command::Request(Request::Host(open)));
+    }
 }
 
 /// DSP time per block and per worker, deadline misses, underruns and the

@@ -75,3 +75,9 @@ they do not pass the gate. The gate (no late block in 8 hours) needs the V0a boo
   network device.
 - Without the V0 boot entry (PREEMPT_RT, `isolcpus`, `nohz_full`), the host cores are
   shared with the desktop. Such numbers screen variants; they do not pass the gate.
+- On the default boot entry, never give vCPU 0 (the Windows vCPU) a real-time priority.
+  It is busy, so a FIFO thread there takes its core from the kernel's own threads. On
+  14 November 2026 that stalled the GPU driver and froze devbox's desktop within seconds.
+  `vm.sh pin --fifo` leaves vCPU 0 at the normal priority for this reason. The two
+  real-time vCPUs sleep between blocks, but under a heavy host load do not use `--fifo`
+  at all: wait for a quiet machine.

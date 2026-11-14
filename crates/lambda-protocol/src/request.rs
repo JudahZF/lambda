@@ -6,7 +6,7 @@ use lambda_model::{
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::{Decode, Encode};
 
-use crate::{PluginRequest, PresetRequest, Revision, RunId, SpectrumTap};
+use crate::{EditorInput, PluginRequest, PresetRequest, Revision, RunId, SpectrumTap};
 
 /// A request ID, chosen by the client. The response echoes it. CDDL
 /// `request-id`.
@@ -105,14 +105,15 @@ pub const MAX_CHUNK: usize = 65_536;
 /// Maximum show document accepted by a chunked upload (16 MiB).
 pub const MAX_SHOW_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Part of a show document in transfer. CDDL `chunk`.
+/// Part of a show document, or of an installer for the VM, in transfer.
+/// CDDL `chunk`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub struct Chunk {
     /// Key 0: the byte offset of `data` in the document.
     #[n(0)]
     pub offset: u64,
-    /// Key 1: the document size in bytes.
+    /// Key 1: the size of the whole document or file in bytes.
     #[n(1)]
     pub total: u64,
     /// Key 2: the bytes, at most [`MAX_CHUNK`].
@@ -350,6 +351,73 @@ pub enum HostRequest {
     /// host could not reach the VM's control files.
     #[n(5)]
     Vm(#[n(0)] VmRequest),
+    /// A request about the screen of the host's Windows plug-in VM:
+    /// installers, licence managers and the windows of VM plug-ins show
+    /// there. `Failed(NoVm)` on a host without a VM.
+    #[n(6)]
+    VmScreen(#[n(0)] ScreenRequest),
+    /// Sends the next chunk of a file to run in the host's Windows plug-in
+    /// VM: the installer of a plug-in or of a licence manager. Chunks come
+    /// in order, from offset 0, as for a show upload; offset 0 starts a new
+    /// file. After the last chunk the host copies the file to the guest and
+    /// runs it in the guest user's session, so its windows show on the VM
+    /// screen ([`HostRequest::VmScreen`]). The VM racks play their fallback
+    /// from then until the program ends (`VmReport::installing`); then the
+    /// host scans the VM's plug-ins again.
+    ///
+    /// Answer: `Done` for each chunk. `Failed(NoVm)` on a host without a
+    /// VM. `Failed(ChunkOrder)` for a chunk out of order, a name that is not
+    /// a plain file name, or a file above [`MAX_INSTALLER_BYTES`].
+    /// `Failed(VmControl)` if the VM is not ready or another file is on its
+    /// way. `Failed(Storage)` if the host could not keep the file.
+    #[n(7)]
+    VmInstall {
+        /// The file name, without a folder, at most 128 bytes. An `.msi`
+        /// runs through the Windows installer.
+        #[n(0)]
+        name: String,
+        /// The next part of the file.
+        #[n(1)]
+        chunk: Chunk,
+    },
+}
+
+/// The largest file that [`HostRequest::VmInstall`] takes (2 GiB).
+pub const MAX_INSTALLER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// A request about the screen of the Windows plug-in VM. It works as the
+/// streamed editor of a plug-in ([`crate::PluginRequest`]): pictures on
+/// request, and input from the one client that holds the screen. CDDL
+/// `screen-request`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(flat)]
+pub enum ScreenRequest {
+    /// Takes the screen: from now on only this client may send input,
+    /// until another client takes it. The answer is `Done`.
+    #[n(0)]
+    Open,
+    /// Asks for the next picture of the screen. The answer is
+    /// [`crate::Response::Picture`] without an `fx`, when the screen
+    /// changed since the client's last picture, at most 30 times a second:
+    /// the host holds the request until then, also while the VM is away.
+    /// The first picture, and the answer to `full`, cover the whole screen.
+    /// A client has one screen picture request at a time: a new one answers
+    /// the one that waits with `Done`.
+    #[n(1)]
+    Picture {
+        /// True to get every pixel again.
+        #[n(0)]
+        full: bool,
+    },
+    /// Ends the client's pictures of the screen: a picture request that
+    /// waits answers `Done`. The answer is `Done`.
+    #[n(2)]
+    StopPicture,
+    /// Input for the guest, from the client that holds the screen. The
+    /// answer is `Done`, or `Failed(NotInControl)` from another client.
+    /// Positions are pixels of the screen.
+    #[n(3)]
+    Input(#[n(0)] EditorInput),
 }
 
 /// A request to the Windows plug-in VM. CDDL `vm-request`.

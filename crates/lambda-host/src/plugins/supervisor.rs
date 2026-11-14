@@ -159,9 +159,9 @@ pub(super) enum Command {
     /// A new VM rack: claim a VM port, write its banks, answer with the lane.
     #[cfg(target_os = "linux")]
     OpenVm(Box<OpenVmRack>),
-    /// Upload an installer to the VM and run it; answer when it runs.
+    /// Copy the file at this path to the VM under this name, and run it there.
     #[cfg(target_os = "linux")]
-    InstallVm(String, Vec<u8>, SyncSender<Result<(), String>>),
+    InstallVm(String, PathBuf),
     /// Open (or bring to front) or close the editor window of a plug-in.
     Editor(FxId, bool),
     /// Scan the plug-in folders again. Running workers keep playing.
@@ -450,9 +450,6 @@ pub(super) struct Supervisor {
     next_worker: u32,
     #[cfg(target_os = "linux")]
     vm: Option<VmHost>,
-    /// Installers that run in the VM. VM racks play their fallback meanwhile (decision 14.3).
-    #[cfg(target_os = "linux")]
-    vm_installs: usize,
     /// True if a VM rack found no free port: it tries again when a rack frees one.
     #[cfg(target_os = "linux")]
     vm_waiting: bool,
@@ -502,7 +499,7 @@ impl Supervisor {
             shared.notes.extend(notes);
             #[cfg(target_os = "linux")]
             if let Some(vm) = &vm {
-                shared.vm.report = Some(vm.report(Instant::now(), false));
+                shared.vm.report = Some(vm.report(Instant::now()));
                 shared.vm.entries = vm.entries().to_vec();
             }
         }
@@ -540,8 +537,6 @@ impl Supervisor {
             next_worker: 1,
             #[cfg(target_os = "linux")]
             vm,
-            #[cfg(target_os = "linux")]
-            vm_installs: 0,
             #[cfg(target_os = "linux")]
             vm_waiting: false,
             #[cfg(target_os = "linux")]
@@ -678,8 +673,16 @@ impl Supervisor {
             #[cfg(target_os = "linux")]
             Command::OpenVm(open) => self.open_vm(*open),
             #[cfg(target_os = "linux")]
-            Command::InstallVm(name, bytes, reply) => {
-                let _ = reply.send(self.install_vm(&name, &bytes));
+            Command::InstallVm(name, path) => {
+                let started = (self.vm.as_mut())
+                    .map_or(Err("the host has no VM".to_owned()), |vm| {
+                        vm.install(&name, path.clone())
+                    });
+                if let Err(error) = started {
+                    let _ = std::fs::remove_file(path);
+                    self.note(format!("VM install {name}: {error}"));
+                }
+                self.publish_vm(Instant::now());
             }
             Command::Editor(fx, open) => {
                 let shared = Arc::clone(&self.shared);
@@ -757,11 +760,11 @@ impl Supervisor {
         if rack.given_up {
             return;
         }
-        // A VM rack waits for an installer in the VM (decision 14.3), and for a VM that
-        // is not ready: it tries no replacement then.
+        // A VM rack waits for a program that an install runs in the VM (decision 14.3),
+        // and for a VM that is not ready: it tries no replacement then.
         #[cfg(target_os = "linux")]
         if rack.vm.is_some()
-            && (self.vm_installs > 0 || !self.vm.as_ref().is_some_and(|vm| vm.ready(now)))
+            && !(self.vm.as_ref()).is_some_and(|vm| vm.running == 0 && vm.ready(now))
         {
             return;
         }
@@ -1676,26 +1679,12 @@ impl Supervisor {
         self.publish_vm(Instant::now());
     }
 
-    /// Runs an installer in the VM. VM racks stop until it exits.
-    fn install_vm(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
-        self.vm
-            .as_mut()
-            .ok_or("the host has no VM")?
-            .install(name, bytes)?;
-        self.vm_installs += 1;
-        for rack in self.racks.iter().filter(|rack| rack.vm.is_some()) {
-            rack.shared.exited.store(true, Ordering::Release);
-        }
-        Ok(())
-    }
-
     /// Reads the agent, and gives the control thread the VM's state. A VM start or stop
     /// is a new generation: the host recompiles, and each VM rack gets a new lane.
     fn service_vm(&mut self, now: Instant) {
-        let Some(vm) = self.vm.as_mut() else {
+        let Some(serviced) = self.vm.as_mut().map(|vm| vm.service(now)) else {
             return;
         };
-        let serviced = vm.service(now);
         let mut notes = Vec::new();
         if serviced.connected || serviced.lost {
             notes.push(if serviced.connected {
@@ -1707,26 +1696,41 @@ impl Supervisor {
         for (name, code) in &serviced.installed {
             notes.push(format!("VM install {name} ended with {code:?}"));
         }
-        for rack in &mut self.racks {
+        for failure in &serviced.failed {
+            notes.push(format!("VM install failed: {failure}"));
+        }
+        let mut racks = std::mem::take(&mut self.racks);
+        for rack in &mut racks {
             let Some(VmRack { port, .. }) = rack.vm else {
                 continue;
             };
             // A lane of the VM that stopped is gone for good: the recompile opens a new one.
             rack.given_up |= serviced.lost;
-            if serviced.lost || serviced.exited.contains(&port) {
+            if serviced.lost || serviced.started || serviced.exited.contains(&port) {
                 rack.shared.exited.store(true, Ordering::Release);
             }
+            // An installer can replace the files of a plug-in: its worker ends now. That
+            // is not the plug-in's fault. The rack starts again when the installer ends.
+            if serviced.started
+                && let Some(first) = rack.segments.first_mut()
+                && first.session.take().is_some()
+            {
+                first.blameless = true;
+                if let Err(error) = self.stop_vm_worker(rack) {
+                    notes.push(format!("rack {}: {error}", rack.id));
+                }
+            }
         }
+        self.racks = racks;
         let mut catalogue = serviced.catalogue;
+        let Some(vm) = self.vm.as_mut() else {
+            return;
+        };
         if !serviced.installed.is_empty() {
-            self.vm_installs = self.vm_installs.saturating_sub(serviced.installed.len());
             match vm.rescan() {
                 Ok(changed) => catalogue |= changed,
                 Err(error) => notes.push(format!("VM rescan failed: {error}")),
             }
-        }
-        if serviced.lost {
-            self.vm_installs = 0;
         }
         let changed = serviced.connected || serviced.lost || catalogue;
         {
@@ -1753,7 +1757,7 @@ impl Supervisor {
         let Some(vm) = &self.vm else {
             return;
         };
-        let report = vm.report(now, self.vm_installs > 0);
+        let report = vm.report(now);
         let mut shared = lock(&self.shared);
         let ports_changed = (shared.vm.report.as_ref())
             .is_some_and(|published| published.dead_ports != report.dead_ports);

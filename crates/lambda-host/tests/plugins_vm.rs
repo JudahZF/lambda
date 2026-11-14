@@ -1,5 +1,6 @@
 //! A Windows plug-in rack in the real host, routed to the Windows plug-in VM
-//! (`plans/2026-11-06-windows-plugin-vm.html`), on a private JACK server.
+//! (`plans/2026-11-06-windows-plugin-vm.html`), on a private JACK server, and
+//! the VM screen from QEMU's VNC socket.
 //!
 //! It needs the phase V0 VM in agent mode with the Lambda test plug-in
 //! (`tools/vm-v0`, `V0_MODE=agent`): `LAMBDA_TEST_VM_DIR` names its directory.
@@ -20,7 +21,8 @@ use lambda_model::{
     SampleRate, Show, ShowId, StripRef, Width,
 };
 use lambda_protocol::{
-    PluginRequest, RackState, Request, Response, RuntimeKind, StateMode, Subscribe, Transaction,
+    HostRequest, PluginRequest, RackState, Request, Response, RuntimeKind, ScreenRequest,
+    StateMode, Subscribe, Transaction,
 };
 use support::{DataRoot, Jackd, TestClient, in_private_jack_with, wait_for_clock, wait_long};
 
@@ -34,6 +36,22 @@ fn empty_show(device: String) -> Show {
         SampleRate::Hz48000,
         ClockSource::Local(device),
     )
+}
+
+/// The host gives a client the guest's screen as one window, with every pixel in
+/// the first picture.
+fn the_vm_screen_shows(client: &mut TestClient<impl support::Link>) {
+    let request = ScreenRequest::Picture { full: true };
+    let answer = client.request(Request::Host(HostRequest::VmScreen(request)));
+    let Response::Picture(picture) = answer else {
+        panic!("no picture of the VM screen: {answer:?}");
+    };
+    assert_eq!(picture.fx, None);
+    let screen = picture.windows[0];
+    assert!(screen.width >= 640 && screen.height >= 480, "{screen:?}");
+    assert!(!picture.rects.is_empty());
+    let stop = Request::Host(HostRequest::VmScreen(ScreenRequest::StopPicture));
+    assert_eq!(client.request(stop), Response::Done);
 }
 
 #[test]
@@ -83,6 +101,8 @@ fn a_windows_rack_runs_in_the_vm_through_the_whole_host() {
                     _ => None,
                 }
             });
+
+            the_vm_screen_shows(&mut client);
 
             let channel = Channel::new(ChannelId::generate(), "VM", Width::Mono);
             let edits = vec![
@@ -139,7 +159,8 @@ fn a_windows_rack_runs_in_the_vm_through_the_whole_host() {
                 racks.iter().all(|rack| rack.state == RackState::Running
                     && rack.misses == 0
                     && rack.faults == 0),
-                "{racks:?}"
+                "{racks:?}; notes {:?}",
+                host.plugins().map(|plugins| plugins.notes(0))
             );
             host.shutdown();
         },

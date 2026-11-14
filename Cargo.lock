@@ -2674,6 +2674,7 @@ name = "lambda-host"
 version = "0.1.0"
 dependencies = [
  "assert_no_alloc",
+ "base64 0.22.1",
  "directories",
  "futures-util",
  "getrandom 0.4.3",

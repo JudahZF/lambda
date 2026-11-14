@@ -28,6 +28,16 @@ through the control protocol. The repository was spelled `lamda` until
   state on Setup) are done. The AES67 interface and the PTP master settings
   are on Setup → Network audio and on the command line. The checks with
   real devices (A6) are not done.
+- [Windows plug-in VM plan](plans/2026-11-06-windows-plugin-vm.html), part
+  B of [Plug-in windows and iLok](plans/2026-11-06-plugin-windows-and-ilok.html):
+  iLok-protected Windows plug-ins in a real-time Windows VM on the Linux
+  appliance. Status (section 12 of the plan): the VM port, the guest agent
+  and the worker in the guest (in Superposition), VM racks in the host, the
+  NixOS module, the VM section of Setup with the VM screen and the
+  installer drop are written and tested with a hand-built VM
+  (`tools/vm-v0`). The go/no-go measurement (32 frames at 96 kHz, 8 hours
+  on isolated cores), the iLok test and the NixOS units on a machine are
+  not done.
 - [Quanta product split](../plans/2026-10-02-quanta-product-split.html)
  : Lambda owns all mixing
   and effects, including later effects racks and bus placement across
@@ -62,6 +72,7 @@ through the control protocol. The repository was spelled `lamda` until
 | `apps/lambda-engine` | The headless engine (`lambda-engine`) |
 | `apps/lambda-web` | The web client: `lambda-ui` in a browser, served by the engine |
 | `tools/lambda-vectors` | Generates and checks `spec/vectors/` |
+| `tools/vm-v0` | The hand-built Windows VM of phase V0 of the plug-in VM plan: the probe and the VM tests use it |
 
 Dependencies outside this repository:
 
@@ -97,6 +108,7 @@ Some tests are `#[ignore]` because they need more than the build:
 | `lambda-host` `plugins_jack` (JACK tests) | The `plugins` dev shell: `jackd`, the plug-in helpers, the test plug-ins (built from source), the pinned Wine and Xvfb. The Wine prefix is kept in `LAMBDA_TEST_WINE_PREFIX` (default `$TMPDIR/lambda-test-wine`); the first run makes it, which takes a minute. |
 | `lambda-host` `plugins_editor` (Linux) | The `plugins` dev shell: the native plug-in helpers with the window streamer, the native test plug-ins, Xvfb, and `jackd` for the streamed-editor test. No Wine. The window opens on the private display, never on the desktop. |
 | `lambda-host` `plugins_paced` (macOS) | The `plugins` dev shell on macOS: the native plug-in helpers and the native test plug-ins (built from source). No audio device. The scan visits only `LAMBDA_TEST_VST3`. |
+| `lambda-host` `plugins_vm`, `plugins::vm::e2e` (Linux) | The Windows VM of `tools/vm-v0` in agent mode, with the Lambda test plug-in, and its directory in `LAMBDA_TEST_VM_DIR`; `plugins_vm` also needs `jackd`. A quiet machine: a loaded host makes the rack miss blocks. |
 | `lambda-host` `midi_osc_control` (ALSA test) | Access to `/dev/snd/seq`. Without it, the test prints a skip message. |
 | `lambda-host` `server_control` (DNS-SD test) | A network interface with multicast. |
 | `lambda-host` `aes67_gstreamer` | Unprivileged user namespaces (`unshare`) and the `aes67` dev shell: GStreamer with its Python bindings, and `ptp4l`. |
@@ -338,6 +350,12 @@ installers in the engine's Wine prefix, `<data directory>/plugins/wine`:
 the engine's user. Then press Setup → Plug-ins → Scan again (or restart
 the engine, which scans at start). Running racks keep playing during the
 scan. Licence managers such as iLok may not run under Wine.
+
+On an appliance with the Windows plug-in VM (`services.lambda-engine.pluginVm`),
+Windows plug-ins that are installed in the VM run there. Setup → Windows VM
+shows the VM's state, restarts and resets it, and shows its screen. To
+install a plug-in or a licence manager, drop its installer on the Setup
+screen of a client: it runs on the VM screen.
 
 On Linux a plug-in's own window (its editor) shows inside the Lambda UI,
 in the plug-in page, also on a remote UI and in the browser. For that the
@@ -733,6 +751,12 @@ Not done:
   today), a full plug-in show through a cycle change, the real session
   start time after a cycle change, and a client that reconnects to the
   backup. The simulated checks above stand in for them until then.
+- The Windows plug-in VM (see its plan): the 8-hour measurement on
+  isolated cores, an iLok-protected plug-in with its key, the NixOS units
+  on a machine, the `windows-vm` rack times, the iLok key in the host
+  report, and the editor button for a VM plug-in (its window opens on the
+  VM screen). After the merge of `main`, `plugins_vm` has run only on a
+  loaded machine, where the rack missed 1 to 3 blocks in 10 s.
 - macOS: AES67 and Tunnel, Windows plug-ins, plug-in editor windows, AU
   plug-ins, and the helpers inside an app bundle.
 - Distribution: a signed macOS app. The Linux tarball needs a new glibc

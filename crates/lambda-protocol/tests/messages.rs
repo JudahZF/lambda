@@ -38,6 +38,7 @@ use lambda_protocol::{
 };
 use lambda_protocol::{
     EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,
+    ScreenRequest,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
@@ -1324,8 +1325,9 @@ fn plugin_live_state_round_trips_and_matches_the_schema() {
     );
 }
 
-/// The streamed editor's requests, every input event and the picture
-/// answer round-trip and match the schema, at the limits of their fields.
+/// The requests of the streamed editor and of the VM screen, every input
+/// event and the picture answer round-trip and match the schema, at the
+/// limits of their fields.
 #[test]
 fn streamed_editor_messages_round_trip_and_match_the_schema() {
     let inputs = [
@@ -1373,6 +1375,29 @@ fn streamed_editor_messages_round_trip_and_match_the_schema() {
         ),
         ClientMessage::Request(RequestId(72), Request::Plugin(PluginRequest::StopPicture)),
     ]);
+    // The screen of the Windows plug-in VM takes the same input and gives the
+    // same picture, without a plug-in instance.
+    let screen = [
+        ScreenRequest::Open,
+        ScreenRequest::Picture { full: true },
+        ScreenRequest::StopPicture,
+        ScreenRequest::Input(EditorInput::Move { x: 1, y: 2 }),
+    ];
+    requests.extend(screen.into_iter().map(|request| {
+        ClientMessage::Request(RequestId(73), Request::Host(HostRequest::VmScreen(request)))
+    }));
+    // An installer for the VM goes up in chunks, as a show does.
+    requests.push(ClientMessage::Request(
+        RequestId(74),
+        Request::Host(HostRequest::VmInstall {
+            name: "Setup.msi".into(),
+            chunk: Chunk {
+                offset: 65_536,
+                total: lambda_protocol::MAX_INSTALLER_BYTES,
+                data: vec![7; 16],
+            },
+        }),
+    ));
     let editor = PictureWindow {
         id: 0x0040_0003,
         x: 0,
@@ -1391,7 +1416,7 @@ fn streamed_editor_messages_round_trip_and_match_the_schema() {
         EngineMessage::Response(
             RequestId(71),
             Box::new(Response::Picture(Box::new(Picture {
-                fx: PLUGIN,
+                fx: Some(PLUGIN),
                 windows: vec![editor, menu],
                 rects: vec![PictureRect {
                     window: menu.id,
@@ -1407,7 +1432,7 @@ fn streamed_editor_messages_round_trip_and_match_the_schema() {
         EngineMessage::Response(
             RequestId(71),
             Box::new(Response::Picture(Box::new(Picture {
-                fx: PLUGIN,
+                fx: None,
                 windows: vec![editor],
                 rects: vec![],
                 control: false,
@@ -1431,7 +1456,7 @@ fn streamed_editor_messages_round_trip_and_match_the_schema() {
         "editor pictures",
     );
     let large = Picture {
-        fx: PLUGIN,
+        fx: Some(PLUGIN),
         windows: vec![editor],
         rects: vec![PictureRect {
             window: editor.id,

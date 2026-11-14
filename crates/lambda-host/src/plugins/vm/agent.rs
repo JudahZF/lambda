@@ -177,30 +177,6 @@ impl AgentLink {
             }
         }
     }
-
-    /// Uploads `bytes` as the file `name` and runs it in the guest user's session. Returns
-    /// once it runs; [`Event::Ran`] comes when it exits.
-    pub(crate) fn install(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
-        for upload in Request::uploads(name, bytes) {
-            self.send(&upload)
-                .map_err(|error| format!("agent: {error}"))?;
-            let written = self.wait(START_TIMEOUT, |event| {
-                matches!(
-                    event,
-                    Event::Uploaded { .. } | Event::Error { port: None, .. }
-                )
-            });
-            match written {
-                Some(Event::Uploaded { .. }) => {}
-                Some(Event::Error { message, .. }) => return Err(message),
-                _ => return Err("the agent did not answer".to_owned()),
-            }
-        }
-        self.send(&Request::Run {
-            name: name.to_owned(),
-        })
-        .map_err(|error| format!("agent: {error}"))
-    }
 }
 
 impl Drop for AgentLink {

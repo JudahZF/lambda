@@ -817,6 +817,7 @@ loop and its inputs. Both applications use it (section 9).
 | `lambda-devices` | normal | Lists the audio devices for a `HostRequest::Devices` (section 8.2), then ends. |
 | `lambda-plugins` | normal | The plug-in supervisor (Linux and macOS, section 8.9): scans, starts and replaces worker processes, sends values and states. |
 | `lambda-editors`, `lambda-editors-read` | normal | Linux: the relay of the streamed editor (section 8.9): reads the window streamer's socket, keeps the windows' pixels, makes each client's pictures, sends input. |
+| `lambda-vm-screen`, `lambda-vm-screen-read` | normal | Linux, with a VM: the relay of the VM screen (section 8.9): reads QEMU's VNC socket while a client watches, keeps the screen's pixels, makes each client's pictures, sends input. |
 | `lambda-midi`, `lambda-osc` | normal | The MIDI and OSC workers: input, and feedback to MIDI outputs and OSC subscribers (section 8.5). Each is a hub client. |
 | `lambda-websocket` | normal | The server's single-thread Tokio runtime (section 8.7). |
 
@@ -1930,9 +1931,16 @@ generation.
   tries no replacement; the lanes of a VM that stopped are never used again.
   A VM plug-in has no editor window in the clients yet: its window would
   open on the VM screen.
-- *Installs.* `Plugins::install_in_vm` uploads a file through the agent and
-  runs it in the guest user's session. VM racks play their fallback until
-  it exits; then the supervisor scans again.
+- *Installs* (`HostRequest::VmInstall`, `plugins::vm::install`). The
+  control thread keeps the file that a client sends in chunks in
+  `plugins/vm-install/` (`Spool`), and gives the whole file to the
+  supervisor. `VmHost` copies it to the guest through the agent, one part
+  (48 KiB) for each answer of the agent, without a wait in a service pass,
+  then has the agent run it in the guest user's session and deletes the
+  host's copy. One file goes at a time. The report's `installing` is true
+  from the start of the copy to the end of the program. While the program
+  runs, the VM racks play their fallback (their workers end when it
+  starts); then the supervisor scans the guest again.
 - *Restart and reset* (`plugins::vm::control`, `HostRequest::Vm`). The control
   thread answers them, not the supervisor, which can wait on the agent. A
   restart sends QMP `quit` on `qmp.sock`; systemd starts the unit again. If
@@ -1944,6 +1952,18 @@ generation.
   ports, a needed update and a running installer. The host cannot ask
   systemd: a VM whose QEMU refuses the agent's socket for 15 s is
   `Failed`, before that `Off`.
+- *Screen* (`plugins::vm::screen`, `plugins::vm::rfb`, `HostRequest::VmScreen`).
+  QEMU serves the guest's screen as VNC on the Unix socket `vnc.sock`,
+  without a password: only the engine's user can open the socket. The relay
+  thread `lambda-vm-screen` connects while a client asks for pictures (a
+  small RFB 3.8 client: raw pixels and the `DesktopSize` pseudo-encoding)
+  and closes the connection when the last client stops. The screen is one
+  window of a picture, so the clients get it as they get a streamed editor
+  (`plugins::picture`: changed tiles, at most 30 pictures a second for each
+  client). The relay asks QEMU for the next update only while a client
+  waits. The client that opened the screen last holds it; only its input
+  reaches the guest, as RFB pointer and key events (the X keysyms of
+  `EditorInput` are RFB's). The control thread never waits for the relay.
 - *Clocks.* The guest's ticks are its own (QPC). A VM worker writes its
   claim and completion ticks anchored at the host's publication tick
   (`MonotonicClock::slot_tick`); the host's deadline decides late or fault.

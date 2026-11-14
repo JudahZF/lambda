@@ -1,5 +1,7 @@
 //! The streamed plug-in editor, docked in the plug-in page, and the
-//! touch-and-slide fader (`docs/ui-design.md` §5, "Plug-in editor").
+//! touch-and-slide fader (`docs/ui-design.md` §5, "Plug-in editor"). The
+//! screen of the host's Windows plug-in VM docks in Setup in the same way
+//! ([`Shown::VmScreen`]).
 //!
 //! - **Picture.** The page asks for the picture of the editor
 //!   ([`Mirror::watch_picture`]) while it shows it, and draws the windows
@@ -30,10 +32,10 @@ use egui::{
     TextureHandle, TextureOptions, Ui, Vec2,
 };
 use lambda_model::{FxId, ParamRef, ParamValue, PluginFx, PluginParamId};
-use lambda_protocol::{EditorButton, EditorInput, PluginParam, PluginRequest, Request};
+use lambda_protocol::{EditorButton, EditorInput, PluginParam};
 
 use crate::app::{Command, Cx};
-use crate::picture::WindowPixels;
+use crate::picture::{Shown, WindowPixels};
 use crate::theme::widgets::{paint_text, text, toggle_at};
 use crate::theme::{LINE, Role, Token, radius, space};
 
@@ -94,26 +96,24 @@ struct Placed {
     popups: Vec<(Rect, egui::LayerId)>,
 }
 
-/// The docked editor of plug-in `fx`: its picture and its input. Shows a
-/// line while the picture has not come.
-pub(super) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId) {
-    cx.mirror.watch_picture(fx);
-    let Some(picture) = cx.mirror.picture().filter(|picture| picture.fx == fx) else {
-        text(
-            ui,
+/// The docked picture of `shown` (the editor of a plug-in, or the VM
+/// screen) and its input. Shows a line while the picture has not come.
+pub(in crate::screens) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, shown: Shown) {
+    cx.mirror.watch_picture(shown);
+    let (waiting, held) = match shown {
+        Shown::Editor(_) => (
             "Waiting for the editor's picture…",
-            Role::Body,
-            Token::Dim,
-        );
-        return;
+            "Another client holds this editor: open it here to take it over.",
+        ),
+        Shown::VmScreen => (
+            "Waiting for the VM screen…",
+            "Another client holds the VM screen.",
+        ),
     };
-    let Some(editor) = picture.editor() else {
-        text(
-            ui,
-            "Waiting for the editor's picture…",
-            Role::Body,
-            Token::Dim,
-        );
+    let picture = (cx.mirror.picture()).filter(|picture| picture.shown == shown);
+    let Some((picture, editor)) = picture.and_then(|picture| Some((picture, picture.editor()?)))
+    else {
+        text(ui, waiting, Role::Body, Token::Dim);
         return;
     };
     let ctx = ui.ctx().clone();
@@ -136,7 +136,7 @@ pub(super) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId) {
     let (row, _) = ui.allocate_exact_size(Vec2::new(room.x, size.y), Sense::hover());
     let rect = Rect::from_center_size(row.center(), size);
     let linear = (scale - sharp).abs() > f32::EPSILON;
-    let id = Id::new(("plugin-editor", fx));
+    let id = Id::new(("plugin-editor", shown));
     let response = ui.interact(rect, id, Sense::click_and_drag());
     let popups = paint_windows(ui, picture, rect, scale, linear, id.with("textures"));
     let placed = Placed {
@@ -146,18 +146,13 @@ pub(super) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId) {
     };
     let control = picture.control && cx.online;
     if control {
-        forward(ui, cx, fx, &response, &placed);
+        forward(ui, cx, shown, &response, &placed);
     }
     let focused = control && response.has_focus();
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|data| data.insert_temp(keys_id(), (focused, pass)));
     if !picture.control {
-        text(
-            ui,
-            "Another client holds this editor: open it here to take it over.",
-            Role::Body,
-            Token::Dim,
-        );
+        text(ui, held, Role::Body, Token::Dim);
     }
 }
 
@@ -289,9 +284,9 @@ fn upload(
 /// Sends this frame's pointer, wheel and keys to the plug-in, as far as
 /// they are the editor's.
 #[allow(clippy::too_many_lines, reason = "one pass over egui's input events")]
-fn forward(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, response: &egui::Response, placed: &Placed) {
+fn forward(ui: &mut Ui, cx: &mut Cx<'_>, shown: Shown, response: &egui::Response, placed: &Placed) {
     let ctx = ui.ctx().clone();
-    let held_id = Id::new(("plugin-editor-held", fx));
+    let held_id = Id::new(("plugin-editor-held", shown));
     let mut held: Held = ctx.data(|data| data.get_temp(held_id)).unwrap_or_default();
     let over = |position: Pos2| {
         let layer = ctx.layer_id_at(position);
@@ -434,7 +429,7 @@ fn forward(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, response: &egui::Response, pl
     cx.commands.extend(
         inputs
             .into_iter()
-            .map(|input| Command::Request(Request::Plugin(PluginRequest::Input(fx, input)))),
+            .map(|input| Command::Request(shown.input(input))),
     );
 }
 
