@@ -1316,8 +1316,8 @@ fn a_move_onto_an_fx_swaps_the_two() {
 /// Architecture section 6, "Plug-in states by reference": a show document
 /// holds a state's bytes, as every document before states by reference
 /// did, so it loads unchanged; the wire form holds the hash and size; the
-/// two forms are the same show. The different states of a show have a
-/// limit together.
+/// two forms are the same show. The states of a show have a limit
+/// together, each counted for each instance that holds it.
 #[test]
 fn plugin_states_have_a_document_form_and_a_wire_form() {
     use lambda_model::{MAX_SHOW_STATE_BYTES, PluginState, StateRef};

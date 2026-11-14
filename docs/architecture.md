@@ -746,36 +746,76 @@ are atomics in the plan; the control thread reads them about every 33 ms
     attached; two states are equal when they name the same bytes.
 
   The engine's running show is always in the wire form; the engine keeps
-  the bytes by hash in its state store (`store::States`): every state that
-  the show names, and up to 64 MiB of recent ones (`RECENT_STATE_BYTES`:
-  uploads that no edit named yet, states of presets that a client read,
-  states that an edit replaced), oldest dropped first. It attaches the
-  bytes for a show file (autosave, Save, Save As), for the plan (a rack
-  opens with them), for a preset file and for the engine of a new session
-  (`EngineControl::document`). A client sends a new state up in
+  the bytes by hash in its state store (`store::States`). A state is
+  *kept* while the show names it, and also while a change on its way names
+  it: a show that loads or starts, an edit, a state that a plug-in saved,
+  a state that the engine that follows fetched for a change (section 8.8).
+  A kept state is never dropped, so a show whose states pass the recent
+  bound loads, starts and is followed whole. Every other state is
+  *recent*, up to 64 MiB (`RECENT_STATE_BYTES`: uploads that no edit named
+  yet, states of presets that a client read, states that an edit
+  replaced), oldest dropped first. After each commit, and after a change
+  that did not commit, the store sorts them again (`States::retain`). It
+  attaches the bytes for a show file (autosave, Save, Save As), for the
+  plan (a rack opens with them), for a preset file and for the engine of a
+  new session (`EngineControl::document`). No show file is written with a
+  state whose bytes are missing: autosave counts a failure and keeps the
+  last good file, and Save and Save As fail with `StateNotFound`. A
+  reference names bytes by hash *and* size everywhere the engine takes
+  one; a reference with the right hash and another size names nothing. A
+  client sends a new state up in
   64 KiB chunks (`PluginRequest::PutState`), gets its reference
   (`Response::PluginState`) and names it in an edit; it fetches one by
   hash in chunks (`GetState`, `Response::StateChunk`). This is the one
   path for every size: a client edit or preset save that carries bytes
   fails with `Unsupported`, and one that names a state that the engine
-  does not have fails with `StateNotFound`. A UI never moves state bytes:
+  does not have fails with `StateNotFound`. A show upload holds its
+  states' bytes or names states that the engine has; the stored file gets
+  the bytes, and a state that the engine does not have fails the upload
+  with `StateNotFound`. A UI never moves state bytes:
   copy and paste of an FX, Paste settings and preset recall name states
   that the engine has; a preset read puts its states in the store, a
   preset save takes them from it, and a show download and upload are
   documents. A paste or recall of a state that the store has dropped fails
   with `StateNotFound`.
 - Limits: one state at most 16 MiB (`MAX_PLUGIN_STATE_BYTES`); the
-  different states of one show at most 120 MiB together
-  (`MAX_SHOW_STATE_BYTES`, `ModelError::ShowStateSize`); a show document at
-  most 128 MiB (`MAX_SHOW_BYTES`: the states plus a wire form that fits one
-  message), for a file, an upload and a download. Why these figures: large
+  states of one show at most 120 MiB together, each counted once for each
+  instance that holds it, as the document holds it (`MAX_SHOW_STATE_BYTES`,
+  `ModelError::ShowStateSize`); a show document at most 128 MiB
+  (`MAX_SHOW_BYTES`: the states plus a wire form that fits one message),
+  for a file, an upload and a download, so a show that validates always
+  fits its file. Every free text (the show's name, strip, scene, template,
+  group and stream names, scene notes, soft key labels, the local clock
+  device, a plug-in's name, vendor and version) is at most 4 KiB
+  (`MAX_TEXT_BYTES`, `ModelError::TextSize`). Partial uploads of all
+  clients hold at most 160 MiB together by their declared totals
+  (`UPLOAD_BYTES`, `Failure::UploadBusy`), one show and one state upload
+  per client, and an upload with no chunk for 30 s expires
+  (`UPLOAD_EXPIRY`, `Failure::UploadExpired`). Why these figures: large
   plug-ins (samplers, convolution, multi-instrument hosts) save states of a
   few MiB, and a live show holds a few of them; the bounds keep the
-  engine's memory for states under about 200 MiB (the show's, the recent
-  ones and one state upload per client), plus the copy that a load or an
-  autosave encodes. The autosave encodes the document on its storage
-  thread, not on the control thread; it still writes the whole document,
-  states included, at most once a second while the show changes.
+  engine's memory for states under about 470 MiB at worst (the show's
+  120, a show on its way 120, the recent 64 and the partial uploads 160),
+  plus the copy that a load or an autosave encodes. The
+  autosave encodes the document on its storage thread, not on the control
+  thread; it holds one waiting document at most (a newer one replaces it),
+  and still writes the whole document, states included, at most once a
+  second while the show changes.
+- **The message guard** (section 8.2): every change that commits passes
+  one check, and the commit takes its proof (`Fits`), so no path commits
+  around it: transactions, show loads, new shows, Save As, renames, scene
+  recalls and their undo, plug-in saves and the changes of a followed
+  engine. A structural change (`Change::Edits`, `Change::Show`) measures
+  the show after it at its *wide length* (`cbor::wide_len`): every float
+  in single precision and every key that a default leaves out present.
+  The engine keeps that bound. A parameter set changes only values, so it
+  cannot make the show encode longer than the bound, and it needs no
+  whole-show encode; a set that adds a parameter key (an FX parameter
+  that the instance does not hold, or a plug-in value) adds 16 bytes for
+  each key to the bound (`NEW_VALUE_BYTES`) and is refused when the bound
+  would pass one message. So the snapshot always fits once a change
+  commits. A show from before this rule may start above the bound; a set
+  that adds no key still commits there.
 - The show format version is 1. A show section that holds only defaults is
   left out of the document (the AES67 section, key 15, the layers,
   key 16, the DCA and mute groups, keys 17 and 18, the scene pointers,
@@ -822,7 +862,12 @@ are atomics in the plan; the control thread reads them about every 33 ms
   - `Delete` removes a stored show. The running show stays, also when it
     has that ID.
   - `Rename` renames a stored show. When the running show has that ID, a
-    `RenameShow` edit renames it too, so clients get the delta.
+    `RenameShow` edit renames it first (it can be refused), so clients get
+    the delta.
+  - `List` reads only the start of each file (the format version, the ID
+    and the name, at most 4 KiB plus a header), never its states. A file
+    whose start is a show of this format version under its own ID is
+    listed; a load checks the whole document.
 - Presets (`Preset`, `lambda_model::preset`) are the settings of one FX
   (kind, every value, bypass, and a plug-in's reference, values, state and
   latency reserve) or of a strip's processing (each insert position; a
@@ -981,12 +1026,12 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
   it. Each check also follows the show's OSC
   settings and, every 2 s (`RECONNECT_INTERVAL`), reconnects MIDI.
 - One message is at most 1 MiB (`MAX_MESSAGE_BYTES`, the WebSocket
-  limit). The engine refuses a transaction, a parameter set that adds a
-  plug-in value, or a show load after which the snapshot (the show) or the
-  delta would be larger: `Rejected` with `Limit::Message`, and nothing
-  changes. So no change leaves the engine in a state where a client, or the
-  engine that follows, cannot subscribe. The server answers a response that
-  is larger anyway with `Failed(TooLarge)` and keeps the client.
+  limit). The engine refuses every change after which the snapshot (the
+  show) or the delta could be larger: `Rejected` with `Limit::Message`, and
+  nothing changes (section 6, "The message guard"). So no change leaves
+  the engine in a state where a client, or the engine that follows, cannot
+  subscribe. The server answers a response that is larger anyway with
+  `Failed(TooLarge)` and keeps the client.
 - A request from a client without an accepted hello gets
   `Refused(Unauthorized)`. The transport authenticates a client before it
   forwards the hello; in-process clients need no token.
@@ -1470,10 +1515,17 @@ with admission as for a client's edit. The snapshot and the deltas name
 plug-in states by reference (section 6). Before it applies a change, the
 follower fetches each state that the change names and its engine does not
 have (`EngineControl::missing_states`), by hash in 64 KiB chunks
-(`GetState`, one request at a time), checks the hash and puts it in its
-engine's store (`put_state`). The change, and every later change, waits
-until then, in order; a state that does not come or has another hash
-makes a new snapshot follow, as a change that does not apply. The revisions of the two engines
+(`GetState`, one request at a time), checks the hash and size and puts it
+in its engine's store (`put_state`), which keeps it until the change
+commits (section 6): a snapshot may name more states than the recent
+store holds. A change whose states pass 120 MiB together is not fetched;
+it diverges. The change, and every later change, waits until then, in
+order; a state that does not come or has another hash makes a new
+snapshot follow, as a change that does not apply. The waiting changes
+have a bound and a deadline: 16 MiB encoded (`PENDING_BYTES`), and 10 s
+(`SYNC_TIMEOUT`) with no progress (no chunk came and no change applied).
+Past either, the follower drops them, reports `Diverged` with the reason
+and takes a new snapshot after 2 s. The revisions of the two engines
 are separate. It takes a new snapshot after a delta whose revision is not
 the next one, after each engine hello (a new link or a new run of the
 other engine), 2 s (`RETRY`) after a change that did not apply, and when no
@@ -1564,19 +1616,31 @@ on its follow link every 100 ms (`CLAIM_RETRY`) until it is released. The
 engine in control releases (`Response::Released(revision)`) only after it
 has accepted the same switch (else `Failed(NotSwitched)`) and only when the
 claimant's last status is ready at its current run and revision (else
-`PeerNotReady`). It then refuses edits and follows. The release is the last
-message that the claimant reads on that link, after every delta up to that
-revision, so the claimant takes control with every edit. An engine that
+`PeerNotReady`). It then refuses edits and follows. The release comes after
+every delta up to that revision. After it, the claimant reads only the
+answers to its state requests and the deltas up to that revision: it
+applies the changes that still wait for plug-in states, and takes control
+when none waits, so it takes control with every edit. An engine that
 already gave up control at a switch to the backup answers a claim with its
-last revision. After a return, the roles are as at the start, with the same
+last revision, and still answers the state requests of the backup. The
+backup takes control without them only when the link goes or 10 s
+(`SYNC_TIMEOUT`) after the release; then, as when it takes control with
+the link down or after `CLAIM_TIMEOUT`, its host report counts the
+changes that it knew of and did not apply (`lost`, redundancy-report key
+5; a snapshot that it never applied counts as one). This is control
+state only: the backup that the master selected sends each rendered cycle
+throughout, so receivers miss no sample. After a return, the roles are as at the start, with the same
 rules, so control can go back and forth with no lost edit while both
 engines run and their link is open.
 
 **Hand-over.** An operator asks for a switch with `Request::HandOver`
 (`lambda-engine hand-over` on the engine in control, or the UI's "Return to
 main" on a backup in control). The engine in control refuses it with
-`PeerNotReady` and the reasons while the other engine is not ready, and with
-`Failed(NotInControl)` on the engine that follows. Else it asks the master
+`PeerNotReady` and the reasons while the other engine is not ready, also
+with `PeerNotReady([Syncing])` while the other engine's last status is not
+at the current revision (an edit committed here that its status does not
+show yet, with every state), and with `Failed(NotInControl)` on the engine
+that follows. Else it asks the master
 to select the other side (`ProtectSelect`, Tunnel ROUTE-92) and answers
 `Done`. The switch then comes back as a
 `ProtectSwitch`, as above. A `ProtectSelect` from elsewhere (for example,
@@ -1896,7 +1960,8 @@ was read once, so a window edit always has a known value. Every 250 ms
 still open (the preview poll, with no picture moved), so a window that the
 operator closes reads closed. When a window closes and the plug-in has a
 state in the show, the supervisor saves the state for the engine. The
-engine commits it as its own edit; when it refuses one (a model rule or
+engine keeps its bytes from the moment they come (section 6) and commits
+it as its own edit; when it refuses one (a model rule or
 `Limit::Message`), the show keeps the earlier state and the plug-in's live
 state gives the reason (`PluginLive::refused`), which the plug-in page
 shows, until the engine keeps a state of that instance. A refused open is
@@ -2315,9 +2380,24 @@ a unit file and a README; it needs the glibc version that the README names.
   (`Limit::Message`, section 8.2). The other choice, a chunked snapshot,
   sends every state to every client at each connect. Not done: the
   running show's file is written whole at each autosave (a store of states
-  by hash beside it would write each state once); a show list and a preset
-  list read each file whole. On Linux the host runs racks through the plug-in
+  by hash beside it would write each state once); a preset list reads each
+  preset file whole. A show list reads only the start of each file
+  (14 November 2026). On Linux the host runs racks through the plug-in
   supervisor (section 8.9) and gives them to each session.
+- Large show documents on the control thread (14 November 2026). Still on
+  the control thread, and so a stall of control (not of audio: the I/O
+  callback and the DSP workers do not wait for it): a show load (read,
+  decode, validate, hash each state, the wide length and the plan), an
+  explicit Save and Save As (attach, encode, write and sync), an uploaded
+  show when its last chunk comes (decode, hash, validate, encode, write),
+  and a download chunk (one 64 KiB read). The largest show, 128 MiB with
+  120 MiB of states, costs one read or write of that size, one SHA-256
+  pass over 120 MiB and one CBOR pass; on a desktop SSD that is in the
+  order of a second, not measured here. Meanwhile parameter sets, meters
+  and clients wait. Explicit saves do not go through the autosave writer,
+  because their answer reports the write's result. The rule for a live
+  show: load, save and upload large shows outside the performance. Moving
+  them to the storage thread with a later answer is the next step.
 - The plug-in rack limits are host settings with measured defaults
   (10 November 2026). The operator changes the rack time floor of a row
   and the worker cap on the Setup screen, or resets the rows to the
