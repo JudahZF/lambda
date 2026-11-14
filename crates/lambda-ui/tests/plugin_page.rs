@@ -7,7 +7,7 @@ mod support;
 use lambda_model::{FxId, FxInstance, PluginParamId, Show, StripRef, Width};
 use lambda_protocol::{
     ClockReport, EditorMode, EditorState, FxMeters, HostReport, InputReport, MeterFrame, ParamText,
-    PluginLive, PluginRequest, RackReport, RackState,
+    PluginLive, PluginRequest, RackReport, RackState, RackTime,
 };
 use lambda_ui::fake::fake_plugins;
 use lambda_ui::{FakeLink, Screen};
@@ -227,6 +227,8 @@ fn the_plugin_page_shows_the_rack_latency() {
             fallbacks: 0,
             replacements: 0,
             latency,
+            window_ns: 0,
+            time: None,
         }],
         redundancy: None,
         devices: None,
@@ -238,4 +240,66 @@ fn the_plugin_page_shows_the_rack_latency() {
     assert!(!contains(&painted, "The report is above the reserve"));
     fake.send_host(report(40));
     assert!(contains(&ui.frames(2), "The report is above the reserve"));
+}
+
+/// Spec: the page shows the rack's time for a block as a part of its
+/// window (99th percentile and peak of the last second), and warns when
+/// the peak is above 70 %. A rack of more plug-ins says that the time is
+/// the whole rack's.
+#[test]
+fn the_plugin_page_shows_the_rack_time_and_warns_above_70_percent() {
+    let (show, id) = plugin_show(0.0);
+    let fake = FakeLink::new(show);
+    let report = |fx: Vec<FxId>, time: Option<RackTime>| HostReport {
+        clock: ClockReport::Running,
+        fault: None,
+        unadmitted: Vec::new(),
+        midi: InputReport::Off,
+        osc: InputReport::Off,
+        aes67: None,
+        racks: vec![RackReport {
+            fx,
+            state: RackState::Running,
+            misses: 0,
+            faults: 0,
+            fallbacks: 0,
+            replacements: 0,
+            latency: 0,
+            window_ns: 300_000,
+            time,
+        }],
+        redundancy: None,
+        devices: None,
+    };
+    let warning = "The rack uses more than 70 % of its time";
+    fake.send_host(report(vec![id], None));
+    let (mut ui, painted) = open_page(&fake);
+    assert!(shows(
+        &painted,
+        "Rack time: no block time yet · window 300 µs"
+    ));
+
+    let light = RackTime {
+        p99_ns: 150_000,
+        max_ns: 180_400,
+    };
+    fake.send_host(report(vec![id], Some(light)));
+    let painted = ui.frames(2);
+    assert!(shows(
+        &painted,
+        "Rack time 150 µs of 300 µs, 50 % · peak 180 µs, 60 %"
+    ));
+    assert!(!contains(&painted, warning));
+
+    let heavy = RackTime {
+        p99_ns: 212_000,
+        max_ns: 251_000,
+    };
+    fake.send_host(report(vec![id, FxId::generate()], Some(heavy)));
+    let painted = ui.frames(2);
+    assert!(shows(
+        &painted,
+        "Rack time (all 2 plug-ins) 212 µs of 300 µs, 70 % · peak 251 µs, 83 %"
+    ));
+    assert!(contains(&painted, warning));
 }
