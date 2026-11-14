@@ -227,6 +227,12 @@ pub enum RackFault {
     /// rack) or the latency falls.
     #[n(2)]
     Latency,
+    /// The workers did not switch the rack's slots (a plug-in disabled or
+    /// enabled) within the switch wait, or the host cannot switch them now
+    /// (a plug-in scan runs, or the rack's supervision stopped). The rack
+    /// returns when the workers run the show's slots.
+    #[n(42)]
+    Switch,
 }
 
 /// The state of one rack. CDDL `rack-state`.

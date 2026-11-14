@@ -15,6 +15,12 @@
 //! [`RackLane::switch`], publishes nothing until the workers run the new
 //! slots, and holds the strip down until the new path is full.
 //!
+//! The hold has a limit: [`SWITCH_WAIT`] of blocks. Past it, or at once
+//! when the host answers [`Switch::Unavailable`], the strip comes back up
+//! and the rack plays its fallback
+//! ([`RackFault::Switch`](lambda_protocol::RackFault)) until the workers
+//! run the show's slots. Silence is never the end state.
+//!
 //! # One block
 //!
 //! The strip task reaches the rack in insert order. It reads the rack
@@ -139,6 +145,14 @@ pub enum Publish {
     Fault,
 }
 
+/// The longest time that a rack holds its strip down while it waits for a
+/// switch of its slots, counted in blocks (`rate × 250 ms / block`, at
+/// least one): 188 blocks at 48 kHz and 64 frames. A switch is a few
+/// worker commands of at most 8 ms each; a longer wait is a worker that is
+/// busy (an editor request) or a host that does not answer. Past it the
+/// strip comes back up and the rack plays its fallback.
+pub const SWITCH_WAIT: Duration = Duration::from_millis(250);
+
 /// What a [`RackLane::switch`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Switch {
@@ -146,8 +160,13 @@ pub enum Switch {
     /// publishes from now on is processed so.
     Done,
     /// The host has not applied the slots yet. The engine asks again at the
-    /// next block and publishes nothing until then.
+    /// next block and publishes nothing until then, for at most
+    /// [`SWITCH_WAIT`]; then it plays its fallback and keeps asking.
     Waiting,
+    /// The host cannot apply the slots now: a plug-in scan runs, or the
+    /// rack's supervision stopped. The engine plays its fallback at once
+    /// (the strip does not wait) and asks again at each block.
+    Unavailable,
     /// The worker failed. The engine closes the rack, as after
     /// [`Read::Fault`].
     Fault,
@@ -191,7 +210,11 @@ pub enum Switch {
 ///   so. The engine calls it only between a read and the next publish, so
 ///   no request is in flight; it publishes nothing until `Done`. A slot
 ///   that is off passes audio and does no processing. A slot that comes on
-///   must play the show's values: write them after the activation.
+///   must play the show's values: write them after the activation. Every
+///   request needs an answer: `Unavailable` when the host cannot apply it
+///   now. `Done` must mean the newest request: the engine asks again with
+///   the plan's slots after a `Waiting`, also when they are the slots that
+///   the workers had before.
 ///
 /// Dropping the lane (on the control thread) ends the rack: the host stops
 /// its workers.

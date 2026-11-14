@@ -15,7 +15,16 @@
 //! When the plan's slots that are off ([`RackPlan::off`]) differ from what
 //! the worker runs, the rack asks the lane ([`RackLane::switch`]) after its
 //! read, publishes nothing and plays dry until the switch is done. The
-//! strip task holds the strip fade down meanwhile.
+//! strip task holds the strip fade down meanwhile, for at most
+//! [`SWITCH_WAIT`] of blocks. Past that, or at once when the lane answers
+//! [`Switch::Unavailable`], the rack stops the hold and plays its fallback
+//! ([`RackFault::Switch`]); it keeps asking, and recovers as after a new
+//! worker when the lane is done.
+//!
+//! While a request waits, the rack does not know which slots the worker
+//! runs: the host may still apply it. So a new plan asks the lane again,
+//! also for the slots that the worker had before the request, and only
+//! `Done` for the newest request settles it.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -27,7 +36,8 @@ use lambda_dsp::base::GainStage;
 use lambda_protocol::{RackFault, RackState, RackTime};
 
 use crate::rack::{
-    DRY_DELAY_CAPACITY, MEASURE_BLOCKS, Publish, RackLane, Read, Switch, WET_RECOVERY_BLOCKS,
+    DRY_DELAY_CAPACITY, MEASURE_BLOCKS, Publish, RackLane, Read, SWITCH_WAIT, Switch,
+    WET_RECOVERY_BLOCKS,
 };
 
 use super::Planar;
@@ -183,6 +193,7 @@ fn encode_state(state: RackState) -> u8 {
         RackState::Fallback(RackFault::Miss) => 3,
         RackState::Fallback(RackFault::Worker) => 4,
         RackState::Fallback(RackFault::Latency) => 5,
+        RackState::Fallback(RackFault::Switch) => 6,
     }
 }
 
@@ -193,6 +204,7 @@ fn decode_state(code: u8) -> RackState {
         3 => RackState::Fallback(RackFault::Miss),
         4 => RackState::Fallback(RackFault::Worker),
         5 => RackState::Fallback(RackFault::Latency),
+        6 => RackState::Fallback(RackFault::Switch),
         _ => RackState::Starting,
     }
 }
@@ -207,6 +219,18 @@ enum Gate {
     /// A worker runs. `pending` is true while a published request waits
     /// for its read.
     Open { pending: bool },
+}
+
+/// What the slots of a rack need this block ([`Rack::switch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slots {
+    /// The worker runs the plan's slots, or the rack has no worker.
+    Run,
+    /// A switch waits: publish nothing, play dry and hold the strip down.
+    Hold,
+    /// A switch waits past its limit, or the host cannot apply it now:
+    /// publish nothing and play the fallback with the strip up.
+    Fallback,
 }
 
 /// The run-time state of one rack.
@@ -263,8 +287,15 @@ pub(super) struct Rack {
     /// The slots that are on, one bit per slot.
     on: u8,
     /// The slots that are off as the worker runs them; `None` until the
-    /// lane says.
+    /// lane says, and while a request waits for its answer.
     running: Option<u8>,
+    /// The blocks that the current switch has waited.
+    switch_blocks: u32,
+    /// The most blocks that a switch holds the strip: [`SWITCH_WAIT`].
+    switch_limit: u32,
+    /// True while the rack plays its fallback for a switch that did not
+    /// come ([`RackFault::Switch`]).
+    switch_late: bool,
     stats: Arc<RackStats>,
 }
 
@@ -297,6 +328,9 @@ impl Rack {
         let declared = u32::try_from(frames)
             .unwrap_or(u32::MAX)
             .saturating_add(reserve);
+        let block_ns = u128::from(u32::try_from(frames).unwrap_or(u32::MAX)) * 1_000_000_000;
+        let switch_limit =
+            (SWITCH_WAIT.as_nanos() * u128::from(rate.hz())).div_ceil(block_ns.max(1));
         let delays = |frames: u32| -> Box<[Compensation]> {
             (0..channels)
                 .map(|_| Compensation::new(rate, frames))
@@ -329,6 +363,9 @@ impl Rack {
             off,
             on: slots & !off,
             running: None,
+            switch_blocks: 0,
+            switch_limit: u32::try_from(switch_limit).unwrap_or(u32::MAX).max(1),
+            switch_late: false,
             stats,
         }
     }
@@ -355,6 +392,8 @@ impl Rack {
         self.sent = old.sent;
         self.worker_dry = old.worker_dry;
         self.running = old.running;
+        self.switch_blocks = old.switch_blocks;
+        self.switch_late = old.switch_late;
         if same_delays {
             std::mem::swap(&mut self.wet_delay, &mut old.wet_delay);
             std::mem::swap(&mut self.dry_delay, &mut old.dry_delay);
@@ -383,21 +422,21 @@ impl Rack {
     /// publishes this block's input, and writes wet audio or the fallback.
     /// `bypass` has bit `i` set if slot `i` is bypassed; `all_bypassed`
     /// (every enabled slot) crossfades to the delayed dry signal while the
-    /// rack keeps running. Returns true while the rack waits for a switch
-    /// of its slots: then it publishes nothing and plays dry.
+    /// rack keeps running. Returns true while the rack holds the strip for
+    /// a switch of its slots: then it publishes nothing and plays dry.
     pub(super) fn process(&mut self, signal: &mut Planar, bypass: u8, all_bypassed: bool) -> bool {
         self.delay_dry(signal);
         self.published = false;
         self.read();
-        let switching = self.switch();
-        if !switching {
+        let slots = self.switch();
+        if slots == Slots::Run {
             let held = all_bypassed && self.unbypassed.settled() != Some(0.0);
             self.publish(signal, if held { self.sent } else { bypass });
         }
         let wet_share = !all_bypassed && self.hold == 0;
         self.unbypassed
             .set_gain_db(if wet_share { 0.0 } else { f32::NEG_INFINITY });
-        if switching {
+        if slots != Slots::Run {
             self.play_dry(signal);
         } else {
             let wet = self.plays_wet();
@@ -415,30 +454,69 @@ impl Rack {
             });
             self.stats.time.store(packed, Relaxed);
         }
-        switching
+        slots == Slots::Hold
     }
 
-    /// Asks the lane for the plan's slots when a worker runs other ones.
-    /// Runs after the read, so no request is in flight. True while the
-    /// lane has not applied them.
-    fn switch(&mut self) -> bool {
+    /// Asks the lane for the plan's slots when a worker may run other ones.
+    /// Runs after the read, so no request is in flight.
+    fn switch(&mut self) -> Slots {
         let (Some(lane), Gate::Open { pending: false }) = (&mut self.lane, self.gate) else {
-            return false;
+            return Slots::Run;
         };
         if self.running == Some(self.off) {
-            return false;
+            return Slots::Run;
         }
-        match lane.switch(self.off) {
+        let answer = lane.switch(self.off);
+        if answer != Switch::Done {
+            // The host may still apply this request: the worker's slots are
+            // unknown until `Done`.
+            self.running = None;
+        }
+        match answer {
             Switch::Done => {
                 self.running = Some(self.off);
-                false
+                self.switch_blocks = 0;
+                if std::mem::take(&mut self.switch_late) {
+                    // As after a new worker: wet returns after three valid
+                    // blocks, with the fade in.
+                    self.valid = 0;
+                }
+                Slots::Run
             }
-            Switch::Waiting => true,
+            Switch::Waiting => {
+                self.switch_blocks = self.switch_blocks.saturating_add(1);
+                if self.switch_blocks > self.switch_limit {
+                    self.switch_fallback();
+                }
+                if self.switch_late {
+                    Slots::Fallback
+                } else {
+                    Slots::Hold
+                }
+            }
+            Switch::Unavailable => {
+                self.switch_fallback();
+                Slots::Fallback
+            }
             Switch::Fault => {
                 count(&self.stats.faults);
                 self.close(RackFault::Worker);
-                false
+                self.switch_blocks = 0;
+                self.switch_late = false;
+                Slots::Run
             }
+        }
+    }
+
+    /// Plays the fallback for a switch that did not come, with the strip
+    /// up. Counts a fallback once if the rack played wet before.
+    fn switch_fallback(&mut self) {
+        if !self.switch_late {
+            if self.plays_wet() {
+                count(&self.stats.fallbacks);
+            }
+            self.switch_late = true;
+            self.mix = 0.0;
         }
     }
 
@@ -464,6 +542,8 @@ impl Rack {
                     }
                     self.valid = 0;
                     self.running = None;
+                    self.switch_blocks = 0;
+                    self.switch_late = false;
                     self.gate = Gate::Open { pending: false };
                 }
             }
@@ -554,12 +634,14 @@ impl Rack {
         matches!(self.gate, Gate::Open { .. })
             && self.valid >= WET_RECOVERY_BLOCKS
             && !self.over_reserve
+            && !self.switch_late
     }
 
     fn state(&self) -> RackState {
         match self.gate {
             Gate::Waiting(None) => RackState::Starting,
             Gate::Waiting(Some(fault)) => RackState::Fallback(fault),
+            Gate::Open { .. } if self.switch_late => RackState::Fallback(RackFault::Switch),
             Gate::Open { .. } if self.over_reserve => RackState::Fallback(RackFault::Latency),
             Gate::Open { .. } if self.valid >= WET_RECOVERY_BLOCKS => RackState::Running,
             Gate::Open { .. } => RackState::Recovering,
