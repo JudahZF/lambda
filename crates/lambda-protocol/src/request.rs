@@ -365,6 +365,14 @@ pub enum HostRequest {
     /// `Done`, also when the input had no offset.
     #[n(25)]
     ClearCompensation(#[n(0)] lambda_model::IoChannel),
+    /// Clears the stored costs of one plug-in class (by VST3 class ID: every
+    /// version, platform, block size and rate), or of every plug-in, the
+    /// imported and the learned ones. Answer: `Done`; when an imported cost
+    /// went, a new session starts after the answer, so admission no longer
+    /// counts it. `Failed(Unsupported)` on a host that does not run
+    /// plug-ins.
+    #[n(65)]
+    ClearPluginCosts(#[n(0)] Option<String>),
 }
 
 /// One change of the host settings. CDDL `host-change`.

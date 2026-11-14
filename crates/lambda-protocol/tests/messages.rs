@@ -36,6 +36,7 @@ use lambda_protocol::{
     ShowEntry, ShowRequest, StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState,
     StripMeters, Subscribe, Subscribed, Telemetry, Transaction, TunnelCounters,
 };
+use lambda_protocol::{CostKind, PluginCostLine, StoredCost};
 use lambda_protocol::{
     EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,
 };
@@ -513,6 +514,28 @@ fn engine_messages() -> Vec<EngineMessage> {
                             },
                         ],
                         max_workers: 16,
+                        costs: vec![
+                            StoredCost {
+                                class_id: "FA4E0000000000000000000000000001".into(),
+                                name: "Fake gain".into(),
+                                version: "2.0.0".into(),
+                                platform: lambda_model::PluginPlatform::Native,
+                                block: 64,
+                                rate: 48_000,
+                                time_ns: 300_000,
+                                kind: CostKind::Foreign,
+                            },
+                            StoredCost {
+                                class_id: "FA4E0000000000000000000000000001".into(),
+                                name: String::new(),
+                                version: "2.0.0".into(),
+                                platform: lambda_model::PluginPlatform::Windows,
+                                block: 64,
+                                rate: 48_000,
+                                time_ns: 450_000,
+                                kind: CostKind::Learned,
+                            },
+                        ],
                     }),
                     preamp_owner: vec![],
                 }),
@@ -704,6 +727,8 @@ fn engine_messages() -> Vec<EngineMessage> {
                         max_ns: 251_500,
                     }),
                     unmeasured: vec![],
+                    costs: vec![],
+                    need_ns: 0,
                 },
                 RackReport {
                     fx: vec![PLUGIN, COMP],
@@ -716,6 +741,13 @@ fn engine_messages() -> Vec<EngineMessage> {
                     window_ns: 0,
                     time: None,
                     unmeasured: vec![COMP],
+                    costs: vec![PluginCostLine {
+                        fx: PLUGIN,
+                        imported_ns: Some(300_000),
+                        foreign: true,
+                        learned_ns: Some(450_000),
+                    }],
+                    need_ns: 662_500,
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -728,6 +760,8 @@ fn engine_messages() -> Vec<EngineMessage> {
                     window_ns: 666_666,
                     time: None,
                     unmeasured: vec![],
+                    costs: vec![],
+                    need_ns: 0,
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -740,6 +774,8 @@ fn engine_messages() -> Vec<EngineMessage> {
                     window_ns: 666_666,
                     time: None,
                     unmeasured: vec![],
+                    costs: vec![],
+                    need_ns: 0,
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -752,6 +788,27 @@ fn engine_messages() -> Vec<EngineMessage> {
                     window_ns: 666_666,
                     time: None,
                     unmeasured: vec![],
+                    costs: vec![],
+                    need_ns: 0,
+                },
+                RackReport {
+                    fx: vec![PLUGIN],
+                    state: RackState::Fallback(RackFault::Switch),
+                    misses: 0,
+                    faults: 0,
+                    fallbacks: 1,
+                    replacements: 0,
+                    latency: 0,
+                    window_ns: 666_666,
+                    time: None,
+                    unmeasured: vec![],
+                    costs: vec![PluginCostLine {
+                        fx: PLUGIN,
+                        imported_ns: None,
+                        foreign: false,
+                        learned_ns: Some(450_000),
+                    }],
+                    need_ns: 0,
                 },
             ],
             redundancy: Some(RedundancyReport {
@@ -2859,6 +2916,14 @@ fn preamp_messages_round_trip_and_match_the_schema() {
     );
     round_trip(&clear);
     assert_matches_schema("client-message", &cbor::encode(&clear), "ClearCompensation");
+    for class in [None, Some("FA4E0000000000000000000000000001".to_owned())] {
+        let clear = ClientMessage::Request(
+            RequestId(3),
+            Request::Host(HostRequest::ClearPluginCosts(class)),
+        );
+        round_trip(&clear);
+        assert_matches_schema("client-message", &cbor::encode(&clear), "ClearPluginCosts");
+    }
 
     let settings = Response::HostSettings {
         settings: Box::new(HostSettings {

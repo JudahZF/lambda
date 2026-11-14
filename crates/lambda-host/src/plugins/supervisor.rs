@@ -47,6 +47,11 @@
 //! plug-in can ignore. A slot that comes on gets its state (if a new one
 //! came), then the values, after the activation.
 //!
+//! Every request gets an answer. While a scan runs, and for good after a
+//! rack used up its restarts, the supervisor cannot apply one: it sets
+//! [`LaneShared::unserved`] and the lane answers `Unavailable`, so the
+//! engine plays its fallback at once instead of holding its strip down.
+//!
 //! # Live state
 //!
 //! For each running plug-in the supervisor reads the live parameter
@@ -625,7 +630,17 @@ impl Supervisor {
                     publish(&shared, &rack.plugins);
                 }
             }
-            Command::Scan => self.scan(),
+            Command::Scan => {
+                // A switch cannot wait for the scan: the engine plays its
+                // fallback until the next pass applies it.
+                for rack in &self.racks {
+                    rack.shared.unserved.store(true, Ordering::Release);
+                }
+                self.scan();
+                for rack in self.racks.iter().filter(|rack| !rack.given_up) {
+                    rack.shared.unserved.store(false, Ordering::Release);
+                }
+            }
             Command::Stop => {}
         }
     }
@@ -996,6 +1011,8 @@ impl Supervisor {
         }
         if rack.restarts.len() >= RESTART_LIMIT {
             rack.given_up = true;
+            // No pass serves its switches any more: the lane answers them.
+            rack.shared.unserved.store(true, Ordering::Release);
             self.note(format!(
                 "rack {}: {RESTART_LIMIT} replacements in {} s; it stays in its fallback until it is loaded again",
                 rack.id,

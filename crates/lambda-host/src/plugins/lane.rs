@@ -19,7 +19,10 @@
 //! - `switch` writes the slots that the engine wants off
 //!   ([`LaneShared::wanted`], with a new sequence number for each new set)
 //!   and is done when the supervisor has applied that very request
-//!   ([`LaneShared::running`]). The supervisor polls it every 2 ms.
+//!   ([`LaneShared::running`]). The supervisor polls it every 2 ms. While
+//!   the supervisor cannot apply it (a scan runs, or the rack gave up:
+//!   [`LaneShared::unserved`]) the answer is `Unavailable`, so the engine
+//!   plays its fallback at once.
 //!
 //! Each ready read gives the engine the worker's time for the block, from
 //! its claim of the request to its completion (the engine's rack report
@@ -72,6 +75,9 @@ pub(super) struct LaneShared {
     /// after the last `DeactivateSlot` or `ActivateSlot` (and the values)
     /// of that request, and before it counts a new worker.
     pub(super) running: AtomicU64,
+    /// True while the supervisor cannot apply a new `wanted`: during a
+    /// plug-in scan, and for good after the rack used up its restarts.
+    pub(super) unserved: AtomicBool,
 }
 
 impl LaneShared {
@@ -362,6 +368,8 @@ impl RackLane for Lane {
         }
         if self.shared.running.load(Ordering::Acquire) == self.wanted {
             Switch::Done
+        } else if self.shared.unserved.load(Ordering::Acquire) {
+            Switch::Unavailable
         } else {
             Switch::Waiting
         }
@@ -566,6 +574,52 @@ mod tests {
 
         drop(lane);
         assert!(matches!(closed.try_recv(), Ok(Command::Close(7))));
+    }
+
+    /// Spec (architecture 8.9, "Slots that are off"): every switch request
+    /// gets an answer. A new set of slots waits for the supervisor, is
+    /// `Unavailable` while the supervisor cannot apply it (a scan, a rack
+    /// that gave up), and is `Done` once the supervisor runs that very
+    /// request, with no allocation.
+    #[test]
+    fn a_switch_is_answered_also_when_the_supervisor_cannot_serve_it() {
+        let banks = [
+            SharedMemoryRegion::create(1).unwrap(),
+            SharedMemoryRegion::create(2).unwrap(),
+        ];
+        let clock = MonotonicClock::new().unwrap();
+        let inner = sp_rack_lane::RackLane::from_live_regions(
+            clock,
+            [
+                SharedMemoryRegion::open(banks[0].name()).unwrap(),
+                SharedMemoryRegion::open(banks[1].name()).unwrap(),
+            ],
+            0,
+            Arc::new(RackRecoverySignal::new()),
+        )
+        .unwrap();
+        let shared = Arc::new(LaneShared::new(0));
+        let (commands, _closed) = std::sync::mpsc::channel();
+        let mut lane = Lane::new(
+            inner,
+            Arc::clone(&shared),
+            clock,
+            1,
+            FRAMES,
+            2,
+            Duration::from_millis(50),
+            None,
+            (7, commands),
+        );
+        assert_eq!(assert_no_alloc(|| lane.switch(0)), Switch::Done);
+        assert_eq!(assert_no_alloc(|| lane.switch(0b01)), Switch::Waiting);
+        shared.unserved.store(true, Ordering::Release);
+        assert_eq!(assert_no_alloc(|| lane.switch(0b01)), Switch::Unavailable);
+        shared.unserved.store(false, Ordering::Release);
+        let wanted = shared.wanted.load(Ordering::Acquire);
+        assert_eq!(wanted & 0xff, 0b01);
+        shared.running.store(wanted, Ordering::Release);
+        assert_eq!(assert_no_alloc(|| lane.switch(0b01)), Switch::Done);
     }
 
     /// Spec (measurement window cap): with a cap, a completion that comes

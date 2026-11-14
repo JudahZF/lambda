@@ -688,6 +688,13 @@ impl FakeEngine {
                 then.push(self.capabilities_message());
                 Response::Done
             }
+            HostRequest::ClearPluginCosts(class) => {
+                if let Some(limits) = &mut self.settings.plugins {
+                    (limits.costs)
+                        .retain(|cost| class.as_ref().is_some_and(|c| cost.class_id != *c));
+                }
+                Response::Done
+            }
             HostRequest::ScanPlugins | HostRequest::Restart | HostRequest::ClearCompensation(_) => {
                 Response::Done
             }
@@ -1311,6 +1318,7 @@ pub fn fake_plugin_limits() -> PluginLimits {
     PluginLimits {
         rows: vec![row(64, 300), row(128, 600)],
         max_workers: 16,
+        costs: Vec::new(),
     }
 }
 

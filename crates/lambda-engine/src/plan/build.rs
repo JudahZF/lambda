@@ -827,6 +827,8 @@ impl Plan {
                     window_ns: u32::try_from(rack.window.as_nanos()).unwrap_or(u32::MAX),
                     time: counts.time,
                     unmeasured: rack.unmeasured.clone(),
+                    costs: Vec::new(),
+                    need_ns: 0,
                 }
             })
             .collect()

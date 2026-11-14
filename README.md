@@ -298,9 +298,10 @@ nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report repo
   `--qualify PLATFORM:BLOCK:FLOOR_US` (repeat; replaces the default
   qualification table: on Linux the P1 smoke values, on macOS the values
   measured on 10 November 2026), and `--plugin-costs REPORT` (imports the
-  block times of a `plugins check` JSON report of this system as measured
-  plug-in costs). `serve` prints the qualification table, the count of
-  measured costs and the plug-in notes. The Setup screen, "Plug-ins", changes the rack
+  block times of a `plugins check` JSON report of this machine as imported
+  plug-in costs; `--plugin-costs-force REPORT` takes a report of another
+  machine and marks its costs foreign). `serve` prints the qualification
+  table, the count of imported and learned costs and the plug-in notes. The Setup screen, "Plug-ins", changes the rack
   time of each row and the worker cap too, and "Reset to measured values"
   puts the default rows back; both write the same plug-in settings file.
   The host saves these options in
@@ -417,15 +418,19 @@ worker. Set `SUPERPOSITION_WINE_PREFIX` to the engine's prefix to use its
 licences; without it the check makes a new prefix, which takes a minute.
 On macOS Windows plug-ins are reported as not run.
 
-Admission counts a plug-in's CPU only when the engine has a measured cost
-for it (at that block size and rate): `serve --plugin-costs REPORT` imports
-the 99th percentiles of a report, and a plug-in that runs alone in a rack
-gets its cost from the running engine after 20 000 blocks, for the next
-session. A rack then needs its window to hold the floor plus each cost ×
-1.25, or the show is refused with the plug-in named. A plug-in with no
-cost is admitted; the plug-in page says "not measured". The page also
-shows the rack's time for a block as a part of its window, and warns above
-70 %.
+Admission counts a plug-in's CPU only when the operator imported a
+measured cost for it (at that block size and rate, for the version that
+runs): `serve --plugin-costs REPORT` imports the 99th percentiles of a
+report of this machine (the same CPU model and count; at most 8 MiB and
+4096 plug-ins). A rack then needs its window to hold the floor plus each
+imported cost × 1.25, or the show is refused with the plug-in named. A
+plug-in that runs alone in a rack gets a learned cost from the running
+engine after 20 000 blocks: the lowest of the last 5 sessions. It is
+advisory: it never refuses a show, and the plug-in page warns when the
+rack needs more than its window with it. A plug-in with no cost is
+admitted; the plug-in page says "not measured". Setup, "Plug-ins", lists
+the stored costs and clears them. The page also shows the rack's time for
+a block as a part of its window, and warns above 70 %.
 
 On macOS the system places the plug-in workers (there are no plug-in
 cores), and the default DSP pool leaves one more performance core free
@@ -825,7 +830,9 @@ with no second write, and the output fades from the dry level to it with
 no step. A state saved from a worker restores the plug-in in a new rack's
 first worker and in the worker that replaces it after a crash. The show
 keeps Crash and Hang at 1; the new worker gets them before its first
-block, where the test plug-in ignores them, so it does not fail again.
+block, where the test plug-in ignores them, so it does not fail again
+(since 14 November the test reads the new worker's own Crash and Hang
+values, so it shows that the replacement restores them).
 3 tests; they passed in each of 3 runs (about 12 s each, with other builds
 running on the machine). Not checked on macOS since the fix: these tests,
 and the best_path rack runs above.

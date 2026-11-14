@@ -590,15 +590,30 @@ code.
      block that waited, counted in frames of blocks: the first request with
      the new slots and the wet delay after it are full; then it rises.
 
+  The hold has a limit, counted in blocks on the engine side:
+  `rack::SWITCH_WAIT`, 250 ms of blocks (`rate × 250 ms / block`, at least
+  one; 188 blocks at 48 kHz and 64 frames). Past it, or at once when the
+  lane answers `Switch::Unavailable` (the host cannot switch now: a scan
+  runs, or the rack used up its restarts), the rack stops the hold, the
+  strip rises and the rack plays its fallback (the dry signal delayed to
+  the declared latency), with `Fallback(Switch)` in the rack report and a
+  fallback counted. It keeps asking at each block; when the lane answers
+  `Done` it recovers as after a new worker (three valid blocks, then the
+  16-frame fade in). Silence is never the end state.
+
   `Done` means that the workers run exactly that request: the lane numbers
   each new set of slots, and the supervisor answers with the number after
-  its last command. A worker that fails a switch is replaced with the new
-  slots (`Switch::Fault`, the fallback rules below). A rack with no worker
-  holds nothing: it plays its fallback, and a new worker starts with the
-  slots asked last. A switch that waits for a scan of the supervisor holds
-  the strip down until the scan ends. Add, remove and move of a plug-in
-  still change the plug-in IDs and start the rack again (section 10, "Make
-  the new rack before the old one stops").
+  its last command. While a request waits, the rack does not know which
+  slots the worker runs (the host may still apply it), so a carried rack
+  asks again with its plan's slots, also when they are the slots that the
+  worker had before: a disable reversed before its answer asks for the old
+  slots under a new number, and only `Done` for that number settles it. A
+  worker that fails a switch is replaced with the new slots
+  (`Switch::Fault`, the fallback rules below). A rack with no worker holds
+  nothing: it plays its fallback, and a new worker starts with the slots
+  asked last. Add, remove and move of a plug-in still change the plug-in
+  IDs and start the rack again (section 10, "Make the new rack before the
+  old one stops").
 - **Window.** `RackSpec::window` is the rack's least worker window, from
   admission: one block period less the schedule bound up to the end of the
   rack's layer, at the admitted worker count (`RackPlan::window`). A
@@ -641,8 +656,11 @@ code.
   (`EngineControl::racks`, `HostReport::racks`). The report also has the
   rack's window (`RackReport::window_ns`), the worker's time for a block
   over the last period (`RackReport::time`: the 99th percentile and the
-  largest, claim to completion), and the plug-ins with no measured cost
-  (`RackReport::unmeasured`). Each valid read gives the block's time
+  largest, claim to completion), and the plug-ins with no imported cost
+  (`RackReport::unmeasured`). The host adds the stored costs of the
+  enabled plug-ins (`RackReport::costs`) and the time that the rack needs
+  with all of them, the learned ones included (`RackReport::need_ns`;
+  section 8.9, "Plug-in costs"). Each valid read gives the block's time
   (`Read::Ready::time`); the rack keeps it in a 2 µs histogram on the DSP
   worker (no allocation, no atomic per bucket) and publishes the period's
   two values in one atomic at the end of each period: one second of
@@ -667,14 +685,18 @@ code.
   rack's layer, at the admitted worker count. The hop margin is an eighth
   of a block, at least 100 µs. A rack's insert costs two sources (its
   delays) in the DSP budget.
-- **Plug-in cost.** Admission counts plug-in CPU only where it is
-  measured. A slot that is off does no processing: it has no cost and is
-  not in `unmeasured`. It still has its worker slot: the plug-in count of
-  a rack (`RackPlugins`) and the worker count (`PluginWorkers`, one per
-  segment) count it. `RackRules::costs` holds a cost for each plug-in class,
-  version, platform, block size and rate: the 99th percentile of the
-  worker's time for one block, claim to completion, of a rack that held
-  only that plug-in. A rack needs
+- **Plug-in cost.** Admission counts plug-in CPU only where the operator
+  imported a measured cost. A slot that is off does no processing: it has
+  no cost and is not in `unmeasured`. It still has its worker slot: the
+  plug-in count of a rack (`RackPlugins`) and the worker count
+  (`PluginWorkers`, one per segment) count it. `RackRules::costs` holds the
+  imported costs, one for each plug-in class, version, platform, block
+  size and rate: the 99th percentile of the worker's time for one block,
+  claim to completion, of a rack that held only that plug-in. Admission
+  looks a plug-in up under the version that the host runs for the show's
+  reference (`RackRules::versions`: the supervisor's catalogue rule, at
+  each check, since a scan can change it), else under the show's version.
+  A rack needs
 
   `window ≥ (segments − 1) × hop margin + floor + Σ cost × 1.25`
 
@@ -687,16 +709,18 @@ code.
   system twice; and one run's largest is one sample. The safety factor
   (`COST_MARGIN_PERCENT`, 125 %) covers the plug-in's spread above its
   99th percentile and other audio than in the measurement, since one late
-  block is a miss. A plug-in with no cost adds nothing and is admitted
-  (product plan decision 4: only a measured cost refuses a show); the
+  block is a miss. A plug-in with no imported cost adds nothing and is
+  admitted (product plan decision 4: only a measured cost refuses a show;
+  and of the measured costs, only one that the operator imported); the
   rack report lists it in `unmeasured`, and the plug-in page says "not
-  measured". The engine has no file or OS code for costs: the host passes
-  them in `RackRules`, as it passes the qualification table (section 8.9,
-  "Plug-in settings"). Sources: an import of a `plugins check` report,
-  and a rack that holds one plug-in, after `MEASURE_BLOCKS` (20 000)
-  timed blocks (`EngineControl::rack_measurements`). 20 000 blocks put
-  200 blocks above the percentile, so a few outliers do not set it; that
-  is 27 s at 48 kHz and 64 frames.
+  measured" unless it has a learned cost. The engine has no file or OS
+  code for costs: the host passes them in `RackRules`, as it passes the
+  qualification table (section 8.9, "Plug-in costs"). The engine also
+  measures a rack that holds one plug-in, after `MEASURE_BLOCKS` (20 000)
+  timed blocks (`EngineControl::rack_measurements`): the host keeps that as
+  a learned cost, which is advisory and never reaches `RackRules`. 20 000
+  blocks put 200 blocks above the percentile, so a few outliers do not set
+  it; that is 27 s at 48 kHz and 64 frames.
 - **Not covered by the cost.** On macOS the workers are not pinned: they
   share cores with the DSP pool, so a plug-in's time is also time that
   the DSP pool does not have. The DSP budget does not count it, and no
@@ -716,7 +740,11 @@ code.
   any worker count. It can crash, hang, change its latency and take a
   time for each block (`FakeRack::set_time`: a time over the window is a
   miss). A slot that is off passes audio with no gain; a switch applies at
-  once or after a number of blocks (`FakeRack::set_switch_wait`).
+  once or after a number of blocks (`FakeRack::set_switch_wait`; never, at
+  `u32::MAX`), on the fake's own clock like the supervisor: the newest
+  request applies after its wait also when the engine stops asking. The
+  fake can answer that it cannot switch now
+  (`FakeRack::set_switch_unavailable`).
 
 ### 5.2 Meters and the analyser
 
@@ -2011,7 +2039,10 @@ appliance from the console or over SSH; then a client asks for a new scan
 (`HostRequest::ScanPlugins`, "Scan again" on Setup), with no engine
 restart. The scan runs on the supervisor thread. Running workers keep
 playing; a rack that needs a new worker, a value or a state waits until
-the scan ends. The scan keeps the private display, which running Windows
+the scan ends. A slot switch does not wait: during the scan every lane
+answers `Unavailable` (`LaneShared::unserved`), so the engine plays the
+rack's fallback at once, and the first pass after the scan applies the
+switch. The scan keeps the private display, which running Windows
 workers use. After it, `PluginRequest::Catalog` answers the new
 catalogue. There is no remote installer in v1.
 
@@ -2036,7 +2067,7 @@ its own gate, dry delay and fades):
 | `read(output)` | `consume`: a completion is `Ready` with `worker_latency_samples`; a deadline miss is `Late`; a malformed completion, or a miss after the supervisor saw the worker exit, is `Fault` |
 | `wake` | the lane's futex wake |
 | `set_window` | the window for the deadline |
-| `switch(off)` | writes `sequence << 8 \| off` to `LaneShared::wanted` (a new sequence for each new set); `Done` when `LaneShared::running` holds that value; `Fault` (and the lane's gate closes) when the first worker exited |
+| `switch(off)` | writes `sequence << 8 \| off` to `LaneShared::wanted` (a new sequence for each new set); `Done` when `LaneShared::running` holds that value; `Unavailable` while `LaneShared::unserved` (a scan, or a rack that gave up); `Fault` (and the lane's gate closes) when the first worker exited |
 
 The engine's trait needs `Sync` because `wake` runs on the thread that ends
 the strip's layer, and Superposition's lane is only `Send`. The lane sits in
@@ -2083,7 +2114,8 @@ for `fresh_worker`, and hands the bank to the lane. When the lane has
 switched, the supervisor resets the old bank. A later segment whose link
 failed (`chain_link_failures`) is replaced the same way, and the segment
 before it is pointed at the new bank. A rack gets at most 5 replacements in
-60 s; after that it stays in its fallback until it is opened again. A
+60 s; after that it stays in its fallback until it is opened again, and no
+pass serves it: its lane answers each slot switch `Unavailable`. A
 failure of a one-plug-in segment counts against that plug-in in the
 quarantine (a crash if the process exited, else a hang).
 
@@ -2115,7 +2147,10 @@ audible block has the plug-in's defaults. The supervisor restores every
 value as the show holds it. A value that makes a plug-in fail makes each
 new worker fail too, until the replacement limit (5 in 60 s) stops the
 rack. The test plug-in acts on Crash and Hang only after its first block,
-so a new worker survives them. Limits: the queue holds 4096 changes per
+so a new worker survives them; the replacement test reads the new
+worker's own Crash and Hang values (its live metadata, newer than the
+fault), so it proves that the replacement restores them and not only
+Gain. Limits: the queue holds 4096 changes per
 block (vst3-host); a plug-in whose latency depends on a value reports the
 new latency after its first block, and the supervisor then re-activates
 it (latency changes, above).
@@ -2129,9 +2164,12 @@ that it applied: for each slot that changes it sends `DeactivateSlot`, or
 one did: the restore above) and the values that changed while it was off
 (every value after a state or a new worker), so the values reach an
 active slot (the rule of the values above). Then it writes
-`LaneShared::running`. The engine publishes no block meanwhile, so each
+`LaneShared::running`. A request whose mask equals what the slots run (a
+switch reversed before its answer) changes no slot and is answered at
+once. The engine publishes no block meanwhile, so each
 command waits for the worker's idle poll (8 ms at most) and a stalled
-`setActive` is no miss. A worker whose pipe runs an editor request waits
+`setActive` is no miss; a switch that takes longer than the engine's
+switch wait (250 ms) plays the rack's fallback until it is done. A worker whose pipe runs an editor request waits
 for the next pass. A slot that goes off asks its open window to close. A
 command that fails stops the worker: its replacement starts with the
 asked slots. While a plug-in is off, `set_value` and `set_state` keep the
@@ -2290,27 +2328,53 @@ keeps the defaults of a newer Lambda until its operator changes a row.
 `--qualify` and `--plugin-workers` write the same file. A lower floor
 admits more plug-ins and can cause drop-outs.
 
-**Plug-in costs.** `plugins/settings` (version 2; version 1, without
-costs, still loads) also holds the measured plug-in costs, one per class
-ID, version, platform, block size and rate (`PluginCost`), and gives them
-to `RackRules::costs` (section 5.1, "Plug-in cost"). Two sources:
+**Plug-in costs.** `plugins/settings` (version 3; versions 1, without
+costs, and 2, with one kind of cost, still load) also holds the measured
+plug-in costs, keyed by class ID, version, platform, block size and rate
+(`CostKey`), in two kinds that stay apart:
 
-- `lambda-engine serve --plugin-costs REPORT` imports a `plugins check`
-  report before the host starts (`PluginSettings::import_costs`): the
-  99th percentile of each timing step that passed, at the report's rate.
-  It replaces a stored cost of the same key. A report of another format or
-  from another system (its `platform`) is refused.
-- At each check of the session, the host takes the engine's measurement
-  of each rack that holds one plug-in (`EngineControl::rack_measurements`,
-  after 20 000 timed blocks) and stores it when that key has no cost
-  (`PluginSettings::store_cost`), then saves the file. It never replaces
-  a stored cost. The running session keeps its rules, so a new cost never
-  refuses an edit of the show that runs; the next session (a restart, a
-  settings change, a new clock) admits with it, and may refuse the show
-  with `PluginCost`.
+- **Imported** (`ImportedCost`): `lambda-engine serve --plugin-costs
+  REPORT` imports a `plugins check` report before the host starts
+  (`PluginSettings::import_report`): the 99th percentile of each timing
+  step that passed, at the report's rate. It replaces the imported cost
+  of the same key (a keyed merge) and leaves the learned ones. Only these
+  reach `RackRules::costs`, so only they can refuse a show (`PluginCost`).
+  The import refuses a report of another format, of another system (its
+  `platform`), larger than 8 MiB, with more than 4096 plug-ins or more
+  than 64 timing steps of one plug-in, and of another machine: the report
+  carries `machine`, the CPU model name and the logical CPU count
+  (`plugin_settings::machine_identity`), and a report without it (an
+  older Lambda) counts as another machine. `--plugin-costs-force REPORT`
+  imports such a report anyway and marks its costs foreign
+  (`CostKind::Foreign`): they count as imported costs, and the host
+  report and the plug-in page say where they came from.
+- **Learned** (`LearnedCost`): at each check of the session, the host
+  takes the engine's measurement of each rack that holds one plug-in
+  (`EngineControl::rack_measurements`, after 20 000 timed blocks) and
+  learns it under the version that the supervisor runs for the show's
+  reference (`Plugins::versions`), then saves the file. A learned cost
+  is advisory: it never refuses a show. It follows later measurements:
+  each session keeps its newest measurement, and the cost is the lowest
+  of the last 5 sessions (`LEARNED_SESSIONS`), so one loaded run does not
+  stick. Version 2 costs load as learned: a version 2 file cannot tell
+  an import from a measurement, and a learned cost keeps the show
+  playing.
 
-`lambda-engine serve` prints the count of stored costs. The host report
-names the plug-ins with no cost in each rack (`RackReport::unmeasured`).
+The host fills each rack report with the stored costs of its enabled
+plug-ins (`RackReport::costs`: imported, foreign, learned) and the time
+that the rack needs with all of them, the larger of the two of a plug-in
+(`RackReport::need_ns`: (segments − 1) × hop margin + floor + Σ cost ×
+1.25). The plug-in page warns when that is above the window ("measured
+450 µs of a 600 µs window") and when this machine learned more than the
+imported cost. Clients read every stored cost in the host settings
+(`PluginLimits::costs`); `HostRequest::ClearPluginCosts` clears the costs
+of one class ID, or of all, and starts a new session when an imported cost
+went. A refusal by an imported cost says where to clear it (Setup,
+Plug-ins).
+
+`lambda-engine serve` prints the count of each kind. The host report
+names the plug-ins with no imported cost in each rack
+(`RackReport::unmeasured`).
 
 **Compatibility check** (`plugins::check`, `lambda-engine plugins check
 DIR`). It needs no audio device and opens no window on the desktop. It
@@ -2346,8 +2410,8 @@ difference is at most twice the plug-in's own difference between two
 blocks one period apart, and at least 1e-4. A failed step skips the steps
 that need it; a crash, a hang or a load failure is recorded and the run
 goes on; each plug-in has a time limit. The report (`check::Report`,
-format 1) is JSON, with the Lambda version, the platform, the
-Superposition revision (the `rev` of `sp-supervisor` in the workspace
+format 1) is JSON, with the Lambda version, the platform, the machine
+(the CPU model name and the logical CPU count), the Superposition revision (the `rev` of `sp-supervisor` in the workspace
 manifest) and one entry per class, or per bundle without a class to run.
 The command exits with 0 when the check ran, also when plug-ins failed.
 
@@ -2957,8 +3021,8 @@ a unit file and a README; it needs the glibc version that the README names.
   switch goes through the rack's lane, not through a `RackHost` call on
   the control thread: the lane is timed with the blocks, so the rack asks
   for it exactly after the strip fade and the install, and stops
-  publishing until it is applied. A control-thread call is not ordered
-  with the install. A full-rack bypass now tells the worker after the
+  publishing until it is applied, for at most 250 ms of blocks (next
+  entry). A control-thread call is not ordered with the install. A full-rack bypass now tells the worker after the
   engine's crossfade, and back before it (section 5.1, "Bypass"); before,
   the worker bypassed at once and the crossfade jumped.
   - **Make the new rack before the old one stops** (design note, not
@@ -2994,6 +3058,24 @@ a unit file and a README; it needs the glibc version that the README names.
     map of slots as the switch here does; a change of segments (a new
     platform) still needs another worker. The supervisor does not use
     them yet.
+- Slot switch limits and plug-in costs (14 November 2026, review of the
+  plug-in racks; sections 5.1 and 8.9). A slot switch holds the strip for
+  at most 250 ms of blocks, counted on the engine side, then plays the
+  fallback: a supervisor that gave up, a scan, an editor request of up to
+  30 s or a lost answer must not keep a strip silent, and a dry strip is
+  the normal fallback. A scan answers `Unavailable` rather than serving
+  switches between bundles: the scan runs on the supervisor thread, and
+  the answer is one flag. The rack asks again after every `Waiting`, so
+  the newest request decides. Only an imported cost refuses a show: a
+  learned one comes from whatever load the machine had and cannot be
+  checked, so it warns; it is the lowest of the last 5 sessions, so it
+  improves when the load goes. Admission asks the supervisor's catalogue
+  for the version at each check, so a scan that installs a newer build
+  changes admission in the running session (a show load or an edit after
+  it); before the first scan ends, the show's version counts. The machine
+  identity is the CPU model name and the logical CPU count: enough to
+  tell a workstation from an appliance, not two machines of the same
+  model under different cooling.
 - Remote preamps (14 November 2026, the faults and console features plan,
   package F1, section 8.10). Preamp values are edits, not parameters: a
   parameter would need a slot in the engine's plan, and a preamp has no

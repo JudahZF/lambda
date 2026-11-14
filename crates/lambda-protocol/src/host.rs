@@ -5,10 +5,10 @@ use std::num::NonZeroU16;
 use minicbor::{Decode, Encode};
 
 use crate::aes67::Aes67Report;
-use crate::plugin::RackReport;
+use crate::plugin::{CostKind, RackReport};
 use crate::preamp::{CompensationReport, PreampReport};
 use crate::response::Reason;
-use lambda_model::PreampTarget;
+use lambda_model::{PluginPlatform, PreampTarget};
 
 /// What the host of an engine runs: its clock, why the engine is down, why
 /// the show does not run, its MIDI and OSC inputs, its AES67 state and its
@@ -313,6 +313,42 @@ pub struct PluginLimits {
     /// Key 1: the most plug-in worker processes for one show.
     #[n(1)]
     pub max_workers: u16,
+    /// Key 41: the stored plug-in costs, by plug-in. Absent: none.
+    #[cbor(n(41), default, skip_if = "Vec::is_empty")]
+    pub costs: Vec<StoredCost>,
+}
+
+/// One stored plug-in cost: the worker's time for one block of a rack
+/// that held only this plug-in, for one build at one block size and rate.
+/// CDDL `stored-cost`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct StoredCost {
+    /// Key 0: the VST3 class ID.
+    #[n(0)]
+    pub class_id: String,
+    /// Key 1: the plug-in name, as the report or the show had it.
+    #[n(1)]
+    pub name: String,
+    /// Key 2: the plug-in version that ran.
+    #[n(2)]
+    pub version: String,
+    /// Key 3: the worker build.
+    #[n(3)]
+    pub platform: PluginPlatform,
+    /// Key 4: the block size, in frames.
+    #[n(4)]
+    pub block: u16,
+    /// Key 5: the rate, in hertz.
+    #[n(5)]
+    pub rate: u32,
+    /// Key 6: the cost, in nanoseconds (for a learned cost: the lowest of
+    /// the last sessions' measurements).
+    #[n(6)]
+    pub time_ns: u32,
+    /// Key 7: where it came from.
+    #[n(7)]
+    pub kind: CostKind,
 }
 
 /// One row of the qualification table. CDDL `rack-floor`.

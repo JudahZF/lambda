@@ -115,6 +115,10 @@ pub struct Report {
     pub lambda: String,
     /// The system and processor, for example `linux-x86_64`.
     pub platform: String,
+    /// The machine: the CPU model name and the logical CPU count
+    /// ([`crate::plugin_settings::machine_identity`]). The cost import
+    /// refuses a report of another machine unless forced.
+    pub machine: String,
     /// The Superposition revision that this build uses.
     pub superposition: Option<String>,
     /// The folder that the check scanned.
@@ -346,6 +350,7 @@ impl Paced {
             max_workers: 16,
             worker_cores: true,
             costs: Vec::new(),
+            versions: None,
         };
         let offline = Offline::with_racks(
             show,
@@ -548,6 +553,7 @@ pub fn run(
         format: REPORT_FORMAT,
         lambda: env!("CARGO_PKG_VERSION").to_owned(),
         platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        machine: crate::plugin_settings::machine_identity(),
         superposition: superposition_revision(),
         folder: config.folder.clone(),
         rate: config.rate.hz(),

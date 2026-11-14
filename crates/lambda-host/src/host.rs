@@ -1023,9 +1023,10 @@ impl Session {
         self.status.latency = self.control.latency();
         self.status.unadmitted = self.control.unadmitted().map(<[_]>::to_vec);
         self.status.racks = self.control.racks();
-        (context.plugins).store_costs(
+        (context.plugins).follow_racks(
             &context.paths,
             self.control.show(),
+            &mut self.status.racks,
             &self.control.rack_measurements(),
             self.status.plan,
         );
@@ -1661,6 +1662,20 @@ impl ControlLoop {
             HostRequest::ClearCompensation(input) => {
                 self.preamps.clear(input);
                 Response::Done
+            }
+            HostRequest::ClearPluginCosts(class_id) => {
+                match (self.context.plugins).clear_costs(&self.context.paths, class_id.as_deref()) {
+                    None => Response::Failed(Failure::Unsupported),
+                    Some(Err(_)) => Response::Failed(Failure::Storage),
+                    Some(Ok(imported)) => {
+                        // Admission counts imported costs only: a new
+                        // session admits the show without them.
+                        if imported {
+                            self.manual.store(true, Ordering::Release);
+                        }
+                        Response::Done
+                    }
+                }
             }
         };
         self.clients.answer(to, answer);
@@ -3285,6 +3300,128 @@ mod tests {
                 .all(|row| !row.changed)
         );
         if let State::Running(session) = next {
+            session.stop();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Spec (architecture 8.9, "Plug-in costs"; review of 14 November,
+    /// finding 2): in a clockless session (64 frames at 48 kHz, a 1333 µs
+    /// window, a 200 µs floor), an imported cost of 1000 µs refuses the
+    /// show with `PluginCost` (200 + 1250 µs); `ClearPluginCosts` answers
+    /// `Done` and starts a new session, which admits the show. A learned
+    /// cost of the same 1000 µs never refuses: the show runs, and the rack
+    /// report gives the learned cost and the 1450 µs that the rack needs,
+    /// above its window, for the warning.
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+    fn a_cleared_imported_cost_lets_the_show_run_and_a_learned_one_only_warns() {
+        use crate::plugin_settings::{CostKey, ImportedCost, PluginSettings, parse_row};
+        use lambda_model::{Channel, ChannelId, FxId, FxInstance, Width};
+        use lambda_protocol::{Limit, PluginCostLine};
+
+        let root =
+            std::env::temp_dir().join(format!("lambda-clear-costs-{}", uuid::Uuid::now_v7()));
+        let (mut control, session, hub, _learn) = test_loop(&root);
+        let plugin = lambda_engine::rack::fake::fake_catalog().remove(0);
+        let key = CostKey {
+            class_id: plugin.class_id.clone(),
+            version: plugin.version.clone(),
+            platform: plugin.platform,
+            block: 64,
+            rate: 48_000,
+        };
+        let settings = PluginSettings {
+            cores: vec![1],
+            table: Some(vec![parse_row("native:64:200").unwrap()]),
+            ..PluginSettings::default()
+        };
+        let mut imported = settings.clone();
+        imported.imported.insert(
+            key.clone(),
+            ImportedCost {
+                name: plugin.name.clone(),
+                time: Duration::from_millis(1),
+                foreign: false,
+            },
+        );
+        control.context.plugins = PluginSide::fake(imported);
+        let mut show = session.stop();
+        let fx = FxInstance::plugin(FxId::generate(), Width::Mono, plugin);
+        let id = fx.id;
+        let mut channel = Channel::new(ChannelId::generate(), "Vocal", Width::Mono);
+        channel.inserts[0] = Some(fx.id);
+        show.fx.push(fx);
+        show.channels.push(channel);
+        let limits = |state: &State| {
+            let State::Running(session) = state else {
+                panic!("the session runs");
+            };
+            (session.control.unadmitted().unwrap_or_default().iter())
+                .map(|reason| reason.limit)
+                .collect::<Vec<_>>()
+        };
+        let mut state = control.restart(show, None, Instant::now());
+        assert_eq!(limits(&state), [Limit::PluginCost]);
+
+        let client = hub.attach();
+        client.send(client_hello()).unwrap();
+        let clear = Request::Host(HostRequest::ClearPluginCosts(None));
+        client
+            .send(ClientMessage::Request(RequestId(1), clear))
+            .unwrap();
+        let State::Running(session) = &mut state else {
+            unreachable!()
+        };
+        let mut asked = Vec::new();
+        for event in control.clients.inbox.drain() {
+            asked.extend(control.clients.handle(
+                &mut session.control,
+                &mut control.redundancy,
+                event,
+            ));
+        }
+        for (from, request, host) in asked {
+            control.host_request(&mut state, (from, request), host);
+        }
+        let answer =
+            std::iter::from_fn(|| client.try_recv().unwrap()).find_map(|message| match message {
+                EngineMessage::Response(RequestId(1), response) => Some(*response),
+                _ => None,
+            });
+        assert_eq!(answer, Some(Response::Done));
+        assert!(
+            control.manual.load(Ordering::Acquire),
+            "an imported cost went: a new session"
+        );
+        let state = control.manual_restart(state, Instant::now());
+        assert_eq!(limits(&state), [], "no imported cost: admitted");
+        let stored =
+            PluginSettings::load(&Paths::open(&DataDir::At(root.clone())).unwrap()).unwrap();
+        assert!(stored.imported.is_empty(), "the clear is saved");
+
+        let mut learned = settings;
+        learned.learn(key, "Fake gain", Duration::from_millis(1), true);
+        control.context.plugins = PluginSide::fake(learned);
+        let state = control.manual_restart(state, Instant::now());
+        assert_eq!(limits(&state), [], "a learned cost never refuses");
+        let state = control.check(state, Instant::now());
+        let State::Running(session) = &state else {
+            panic!("the session runs");
+        };
+        let rack = &session.status.racks[0];
+        assert_eq!(
+            rack.costs,
+            [PluginCostLine {
+                fx: id,
+                imported_ns: None,
+                foreign: false,
+                learned_ns: Some(1_000_000),
+            }]
+        );
+        assert_eq!(rack.need_ns, 1_450_000);
+        assert!(rack.need_ns > rack.window_ns, "the host warns");
+        if let State::Running(session) = state {
             session.stop();
         }
         fs::remove_dir_all(root).unwrap();

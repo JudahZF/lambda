@@ -211,12 +211,20 @@ fn save_plugin_settings(options: &cli::Serve) -> Result<PluginSettings> {
         if !options.qualify.is_empty() {
             settings.table = Some(options.qualify.clone());
         }
-        if let Some(path) = &options.plugin_costs {
-            let report = std::fs::read_to_string(path)?;
-            let stored = settings
-                .import_costs(&report)
+        if let Some((path, force)) = &options.plugin_costs {
+            let import = settings
+                .import_report(path, *force)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
-            println!("Imported {stored} plug-in costs from {}.", path.display());
+            let from = if import.foreign {
+                ", from another machine (marked foreign)"
+            } else {
+                ""
+            };
+            println!(
+                "Imported {} plug-in costs from {}{from}.",
+                import.stored,
+                path.display()
+            );
         }
         settings.save(&paths)?;
     }
@@ -263,8 +271,10 @@ fn print_plugins(plugins: &PluginSettings) {
         );
     }
     println!(
-        "Measured plug-in costs: {} (plug-ins without one are admitted, not measured).",
-        plugins.costs.len()
+        "Plug-in costs: {} imported (admission counts them), {} learned (advisory; \
+         plug-ins without an imported cost are admitted).",
+        plugins.imported.len(),
+        plugins.learned.len()
     );
 }
 

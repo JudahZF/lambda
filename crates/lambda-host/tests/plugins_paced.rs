@@ -146,6 +146,7 @@ fn start(state: PluginState, neighbour: bool) -> Rig {
         max_workers: 16,
         worker_cores: true,
         costs: Vec::new(),
+        versions: None,
     };
     let offline = Offline::with_racks(
         show,
@@ -423,6 +424,10 @@ fn a_native_rack_plays_the_plugin_at_its_declared_latency_with_its_value_and_sta
 /// The show keeps Crash and Hang at 1, so each new worker gets them before
 /// its first block. The test plug-in ignores them there (it acts only on a
 /// change after its first block), so one new worker per fault is enough.
+/// The new worker's own values prove it: the plug-in reports Crash (and
+/// after the hang also Hang) on in a read newer than the fallback, so the
+/// replacement restored them and the plug-in kept playing with them; a
+/// replacement that restored Gain only would report 0.
 #[test]
 #[ignore = "requires the plug-in helpers and the test plug-ins (nix develop .#plugins)"]
 fn a_crash_and_a_hang_fall_back_to_the_dry_signal_and_the_new_worker_plays_the_show_values() {
@@ -430,6 +435,7 @@ fn a_crash_and_a_hang_fall_back_to_the_dry_signal_and_the_new_worker_plays_the_s
     let wet = RACK_IN * 0.5;
     rig.set(rig.fx, 0, HALF);
     rig.until_level("half gain", wet);
+    let mut handle = rig.host.handle();
     for (round, param) in [(1, 1), (2, 2)] {
         let before = rig.report();
         rig.set(rig.fx, param, 1.0);
@@ -440,7 +446,20 @@ fn a_crash_and_a_hang_fall_back_to_the_dry_signal_and_the_new_worker_plays_the_s
                 .any(|state| matches!(state, RackState::Fallback(_))),
             "{states:?}"
         );
+        // Reads newer than this mark come from the new worker.
+        let (_, since) = handle.live(rig.fx, 0).expect("the plug-in has a live view");
         rig.recover("half gain from the new worker", wet);
+        let restored = rig.params[1..=param].to_vec();
+        let fx = rig.fx;
+        let mut seen = Vec::new();
+        rig.until("the new worker's Crash and Hang values", |_, _| {
+            let (live, _) = handle.live(fx, since).expect("the plug-in has a live view");
+            seen.extend(live.texts.iter().map(|text| (text.id, text.value)));
+            restored.iter().all(|id| {
+                seen.iter()
+                    .any(|&(read, value)| read == *id && value >= 0.5)
+            })
+        });
         let report = rig.report();
         assert_eq!(
             (report.state, report.replacements),

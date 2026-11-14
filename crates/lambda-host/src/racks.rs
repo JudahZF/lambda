@@ -3,18 +3,21 @@
 //! plug-ins are placeholders. Also the control loop's side of the
 //! streamed editor ([`Editors`], Linux).
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use lambda_engine::control::ClientId;
 use lambda_engine::plan::PlanConfig;
-use lambda_engine::rack::{PluginCost, RackConfig};
-use lambda_model::{FxId, Show};
-use lambda_protocol::{EditorMode, Failure, PluginRequest, RequestId, Response};
+use lambda_engine::rack::{COST_MARGIN_PERCENT, PluginVersions, RackConfig, hop_margin};
+use lambda_model::{FxId, PluginRef, Show};
+use lambda_protocol::{
+    EditorMode, Failure, PluginCostLine, PluginRequest, RackReport, RequestId, Response,
+};
 
 use crate::paths::{Paths, PathsError};
-use crate::plugin_settings::PluginSettings;
+use crate::plugin_settings::{CostKey, LearnedCost, PluginSettings};
 
 /// The plug-in supervisor and the settings it runs racks with, if any.
 pub(crate) struct PluginSide {
@@ -27,6 +30,12 @@ pub(crate) struct PluginSide {
     #[cfg(test)]
     fake: Option<lambda_engine::rack::fake::FakeRacks>,
     cores: Arc<[usize]>,
+    /// The version that the supervisor runs for a reference; `None`: the
+    /// show's version.
+    versions: Option<PluginVersions>,
+    /// The learned costs that this session measured already: a later
+    /// measurement replaces the session's own.
+    learned: HashSet<CostKey>,
 }
 
 impl PluginSide {
@@ -78,10 +87,12 @@ impl PluginSide {
                 })?;
             return Ok(Self {
                 cores: settings.cores.clone().into(),
+                versions: Some(supervisor.handle().versions()),
                 supervisor: Some(supervisor),
                 settings: Some(settings),
                 #[cfg(test)]
                 fake: None,
+                learned: HashSet::new(),
             });
         }
         let _ = (helpers, folders, window_cap, paths);
@@ -92,6 +103,8 @@ impl PluginSide {
             #[cfg(test)]
             fake: None,
             cores: Arc::from([]),
+            versions: None,
+            learned: HashSet::new(),
         })
     }
 
@@ -105,6 +118,8 @@ impl PluginSide {
             settings: Some(settings),
             fake: Some(lambda_engine::rack::fake::FakeRacks::new()),
             cores: Arc::from([]),
+            versions: None,
+            learned: HashSet::new(),
         }
     }
 
@@ -122,40 +137,133 @@ impl PluginSide {
         }
     }
 
-    /// Stores the measured block time of each plug-in that runs alone in a
-    /// rack ([`lambda_engine::control::EngineControl::rack_measurements`])
-    /// as its cost, when it has none at the plan's block size and rate,
-    /// and saves the settings if one is new. The running session keeps its
-    /// rules: the next session admits with the cost, so a measurement does
-    /// not refuse an edit of the running show. A failed save keeps the cost
-    /// in memory; the next new cost saves again.
-    pub(crate) fn store_costs(
+    /// The key of the cost of `plugin` at the plan's block size and rate,
+    /// under the version that the supervisor runs for it.
+    fn key(&self, plugin: &PluginRef, plan: PlanConfig) -> CostKey {
+        let running = self
+            .versions
+            .as_ref()
+            .and_then(|versions| versions.find(plugin));
+        CostKey {
+            class_id: plugin.class_id.clone(),
+            version: running.unwrap_or_else(|| plugin.version.clone()),
+            platform: plugin.platform,
+            block: plan.block.get(),
+            rate: plan.rate.hz(),
+        }
+    }
+
+    /// Follows the racks of the running session at each check. It stores
+    /// the measured block time of each plug-in that runs alone in a rack
+    /// ([`lambda_engine::control::EngineControl::rack_measurements`]) as its
+    /// learned cost, under the version that runs, and saves the settings
+    /// when a cost changed (a failed save keeps it in memory; the next
+    /// change saves again). A learned cost never refuses a show. Then it
+    /// fills the cost lines of each rack report: the stored costs of the
+    /// enabled plug-ins, and the rack time that the rack needs with all of
+    /// them ([`RackReport::need_ns`]).
+    pub(crate) fn follow_racks(
         &mut self,
         paths: &Paths,
         show: &Show,
+        racks: &mut [RackReport],
         measured: &[(FxId, Duration)],
         plan: PlanConfig,
     ) {
-        let Some(settings) = &mut self.settings else {
+        if self.settings.is_none() {
             return;
-        };
-        let mut added = false;
+        }
+        let mut changed = false;
         for &(fx, time) in measured {
             let Some(data) = show.fx(fx).ok().and_then(|fx| fx.plugin.as_deref()) else {
                 continue;
             };
-            added |= settings.store_cost(PluginCost {
-                class_id: data.plugin.class_id.clone(),
-                version: data.plugin.version.clone(),
-                platform: data.plugin.platform,
-                block: plan.block,
-                rate: plan.rate,
-                time,
-            });
+            let key = self.key(&data.plugin, plan);
+            let new_session = self.learned.insert(key.clone());
+            if let Some(settings) = &mut self.settings {
+                changed |= settings.learn(key, &data.plugin.name, time, new_session);
+            }
         }
-        if added {
+        if changed && let Some(settings) = &self.settings {
             let _ = settings.save(paths);
         }
+        for rack in racks {
+            self.cost_lines(show, rack, plan);
+        }
+    }
+
+    /// Fills the cost lines and the need of one rack report.
+    fn cost_lines(&self, show: &Show, rack: &mut RackReport, plan: PlanConfig) {
+        let Some(settings) = &self.settings else {
+            return;
+        };
+        let rules = settings.rules();
+        let nanos = |time: Duration| u32::try_from(time.as_nanos()).unwrap_or(u32::MAX);
+        let plugins: Vec<_> = (rack.fx.iter())
+            .filter_map(|id| show.fx(*id).ok())
+            .filter_map(|fx| Some((fx.id, fx.disabled, fx.plugin.as_deref()?)))
+            .collect();
+        let mut sum = Duration::ZERO;
+        rack.costs.clear();
+        for &(fx, _, data) in plugins.iter().filter(|(_, disabled, _)| !disabled) {
+            let key = self.key(&data.plugin, plan);
+            let imported = settings.imported.get(&key);
+            let learned = settings.learned.get(&key).map(LearnedCost::time);
+            if imported.is_none() && learned.is_none() {
+                continue;
+            }
+            let time = imported
+                .map(|cost| cost.time)
+                .max(learned)
+                .unwrap_or_default();
+            sum = sum.saturating_add(time);
+            rack.costs.push(PluginCostLine {
+                fx,
+                imported_ns: imported.map(|cost| nanos(cost.time)),
+                foreign: imported.is_some_and(|cost| cost.foreign),
+                learned_ns: learned.map(nanos),
+            });
+        }
+        let platforms: Vec<_> = plugins
+            .iter()
+            .map(|(_, _, data)| data.plugin.platform)
+            .collect();
+        let hops = platforms
+            .windows(2)
+            .filter(|pair| pair[0] != pair[1])
+            .count();
+        let floor = if hops > 0 {
+            rules.mixed_floor(plan.block)
+        } else {
+            platforms
+                .first()
+                .and_then(|platform| rules.floor(*platform, plan.block))
+        };
+        rack.need_ns = match floor {
+            Some(floor) if !rack.costs.is_empty() => {
+                let margin = sum.saturating_mul(COST_MARGIN_PERCENT) / 100;
+                let hops = hop_margin(plan.period()) * u32::try_from(hops).unwrap_or(u32::MAX);
+                nanos(hops.saturating_add(floor).saturating_add(margin))
+            }
+            _ => 0,
+        };
+    }
+
+    /// Clears the stored costs of plug-in class `class_id`, or of every
+    /// plug-in, and saves the settings. Returns true if an imported cost
+    /// went, so admission changes; `None` when the host runs no plug-ins.
+    ///
+    /// # Errors
+    ///
+    /// The settings cannot be saved; they are cleared in memory.
+    pub(crate) fn clear_costs(
+        &mut self,
+        paths: &Paths,
+        class_id: Option<&str>,
+    ) -> Option<Result<bool, PathsError>> {
+        let settings = self.settings.as_mut()?;
+        let imported = settings.clear_costs(class_id);
+        Some(settings.save(paths).map(|()| imported))
     }
 
     /// True when the host runs racks: the plug-in supervisor runs.
@@ -163,9 +271,12 @@ impl PluginSide {
         self.settings.is_some()
     }
 
-    /// The engine's rack configuration for a new session, or `None`.
-    pub(crate) fn racks(&self) -> Option<RackConfig> {
-        let rules = self.settings.as_ref()?.rules();
+    /// The engine's rack configuration for a new session, or `None`. The
+    /// rules hold the imported costs only, with the supervisor's versions.
+    pub(crate) fn racks(&mut self) -> Option<RackConfig> {
+        self.learned.clear();
+        let mut rules = self.settings.as_ref()?.rules();
+        rules.versions.clone_from(&self.versions);
         #[cfg(test)]
         if let Some(fake) = &self.fake {
             return Some(RackConfig {
@@ -322,5 +433,83 @@ impl Editors {
             return stream.take();
         }
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lambda_engine::plan::{BlockFrames, IoChannels};
+    use lambda_engine::rack::fake::fake_catalog;
+    use lambda_model::{ClockSource, FxInstance, SampleRate, ShowId, Width};
+
+    use super::*;
+    use crate::paths::DataDir;
+
+    /// Spec (review of 14 November, finding 4): the show refers to version
+    /// 1.0.0 and the supervisor runs 2.0.0 for it. A measurement is learned
+    /// under 2.0.0, and the cost lines of the rack read the 2.0.0 costs: a
+    /// cost stored for 1.0.0 does not show for the newer build.
+    #[test]
+    fn a_measurement_is_learned_under_the_version_that_runs() {
+        let root = std::env::temp_dir().join(format!("lambda-versions-{}", uuid::Uuid::now_v7()));
+        let paths = Paths::open(&DataDir::At(root.clone())).unwrap();
+        let mut side = PluginSide::fake(PluginSettings::default());
+        side.versions = Some(PluginVersions::new(|_| Some("2.0.0".to_owned())));
+        let mut show = Show::new(
+            ShowId::generate(),
+            "V",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        let fx = FxInstance::plugin(FxId::generate(), Width::Mono, fake_catalog().remove(0));
+        let id = fx.id;
+        show.fx.push(fx);
+        let plan = PlanConfig {
+            rate: SampleRate::Hz48000,
+            block: BlockFrames::new(64).unwrap(),
+            io: IoChannels {
+                inputs: 1,
+                outputs: 1,
+            },
+        };
+        let old = CostKey {
+            version: "1.0.0".into(),
+            ..side.key(&fake_catalog()[0], plan)
+        };
+        if let Some(settings) = &mut side.settings {
+            settings.learn(old, "Fake gain", Duration::from_micros(10), true);
+        }
+        let mut racks = vec![RackReport {
+            fx: vec![id],
+            state: lambda_protocol::RackState::Running,
+            misses: 0,
+            faults: 0,
+            fallbacks: 0,
+            replacements: 0,
+            latency: 0,
+            window_ns: 1_333_333,
+            time: None,
+            unmeasured: Vec::new(),
+            costs: Vec::new(),
+            need_ns: 0,
+        }];
+        side.follow_racks(&paths, &show, &mut racks, &[], plan);
+        assert!(racks[0].costs.is_empty(), "no 2.0.0 cost yet");
+        side.follow_racks(
+            &paths,
+            &show,
+            &mut racks,
+            &[(id, Duration::from_micros(300))],
+            plan,
+        );
+        let stored = PluginSettings::load(&paths).unwrap();
+        let versions: Vec<_> = stored
+            .learned
+            .keys()
+            .map(|key| key.version.as_str())
+            .collect();
+        assert_eq!(versions, ["1.0.0", "2.0.0"]);
+        assert_eq!(racks[0].costs[0].learned_ns, Some(300_000));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

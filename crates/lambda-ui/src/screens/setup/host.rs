@@ -18,8 +18,8 @@ use std::num::NonZeroU16;
 use egui::Ui;
 use lambda_model::{ClockSource, Edit, SampleRate, Show};
 use lambda_protocol::{
-    BackendKind, Capabilities, ExtraDevice, HostChange, HostEffect, HostRequest, HostSettings,
-    PluginLimits, RackPlatform, Request,
+    BackendKind, Capabilities, CostKind, ExtraDevice, HostChange, HostEffect, HostRequest,
+    HostSettings, PluginLimits, RackPlatform, Request,
 };
 
 use super::{COLUMN, LABEL, status};
@@ -103,6 +103,11 @@ pub enum Armed {
     Apply(Group),
     /// The default rack times again.
     ResetFloors,
+    /// Clear the stored costs of the plug-in class at this index of the
+    /// cost list.
+    ClearCost(usize),
+    /// Clear every stored plug-in cost.
+    ClearCosts,
     /// A new session.
     Restart,
 }
@@ -734,7 +739,92 @@ pub(super) fn plugins(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     {
         ui.add_space(space::S8);
         rack_limits(ui, cx, show, &limits);
+        ui.add_space(space::S8);
+        plugin_costs(ui, cx, &limits);
     }
+}
+
+/// The stored plug-in costs, by plug-in class: each build at each block
+/// size and rate, with its time and its kind. "Clear" removes the costs of
+/// one class and "Clear all costs" every cost, each on a second click; the
+/// settings are read again after it.
+fn plugin_costs(ui: &mut Ui, cx: &mut Cx<'_>, limits: &PluginLimits) {
+    text(ui, "Plug-in costs", Role::Body, Token::Text);
+    if limits.costs.is_empty() {
+        text(
+            ui,
+            "None stored: admission does not count plug-in CPU.",
+            Role::Body,
+            Token::Dim,
+        );
+        return;
+    }
+    let mut classes: Vec<&str> = Vec::new();
+    for cost in &limits.costs {
+        if !classes.contains(&cost.class_id.as_str()) {
+            classes.push(&cost.class_id);
+        }
+    }
+    let mut clear = None;
+    for (index, class) in classes.iter().enumerate() {
+        for cost in limits.costs.iter().filter(|cost| cost.class_id == *class) {
+            let name = if cost.name.is_empty() {
+                &cost.class_id
+            } else {
+                &cost.name
+            };
+            let platform = crate::screens::plugin::platform_name(cost.platform);
+            let (kind, token) = match cost.kind {
+                CostKind::Imported => ("imported", Token::Text),
+                CostKind::Foreign => ("imported from another machine", Token::Warn),
+                CostKind::Learned => ("learned, advisory", Token::Dim),
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S8;
+                let label = format!("{name} {} · {platform}", cost.version);
+                cell(ui, &label, LABEL + FIELD * 2.0, Role::Body, Token::Dim);
+                let line = format!(
+                    "{} frames, {} Hz · {} µs · {kind}",
+                    cost.block,
+                    cost.rate,
+                    (u64::from(cost.time_ns) + 500) / 1000
+                );
+                text(ui, line, Role::Body, token);
+            });
+        }
+        if two_step(
+            ui,
+            &mut cx.view.setup.host.armed,
+            Armed::ClearCost(index),
+            "Clear",
+            "Confirm clear",
+            cx.online,
+        ) {
+            clear = Some(Some((*class).to_owned()));
+        }
+        ui.add_space(space::S4);
+    }
+    if two_step(
+        ui,
+        &mut cx.view.setup.host.armed,
+        Armed::ClearCosts,
+        "Clear all costs",
+        "Confirm clear all",
+        cx.online,
+    ) {
+        clear = Some(None);
+    }
+    if let Some(class) = clear {
+        for request in [HostRequest::ClearPluginCosts(class), HostRequest::Read] {
+            cx.commands.push(Command::Request(Request::Host(request)));
+        }
+    }
+    note(
+        ui,
+        "An imported cost (from plugins check) can refuse a show; clearing one starts a new session. \
+         A learned cost comes from a running rack and only warns.",
+        Token::Dim,
+    );
 }
 
 /// The rack time of each qualified platform and block size, and the worker

@@ -371,18 +371,31 @@ host (architecture section 8.4):
 - `racks`: one entry per plug-in rack of the running plan, in strip order:
   its plug-in instances (also the disabled ones of the rack: slots that
   are off), its state (`Starting`, `Running`, `Recovering`, or
-  `Fallback` with `Miss`, `Worker` or `Latency`), the counts of misses,
+  `Fallback` with `Miss`, `Worker`, `Latency` or `Switch`), the counts of misses,
   worker faults, fallbacks and replacements, and the latency that the
   plug-ins report. `Fallback(Latency)` tells the operator that the plug-ins
   report more latency than the rack's reserve: raise the reserve with
-  `Edit::SetLatencyReserve` (a recompile) to bring the rack back. Each
+  `Edit::SetLatencyReserve` (a recompile) to bring the rack back.
+  `Fallback(Switch)` (index 42): the workers did not turn a disabled or
+  enabled plug-in's slot off or on within 250 ms, or the host cannot now
+  (a plug-in scan runs, or the rack used up its restarts); the strip plays
+  the rack's dry fallback and the plug-ins return when the switch is done.
+  Each
   entry also has the rack's worker window in ns (`window_ns`; 0 from an
   engine that does not send it), the worker's time for one block over the
   last second (`time`: the 99th percentile and the largest, in ns; absent
-  before the first time), and the plug-ins with no measured cost
+  before the first time), and the plug-ins with no imported cost
   (`unmeasured`: admission does not count their CPU). The time is one time
   for the whole rack, not one for each plug-in. A client warns when the
-  largest time is above 70 % of the window.
+  largest time is above 70 % of the window. The host adds `costs` (key
+  49): for each enabled plug-in with a stored cost at the plan's block size
+  and rate, the imported cost (admission counts it; `foreign` when the
+  operator forced a report of another machine) and the learned cost (the
+  lowest of the last 5 sessions' measurements; advisory, it never refuses
+  a show); and `need_ns` (key 50): the time that the rack needs with every
+  stored cost, learned ones included. A client warns when `need_ns` is
+  above `window_ns` and a learned cost is in it, and when a learned cost
+  is above the imported one.
 - `redundancy`: absent on a standalone engine. The protected group, this
   engine's side (`main` or `backup`), the state (`in-control` or
   `following`) and, for an engine that follows, why it is not ready: `Link`
@@ -459,7 +472,10 @@ may send it.
   it has in the channel layout and whether the host lists it now; and the
   plug-in rack limits (key 13, only on a host that runs plug-ins): the
   qualification rows of the platforms that it runs (platform, block size,
-  floor in µs, and whether the operator changed it) and the worker cap;
+  floor in µs, and whether the operator changed it), the worker cap and
+  the stored plug-in costs (key 41: class ID, name, version, platform,
+  block size, rate, time in ns and kind: `imported`, `foreign` or
+  `learned`);
   and the preamp targets that this engine owns (key 14, absent: none). The choices that the host knows: the MIDI inputs and the MIDI
   outputs (key 11) that exist now (each absent when it cannot list them),
   and the smallest and largest block size of the show's local device, when
@@ -518,6 +534,13 @@ may send it.
 - `ClearCompensation(input)` (index 25) sets the gain compensation offset
   of an engine input back to 0 over 10 ms, so the preamp's gain now is the
   new reference. Answer: `Done`, also when the input had no offset.
+- `ClearPluginCosts(class)` (index 65) clears the stored costs of one
+  plug-in class (its VST3 class ID: every version, platform, block size
+  and rate), or of every plug-in when absent, imported and learned. Answer:
+  `Done`; when an imported cost went, a new session starts after it, so
+  admission no longer counts it. A client reads the settings again for
+  the new list. A host that does not run plug-ins answers
+  `Failed(Unsupported)`.
 - `Failed(Storage)`: the settings file could not be written; nothing
   changed.
 
@@ -640,8 +663,9 @@ report's `unadmitted` gives the reason: `Racks` (more than 64),
 frames), `PluginPlatform` (the platform is not qualified at this block
 size), `RackWindow` (too little worker time in the block: the floor of the
 host setting, `HostChange::RackFloor`), `PluginCost` (the window does not
-hold the floor and the measured costs of the rack's plug-ins × 1.25; the
-objects are the plug-ins with a cost), `PluginWorkers`
+hold the floor and the imported costs of the rack's plug-ins × 1.25; the
+objects are the plug-ins with a cost; `ClearPluginCosts` removes them; a
+learned cost never refuses), `PluginWorkers`
 (more worker processes than the cap) or `PluginCores` (no plug-in core
 set; Linux only, macOS has no plug-in cores).
 

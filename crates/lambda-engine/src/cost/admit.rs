@@ -150,11 +150,12 @@ fn layer_costs(costs: &[Vec<TaskCost>], model: &CostModel) -> Vec<(u64, u64)> {
 /// lane's read deadline uses the same value.
 ///
 /// The window must hold `(segments − 1) × hop margin + floor`
-/// ([`Limit::RackWindow`]), and also the stored costs of the rack's
-/// plug-ins ([`RackRules::costs`]) × [`COST_MARGIN_PERCENT`]
-/// ([`Limit::PluginCost`], with the measured plug-ins as its objects). A
-/// plug-in with no stored cost adds nothing; admission lists it in
-/// [`RackPlan::unmeasured`].
+/// ([`Limit::RackWindow`]), and also the imported costs of the rack's
+/// plug-ins ([`RackRules::costs`], under the version that the host runs)
+/// × [`COST_MARGIN_PERCENT`] ([`Limit::PluginCost`], with the measured
+/// plug-ins as its objects). A plug-in with no imported cost adds nothing;
+/// admission lists it in [`RackPlan::unmeasured`]. A learned cost never
+/// reaches the rules: it is advisory.
 ///
 /// A mixed rack (more than one platform) needs each of its platforms and
 /// [`RackRules::mixed`] at the block size; the mixed floor replaces the
@@ -290,7 +291,7 @@ fn check_racks(
 }
 
 /// Sets the `window` of `rack`, checks that it holds `needed` (the hop
-/// margins and the floor) and then also the stored costs of its plug-ins
+/// margins and the floor) and then also the imported costs of its plug-ins
 /// at the plan's block size and rate, with the margin
 /// ([`COST_MARGIN_PERCENT`]). Sets [`RackPlan::unmeasured`] to the
 /// plug-ins with no cost. A disabled plug-in (a slot that is off) does no

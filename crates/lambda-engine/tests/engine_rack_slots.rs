@@ -8,6 +8,9 @@
 //!   when the switch of the slot takes blocks.
 //! - A show with a disabled plug-in plays as before this rule.
 //! - A whole-rack bypass crossfades with no step in both directions.
+//! - A switch that does not come holds the strip for at most the switch
+//!   wait, then the rack plays its fallback with the strip up; a switch
+//!   reversed before its answer ends with the worker on the show's slots.
 //!
 //! The input is DC, so every step on the output comes from a fade, and the
 //! bound is the fade's own increment. Each render is bit-identical for 1, 2
@@ -29,7 +32,9 @@ use lambda_model::{
     OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PluginPlatform, Show, ShowId,
     SourceSide,
 };
-use lambda_protocol::{EditorMode, RackReport, RackState, Request, Response, Transaction};
+use lambda_protocol::{
+    EditorMode, RackFault, RackReport, RackState, Request, Response, Transaction,
+};
 
 const BLOCK: u16 = 64;
 const FRAMES: usize = BLOCK as usize;
@@ -101,6 +106,7 @@ fn start(show: Show, workers: u16) -> (Offline, FakeRacks) {
         max_workers: 16,
         worker_cores: true,
         costs: Vec::new(),
+        versions: None,
     };
     let config = OfflineConfig {
         block,
@@ -354,5 +360,152 @@ fn a_whole_rack_bypass_crossfades_with_no_step() {
     for (edge, what) in [(SETTLE, "bypass on"), (2 * SETTLE, "bypass off")] {
         let step = largest_step(&output[edge * FRAMES - 1..(edge + SETTLE) * FRAMES]);
         assert!(step <= bound, "{what}: a step of {step}, bound {bound}");
+    }
+}
+
+/// The blocks of the switch wait (`SWITCH_WAIT`, 250 ms) at 48 kHz and 64
+/// frames.
+const SWITCH_LIMIT: usize = 188;
+
+fn disable(offline: &mut Offline, fx: FxId, disabled: bool) {
+    commit(offline, vec![Edit::SetFxDisabled { fx, disabled }]);
+}
+
+/// What one run of [`switch_never_comes`] saw: the output, the report
+/// while the switch had not come, and the report after it came.
+type SwitchRun = (Vec<f32>, RackReport, RackReport);
+
+/// Plays a rack of two gains (×1.5, ×2) and disables the first while the
+/// host does not switch: it never answers (`unavailable` false) or answers
+/// that it cannot now. After `SWITCH_LIMIT + SETTLE` blocks the host
+/// switches, and the rack plays `SETTLE` blocks more.
+fn switch_never_comes(workers: u16, unavailable: bool) -> SwitchRun {
+    let (show, ids) = show(&[0.75, 1.0]);
+    let (mut offline, fake) = start(show, workers);
+    let rack = fake.rack(ids[0]).unwrap();
+    let mut output = Vec::new();
+    render(&mut offline, SETTLE, &mut output);
+    if unavailable {
+        rack.set_switch_unavailable(true);
+    } else {
+        rack.set_switch_wait(u32::MAX);
+    }
+    disable(&mut offline, ids[0], true);
+    render(&mut offline, SWITCH_LIMIT + SETTLE, &mut output);
+    let late = report(&offline);
+    assert_eq!(rack.off(), 0, "the worker did not switch");
+    rack.set_switch_unavailable(false);
+    rack.set_switch_wait(0);
+    render(&mut offline, SETTLE, &mut output);
+    assert_eq!(rack.off(), 0b01, "the worker switched at last");
+    (output, late, report(&offline))
+}
+
+/// Spec (architecture 5.1, "Slots that are off"; review of 14 November,
+/// finding 1): a switch of slots that never comes holds the strip down for
+/// at most the switch wait (188 blocks here), then the strip comes back up
+/// and the rack plays its fallback, the latency-matched dry signal, with
+/// `Fallback(Switch)` in the report. A host that cannot switch now (a
+/// scan, a supervisor that gave up) gives the fallback at once, with no
+/// hold. When the switch comes, wet audio returns. The strip is never
+/// silent at the end. Each render is bit-identical for 1, 2 and 8 workers.
+#[test]
+fn a_switch_that_does_not_come_ends_in_the_fallback_not_in_silence() {
+    for unavailable in [false, true] {
+        let runs: Vec<SwitchRun> = [1, 2, 8]
+            .into_iter()
+            .map(|workers| switch_never_comes(workers, unavailable))
+            .collect();
+        let (output, late, after) = &runs[0];
+        for (other, ..) in &runs[1..] {
+            let same = (other.iter().zip(output)).all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(same, "the same output for 1, 2 and 8 workers");
+        }
+        let block = |n: usize| &output[n * FRAMES..(n + 1) * FRAMES];
+        let what = if unavailable {
+            "unavailable"
+        } else {
+            "no answer"
+        };
+        if unavailable {
+            assert!(
+                block(SETTLE + SETTLE / 2).iter().all(|s| *s == INPUT),
+                "{what}: the fallback at once, with the strip up"
+            );
+        } else {
+            assert!(
+                block(SETTLE + SWITCH_LIMIT - 8).iter().all(|s| *s == 0.0),
+                "{what}: the strip waits for the switch"
+            );
+        }
+        let late_end = SETTLE + SWITCH_LIMIT + SETTLE - 1;
+        assert!(
+            block(late_end).iter().all(|s| *s == INPUT),
+            "{what}: the dry fallback, not silence"
+        );
+        assert_eq!(late.state, RackState::Fallback(RackFault::Switch), "{what}");
+        assert_eq!(late.fallbacks, 1, "{what}");
+        assert!(
+            block(late_end + SETTLE).iter().all(|s| *s == INPUT * 2.0),
+            "{what}: the second gain only, once the switch came"
+        );
+        assert_eq!(after.state, RackState::Running, "{what}");
+        assert_eq!((after.faults, after.replacements), (0, 0), "{what}");
+    }
+}
+
+/// Plays a rack of two gains (×1.5, ×2) whose first plug-in starts
+/// `first_disabled`, flips it, and flips it back before the host answers
+/// the first switch (each switch waits 30 blocks). Returns the output and
+/// the slots that the worker runs at the end.
+fn reverse_before_the_answer(workers: u16, first_disabled: bool) -> (Vec<f32>, u8, RackReport) {
+    let (mut show, ids) = show(&[0.75, 1.0]);
+    show.fx[0].disabled = first_disabled;
+    let (mut offline, fake) = start(show, workers);
+    let rack = fake.rack(ids[1]).unwrap();
+    let mut output = Vec::new();
+    render(&mut offline, SETTLE, &mut output);
+    rack.set_switch_wait(30);
+    disable(&mut offline, ids[0], !first_disabled);
+    render(&mut offline, 12, &mut output);
+    assert_eq!(
+        rack.off(),
+        u8::from(first_disabled),
+        "the first switch is not answered yet"
+    );
+    disable(&mut offline, ids[0], first_disabled);
+    render(&mut offline, 2 * SETTLE + 30, &mut output);
+    (output, rack.off(), report(&offline))
+}
+
+/// Spec (architecture 5.1, "Slots that are off"; review of 14 November,
+/// finding 3): a disable and then an enable of the same plug-in before
+/// the host answered the first switch (and an enable then a disable) ends
+/// with the worker on the show's slots, although the host applies the
+/// first request late on its own clock: the rack asks again with the
+/// show's slots, and only the answer to that request settles it. The
+/// level is the show's, the rack runs with no fault, and each render is
+/// bit-identical for 1, 2 and 8 workers.
+#[test]
+fn a_switch_reversed_before_its_answer_ends_on_the_shows_slots() {
+    for first_disabled in [false, true] {
+        let runs: Vec<_> = [1, 2, 8]
+            .into_iter()
+            .map(|workers| reverse_before_the_answer(workers, first_disabled))
+            .collect();
+        let (output, off, report) = &runs[0];
+        for (other, ..) in &runs[1..] {
+            let same = (other.iter().zip(output)).all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(same, "the same output for 1, 2 and 8 workers");
+        }
+        assert_eq!(*off, u8::from(first_disabled), "the show's slots");
+        let level = if first_disabled { 2.0 } else { 3.0 };
+        let end = output.len() / FRAMES - 1;
+        assert!(
+            output[end * FRAMES..].iter().all(|s| *s == INPUT * level),
+            "first disabled {first_disabled}: the show's level"
+        );
+        assert_eq!(report.state, RackState::Running);
+        assert_eq!((report.faults, report.fallbacks), (0, 0));
     }
 }

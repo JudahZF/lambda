@@ -8,6 +8,8 @@
 //! - Admission counts the stored costs: a rack whose cost does not fit its
 //!   window is refused with the plug-in and the numbers; the same rack with
 //!   no stored cost is admitted and its plug-in is "not measured".
+//! - Admission takes the cost of the version that the host runs for the
+//!   show's reference, not the cost of the show's version.
 
 use std::num::NonZeroU16;
 use std::time::Duration;
@@ -16,7 +18,9 @@ use lambda_dsp::{SampleRate, Width};
 use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels};
 use lambda_engine::rack::fake::{FakeRacks, fake_catalog};
-use lambda_engine::rack::{MEASURE_BLOCKS, PluginCost, Qualification, RackConfig, RackRules};
+use lambda_engine::rack::{
+    MEASURE_BLOCKS, PluginCost, PluginVersions, Qualification, RackConfig, RackRules,
+};
 use lambda_engine::{FxKinds, StartError};
 use lambda_model::{
     Channel, ChannelId, ClockSource, DirectTap, FxId, FxInstance, InputPatch, IoChannel, ObjectRef,
@@ -75,6 +79,7 @@ fn rules(costs: Vec<PluginCost>) -> RackRules {
         max_workers: 16,
         worker_cores: true,
         costs,
+        versions: None,
     }
 }
 
@@ -201,4 +206,52 @@ fn a_stored_cost_over_the_window_refuses_the_rack_and_no_cost_admits_it() {
     let (offline, _) =
         start(show, rules(vec![cost(Duration::from_micros(400))])).expect("a cost that fits");
     assert_eq!(offline.control().racks()[0].unmeasured, []);
+}
+
+/// Spec (architecture 5.1, "Plug-in cost"; review of 14 November, finding
+/// 4): the show refers to version 1.0.0 and the host runs a newer build,
+/// 2.0.0, for it. Admission counts the cost of 2.0.0: its 500 µs refuses
+/// the rack although the 1.0.0 cost (100 µs) fits. With no cost for the
+/// version that runs, the plug-in is not measured, also when the show's
+/// version has one. Without an answer from the host, the show's version
+/// counts.
+#[test]
+fn admission_counts_the_cost_of_the_version_that_the_host_runs() {
+    let (show, id) = show();
+    let newer = |time| PluginCost {
+        version: "2.0.0".into(),
+        ..cost(time)
+    };
+    let runs_newer = || {
+        Some(PluginVersions::new(|plugin| {
+            (plugin.class_id == fake_catalog()[0].class_id).then(|| "2.0.0".to_owned())
+        }))
+    };
+    let both = vec![
+        cost(Duration::from_micros(100)),
+        newer(Duration::from_micros(500)),
+    ];
+    let Err(StartError::Rejected(reasons)) = start(
+        show.clone(),
+        RackRules {
+            versions: runs_newer(),
+            ..rules(both.clone())
+        },
+    ) else {
+        panic!("the cost of the version that runs must refuse the rack");
+    };
+    assert_eq!(reasons[0].limit, Limit::PluginCost);
+    assert_eq!(reasons[0].needed, 100_000 + 625_000);
+
+    let only_old = RackRules {
+        versions: runs_newer(),
+        ..rules(vec![cost(Duration::from_micros(100))])
+    };
+    let (offline, _) = start(show.clone(), only_old).expect("no cost for 2.0.0: admitted");
+    assert_eq!(offline.control().racks()[0].unmeasured, [id]);
+
+    assert!(
+        start(show, rules(both)).is_ok(),
+        "no answer: the show's version, 1.0.0, counts"
+    );
 }

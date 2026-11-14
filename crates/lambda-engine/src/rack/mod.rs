@@ -15,6 +15,12 @@
 //! [`RackLane::switch`], publishes nothing until the workers run the new
 //! slots, and holds the strip down until the new path is full.
 //!
+//! The hold has a limit: [`SWITCH_WAIT`] of blocks. Past it, or at once
+//! when the host answers [`Switch::Unavailable`], the strip comes back up
+//! and the rack plays its fallback
+//! ([`RackFault::Switch`](lambda_protocol::RackFault)) until the workers
+//! run the show's slots. Silence is never the end state.
+//!
 //! # One block
 //!
 //! The strip task reaches the rack in insert order. It reads the rack
@@ -63,15 +69,19 @@
 //! [`MAX_RACK_PLUGINS`], [`MAX_RACK_FRAMES`]), when it needs more worker
 //! processes than the cap, or when no plug-in core is set.
 //!
-//! Plug-in CPU counts only where the host has measured it
+//! Plug-in CPU counts only where the operator imported a measured cost
 //! ([`RackRules::costs`]): a rack needs `(segments − 1) × hop margin +
 //! floor + Σ cost × 1.25` ([`COST_MARGIN_PERCENT`]), else it is refused
-//! ([`lambda_protocol::Limit::PluginCost`]). A plug-in with no stored cost
-//! adds nothing; the rack report lists it as not measured.
+//! ([`lambda_protocol::Limit::PluginCost`]). A plug-in with no such cost
+//! adds nothing; the rack report lists it as not measured. A cost that the
+//! host learned from a running rack is advisory: the host does not pass it
+//! here. A cost is looked up under the version that the host runs for the
+//! show's reference ([`RackRules::versions`]), not the show's version.
 
 pub mod fake;
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use lambda_dsp::{SampleRate, Width};
@@ -139,6 +149,14 @@ pub enum Publish {
     Fault,
 }
 
+/// The longest time that a rack holds its strip down while it waits for a
+/// switch of its slots, counted in blocks (`rate × 250 ms / block`, at
+/// least one): 188 blocks at 48 kHz and 64 frames. A switch is a few
+/// worker commands of at most 8 ms each; a longer wait is a worker that is
+/// busy (an editor request) or a host that does not answer. Past it the
+/// strip comes back up and the rack plays its fallback.
+pub const SWITCH_WAIT: Duration = Duration::from_millis(250);
+
 /// What a [`RackLane::switch`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Switch {
@@ -146,8 +164,13 @@ pub enum Switch {
     /// publishes from now on is processed so.
     Done,
     /// The host has not applied the slots yet. The engine asks again at the
-    /// next block and publishes nothing until then.
+    /// next block and publishes nothing until then, for at most
+    /// [`SWITCH_WAIT`]; then it plays its fallback and keeps asking.
     Waiting,
+    /// The host cannot apply the slots now: a plug-in scan runs, or the
+    /// rack's supervision stopped. The engine plays its fallback at once
+    /// (the strip does not wait) and asks again at each block.
+    Unavailable,
     /// The worker failed. The engine closes the rack, as after
     /// [`Read::Fault`].
     Fault,
@@ -191,7 +214,11 @@ pub enum Switch {
 ///   so. The engine calls it only between a read and the next publish, so
 ///   no request is in flight; it publishes nothing until `Done`. A slot
 ///   that is off passes audio and does no processing. A slot that comes on
-///   must play the show's values: write them after the activation.
+///   must play the show's values: write them after the activation. Every
+///   request needs an answer: `Unavailable` when the host cannot apply it
+///   now. `Done` must mean the newest request: the engine asks again with
+///   the plan's slots after a `Waiting`, also when they are the slots that
+///   the workers had before.
 ///
 /// Dropping the lane (on the control thread) ends the rack: the host stops
 /// its workers.
@@ -333,7 +360,8 @@ pub struct MixedQualification {
 
 /// The measured cost of one plug-in: the worker's time for one block (the
 /// 99th percentile, claim to completion) of a rack that holds only this
-/// plug-in, for one build at one block size and rate.
+/// plug-in, for one build at one block size and rate. Admission counts it,
+/// so the host passes only the costs that the operator imported.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginCost {
     /// The VST3 class ID.
@@ -367,10 +395,50 @@ pub struct RackRules {
     /// cores are set; a host whose system places them sets it always.
     /// False: racks are refused ([`lambda_protocol::Limit::PluginCores`]).
     pub worker_cores: bool,
-    /// The measured plug-in costs. A plug-in with no cost here is admitted
+    /// The imported plug-in costs. A plug-in with no cost here is admitted
     /// and its CPU is not counted.
     pub costs: Vec<PluginCost>,
+    /// The version that the host runs for a plug-in reference. `None`, or
+    /// no answer: the show's version.
+    pub versions: Option<PluginVersions>,
 }
+
+/// Finds the version of a plug-in that the host will run for a show's
+/// reference, by the host's catalogue rule (the same class and platform;
+/// the build in the catalogue). The host's catalogue can change with a
+/// scan, so admission asks at each check. Control thread; it may lock.
+#[derive(Clone)]
+pub struct PluginVersions(Arc<FindVersion>);
+
+/// The host's lookup of [`PluginVersions`].
+type FindVersion = dyn Fn(&PluginRef) -> Option<String> + Send + Sync;
+
+impl PluginVersions {
+    /// Versions from `find`: the version that runs for a reference, or
+    /// `None` if the host does not know the class (yet).
+    pub fn new(find: impl Fn(&PluginRef) -> Option<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(find))
+    }
+
+    /// The version that the host runs for `plugin`, if it knows the class.
+    pub fn find(&self, plugin: &PluginRef) -> Option<String> {
+        (self.0)(plugin)
+    }
+}
+
+impl fmt::Debug for PluginVersions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PluginVersions")
+    }
+}
+
+impl PartialEq for PluginVersions {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PluginVersions {}
 
 impl RackRules {
     /// The window floor of `platform` at `block`, or `None` if it is not
@@ -383,18 +451,21 @@ impl RackRules {
     }
 
     /// The stored cost of `plugin` at `block` and `rate`, without the
-    /// margin, or `None` if it is not measured.
+    /// margin, or `None` if it is not measured: the cost of the version
+    /// that the host runs for it ([`RackRules::versions`]).
     pub fn cost(
         &self,
         plugin: &PluginRef,
         block: BlockFrames,
         rate: SampleRate,
     ) -> Option<Duration> {
+        let running = (self.versions.as_ref()).and_then(|versions| versions.find(plugin));
+        let version = running.as_deref().unwrap_or(&plugin.version);
         self.costs
             .iter()
             .find(|cost| {
                 cost.class_id == plugin.class_id
-                    && cost.version == plugin.version
+                    && cost.version == version
                     && cost.platform == plugin.platform
                     && cost.block == block
                     && cost.rate == rate

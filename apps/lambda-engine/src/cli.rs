@@ -17,7 +17,8 @@ Usage:
       [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off] [--aes67-priority1 N]
       [--role standalone|main|backup] [--group N] [--peer HOST[:PORT]]
       [--plugin-cores LIST] [--plugin-workers N] [--qualify PLATFORM:BLOCK:FLOOR_US ...]
-      [--plugin-costs REPORT] [--web DIR] [--fake-preamps N] [--phonon-draft on|off]
+      [--plugin-costs REPORT | --plugin-costs-force REPORT]
+      [--web DIR] [--fake-preamps N] [--phonon-draft on|off]
   lambda-engine pair [--data-dir D]
   lambda-engine pair-peer --code DDDDDD [--data-dir D]
   lambda-engine hand-over [--data-dir D]
@@ -57,9 +58,12 @@ system places the workers, and the default DSP pool leaves one more core for the
 --plugin-workers caps the worker processes of a show (16 by default). Each --qualify
 row qualifies native, windows or mixed racks at a block size with a window floor in
 microseconds; the rows replace the default table. serve prints the table in use.
---plugin-costs imports the plug-in times of a plugins check report (its JSON, from
-this system) as measured costs: admission then counts them. A plug-in that runs alone
-in a rack gets its cost from the running engine too, for the next session.
+--plugin-costs imports the plug-in times of a plugins check report (its JSON, at most
+8 MiB, from this machine: the same CPU model and count) as imported costs: admission
+then counts them, and a rack that they do not fit is refused. --plugin-costs-force
+imports a report of another machine too; its costs are marked foreign. A plug-in that
+runs alone in a rack gets a learned cost from the running engine: it is advisory, never
+refuses a show, and the host warns when it does not fit. Clear costs in Setup, Plug-ins.
 Install plug-ins from the console or over SSH: on Linux into ~/.vst3 of the engine's
 user or the Wine prefix in the data directory, on macOS into /Library/Audio/Plug-Ins/VST3
 or ~/Library/Audio/Plug-Ins/VST3. Then restart serve. These options are saved too.
@@ -130,7 +134,9 @@ pub(crate) struct Serve {
     pub plugin_cores: Option<Vec<usize>>,
     pub plugin_workers: Option<u16>,
     pub qualify: Vec<lambda_host::plugin_settings::QualifiedBlock>,
-    pub plugin_costs: Option<PathBuf>,
+    /// A `plugins check` report to import, and true to import it also
+    /// from another machine (`--plugin-costs-force`).
+    pub plugin_costs: Option<(PathBuf, bool)>,
     pub web: Option<PathBuf>,
     /// Development only: fake preamps on the first inputs.
     pub fake_preamps: Option<u16>,
@@ -419,7 +425,12 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
             }
             Some("--plugin-costs") => unique(
                 &mut options.plugin_costs,
-                PathBuf::from(value),
+                (PathBuf::from(value), false),
+                "--plugin-costs",
+            )?,
+            Some("--plugin-costs-force") => unique(
+                &mut options.plugin_costs,
+                (PathBuf::from(value), true),
                 "--plugin-costs",
             )?,
             Some("--web") => unique(&mut options.web, PathBuf::from(value), "--web")?,
@@ -531,9 +542,16 @@ mod tests {
             vec!["serve", "--plugin-workers", "0"],
             vec!["serve", "--qualify", "native:32"],
             vec!["serve", "--plugin-cores", "1", "--plugin-cores", "2"],
+            vec!["serve", "--plugin-costs", "a", "--plugin-costs-force", "b"],
         ] {
             assert!(arguments(&args).is_err(), "{args:?}");
         }
+        let Command::Serve(forced) =
+            arguments(&["serve", "--plugin-costs-force", "r.json"]).unwrap()
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(forced.plugin_costs, Some(("r.json".into(), true)));
     }
 
     #[test]

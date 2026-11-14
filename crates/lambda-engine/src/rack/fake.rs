@@ -16,7 +16,12 @@
 //!
 //! A slot that is off ([`RackLane::switch`]) passes audio with no gain. A
 //! switch applies at once, or after a number of blocks
-//! ([`FakeRack::set_switch_wait`]: a slow `DeactivateSlot`).
+//! ([`FakeRack::set_switch_wait`]: a slow `DeactivateSlot`). As the host's
+//! supervisor, the fake follows the newest request on its own clock: a
+//! request that waits applies after its blocks also when the engine stops
+//! asking (each `switch` and `publish` call is one block). A test can make
+//! the host refuse switches for now ([`FakeRack::set_switch_unavailable`]:
+//! a scan, or a supervisor that gave up).
 //!
 //! Every fake plug-in has an editor. It opens at once; a new worker closes
 //! it, as a real window dies with its worker. A test turns a knob in it
@@ -176,6 +181,7 @@ impl RackHost for FakeRacks {
             published: AtomicU64::new(0),
             off: AtomicU32::new(u32::from(off)),
             switch_wait: AtomicU32::new(0),
+            switch_unavailable: AtomicBool::new(false),
             switches: AtomicU64::new(0),
         });
         self.shared().racks.push(Arc::clone(&control));
@@ -310,6 +316,8 @@ pub struct FakeRack {
     off: AtomicU32,
     /// The blocks that each switch waits before it applies.
     switch_wait: AtomicU32,
+    /// True while the host answers [`Switch::Unavailable`].
+    switch_unavailable: AtomicBool,
     /// Switches applied.
     switches: AtomicU64,
 }
@@ -401,10 +409,18 @@ impl FakeRack {
         u8::try_from(self.off.load(Relaxed)).unwrap_or(u8::MAX)
     }
 
-    /// Each switch of slots waits `blocks` calls of [`RackLane::switch`]
-    /// before it applies, as a slow `DeactivateSlot` or `ActivateSlot`.
+    /// Each switch of slots waits `blocks` blocks before it applies, as a
+    /// slow `DeactivateSlot` or `ActivateSlot`; `u32::MAX`: it never does.
+    /// A request that waits already applies when it has waited the new
+    /// count.
     pub fn set_switch_wait(&self, blocks: u32) {
         self.switch_wait.store(blocks, Relaxed);
+    }
+
+    /// While `unavailable`, the host cannot switch slots now: it answers
+    /// [`Switch::Unavailable`] and a waiting request does not advance.
+    pub fn set_switch_unavailable(&self, unavailable: bool) {
+        self.switch_unavailable.store(unavailable, Relaxed);
     }
 
     /// The switches of slots that the worker applied.
@@ -472,6 +488,28 @@ impl Work {
     }
 }
 
+impl FakeLane {
+    /// One block of the host's work on the request that waits: it applies
+    /// when it has waited [`FakeRack::set_switch_wait`] blocks.
+    fn advance(&mut self) {
+        let control = &self.control;
+        let Some((off, waited)) = self.switching else {
+            return;
+        };
+        if control.switch_unavailable.load(Relaxed) {
+            return;
+        }
+        if waited < control.switch_wait.load(Relaxed) {
+            self.switching = Some((off, waited + 1));
+            return;
+        }
+        self.switching = None;
+        if control.off.swap(u32::from(off), Relaxed) != u32::from(off) {
+            control.switches.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// The lane of one fake rack.
 struct FakeLane {
     control: Arc<FakeRack>,
@@ -480,7 +518,8 @@ struct FakeLane {
     /// The worker generation that this lane uses.
     worker: u64,
     work: AtomicRefCell<Work>,
-    /// The switch that waits, and the calls that it still waits.
+    /// The newest switch request that waits, and the blocks that it has
+    /// waited.
     switching: Option<(u8, u32)>,
 }
 
@@ -516,7 +555,9 @@ impl RackLane for FakeLane {
         }
         work.bypass = bypass;
         work.slot = Slot::Requested;
+        drop(work);
         self.control.published.fetch_add(1, Relaxed);
+        self.advance();
         Publish::Sent
     }
 
@@ -525,22 +566,21 @@ impl RackLane for FakeLane {
         if control.crashed.load(Relaxed) {
             return Switch::Fault;
         }
-        if u32::from(off) == control.off.load(Relaxed) {
-            self.switching = None;
-            return Switch::Done;
+        match self.switching {
+            Some((wanted, _)) if wanted == off => {}
+            None if u32::from(off) == control.off.load(Relaxed) => return Switch::Done,
+            // The newest request replaces the one that waits.
+            _ => self.switching = Some((off, 0)),
         }
-        let wait = match self.switching {
-            Some((wanted, wait)) if wanted == off => wait,
-            _ => control.switch_wait.load(Relaxed),
-        };
-        if wait > 0 {
-            self.switching = Some((off, wait - 1));
-            return Switch::Waiting;
+        if control.switch_unavailable.load(Relaxed) {
+            return Switch::Unavailable;
         }
-        self.switching = None;
-        control.off.store(u32::from(off), Relaxed);
-        control.switches.fetch_add(1, Relaxed);
-        Switch::Done
+        self.advance();
+        if self.switching.is_none() {
+            Switch::Done
+        } else {
+            Switch::Waiting
+        }
     }
 
     fn fresh_worker(&mut self) -> bool {
@@ -550,6 +590,10 @@ impl RackLane for FakeLane {
         }
         self.worker = worker;
         self.work.borrow_mut().reset();
+        // A new worker starts with the slots asked last.
+        if let Some((off, _)) = self.switching.take() {
+            self.control.off.store(u32::from(off), Relaxed);
+        }
         true
     }
 
