@@ -50,11 +50,18 @@ Shelf:     f0 = 1681.974450955533 Hz, G = 3.999843853973347 dB,
            a2 = (1 - K / Q + K^2) / a0
 High pass: f0 = 38.13547087602444 Hz, Q = 0.5003270373238773
            K = tan(pi * f0 / fs), a0 = 1 + K / Q + K^2
-           b = [1, -2, 1]
+           g = a0(48000) / a0                  // 1 at 48 kHz
+           b = [g, -2 g, g]
            a1 = 2 * (K^2 - 1) / a0
            a2 = (1 - K / Q + K^2) / a0
 y[n] = b0 x[n] + b1 x[n-1] + b2 x[n-2] - a1 y[n-1] - a2 y[n-2]
 ```
+
+The numerator `[1, -2, 1]` of the table gives the high pass a pass-band
+gain of its `a0`: +0.0433 dB at 48 kHz, but +0.0217 dB at 96 kHz. The
+factor `g` keeps the gain of the 48 kHz table at every rate, so a 96 kHz
+meter reads programme as a 48 kHz meter does. (Before 14 November 2026 the
+96 kHz meter used `b = [1, -2, 1]` and read 0.022 LU low.)
 
 The prototype values are those that reproduce the 48 kHz table of
 BS.1770-4 (as in the open-source libebur128). At 48 kHz they give the
@@ -67,6 +74,19 @@ table within 1e-8:
 
 An output below 1e-20 in magnitude is stored as 0, so silence reads
 `-inf`.
+
+The gain of the filter, computed from the prototype at the warped
+frequency and checked on a sine through the filter (within 0.002 dB):
+
+| Frequency | 48 kHz (the table) | 96 kHz | Prototype, not warped |
+| ---: | ---: | ---: | ---: |
+| 100 Hz | -1.1335 dB | -1.1335 dB | -1.1335 dB |
+| 1 kHz | +0.6977 dB | +0.7020 dB | +0.7035 dB |
+| 10 kHz | +4.0419 dB | +4.0412 dB | +4.0409 dB |
+
+The two rates differ by at most 0.0043 dB from 100 Hz to 10 kHz: the
+warping of the shelf. Both columns include the +0.0433 dB of the table's
+high pass.
 
 ### Blocks and windows
 
@@ -95,13 +115,34 @@ I          = lufs(mean of z over the kept blocks with l_g > G_r)
 ```
 
 The meter keeps a histogram, not the blocks, so its memory is fixed over a
-show of any length: 1000 bins of 0.1 LU from -70 LUFS up (a block above
-+30 LUFS counts in the last bin), each with its block count and the sum of
-its block energies. A mean over bins is exact. The relative gate takes a
-whole bin when the mean loudness of the bin is above `G_r`. A bin that
-holds blocks on both sides of `G_r` therefore counts all or none of them:
-the error is at most the effect of those blocks, far below 0.1 LU for
-programme. `I` reads `-inf` until a block passes both gates.
+show of any length: 65 536 bins of 0.002 LU from -70 LUFS up, to
++61.072 LUFS, with a count per bin (`u32`), and the count and the energy
+sum of every bin. A gating block counts at the centre of its bin:
+
+```text
+k          = floor((l_g + 70) / 0.002)            // the bin of l_g
+c_k        = -70 + (k + 0.5) * 0.002              // its centre, LUFS
+z_k        = 10^((c_k + 0.691) / 10)              // its energy
+```
+
+The gates and the mean then run block by block on the blocks at their
+centres: a bin is kept when `c_k > G_r`, and the mean is
+`sum(count_k * z_k) / sum(count_k)` over the kept bins. This is exactly
+BS.1770-4 on an input whose every gating block moved by at most 0.001 LU
+(half a bin). **Error bound:** where no gating block lies within 0.001 LU
+of `G_r`, `I` is within 0.001 LU of block-by-block gating on the exact
+blocks. A block within 0.001 LU of the gate can fall on the other side of
+it, as the rounding of any implementation can; a whole bin can no longer
+fall on the wrong side (the bins of the earlier 0.1 LU histogram took or
+dropped every block of the bin from its mean, and a case with half the
+blocks at -50.09 and half at -50.01 LUFS read -20.5 LUFS in place of
+-37.3). The `lambda-dsp` tests compare the histogram with a plain list of
+blocks on that case and on random level sequences.
+
+A gating block at or above +61.072 LUFS is over range: `I` (and LRA, for
+a short-term value) then reads `+inf` until the next reset, not a number.
+Internal audio is floating point and can be that loud, about 58 dB over a
+full-scale sine. `I` reads `-inf` until a block passes both gates.
 
 ### Loudness range
 
@@ -116,16 +157,34 @@ LRA        = P95 - P10 of the kept values
 P(p)       = the value at index round((n - 1) * p) of the sorted kept values
 ```
 
-A second histogram of the same shape holds the short-term values; a value
-in a percentile is the mean loudness of its bin. LRA reads 0 until two
-values pass the gates.
+A second histogram of the same shape holds the short-term values; the gates
+and the percentiles run on the values at their bin centres, so each
+percentile is within 0.001 LU of the exact one and LRA within 0.002 LU,
+with the same condition at `G_r` as above. LRA reads 0 until two values
+pass the gates, and `+inf` once a value is over range.
 
 ### Running, stopped and reset
 
 While a tap runs, its blocks reach the integrated loudness and the range.
 Stopped, M, S, the true peak and the correlation run on; I and LRA hold.
-Reset clears I, LRA and the held true-peak maximum, and does not change the
-running state. A new metered tap runs.
+After a start, a gating block (and a short-term value) counts once all of
+its 100 ms blocks lie wholly after the start: the block in which the start
+falls does not count, so audio from before a start never reaches I or
+LRA. A stop takes effect at the next 100 ms block end: a gating block
+counts if the meter runs when it ends.
+
+Reset clears I, LRA, the held true-peak maximum and the true peak since
+the last frame, and empties every window: the partial block, the 30 blocks
+of M and S, and the counts of blocks seen. M and S read `-inf` until new
+audio comes, and the first gating block after a reset holds only audio
+after it. The K-weighting filters and the true-peak history keep their
+state, so a signal that goes on through a reset has no edge. Reset does
+not change the running state. A new metered tap runs.
+
+The engine applies Start, Stop and Reset at a defined point of the tap's
+frame stream (architecture section 5.2, "Metered taps"): from the first
+DSP block that it latches after the request. Audio queued before that
+point is measured as before the action.
 
 ## True peak
 
