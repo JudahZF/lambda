@@ -209,6 +209,18 @@ struct Device {
     differs: Option<Instant>,
 }
 
+impl Device {
+    /// Forgets what this host pushed, wants and confirmed: the engine does
+    /// not push the target now. The report and the boot number stay.
+    fn forget_push(&mut self) {
+        *self = Self {
+            state: self.state,
+            boot: self.boot,
+            ..Self::default()
+        };
+    }
+}
+
 /// A change of one input's compensation offset, for the engine.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Offset {
@@ -370,10 +382,56 @@ impl Preamps {
         let reports = backend.poll();
         let targets = backend.targets();
         let pending = self.changes.len();
+        let moved = self.follow_routes(&targets);
+        self.follow_reports(reports, &targets, owners, &moved);
 
-        // A new source of an engine input: its offset clears now.
+        let holder = |devices: &HashMap<PreampTarget, Device>, target: &PreampTarget| {
+            (devices.get(target).and_then(|device| device.state))
+                .map_or(Holder::Nobody, |state| state.holder)
+        };
+        let owned: Vec<PreampTarget> = (targets.iter())
+            .filter(|info| {
+                owners.contains(&info.target)
+                    && pair_owns(owners, &info.target, holder(&self.devices, &info.target))
+            })
+            .map(|info| info.target.clone())
+            .collect();
+        let pushed: Vec<PreampTarget> = if in_control {
+            owned.clone()
+        } else {
+            Vec::new()
+        };
+        let mut wanted = self.push_show(show, &targets, &owned, &pushed, now);
+
+        let report: Vec<PreampReport> = targets
+            .into_iter()
+            .map(|info| {
+                let (unconfirmed, phantom_differs) =
+                    wanted.remove(&info.target).unwrap_or_default();
+                PreampReport {
+                    owner: pushed.contains(&info.target),
+                    state: (self.devices.get(&info.target))
+                        .and_then(|device| device.state)
+                        .and_then(|state| state.values),
+                    target: info.target,
+                    name: info.name,
+                    inputs: info.inputs,
+                    offer: info.offer,
+                    unconfirmed,
+                    phantom_differs,
+                }
+            })
+            .collect();
+        let changed = report != self.report || self.changes.len() != pending;
+        self.report = report;
+        changed
+    }
+
+    /// Follows the routes: an engine input with another source than at the
+    /// last pass has its offset cleared now. Returns those inputs.
+    fn follow_routes(&mut self, targets: &[PreampInfo]) -> Vec<IoChannel> {
         let mut sources = BTreeMap::new();
-        for info in &targets {
+        for info in targets {
             for &input in &info.inputs {
                 sources.entry(input).or_insert_with(|| info.target.clone());
             }
@@ -386,7 +444,20 @@ impl Preamps {
             }
         }
         self.sources = sources;
+        moved
+    }
 
+    /// Checks and keeps each report: a reboot or a restore clears the
+    /// offsets of the target's inputs, and a step of a target that the
+    /// pair does not own changes them. The inputs in `moved` got a new
+    /// source in this pass and take no step.
+    fn follow_reports(
+        &mut self,
+        reports: Vec<(PreampTarget, PreampState)>,
+        targets: &[PreampInfo],
+        owners: &[PreampTarget],
+        moved: &[IoChannel],
+    ) {
         for (target, state) in reports {
             let Some(info) = targets.iter().find(|info| info.target == target) else {
                 self.rejected += 1;
@@ -435,34 +506,34 @@ impl Preamps {
             }
             device.state = Some(state);
         }
+    }
 
-        let holder = |devices: &HashMap<PreampTarget, Device>, target: &PreampTarget| {
-            (devices.get(target).and_then(|device| device.state))
-                .map_or(Holder::Nobody, |state| state.holder)
-        };
-        let owned: Vec<PreampTarget> = (targets.iter())
-            .filter(|info| {
-                owners.contains(&info.target)
-                    && pair_owns(owners, &info.target, holder(&self.devices, &info.target))
-            })
-            .map(|info| info.target.clone())
-            .collect();
-        backend.set_owned(&owned);
-        let pushes = |target: &PreampTarget| in_control && owned.contains(target);
-
+    /// Tells the backend the targets that the pair owns, and pushes the
+    /// show's values of each target in `pushed` (this engine is in control
+    /// and owns it), with the operators' phantom actions of this pass.
+    /// Every other target forgets what was pushed. Returns the report's
+    /// unconfirmed values and phantom difference of each pushed target.
+    fn push_show(
+        &mut self,
+        show: &[Preamp],
+        targets: &[PreampInfo],
+        owned: &[PreampTarget],
+        pushed: &[PreampTarget],
+        now: Instant,
+    ) -> HashMap<PreampTarget, (Vec<PreampValue>, Option<bool>)> {
         let actions = std::mem::take(&mut self.actions);
-        let mut wanted: HashMap<PreampTarget, (Vec<PreampValue>, Option<bool>)> = HashMap::new();
+        let mut wanted = HashMap::new();
+        let Some(backend) = self.backend.as_deref_mut() else {
+            return wanted;
+        };
+        backend.set_owned(owned);
         for preamp in show {
             let Some(info) = targets.iter().find(|info| info.target == preamp.target) else {
                 continue;
             };
             let device = self.devices.entry(preamp.target.clone()).or_default();
-            if !pushes(&preamp.target) {
-                *device = Device {
-                    state: device.state,
-                    boot: device.boot,
-                    ..Device::default()
-                };
+            if !pushed.contains(&preamp.target) {
+                device.forget_push();
                 continue;
             }
             let rebooted = std::mem::take(&mut device.rebooted);
@@ -488,7 +559,7 @@ impl Preamps {
                 device.confirmed = Some(current.phantom);
             }
             let report = push(
-                backend.as_mut(),
+                backend,
                 device,
                 info,
                 &preamp.target,
@@ -498,29 +569,15 @@ impl Preamps {
             );
             wanted.insert(preamp.target.clone(), report);
         }
-
-        let report: Vec<PreampReport> = targets
-            .into_iter()
-            .map(|info| {
-                let (unconfirmed, phantom_differs) =
-                    wanted.remove(&info.target).unwrap_or_default();
-                PreampReport {
-                    owner: pushes(&info.target),
-                    state: (self.devices.get(&info.target))
-                        .and_then(|device| device.state)
-                        .and_then(|state| state.values),
-                    target: info.target,
-                    name: info.name,
-                    inputs: info.inputs,
-                    offer: info.offer,
-                    unconfirmed,
-                    phantom_differs,
-                }
-            })
-            .collect();
-        let changed = report != self.report || self.changes.len() != pending;
-        self.report = report;
-        changed
+        // A target that the show does not name keeps nothing of a push: a
+        // preamp that comes back to the show (an undo, a show load) must not
+        // find a reboot or a phantom state to restore.
+        for (target, device) in &mut self.devices {
+            if !show.iter().any(|preamp| preamp.target == *target) {
+                device.forget_push();
+            }
+        }
+        wanted
     }
 
     /// The host report part of the last pass.
@@ -618,7 +675,10 @@ fn push(
             send(backend, device, target, value, now);
         }
     }
-    let phantom = device.phantom.map(|(on, _)| PreampValue::Phantom(on));
+    // A device without phantom power gets no phantom set.
+    let phantom = (device.phantom)
+        .filter(|_| offer.phantom)
+        .map(|(on, _)| PreampValue::Phantom(on));
     if let Some(value) = phantom {
         // Phantom on waits until gain, pad and high-pass are confirmed.
         if value == PreampValue::Phantom(false) || differing.is_empty() {
@@ -637,7 +697,8 @@ fn push(
         .differs
         .is_some_and(|since| now.saturating_duration_since(since) >= CONFIRM_WAIT);
     let unconfirmed = if late { waiting } else { Vec::new() };
-    let differs = (phantom.is_none() && current.phantom != show.phantom).then_some(show.phantom);
+    let differs = (offer.phantom && phantom.is_none() && current.phantom != show.phantom)
+        .then_some(show.phantom);
     (unconfirmed, differs)
 }
 

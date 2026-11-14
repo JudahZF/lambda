@@ -732,3 +732,25 @@ fn removing_the_backend_clears_every_offset() {
     assert!(!part.follow(&[], &[], true, Instant::now()));
     assert!(backend.script().sets.is_empty());
 }
+
+/// Re-read after the review: a device that reboots while its preamp is
+/// out of the show, and a preamp that comes back with phantom on (an undo,
+/// a show load), switch nothing: the confirmed phantom state went with the
+/// preamp.
+#[test]
+fn a_preamp_back_in_the_show_after_a_reboot_switches_no_phantom() {
+    let (device, mut part) = rig();
+    let show = [preamp(0, SHOW)];
+    let owners = [fake_target(0)];
+    let now = Instant::now();
+    settle(&mut part, &show, &owners, now);
+    part.phantom_action(fake_target(0), true);
+    settle(&mut part, &show, &owners, now);
+    assert!(device.values(0).unwrap().phantom);
+    settle(&mut part, &[], &owners, now);
+    device.reboot();
+    settle(&mut part, &[], &owners, now);
+    settle(&mut part, &show, &owners, now);
+    assert!(!device.values(0).unwrap().phantom);
+    assert_eq!(part.report()[0].phantom_differs, Some(true));
+}
