@@ -688,10 +688,20 @@ an ellipsis. A plug-in's page (`screens/plugin.rs`) has, in order:
   time for the whole rack, so a rack of more plug-ins says "Rack time (all
   3 plug-ins)"; there is no split per plug-in. Before the first time:
   "Rack time: no block time yet · window 300 µs". In the warning token
-  with a note when the peak is above 70 % of the window. For a plug-in
-  with no measured cost (`RackReport::unmeasured`), one dim line: "CPU
-  cost not measured: admission does not count this plug-in's time". No
-  other screen shows rack times;
+  with a note when the peak is above 70 % of the window. Then the
+  plug-in's stored costs (`RackReport::costs`): "Imported cost 300 µs:
+  admission counts it" (dim; in the warning token with "from another
+  machine" for a forced import) and "Learned cost 450 µs: advisory,
+  admission does not count it" (dim). A warning note when the learned
+  cost is above the imported one ("This machine measured 450 µs, more
+  than the imported 300 µs. Run plugins check here and import its
+  report."), and when the rack needs more than its window with a learned
+  cost ("Measured 450 µs of a 600 µs window: with the floor and the 25 %
+  margin the rack needs 663 µs, so it may miss. Use a larger block or
+  fewer plug-ins in this rack."). For a plug-in with no stored cost and no
+  imported one (`RackReport::unmeasured`), one dim line: "CPU cost not
+  measured: admission does not count this plug-in's time". No other
+  screen shows rack times;
 - "Store state in show": the engine keeps a plug-in's state in the show
   only when a client asks (`PluginRequest::State`; it commits
   `SetPluginState` when the state changed), and when the plug-in's window
@@ -1172,7 +1182,16 @@ row per qualified platform and block size ("Native, 64 frames: rack time
 [300] µs", with "changed" on a row that the operator changed), the worker
 cap, Apply, "Reset to measured values" (only while a row is changed) and
 one line of help: a rack is refused when it has less time than this in a
-block; a lower value admits more plug-ins and can cause drop-outs. The session has "Restart the engine". A
+block; a lower value admits more plug-ins and can cause drop-outs. Under
+it, "Plug-in costs": for each plug-in class its stored costs, one line
+each ("Glue Compressor 1.2.0 · Native", then "64 frames, 48000 Hz · 450 µs ·
+learned, advisory"; "imported", or "imported from another machine" in the
+warning token), a "Clear" per class and "Clear all costs", each on a
+second click ("Confirm clear"); the screen reads the settings again
+after it. With none: "None stored: admission does not count plug-in
+CPU." One line of help: an imported cost can refuse a show, and clearing
+one starts a new session; a learned cost only warns. The session has
+"Restart the engine". A
 change that starts a new session (workers, budget, a new rate, the block
 size, the extra devices, a rack time, the plug-in worker cap, a reset of the rack times or an interface of the running clock, a restart) needs a second
 click and says that audio stops for a moment; Esc cancels. Under each
