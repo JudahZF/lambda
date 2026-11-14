@@ -32,10 +32,11 @@
 //! [`Lead::step`] and [`Lead::run`]: no allocation, no free, no lock, no
 //! I/O. The lead never drops the last reference to a plan: it takes a plan
 //! from the plan ring only when the return ring has room for the plan that
-//! it replaces. A plan that changes a strip's structure waits at the front
-//! of the plan ring until the plan before has faded that strip down
-//! ([`Lead::step`]); it counts frames of blocks, so offline runs stay
-//! deterministic.
+//! it replaces. A plan that changes a strip's structure, or removes a send
+//! or an output, waits at the front of the plan ring until the plan before
+//! has faded it down ([`Lead::step`]); it counts frames of blocks, so
+//! offline runs stay deterministic. [`RuntimeLink::installed`] reads the
+//! plan that the lead runs, with no lock.
 
 mod io;
 mod lead;

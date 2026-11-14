@@ -262,7 +262,9 @@ impl StripFade {
 
     /// Applies one block of the fade to the pre-fader signal and, while it
     /// follows, to the pre-insert tap, with the same gain on each frame.
-    pub(super) fn apply(&mut self, taps: &mut Taps) {
+    /// `listen` (the key listen of an instance of the strip) follows it
+    /// too.
+    pub(super) fn apply(&mut self, taps: &mut Taps, mut listen: Option<&mut Planar>) {
         if (self.ramp.settled()).is_some_and(|gain| gain.to_bits() == 1.0_f32.to_bits()) {
             self.pre_insert = false;
             return;
@@ -281,8 +283,11 @@ impl StripFade {
                     ramp.set_muted(false);
                 }
             }
-            if let Some(tap) = &mut tap {
-                for side in tap.iter_mut() {
+            for follower in [tap.as_deref_mut(), listen.as_deref_mut()]
+                .into_iter()
+                .flatten()
+            {
+                for side in follower.iter_mut() {
                     side[frame] = flush_subnormal(side[frame] * gain);
                 }
             }
@@ -546,38 +551,57 @@ impl Insert {
         {
             right.copy_from_slice(left);
         }
+        // A leaving instance fades its key listen with the wet share, so
+        // that the listen ends with a fade when the instance goes.
+        let leaving = self.leaving;
+        let mut listen = listen.filter(|_| leaving);
         match self.wet.settled() {
             Some(share) if share.to_bits() == 1.0_f32.to_bits() => {}
             Some(_) => {
                 for (output, dry) in signal.iter_mut().zip(&self.dry) {
                     output.copy_from_slice(dry);
                 }
+                if let Some([left, right]) = &mut listen {
+                    left.fill(0.0);
+                    right.fill(0.0);
+                }
             }
-            None => self.crossfade(signal),
+            None => self.crossfade(signal, listen),
         }
     }
 
     /// One block of the bypass crossfade on `signal` (the kernel's output):
     /// `F(wet * g + dry * (1 - g))`, one share `g` per frame for both sides.
-    fn crossfade(&mut self, signal: &mut Planar) {
+    /// `listen` takes `F(key * g)`.
+    fn crossfade(&mut self, signal: &mut Planar, mut listen: Option<[&mut [f32]; 2]>) {
         let mix =
             |wet: f32, dry: f32, share: f32| flush_subnormal(wet * share + dry * (1.0 - share));
         let mut sides = signal.iter_mut().zip(self.dry.iter());
+        let mut follow = |frame: usize, share: f32| {
+            if let Some(sides) = &mut listen {
+                for side in sides.iter_mut() {
+                    side[frame] = flush_subnormal(side[frame] * share);
+                }
+            }
+        };
         match (sides.next(), sides.next()) {
             (Some((left, dry_left)), Some((right, dry_right))) => {
                 let frames = left
                     .iter_mut()
                     .zip(right)
                     .zip(dry_left.iter().zip(dry_right));
-                for ((left, right), (dry_left, dry_right)) in frames {
+                for (frame, ((left, right), (dry_left, dry_right))) in frames.enumerate() {
                     let share = self.wet.next_gain();
                     *left = mix(*left, *dry_left, share);
                     *right = mix(*right, *dry_right, share);
+                    follow(frame, share);
                 }
             }
             (Some((mono, dry)), None) => {
-                for (sample, dry) in mono.iter_mut().zip(dry) {
-                    *sample = mix(*sample, *dry, self.wet.next_gain());
+                for (frame, (sample, dry)) in mono.iter_mut().zip(dry).enumerate() {
+                    let share = self.wet.next_gain();
+                    *sample = mix(*sample, *dry, share);
+                    follow(frame, share);
                 }
             }
             _ => {}
@@ -601,16 +625,33 @@ const fn wet_db(bypass: bool) -> f32 {
 pub(super) struct KeyFeed {
     pub(super) signal: Planar,
     delays: Box<[Compensation]>,
+    /// Frames until the delay holds only key: a new key in a running
+    /// engine starts empty. 0 once full, and for a key from the start.
+    filling: u32,
+    /// True if the last block of `signal` is all key. While it is not, the
+    /// instance's detector reads its own input, as with no key, and not
+    /// the silence of the empty delay.
+    pub(super) full: bool,
 }
 
 impl KeyFeed {
-    /// A key of `width` delayed by `frames`, silent. Allocates.
-    pub(super) fn new(rate: SampleRate, frames: usize, width: Width, delay: u32) -> Self {
+    /// A key of `width` delayed by `delay` frames, silent. With `fill` (a
+    /// new key in a running engine), the key is not full until the delay
+    /// is. Allocates.
+    pub(super) fn new(
+        rate: SampleRate,
+        frames: usize,
+        width: Width,
+        delay: u32,
+        fill: bool,
+    ) -> Self {
         Self {
             signal: Planar::new(width.channels(), frames),
             delays: (0..width.channels())
                 .map(|_| Compensation::new(rate, delay))
                 .collect(),
+            filling: if fill { delay } else { 0 },
+            full: true,
         }
     }
 
@@ -622,6 +663,9 @@ impl KeyFeed {
     /// Copies the block of the key tap `tap` and delays it. Silence if the
     /// plan keeps no such tap.
     pub(super) fn feed(&mut self, tap: Option<&Planar>) {
+        self.full = self.filling == 0;
+        let frames = u32::try_from(self.signal.frames()).unwrap_or(u32::MAX);
+        self.filling = self.filling.saturating_sub(frames);
         let Some(tap) = tap else {
             self.signal.fill(0.0);
             return;
@@ -680,7 +724,16 @@ impl Listen {
 pub(super) struct Source {
     pub(super) send: Send,
     tap: Tap,
+    /// The send's on/off gate, after the delay.
     mute: Mute,
+    /// The fade-in of a new source, at the input of its delay: the delay
+    /// fills with silence and then the ramp, so the first sample that
+    /// leaves it does not step, whatever the delay. Settled at unity
+    /// otherwise.
+    rise: Mute,
+    /// True once the next plan has no place for the source: the gate stays
+    /// closed, whatever the send's on/off.
+    leaving: bool,
     /// True if a pre-fader tap is the pre-insert tap.
     pre_insert: bool,
     /// The compensation of a post-fader and of a pre-fader tap, in frames.
@@ -693,7 +746,8 @@ pub(super) struct Source {
 
 impl Source {
     /// The state of `send` from `plan`, settled at its show values. With
-    /// `fade`, the level ramps up from off.
+    /// `fade`, the level ramps up from off, and the input of the delay
+    /// fades up over 5 ms.
     pub(super) fn new(rate: SampleRate, send: &BusSend, plan: &SourcePlan, fade: bool) -> Self {
         let mut state = Send::new(rate);
         state.gain = faded_gain(rate, send.level_db, fade);
@@ -706,6 +760,8 @@ impl Source {
             send: state,
             tap: send.tap,
             mute,
+            rise: rising(rate, fade),
+            leaving: false,
             pre_insert: plan.pre_insert,
             delays: [plan.delay, plan.pre_delay],
             channels: None,
@@ -743,7 +799,16 @@ impl Source {
 
     /// Turns the send on or off with a 5 ms mute ramp.
     pub(super) fn set_on(&mut self, on: bool) {
-        self.mute.set_muted(!on);
+        if !self.leaving {
+            self.mute.set_muted(!on);
+        }
+    }
+
+    /// Fades the send out (the 5 ms gate, after the delay) before the next
+    /// plan, which has no such source, installs.
+    pub(super) fn leave(&mut self) {
+        self.leaving = true;
+        self.mute.set_muted(true);
     }
 
     /// Adds the source to `bus` (the bus width), through `scratch` (two
@@ -781,11 +846,16 @@ impl Source {
         let mono_signal = channels == 1;
         let before_mute = self.tap == Tap::PreFader;
         scratch.fill(0.0);
-        for ((side, source), delay) in scratch.iter_mut().zip(signal).zip(&mut self.delay) {
+        for (side, source) in scratch.iter_mut().zip(signal) {
             side.copy_from_slice(source);
             if before_mute {
                 from.mute.apply(side);
             }
+        }
+        if !(self.rise.settled()).is_some_and(|gain| gain.to_bits() == 1.0_f32.to_bits()) {
+            linked_gain(scratch, || self.rise.next_gain());
+        }
+        for (side, delay) in scratch.iter_mut().zip(&mut self.delay).take(channels) {
             delay.process(side);
         }
         // Keep the delay filled while off, and mix the complete fade-out.
@@ -842,6 +912,11 @@ pub(super) struct Cue {
     /// The compensation of the idle source. It runs every block, so its
     /// history is ready when the last solo ends.
     pub(super) idle: CueDelay,
+    /// The gain of the solos and the idle source: zero at once while key
+    /// listen plays, and a 5 ms ramp up when it ends. It carries over, so
+    /// a listen that ends because its instance goes (faded with its strip)
+    /// fades back and does not cut.
+    pub(super) normal: Mute,
 }
 
 /// The monitor stages of the cue bus (`spec/dsp/base.md`, "Engine signal
@@ -1052,6 +1127,17 @@ impl Compensation {
 /// plus its input delay, which both start empty.
 fn rise(fade: Option<u32>, delay: usize) -> Option<u32> {
     fade.map(|latency| latency.saturating_add(u32::try_from(delay).unwrap_or(u32::MAX)))
+}
+
+/// A 5 ms mute ramp settled at unity, or with `fade`, rising from zero.
+pub(super) fn rising(rate: SampleRate, fade: bool) -> Mute {
+    let mut ramp = Mute::new(rate);
+    if fade {
+        ramp.set_muted(true);
+        ramp.reset();
+        ramp.set_muted(false);
+    }
+    ramp
 }
 
 /// A gain stage at `db`. With `fade`, it starts off and ramps to `db`.
