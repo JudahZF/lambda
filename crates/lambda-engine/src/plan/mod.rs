@@ -145,7 +145,8 @@ use lambda_dsp::{MAX_BLOCK_FRAMES, SampleRate};
 use lambda_model::ParamValue;
 
 pub use analyser::{
-    METER_RING, METER_TAPS, MeterRx, MeterSource, MeterTx, SPECTRUM_TAPS, TapSource, meter_rings,
+    METER_HEADER, METER_RING, METER_TAPS, MeterRx, MeterSource, MeterTx, SPECTRUM_TAPS, TapSource,
+    meter_rings,
 };
 pub use buffer::Planar;
 pub use build::Plan;

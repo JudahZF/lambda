@@ -4,7 +4,9 @@
 //! The interpolator is the 48-tap FIR of the annex, in 4 phases of 12 taps.
 //! Phase `p` gives the point at `(p + 0.5) / 4` of a sample after
 //! `x[n - 6]`. At 48 kHz the meter uses all 4 phases (4× oversampling); at
-//! 96 kHz it uses phases 0 and 2, two points half a sample apart (2×).
+//! 96 kHz it uses phases 0 and 2, two points half a sample apart (2×), so
+//! its largest gap between points is a quarter of a 48 kHz sample, as at
+//! 48 kHz.
 
 use crate::SampleRate;
 
@@ -105,7 +107,7 @@ pub fn interval_peak(phases: &[usize], sample: impl Fn(usize) -> f32) -> f32 {
 }
 
 /// A true-peak meter for one channel. It keeps the peak since the last
-/// read and a held maximum that [`TruePeak::reset_max`] clears. A value is
+/// read and a held maximum that [`TruePeak::reset`] clears. A value is
 /// the larger of the sample peak and the interpolated peak, as a linear
 /// magnitude. Its points lag the input by [`DELAY`] samples. No allocation.
 #[derive(Clone, Debug)]
@@ -115,6 +117,9 @@ pub struct TruePeak {
     history: [f32; 2 * TAPS],
     /// The position of the newest sample in the first half.
     newest: usize,
+    /// Samples to come whose interpolated points lie before the last reset
+    /// or warm-up: they count only their sample.
+    skip: usize,
     peak: f32,
     max: f32,
 }
@@ -126,22 +131,41 @@ impl TruePeak {
             phases: phases(rate),
             history: [0.0; 2 * TAPS],
             newest: 0,
+            skip: 0,
             peak: 0.0,
             max: 0.0,
         }
     }
 
+    fn push(&mut self, x: f32) {
+        self.newest = (self.newest + TAPS - 1) % TAPS;
+        self.history[self.newest] = x;
+        self.history[self.newest + TAPS] = x;
+    }
+
     /// Adds `samples` to the meter.
     pub fn process(&mut self, samples: impl IntoIterator<Item = f32>) {
         for x in samples {
-            self.newest = (self.newest + TAPS - 1) % TAPS;
-            self.history[self.newest] = x;
-            self.history[self.newest + TAPS] = x;
-            let window = &self.history[self.newest..self.newest + TAPS];
-            let level = interval_peak(self.phases, |k| window[k]).max(x.abs());
+            self.push(x);
+            let mut level = x.abs();
+            if self.skip > 0 {
+                self.skip -= 1;
+            } else {
+                let window = &self.history[self.newest..self.newest + TAPS];
+                level = level.max(interval_peak(self.phases, |k| window[k]));
+            }
             self.peak = self.peak.max(level);
         }
         self.max = self.max.max(self.peak);
+    }
+
+    /// Adds `samples` to the history only: no peak takes them or a point
+    /// between them. For audio that comes before a reset.
+    pub fn warm(&mut self, samples: impl IntoIterator<Item = f32>) {
+        for x in samples {
+            self.push(x);
+        }
+        self.skip = DELAY;
     }
 
     /// The peak since the last read, then starts a new one. Linear.
@@ -149,14 +173,19 @@ impl TruePeak {
         std::mem::take(&mut self.peak)
     }
 
-    /// The held maximum since creation or the last [`TruePeak::reset_max`].
+    /// The held maximum since creation or the last [`TruePeak::reset`].
     pub fn max(&self) -> f32 {
         self.max
     }
 
-    /// Clears the held maximum, down to the peak since the last read.
-    pub fn reset_max(&mut self) {
-        self.max = self.peak;
+    /// Starts from silence: clears the held maximum and the peak since the
+    /// last read. The history stays, so a signal that goes on has no edge,
+    /// but a point counts again only when both samples that it lies
+    /// between come after the reset.
+    pub fn reset(&mut self) {
+        self.peak = 0.0;
+        self.max = 0.0;
+        self.skip = DELAY;
     }
 }
 
@@ -164,7 +193,8 @@ impl TruePeak {
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    reason = "test signals are short"
+    clippy::float_cmp,
+    reason = "test signals are short; silence is an exact reading"
 )]
 mod tests {
     use super::*;
@@ -218,8 +248,84 @@ mod tests {
         meter.process([0.1; 20]);
         assert!(meter.read() < first);
         assert!((meter.max() - first).abs() < 1e-9);
-        meter.reset_max();
+        meter.reset();
         meter.process([0.1; 20]);
         assert!(meter.max() < first);
+    }
+
+    /// A reset starts from silence: a 0.9 transient after the last read,
+    /// then a reset and silence, reads no peak (before the fix the held
+    /// maximum kept the transient, -0.92 dBTP). A transient right before
+    /// the reset leaves only the ringing of its points after the reset,
+    /// below -12 dBTP.
+    #[test]
+    fn a_reset_starts_from_silence() {
+        for before in [100, 1] {
+            let mut meter = TruePeak::new(SampleRate::Hz48000);
+            meter.process([0.1; 50]);
+            meter.read();
+            let mut transient = vec![0.0; before];
+            transient[0] = 0.9;
+            meter.process(transient);
+            meter.reset();
+            meter.process(std::iter::repeat_n(0.0, 4_800));
+            let max = gain_to_db(meter.max());
+            let read = gain_to_db(meter.read());
+            if before == 100 {
+                assert_eq!(max, f32::NEG_INFINITY, "{before}");
+            } else {
+                assert!(max < -12.0, "{before}: {max} dBTP");
+            }
+            assert_eq!(read.to_bits(), max.to_bits());
+        }
+    }
+
+    /// Samples given to `warm` never reach a peak, and the points between
+    /// them never count after it.
+    #[test]
+    fn warm_samples_are_history_only() {
+        let mut meter = TruePeak::new(SampleRate::Hz96000);
+        meter.warm([0.0, 0.0, 0.95, 0.0, 0.0]);
+        meter.process([0.0; 2]);
+        assert_eq!(meter.read(), 0.0);
+    }
+
+    /// The 96 kHz meter reads phases 0 and 2: the points 1/8 and 5/8 of a
+    /// sample after a sample, 2× oversampling with gaps of 1/8, 1/2 and
+    /// 3/8 of a sample. The largest gap is a quarter of a 48 kHz sample,
+    /// as for the 4 points at 48 kHz. A sine of peak 0.5, after the first
+    /// 200 samples (no start edge), reads at both rates 0.045 dB over its
+    /// peak at fs/4 and 45° (3.055 dB over the sample peak); at 20 kHz, over
+    /// 64 phases, it reads at worst 0.108 dB under its peak at 48 kHz and
+    /// 0.019 dB under at 96 kHz.
+    #[test]
+    fn the_96k_meter_is_no_worse_than_the_48k_meter() {
+        let reading_db = |rate: SampleRate, freq_hz: f64, start: f64| {
+            let fs = f64::from(rate.hz());
+            let mut meter = TruePeak::new(rate);
+            let signal: Vec<f32> = (0..2_000)
+                .map(|n| {
+                    let phase = std::f64::consts::TAU * freq_hz * f64::from(n) / fs + start;
+                    (0.5 * phase.sin()) as f32
+                })
+                .collect();
+            meter.process(signal.iter().copied().take(200));
+            meter.read();
+            meter.process(signal.iter().copied().skip(200));
+            gain_to_db(meter.read()) - gain_to_db(0.5)
+        };
+        let mut worst = Vec::new();
+        for rate in SampleRate::ALL {
+            let fs = f64::from(rate.hz());
+            let quarter = reading_db(rate, fs / 4.0, std::f64::consts::FRAC_PI_4);
+            assert!((quarter - 0.045).abs() < 0.005, "{rate:?}: {quarter}");
+            let low = (0..64)
+                .map(|k| reading_db(rate, 20_000.0, std::f64::consts::TAU * f64::from(k) / 64.0))
+                .fold(f32::INFINITY, f32::min);
+            assert!(low > -0.12, "{rate:?}: {low}");
+            worst.push(low);
+        }
+        assert!(worst[1] >= worst[0], "{worst:?}");
+        assert_eq!(phases(SampleRate::Hz96000), &[0, 2]);
     }
 }

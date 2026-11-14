@@ -54,9 +54,12 @@ pub fn tap_words(show: &Show, tap: LoudnessTap) -> String {
     format!("{} {name} · {point}", strip_label(show, tap.strip))
 }
 
-/// A loudness value: `-23.0`, or `--` with no value.
+/// A loudness value: `-23.0`, `over` when over range (`+inf`), or `--`
+/// with no value.
 fn number(value: f32) -> String {
-    if value.is_finite() && value > -200.0 {
+    if value == f32::INFINITY {
+        "over".to_owned()
+    } else if value.is_finite() && value > -200.0 {
         format!("{value:.1}")
     } else {
         "--".to_owned()

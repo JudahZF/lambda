@@ -24,14 +24,16 @@ pub struct LoudnessSupport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(index_only)]
 pub enum LoudnessAction {
-    /// The integrated loudness and the range take blocks again.
+    /// The integrated loudness and the range take blocks again, from the
+    /// first gating block wholly after the start.
     #[n(0)]
     Start,
     /// The integrated loudness and the range hold. Momentary, short-term,
     /// the true peak and the correlation run on.
     #[n(1)]
     Stop,
-    /// Clears the integrated loudness, the range and the held true peak.
+    /// Clears the integrated loudness, the range and the held true peak;
+    /// the gating windows start empty.
     #[n(2)]
     Reset,
 }
@@ -52,7 +54,8 @@ pub struct LoudnessRequest {
 }
 
 /// The meters of one metered tap. Loudness in LUFS and LU, peaks in dBTP;
-/// `-inf` is silence or no value yet. CDDL `loudness-meter`.
+/// `-inf` is silence or no value yet; `+inf` in `integrated` and `range` is
+/// over range. CDDL `loudness-meter`.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
 pub struct LoudnessMeter {

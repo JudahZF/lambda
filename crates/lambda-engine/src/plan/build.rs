@@ -735,9 +735,10 @@ impl Plan {
     }
 
     /// Asks the meter slot `slot` to read `source` in this plan, from the
-    /// next block. Control thread; no allocation.
-    pub fn request_meter(&self, slot: usize, source: MeterSource) {
-        self.analyser.request_meter(slot, source);
+    /// next block, with `mark` in the header of each block. Control
+    /// thread; no allocation.
+    pub fn request_meter(&self, slot: usize, source: MeterSource, mark: u32) {
+        self.analyser.request_meter(slot, source, mark);
     }
 
     /// Asks key listen to play the filtered key of `fx` on the cue bus in

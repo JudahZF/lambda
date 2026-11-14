@@ -603,6 +603,10 @@ impl EngineControl {
             }
             Request::Loudness(request) => {
                 if self.metered.act(request.tap, request.action) {
+                    // The new mark fences the action in the tap's frames.
+                    for plan in &self.plans {
+                        self.request_plan_meters(plan);
+                    }
                     Response::Done
                 } else {
                     Response::Failed(Failure::Unsupported)
@@ -657,7 +661,6 @@ impl EngineControl {
         let installed = self.link.installed();
         self.plan_revisions.retain(|&(plan, _)| plan > installed);
         self.analyser.drain(self.link.spectrum_rings());
-        self.metered.drain(self.link.meter_rings());
         self.send_plans();
         let mut intermediate = Vec::new();
         self.ramps.step(now, |target, value| {
@@ -683,6 +686,8 @@ impl EngineControl {
         self.send_params();
         self.expire_uploads(now);
         self.send_input_gains();
+        // After the parameters: the meters have a fixed amount of work.
+        self.metered.drain(self.link.meter_rings());
         if interval_due(self.last_meters, now, METER_INTERVAL) {
             self.last_meters = Some(now);
             self.follow_plugins(now, out);
@@ -873,7 +878,17 @@ impl EngineControl {
             Ok(fits) => fits,
             Err(response) => return response,
         };
-        let replan = self.unadmitted.is_some() || edits.iter().any(needs_plan);
+        // Edits that only change the metered taps or their marks never plan,
+        // even for a show that is not admitted: the taps reach the DSP side
+        // as requests, like the analyser's.
+        let meters = !edits.is_empty()
+            && (edits.iter()).all(|edit| {
+                matches!(
+                    edit,
+                    Edit::SetLoudnessTap { .. } | Edit::SetLoudnessMarks(_)
+                )
+            });
+        let replan = !meters && (self.unadmitted.is_some() || edits.iter().any(needs_plan));
         // A new receive delay changes the declared latency, not the plan.
         let previous_capabilities = (replan
             || edits
@@ -1801,7 +1816,7 @@ impl EngineControl {
                 plan.tap_source(SpectrumTap::Strip(tap.strip, tap.tap))
                     .map_or(MeterSource::Silent, MeterSource::Tap)
             });
-            plan.request_meter(slot, source);
+            plan.request_meter(slot, source, self.metered.mark(slot));
         }
     }
 
@@ -2087,6 +2102,8 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::SetPreamp { .. }
             | Edit::RemovePreamp(_)
             | Edit::RenameAlignmentGroup { .. }
+            | Edit::SetLoudnessTap { .. }
+            | Edit::SetLoudnessMarks(_)
     )
 }
 

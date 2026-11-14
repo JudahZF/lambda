@@ -21,6 +21,11 @@ pub const TRUE_PEAK_MARGIN_DB: f32 = 0.1;
 /// The detector uses every phase of the annex 2 filter at both rates: 4×
 /// oversampling, so the margin at 96 kHz is as small as at 48 kHz.
 const ALL_PHASES: [usize; 4] = [0, 1, 2, 3];
+/// The mode bits of frames `n` to `n - D`: the detector runs while one of
+/// them entered in true-peak mode.
+const DETECTING: u8 = (1 << (DELAY + 1)) - 1;
+/// The mode bit of frame `n - D`: its true-peak gain guards it.
+const GUARDED: u8 = 1 << DELAY;
 /// The labels of the `detect` choice.
 const DETECT_LABELS: &[&str] = &["Sample", "True peak"];
 
@@ -65,8 +70,10 @@ pub struct Limiter {
     frame: u32,
     reduction: f32,
     detector_db: f32,
-    /// True in true-peak mode.
+    /// True in true-peak mode: frames that enter now are true-peak frames.
     true_peak: bool,
+    /// Bit j is set if frame `n - j` entered in true-peak mode.
+    modes: u8,
     /// The true-peak needed gain `t` that entered in each of the last `L`
     /// frames: `t[n - D]` at frame n. Indexed with `cursor`.
     true_needed: [f32; MAX_LOOK_AHEAD],
@@ -237,6 +244,7 @@ impl Kernel for Limiter {
             reduction: 0.0,
             detector_db: f32::NEG_INFINITY,
             true_peak: false,
+            modes: 0,
             true_needed: [1.0; MAX_LOOK_AHEAD],
             interval: 0.0,
             detected_db: f32::NEG_INFINITY,
@@ -253,15 +261,8 @@ impl Kernel for Limiter {
                 self.ceiling = db_to_gain(value);
             }
             3 => self.release_step = time_step(value, self.rate),
-            4 => {
-                let true_peak = value >= 0.5;
-                if true_peak && !self.true_peak {
-                    // Frames already in the delay keep the sample guard.
-                    self.true_needed.fill(1.0);
-                    self.interval = 0.0;
-                }
-                self.true_peak = true_peak;
-            }
+            // The mode of each frame is the mode when it entered.
+            4 => self.true_peak = value >= 0.5,
             _ => {}
         }
     }
@@ -290,15 +291,21 @@ impl Kernel for Limiter {
                 level = level.max(sample.abs());
             }
             let needed = needed_gain(level, self.ceiling);
-            // In true-peak mode: the needed gain of frame n - D from its
-            // oversampled peak, which the window takes with the sample gain.
+            // While frame n or one of the D frames before it is a true-peak
+            // frame: the needed gain of frame n - D from its oversampled
+            // peak, which the window takes with the sample gain. It guards
+            // frame n - D in step 6 only if that frame is a true-peak frame.
+            self.modes = (self.modes << 1) | u8::from(self.true_peak);
             let mut true_needed = 1.0;
-            let entering = if self.true_peak {
+            let entering = if self.modes & DETECTING != 0 {
                 let (gain, level) = self.true_needed_gain(driven, channels.len());
-                true_needed = gain;
+                if self.modes & GUARDED != 0 {
+                    true_needed = gain;
+                }
                 detected = detected.max(level);
                 needed.min(gain)
             } else {
+                self.interval = 0.0;
                 detected = detected.max(level);
                 needed
             };
@@ -328,14 +335,12 @@ impl Kernel for Limiter {
             self.average_cursor = (self.average_cursor + 1) % window;
             let average = (self.sum as f64 / window_q) as f32;
             // Step 6: the applied gain is at most the needed gain of the
-            // frame that leaves the delay.
-            let mut leaving = std::mem::replace(&mut self.needed[self.cursor], needed);
-            if self.true_peak {
-                // The true-peak gain of the leaving frame entered L - D
-                // frames ago.
-                leaving = leaving.min(self.true_needed[(self.cursor + DELAY) % self.look_ahead]);
-                self.true_needed[self.cursor] = true_needed;
-            }
+            // frame that leaves the delay. Its true-peak gain entered L - D
+            // frames ago; it is 1 for a sample frame, so Sample mode keeps
+            // its bits.
+            let leaving = std::mem::replace(&mut self.needed[self.cursor], needed)
+                .min(self.true_needed[(self.cursor + DELAY) % self.look_ahead]);
+            self.true_needed[self.cursor] = true_needed;
             let gain = average.min(leaving);
             lowest_gain = lowest_gain.min(gain);
             // Step 7: the delayed audio.
@@ -368,6 +373,8 @@ impl Kernel for Limiter {
         self.frame = 0;
         self.reduction = 0.0;
         self.detector_db = f32::NEG_INFINITY;
+        // The zero history before a reset counts as entered in the mode.
+        self.modes = if self.true_peak { u8::MAX } else { 0 };
         self.true_needed.fill(1.0);
         self.interval = 0.0;
         self.detected_db = f32::NEG_INFINITY;
@@ -674,6 +681,59 @@ mod tests {
             let whole = run(64);
             assert_below(std::slice::from_ref(&whole), ceiling, "mode changes");
             assert_eq!(run(7), whole, "{rate:?}");
+        }
+    }
+
+    /// A mode change does not step the gain. A settled sine at fs/4 and
+    /// 45° with sample magnitudes of 0.9 times the ceiling needs no sample
+    /// reduction, but its true peak needs a gain of about 0.78. The
+    /// largest change of the applied gain from one frame to the next, after
+    /// True peak is switched on and after it is switched off again, is
+    /// at most the last step of the attack ramp, `(1 - t) / (W t)`, at
+    /// both rates. Before the fix the first delayed true-peak guard stepped the
+    /// gain by 0.23 dB at 48 kHz.
+    #[test]
+    fn a_mode_change_does_not_step_the_gain() {
+        for rate in SampleRate::ALL {
+            let ceiling = db_to_gain(-1.0);
+            let amplitude = 0.9 * f64::from(ceiling) * std::f64::consts::SQRT_2;
+            let frames = frames(rate, 200);
+            let input: Vec<f32> = (0..3 * frames)
+                .map(|n| {
+                    let phase =
+                        std::f64::consts::FRAC_PI_2 * n as f64 + std::f64::consts::FRAC_PI_4;
+                    (amplitude * phase.sin()) as f32
+                })
+                .collect();
+            let mut kernel = limiter(rate, Width::Mono, &[]);
+            let mut output = input.clone();
+            for (index, block) in output.chunks_mut(64).enumerate() {
+                if index * 64 == frames {
+                    kernel.set_param(ParamId(4), 1.0);
+                }
+                if index * 64 == 2 * frames {
+                    kernel.set_param(ParamId(4), 0.0);
+                }
+                kernel.process(&mut [block]);
+            }
+            let l = look_ahead(rate);
+            let gains: Vec<f32> = (l..output.len())
+                .map(|n| output[n].abs() / input[n - l].abs())
+                .collect();
+            let step_db = |range: std::ops::Range<usize>| {
+                range
+                    .map(|n| (gain_to_db(gains[n]) - gain_to_db(gains[n - 1])).abs())
+                    .fold(0.0_f32, f32::max)
+            };
+            let on = step_db(frames - l..2 * frames - l);
+            let off = step_db(2 * frames - l..gains.len());
+            let settled = gains[2 * frames - l - 1];
+            // The last step of the linear attack ramp, the largest in dB.
+            let ramp = gain_to_db(1.0 + (1.0 - settled) / ((l + 1) as f32 * settled));
+            println!("{rate:?}: settled {settled}, on {on} dB, off {off} dB, ramp {ramp} dB");
+            assert!(settled < 0.79 && settled > 0.77, "{rate:?}: {settled}");
+            assert!(on <= ramp * 1.01, "{rate:?}: on {on} dB, ramp {ramp} dB");
+            assert!(off <= ramp * 1.01, "{rate:?}: off {off} dB");
         }
     }
 

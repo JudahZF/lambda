@@ -1,7 +1,7 @@
 # Limiter
 
 Status: **draft, PC only**, 10 November 2026; true-peak mode 14 November
-2026. Kernel:
+2026; mode change by frame 14 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/limiter.rs`, `Limiter`, FX wire code 27. Qubit
 does not run this kind yet. The requirements in [README.md](README.md) also
 apply.
@@ -206,32 +206,54 @@ frame on both sides of it, over both channels of a stereo instance.
 The reference reads `s[n - 1 .. n - 11]` from the audio delay, which holds
 the driven samples.
 
-The gain path then reads:
+A frame is a **true-peak frame** if `detect` was True peak when it entered
+(step 1). The detector runs at frame n while frame n or one of the D frames
+before it is a true-peak frame, and the guard of step 6 takes `t` only for
+a true-peak frame:
 
 ```text
-u[n]    = min(r[n], t[n - D])                 // step 3 input
+T[n]    = frame n is a true-peak frame
+run[n]  = T[n] or T[n - 1] or ... or T[n - D]
+u[n]    = min(r[n], t[n - D])  if run[n],  else r[n]      // step 3 input
 m[n]    = min(u[k] for k = n - L .. n)
-g[n]    = min(g_avg[n], r[n - L], t[n - L])   // step 6
+t'[k]   = t[k]  if T[k],  else 1
+g[n]    = min(g_avg[n], r[n - L], t'[n - L])              // step 6
 ```
 
-`t[n - L]` entered the gain path at frame `n - L + D`. In Sample mode
-`u[n] = r[n]` and step 6 is unchanged.
+`t'[n - L]` entered the gain path at frame `n - L + D`. While `run[n]` is
+false, `u[n] = r[n]`, `t' = 1` and step 6 is the Sample-mode step, so
+Sample mode keeps its bits. The reference keeps the last 8 values of `T`
+as the bits of one byte. At creation and reset the frames before (the zero
+history) count as entered in the mode that is set.
 
 ### Mode change
 
-A change of `detect` takes effect at the next frame, with no new plan and
-no change of latency. The gain computer takes the larger of the two
-detector levels (`min(r, t)` as a gain), so a change never raises a gain
-that the sliding minimum or the release already hold:
+A change of `detect` applies to the frames that enter after it, with no
+new plan and no change of latency. Each frame keeps the mode that it
+entered with through the delay. The gain computer takes the larger of the
+two detector levels (`min(r, t)` as a gain), so a change never raises a
+gain that the sliding minimum or the release already hold:
 
-- Sample to True peak: the frames already in the delay have no true-peak
-  gain (`t = 1`) and keep the sample guarantee; true peaks are limited from
-  the frames that enter after the change. The release and the average keep
-  their state, so the gain does not step.
-- True peak to Sample: the window still holds the lower true-peak gains;
-  they leave it and release with the release time, as after any peak.
+- Sample to True peak: the frames already in the delay are sample frames
+  (`t' = 1`) and keep the sample guarantee; true peaks are limited from
+  the first frame that enters after the change. The detector starts at
+  once, so the window takes the true-peak gains of the D frames before it
+  as an early attack: the first guarded frame leaves the delay after a
+  full window of W frames, and the gain falls as an attack ramp, with no
+  step. (Before this rule the first delayed guard applied to a frame
+  already in the delay, after only `W - D` frames of the ramp: 0.23 dB in
+  one frame at 48 kHz.)
+- True peak to Sample: the true-peak frames in the delay keep their guard,
+  and the detector runs D more frames for those whose points were not
+  computed yet. The window still holds the lower true-peak gains; they
+  leave it and release with the release time, as after any peak.
 
-A mode change never puts a sample above the ceiling.
+A mode change never puts a sample above the ceiling. The largest change of
+the applied gain from one frame to the next at a mode change is at most
+the last step of an attack ramp, `(1 - t) / (W t)` relative. Measured on a
+settled sine at fs/4 and 45° with samples at 0.9 times the ceiling (`t` =
+0.782): 0.0332 dB at 48 kHz and 0.0167 dB at 96 kHz when True peak goes on,
+0.0004 and 0.0002 dB when it goes off.
 
 ### Ceiling guarantee
 
@@ -408,6 +430,7 @@ channel.
 | Silence | 60 s of zeros after a 12 dB reduction | `E = 0` and every state value is 0 or at least `F` in magnitude |
 | True-peak margin | `detect` = True peak; defaults, and drive 12 dB, ceiling -6 dBFS, release 10 ms; the worst cases above (steps, impulse trains, 1 kHz and 10 kHz bursts, noise of peak 8), and bursts of sines at fs/4 (45° of phase), fs/3 and 0.45 fs, 12 dB over the ceiling, on and off for 20 ms, three times; right input -0.7 times left; blocks of 64 | Every sample `abs(y) <= c`; the 4× true peak of each output channel at or under `c` + 0.1 dB |
 | Mode change | Noise of peak 8 for 0.3 s, `detect` switched every 64 frames | Every sample `abs(y) <= c`; the same output for blocks of 7 and 64 |
+| Mode-change gain step | A settled sine at fs/4 and 45°, samples 0.9 times the ceiling; True peak on after 200 ms, off after 400 ms | The largest frame-to-frame change of the applied gain at most the last step of the attack ramp, `(1 - t) / (W t)` (1 % allowance) |
 
 The reference meets the ceiling exactly. Another implementation MUST meet
 `abs(y) <= c * (1 + 2^-20)` on every sample of every case: the ceiling is a
@@ -425,7 +448,7 @@ rates, mono and stereo, for block sizes 1, 7, 64 and 1024 (asserted on every
 sample); the latency; pass-through; the static curve against
 `Transfer`; the release time; stereo linking; 1-frame and 1024-frame
 blocks; reset; subnormal-free state after a long silence; the meters; the
-true-peak margin; the inter-sample peaks that Sample mode leaves; and mode
-changes.
+true-peak margin; the inter-sample peaks that Sample mode leaves; mode
+changes; and the gain step at a mode change.
 Processing, parameter changes, reset and meter reads use no heap
 allocation, lock, I/O or blocking call.

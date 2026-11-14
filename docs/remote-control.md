@@ -814,6 +814,14 @@ and show no values.
   The answer is `Done`, or `Failed(Unsupported)` for a tap that the show
   does not meter. The state is the engine's: it is not in the show, not in
   a delta and not undone, and each engine of a protected group has its own.
+  The action applies to the audio from the next DSP block on: audio that
+  was captured before it but not measured yet counts as before it. A reset
+  clears I, LRA and the held true peak at once; M and S show the signal
+  on. Edits 72 and 73 make no plan, so they never wait for one and a
+  show that is not admitted takes them.
+- `LoudnessMeter::integrated` and `range` read `+inf` when the tap was over
+  range (a block at or above +61.072 LUFS) since the last reset: show
+  "over", not a number. `-inf` is no value yet.
 - `Subscribe::loudness` (key 12) puts every tap's `LoudnessMeter` in each
   meter frame (key 5); `Subscribe::goniometer` (key 13) names one tap for
   its `Goniometer` (key 6): 256 thinned (left, right) pairs as signed
