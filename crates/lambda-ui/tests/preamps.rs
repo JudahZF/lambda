@@ -11,7 +11,8 @@ use lambda_model::{
     PreampValues, Show, SourceSide, StripRef,
 };
 use lambda_protocol::{
-    ClockReport, GainSpan, HighPassRange, HostReport, InputReport, PreampOffer, PreampReport,
+    ClockReport, CompensationReport, GainSpan, HighPassRange, HostReport, InputOffset, InputReport,
+    PreampOffer, PreampReport,
 };
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, find, in_row, shows};
@@ -233,4 +234,42 @@ fn the_setup_owner_switch_sends_the_owner_list() {
         ]))
     );
     assert_eq!(fake.host_settings().preamp_owner, [target(0)]);
+}
+
+/// Plan F2: a preamp that another controller steps shows its analogue
+/// gain, the input's compensation offset and the channel's trim as three
+/// values. "Clear compensation" asks the host to clear that input. With
+/// no offset, the part shows no compensation.
+#[test]
+fn a_compensated_input_shows_gain_offset_and_trim_and_clears() {
+    let fake = FakeLink::new(show());
+    let mut stepped = report(Some(PreampValues {
+        gain_db: 45.6,
+        ..VALUES
+    }));
+    stepped.compensation = Some(CompensationReport {
+        offsets: vec![InputOffset {
+            input: IoChannel(1),
+            db: -6.0,
+        }],
+        late: 0,
+        late_frames: 0,
+    });
+    fake.send_host(stepped);
+    let mut ui = Harness::new(&fake);
+    let painted = open(&mut ui, VOX);
+    for words in ["45.6 dB", "Compensation", "−6.0 dB", "Trim", "+0.0 dB"] {
+        assert!(shows(&painted, words), "the part lacks {words:?}");
+    }
+    ui.click(find(&painted, "Clear compensation").center());
+    ui.frames(2);
+    assert_eq!(
+        fake.host_requests().last(),
+        Some(&lambda_protocol::HostRequest::ClearCompensation(IoChannel(
+            1
+        )))
+    );
+
+    let painted = open(&mut ui, KICK);
+    assert!(!shows(&painted, "Compensation"), "input 1 has no offset");
 }
