@@ -911,37 +911,57 @@ fn set_disabled(fx: FxId, disabled: bool) -> Vec<Edit> {
     vec![Edit::SetFxDisabled { fx, disabled }]
 }
 
-/// Spec (architecture 5.1): a disabled plug-in is not in a rack, and the
-/// plug-ins on both sides of it make one rack. Enabling it recompiles: one
-/// rack of three opens, the latency stays one block plus the reserves, and
-/// the plug-in plays.
+/// Spec (architecture 5.1): a disabled plug-in stays in its rack as a slot
+/// that is off, here the middle one of three. Enabling and disabling it
+/// switch the worker's slot and keep the rack and the latency (one block
+/// plus the reserves). The bypass of the enabled plug-ins goes by slot: a
+/// bypass of the third plug-in bypasses slot 2, not slot 1.
 #[test]
-fn a_disabled_plugin_leaves_its_rack_and_joins_it_when_enabled() {
-    let middle = Plug {
-        gain: Some(0.25),
+fn a_disabled_plugin_stays_in_its_rack_as_a_slot_that_is_off() {
+    let gain = |value| Plug {
+        gain: Some(value),
         ..NATIVE
     };
-    let (mut show, ids) = show(&[NATIVE, middle, NATIVE]);
+    let (mut show, ids) = show(&[NATIVE, gain(0.25), gain(1.0)]);
     show.fx[1].disabled = true;
     let (offline, fake) = start(show, 2, rules(BLOCK));
     let mut rig = Rig { offline, frame: 0 };
-    assert_eq!(rig.offline.control().latency(), 2 * u32::from(BLOCK));
-    assert_eq!((fake.opened(), rig.report().fx), (1, vec![ids[0], ids[2]]));
+    let latency = 2 * u32::from(BLOCK);
+    assert_eq!(rig.offline.control().latency(), latency);
+    assert_eq!((fake.opened(), rig.report().fx), (1, ids.clone()));
+    let rack = fake_rack(&fake, &ids);
+    assert_eq!(rack.off(), 0b010);
     assert!(
-        all(&rig.render(10, dc)[9][0], 1.0),
+        all(&rig.render(10, dc)[9][0], 2.0),
         "the disabled gain is out"
     );
 
-    assert_eq!(
-        transact(&mut rig, set_disabled(ids[1], false)),
-        2 * u32::from(BLOCK)
+    let bypass = ParamRef::FxBypass(ids[2]);
+    let set = |rig: &mut Rig, value: bool| {
+        let response = rig.offline.request(Request::Set(vec![ParamSet {
+            target: bypass,
+            value: ParamValue::Switch(value),
+            ramp: None,
+        }]));
+        assert!(matches!(response, Response::Committed(_)), "{response:?}");
+    };
+    set(&mut rig, true);
+    // Two enabled plug-ins: the worker bypasses the third slot itself.
+    assert!(
+        all(&rig.render(4, dc)[3][0], 1.0),
+        "the third slot is bypassed"
     );
-    assert_eq!((fake.opened(), rig.report().fx), (2, ids.clone()));
-    // The strip fades down before the new rack installs (8 blocks of 32).
-    assert!(all(&rig.render(20, dc)[19][0], 0.5), "enabled, it plays");
+    set(&mut rig, false);
 
-    transact(&mut rig, set_disabled(ids[1], true));
-    assert_eq!((fake.opened(), rig.report().fx), (3, vec![ids[0], ids[2]]));
+    assert_eq!(transact(&mut rig, set_disabled(ids[1], false)), latency);
+    assert_eq!(rack.off(), 0b010, "the switch waits for the strip fade");
+    // The strip fades down before the switch (8 blocks of 32).
+    assert!(all(&rig.render(20, dc)[19][0], 1.0), "enabled, it plays");
+    assert_eq!((fake.opened(), rack.off()), (1, 0));
+
+    assert_eq!(transact(&mut rig, set_disabled(ids[1], true)), latency);
+    assert!(all(&rig.render(20, dc)[19][0], 2.0));
+    assert_eq!((fake.opened(), rack.off()), (1, 0b010));
 }
 
 /// Spec: a disabled FX stays in scenes. A recall sets its values in the

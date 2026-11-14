@@ -1173,9 +1173,11 @@ fn a_disabled_fx_is_an_empty_position() {
     assert_eq!(bits(&renders[0]), bits(&renders[1]));
 }
 
-/// Spec (architecture 5.1): a disabled instance is not in a rack, and its
-/// position does not split a run, whatever its kind: the plug-ins on both
-/// sides make one rack, without the disabled plug-in's reserve.
+/// Spec (architecture 5.1): a disabled insert between two plug-ins does
+/// not split their rack, whatever its kind. A disabled plug-in stays in the
+/// rack as a slot that is off, with its reserve (decision 2); another
+/// disabled kind is an empty position. A run whose plug-ins are all
+/// disabled is no rack.
 #[test]
 fn a_disabled_insert_between_two_plugins_does_not_split_their_rack() {
     use lambda_model::{PluginPlatform, PluginRef};
@@ -1208,11 +1210,23 @@ fn a_disabled_insert_between_two_plugins_does_not_split_their_rack() {
             show.fx.push(fx);
         }
         show.validate().expect("valid");
-        let layout = Layout::new(&show, plan_config(1, 1), crate::FxKinds::ALL);
-        let racks: Vec<_> = (layout.racks.iter())
-            .map(|rack| (rack.ids.clone(), rack.reserve))
+        let layout = |show: &Show| Layout::new(show, plan_config(1, 1), crate::FxKinds::ALL);
+        let racks: Vec<_> = (layout(&show).racks.iter())
+            .map(|rack| (rack.ids.clone(), rack.off.clone(), rack.reserve))
             .collect();
-        assert_eq!(racks, [(vec![ids[0], ids[2]], 1 + 4)], "{middle:?}");
+        let expected = if middle == FxKind::Plugin {
+            (ids.clone(), vec![false, true, false], 1 + 2 + 4)
+        } else {
+            (vec![ids[0], ids[2]], vec![false, false], 1 + 4)
+        };
+        assert_eq!(racks, [expected], "{middle:?}");
+
+        for fx in &mut show.fx {
+            fx.disabled = true;
+        }
+        let all = layout(&show);
+        assert!(all.racks.is_empty(), "{middle:?}: no rack");
+        assert_eq!(all.latency(), 0, "{middle:?}");
     }
 }
 

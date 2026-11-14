@@ -7,8 +7,8 @@ use std::time::Duration;
 use lambda_dsp::{FxKind, ParamId, Width};
 use lambda_model::{
     AlignmentGroupId, BusId, BusParam, ChannelParam, CueParam, CueSource, DirectTap, FxId,
-    GeneratorParam, OutputSource, ParamRef, ParamValue, PluginPlatform, PreFaderPoint, SendParam,
-    Show, Signal, SourceSide, StripRef, TalkbackParam, Tap,
+    FxInstance, GeneratorParam, OutputSource, ParamRef, ParamValue, PluginFx, PluginPlatform,
+    PreFaderPoint, SendParam, Show, Signal, SourceSide, StripRef, TalkbackParam, Tap,
 };
 
 use crate::cost::{Op, OpCount, TaskCost};
@@ -159,18 +159,23 @@ pub(super) struct KeyPlan {
 }
 
 /// One plug-in rack: a contiguous run of plug-in inserts that run, on one
-/// strip.
+/// strip, with at least one enabled. A disabled plug-in of the run is a
+/// slot that is off (architecture section 5.1).
 #[derive(Debug)]
 pub(crate) struct RackPlan {
     /// The strip index.
     pub(crate) strip: usize,
-    /// The plug-ins in [`Layout::fx`], in insert order.
+    /// The enabled plug-ins in [`Layout::fx`], in insert order.
     pub(crate) fx: Range<usize>,
-    /// The plug-in instance IDs, in insert order.
+    /// The plug-in instance IDs, in insert order, the disabled ones
+    /// included: the rack's slots and its identity.
     pub(crate) ids: Vec<FxId>,
+    /// True for each slot whose plug-in is disabled, in insert order.
+    pub(crate) off: Vec<bool>,
     /// The platform of each plug-in, in insert order.
     pub(crate) platforms: Vec<PluginPlatform>,
-    /// The sum of the plug-ins' latency reserves, in frames.
+    /// The sum of the plug-ins' latency reserves, in frames, the disabled
+    /// ones included (faults and console features plan, decision 2).
     pub(crate) reserve: u32,
     /// The layer of the strip's task.
     pub(crate) layer: usize,
@@ -184,8 +189,17 @@ pub(crate) struct RackPlan {
 }
 
 impl RackPlan {
+    /// The slots that are off, one bit per slot (the first
+    /// [`MAX_RACK_PLUGINS`](crate::rack::MAX_RACK_PLUGINS)).
+    pub(crate) fn off_mask(&self) -> u8 {
+        (0..u8::BITS)
+            .zip(&self.off)
+            .filter(|(_, off)| **off)
+            .fold(0, |mask, (bit, _)| mask | 1 << bit)
+    }
+
     /// The worker processes of the rack: one per run of plug-ins of one
-    /// platform.
+    /// platform, the disabled ones included: a worker keeps them loaded.
     pub(crate) fn segments(&self) -> usize {
         1 + self
             .platforms
@@ -339,7 +353,8 @@ impl Layout {
     /// A bus source is aligned at the tap that its send uses now.
     /// Kinds outside `supported` are pass-through placeholders with no
     /// latency or DSP cost. A disabled FX instance is not in the layout:
-    /// its position is empty.
+    /// its position is empty; a disabled plug-in stays in its rack as a
+    /// slot that is off ([`RackPlan::off`]).
     pub fn new(show: &Show, config: PlanConfig, supported: crate::FxKinds) -> Self {
         let channels = show.channels.len();
         let views: Vec<_> = show.strips().collect();
@@ -487,15 +502,20 @@ impl Layout {
 }
 
 /// The strips, their insert ranges (including placeholders) and their
-/// racks. A disabled instance is left out, as an empty position. A rack is
-/// each contiguous run of plug-ins that run; empty positions (also those of
-/// disabled instances) do not split a run, a placeholder does. It has one
-/// block of latency plus its reserve.
+/// racks. A disabled instance is left out, as an empty position, except a
+/// disabled plug-in that runs: it stays in its run as a slot that is off. A
+/// rack is each contiguous run of plug-ins that run, with at least one
+/// enabled; empty positions (also those of disabled instances) do not split
+/// a run, a placeholder does. It has one block of latency plus the reserve
+/// of every plug-in of the run, the disabled ones included, so a disable or
+/// an enable in a running rack moves no latency (the faults and console
+/// features plan, decision 2).
 ///
 /// The aligned latency of a strip leaves out the latency of each
 /// uncompensated instance; in a rack, the reserve of each uncompensated
 /// plug-in, and the rack's block only when every plug-in of the rack is
-/// uncompensated.
+/// uncompensated. A disabled plug-in of a rack counts here as an enabled
+/// one.
 fn strip_plans(
     show: &Show,
     config: PlanConfig,
@@ -507,23 +527,23 @@ fn strip_plans(
     for view in show.strips() {
         let start = fx.len();
         let first_rack = racks.len();
+        let strip = strips.len();
         let mut latency = 0_u32;
         let mut excluded = 0_u32;
-        // By rack of the strip: the reserve that alignment leaves out, and
-        // true while every plug-in of the rack is uncompensated.
-        let mut rack_excluded: Vec<(u32, bool)> = Vec::new();
-        for instance in view
-            .inserts()
-            .iter()
-            .flatten()
-            .filter_map(|id| show.fx(*id).ok())
-            .filter(|instance| !instance.disabled)
-        {
-            let index = fx.len();
+        let mut run = Run::default();
+        for instance in (view.inserts().iter().flatten()).filter_map(|id| show.fx(*id).ok()) {
             let active = match instance.plugin.as_deref() {
                 Some(data) => supported.runs_plugins(data.plugin.platform),
                 None => supported.contains(instance.kind),
             };
+            let plugin = instance.plugin.as_deref().filter(|_| active);
+            if instance.disabled {
+                if let Some(plugin) = plugin {
+                    run.push(instance, plugin, None);
+                }
+                continue;
+            }
+            let index = fx.len();
             fx.push(FxPlan {
                 id: instance.id,
                 kind: instance.kind,
@@ -531,61 +551,23 @@ fn strip_plans(
                 width: instance.width,
                 key: None,
             });
-            let Some(plugin) = instance.plugin.as_deref().filter(|_| active) else {
-                if active {
-                    latency += instance.kind.latency(config.rate);
-                    if instance.uncompensated {
-                        excluded += instance.kind.latency(config.rate);
-                    }
-                }
+            if let Some(plugin) = plugin {
+                run.push(instance, plugin, Some(index));
                 continue;
-            };
-            let strip_racks = racks.len() - first_rack;
-            let left_out = if instance.uncompensated {
-                plugin.reserve
-            } else {
-                0
-            };
-            match racks.last_mut() {
-                Some(rack) if strip_racks > 0 && rack.fx.end == index => {
-                    rack.fx.end = index + 1;
-                    rack.ids.push(instance.id);
-                    rack.platforms.push(plugin.plugin.platform);
-                    rack.reserve = rack.reserve.saturating_add(plugin.reserve);
-                    if let Some((reserve, all)) = rack_excluded.last_mut() {
-                        *reserve = reserve.saturating_add(left_out);
-                        *all &= instance.uncompensated;
-                    }
-                }
-                _ => {
-                    rack_excluded.push((left_out, instance.uncompensated));
-                    racks.push(RackPlan {
-                        strip: strips.len(),
-                        fx: index..index + 1,
-                        ids: vec![instance.id],
-                        platforms: vec![plugin.plugin.platform],
-                        reserve: plugin.reserve,
-                        layer: 0,
-                        window: config.period(),
-                        unmeasured: Vec::new(),
-                    });
+            }
+            let (rack, left_out) = run.close(strip, config, &mut racks);
+            latency += rack;
+            excluded += left_out;
+            if active {
+                latency += instance.kind.latency(config.rate);
+                if instance.uncompensated {
+                    excluded += instance.kind.latency(config.rate);
                 }
             }
         }
-        let block = u32::from(config.block.get());
-        latency += racks[first_rack..]
-            .iter()
-            .map(|rack| block.saturating_add(rack.reserve))
-            .sum::<u32>();
-        excluded += (rack_excluded.iter())
-            .map(|&(reserve, all)| {
-                if all {
-                    block.saturating_add(reserve)
-                } else {
-                    reserve
-                }
-            })
-            .sum::<u32>();
+        let (rack, left_out) = run.close(strip, config, &mut racks);
+        latency += rack;
+        excluded += left_out;
         strips.push(StripPlan {
             strip: view.strip_ref(),
             width: view.width(),
@@ -604,6 +586,72 @@ fn strip_plans(
     }
 
     (strips, fx, racks)
+}
+
+/// The open run of plug-ins of a strip while [`strip_plans`] reads its
+/// inserts.
+#[derive(Debug, Default)]
+struct Run {
+    /// The enabled plug-ins in [`Layout::fx`], if any.
+    fx: Option<Range<usize>>,
+    ids: Vec<FxId>,
+    off: Vec<bool>,
+    platforms: Vec<PluginPlatform>,
+    reserve: u32,
+    /// The reserve of the uncompensated plug-ins.
+    excluded: u32,
+    /// True while every plug-in of the run is uncompensated.
+    uncompensated: bool,
+}
+
+impl Run {
+    /// Adds a plug-in: enabled at `index` of [`Layout::fx`], or disabled
+    /// with `None`.
+    fn push(&mut self, instance: &FxInstance, plugin: &PluginFx, index: Option<usize>) {
+        if self.ids.is_empty() {
+            self.uncompensated = true;
+        }
+        if let Some(index) = index {
+            let first = self.fx.as_ref().map_or(index, |fx| fx.start);
+            self.fx = Some(first..index + 1);
+        }
+        self.ids.push(instance.id);
+        self.off.push(index.is_none());
+        self.platforms.push(plugin.plugin.platform);
+        self.reserve = self.reserve.saturating_add(plugin.reserve);
+        if instance.uncompensated {
+            self.excluded = self.excluded.saturating_add(plugin.reserve);
+        }
+        self.uncompensated &= instance.uncompensated;
+    }
+
+    /// Ends the run. With an enabled plug-in it is a rack of `strip`:
+    /// returns its latency (one block plus the reserve) and the part of it
+    /// that alignment leaves out. A run with none is no rack.
+    fn close(&mut self, strip: usize, config: PlanConfig, racks: &mut Vec<RackPlan>) -> (u32, u32) {
+        let run = std::mem::take(self);
+        let Some(fx) = run.fx else {
+            return (0, 0);
+        };
+        let latency = u32::from(config.block.get()).saturating_add(run.reserve);
+        let excluded = if run.uncompensated {
+            latency
+        } else {
+            run.excluded
+        };
+        racks.push(RackPlan {
+            strip,
+            fx,
+            ids: run.ids,
+            off: run.off,
+            platforms: run.platforms,
+            reserve: run.reserve,
+            layer: 0,
+            window: config.period(),
+            unmeasured: Vec::new(),
+        });
+        (latency, excluded)
+    }
 }
 
 /// The index of a source side in [`StripPlan::inputs`].
