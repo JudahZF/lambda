@@ -18,9 +18,12 @@ mod library;
 
 mod presets;
 
+mod states;
+
 #[cfg(test)]
 pub(crate) mod test_support;
 
 pub use autosave::{AUTOSAVE_DELAY, Autosave};
 pub use library::{ShowStore, StoreError, Upload};
 pub use presets::PresetStore;
+pub use states::{RECENT_STATE_BYTES, States};

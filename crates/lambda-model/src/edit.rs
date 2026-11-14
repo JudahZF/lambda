@@ -10,7 +10,7 @@ use minicbor::{Decode, Encode};
 use crate::aes67::{Aes67Receive, Aes67Send, ReceiveDelay};
 use crate::control::{MidiAction, MidiMap, OscSettings};
 use crate::error::ModelError;
-use crate::fx::{FxInstance, KeySource, PluginFx};
+use crate::fx::{FxInstance, KeySource, PluginFx, PluginState};
 use crate::groups::{Dca, MuteGroup, SoloMode};
 use crate::id::{
     BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, SceneId, SoftKeyId,
@@ -245,9 +245,10 @@ pub enum Edit {
         /// The plug-in instance.
         #[n(0)]
         fx: FxId,
-        /// The new state.
-        #[cbor(n(1), with = "minicbor::bytes")]
-        state: Vec<u8>,
+        /// The new state, by reference on the wire. The engine must have
+        /// its bytes: from the show, a preset, or an upload.
+        #[n(1)]
+        state: PluginState,
     },
     /// Sets the latency reserve of a plug-in instance. This changes the
     /// declared latency of its rack.

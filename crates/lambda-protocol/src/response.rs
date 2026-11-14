@@ -1,6 +1,6 @@
 //! Engine responses to requests.
 
-use lambda_model::{ModelError, ObjectRef, PluginRef, Show, ShowId};
+use lambda_model::{ModelError, ObjectRef, PluginRef, PluginState, Show, ShowId};
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::{Decode, Encode};
 
@@ -144,7 +144,8 @@ pub struct Subscribed {
     pub revision: Revision,
     /// Key 1: the running show, if the client asked for a snapshot, its run
     /// ID differs, or its revision is past the history. Absent when deltas
-    /// replay.
+    /// replay. Its plug-in states are by reference: a client that needs
+    /// the bytes fetches them ([`crate::PluginRequest::GetState`]).
     #[n(1)]
     pub snapshot: Option<Box<Show>>,
 }
@@ -211,6 +212,10 @@ pub enum Failure {
     /// The server sends this in its place.
     #[n(12)]
     TooLarge,
+    /// The engine does not have the plug-in state that the request or an
+    /// edit names by hash. Upload it first ([`crate::PluginRequest::PutState`]).
+    #[n(13)]
+    StateNotFound,
 }
 
 /// The engine's response to a request. CDDL `response`.
@@ -267,10 +272,12 @@ pub enum Response {
     /// The parameters of a plug-in.
     #[n(11)]
     PluginParams(#[n(0)] Vec<PluginParam>),
-    /// The state blob of a plug-in instance, at most
-    /// [`lambda_model::MAX_PLUGIN_STATE_BYTES`].
+    /// A plug-in state by reference: the state of an instance
+    /// ([`crate::PluginRequest::State`]), or an uploaded state
+    /// ([`crate::PluginRequest::PutState`]). An edit names it with this
+    /// value.
     #[n(12)]
-    PluginState(#[cbor(n(0), with = "minicbor::bytes")] Vec<u8>),
+    PluginState(#[n(0)] PluginState),
     /// The engine in control released control to the engine that claimed
     /// it. It accepts no edits after this revision, its last.
     #[n(13)]
@@ -305,4 +312,7 @@ pub enum Response {
     /// ([`crate::PluginRequest::Picture`]).
     #[n(19)]
     Picture(#[n(0)] Box<crate::Picture>),
+    /// A chunk of a plug-in state ([`crate::PluginRequest::GetState`]).
+    #[n(20)]
+    StateChunk(#[n(0)] Chunk),
 }

@@ -165,7 +165,8 @@ impl PluginView {
             }
             // A lost answer is asked for again; a state answer comes as a
             // delta too; an editor's state comes in the detail meters; the
-            // session asks for pictures and sends input itself.
+            // session asks for pictures and sends input itself. The UI
+            // never moves state bytes: the engine has them by hash.
             (_, None)
             | (
                 PluginRequest::State(_)
@@ -173,7 +174,9 @@ impl PluginView {
                 | PluginRequest::CloseEditor(_)
                 | PluginRequest::Picture { .. }
                 | PluginRequest::StopPicture
-                | PluginRequest::Input(..),
+                | PluginRequest::Input(..)
+                | PluginRequest::PutState(_)
+                | PluginRequest::GetState { .. },
                 Some(_),
             ) => {}
         }

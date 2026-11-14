@@ -99,13 +99,16 @@ pub struct Transaction {
     pub edits: Vec<Edit>,
 }
 
-/// The largest chunk of a show transfer, in bytes.
+/// The largest chunk of a show or state transfer, in bytes.
 pub const MAX_CHUNK: usize = 65_536;
 
-/// Maximum show document accepted by a chunked upload (16 MiB).
-pub const MAX_SHOW_BYTES: u64 = 16 * 1024 * 1024;
+/// The largest show document that the engine stores, loads, sends or takes
+/// in a chunked upload: 128 MiB. A show document holds its plug-in states'
+/// bytes: at most [`lambda_model::MAX_SHOW_STATE_BYTES`] (120 MiB), and the
+/// rest of the show fits one message (1 MiB).
+pub const MAX_SHOW_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Part of a show document in transfer. CDDL `chunk`.
+/// Part of a show document or a plug-in state in transfer. CDDL `chunk`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub struct Chunk {

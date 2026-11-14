@@ -147,6 +147,11 @@ pub enum NotReady {
     /// engine is down, or its show is not admitted.
     #[n(5)]
     Inputs,
+    /// The engine fetches this many plug-in states that the show of the
+    /// engine in control names, by hash. A change that names a state
+    /// counts only once the state is here.
+    #[n(6)]
+    States(#[n(0)] u32),
 }
 
 /// The state of the engine's clock. CDDL `clock-report`.

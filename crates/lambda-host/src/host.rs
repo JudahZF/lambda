@@ -924,7 +924,7 @@ impl Session {
         if let Some(running) = &mut clock
             && let Err(error) = running.start(engine.io)
         {
-            let show = engine.control.show().clone();
+            let show = engine.control.document();
             engine.control.stop();
             let _ = lead.join();
             drop(clock);
@@ -1026,7 +1026,7 @@ impl Session {
     /// Flushes the show, stops the engine, joins the lead and stops the
     /// clock. Returns the show.
     fn stop(mut self) -> Show {
-        let show = self.control.show().clone();
+        let show = self.control.document();
         self.stop_threads();
         show
     }

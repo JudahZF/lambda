@@ -55,10 +55,10 @@ impl PresetId {
 /// The most bytes of a preset name.
 pub const MAX_PRESET_NAME_BYTES: usize = 64;
 
-/// The most bytes of an encoded preset: 960 KiB. A preset then fits in one
-/// WebSocket message of 1 MiB with its envelope. One plug-in state (at most
-/// [`MAX_PLUGIN_STATE_BYTES`]) always fits; a strip preset with large
-/// plug-in states can pass this limit.
+/// The most bytes of an encoded preset in the wire form (its plug-in
+/// states by reference): 960 KiB. A preset then fits in one WebSocket
+/// message of 1 MiB with its envelope. A preset file holds the states'
+/// bytes, so it can be larger.
 pub const MAX_PRESET_BYTES: usize = 960 * 1024;
 
 /// The settings of one FX: its kind, every parameter value, the bypass
@@ -280,7 +280,12 @@ impl Preset {
                 }
             }
         }
-        let bytes = cbor::encode(self).len();
+        // The wire form: a message holds the states by reference.
+        let mut wire = self.clone();
+        for state in wire.states_mut() {
+            state.detach();
+        }
+        let bytes = cbor::encode(&wire).len();
         if bytes > MAX_PRESET_BYTES {
             return Err(PresetError::Size(bytes));
         }
@@ -395,7 +400,7 @@ mod tests {
                 version: "1.2.0".into(),
                 platform: PluginPlatform::Native,
             },
-            state: vec![7; state],
+            state: vec![7; state].into(),
             reserve: 64,
             ..PluginFx::default()
         };
@@ -543,11 +548,18 @@ mod tests {
             strip(reserve).validate(),
             Err(PresetError::LatencyReserve { .. })
         ));
-        let large = preset(PresetBody::Strip(StripPreset {
+        // States count by reference: only values make the wire form large.
+        let states = preset(PresetBody::Strip(StripPreset {
             inserts: vec![Some(plugin_fx(MAX_PLUGIN_STATE_BYTES)); 4],
             input: None,
             label: None,
         }));
+        assert_eq!(states.validate(), Ok(()));
+        let mut values = plugin_fx(0);
+        if let Some(plugin) = &mut values.plugin {
+            plugin.values.0 = (0..150_000).map(|id| (PluginParamId(id), 0.5)).collect();
+        }
+        let large = preset(PresetBody::Fx(values));
         assert!(matches!(large.validate(), Err(PresetError::Size(_))));
         let long = preset(PresetBody::Strip(StripPreset {
             inserts: vec![None; MAX_TEMPLATE_INSERTS + 1],

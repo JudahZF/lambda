@@ -371,6 +371,10 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
         ModelError::PluginStateSize { fx: id, bytes } => {
             format!("The state of {} has {bytes} bytes, too many", fx(*id))
         }
+        ModelError::ShowStateSize(bytes) => format!(
+            "The plug-in states of the show have {} MiB together, too many",
+            bytes.div_ceil(1024 * 1024)
+        ),
         ModelError::LatencyReserve { fx: id, frames } => format!(
             "The latency reserve of {} is {frames} frames, too large",
             fx(*id)
@@ -543,6 +547,9 @@ impl NoticeText {
                     Failure::ReadOnly => "A factory preset cannot change.",
                     Failure::NothingToRecall => "There is no next scene, or no recall to undo.",
                     Failure::TooLarge => "The answer is larger than one message.",
+                    Failure::StateNotFound => {
+                        "The engine no longer has this plug-in state. Copy the effect or read the preset again."
+                    }
                 }
                 .to_owned(),
             ),
@@ -783,6 +790,7 @@ fn not_ready_text(reason: &NotReady) -> String {
             format!("its latency is {own} samples, the other engine's {control}")
         }
         NotReady::Inputs => "its inputs are not valid".to_owned(),
+        NotReady::States(count) => format!("it fetches {count} plug-in states"),
     }
 }
 

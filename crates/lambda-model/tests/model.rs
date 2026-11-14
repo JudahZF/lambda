@@ -539,7 +539,7 @@ fn validation_names_each_fault() {
         (
             "plug-in state too large",
             Box::new(|s| {
-                s.fx[4].plugin.as_mut().unwrap().state = vec![0; MAX_PLUGIN_STATE_BYTES + 1];
+                s.fx[4].plugin.as_mut().unwrap().state = vec![0; MAX_PLUGIN_STATE_BYTES + 1].into();
             }),
             ModelError::PluginStateSize {
                 fx: PLUGIN,
@@ -903,7 +903,7 @@ fn plugin_values_and_edits_follow_the_model_rules() {
     show.apply(&[
         Edit::SetPluginState {
             fx: PLUGIN,
-            state: vec![9; 3],
+            state: vec![9; 3].into(),
         },
         Edit::SetLatencyReserve {
             fx: PLUGIN,
@@ -913,8 +913,8 @@ fn plugin_values_and_edits_follow_the_model_rules() {
     .unwrap();
     let plugin = show.fx(PLUGIN).unwrap().plugin.as_deref().unwrap();
     assert_eq!(
-        (plugin.state.as_slice(), plugin.reserve),
-        (&[9, 9, 9][..], 128)
+        (&plugin.state, plugin.reserve),
+        (&vec![9_u8; 3].into(), 128)
     );
     assert_eq!(
         show.apply(&[Edit::SetLatencyReserve { fx: HPF, frames: 1 }]),
@@ -1311,4 +1311,79 @@ fn a_move_onto_an_fx_swaps_the_two() {
     .unwrap();
     assert_eq!(show, before);
     show.validate().unwrap();
+}
+
+/// Architecture section 6, "Plug-in states by reference": a show document
+/// holds a state's bytes, as every document before states by reference
+/// did, so it loads unchanged; the wire form holds the hash and size; the
+/// two forms are the same show. The different states of a show have a
+/// limit together.
+#[test]
+fn plugin_states_have_a_document_form_and_a_wire_form() {
+    use lambda_model::{MAX_SHOW_STATE_BYTES, PluginState, StateRef};
+
+    let document = example_show();
+    let bytes = cbor::encode(&document);
+    let state = |show: &Show| show.fx(PLUGIN).unwrap().plugin.clone().unwrap().state;
+    // The document form is a bstr at plugin-fx key 1.
+    let blob = [0x01, 0x44, 1, 2, 3, 4];
+    assert!(bytes.windows(blob.len()).any(|window| window == blob));
+    let loaded = load_show(&bytes).unwrap();
+    assert_eq!(
+        state(&loaded).bytes().map(AsRef::as_ref),
+        Some(&[1, 2, 3, 4][..])
+    );
+
+    let mut wire = loaded.clone();
+    for state in wire.states_mut() {
+        state.detach();
+    }
+    assert_eq!(wire, loaded, "the same show in both forms");
+    let encoded = cbor::encode(&wire);
+    assert!(!encoded.windows(blob.len()).any(|window| window == blob));
+    let decoded: Show = cbor::decode(&encoded).unwrap();
+    assert_eq!(state(&decoded).bytes(), None);
+    assert_eq!(
+        state(&decoded).reference(),
+        Some(StateRef::of(&[1, 2, 3, 4]))
+    );
+    assert_deterministic(&encoded);
+
+    // Two plug-ins with the same state count once; different ones add up.
+    let size = u32::try_from(MAX_PLUGIN_STATE_BYTES).unwrap();
+    let rack = |hashes: [u8; 8]| {
+        let mut show = Show::new(
+            ShowId::generate(),
+            "States",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        let mut channel = Channel::new(ChannelId::generate(), "Keys", Width::Mono);
+        for (slot, n) in channel.inserts.iter_mut().zip(hashes) {
+            let mut fx = FxInstance::plugin(
+                FxId::generate(),
+                Width::Mono,
+                PluginRef {
+                    class_id: "565354416D7031746F6E650000000000".into(),
+                    name: "Sampler".into(),
+                    ..PluginRef::default()
+                },
+            );
+            fx.plugin.as_mut().unwrap().state = PluginState::named(StateRef {
+                hash: lambda_model::StateHash([n; 32]),
+                size,
+            });
+            *slot = Some(fx.id);
+            show.fx.push(fx);
+        }
+        show.channels.push(channel);
+        show
+    };
+    assert_eq!(rack([7; 8]).validate(), Ok(()), "one state, eight plug-ins");
+    let total = 8 * u64::from(size);
+    assert!(total > MAX_SHOW_STATE_BYTES);
+    assert_eq!(
+        rack([0, 1, 2, 3, 4, 5, 6, 7]).validate(),
+        Err(ModelError::ShowStateSize(total))
+    );
 }

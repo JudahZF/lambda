@@ -631,6 +631,7 @@ impl Mirror {
             | Response::Committed(_)
             | Response::ShowList(_)
             | Response::ShowChunk(_)
+            | Response::StateChunk(_)
             | Response::Plugins(_)
             | Response::PluginParams(_)
             | Response::PluginState(_)

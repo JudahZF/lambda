@@ -2721,6 +2721,7 @@ dependencies = [
  "half",
  "lambda-dsp",
  "minicbor",
+ "sha2",
  "thiserror 2.0.18",
  "uuid",
 ]

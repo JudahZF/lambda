@@ -482,7 +482,9 @@ fn plugin_settings_fit_by_class_not_name() {
     let (other, _) = plugins.remove(0);
     let mut copied = FxInstance::plugin(FxId::generate(), Width::Mono, glue.clone());
     let data = copied.plugin.as_mut().unwrap();
-    data.state = vec![1, 2, 3];
+    // The mirror holds states by reference, as the engine sends them.
+    let state = lambda_model::PluginState::named(lambda_model::StateRef::of(&[1, 2, 3]));
+    data.state = state.clone();
     data.values.0.insert(PluginParamId(1), 0.25);
     let copy = lambda_model::PresetFx::of(&copied);
 
@@ -495,7 +497,7 @@ fn plugin_settings_fit_by_class_not_name() {
         changes.edits,
         [Edit::SetPluginState {
             fx: target.id,
-            state: vec![1, 2, 3]
+            state,
         }]
     );
     assert!(changes.sets.iter().any(|set| set.target

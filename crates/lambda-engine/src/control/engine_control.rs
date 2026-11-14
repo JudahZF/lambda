@@ -5,17 +5,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lambda_model::{
-    Change, ClockSource, DirectTap, Edit, FxId, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, ModelError,
-    ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, Ramp, Show, ShowId,
-    Starter, StripRef, TalkbackParam,
+    Change, ClockSource, DirectTap, Edit, FxId, MAX_PAYLOAD_BYTES, MAX_PLUGIN_STATE_BYTES,
+    MAX_STREAM_CHANNELS, ModelError, ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet,
+    ParamValue, PluginState, Ramp, Show, ShowId, Starter, StateHash, StateRef, StripRef,
+    TalkbackParam,
 };
 use lambda_protocol::{
-    Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, ClientHello, Delta,
-    DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxMeters, FxSupport, Limit,
-    MAX_MESSAGE_BYTES, MeterFrame, MeterSupport, PROTOCOL_VERSION, PluginRequest, PresetRequest,
-    RackReport, Reason, Refusal, RefusalReason, Rejected, Request, Response, Revision, RunId,
-    SPECTRUM_BANDS, ShowRequest, Spectrum, SpectrumTap, StateMode, StateRefusal, Subscribe,
-    Subscribed, TapLimit, Telemetry,
+    Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, Chunk, ClientHello,
+    Delta, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxMeters, FxSupport,
+    Limit, MAX_CHUNK, MAX_MESSAGE_BYTES, MeterFrame, MeterSupport, PROTOCOL_VERSION, PluginRequest,
+    PresetRequest, RackReport, Reason, Refusal, RefusalReason, Rejected, Request, Response,
+    Revision, RunId, SPECTRUM_BANDS, ShowRequest, Spectrum, SpectrumTap, StateMode, StateRefusal,
+    Subscribe, Subscribed, TapLimit, Telemetry,
 };
 
 use self::scenes::UndoRecord;
@@ -29,7 +30,7 @@ use crate::engine::{EngineConfig, FxKinds};
 use crate::plan::{Layout, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS};
 use crate::rack::RackConfig;
 use crate::runtime::RuntimeLink;
-use crate::store::{Autosave, PresetStore, ShowStore, StoreError, Upload};
+use crate::store::{Autosave, PresetStore, ShowStore, States, StoreError, Upload};
 
 /// The most bytes that a snapshot response or a delta adds around the show
 /// or the edits that it carries: the message, response and delta envelopes.
@@ -46,6 +47,8 @@ struct Client {
     meters: Vec<StripRef>,
     telemetry: bool,
     upload: Option<Upload>,
+    /// The plug-in state that the client uploads.
+    state_upload: Option<Upload>,
     /// FX detail meters, sorted.
     fx: Vec<FxId>,
     cue: bool,
@@ -107,6 +110,10 @@ pub struct EngineControl {
     committed: bool,
     clients: HashMap<ClientId, Client>,
     local_upload: Option<Upload>,
+    local_state_upload: Option<Upload>,
+    /// The bytes of the plug-in states that the show names, and of recent
+    /// ones. The show holds them by reference.
+    states: States,
     ramps: Ramps,
     waiting: Vec<ParamRecord>,
     recall_ends: Vec<(Instant, Vec<ParamSet>)>,
@@ -168,6 +175,11 @@ impl EngineControl {
         show.pointers.undo = false;
         show.generator.on = false;
         show.talkback.on = false;
+        let mut states = States::default();
+        for state in show.states_mut() {
+            states.take(state);
+        }
+        states.retain(&show);
         Self {
             engine: config.engine,
             run: RunId::generate(),
@@ -190,6 +202,8 @@ impl EngineControl {
             committed: false,
             clients: HashMap::new(),
             local_upload: None,
+            local_state_upload: None,
+            states,
             ramps: Ramps::default(),
             waiting: Vec::new(),
             recall_ends: Vec::new(),
@@ -310,6 +324,13 @@ impl EngineControl {
         &self.show
     }
 
+    /// The show document: the show with its plug-in states' bytes attached
+    /// (architecture section 6), for a file or for the next engine of a new
+    /// session. [`EngineControl::show`] holds the states by reference.
+    pub fn document(&self) -> Show {
+        self.states.document(&self.show)
+    }
+
     /// Why the startup show does not fit, while the runtime runs silence.
     /// The host can show these reasons to clients. A fitting transaction or
     /// show load clears them. The control side always keeps the real show.
@@ -377,7 +398,14 @@ impl EngineControl {
                 if transaction.base < self.structural || transaction.base > self.revision {
                     return Response::Stale(self.revision);
                 }
-                self.edits(transaction.edits, now, out, true)
+                // A client names states by reference, after an upload.
+                let mut edits = transaction.edits;
+                if (edits.iter_mut())
+                    .any(|edit| edit.states_mut().any(|state| state.bytes().is_some()))
+                {
+                    return Response::Failed(Failure::Unsupported);
+                }
+                self.edits(edits, now, out, true)
             }
             Request::Set(sets) => {
                 let talk = sets
@@ -398,7 +426,7 @@ impl EngineControl {
             }
             Request::Show(request) => self.show_request(from, request, now, out),
             Request::Scene(request) => self.scene_request(request, now, out),
-            Request::Plugin(request) => self.plugin_request(&request, now, out),
+            Request::Plugin(request) => self.plugin_request(from, request, now, out),
             // The host's redundancy role answers these; an engine alone has
             // no role.
             Request::HandOver | Request::Peer(_) => Response::Failed(Failure::NotProtected),
@@ -503,12 +531,12 @@ impl EngineControl {
     /// Flushes autosave and stops the runtime. Safe to call before drop.
     pub fn stop(&mut self) {
         if let Some(autosave) = self.autosave.take() {
-            autosave.flush(&self.show);
+            autosave.flush(&self.states.document(&self.show));
         } else if self.committed
             && let Some(store) = &self.store
         {
             // Retry persistence even if the OS could not start the storage thread.
-            let document = lambda_model::cbor::encode(&self.show);
+            let document = lambda_model::cbor::encode(&self.states.document(&self.show));
             let _ = store.write_running(&document);
         }
         self.link.stop();
@@ -603,11 +631,16 @@ impl EngineControl {
         out: &mut Vec<Outgoing>,
         transaction: bool,
     ) -> Response {
+        let mut edits = edits;
+        for state in edits.iter_mut().flat_map(Edit::states_mut) {
+            if !self.states.take(state) {
+                return Response::Failed(Failure::StateNotFound);
+            }
+        }
         let mut candidate = self.show.clone();
         if let Err(error) = candidate.apply(&edits) {
             return self.invalid(error);
         }
-        let mut edits = edits;
         let undo_lost = self.undo_lost(&mut candidate, &mut edits);
         let delta = lambda_model::cbor::encode(&edits).len();
         if let Err(response) = self.check_size(&candidate, delta, || {
@@ -713,8 +746,9 @@ impl EngineControl {
                 })
             });
         }
-        // Layout holds install targets too, so it must use current ramp values.
-        let mut dsp_show = candidate.clone();
+        // Layout holds install targets too, so it must use current ramp
+        // values. Racks open with their states' bytes.
+        let mut dsp_show = self.states.document(candidate);
         for (target, value) in self.ramps.values(now) {
             let _ = dsp_show.apply_sets(&[ParamSet {
                 target,
@@ -768,6 +802,7 @@ impl EngineControl {
         self.revision = self.revision.next();
         if matches!(&change, Change::Edits(_) | Change::Show(_)) {
             self.structural = self.revision;
+            self.states.retain(&self.show);
         }
         let delta = Delta {
             revision: self.revision,
@@ -954,11 +989,12 @@ impl EngineControl {
 
     fn plugin_request(
         &mut self,
-        request: &PluginRequest,
+        from: Origin,
+        request: PluginRequest,
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
-        let fx = match *request {
+        let fx = match request {
             PluginRequest::Catalog => {
                 return Response::Plugins(
                     self.racks
@@ -966,6 +1002,8 @@ impl EngineControl {
                         .map_or_else(Vec::new, |racks| racks.host.catalog()),
                 );
             }
+            PluginRequest::PutState(chunk) => return self.put_state_chunk(from, chunk),
+            PluginRequest::GetState { state, offset } => return self.state_chunk(&state, offset),
             PluginRequest::Params(fx)
             | PluginRequest::State(fx)
             | PluginRequest::OpenEditor(fx)
@@ -985,10 +1023,6 @@ impl EngineControl {
             return self.invalid(ModelError::PluginData(fx));
         };
         match request {
-            PluginRequest::Catalog
-            | PluginRequest::Picture { .. }
-            | PluginRequest::StopPicture
-            | PluginRequest::Input(..) => Response::Failed(Failure::Unsupported),
             PluginRequest::OpenEditor(_) | PluginRequest::CloseEditor(_) => {
                 let open = matches!(request, PluginRequest::OpenEditor(_));
                 let running = self.plans.back().is_some_and(|plan| plan.runs_plugin(fx));
@@ -1017,18 +1051,103 @@ impl EngineControl {
                     .racks
                     .as_mut()
                     .filter(|_| running)
-                    .and_then(|racks| racks.host.save_state(fx));
+                    .and_then(|racks| racks.host.save_state(fx))
+                    .map(PluginState::new);
                 match saved {
                     Some(state) if state != data.state => {
-                        match self.keep_state(fx, state.clone(), now, out) {
-                            Response::Committed(_) => Response::PluginState(state),
+                        let named = state.reference().map(PluginState::named);
+                        match self.keep_state(fx, state, now, out) {
+                            Response::Committed(_) => {
+                                Response::PluginState(named.unwrap_or_default())
+                            }
                             refused => refused,
                         }
                     }
                     _ => Response::PluginState(data.state),
                 }
             }
+            PluginRequest::Catalog
+            | PluginRequest::PutState(_)
+            | PluginRequest::GetState { .. }
+            | PluginRequest::Picture { .. }
+            | PluginRequest::StopPicture
+            | PluginRequest::Input(..) => Response::Failed(Failure::Unsupported),
         }
+    }
+
+    /// Takes the next chunk of a client's state upload. After the last one
+    /// the state is in the store, and the answer names it.
+    fn put_state_chunk(&mut self, from: Origin, chunk: Chunk) -> Response {
+        let upload = match from {
+            Origin::Client(client) => &mut self.clients.entry(client).or_default().state_upload,
+            Origin::Local => &mut self.local_state_upload,
+        };
+        if chunk.offset == 0 {
+            *upload = Some(Upload::with_limit(MAX_PLUGIN_STATE_BYTES as u64));
+        }
+        let result = upload
+            .as_mut()
+            .ok_or(StoreError::ChunkOrder)
+            .and_then(|upload| upload.push(chunk));
+        match result {
+            Ok(Some(bytes)) => {
+                *upload = None;
+                Response::PluginState(PluginState::named(self.states.put(bytes.into())))
+            }
+            Ok(None) => Response::Done,
+            Err(error) => {
+                *upload = None;
+                Response::Failed(error.failure())
+            }
+        }
+    }
+
+    /// The chunk of state `hash` at `offset`: at most [`MAX_CHUNK`] bytes.
+    fn state_chunk(&self, hash: &StateHash, offset: u64) -> Response {
+        let Some(bytes) = self.states.get(hash) else {
+            return Response::Failed(Failure::StateNotFound);
+        };
+        let total = bytes.len() as u64;
+        match usize::try_from(offset).ok().and_then(|start| {
+            let end = start.checked_add(MAX_CHUNK)?.min(bytes.len());
+            bytes.get(start..end)
+        }) {
+            Some(data) => Response::StateChunk(Chunk {
+                offset,
+                total,
+                data: data.to_vec(),
+            }),
+            None => Response::Failed(Failure::ChunkOrder),
+        }
+    }
+
+    /// Keeps the bytes of a state that the engine that follows fetched
+    /// from the engine in control, before the change that names it
+    /// (architecture section 8.8).
+    pub fn put_state(&mut self, bytes: Vec<u8>) -> StateRef {
+        self.states.put(bytes.into())
+    }
+
+    /// The bytes of the plug-in state with `hash`, if the engine has them.
+    pub fn state(&self, hash: &StateHash) -> Option<&[u8]> {
+        self.states.get(hash).map(AsRef::as_ref)
+    }
+
+    /// The states that `change` names and the engine does not have, each
+    /// once: the engine that follows fetches them before it applies it.
+    pub fn missing_states(&self, change: &Change) -> Vec<StateRef> {
+        let mut named: Vec<StateRef> = match change {
+            Change::Show(show) => show.states().filter_map(PluginState::reference).collect(),
+            Change::Edits(edits) => (edits.iter())
+                .flat_map(Edit::states)
+                .filter_map(PluginState::reference)
+                .collect(),
+            Change::Sets(_) => Vec::new(),
+        };
+        named.retain(|reference| self.states.get(&reference.hash).is_none());
+        named.sort_unstable();
+        named.dedup();
+        named
     }
 
     /// Commits what the plug-ins did on their own: a value changed in a
@@ -1057,6 +1176,7 @@ impl EngineControl {
             self.sets(sets, now, out);
         }
         for (fx, state) in news.states {
+            let state = PluginState::new(state);
             let changed = (self.show.fx(fx).ok())
                 .and_then(|instance| instance.plugin.as_deref())
                 .is_some_and(|data| !data.state.is_empty() && data.state != state);
@@ -1072,7 +1192,7 @@ impl EngineControl {
     fn keep_state(
         &mut self,
         fx: FxId,
-        state: Vec<u8>,
+        state: PluginState,
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
@@ -1098,7 +1218,11 @@ impl EngineControl {
                 continue;
             };
             if new.state != old.state {
-                racks.host.set_state(fx.id, &new.state);
+                let bytes =
+                    (new.state.reference()).and_then(|reference| self.states.get(&reference.hash));
+                racks
+                    .host
+                    .set_state(fx.id, bytes.map_or(&[], AsRef::as_ref));
             }
             for (param, value) in &new.values.0 {
                 if old.values.0.get(param).map(|old| old.to_bits()) != Some(value.to_bits()) {
@@ -1128,7 +1252,7 @@ impl EngineControl {
                 |error| Response::Failed(error.failure()),
                 Response::ShowList,
             ),
-            ShowRequest::Save => store.save(&self.show).map_or_else(
+            ShowRequest::Save => store.save(&self.states.document(&self.show)).map_or_else(
                 |error| Response::Failed(error.failure()),
                 |()| Response::Done,
             ),
@@ -1140,7 +1264,7 @@ impl EngineControl {
                 let mut show = self.show.clone();
                 show.id = ShowId::generate();
                 show.name = name;
-                if let Err(error) = store.save(&show) {
+                if let Err(error) = store.save(&self.states.document(&show)) {
                     return Response::Failed(error.failure());
                 }
                 // Only the ID and the name change, so the plan stays.
@@ -1204,8 +1328,10 @@ impl EngineControl {
 
     /// Answers a preset request from the preset store. It never changes the
     /// running show. With no store, the factory presets list and read, and
-    /// a save fails as a show save does.
-    fn preset_request(&self, request: PresetRequest) -> Response {
+    /// a save fails as a show save does. A preset file holds its plug-in
+    /// states' bytes; in messages they are by reference, and the bytes are
+    /// in the state store (a read puts them there, a save takes them).
+    fn preset_request(&mut self, request: PresetRequest) -> Response {
         let failed = |error: StoreError| Response::Failed(error.failure());
         let done = |result: Result<(), StoreError>| result.map_or_else(failed, |()| Response::Done);
         match request {
@@ -1213,11 +1339,26 @@ impl EngineControl {
                 .presets
                 .list(filter, offset)
                 .map_or_else(failed, Response::PresetList),
-            PresetRequest::Get(id) => self
-                .presets
-                .get(id)
-                .map_or_else(failed, |preset| Response::Preset(Box::new(preset))),
-            PresetRequest::Save(preset) => done(self.presets.save(&preset)),
+            PresetRequest::Get(id) => match self.presets.get(id) {
+                Ok(mut preset) => {
+                    for state in preset.states_mut() {
+                        self.states.take(state);
+                    }
+                    Response::Preset(Box::new(preset))
+                }
+                Err(error) => failed(error),
+            },
+            PresetRequest::Save(mut preset) => {
+                for state in preset.states_mut() {
+                    if state.bytes().is_some() {
+                        return Response::Failed(Failure::Unsupported);
+                    }
+                    if !self.states.attach(state) {
+                        return Response::Failed(Failure::StateNotFound);
+                    }
+                }
+                done(self.presets.save(&preset))
+            }
             PresetRequest::Rename { preset, name } => done(self.presets.rename(preset, &name)),
             PresetRequest::Delete(id) => done(self.presets.delete(id)),
         }
@@ -1250,7 +1391,17 @@ impl EngineControl {
 
     /// Makes `candidate` the running show, as a show load does: it needs
     /// admission and cancels every ramp.
-    fn install_show(&mut self, candidate: Show, now: Instant, out: &mut Vec<Outgoing>) -> Response {
+    fn install_show(
+        &mut self,
+        mut candidate: Show,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        for state in candidate.states_mut() {
+            if !self.states.take(state) {
+                return Response::Failed(Failure::StateNotFound);
+            }
+        }
         if let Err(error) = candidate.validate() {
             return self.invalid(error);
         }
@@ -1485,7 +1636,8 @@ impl EngineControl {
             }
         }
         if let Some(autosave) = &mut self.autosave {
-            autosave.poll(now, &self.show);
+            let (states, show) = (&self.states, &self.show);
+            autosave.poll(now, || states.document(show));
         }
     }
 }

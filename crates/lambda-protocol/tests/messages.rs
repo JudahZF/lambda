@@ -20,8 +20,8 @@ use lambda_model::{
     BusProfile, Change, ChannelParam, ClockSource, Colour, DirectTap, Edit, FxKind, InsertSlot,
     IoChannel, LayerSize, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel, MidiMessage,
     MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet, ParamValue,
-    PluginParamId, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId, SourceSide,
-    Starter, StripRef, U7,
+    PluginParamId, PluginState, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId,
+    SourceSide, Starter, StateHash, StateRef, StripRef, U7,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
@@ -185,6 +185,21 @@ fn client_messages() -> Vec<ClientMessage> {
         request(16, Request::Plugin(PluginRequest::Catalog)),
         request(17, Request::Plugin(PluginRequest::Params(PLUGIN))),
         request(18, Request::Plugin(PluginRequest::State(PLUGIN))),
+        request(
+            18,
+            Request::Plugin(PluginRequest::PutState(Chunk {
+                offset: 0,
+                total: 4_194_304,
+                data: vec![1; 32],
+            })),
+        ),
+        request(
+            18,
+            Request::Plugin(PluginRequest::GetState {
+                state: StateHash::of(&[1, 2, 3]),
+                offset: 65_536,
+            }),
+        ),
         request(22, Request::Plugin(PluginRequest::OpenEditor(PLUGIN))),
         request(23, Request::Plugin(PluginRequest::CloseEditor(PLUGIN))),
         request(
@@ -364,7 +379,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             7,
             Response::Subscribed(Subscribed {
                 revision: Revision(44),
-                snapshot: Some(Box::new(example_show())),
+                snapshot: Some(Box::new(wire_show())),
             }),
         ),
         response(
@@ -421,7 +436,20 @@ fn engine_messages() -> Vec<EngineMessage> {
                 },
             ]),
         ),
-        response(14, Response::PluginState(vec![1, 2, 3])),
+        response(
+            14,
+            Response::PluginState(PluginState::named(StateRef::of(&[1, 2, 3]))),
+        ),
+        response(14, Response::PluginState(PluginState::default())),
+        response(
+            14,
+            Response::StateChunk(Chunk {
+                offset: 65_536,
+                total: 4_194_304,
+                data: vec![7; 16],
+            }),
+        ),
+        response(14, Response::Failed(Failure::StateNotFound)),
         response(15, Response::Plugins(vec![])),
         response(16, Response::Failed(Failure::NotInControl)),
         response(17, Response::Failed(Failure::NotProtected)),
@@ -518,7 +546,7 @@ fn engine_messages() -> Vec<EngineMessage> {
         }),
         EngineMessage::Delta(Delta {
             revision: Revision(47),
-            change: Change::Show(Box::new(example_show())),
+            change: Change::Show(Box::new(wire_show())),
         }),
         EngineMessage::Meters(MeterFrame {
             strips: vec![StripMeters {
@@ -810,7 +838,7 @@ fn all_edits() -> Vec<Edit> {
         Edit::SetReceiveDelay(ReceiveDelay::DEFAULT),
         Edit::SetPluginState {
             fx: PLUGIN,
-            state: vec![0xca, 0xfe],
+            state: PluginState::named(StateRef::of(&[0xca, 0xfe])),
         },
         Edit::SetLatencyReserve {
             fx: PLUGIN,
@@ -992,11 +1020,27 @@ fn every_message_round_trips_and_matches_the_schema() {
     );
 }
 
+/// The example show in the wire form: its plug-in states by reference, as
+/// snapshots and deltas carry it.
+fn wire_show() -> lambda_model::Show {
+    let mut show = example_show();
+    for state in show.states_mut() {
+        state.detach();
+    }
+    show
+}
+
+/// Both forms of a show match the schema: the document form (states as
+/// bytes, as every older document) and the wire form (states by
+/// reference).
 #[test]
 fn example_show_matches_the_schema() {
     let bytes = cbor::encode(&example_show());
     assert_matches_schema("lambda", &bytes, "the example show");
     assert_matches_schema("show", &bytes, "the example show");
+    let wire = cbor::encode(&wire_show());
+    assert_ne!(wire, bytes, "the states differ");
+    assert_matches_schema("show", &wire, "the example show in the wire form");
 }
 
 /// The schema is not a catch-all: it rejects a message that breaks it.
@@ -1613,7 +1657,7 @@ mod presets {
     fn plugin(state: usize) -> PresetFx {
         let mut fx = PresetFx::of(&example::example_plugin());
         if let Some(data) = &mut fx.plugin {
-            data.state = vec![0x5a; state];
+            data.state = vec![0x5a; state].into();
         }
         fx
     }
@@ -1754,39 +1798,51 @@ mod presets {
         assert!(!PresetFilter::Strip.matches(reverb));
     }
 
-    /// Every valid preset travels in one message: the largest plug-in
-    /// state, and a preset at the size limit, in a get answer and in a
-    /// save request. A full page of entries with the longest names fits
-    /// too.
+    /// Every valid preset travels in one message, in the wire form (its
+    /// states by reference): a strip of plug-ins with the largest states,
+    /// and a preset at the size limit, in a get answer and in a save
+    /// request. A full page of entries with the longest names fits too.
     #[test]
     fn the_largest_presets_and_pages_fit_one_message() {
+        let wire = |mut preset: Preset| {
+            for state in preset.states_mut() {
+                state.detach();
+            }
+            preset
+        };
         let mut largest = presets().remove(0);
         largest.body = PresetBody::Strip(StripPreset {
-            inserts: vec![Some(plugin(MAX_PLUGIN_STATE_BYTES)); 3],
+            inserts: vec![Some(plugin(MAX_PLUGIN_STATE_BYTES)); 8],
             input: None,
             label: None,
         });
         assert_eq!(largest.validate(), Ok(()));
-        // A fourth plug-in whose state fills the preset to the limit. Its
-        // state length head grows from 1 to 5 bytes.
-        let mut at_limit = largest.clone();
-        let state_at_limit = |preset: &mut Preset, state: usize| {
-            if let PresetBody::Strip(strip) = &mut preset.body {
-                strip.inserts.truncate(3);
-                strip.inserts.push(Some(plugin(state)));
+        let largest = wire(largest);
+        // Plug-in values fill the wire form to the limit, 10 bytes each.
+        let with_values = |count: u32| {
+            let mut preset = presets().remove(0);
+            let mut fx = plugin(0);
+            if let Some(data) = &mut fx.plugin {
+                data.values.0 = (0..count)
+                    .map(|n| (lambda_model::PluginParamId(65_536 + n), 0.1))
+                    .collect();
             }
+            preset.body = PresetBody::Fx(fx);
+            preset
         };
-        state_at_limit(&mut at_limit, 0);
-        let state = MAX_PRESET_BYTES - cbor::encode(&at_limit).len() - 4;
-        state_at_limit(&mut at_limit, state);
-        assert_eq!(cbor::encode(&at_limit).len(), MAX_PRESET_BYTES);
-        assert_eq!(at_limit.validate(), Ok(()));
-        let mut past = at_limit.clone();
-        state_at_limit(&mut past, state + 1);
-        assert_eq!(
-            past.validate(),
-            Err(lambda_model::PresetError::Size(MAX_PRESET_BYTES + 1))
+        let base = cbor::encode(&with_values(65_536)).len();
+        let count = 65_536 + u32::try_from((MAX_PRESET_BYTES - base) / 10).unwrap();
+        let at_limit = with_values(count);
+        let size = cbor::encode(&at_limit).len();
+        assert!(
+            size <= MAX_PRESET_BYTES && size + 10 > MAX_PRESET_BYTES,
+            "{size}"
         );
+        assert_eq!(at_limit.validate(), Ok(()));
+        assert!(matches!(
+            with_values(count + 1).validate(),
+            Err(lambda_model::PresetError::Size(_))
+        ));
         for preset in [largest, at_limit] {
             let answer = EngineMessage::Response(
                 RequestId(u32::MAX),

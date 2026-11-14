@@ -1,7 +1,10 @@
 //! An engine that follows the engine in control: a snapshot, then
-//! contiguous deltas, applied to its own engine. The same link carries its
-//! status and its claim of control to the engine in control.
+//! contiguous deltas, applied to its own engine. A change that names a
+//! plug-in state that the engine does not have waits, with every later
+//! change, until the follower has fetched the state by hash. The same link
+//! carries its status and its claim of control to the engine in control.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,11 +13,11 @@ use std::time::{Duration, Instant};
 use lambda_client::{Connection, ConnectionState, FileStore, RemoteLink};
 use lambda_engine::EngineControl;
 use lambda_engine::control::Outgoing;
-use lambda_model::Change;
+use lambda_model::{Change, StateRef};
 use lambda_protocol::{
     Capabilities, ClientHello, ClientMessage, EngineMessage, NotReady, PROTOCOL_VERSION,
-    PeerRequest, PeerStatus, RedundancyState, Request, RequestId, Response, Revision, RunId,
-    StateMode, Subscribe,
+    PeerRequest, PeerStatus, PluginRequest, RedundancyState, Request, RequestId, Response,
+    Revision, RunId, StateMode, Subscribe,
 };
 
 /// How long a follower waits before it takes a new snapshot after a change
@@ -134,10 +137,19 @@ enum Phase {
     Waiting,
     /// The snapshot request is sent.
     Subscribing { request: RequestId, since: Instant },
-    /// The show is the other engine's at `revision`.
+    /// The follower has every change of the other engine up to `revision`:
+    /// applied, or waiting for a plug-in state in `pending`.
     Synced { revision: Revision },
     /// A change did not apply. A new snapshot follows at `retry`.
     Diverged { reason: String, retry: Instant },
+}
+
+/// A plug-in state that the follower fetches in chunks.
+#[derive(Debug)]
+struct Fetch {
+    request: RequestId,
+    state: StateRef,
+    bytes: Vec<u8>,
 }
 
 /// The follow state of an engine that is not in control. Control thread.
@@ -164,6 +176,13 @@ pub(crate) struct Follower {
     /// The other engine released control after this revision.
     released: Option<Revision>,
     next_request: u32,
+    /// Changes in order, from the snapshot or the deltas, that wait for
+    /// their plug-in states.
+    pending: VecDeque<(Change, Revision)>,
+    /// The state that the follower fetches now.
+    fetch: Option<Fetch>,
+    /// The states that the first pending change still needs.
+    missing: u32,
 }
 
 impl Follower {
@@ -182,6 +201,9 @@ impl Follower {
             next_claim: now,
             released: None,
             next_request: 0,
+            pending: VecDeque::new(),
+            fetch: None,
+            missing: 0,
         }
     }
 
@@ -240,6 +262,14 @@ impl Follower {
         self.leader_capabilities = None;
         self.sent = None;
         self.claim = None;
+        self.drop_pending();
+    }
+
+    /// Drops the changes that wait for states, and the fetch.
+    fn drop_pending(&mut self) {
+        self.pending.clear();
+        self.fetch = None;
+        self.missing = 0;
     }
 
     fn receive(
@@ -285,7 +315,11 @@ impl Follower {
                     return;
                 };
                 if delta.revision == revision.next() {
-                    self.apply(delta.change, delta.revision, control, now, out);
+                    self.phase = Phase::Synced {
+                        revision: delta.revision,
+                    };
+                    self.pending.push_back((delta.change, delta.revision));
+                    self.drain(control, now, out);
                 } else {
                     self.subscribe(now);
                 }
@@ -311,6 +345,10 @@ impl Follower {
             }
             return;
         }
+        if self.fetch.as_ref().is_some_and(|fetch| fetch.request == id) {
+            self.fetched(response, control, now, out);
+            return;
+        }
         let Phase::Subscribing { request, .. } = self.phase else {
             return;
         };
@@ -320,7 +358,13 @@ impl Follower {
         match response {
             Response::Subscribed(subscribed) => match subscribed.snapshot {
                 Some(show) => {
-                    self.apply(Change::Show(show), subscribed.revision, control, now, out);
+                    self.drop_pending();
+                    self.phase = Phase::Synced {
+                        revision: subscribed.revision,
+                    };
+                    self.pending
+                        .push_back((Change::Show(show), subscribed.revision));
+                    self.drain(control, now, out);
                 }
                 None => self.diverge("the other engine sent no snapshot".into(), now),
             },
@@ -329,6 +373,85 @@ impl Follower {
                 now,
             ),
         }
+    }
+
+    /// Applies the pending changes in order while the engine has every
+    /// state that they name; else fetches the first missing state.
+    fn drain(&mut self, control: &mut EngineControl, now: Instant, out: &mut Vec<Outgoing>) {
+        while let Some((change, _)) = self.pending.front() {
+            let missing = control.missing_states(change);
+            self.missing = u32::try_from(missing.len()).unwrap_or(u32::MAX);
+            if let Some(&state) = missing.first() {
+                if self.fetch.is_none() {
+                    self.fetch_chunk(state, Vec::new(), now);
+                }
+                return;
+            }
+            if let Some((change, revision)) = self.pending.pop_front() {
+                self.apply(change, revision, control, now, out);
+            }
+        }
+    }
+
+    /// Asks for the next chunk of `state`, after the `bytes` that came.
+    fn fetch_chunk(&mut self, state: StateRef, bytes: Vec<u8>, now: Instant) {
+        let request = self.request(Request::Plugin(PluginRequest::GetState {
+            state: state.hash,
+            offset: bytes.len() as u64,
+        }));
+        match request {
+            Some(request) => {
+                self.fetch = Some(Fetch {
+                    request,
+                    state,
+                    bytes,
+                });
+            }
+            None => self.diverge("the state request was not sent".into(), now),
+        }
+    }
+
+    /// Takes one chunk of the state that the follower fetches. The whole
+    /// state goes to the engine's store if its hash is the one named.
+    fn fetched(
+        &mut self,
+        response: Response,
+        control: &mut EngineControl,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) {
+        let Some(Fetch {
+            state, mut bytes, ..
+        }) = self.fetch.take()
+        else {
+            return;
+        };
+        let chunk = match response {
+            Response::StateChunk(chunk)
+                if chunk.offset == bytes.len() as u64
+                    && chunk.total == u64::from(state.size)
+                    && !chunk.data.is_empty() =>
+            {
+                chunk
+            }
+            other => {
+                return self.diverge(
+                    format!(
+                        "the other engine did not send state {:?}: {other:?}",
+                        state.hash
+                    ),
+                    now,
+                );
+            }
+        };
+        bytes.extend_from_slice(&chunk.data);
+        if (bytes.len() as u64) < chunk.total {
+            return self.fetch_chunk(state, bytes, now);
+        }
+        if control.put_state(bytes) != state {
+            return self.diverge(format!("state {:?} has another hash", state.hash), now);
+        }
+        self.drain(control, now, out);
     }
 
     /// Applies one change of the engine in control at `revision`.
@@ -342,7 +465,6 @@ impl Follower {
     ) {
         match control.follow(change, now, out) {
             Response::Committed(_) | Response::Accepted(_) => {
-                self.phase = Phase::Synced { revision };
                 self.applied = self.run.map(|run| (run, revision));
             }
             Response::Rejected(rejected) => {
@@ -362,6 +484,7 @@ impl Follower {
     }
 
     fn diverge(&mut self, reason: String, now: Instant) {
+        self.drop_pending();
         self.phase = Phase::Diverged {
             reason,
             retry: now + RETRY,
@@ -430,7 +553,9 @@ impl Follower {
     /// at, while it is synced on the current link.
     pub(crate) fn synced(&self) -> Option<(RunId, Revision)> {
         match self.phase {
-            Phase::Synced { revision } => self.run.map(|run| (run, revision)),
+            Phase::Synced { revision } if self.pending.is_empty() => {
+                self.run.map(|run| (run, revision))
+            }
             _ => None,
         }
     }
@@ -455,6 +580,9 @@ impl Follower {
         }
         match &self.phase {
             Phase::Diverged { reason, .. } => reasons.push(NotReady::Diverged(reason.clone())),
+            Phase::Synced { .. } if !self.pending.is_empty() => {
+                reasons.push(NotReady::States(self.missing));
+            }
             Phase::Hello { .. } | Phase::Waiting | Phase::Subscribing { .. }
                 if self.link_down.is_none() =>
             {
