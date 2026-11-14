@@ -87,6 +87,7 @@ pub use strip::{
     SourceSide, Strip, Tap, channel_count,
 };
 pub use template::{ChannelTemplate, MAX_TEMPLATE_INSERTS, TemplateFx};
+pub use validate::MAX_TEXT_BYTES;
 
 /// The `lambda-dsp` types that the model uses in its public API.
 pub use lambda_dsp::base::StereoMode;

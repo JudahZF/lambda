@@ -375,6 +375,9 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             "The plug-in states of the show have {} MiB together, too many",
             bytes.div_ceil(1024 * 1024)
         ),
+        ModelError::TextSize(bytes) => {
+            format!("A name or note has {bytes} bytes, too many")
+        }
         ModelError::LatencyReserve { fx: id, frames } => format!(
             "The latency reserve of {} is {frames} frames, too large",
             fx(*id)

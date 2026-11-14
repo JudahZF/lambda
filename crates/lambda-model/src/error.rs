@@ -405,9 +405,14 @@ pub enum ModelError {
     #[error("a scope rule for {0:?} is not valid")]
     #[n(58)]
     FxRule(#[n(0)] FxId),
-    /// The different plug-in states of the show have more bytes together
-    /// than `MAX_SHOW_STATE_BYTES`.
+    /// The plug-in states of the show, each counted once for each instance
+    /// that holds it, have more bytes together than `MAX_SHOW_STATE_BYTES`.
     #[error("the plug-in states of the show have {0} bytes together, too many")]
     #[n(59)]
     ShowStateSize(#[n(0)] u64),
+    /// A name, label or note has more bytes than `MAX_TEXT_BYTES`: the
+    /// bytes of the longest one.
+    #[error("a text of the show has {0} bytes, too many")]
+    #[n(90)]
+    TextSize(#[n(0)] u32),
 }

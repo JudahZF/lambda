@@ -975,6 +975,8 @@ fn all_model_errors() -> Vec<ModelError> {
             columns: 17,
         },
         ModelError::TooManyLayers(65),
+        ModelError::ShowStateSize(130_000_000),
+        ModelError::TextSize(5000),
         ModelError::NotFound(ObjectRef::Layer(FRONT)),
         ModelError::OutOfRange {
             target: ParamRef::Plugin(PLUGIN, PluginParamId(u32::MAX)),

@@ -1395,4 +1395,6 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [54, signal, bus-id]                    ; DuplicateSignalBus
             / [58, fx-id]                             ; FxRule: an FX twice in a scope, or a group
                                                       ; other than inserts
-            / [59, u64]                               ; ShowStateSize: bytes of all states
+            / [59, u64]                               ; ShowStateSize: bytes of all states,
+                                                      ; once for each instance
+            / [90, u32]                               ; TextSize: bytes of the longest text

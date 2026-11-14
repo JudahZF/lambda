@@ -70,10 +70,11 @@ impl<'b, C> Decode<'b, C> for ParamValues {
 /// The most bytes of one plug-in state blob: 16 MiB.
 pub const MAX_PLUGIN_STATE_BYTES: usize = 16 * 1024 * 1024;
 
-/// The most bytes of all different plug-in states of one show together:
-/// 120 MiB. With the snapshot limit (1 MiB) the show document stays under
-/// its file and transfer limit (128 MiB), and the engine's memory for one
-/// show's states is bounded.
+/// The most bytes of the plug-in states of one show together, each state
+/// counted once for each instance that holds it: 120 MiB. The show
+/// document holds the bytes once for each instance, so with the snapshot
+/// limit (1 MiB) it stays under its file and transfer limit (128 MiB), and
+/// the engine's memory for one show's states is bounded.
 pub const MAX_SHOW_STATE_BYTES: u64 = 120 * 1024 * 1024;
 
 /// The SHA-256 of a plug-in state's bytes: the state's identity on the
