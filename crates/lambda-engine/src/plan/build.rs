@@ -620,7 +620,8 @@ impl Plan {
         &self.config
     }
 
-    /// The longest compensated path from an input to an output, in frames.
+    /// The largest compensated path latency of the alignment groups, in
+    /// frames.
     pub fn latency(&self) -> u32 {
         self.layout.latency()
     }

@@ -38,8 +38,9 @@
 //!    and copies it into the output ring.
 //!    The I/O callback plays it at block N+1.
 //!
-//! So the engine adds one block of latency. The declared latency is one
-//! block plus the longest compensated path to an output.
+//! So the engine adds one block of latency. Each output alignment group
+//! plays at one block plus its longest compensated path (or its fixed
+//! latency); the declared latency is the largest of them.
 //!
 //! # One transaction
 //!

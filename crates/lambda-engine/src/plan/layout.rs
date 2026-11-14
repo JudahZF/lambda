@@ -476,8 +476,8 @@ impl Layout {
     }
 
     /// The largest compensated path latency of the alignment groups, in
-    /// frames ([`Plan::group_latencies`](super::Plan::group_latencies)). The declared engine latency is one
-    /// block plus this.
+    /// frames ([`Plan::group_latencies`](super::Plan::group_latencies)).
+    /// The declared engine latency is one block plus this.
     pub fn latency(&self) -> u32 {
         self.latency
     }

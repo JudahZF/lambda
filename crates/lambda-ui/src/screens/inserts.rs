@@ -176,6 +176,37 @@ fn two_step_row(cx: &mut Cx<'_>, ui: &mut Ui, this: Armed, label: &str, confirm:
     confirming
 }
 
+/// Latency compensation, `✓` while on, for an FX with latency that is
+/// not disabled: a native kind with latency at the show rate, or a plug-in
+/// (its rack has latency). While it is off, a line says what that costs.
+/// Returns true when a click sent the switch (a new plan).
+fn compensation_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, fx: &FxInstance) -> bool {
+    let latency = fx.kind == FxKind::Plugin || fx.kind.latency(show.rate) > 0;
+    if !latency || fx.disabled {
+        return false;
+    }
+    let mark = if fx.uncompensated { "" } else { "✓" };
+    if list_row(ui, "Latency compensation", mark, false, cx.online)
+        .on_hover_text("On: the other paths wait for this FX, so every sum stays aligned")
+        .clicked()
+    {
+        cx.transact(vec![Edit::SetFxUncompensated {
+            fx: fx.id,
+            uncompensated: !fx.uncompensated,
+        }]);
+        return true;
+    }
+    if fx.uncompensated {
+        note(
+            ui,
+            "Off: the strip arrives late by this FX's latency. Where the same \
+             signal reaches a sum by two paths, it can comb.",
+            Token::Warn,
+        );
+    }
+    false
+}
+
 /// The insert menu of `slot`. Returns the overlay that shows next: the
 /// menu itself, another popover, or none when the menu closes.
 pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Option<Overlay> {
@@ -211,29 +242,8 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
         }]);
         return None;
     }
-    // A native kind with latency at the show rate, or a plug-in (its rack
-    // has latency). The switch is structure: a new plan.
-    let latency = fx.kind == FxKind::Plugin || fx.kind.latency(show.rate) > 0;
-    if latency && !fx.disabled {
-        let mark = if fx.uncompensated { "" } else { "✓" };
-        if list_row(ui, "Latency compensation", mark, false, online)
-            .on_hover_text("On: the other paths wait for this FX, so every sum stays aligned")
-            .clicked()
-        {
-            cx.transact(vec![Edit::SetFxUncompensated {
-                fx: id,
-                uncompensated: !fx.uncompensated,
-            }]);
-            return None;
-        }
-        if fx.uncompensated {
-            note(
-                ui,
-                "Off: the strip arrives late by this FX's latency. Where the same \
-                 signal reaches a sum by two paths, it can comb.",
-                Token::Warn,
-            );
-        }
+    if compensation_row(ui, cx, show, fx) {
+        return None;
     }
     if list_row(ui, "Copy", "", false, true).clicked() {
         copy(cx, show, slot);
