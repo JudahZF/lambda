@@ -354,7 +354,13 @@ host (architecture section 8.4):
   worker faults, fallbacks and replacements, and the latency that the
   plug-ins report. `Fallback(Latency)` tells the operator that the plug-ins
   report more latency than the rack's reserve: raise the reserve with
-  `Edit::SetLatencyReserve` (a recompile) to bring the rack back.
+  `Edit::SetLatencyReserve` (a recompile) to bring the rack back. Each
+  entry also has the rack's worker window in ns (`window_ns`; 0 from an
+  engine that does not send it) and the worker's time for one block over
+  the last second (`time`: the 99th percentile and the largest, in ns;
+  absent before the first time). The time is one time for the whole rack,
+  not one for each plug-in. A client warns when the largest time is above
+  70 % of the window.
 - `redundancy`: absent on a standalone engine. The protected group, this
   engine's side (`main` or `backup`), the state (`in-control` or
   `following`) and, for an engine that follows, why it is not ready: `Link`

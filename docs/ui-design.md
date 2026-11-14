@@ -642,7 +642,15 @@ an ellipsis. A plug-in's page (`screens/plugin.rs`) has, in order:
   recompiles" (a new reserve recompiles the show), and under it one line:
   the latency that the rack's plug-ins report and the latency that the rack
   declares (one block and the reserves), in frames and ms, in the warning
-  token with a note when the report is above the reserve;
+  token with a note when the report is above the reserve; and one line for
+  the rack's time for a block as a part of its window, from the host
+  report: "Rack time 212 µs of 300 µs, 70 % · peak 251 µs, 83 %" (the 99th
+  percentile and the largest time of the last second). The lane gives one
+  time for the whole rack, so a rack of more plug-ins says "Rack time (all
+  3 plug-ins)"; there is no split per plug-in. Before the first time:
+  "Rack time: no block time yet · window 300 µs". In the warning token
+  with a note when the peak is above 70 % of the window. No other screen
+  shows rack times;
 - "Store state in show": the engine keeps a plug-in's state in the show
   only when a client asks (`PluginRequest::State`; it commits
   `SetPluginState` when the state changed), and when the plug-in's window

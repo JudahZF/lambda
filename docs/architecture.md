@@ -464,7 +464,18 @@ code.
   signal and keeps running.
 - **Report.** The engine counts misses, worker faults, fallbacks and
   replacements per rack, with the reported latency and the state
-  (`EngineControl::racks`, `HostReport::racks`).
+  (`EngineControl::racks`, `HostReport::racks`). The report also has the
+  rack's window (`RackReport::window_ns`) and the worker's time for a
+  block over the last period (`RackReport::time`: the 99th percentile and
+  the largest, claim to completion). Each valid read gives the block's
+  time (`Read::Ready::time`); the rack keeps it in a 2 µs histogram on the
+  DSP worker (no allocation, no atomic per bucket) and publishes the
+  period's two values in one atomic at the end of each period: one second
+  of blocks (`rate / block`). A period with no time (a rack in fallback, a
+  worker that gives none) publishes none, so the peak falls back after
+  one second. The time is one time for the whole rack: the first
+  segment's claim to its completion, all plug-ins together. There is no
+  split per plug-in.
 - **Admission.** `RackRules` holds what the host qualified. After the DSP
   budget, admission refuses (with the plug-ins as objects): a block over
   256 frames (`RackBlock`), more than 64 racks (`Racks`), more than 8
@@ -488,7 +499,9 @@ code.
   plug-ins, so they are placeholders there.
 - **Tests.** `rack::fake::FakeRacks` is an in-process host whose workers
   run inside the wake, so offline renders with racks are deterministic for
-  any worker count. It can crash, hang and change its latency.
+  any worker count. It can crash, hang, change its latency and take a
+  time for each block (`FakeRack::set_time`: a time over the window is a
+  miss).
 
 ### 5.2 Meters and the analyser
 
@@ -1648,8 +1661,10 @@ time exactly. No allocation, no lock. The lane also keeps its window
 there. `Plugins::take_block_times(strip)` reads and clears it on the
 control thread (the block count, the largest time, the 99th percentile
 to 2 µs, the window). The lane gives one time for the whole first
-segment, not one for each plug-in. Only the compatibility check reads it
-today.
+segment, not one for each plug-in. Only the compatibility check reads
+this histogram. The lane also gives each time to the engine
+(`Read::Ready::time`), which keeps its own per-period histogram for the
+rack report (section 5.1, "Report").
 
 **Replacement.** A miss or a fault closes the lane's gate, and the lane asks
 for a quiet bank. When it is quiet, the supervisor stops the first
