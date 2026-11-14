@@ -852,7 +852,7 @@ impl Source {
                 from.mute.apply(side);
             }
         }
-        if !(self.rise.settled()).is_some_and(|gain| gain.to_bits() == 1.0_f32.to_bits()) {
+        if (self.rise.settled()).is_none_or(|gain| gain.to_bits() != 1.0_f32.to_bits()) {
             linked_gain(scratch, || self.rise.next_gain());
         }
         for (side, delay) in scratch.iter_mut().zip(&mut self.delay).take(channels) {

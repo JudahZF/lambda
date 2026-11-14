@@ -1074,10 +1074,7 @@ impl Plan {
                     OutputSignal::Cue => {
                         copy_out(&mut output, plan, &cue.bus);
                         let fade = &mut state.borrow_mut().fade;
-                        if !fade
-                            .settled()
-                            .is_some_and(|gain| gain.to_bits() == 1.0_f32.to_bits())
-                        {
+                        if (fade.settled()).is_none_or(|gain| gain.to_bits() != 1.0_f32.to_bits()) {
                             let sides =
                                 plan.first..plan.first + plan.channels.min(cue.bus.channels());
                             for frame in 0..output.frames() {
@@ -1335,7 +1332,7 @@ impl Plan {
             for (to, from) in bus.iter_mut().zip(self.listen.key.borrow().iter()) {
                 to.copy_from_slice(from);
             }
-        } else if !(normal.settled()).is_some_and(|gain| gain.to_bits() == 1.0_f32.to_bits()) {
+        } else if (normal.settled()).is_none_or(|gain| gain.to_bits() != 1.0_f32.to_bits()) {
             linked_gain(bus, || normal.next_gain());
         }
         monitor.mono(bus);
@@ -1385,10 +1382,7 @@ impl Plan {
             for (destination, source) in scratch.iter_mut().zip(signal) {
                 destination.copy_from_slice(source);
             }
-            if !fade
-                .settled()
-                .is_some_and(|gain| gain.to_bits() == 1.0_f32.to_bits())
-            {
+            if (fade.settled()).is_none_or(|gain| gain.to_bits() != 1.0_f32.to_bits()) {
                 linked_gain(scratch, || fade.next_gain());
             }
             let sides = signal.channels();
