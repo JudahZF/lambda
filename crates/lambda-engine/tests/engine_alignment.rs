@@ -47,9 +47,7 @@ impl Build {
 
     fn channel(&mut self) -> ChannelId {
         let id = ChannelId::generate();
-        self.show
-            .channels
-            .push(Channel::new(id, "Ch", Width::Mono));
+        self.show.channels.push(Channel::new(id, "Ch", Width::Mono));
         self.show.patch.inputs.push(InputPatch {
             channel: id,
             side: SourceSide::A,
@@ -61,12 +59,9 @@ impl Build {
 
     fn bus(&mut self) -> BusId {
         let id = BusId::generate();
-        self.show.buses.push(Bus::new(
-            id,
-            BusPreset::Aux,
-            Width::Mono,
-            BusProfile::In32,
-        ));
+        self.show
+            .buses
+            .push(Bus::new(id, BusPreset::Aux, Width::Mono, BusProfile::In32));
         id
     }
 
@@ -474,7 +469,8 @@ fn a_fixed_latency_holds_the_group_through_an_edit() {
     };
     let plain = render(&show, 2, sine, 3 * BLOCKS, &[]);
     let edited = render(&show, 2, sine, 3 * BLOCKS, &[(BLOCKS, &add_limiter)]);
-    let same = (plain.channel(1).iter().zip(edited.channel(1))).all(|(a, b)| a.to_bits() == b.to_bits());
+    let same =
+        (plain.channel(1).iter().zip(edited.channel(1))).all(|(a, b)| a.to_bits() == b.to_bits());
     assert!(same, "the wedge is bit-identical through the edit");
     assert_ne!(
         plain.channel(0),

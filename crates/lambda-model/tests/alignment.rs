@@ -137,10 +137,7 @@ fn alignment_group_faults() {
     let too_many: Vec<Edit> = (0..=MAX_ALIGNMENT_GROUPS)
         .map(|n| Edit::AddAlignmentGroup(group(AlignmentGroupId::generate(), &format!("{n}"))))
         .collect();
-    assert_eq!(
-        refused(&too_many),
-        ModelError::TooManyAlignmentGroups(17)
-    );
+    assert_eq!(refused(&too_many), ModelError::TooManyAlignmentGroups(17));
     // A group's ID is unique across every object of the show.
     assert_eq!(
         refused(&[Edit::AddAlignmentGroup(group(
@@ -198,13 +195,11 @@ fn compensation_off_is_kept_by_templates_and_presets() {
             uncompensated: true,
         })],
     };
-    let channel = lambda_model::Channel::new(
-        lambda_model::ChannelId::generate(),
-        "Late",
-        fx.width,
-    );
+    let channel = lambda_model::Channel::new(lambda_model::ChannelId::generate(), "Late", fx.width);
     let id = channel.id;
-    let edits = template.edits(channel, 0, lambda_model::FxId::generate).unwrap();
+    let edits = template
+        .edits(channel, 0, lambda_model::FxId::generate)
+        .unwrap();
     show.apply(&edits).unwrap();
     let inserts = show.strip(StripRef::Channel(id)).unwrap().inserts();
     let made: &FxInstance = show.fx(inserts[0].unwrap()).unwrap();

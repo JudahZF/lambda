@@ -2526,7 +2526,11 @@ fn alignment_groups_round_trip_and_match_the_schema() {
         label: None,
     });
     round_trip(&strip);
-    assert_matches_schema("preset-body", &cbor::encode(&strip), "an uncompensated preset FX");
+    assert_matches_schema(
+        "preset-body",
+        &cbor::encode(&strip),
+        "an uncompensated preset FX",
+    );
 
     let edits = vec![
         Edit::AddAlignmentGroup(AlignmentGroup {
@@ -2581,7 +2585,11 @@ fn alignment_groups_round_trip_and_match_the_schema() {
     for error in &errors {
         round_trip(error);
     }
-    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "alignment errors");
+    assert_matches_schema(
+        "[* model-error]",
+        &cbor::encode(&errors),
+        "alignment errors",
+    );
 
     let groups = vec![
         GroupLatency {
@@ -2600,7 +2608,11 @@ fn alignment_groups_round_trip_and_match_the_schema() {
     for group in &groups {
         round_trip(group);
     }
-    assert_matches_schema("[* group-latency]", &cbor::encode(&groups), "group latencies");
+    assert_matches_schema(
+        "[* group-latency]",
+        &cbor::encode(&groups),
+        "group latencies",
+    );
     let reasons = vec![
         NotReady::GroupLatency {
             group: Some(HOUSE),
@@ -2616,5 +2628,9 @@ fn alignment_groups_round_trip_and_match_the_schema() {
     for reason in &reasons {
         round_trip(reason);
     }
-    assert_matches_schema("[* not-ready]", &cbor::encode(&reasons), "group latency reasons");
+    assert_matches_schema(
+        "[* not-ready]",
+        &cbor::encode(&reasons),
+        "group latency reasons",
+    );
 }
