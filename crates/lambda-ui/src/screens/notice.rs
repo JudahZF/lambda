@@ -3,9 +3,9 @@
 use egui::{Align2, Pos2, Sense, Ui};
 use lambda_model::{
     BusId, BusParam, ChannelParam, CueParam, Edit, FxId, GeneratorParam, InsertSlot, IoChannel,
-    MAX_DCAS, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS, ModelError, ObjectRef,
-    ParamRef, STRIP_INSERTS, SceneId, SendParam, Show, Signal, SourceSide, StreamId, StripRef,
-    TalkbackParam, TemplateId,
+    MAX_DCAS, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_LOUDNESS_TAPS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS,
+    ModelError, ObjectRef, ParamRef, STRIP_INSERTS, SceneId, SendParam, Show, Signal, SourceSide,
+    StreamId, StripRef, TalkbackParam, TemplateId,
 };
 use lambda_protocol::{
     ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, ProtectSide,
@@ -412,6 +412,10 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
         ModelError::TooManySoftKeys(count) => {
             format!("the show has {count} soft keys, at most {MAX_SOFT_KEYS}")
         }
+        ModelError::LoudnessTaps(count) => format!(
+            "the show meters {count} taps or one tap twice; at most {MAX_LOUDNESS_TAPS}, each once"
+        ),
+        ModelError::LoudnessMark => "a loudness target or true-peak limit is out of range".into(),
         ModelError::SoftKeyAction(id) => format!(
             "the action of {} does not fit its target",
             name(ObjectRef::SoftKey(*id))

@@ -29,13 +29,14 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lambda_model::{
-    Edit, FxId, FxKind, InsertSlot, ModelError, ObjectRef, PluginParamId, Show, StripRef,
+    Edit, FxId, FxKind, InsertSlot, LoudnessTap, ModelError, ObjectRef, PluginParamId, Show,
+    StripRef,
 };
 use lambda_protocol::{
     Aes67Report, Capabilities, Delta, DspLoad, EditorState, EngineHello, EngineMessage, Failure,
-    HostEffect, HostReport, HostRequest, HostSettings, MeterFrame, NotReady, PluginRequest, Reason,
-    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, Spectrum, SpectrumTap,
-    StateMode, TapLimit, Telemetry,
+    Goniometer, HostEffect, HostReport, HostRequest, HostSettings, LoudnessMeter, MeterFrame,
+    NotReady, PluginRequest, Reason, RefusalReason, Rejected, Request, RequestId, Response,
+    Revision, RunId, Spectrum, SpectrumTap, StateMode, TapLimit, Telemetry,
 };
 
 use crate::meters::{FxLevels, Levels, MeterId, Peak, StripLevels};
@@ -53,8 +54,8 @@ pub enum Pending {
     Set,
     /// A show request. Its response waits for [`Mirror::take_answer`].
     Show,
-    /// A scene request. Its result comes as a delta; a failure becomes the
-    /// notice.
+    /// A scene request, or a loudness request. A scene's result comes as a
+    /// delta; a failure becomes the notice.
     Scene,
     /// A plug-in request. Its response waits for [`Mirror::take_answer`].
     Plugin,
@@ -90,7 +91,7 @@ impl Pending {
             Request::Set(_) | Request::ClearSolo => Self::Set,
             // A preset answer waits for `take_answer`, as a show answer does.
             Request::Show(_) | Request::Preset(_) => Self::Show,
-            Request::Scene(_) => Self::Scene,
+            Request::Scene(_) | Request::Loudness(_) => Self::Scene,
             Request::Plugin(PluginRequest::Picture { .. } | PluginRequest::StopPicture) => {
                 Self::Picture
             }
@@ -243,6 +244,12 @@ pub struct Mirror {
     /// The instance whose key an effect view listens to in the frame
     /// since the session last took it.
     listen: Cell<Option<FxId>>,
+    /// The meters of the metered taps, from the latest frame that had them.
+    loudness: Vec<LoudnessMeter>,
+    goniometer: Option<Goniometer>,
+    /// The metered tap whose goniometer a view showed in the frame since
+    /// the session last took it.
+    goniometer_watch: Cell<Option<LoudnessTap>>,
 }
 
 /// What an open effect view asks to meter: the detail meters of one FX
@@ -477,6 +484,29 @@ impl Mirror {
             .filter(|spectrum| spectrum.tap == tap)
     }
 
+    /// The meters of the metered taps, in show order. Empty before the
+    /// first frame that has them, or on an engine without them.
+    pub fn loudness(&self) -> &[LoudnessMeter] {
+        &self.loudness
+    }
+
+    /// The latest goniometer of `tap`.
+    pub fn goniometer(&self, tap: LoudnessTap) -> Option<&Goniometer> {
+        self.goniometer.as_ref().filter(|gonio| gonio.tap == tap)
+    }
+
+    /// Asks for the goniometer of `tap`. A view calls it in every frame that
+    /// shows it; the session subscribes at its next pump and stops after a
+    /// frame with no call.
+    pub fn watch_goniometer(&self, tap: LoudnessTap) {
+        self.goniometer_watch.set(Some(tap));
+    }
+
+    /// Takes the tap whose goniometer a view showed since the last call.
+    pub(crate) fn take_goniometer_watch(&self) -> Option<LoudnessTap> {
+        self.goniometer_watch.take()
+    }
+
     /// Asks to meter an open effect view. A view calls it in every frame
     /// that it shows; the session subscribes at its next pump and stops
     /// after a frame with no call. The last call of a frame wins.
@@ -709,6 +739,10 @@ impl Mirror {
         if let Some(spectrum) = &frame.spectrum {
             self.spectrum_frame(spectrum, now);
         }
+        if !frame.loudness.is_empty() {
+            self.loudness.clone_from(&frame.loudness);
+        }
+        self.goniometer.clone_from(&frame.goniometer);
     }
 
     fn spectrum_frame(&mut self, spectrum: &Spectrum, now: f64) {
