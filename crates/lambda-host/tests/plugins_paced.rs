@@ -124,6 +124,7 @@ fn start() -> Rig {
         mixed: Vec::new(),
         max_workers: 16,
         worker_cores: true,
+        costs: Vec::new(),
     };
     let offline = Offline::with_racks(
         show,

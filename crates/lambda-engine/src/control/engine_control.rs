@@ -348,6 +348,16 @@ impl EngineControl {
             .map_or_else(Vec::new, |plan| plan.rack_reports())
     }
 
+    /// The measured block time of each rack of the latest committed graph
+    /// that holds one plug-in, by that plug-in: the 99th percentile of its
+    /// last [`crate::rack::MEASURE_BLOCKS`] timed blocks. The host stores
+    /// it as the plug-in's cost. Empty without racks.
+    pub fn rack_measurements(&self) -> Vec<(FxId, std::time::Duration)> {
+        self.plans
+            .back()
+            .map_or_else(Vec::new, |plan| plan.rack_measurements())
+    }
+
     /// Autosave failures, including storage-thread start failures.
     pub fn autosave_failures(&self) -> u64 {
         self.storage_failures

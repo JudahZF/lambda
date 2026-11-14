@@ -244,6 +244,10 @@ pub struct RackReport {
     /// times.
     #[n(8)]
     pub time: Option<RackTime>,
+    /// Key 9: the plug-ins of the rack with no measured cost, in signal
+    /// order. Admission does not count their CPU time.
+    #[cbor(n(9), default, skip_if = "Vec::is_empty")]
+    pub unmeasured: Vec<FxId>,
 }
 
 /// The worker's time for the blocks of one rack in one period, from its

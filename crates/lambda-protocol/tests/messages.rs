@@ -654,6 +654,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                         p99_ns: 212_000,
                         max_ns: 251_500,
                     }),
+                    unmeasured: vec![],
                 },
                 RackReport {
                     fx: vec![PLUGIN, COMP],
@@ -665,6 +666,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     latency: 0,
                     window_ns: 0,
                     time: None,
+                    unmeasured: vec![COMP],
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -676,6 +678,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     latency: 4_096,
                     window_ns: 666_666,
                     time: None,
+                    unmeasured: vec![],
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -687,6 +690,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     latency: 0,
                     window_ns: 666_666,
                     time: None,
+                    unmeasured: vec![],
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -698,6 +702,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     latency: 0,
                     window_ns: 666_666,
                     time: None,
+                    unmeasured: vec![],
                 },
             ],
             redundancy: Some(RedundancyReport {
@@ -721,6 +726,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 (Limit::RackWindow, 137_500, 37_500),
                 (Limit::PluginWorkers, 17, 16),
                 (Limit::PluginCores, 1, 0),
+                (Limit::PluginCost, 452_500, 300_000),
             ]
             .map(|(limit, needed, available)| Reason {
                 limit,

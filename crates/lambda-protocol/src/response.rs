@@ -83,6 +83,12 @@ pub enum Limit {
     /// plug-in workers. Needed 1, available 0.
     #[n(12)]
     PluginCores,
+    /// A rack's worker window, in nanoseconds, with the measured costs of
+    /// its plug-ins: needed is (segments − 1) × hop margin + the floor +
+    /// the stored costs with their margin. The objects are the plug-ins
+    /// with a stored cost.
+    #[n(13)]
+    PluginCost,
 }
 
 /// One reason for a rejection. CDDL `reason`.

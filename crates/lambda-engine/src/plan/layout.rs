@@ -169,6 +169,9 @@ pub(crate) struct RackPlan {
     /// up to the end of `layer`. Admission sets it; until then it is one
     /// block period.
     pub(crate) window: Duration,
+    /// The plug-ins with no measured cost, in insert order. Admission sets
+    /// it.
+    pub(crate) unmeasured: Vec<FxId>,
 }
 
 impl RackPlan {
@@ -501,6 +504,7 @@ fn strip_plans(
                     reserve: plugin.reserve,
                     layer: 0,
                     window: config.period(),
+                    unmeasured: Vec::new(),
                 }),
             }
         }

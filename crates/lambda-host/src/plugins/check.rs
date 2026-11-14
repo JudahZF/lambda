@@ -51,6 +51,8 @@ use super::supervisor::{QUARANTINE_THRESHOLD, lock};
 use super::{BlockTimes, PluginHost, Plugins, RESTART_LIMIT, SupervisorConfig};
 
 /// The version of the report's JSON shape. A change to the shape raises it.
+/// The cost import reads this format too
+/// ([`crate::plugin_settings::PluginSettings::import_costs`]).
 pub const REPORT_FORMAT: u32 = 1;
 
 /// The period of the input sine, in frames: 1.5 kHz at 48 kHz. It divides
@@ -343,6 +345,7 @@ impl Paced {
             mixed: Vec::new(),
             max_workers: 16,
             worker_cores: true,
+            costs: Vec::new(),
         };
         let offline = Offline::with_racks(
             show,

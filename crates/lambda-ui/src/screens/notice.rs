@@ -490,6 +490,11 @@ pub fn reason_text(reason: &Reason) -> String {
             format!("Plug-in workers: needs {needed}, the engine allows {available}")
         }
         Limit::PluginCores => "Plug-in cores: no core is set for plug-in workers".to_owned(),
+        Limit::PluginCost => format!(
+            "Plug-in CPU: the measured time needs {:.3} ms per block, the rack has {:.3} ms. Use a larger block, or fewer plug-ins in this rack",
+            ms(needed),
+            ms(available)
+        ),
     }
 }
 

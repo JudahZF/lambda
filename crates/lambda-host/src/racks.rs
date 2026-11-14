@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lambda_engine::control::ClientId;
-use lambda_engine::rack::RackConfig;
-use lambda_model::FxId;
+use lambda_engine::plan::PlanConfig;
+use lambda_engine::rack::{PluginCost, RackConfig};
+use lambda_model::{FxId, Show};
 use lambda_protocol::{EditorMode, Failure, PluginRequest, RequestId, Response};
 
 use crate::paths::{Paths, PathsError};
@@ -118,6 +119,42 @@ impl PluginSide {
     pub(crate) fn set_settings(&mut self, settings: PluginSettings) {
         if self.settings.is_some() {
             self.settings = Some(settings);
+        }
+    }
+
+    /// Stores the measured block time of each plug-in that runs alone in a
+    /// rack ([`lambda_engine::control::EngineControl::rack_measurements`])
+    /// as its cost, when it has none at the plan's block size and rate,
+    /// and saves the settings if one is new. The running session keeps its
+    /// rules: the next session admits with the cost, so a measurement does
+    /// not refuse an edit of the running show. A failed save keeps the cost
+    /// in memory; the next new cost saves again.
+    pub(crate) fn store_costs(
+        &mut self,
+        paths: &Paths,
+        show: &Show,
+        measured: &[(FxId, Duration)],
+        plan: PlanConfig,
+    ) {
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        let mut added = false;
+        for &(fx, time) in measured {
+            let Some(data) = show.fx(fx).ok().and_then(|fx| fx.plugin.as_deref()) else {
+                continue;
+            };
+            added |= settings.store_cost(PluginCost {
+                class_id: data.plugin.class_id.clone(),
+                version: data.plugin.version.clone(),
+                platform: data.plugin.platform,
+                block: plan.block,
+                rate: plan.rate,
+                time,
+            });
+        }
+        if added {
+            let _ = settings.save(paths);
         }
     }
 

@@ -352,10 +352,12 @@ accepted = {
 ; the block size, available 0. rack-window: ns, needed (segments - 1) x hop
 ; margin + floor. plugin-workers: worker processes (segments) against the cap.
 ; plugin-cores: racks with no plug-in core set; needed 1, available 0.
+; plugin-cost: ns, rack-window's need + the measured plug-in costs x 1.25;
+; objects: the plug-ins with a measured cost.
 limit = &( dsp-budget: 0, io-channels: 1, bus-inputs: 3,
            rate: 4, aes67: 5, racks: 6, rack-plugins: 7, rack-block: 8,
            plugin-platform: 9, rack-window: 10, plugin-workers: 11,
-           plugin-cores: 12 )
+           plugin-cores: 12, plugin-cost: 13 )
 
 reason = {
   0 => limit,
@@ -566,6 +568,8 @@ rack-report = {
   7 => u32,                                   ; worker window, ns; 0: not sent
   ? 8 => rack-time,                           ; last period of about 1 s; absent:
                                               ; no block time yet
+  ? 9 => [+ fx-id],                           ; plug-ins with no measured cost:
+                                              ; admission does not count their CPU
 }
 
 ; The worker's time for one block of the whole rack, claim to completion.

@@ -8,7 +8,9 @@ use std::time::Duration;
 use lambda_dsp::SampleRate;
 use lambda_protocol::{RackFault, RackState, RackTime};
 
-use crate::rack::{DRY_DELAY_CAPACITY, Publish, RackLane, Read, WET_RECOVERY_BLOCKS};
+use crate::rack::{
+    DRY_DELAY_CAPACITY, MEASURE_BLOCKS, Publish, RackLane, Read, WET_RECOVERY_BLOCKS,
+};
 
 use super::Planar;
 use super::state::Compensation;
@@ -37,6 +39,9 @@ pub(crate) struct RackStats {
     /// The block times of the last period (about one second), packed as
     /// `max_ns << 32 | p99_ns`; 0 before the first period with a time.
     time: AtomicU64,
+    /// The 99th percentile of the last [`MEASURE_BLOCKS`] block times, in
+    /// nanoseconds; 0 before the first such span.
+    measured: AtomicU32,
 }
 
 /// A copy of [`RackStats`].
@@ -50,6 +55,8 @@ pub(crate) struct RackCounts {
     pub(crate) latency: u32,
     /// The block times of the last period.
     pub(crate) time: Option<RackTime>,
+    /// The 99th percentile of the last [`MEASURE_BLOCKS`] block times.
+    pub(crate) measured: Option<Duration>,
 }
 
 impl RackStats {
@@ -68,6 +75,10 @@ impl RackStats {
                     let max_ns = u32::try_from(packed >> 32).unwrap_or(u32::MAX);
                     Some(RackTime { p99_ns, max_ns })
                 }
+            },
+            measured: match self.measured.load(Relaxed) {
+                0 => None,
+                nanos => Some(Duration::from_nanos(u64::from(nanos))),
             },
         }
     }
@@ -202,6 +213,8 @@ pub(super) struct Rack {
     dry: Planar,
     /// The block times of this period.
     period_times: Times,
+    /// The block times of this measurement span ([`MEASURE_BLOCKS`]).
+    measure_times: Times,
     /// The blocks of one period: about one second.
     period: u32,
     /// The blocks of this period so far.
@@ -259,6 +272,7 @@ impl Rack {
             wet: Planar::new(channels, frames),
             dry: Planar::new(channels, frames),
             period_times: Times::new(),
+            measure_times: Times::new(),
             period: u32::try_from(usize::try_from(rate.hz()).unwrap_or(usize::MAX) / frames.max(1))
                 .unwrap_or(u32::MAX)
                 .max(1),
@@ -285,6 +299,7 @@ impl Rack {
         self.gate = old.gate;
         self.valid = old.valid;
         std::mem::swap(&mut self.period_times, &mut old.period_times);
+        std::mem::swap(&mut self.measure_times, &mut old.measure_times);
         self.blocks = old.blocks;
         self.latency = old.latency;
         self.over_reserve = old.latency > self.reserve;
@@ -335,6 +350,12 @@ impl Rack {
     /// Records the worker's time for a block.
     fn record(&mut self, time: Duration) {
         self.period_times.record(time);
+        self.measure_times.record(time);
+        if self.measure_times.blocks >= MEASURE_BLOCKS
+            && let Some(time) = self.measure_times.take()
+        {
+            self.stats.measured.store(time.p99_ns, Relaxed);
+        }
     }
 
     /// Takes a fresh worker, or reads the request of the last block.

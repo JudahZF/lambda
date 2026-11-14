@@ -1,7 +1,13 @@
-//! Plug-in CPU in the rack report, with the in-process fake worker
-//! (architecture section 5.1, "Report"): the rack report gives the rack's
-//! window and the worker's time for a block over the last period, from a
-//! slow fake worker.
+//! Plug-in CPU in the rack report and in admission, with the in-process
+//! fake worker (architecture section 5.1, "Admission"):
+//!
+//! - The rack report gives the rack's window and the worker's time for a
+//!   block over the last period, from a slow fake worker.
+//! - A rack that holds one plug-in gives its measured time after
+//!   [`MEASURE_BLOCKS`] blocks, for the host to store as its cost.
+//! - Admission counts the stored costs: a rack whose cost does not fit its
+//!   window is refused with the plug-in and the numbers; the same rack with
+//!   no stored cost is admitted and its plug-in is "not measured".
 
 use std::num::NonZeroU16;
 use std::time::Duration;
@@ -10,13 +16,13 @@ use lambda_dsp::{SampleRate, Width};
 use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels};
 use lambda_engine::rack::fake::{FakeRacks, fake_catalog};
-use lambda_engine::rack::{Qualification, RackConfig, RackRules};
+use lambda_engine::rack::{MEASURE_BLOCKS, PluginCost, Qualification, RackConfig, RackRules};
 use lambda_engine::{FxKinds, StartError};
 use lambda_model::{
-    Channel, ChannelId, ClockSource, DirectTap, FxId, FxInstance, InputPatch, IoChannel,
+    Channel, ChannelId, ClockSource, DirectTap, FxId, FxInstance, InputPatch, IoChannel, ObjectRef,
     OutputPatch, OutputSource, PluginPlatform, Show, ShowId, SourceSide,
 };
-use lambda_protocol::{EditorMode, RackState, RackTime};
+use lambda_protocol::{EditorMode, Limit, RackState, RackTime};
 
 const BLOCK: u16 = 32;
 const FRAMES: usize = BLOCK as usize;
@@ -56,8 +62,8 @@ fn show() -> (Show, FxId) {
     (show, id)
 }
 
-/// Native racks at 32 frames with a 100 µs floor.
-fn rules() -> RackRules {
+/// Native racks at 32 frames with a 100 µs floor, and `costs`.
+fn rules(costs: Vec<PluginCost>) -> RackRules {
     RackRules {
         qualified: vec![Qualification {
             platform: PluginPlatform::Native,
@@ -67,6 +73,20 @@ fn rules() -> RackRules {
         mixed: Vec::new(),
         max_workers: 16,
         worker_cores: true,
+        costs,
+    }
+}
+
+/// The stored cost `time` of the native fake plug-in at 32 frames, 48 kHz.
+fn cost(time: Duration) -> PluginCost {
+    let plugin = &fake_catalog()[0];
+    PluginCost {
+        class_id: plugin.class_id.clone(),
+        version: plugin.version.clone(),
+        platform: plugin.platform,
+        block: BlockFrames::new(BLOCK).unwrap(),
+        rate: SampleRate::Hz48000,
+        time,
     }
 }
 
@@ -104,7 +124,7 @@ fn render(offline: &mut Offline, blocks: usize) {
 #[test]
 fn a_slow_rack_reports_its_time_and_window() {
     let (show, id) = show();
-    let (mut offline, fake) = start(show, rules()).expect("the engine starts");
+    let (mut offline, fake) = start(show, rules(Vec::new())).expect("the engine starts");
     render(&mut offline, PERIOD_BLOCKS + 1);
     let report = offline.control().racks().remove(0);
     assert_eq!(report.state, RackState::Running);
@@ -132,4 +152,52 @@ fn a_slow_rack_reports_its_time_and_window() {
         report.state,
         RackState::Fallback(lambda_protocol::RackFault::Miss)
     );
+}
+
+/// Spec: a rack that holds one plug-in gives the 99th percentile of each
+/// span of [`MEASURE_BLOCKS`] timed blocks, for the host's stored cost; not
+/// before.
+#[test]
+fn a_rack_of_one_plugin_gives_its_measured_time_after_the_measurement_span() {
+    let (show, id) = show();
+    let (mut offline, fake) = start(show, rules(Vec::new())).expect("the engine starts");
+    render(&mut offline, 10);
+    fake.rack(id).unwrap().set_time(Duration::from_micros(150));
+    // The first read after the change returns a block that the worker
+    // made before it, with no time: `span` blocks give `span − 1` times.
+    let span = usize::try_from(MEASURE_BLOCKS).unwrap();
+    render(&mut offline, span);
+    assert_eq!(offline.control().rack_measurements(), []);
+    render(&mut offline, 1);
+    assert_eq!(
+        offline.control().rack_measurements(),
+        [(id, Duration::from_micros(150))]
+    );
+}
+
+/// Spec (decision 4): a rack needs (segments − 1) × hop margin + floor +
+/// Σ stored cost × 1.25 in its window. A stored cost over the window
+/// refuses the show with `PluginCost`, the plug-in and the numbers; the
+/// same rack with no stored cost is admitted and reports its plug-in as
+/// not measured. A cost that fits is admitted and the plug-in is measured.
+#[test]
+fn a_stored_cost_over_the_window_refuses_the_rack_and_no_cost_admits_it() {
+    let (show, id) = show();
+    let Err(StartError::Rejected(reasons)) =
+        start(show.clone(), rules(vec![cost(Duration::from_micros(500))]))
+    else {
+        panic!("a rack whose cost is over its window must be refused");
+    };
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert_eq!(reasons[0].limit, Limit::PluginCost);
+    assert_eq!(reasons[0].needed, 100_000 + 625_000);
+    assert_eq!(reasons[0].available, u64::from(PERIOD_NS));
+    assert_eq!(reasons[0].objects, [ObjectRef::Fx(id)]);
+
+    let (offline, _) = start(show.clone(), rules(Vec::new())).expect("no cost: admitted");
+    assert_eq!(offline.control().racks()[0].unmeasured, [id]);
+
+    let (offline, _) =
+        start(show, rules(vec![cost(Duration::from_micros(400))])).expect("a cost that fits");
+    assert_eq!(offline.control().racks()[0].unmeasured, []);
 }

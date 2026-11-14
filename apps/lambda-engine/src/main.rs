@@ -38,7 +38,7 @@ fn main() -> ExitCode {
 fn run(command: cli::Command) -> Result<()> {
     match command {
         cli::Command::Help => println!("{}", cli::HELP),
-        cli::Command::Serve(options) => serve(options)?,
+        cli::Command::Serve(options) => serve(*options)?,
         cli::Command::Pair(data) => {
             let opened = lambda_host::server::local::open_pairing(&data.resolve()?)?;
             println!(
@@ -200,6 +200,7 @@ fn save_plugin_settings(options: &cli::Serve) -> Result<PluginSettings> {
     if options.plugin_cores.is_some()
         || options.plugin_workers.is_some()
         || !options.qualify.is_empty()
+        || options.plugin_costs.is_some()
     {
         if let Some(cores) = &options.plugin_cores {
             settings.cores.clone_from(cores);
@@ -209,6 +210,13 @@ fn save_plugin_settings(options: &cli::Serve) -> Result<PluginSettings> {
         }
         if !options.qualify.is_empty() {
             settings.table = Some(options.qualify.clone());
+        }
+        if let Some(path) = &options.plugin_costs {
+            let report = std::fs::read_to_string(path)?;
+            let stored = settings
+                .import_costs(&report)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            println!("Imported {stored} plug-in costs from {}.", path.display());
         }
         settings.save(&paths)?;
     }
@@ -254,6 +262,10 @@ fn print_plugins(plugins: &PluginSettings) {
             plugins.cores, plugins.max_workers
         );
     }
+    println!(
+        "Measured plug-in costs: {} (plug-ins without one are admitted, not measured).",
+        plugins.costs.len()
+    );
 }
 
 /// Saves the explicit settings options, so the hello and the listener agree

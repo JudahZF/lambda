@@ -995,6 +995,12 @@ impl Session {
         self.status.latency = self.control.latency();
         self.status.unadmitted = self.control.unadmitted().map(<[_]>::to_vec);
         self.status.racks = self.control.racks();
+        (context.plugins).store_costs(
+            &context.paths,
+            self.control.show(),
+            &self.control.rack_measurements(),
+            self.status.plan,
+        );
         if self.lead.as_ref().is_none_or(JoinHandle::is_finished) {
             return Verdict::Fault;
         }
