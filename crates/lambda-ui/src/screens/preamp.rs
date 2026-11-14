@@ -7,15 +7,21 @@
 //! values from the host report; offline, the show's values, faint.
 //!
 //! Only the owner changes a preamp (decision 11). Elsewhere the part is
-//! read-only and the channel's trim is the control. Phantom power needs a
+//! read-only and the channel's trim is the control.
+//!
+//! The analogue gain, the gain compensation offset of the input (plan F2:
+//! the opposite of the steps that another controller made, shown while it
+//! is not 0) and the channel's trim are three separate values. "Clear
+//! compensation" makes the gain now the reference
+//! (`HostRequest::ClearCompensation`). Phantom power needs a
 //! held press of [`HOLD`] seconds, with its progress on the button; a
 //! click alone does nothing (decision 10).
 
 use egui::{Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{Channel, Edit, IoChannel, Preamp, PreampValue, PreampValues, Show, StripRef};
-use lambda_protocol::{PreampOffer, PreampReport};
+use lambda_protocol::{CompensationReport, HostRequest, PreampOffer, PreampReport, Request};
 
-use crate::app::Cx;
+use crate::app::{Command, Cx};
 use crate::theme::widgets::{ButtonKind, button, note, paint_text, text, toggle, toggle_at};
 use crate::theme::{ROW, Role, Token, radius, space};
 
@@ -39,6 +45,10 @@ pub struct ChannelPreamp<'a> {
     pub report: &'a PreampReport,
     /// The channels that the input feeds, this one too.
     pub channels: usize,
+    /// The channel's input.
+    pub input: IoChannel,
+    /// The gain compensation offset of the input, dB. `None`: 0.
+    pub offset: Option<f32>,
 }
 
 impl ChannelPreamp<'_> {
@@ -62,10 +72,12 @@ fn active_input(show: &Show, channel: &Channel) -> Option<IoChannel> {
         .map(|input| input.input)
 }
 
-/// The preamp of `channel`'s active source, if its input has one.
+/// The preamp of `channel`'s active source, if its input has one, with
+/// the input's offset from `compensation`.
 pub fn of_channel<'a>(
     show: &'a Show,
     reports: &'a [PreampReport],
+    compensation: Option<&CompensationReport>,
     channel: &Channel,
 ) -> Option<ChannelPreamp<'a>> {
     let input = active_input(show, channel)?;
@@ -78,10 +90,15 @@ pub fn of_channel<'a>(
         .iter()
         .filter(|other| active_input(show, other).is_some_and(|io| report.inputs.contains(&io)))
         .count();
+    let offset = compensation
+        .and_then(|report| report.offsets.iter().find(|offset| offset.input == input))
+        .map(|offset| offset.db);
     Some(ChannelPreamp {
         preamp,
         report,
         channels,
+        input,
+        offset,
     })
 }
 
@@ -133,12 +150,11 @@ pub fn part(
     let Ok(channel) = show.channel(id) else {
         return at.y;
     };
-    let reports = cx
-        .mirror
-        .host()
-        .map_or(&[][..], |(report, _)| report.preamps.as_slice());
-    let found = of_channel(show, reports, channel);
-    let rect = Rect::from_min_size(at, Vec2::new(width, 3.0 * ROW + space::S8));
+    let host = cx.mirror.host().map(|(report, _)| report);
+    let reports = host.map_or(&[][..], |report| report.preamps.as_slice());
+    let compensation = host.and_then(|report| report.compensation.as_ref());
+    let found = of_channel(show, reports, compensation, channel);
+    let rect = Rect::from_min_size(at, Vec2::new(width, 4.0 * ROW + space::S8));
     let mut inner = ui.new_child(UiBuilder::new().max_rect(rect));
     inner.spacing_mut().item_spacing = Vec2::new(space::S4, space::S4);
     match found {
@@ -148,7 +164,7 @@ pub fn part(
                 text(ui, "Digital trim only", Role::Body, Token::Dim);
             });
         }
-        Some(found) => controls(&mut inner, cx, &found),
+        Some(found) => controls(&mut inner, cx, &found, channel.trim_db),
     }
     inner.min_rect().bottom() + space::S10
 }
@@ -166,8 +182,18 @@ fn label(ui: &mut Ui, words: &str) {
     );
 }
 
-/// The title row, the value row and the note of a channel's preamp.
-fn controls(ui: &mut Ui, cx: &mut Cx<'_>, found: &ChannelPreamp<'_>) {
+/// A gain change in words: `+6.0 dB`, `−3.0 dB`.
+pub fn offset_text(db: f32) -> String {
+    if db < 0.0 {
+        format!("−{:.1} dB", -db)
+    } else {
+        format!("+{db:.1} dB")
+    }
+}
+
+/// The title row, the value row, the compensation and trim row and the
+/// note of a channel's preamp.
+fn controls(ui: &mut Ui, cx: &mut Cx<'_>, found: &ChannelPreamp<'_>, trim_db: f32) {
     let report = found.report;
     let preamp = found.preamp;
     let online = found.online();
@@ -234,6 +260,20 @@ fn controls(ui: &mut Ui, cx: &mut Cx<'_>, found: &ChannelPreamp<'_>) {
                 }
             }
         }
+    });
+    ui.horizontal(|ui| {
+        if let Some(db) = found.offset {
+            label(ui, "Compensation");
+            text(ui, offset_text(db), Role::Mono, Token::Text);
+            if button(ui, "Clear compensation", ButtonKind::Outline, cx.online).clicked() {
+                cx.commands.push(Command::Request(Request::Host(
+                    HostRequest::ClearCompensation(found.input),
+                )));
+            }
+            ui.add_space(space::S8);
+        }
+        text(ui, "Trim", Role::Body, Token::Dim);
+        text(ui, offset_text(trim_db), Role::Mono, Token::Text);
     });
     if !online {
         note(
@@ -310,6 +350,6 @@ fn phantom(ui: &mut Ui, id: Id, enabled: bool, on: bool) -> bool {
 /// Offline, the show's value, and false.
 pub fn readout(cx: &Cx<'_>, show: &Show, channel: &Channel) -> Option<(String, bool)> {
     let (report, _) = cx.mirror.host()?;
-    let found = of_channel(show, &report.preamps, channel)?;
+    let found = of_channel(show, &report.preamps, None, channel)?;
     Some((format!("{:.1}", found.values().gain_db), found.online()))
 }

@@ -17,7 +17,7 @@ Usage:
       [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off] [--aes67-priority1 N]
       [--role standalone|main|backup] [--group N] [--peer HOST[:PORT]]
       [--plugin-cores LIST] [--plugin-workers N] [--qualify PLATFORM:BLOCK:FLOOR_US ...]
-      [--plugin-costs REPORT] [--web DIR] [--fake-preamps N]
+      [--plugin-costs REPORT] [--web DIR] [--fake-preamps N] [--phonon-draft on|off]
   lambda-engine pair [--data-dir D]
   lambda-engine pair-peer --code DDDDDD [--data-dir D]
   lambda-engine hand-over [--data-dir D]
@@ -68,6 +68,10 @@ on the control port: open https://HOST:PORT/ in a browser. It is not saved.
 --fake-preamps N is a development option: N fake remote preamps (Phonon's ranges) on
 the first N inputs, so that the preamp controls can be tried with no hardware. It is
 not saved.
+--phonon-draft on is a development option: on the Tunnel clock, the host controls Phonon
+preamps over the Tunnel product channel with Lambda's draft schema (namespace 6, not yet
+accepted by Tunnel or Phonon; docs/preamp-phonon-draft.md). It is off by default, is
+ignored with --fake-preamps, and is not saved.
 protect sets the group on the Tunnel master once, from either engine, as that engine's
 user: with --peer-endpoint, the other engine's Lambda outputs ID, which protect with
 no options prints on that engine. It keeps the system's other groups. Without --master
@@ -130,6 +134,8 @@ pub(crate) struct Serve {
     pub web: Option<PathBuf>,
     /// Development only: fake preamps on the first inputs.
     pub fake_preamps: Option<u16>,
+    /// Development only: the draft Phonon backend on the Tunnel clock.
+    pub phonon_draft: Option<bool>,
 }
 
 /// `protect`: without `peer`, print this engine's outputs endpoint.
@@ -334,6 +340,7 @@ fn parse_data_dir(mut args: VecDeque<OsString>, command: &str) -> Result<DataDir
     Ok(data.map_or(DataDir::Default, DataDir::At))
 }
 
+#[allow(clippy::too_many_lines, reason = "one short arm per serve option")]
 fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
     let mut options = Serve::default();
     let mut data = None;
@@ -420,6 +427,13 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
                 let text = value.to_str().ok_or("--fake-preamps must be text")?;
                 let count = lambda_host::options::fake_preamps(text)?;
                 unique(&mut options.fake_preamps, count, "--fake-preamps")?;
+            }
+            Some("--phonon-draft") => {
+                let on = (value
+                    .to_str()
+                    .and_then(|text| ["off", "on"].iter().position(|w| *w == text)))
+                .ok_or("--phonon-draft must be on or off")?;
+                unique(&mut options.phonon_draft, on == 1, "--phonon-draft")?;
             }
             Some("--name") => {
                 let name = value.into_string().map_err(|_| "--name must be text")?;

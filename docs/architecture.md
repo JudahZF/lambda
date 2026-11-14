@@ -2384,9 +2384,9 @@ offers (`PreampOffer`: gain spans, pad, phantom, a high-pass range) and
 the engine inputs that it feeds now; `set` asks for one value; `poll`
 gives the state reports since the last call (`PreampState`: the true
 values or none while the device does not answer, whether the device takes
-this controller's values, and the device's media time of the change, for
-gain compensation later). Reports may come later than the `set`, as a
-Tunnel backend's do. `Preamps` runs on the control thread: on every pass
+this controller's values, and a gain step, `GainStep`, if the report is
+one); `set_owned` tells a backend which targets this engine owns now.
+Reports may come later than the `set`, as a Tunnel backend's do. `Preamps` runs on the control thread: on every pass
 it polls the backend, pushes the show's values of each target that this
 engine owns, and builds the host report part. A value goes to the device
 only when it differs from the last value pushed to it; the record is
@@ -2412,10 +2412,87 @@ channel's preamp from the input of its active source.
 (`Local { device: "lambda-fake-preamps", input }`) with Phonon's ranges
 (gain 5.6 dB, then 13.6 to 68.6 dB in 1 dB steps; pad; phantom with a
 0.5 s ramp; high-pass 20 to 400 Hz) and test switches: off the network
-and back at the boot state, held by another controller, and refusing
-values. `HostConfig::fake_preamps` makes it the backend; `lambda-engine
-serve --fake-preamps N` and the desktop app's `--fake-preamps N` are
+and back at the boot state, held by another controller, refusing values,
+and a gain step by another controller of X dB at media time T
+(`step_gain`). Its media time is the engine input frame count.
+`HostConfig::fake_preamps` makes it the backend; `lambda-engine serve
+--fake-preamps N` and the desktop app's `--fake-preamps N` are
 development options for it.
+
+**Gain compensation** (package F2). When another controller (the gain
+owner) steps the analogue gain of a target, the backend reports the old
+gain, the new gain and the engine input frame N of the first sample at the
+new gain (`GainStep`). An engine that does not own the target applies the
+opposite digital gain to each engine input that the target feeds, from
+frame N exactly, as a step with no ramp. The owner does not compensate: it
+hears its own change.
+
+- *Where the offset lives.* Not in the channel trim: a scene or an edit
+  would write over it, and ±24 dB cannot follow the device's range. The
+  host's `Preamps` keeps one offset per engine input (dB, rounded to
+  0.01 dB; steps that cancel leave none), outside the show. The lead
+  applies it to the input block before any task reads it, so every channel
+  that reads the input (an input split: all of them) gets the same gain.
+- *How it crosses.* `Preamps::take_gains` turns each change into an
+  `InputGain { input, gain, at, ramp }` (linear gain; `at` is
+  `GainAt::Frame(N)` or `GainAt::Next`). `EngineControl::set_input_gain`
+  queues it and sends it on its own control-to-lead ring (`INPUT_GAIN_RING`,
+  256 records, `Copy`, so a pop frees nothing); a full ring keeps the rest
+  for the next tick, in order. A frame more than 2 s ahead of the frames
+  that the lead took becomes `Next`: such a time is wrong, and it would hold
+  every record behind it. In `Lead::take_input`, after the input copy, the
+  lead applies every record whose frame is before the end of the block, in
+  ring order: the gain before the record runs to its frame in the block,
+  the new gain from there. A record for a later block stays at the front of
+  the ring, with the records behind it. The gain state is one
+  preallocated entry per engine input in the lead, not in a plan, so it
+  survives plan swaps. At unity with no ramp the lead does no
+  multiplication, so an engine with no offset renders today's samples bit
+  for bit (the golden render keeps its hash). The offline engine has the
+  same API (`Offline::control_mut().set_input_gain`).
+- *Late reports.* A record for a frame that the lead has taken applies
+  from the first frame of the next block. The lead counts it
+  (`RuntimeCounters::late_gains`) and keeps the largest lateness in frames
+  (`late_frames`).
+- *Media time to frame.* The backend maps the device's media time to an
+  engine input frame. The fake device's media time is the frame. On
+  Tunnel, a source sample of media time m reaches "Lambda inputs" at
+  presentation time m + L, L the declared latency of its flow; the Tunnel
+  app records, at each cycle that the engine takes, the presentation time
+  of the engine's input frame 0 (`tunnel::FrameMap`; `IoSide::next_frame`),
+  so a dropped cycle (an overrun) has no frames.
+- *Reference.* An offset is 0 when the engine starts, when the device
+  joins or comes back, and when the target stops feeding the input (a
+  route change): the gain at that time is the reference. A report for an
+  input that no channel reads still changes its offset.
+  `HostRequest::ClearCompensation(input)` sets an offset back to 0 over
+  10 ms (`CLEAR_RAMP`, a linear ramp): the gain now becomes the reference.
+  An engine restart loses every offset; the new engine's inputs start at
+  unity.
+- *Report.* Host report key 30 (`CompensationReport`): each engine input
+  whose offset is not 0, and the late count and largest lateness of the
+  running engine. Absent while there is neither.
+
+**Phonon over Tunnel, a draft** (package F3, decision 12).
+`preamp::PhononDraft` speaks Lambda's draft schema
+(`preamp::phonon_draft::messages`, `docs/preamp-phonon-draft.md`) on the
+Tunnel product channel, namespace 6, which the Tunnel and Phonon change
+proposal asks for and which neither has accepted. It finds Phonons in the
+registry (a source endpoint of a device whose model starts with
+"Phonon"), the engine inputs that each Phonon input feeds from the routes
+into "Lambda inputs", and the flow latencies from the flows; it reads them
+again every second. It subscribes to each active Phonon every second, with
+this engine's owned inputs as claims; a `hello` with a new boot number, a
+subscribe that cannot be delivered, or an inactive endpoint makes every
+input of that Phonon read offline, so the owner pushes everything again,
+phantom last, when its state comes back. A `gain-step` becomes a
+`GainStep`, except a restore (the owner's first gain set after a boot),
+whose gain is the new reference. The host starts it only with
+`HostConfig::phonon_draft` (`lambda-engine serve --phonon-draft on`, a
+development option, off by default and ignored with `--fake-preamps`), on
+the Tunnel clock, once the Tunnel device is adopted; a new Tunnel device
+gets a new backend. The tests run it against a simulated Phonon on
+`tunnel-device`'s simulated product channel (`tests/phonon_draft_sim.rs`).
 
 ## 9. Applications
 
@@ -2811,7 +2888,8 @@ a unit file and a README; it needs the glibc version that the README names.
   Phonon change proposal and Phonon's message schema), the Core Audio
   backend for local interfaces (F3, in `quanta-audio-io`), gain
   compensation of a gain step at the reported media time (F2), identify,
-  and an owner claim that the device enforces.
+  and an owner claim that the device enforces. F2 and the draft Phonon
+  backend came the same day (next entry).
 - Alignment groups (14 November 2026, the faults and console features
   plan, item C2). Groups hold outputs, not channels, as on LV1; sums stay
   aligned, and only the output padding is per group. The cue bus has one
@@ -2825,6 +2903,24 @@ a unit file and a README; it needs the glibc version that the README names.
   latency makes a new plan and goes to it, not to the old plan, so no
   block plays a tap at the old alignment. Not done: an AES67 send over two
   groups is refused, not split.
+- Gain compensation and the draft Phonon backend (14 November 2026,
+  packages F2 and F3, section 8.10). The offset is a gain of the engine
+  input, applied by the lead before every task, on its own ring: a plan
+  slot would not survive a plan swap, and the trim belongs to the show.
+  Records apply in order, so a record for a later block holds the ones
+  behind it; a frame more than 2 s ahead applies at once. The Phonon
+  backend is built against Lambda's own draft of the schema
+  (`docs/preamp-phonon-draft.md`), marked as a draft, behind a development
+  option. The draft adds three things to the proposal's `gain-step` sketch:
+  a `restore` flag, a boot number in `hello`, and `full` in `subscribe`
+  (the simulated Phonon showed that each is needed). Not done, each with
+  its reason: the Core Audio backend (input gain and phantom properties of
+  a local interface: the calls belong in the `quanta-audio-io` repository
+  and need a Mac to build and check), ALSA controls (JACK does not say
+  which card is behind a port), AES70 and vendor protocols of AES67 stage
+  boxes (no single standard), a test against real Phonon firmware (none
+  exists), and an owner claim that the device enforces (open in the
+  draft).
 - Presets (9 November 2026, plan P3 item 3f): presets live in the engine's
   data directory, not in the show, so every show on that engine has them,
   with export (`Get`) and import (`Save`) of one CBOR document. A recall

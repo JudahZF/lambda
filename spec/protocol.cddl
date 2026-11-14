@@ -318,6 +318,8 @@ host-request = [0]                            ; Read: answer HostSettings, no ef
              / [3]                            ; ScanPlugins: Done when the scan ended;
                                               ; failed unsupported without plug-ins
              / [4]                            ; Restart: Done, then a new session
+             / [25, io-channel]               ; ClearCompensation: the offset to 0 over
+                                              ; 10 ms; Done
 
 ; Interfaces are IPv4[/PREFIX] text, prefix 0 to 32, 24 by default.
 host-change = [0, 1..1024]                    ; Block: frames to ask a local device for
@@ -638,7 +640,21 @@ host-report = {
   ? 7 => redundancy-report,                   ; absent on a standalone engine
   ? 8 => tstr,                                ; why connected extra devices are silent
   ? 9 => [+ preamp-report],                   ; preamp targets the backends know; absent: none
+  ? 30 => compensation-report,                ; absent: no offset and nothing late
 }
+
+; The gain compensation of the engine inputs (architecture 8.10): when
+; another controller steps a preamp's gain, the host of an engine that is
+; not the owner applies the opposite digital gain to each engine input
+; that the preamp feeds, from the frame of the step. The host keeps these
+; offsets outside the show; an engine restart loses them.
+compensation-report = {
+  0 => [* input-offset],                      ; inputs whose offset is not 0, in input order
+  1 => uint,                                  ; steps applied late (after their frame)
+  2 => uint,                                  ; the most frames that one came late
+}
+
+input-offset = [io-channel, f32]              ; dB
 
 ; A preamp target that a host backend knows, with the device's true values.
 preamp-report = {

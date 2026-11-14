@@ -19,6 +19,7 @@ tunnel-host.workspace = true
 tunnel-device.workspace = true
 tunnel-ptp.workspace = true
 tunnel-os.workspace = true
+tunnel-product.workspace = true
 quanta-aes67.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
 thiserror.workspace = true

@@ -6,7 +6,7 @@ use minicbor::{Decode, Encode};
 
 use crate::aes67::Aes67Report;
 use crate::plugin::RackReport;
-use crate::preamp::PreampReport;
+use crate::preamp::{CompensationReport, PreampReport};
 use crate::response::Reason;
 use lambda_model::PreampTarget;
 
@@ -55,6 +55,10 @@ pub struct HostReport {
     /// their true state. Absent: none.
     #[cbor(n(9), default, skip_if = "Vec::is_empty")]
     pub preamps: Vec<PreampReport>,
+    /// Key 30: the gain compensation of the engine inputs. Absent: no
+    /// input has an offset and no compensation came late.
+    #[n(30)]
+    pub compensation: Option<CompensationReport>,
 }
 
 /// The role of an engine in a protected group of Tunnel flows, and its

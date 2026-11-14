@@ -52,7 +52,9 @@ pub use plugin::{
     EditorState, ParamText, PluginLive, PluginParam, PluginRequest, RackFault, RackReport,
     RackState, RackTime, StateRefusal,
 };
-pub use preamp::{GainSpan, HighPassRange, PreampOffer, PreampReport};
+pub use preamp::{
+    CompensationReport, GainSpan, HighPassRange, InputOffset, PreampOffer, PreampReport,
+};
 pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
 pub use request::{
     Chunk, HostChange, HostEffect, HostRequest, MAX_CHUNK, MAX_SHOW_BYTES, PeerRequest, PeerStatus,

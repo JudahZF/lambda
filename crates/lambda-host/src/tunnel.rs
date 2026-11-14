@@ -44,7 +44,7 @@ use lambda_engine::runtime::IoSide;
 use tunnel_device::{Device, DeviceConfig, DeviceError, DeviceStatus};
 pub use tunnel_host::net::Interfaces;
 
-pub use app::{AppLink, AudioCounters, EngineApp};
+pub use app::{AppLink, AudioCounters, EngineApp, FrameMap};
 pub use control::{Query, TunnelControl};
 pub use endpoints::Endpoints;
 
@@ -229,6 +229,17 @@ impl TunnelIo {
     /// The IDs of "Lambda inputs" and "Lambda outputs".
     pub fn endpoints(&self) -> Endpoints {
         self.endpoints
+    }
+
+    /// The map from presentation time to the attached engine's input
+    /// frames.
+    pub fn frame_map(&self) -> FrameMap {
+        self.link.frame_map()
+    }
+
+    /// The device's port to the product channel. `Some` once.
+    pub fn take_product_port(&mut self) -> Option<tunnel_host::product::port::ProductPort> {
+        lock(&self.device).take_product_port()
     }
 
     /// A control for the UI. It acts as this device (Tunnel CTL-12) and reads

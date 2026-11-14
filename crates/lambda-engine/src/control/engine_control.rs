@@ -209,6 +209,8 @@ pub struct EngineControl {
     limits: Limits,
     ramps: Ramps,
     waiting: Vec<ParamRecord>,
+    /// Input gain records that wait for room in their ring, in order.
+    gains: VecDeque<crate::runtime::InputGain>,
     recall_ends: Vec<(Instant, Vec<ParamSet>)>,
     /// What the last recall changed, for Undo. In memory only.
     undo: Option<UndoRecord>,
@@ -305,6 +307,7 @@ impl EngineControl {
             limits: Limits::default(),
             ramps: Ramps::default(),
             waiting: Vec::new(),
+            gains: VecDeque::new(),
             recall_ends: Vec::new(),
             presets: config
                 .store
@@ -674,6 +677,7 @@ impl EngineControl {
         }
         self.send_params();
         self.expire_uploads(now);
+        self.send_input_gains();
         if interval_due(self.last_meters, now, METER_INTERVAL) {
             self.last_meters = Some(now);
             self.follow_plugins(now, out);
@@ -2161,6 +2165,8 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
     objects
 }
 
+#[path = "input_gains.rs"]
+mod input_gains;
 #[path = "scenes.rs"]
 mod scenes;
 

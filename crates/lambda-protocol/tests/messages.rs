@@ -675,6 +675,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             }),
             devices: Some("Core Audio did not take Loopback Audio: its channels are silent".into()),
             preamps: vec![],
+            compensation: None,
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -763,6 +764,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             }),
             devices: None,
             preamps: vec![],
+            compensation: None,
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -793,6 +795,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             redundancy: None,
             devices: None,
             preamps: vec![],
+            compensation: None,
         })),
         EngineMessage::Midi(MidiPattern {
             channel: MidiChannel::new(9).unwrap(),
@@ -2760,7 +2763,9 @@ fn preamp_messages_round_trip_and_match_the_schema() {
     use lambda_model::{
         Preamp, PreampId, PreampSetting, PreampTarget, PreampValue, PreampValues, Scene,
     };
-    use lambda_protocol::{GainSpan, HighPassRange, PreampOffer, PreampReport};
+    use lambda_protocol::{
+        CompensationReport, GainSpan, HighPassRange, InputOffset, PreampOffer, PreampReport,
+    };
 
     let id = PreampId(Uuid::from_u128(0xa1));
     let stage = PreampTarget::Tunnel {
@@ -2846,6 +2851,12 @@ fn preamp_messages_round_trip_and_match_the_schema() {
     );
     round_trip(&change);
     assert_matches_schema("client-message", &cbor::encode(&change), "PreampOwner");
+    let clear = ClientMessage::Request(
+        RequestId(2),
+        Request::Host(HostRequest::ClearCompensation(IoChannel(2))),
+    );
+    round_trip(&clear);
+    assert_matches_schema("client-message", &cbor::encode(&clear), "ClearCompensation");
 
     let settings = Response::HostSettings {
         settings: Box::new(HostSettings {
@@ -2928,6 +2939,14 @@ fn preamp_messages_round_trip_and_match_the_schema() {
                 owner: false,
             },
         ],
+        compensation: Some(CompensationReport {
+            offsets: vec![InputOffset {
+                input: IoChannel(2),
+                db: -6.0,
+            }],
+            late: 1,
+            late_frames: 150,
+        }),
     }));
     round_trip(&report);
     assert_matches_schema(

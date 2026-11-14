@@ -407,6 +407,18 @@ host (architecture section 8.4):
   changes the device. A client finds a channel's preamp from the input of
   its active source, and shows the true values; the show keeps the values
   that were set, which the device may clamp.
+- `compensation` (key 30, absent: no offset and nothing late): the gain
+  compensation of the engine inputs (architecture section 8.10). When
+  another controller steps the gain of a preamp that this engine does not
+  own, the engine applies the opposite digital gain to each engine input
+  that the preamp feeds, from the sample of the step. `offsets` (key 0)
+  lists each input whose offset is not 0, in dB, in input order. `late`
+  (key 1) counts the steps whose report came after their sample (the
+  engine applied them at the next block), and `late_frames` (key 2) is the
+  most frames by which one came late. The host keeps the offsets outside
+  the show: a scene or an edit does not change them, and an engine restart
+  sets them all to 0. A client shows the analogue gain, the offset and the
+  channel's trim as three values.
 
 The host sends the report after each hello and capabilities, and again to every
 client with an accepted hello whenever it changes, also while the engine is
@@ -487,6 +499,9 @@ may send it.
   `PluginRequest::Catalog` answers the new catalogue. A host that does not
   run plug-ins answers `Failed(Unsupported)`.
 - `Restart` answers `Done` and starts a new session.
+- `ClearCompensation(input)` (index 25) sets the gain compensation offset
+  of an engine input back to 0 over 10 ms, so the preamp's gain now is the
+  new reference. Answer: `Done`, also when the input had no offset.
 - `Failed(Storage)`: the settings file could not be written; nothing
   changed.
 

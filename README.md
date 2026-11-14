@@ -322,6 +322,11 @@ nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report repo
   the preamp controls can be tried with no hardware (not saved). Make the
   engine the owner on Setup → "Audio and I/O" → Preamps, and add each
   preamp to the show there.
+- `serve --phonon-draft on` is a development option: on the Tunnel clock,
+  the host controls Phonon preamps over the Tunnel product channel with
+  Lambda's draft schema, which Tunnel and Phonon have not accepted
+  ([docs/preamp-phonon-draft.md](docs/preamp-phonon-draft.md)). Off by
+  default, not saved, ignored with `--fake-preamps`.
 - Under systemd, `serve` reports readiness and sends watchdog keep-alives
   while its control loop runs (`Type=notify`, `WatchdogSec`).
 - `pair` prints a pairing code of the `serve` that runs with the same data
@@ -541,8 +546,16 @@ Verified by tests on Linux (x86_64):
   device's true values, also when it clamps. A recall moves gain and pad
   only when the safes allow it (a new show keeps preamps safe), never
   phantom. The strip page has the preamp part (a held press for phantom)
-  and the mixer column reads the gain. Not built: the Tunnel (Phonon) and
-  Core Audio backends and gain compensation; no real device was set.
+  and the mixer column reads the gain. Gain compensation (F2): when
+  another controller steps a preamp's gain, an engine that does not own
+  it applies the opposite gain to the input from the exact sample of the
+  step, before every channel that reads it; the host report gives each
+  input's offset and the late ones, and the strip page shows gain, offset
+  and trim with "Clear compensation". A draft Phonon backend (F3) runs
+  against a simulated Phonon on Tunnel's simulated product channel, behind
+  `--phonon-draft on`. Not built: the Core Audio backend (it needs code in
+  `quanta-audio-io` and a Mac), ALSA and AES70; no real device was set,
+  and the Phonon schema is Lambda's draft until Phonon writes its own.
 - Output alignment groups: the outputs of a group arrive on the same
   sample, and a faster group exactly its latency difference earlier; a
   fixed group latency keeps the group's other outputs bit-identical

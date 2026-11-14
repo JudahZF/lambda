@@ -21,7 +21,7 @@ use lambda_model::{
     ShowId, SourceSide, Tap,
 };
 
-use super::{IoSide, PLAN_RING, RuntimeLink, Step, start};
+use super::{GainAt, InputGain, IoSide, PLAN_RING, RuntimeLink, Step, start};
 use crate::exec::{PoolConfig, WorkerHooks};
 use crate::plan::{
     BlockFrames, IoChannels, Layout, ParamRecord, ParamSlot, Plan, PlanConfig, PlanId,
@@ -388,7 +388,8 @@ fn a_plan_that_changes_a_strip_waits_for_its_fade_and_keeps_the_order() {
 /// Real-time rules 1 and 4 under load: a simulated I/O thread and the lead
 /// thread run 10 000 blocks while the control thread swaps plans (with
 /// different worker counts, and a limiter that comes and goes, so that
-/// installs wait for the strip fade) and sends parameter records. Neither
+/// installs wait for the strip fade) and sends parameter and input gain
+/// records. Neither
 /// real-time thread nor any pool helper allocates or frees. Every input
 /// block runs or counts as an overrun, the last plan sent is installed, and
 /// every plan is freed in the end.
@@ -450,6 +451,23 @@ fn real_time_threads_do_not_allocate_under_plan_swaps_and_parameters() {
         for record in fixture.records(&last, round) {
             // A full ring drops the record; the next round sends new ones.
             let _ = link.send_param(record);
+        }
+        // Input gains: steps and ramps, at once, at a frame now or soon
+        // (inside a block), and late; on both inputs and one that the
+        // runtime does not have.
+        let frame = link.counters().blocks * FRAMES as u64;
+        for (input, at, ramp) in [
+            (0, GainAt::Frame(frame + u64::from(round % 70)), 0),
+            (1, GainAt::Next, round % 40),
+            (1, GainAt::Frame(frame.saturating_sub(100)), 0),
+            (9, GainAt::Next, 0),
+        ] {
+            let _ = link.send_input_gain(InputGain {
+                input: IoChannel(input),
+                gain: if round.is_multiple_of(2) { 0.5 } else { 1.0 },
+                at,
+                ramp,
+            });
         }
         link.collect_returned();
         thread::sleep(Duration::from_millis(1));
