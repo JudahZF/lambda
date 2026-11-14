@@ -108,9 +108,11 @@
 //!   place of the solos ([`Plan::request_listen`]).
 //!
 //! Meters (architecture section 5.2): each plan has its meter cells
-//! ([`Meters`]) and its analyser slots. FX detail meters, output meters and
-//! analyser slots run only while a client asks for them; the control
-//! thread sets them in every plan that the lead may run.
+//! ([`Meters`]) and its analyser slots, with the stereo meter slots of the
+//! metered taps after them. FX detail meters, output meters and spectrum
+//! slots run only while a client asks for them, the meter slots while the
+//! show meters a tap; the control thread sets them in every plan that the
+//! lead may run.
 //!
 //! Carry-over: [`Plan::build`] pairs the state of surviving objects with
 //! the previous plan; `Plan::install` swaps it in, so effects, delay
