@@ -11,7 +11,7 @@ use lambda_dsp::base::{
     GAIN_RAMP_MS, GainStage, MAX_BUS_DELAY_MS, MUTE_RAMP_MS, Mute, PeakMeter, StereoMode,
     delay_samples, sum_into,
 };
-use lambda_dsp::{MAX_METERS, SampleRate, Width};
+use lambda_dsp::{BusFormat, MAX_BUS_CHANNELS, MAX_METERS, SampleRate, Width};
 use lambda_model::{
     BusId, BusSend, CueParam, DirectTap, FxId, FxInstance, ParamRef, ParamValue, Show, Solo,
     StripRef, Tap,
@@ -158,10 +158,7 @@ impl Carry {
             .map(|(i, fx)| (fx.id, i))
             .collect();
         let by_source: HashMap<_, _> = (before.sources.iter().enumerate())
-            .map(|(i, source)| {
-                let from = &before.strips[source.from];
-                ((from.strip, from.width, source.bus), i)
-            })
+            .map(|(i, source)| (source_identity(before, source), i))
             .collect();
         let key_identity = |layout: &Layout, key: &super::layout::KeyPlan| {
             let from = &layout.strips[key.from];
@@ -173,7 +170,7 @@ impl Carry {
         let by_rack: HashMap<_, _> = (before.racks.iter().enumerate())
             .map(|(i, rack)| {
                 let strip = &before.strips[rack.strip];
-                ((strip.strip, strip.width, rack.ids.as_slice()), i)
+                ((strip.strip, strip.format, rack.ids.as_slice()), i)
             })
             .collect();
         let by_output: HashMap<_, _> = before
@@ -199,7 +196,7 @@ impl Carry {
             strips: (new.strips.iter().enumerate())
                 .filter_map(|(n, strip)| {
                     let o = *by_strip.get(&strip.strip)?;
-                    (before.strips[o].width == strip.width).then_some((o, n))
+                    (before.strips[o].format == strip.format).then_some((o, n))
                 })
                 .collect(),
             cue: (new.strips.iter().enumerate())
@@ -214,14 +211,14 @@ impl Carry {
                     let o = *by_fx.get(&fx.id)?;
                     let same = before.fx[o].kind == fx.kind
                         && before.fx[o].width == fx.width
+                        && before.fx[o].format == fx.format
                         && before.fx[o].active == fx.active;
                     same.then_some((o, n))
                 })
                 .collect(),
             sources: (new.sources.iter().enumerate())
                 .filter_map(|(n, source)| {
-                    let from = &new.strips[source.from];
-                    let o = *by_source.get(&(from.strip, from.width, source.bus))?;
+                    let o = *by_source.get(&source_identity(new, source))?;
                     same_stages(before.sources[o].capacity(), source.capacity()).then_some((o, n))
                 })
                 .collect(),
@@ -234,7 +231,7 @@ impl Carry {
             racks: (new.racks.iter().enumerate())
                 .filter_map(|(n, rack)| {
                     let strip = &new.strips[rack.strip];
-                    let o = *by_rack.get(&(strip.strip, strip.width, rack.ids.as_slice()))?;
+                    let o = *by_rack.get(&(strip.strip, strip.format, rack.ids.as_slice()))?;
                     Some((o, n, before.racks[o].reserve == rack.reserve))
                 })
                 .collect(),
@@ -525,13 +522,19 @@ fn insert_latency(strip: &super::layout::StripPlan) -> u32 {
     strip.latency - strip.input_latency
 }
 
-/// The identity of a bus source: (sending strip, its width, bus).
+/// The identity of a bus source: (sending strip, its format, bus, its
+/// format).
 fn source_identity(
     layout: &Layout,
     source: &super::layout::SourcePlan,
-) -> (StripRef, lambda_dsp::Width, BusId) {
+) -> (StripRef, BusFormat, BusId, BusFormat) {
     let from = &layout.strips[source.from];
-    (from.strip, from.width, source.bus)
+    (
+        from.strip,
+        from.format,
+        source.bus,
+        layout.strips[source.to].format,
+    )
 }
 
 /// The strip that an output entry reads, and true if it reads the
@@ -606,7 +609,7 @@ impl Plan {
         let strips = (layout.strips.iter().zip(states))
             .map(|(plan, state)| StripCell {
                 taps: AtomicRefCell::new(Taps::new(
-                    plan.width,
+                    plan.format.channels(),
                     frames,
                     plan.pre_insert,
                     plan.sends,
@@ -619,11 +622,12 @@ impl Plan {
             .map(|(plan, dry)| {
                 let insert = if plan.active {
                     match show.fx(plan.id) {
-                        Ok(instance) => Insert::new(rate, frames, instance, dry),
+                        Ok(instance) => Insert::new(rate, frames, instance, plan.format, dry),
                         Err(_) => Insert::new(
                             rate,
                             frames,
                             &FxInstance::new(plan.id, plan.kind, plan.width),
+                            plan.format,
                             dry,
                         ),
                     }
@@ -633,21 +637,11 @@ impl Plan {
                 AtomicRefCell::new(insert)
             })
             .collect();
-        let sources = (layout.sources.iter())
-            .map(|plan| {
-                let from = layout.strips[plan.from].strip;
-                let send = (show.strip(from).ok())
-                    .and_then(|strip| strip.sends().iter().find(|s| s.bus == plan.bus).copied())
-                    .unwrap_or_else(|| BusSend::new(plan.bus, Tap::PostFader));
-                AtomicRefCell::new(Source::new(rate, &send, plan, fade))
-            })
-            .collect();
+        let sources = new_sources(&layout, show, fade);
         let keys = (layout.keys.iter())
             .map(|key| AtomicRefCell::new(KeyFeed::new(rate, frames, key.width, key.delay, fade)))
             .collect();
-        let scratch = (layout.channels..layout.strips.len())
-            .map(|_| AtomicRefCell::new(Planar::new(2, frames)))
-            .collect();
+        let scratch = bus_scratch(&layout);
         let cue = new_cue(&layout, show);
         let signals = Signals::new(rate, frames, show, fade);
         let meters = meter_cells(&layout);
@@ -1004,6 +998,7 @@ impl Plan {
             }
             (Target::Pan(strip), ParamValue::Number(pan)) => {
                 (self.strips[strip].state.borrow_mut().pan).set_position(pan / 100.0);
+                self.follow(strip, None, pan);
             }
             (Target::FollowPan(strip), ParamValue::Switch(follow)) => {
                 self.strips[strip].state.borrow_mut().follow_pan = follow;
@@ -1012,7 +1007,7 @@ impl Plan {
                 self.sources[source].borrow_mut().send.gain.set_gain_db(db);
             }
             (Target::SendPan(source), ParamValue::Number(pan)) => {
-                (self.sources[source].borrow_mut().send.pan).set_position(pan / 100.0);
+                self.sources[source].borrow_mut().set_pan(pan);
             }
             (Target::SendTap(source), ParamValue::Tap(tap)) => {
                 self.sources[source].borrow_mut().set_tap(tap);
@@ -1055,7 +1050,32 @@ impl Plan {
             (Target::Talkback(param), value) => {
                 self.signals.borrow_mut().set_talkback(param, value);
             }
+            (target, ParamValue::Number(value)) => self.apply_surround(target, value),
             _ => {}
+        }
+    }
+
+    /// Sets a position value of a channel or of a send, or a send's LFE
+    /// level. Any other target is ignored. No allocation.
+    fn apply_surround(&self, target: Target, value: f32) {
+        match target {
+            Target::Position(strip, param) => self.follow(strip, Some(param), value),
+            Target::SendPosition(source, param) => {
+                self.sources[source].borrow_mut().set_position(param, value);
+            }
+            Target::SendLfe(source) => self.sources[source].borrow_mut().set_lfe(value),
+            _ => {}
+        }
+    }
+
+    /// Gives the pan (`param` `None`) or a position value of the channel at
+    /// strip index `strip` to every source of the channel, for follow pan
+    /// into surround buses. No allocation.
+    fn follow(&self, strip: usize, param: Option<lambda_model::ChannelParam>, value: f32) {
+        for (plan, source) in self.layout.sources.iter().zip(&self.sources) {
+            if plan.from == strip {
+                source.borrow_mut().follow(param, value);
+            }
         }
     }
 
@@ -1181,7 +1201,11 @@ impl Plan {
                 let plugins = position..position + range.len();
                 let detail = (plugins.clone())
                     .any(|p| self.meters.fx(index, p).is_some_and(FxCells::detail));
-                let input = if detail { peaks(&taps.pre) } else { [0.0; 2] };
+                let input = if detail {
+                    peaks(&taps.pre)
+                } else {
+                    [0.0; MAX_BUS_CHANNELS]
+                };
                 if self.run_rack(rack, range, &mut taps.pre) {
                     // The rack waits for a switch of its slots: the strip
                     // stays down until the new path is full (architecture
@@ -1202,7 +1226,11 @@ impl Plan {
             }
             let cells = self.meters.fx(index, position);
             let detail = cells.is_some_and(FxCells::detail);
-            let input = if detail { peaks(&taps.pre) } else { [0.0; 2] };
+            let input = if detail {
+                peaks(&taps.pre)
+            } else {
+                [0.0; MAX_BUS_CHANNELS]
+            };
             let mut insert = self.fx[fx].borrow_mut();
             let plan_fx = &self.layout.fx[fx];
             let key = plan_fx.key.map(|key| self.feed_key(key, index, taps));
@@ -1416,23 +1444,17 @@ impl Plan {
     }
 }
 
-/// The sample peaks of `signal`, left or mono first. A mono signal's right
-/// peak is 0.
-fn peaks(signal: &Planar) -> [f32; 2] {
-    let mut sides = signal.iter();
-    match (sides.next(), sides.next()) {
-        (Some(left), Some(right)) => {
-            let mut meter = PeakMeter::new(Width::Stereo);
-            meter.accumulate(&[left, right]);
-            meter.read_and_reset()
-        }
-        (Some(mono), None) => {
-            let mut meter = PeakMeter::new(Width::Mono);
-            meter.accumulate(&[mono]);
-            meter.read_and_reset()
-        }
-        _ => [0.0; 2],
+/// The sample peaks of `signal`, in channel order. Channels past the
+/// signal's count are 0.
+fn peaks(signal: &Planar) -> [f32; MAX_BUS_CHANNELS] {
+    let mut channels: [&[f32]; MAX_BUS_CHANNELS] = [&[]; MAX_BUS_CHANNELS];
+    for (slot, channel) in channels.iter_mut().zip(signal.iter()) {
+        *slot = channel;
     }
+    let count = signal.channels().min(MAX_BUS_CHANNELS);
+    let mut meter = PeakMeter::with_channels(count);
+    meter.accumulate(&channels[..count]);
+    meter.read_channels_and_reset()
 }
 
 impl Program for Plan {
@@ -1544,6 +1566,48 @@ impl Racks {
 
 /// The meter cells of every strip and insert of `layout`, and of its I/O
 /// outputs.
+/// The state of every bus source of `layout`, settled at the values of
+/// `show`. With `fade` (a running engine), each fades in.
+fn new_sources(layout: &Layout, show: &Show, fade: bool) -> Box<[AtomicRefCell<Source>]> {
+    let rate = layout.config().rate;
+    let frames = layout.config().block.frames();
+    (layout.sources.iter())
+        .map(|plan| {
+            let from = layout.strips[plan.from].strip;
+            let send = (show.strip(from).ok())
+                .and_then(|strip| strip.sends().iter().find(|s| s.bus == plan.bus).copied())
+                .unwrap_or_else(|| BusSend::new(plan.bus, Tap::PostFader));
+            let channel = match from {
+                StripRef::Channel(id) => show.channel(id).ok().map(|ch| (ch.pan, ch.position)),
+                StripRef::Bus(_) => None,
+            };
+            AtomicRefCell::new(Source::new(
+                rate,
+                frames,
+                &send,
+                plan,
+                fade,
+                layout.strips[plan.from].format,
+                channel,
+                layout.strips[plan.to].format,
+            ))
+        })
+        .collect()
+}
+
+/// One work buffer per bus: its widest source, and at least two channels.
+fn bus_scratch(layout: &Layout) -> Box<[AtomicRefCell<Planar>]> {
+    let frames = layout.config().block.frames();
+    (layout.strips[layout.channels..].iter())
+        .map(|bus| {
+            let widest = (layout.sources[bus.sources.clone()].iter())
+                .map(|source| layout.strips[source.from].format.channels())
+                .fold(2, usize::max);
+            AtomicRefCell::new(Planar::new(widest, frames))
+        })
+        .collect()
+}
+
 /// The cue bus of `layout`, settled at the values of `show`.
 fn new_cue(layout: &Layout, show: &Show) -> Cue {
     let rate = layout.config().rate;
@@ -1574,10 +1638,10 @@ fn meter_cells(layout: &Layout) -> Meters {
             let fx = layout.fx[strip.inserts.clone()].iter().map(|fx| MeteredFx {
                 id: fx.id,
                 kind: fx.kind,
-                width: fx.width,
+                channels: strip.format.channels(),
                 kernel: fx.active && fx.kind.has_kernel(),
             });
-            (strip.strip, strip.width, fx.collect())
+            (strip.strip, strip.format.channels(), fx.collect())
         }),
         usize::from(layout.config().io.outputs),
     )

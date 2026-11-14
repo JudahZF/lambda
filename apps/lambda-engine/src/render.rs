@@ -146,7 +146,7 @@ fn validate_wav(spec: WavSpec, samples: u32, rate: u32) -> Result<()> {
 fn output_channels(show: &Show) -> Result<u16> {
     let count = show.patch.outputs.iter().try_fold(0, |count, patch| {
         let width = match patch.source {
-            OutputSource::Bus(id) => u16::try_from(show.bus(id)?.width.channels())?,
+            OutputSource::Bus(id) => u16::try_from(show.bus(id)?.format.channels())?,
             OutputSource::Cue => 2,
             OutputSource::Direct { channel, .. } => {
                 u16::try_from(show.channel(channel)?.width.channels())?
@@ -340,7 +340,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut show = show();
         show.channels[0].width = Width::Stereo;
-        show.buses[0].width = Width::Stereo;
+        show.buses[0].format = lambda_model::BusFormat::Stereo;
         show.patch.outputs[0].output = IoChannel(2);
         let show_path = directory.path().join("stereo.show");
         fs::write(&show_path, cbor::encode(&show)).unwrap();

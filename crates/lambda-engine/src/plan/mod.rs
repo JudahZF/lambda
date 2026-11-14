@@ -79,6 +79,15 @@
 //! - The cue bus is stereo. A mono strip feeds both sides at its PFL tap;
 //!   channel AFL is the panned tap. Bus AFL and the idle source use the bus
 //!   output signal; a mono bus feeds both cue sides before pan.
+//! - A surround bus (LCR and up, `spec/dsp/base.md`, "Bus formats") has
+//!   N-channel taps and no pan stage: its output is the post-fader tap. A
+//!   send into it reads the tap before pan and runs the panner
+//!   (`SurroundPan`: the send's own position, or with follow pan the
+//!   channel's) and the LFE level. From it, a send to its own format is
+//!   channel for channel; to a stereo or mono bus, the cue bus, a key or the
+//!   analyser it plays its fold to stereo. A native FX runs one kernel per
+//!   channel group; a keyed kind keys every group from the fold (linked). A
+//!   plug-in on it is a placeholder. Meters carry one peak per channel.
 //!
 //! Latency:
 //!

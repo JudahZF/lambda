@@ -31,6 +31,7 @@ mod math;
 mod meter;
 mod param;
 mod smooth;
+pub mod surround;
 pub mod true_peak;
 
 pub use catalog::{FxFamily, FxKind, UnknownFxKind};
@@ -41,3 +42,4 @@ pub use math::{SUBNORMAL_FLOOR, db_to_gain, flush_subnormal, gain_to_db};
 pub use meter::{MAX_METERS, MeterDesc, MeterId, MeterRead};
 pub use param::{ParamDesc, ParamGroup, ParamId, ParamKind, Taper, Unit};
 pub use smooth::{PARAM_RAMP_MS, Smoother};
+pub use surround::{BusFormat, MAX_BUS_CHANNELS};

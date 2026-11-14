@@ -49,7 +49,7 @@ pub(crate) fn render() -> Result<(String, Bundle), Error> {
     ))
 }
 
-fn make_case(
+pub(crate) fn make_case(
     name: &str,
     rate: SampleRate,
     input: &[Vec<f32>],
@@ -100,7 +100,7 @@ fn make_case(
     })
 }
 
-fn direct_parameter(id: u16, key: &str, value: f32) -> Parameter {
+pub(crate) fn direct_parameter(id: u16, key: &str, value: f32) -> Parameter {
     Parameter {
         id,
         key: key.to_owned(),

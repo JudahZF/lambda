@@ -17,13 +17,15 @@
 //! first ([`crate::screens::loudness`]).
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
-use lambda_model::{IoChannel, LoudnessTap, OutputSource, Show, Strip, channel_count};
+use lambda_model::{
+    IoChannel, LoudnessTap, OutputSource, Show, Strip, channel_count, format_channels,
+};
 use lambda_protocol::MeterTap;
 
 use crate::app::{Cx, Screen};
 use crate::meters::{Clips, MeterId, Peak};
 use crate::mirror::Mirror;
-use crate::screens::patch::{io_label, source_name, source_width};
+use crate::screens::patch::{io_label, source_format, source_name};
 use crate::screens::strip::reduction;
 use crate::theme::widgets::{
     action, galley, paint_state, paint_text, reduction_bar, section, tabs, text, vertical_meter,
@@ -214,7 +216,7 @@ fn sections(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         .iter()
         .flat_map(|patch| {
             let first = patch.output.0;
-            (first..first.saturating_add(channel_count(source_width(show, patch.source))))
+            (first..first.saturating_add(format_channels(source_format(show, patch.source))))
                 .map(move |channel| (IoChannel(channel), patch.source))
         })
         .collect();

@@ -9,11 +9,11 @@
 use egui::{Align2, Id, Pos2, Sense, Ui};
 use lambda_dsp::FxFamily;
 use lambda_model::{
-    AES67_CHANNELS, Aes67Receive, BusId, BusPreset, BusProfile, BusSend, ChannelId, CueParam,
-    CueSource, DirectTap, Edit, FxKind, GroupRef, InputPatch, InsertSlot, IoChannel, LayerItem,
-    MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_STREAM_CHANNELS, OutputPatch, OutputSource,
-    PacketTime, ParamRef, ParamValue, Show, SourceSide, StreamId, Strip, StripRef, Width,
-    channel_count, range,
+    AES67_CHANNELS, Aes67Receive, BusFormat, BusId, BusPreset, BusProfile, BusSend, ChannelId,
+    CueParam, CueSource, DirectTap, Edit, FxKind, GroupRef, InputPatch, InsertSlot, IoChannel,
+    LayerItem, MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_STREAM_CHANNELS, OutputPatch,
+    OutputSource, PacketTime, ParamRef, ParamValue, Show, SourceSide, StreamId, Strip, StripRef,
+    Width, channel_count, format_channels, range,
 };
 use lambda_protocol::{PluginRequest, PresetFilter};
 
@@ -29,7 +29,7 @@ use crate::screens::library;
 use crate::screens::mixer;
 use crate::screens::notice::{NoticeText, object_name};
 use crate::screens::patch::{
-    active_backend, covers, io_label, offered_taps, packet_time_name, source_name, source_width,
+    active_backend, covers, io_label, offered_taps, packet_time_name, source_format, source_name,
     starts, tap_name,
 };
 use crate::screens::plugin::plugin_detail;
@@ -222,6 +222,31 @@ fn width_choice(ui: &mut Ui, width: &mut Width) {
     });
 }
 
+/// The bus formats that the engine runs, and a choice of one. Before the
+/// capabilities come, every format.
+fn format_choice(ui: &mut Ui, cx: &Cx<'_>, format: &mut BusFormat) {
+    let formats = cx
+        .mirror
+        .capabilities()
+        .map_or_else(|| BusFormat::ALL.to_vec(), |caps| caps.bus_formats.clone());
+    choice_row(ui, "Format", |ui| {
+        for choice in formats {
+            if toggle(
+                ui,
+                choice.name(),
+                true,
+                *format == choice,
+                Token::Text,
+                None,
+            )
+            .clicked()
+            {
+                *format = choice;
+            }
+        }
+    });
+}
+
 fn channels_form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, form: &mut NewChannels) -> Outcome {
     popover_title(
         ui,
@@ -343,7 +368,7 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
             }
         }
     });
-    width_choice(ui, &mut form.width);
+    format_choice(ui, cx, &mut form.format);
     let profiles = cx.mirror.capabilities().map_or_else(
         || BusProfile::ALL.to_vec(),
         |caps| caps.bus_profiles.clone(),
@@ -1402,12 +1427,12 @@ fn output_picker(
     source: OutputSource,
     current: Option<IoChannel>,
 ) -> Outcome {
-    let width = source_width(show, source);
+    let width = source_format(show, source);
     let name = source_name(show, source);
     let title = match current {
         Some(output) => format!(
             "{name} on {}",
-            io_label("Out", output, channel_count(width))
+            io_label("Out", output, format_channels(width))
         ),
         None => format!("{name} to output"),
     };
@@ -1415,8 +1440,9 @@ fn output_picker(
         ui,
         &title,
         match width {
-            Width::Mono => "mono",
-            Width::Stereo => "stereo pair",
+            BusFormat::Mono => "mono",
+            BusFormat::Stereo => "stereo pair",
+            format => format.name(),
         },
     );
     let count = active_backend(show, cx.mirror.capabilities()).map_or(0, |b| b.outputs);
@@ -1431,14 +1457,14 @@ fn output_picker(
         outcome = Outcome::Commit(vec![Edit::UnpatchOutput(output)]);
     }
     // Widths once per frame: a direct output looks up its channel.
-    let patched: Vec<(IoChannel, Width, OutputSource)> = show
+    let patched: Vec<(IoChannel, BusFormat, OutputSource)> = show
         .patch
         .outputs
         .iter()
         .map(|output| {
             (
                 output.output,
-                source_width(show, output.source),
+                source_format(show, output.source),
                 output.source,
             )
         })
@@ -1470,7 +1496,7 @@ fn output_picker(
                 let label = crate::screens::patch::port_label(
                     "Out",
                     first,
-                    channel_count(width),
+                    format_channels(width),
                     crate::screens::patch::port_names(show, cx.mirror.capabilities()).1,
                 );
                 if list_row(ui, &label, &detail, feeds_here, cx.online && !feeds_here).clicked() {

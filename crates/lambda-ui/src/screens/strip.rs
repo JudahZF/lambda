@@ -104,8 +104,11 @@ pub struct StripView<'a> {
     pub name: &'a str,
     /// The colour of the rail.
     pub colour: Colour,
-    /// Mono or stereo.
+    /// The width of its FX instances: mono or stereo.
     pub width: Width,
+    /// The audio channel count: the width of a channel, the format of a
+    /// bus.
+    pub channels: usize,
     /// The insert positions.
     pub inserts: &'a [Option<FxId>],
     /// Muted.
@@ -128,6 +131,7 @@ impl<'a> StripView<'a> {
             name: &channel.name,
             colour: channel.colour,
             width: channel.width,
+            channels: channel.width.channels(),
             inserts: &channel.inserts,
             mute: channel.mute,
             fader_db: channel.fader_db,
@@ -143,7 +147,8 @@ impl<'a> StripView<'a> {
             strip: StripRef::Bus(bus.id),
             name: &bus.name,
             colour: bus.colour,
-            width: bus.width,
+            width: bus.format.kernel_width(),
+            channels: bus.format.channels(),
             inserts: &bus.inserts,
             mute: bus.mute,
             fader_db: bus.fader_db,
@@ -195,8 +200,8 @@ fn rail_bar(ui: &Ui, rect: Rect, colour: Color32) {
 
 /// The input peaks, pre-fader and post-fader peaks of a strip; silence
 /// when no frame came yet.
-pub fn peaks(cx: &Cx<'_>, strip: StripRef, width: Width) -> [Vec<Peak>; 3] {
-    let silent = || vec![Peak::default(); usize::from(channel_count(width))];
+pub fn peaks(cx: &Cx<'_>, strip: StripRef, channels: usize) -> [Vec<Peak>; 3] {
+    let silent = || vec![Peak::default(); channels];
     cx.mirror.levels(strip).map_or_else(
         || [silent(), silent(), silent()],
         |levels| {
@@ -276,7 +281,7 @@ impl SlotState {
             Self::Rejected
         } else if instance.disabled {
             Self::Disabled
-        } else if !cx.mirror.runs_fx(instance.kind) {
+        } else if !cx.mirror.runs_fx(instance.kind) || on_surround_bus(show, instance) {
             Self::NotRunning
         } else if instance.bypass {
             Self::Bypassed
@@ -405,7 +410,7 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
-    let [input, _, post] = peaks(cx, view.strip, view.width);
+    let [input, _, post] = peaks(cx, view.strip, view.channels);
     chips(&mut body, cx, show, &view);
     input_meter(&mut body, cx, show, view.strip, &input);
     crate::screens::loudness::column_readings(&mut body, cx, show, view.strip);
@@ -1203,18 +1208,22 @@ fn send_controls(
     {
         cx.transact(vec![Edit::RemoveSend { from, to }]);
     }
-    if bus.width == Width::Stereo
-        && let Some(value) = inline_slider(
-            ui,
-            lower.id.with("send-pan"),
-            "Send pan",
-            send.map_or(0.0, |send| send.pan),
-            Scale::PAN,
-            0.0,
-            enabled,
-        )
-    {
+    if matches!(
+        bus.format,
+        lambda_model::BusFormat::Stereo | lambda_model::BusFormat::Lcr
+    ) && let Some(value) = inline_slider(
+        ui,
+        lower.id.with("send-pan"),
+        "Send pan",
+        send.map_or(0.0, |send| send.pan),
+        Scale::PAN,
+        0.0,
+        enabled,
+    ) {
         cx.set(target(SendParam::Pan), ParamValue::Number(value));
+    }
+    if let Some(send) = &send {
+        crate::screens::surround::send_controls(ui, cx, show, from, send);
     }
     let (shown, moved) = send_fader(ui, cx, lower, bus, from, send, colour);
     let label = if send.is_some() { "send" } else { "no send" };
@@ -1420,7 +1429,9 @@ fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
                 continue;
             }
             let response = match (state, instance) {
-                (SlotState::NotRunning, Some(fx)) => response.on_hover_text(placeholder_text(fx)),
+                (SlotState::NotRunning, Some(fx)) => {
+                    response.on_hover_text(placeholder_text(show, fx))
+                }
                 _ => response,
             };
             if response.double_clicked()
@@ -1581,11 +1592,27 @@ pub fn safe_mark(ui: &Ui, right_center: Pos2, text: &str) -> Rect {
 }
 
 /// Why a placeholder does nothing, for operators.
-pub fn placeholder_text(fx: &FxInstance) -> String {
+pub fn placeholder_text(show: &Show, fx: &FxInstance) -> String {
+    if on_surround_bus(show, fx) {
+        return format!(
+            "Plug-ins do not run on a surround bus. {} passes audio through; the settings are kept.",
+            fx.name()
+        );
+    }
     format!(
         "This engine does not run {}. Audio passes through; the settings are kept.",
         fx.name()
     )
+}
+
+/// True for a plug-in on a surround bus: the engine keeps it as a
+/// placeholder (the worker ABI has two channels).
+pub fn on_surround_bus(show: &Show, fx: &FxInstance) -> bool {
+    fx.plugin.is_some()
+        && matches!(
+            show.fx_owner(fx.id),
+            Some(StripRef::Bus(id)) if show.bus(id).is_ok_and(|bus| bus.format.is_surround())
+        )
 }
 
 /// Mute on one row; PFL and AFL on the next, or on a row each in a
@@ -1685,10 +1712,13 @@ pub fn fader(
 ) -> (f32, Option<f32>) {
     let scale = Scale::FADER;
     let enabled = cx.online;
+    // A surround bus: a narrow bar per channel, 2 px and a 1 px gap.
+    #[allow(clippy::cast_precision_loss, reason = "at most 12 channels")]
     let meter_width = match peaks.len() {
         0 => 0.0,
         1 => 6.0,
-        _ => 14.0,
+        2 => 14.0,
+        n => n as f32 * 3.0 - 1.0,
     };
     let meter = Rect::from_min_max(
         Pos2::new(area.right() - meter_width, area.top()),

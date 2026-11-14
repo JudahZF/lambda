@@ -12,18 +12,18 @@ use std::num::NonZeroU8;
 
 use lambda_dsp::FxFamily;
 use lambda_model::{
-    AES67_CHANNELS, Aes67Send, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel,
-    ChannelId, ChannelParam, ChannelTemplate, Dca, DcaId, Edit, FxId, FxInstance, FxKind, GroupSet,
-    InputPatch, InsertSlot, IoChannel, Layer, LayerId, LayerItem, MidiAction, MidiBinding,
-    MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup, MuteGroup,
-    MuteGroupId, OutputPatch, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, PluginRef,
-    PresetFx, PresetInput, PresetLabel, RecallScope, STANDARD_TEMPLATE, SceneId, ScopeRule,
-    SendParam, Show, Solo, SoloMode, SourceSide, StreamId, StripPreset, StripRef, StripSet, Tap,
-    TemplateFx, TemplateId, U7, ValueSpec, Width, channel_count, range,
+    AES67_CHANNELS, Aes67Send, Bus, BusFormat, BusId, BusParam, BusPreset, BusProfile, BusSend,
+    Channel, ChannelId, ChannelParam, ChannelTemplate, Dca, DcaId, Edit, FxId, FxInstance, FxKind,
+    GroupSet, InputPatch, InsertSlot, IoChannel, Layer, LayerId, LayerItem, MidiAction,
+    MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup,
+    MuteGroup, MuteGroupId, OutputPatch, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue,
+    PluginRef, PresetFx, PresetInput, PresetLabel, RecallScope, STANDARD_TEMPLATE, SceneId,
+    ScopeRule, SendParam, Show, Solo, SoloMode, SourceSide, StreamId, StripPreset, StripRef,
+    StripSet, Tap, TemplateFx, TemplateId, U7, ValueSpec, Width, format_channels, range,
 };
 
 use crate::screens::mixer::automatic_layers;
-use crate::screens::patch::{covers, io_label, source_width, starts};
+use crate::screens::patch::{covers, io_label, source_format, starts};
 use crate::screens::strip::{Base, base_param};
 
 /// What the add-channels form asks for.
@@ -73,8 +73,8 @@ impl NewChannels {
 pub struct NewBus {
     /// The preset.
     pub preset: BusPreset,
-    /// Mono or stereo.
-    pub width: Width,
+    /// The format: mono, stereo, LCR or a surround format.
+    pub format: BusFormat,
     /// The input profile.
     pub profile: BusProfile,
     /// For a main bus: true to add a send to it from every channel, group
@@ -91,7 +91,7 @@ impl Default for NewBus {
     fn default() -> Self {
         Self {
             preset: BusPreset::Aux,
-            width: Width::Stereo,
+            format: BusFormat::Stereo,
             profile: BusProfile::In64,
             feed_main: true,
             patch_output: true,
@@ -129,11 +129,12 @@ fn main_sends(show: &Show) -> impl Iterator<Item = BusSend> + '_ {
 /// of its channels.
 fn free_starts(
     count: u16,
-    width: Width,
-    used: Vec<(IoChannel, Width)>,
+    format: impl Into<BusFormat>,
+    used: Vec<(IoChannel, BusFormat)>,
 ) -> impl Iterator<Item = IoChannel> {
-    starts(count, width).filter(move |first| {
-        (first.0..first.0 + channel_count(width)).all(|channel| {
+    let format = format.into();
+    starts(count, format).filter(move |first| {
+        (first.0..first.0 + format_channels(format)).all(|channel| {
             !used
                 .iter()
                 .any(|(start, used)| covers(*start, *used, IoChannel(channel)))
@@ -166,7 +167,7 @@ pub fn add_channels(show: &Show, form: &NewChannels, inputs: u16) -> Result<Vec<
         .patch
         .inputs
         .iter()
-        .filter_map(|patch| Some((patch.input, show.channel(patch.channel).ok()?.width)))
+        .filter_map(|patch| Some((patch.input, show.channel(patch.channel).ok()?.width.into())))
         .collect();
     let mut free = free_starts(inputs, form.width, used).filter(|_| form.patch_inputs);
     let mut edits = Vec::new();
@@ -230,7 +231,7 @@ fn free_bus_name(show: &Show, name: &str) -> String {
 /// gets a send from every channel, group and FX return that sends to no main
 /// bus, and the first free outputs of the `outputs` backend outputs.
 pub fn add_bus(show: &Show, form: NewBus, outputs: u16) -> Vec<Edit> {
-    let mut bus = Bus::new(BusId::generate(), form.preset, form.width, form.profile);
+    let mut bus = Bus::new(BusId::generate(), form.preset, form.format, form.profile);
     let effect = form.effect.filter(|_| form.preset == BusPreset::FxReturn);
     let same = show
         .buses
@@ -251,7 +252,7 @@ pub fn add_bus(show: &Show, form: NewBus, outputs: u16) -> Vec<Edit> {
         bus,
     }];
     if let Some(kind) = effect {
-        let mut fx = FxInstance::new(FxId::generate(), kind, form.width);
+        let mut fx = FxInstance::new(FxId::generate(), kind, form.format.kernel_width());
         if let Some(mix) = kind.params().iter().find(|param| param.key == MIX_KEY) {
             fx.params.0.insert(mix.id, 100.0);
         }
@@ -288,9 +289,9 @@ pub fn add_bus(show: &Show, form: NewBus, outputs: u16) -> Vec<Edit> {
         .patch
         .outputs
         .iter()
-        .map(|patch| (patch.output, source_width(show, patch.source)))
+        .map(|patch| (patch.output, source_format(show, patch.source)))
         .collect();
-    let output = free_starts(outputs, form.width, used).next();
+    let output = free_starts(outputs, form.format, used).next();
     if let Some(output) = output.filter(|_| form.patch_output) {
         edits.push(Edit::PatchOutput(OutputPatch {
             source: OutputSource::Bus(id),
@@ -1442,14 +1443,14 @@ pub fn reset_strip(show: &Show, strip: StripRef) -> Result<Vec<ParamSet>, ModelE
         }
         StripRef::Bus(id) => {
             let bus = show.bus(id)?;
-            let fresh = Bus::new(id, bus.preset, bus.width, bus.profile);
+            let fresh = Bus::new(id, bus.preset, bus.format, bus.profile);
             let param = |param| ParamRef::Bus(id, param);
             changes.set(param(BusParam::Trim), ParamValue::Number(fresh.trim_db));
             changes.set(
                 param(BusParam::InvertLeft),
                 ParamValue::Switch(fresh.invert[0]),
             );
-            if bus.width == Width::Stereo {
+            if bus.format == lambda_model::BusFormat::Stereo {
                 changes.set(
                     param(BusParam::InvertRight),
                     ParamValue::Switch(fresh.invert[1]),

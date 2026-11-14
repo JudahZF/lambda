@@ -15,11 +15,11 @@
 
 use egui::{Align2, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{
-    ChannelId, Edit, InputPatch, IoChannel, OutputPatch, OutputSource, Show, SourceSide, Width,
-    channel_count,
+    BusFormat, ChannelId, Edit, InputPatch, IoChannel, OutputPatch, OutputSource, Show, SourceSide,
+    channel_count, format_channels,
 };
 
-use super::{covers, port_label, source_name, source_width};
+use super::{covers, port_label, source_format, source_name};
 use crate::app::Cx;
 use crate::theme::widgets::{action, dot, note, paint_text, section, text, toggle};
 use crate::theme::{ROW, Role, Token, space};
@@ -74,8 +74,8 @@ pub struct Confirm {
 
 /// The first I/O channel of a row of `width` at `column`: the start of the
 /// pair for stereo. `None` when the row does not fit there.
-pub fn start_at(column: u16, width: Width, count: u16) -> Option<IoChannel> {
-    let size = channel_count(width);
+pub fn start_at(column: u16, width: impl Into<BusFormat>, count: u16) -> Option<IoChannel> {
+    let size = format_channels(width.into());
     let first = column - column % size;
     (u32::from(first) + u32::from(size) <= u32::from(count)).then_some(IoChannel(first))
 }
@@ -114,9 +114,11 @@ pub fn input_range(
     first: IoChannel,
     count: u16,
 ) -> Vec<Edit> {
-    let widths = channels
-        .iter()
-        .filter_map(|id| show.channel(*id).ok().map(|channel| (*id, channel.width)));
+    let widths = channels.iter().filter_map(|id| {
+        show.channel(*id)
+            .ok()
+            .map(|channel| (*id, channel.width.into()))
+    });
     ranges(widths, first, count)
         .map(|(channel, input)| {
             Edit::PatchInput(InputPatch {
@@ -157,7 +159,7 @@ pub fn output_range(
 ) -> Vec<Edit> {
     let widths = sources
         .iter()
-        .map(|source| (*source, source_width(show, *source)));
+        .map(|source| (*source, source_format(show, *source)));
     ranges(widths, first, count)
         .map(|(source, output)| {
             Edit::PatchOutput(OutputPatch {
@@ -177,10 +179,13 @@ pub fn replaced(show: &Show, edits: &[Edit]) -> Vec<OutputSource> {
         let Edit::PatchOutput(patch) = edit else {
             continue;
         };
-        let width = source_width(show, patch.source);
+        let width = source_format(show, patch.source);
         for other in &show.patch.outputs {
-            let overlaps = covers(other.output, source_width(show, other.source), patch.output)
-                || covers(patch.output, width, other.output);
+            let overlaps = covers(
+                other.output,
+                source_format(show, other.source),
+                patch.output,
+            ) || covers(patch.output, width, other.output);
             let patched = edits
                 .iter()
                 .any(|edit| matches!(edit, Edit::PatchOutput(new) if new.source == other.source));
@@ -196,13 +201,13 @@ pub fn replaced(show: &Show, edits: &[Edit]) -> Vec<OutputSource> {
 /// each takes the next channel, a stereo row the next pair. Stops at the
 /// first row that does not fit in `count`.
 fn ranges<K>(
-    rows: impl Iterator<Item = (K, Width)>,
+    rows: impl Iterator<Item = (K, BusFormat)>,
     first: IoChannel,
     count: u16,
 ) -> impl Iterator<Item = (K, IoChannel)> {
     let mut next = first.0;
     rows.map_while(move |(key, width)| {
-        let size = channel_count(width);
+        let size = format_channels(width);
         let start = next.next_multiple_of(size);
         (u32::from(start) + u32::from(size) <= u32::from(count)).then(|| {
             next = start + size;
@@ -227,7 +232,7 @@ enum Mark {
 /// One row of a grid.
 struct Row {
     name: String,
-    width: Width,
+    width: BusFormat,
 }
 
 /// What the operator did on a grid in one frame.
@@ -277,7 +282,7 @@ fn input_grid(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, count: u16, names: &[St
         .iter()
         .map(|channel| Row {
             name: channel.name.clone(),
-            width: channel.width,
+            width: channel.width.into(),
         })
         .collect();
     let mark = |row: usize, first: IoChannel| {
@@ -385,14 +390,20 @@ fn output_grid(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, count: u16, names: &[S
         .iter()
         .map(|source| Row {
             name: source_name(show, *source),
-            width: source_width(show, *source),
+            width: source_format(show, *source),
         })
         .collect();
-    let widths: Vec<(IoChannel, Width, OutputSource)> = show
+    let widths: Vec<(IoChannel, BusFormat, OutputSource)> = show
         .patch
         .outputs
         .iter()
-        .map(|patch| (patch.output, source_width(show, patch.source), patch.source))
+        .map(|patch| {
+            (
+                patch.output,
+                source_format(show, patch.source),
+                patch.source,
+            )
+        })
         .collect();
     let mark = |row: usize, first: IoChannel| {
         let source = sources[row];
@@ -414,7 +425,7 @@ fn output_grid(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, count: u16, names: &[S
             format!(
                 "{} to {}",
                 row.name,
-                port_label("Out", first, channel_count(row.width), names)
+                port_label("Out", first, format_channels(row.width), names)
             )
         })
     };
@@ -561,7 +572,7 @@ fn grid(
                 if top + CELL < view.top() || top > view.bottom() {
                     continue;
                 }
-                let span = channel_count(row.width);
+                let span = format_channels(row.width);
                 for first in super::starts(count, row.width) {
                     let left = origin.x + f32::from(first.0) * CELL;
                     let cell = Rect::from_min_size(
@@ -678,6 +689,7 @@ fn paint_headers(ui: &Ui, rect: Rect, view: Rect, rows: &[Row], count: u16) {
 mod tests {
     use lambda_model::{
         Bus, BusId, BusPreset, BusProfile, Channel, ChannelId, ClockSource, SampleRate, ShowId,
+        Width,
     };
 
     use super::*;

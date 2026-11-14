@@ -1233,7 +1233,7 @@ fn every_starter_validates_for_any_io_counts() {
 
 fn show_output_width(show: &Show, source: OutputSource) -> u16 {
     match source {
-        OutputSource::Bus(id) => lambda_model::channel_count(show.bus(id).unwrap().width),
+        OutputSource::Bus(id) => lambda_model::format_channels(show.bus(id).unwrap().format),
         OutputSource::Cue => 2,
         OutputSource::Direct { channel, .. } => {
             lambda_model::channel_count(show.channel(channel).unwrap().width)

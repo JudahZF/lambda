@@ -19,7 +19,7 @@ nix develop -c cargo test -p lambda-vectors
 Both commands accept an optional directory after the command. The default is
 this `spec/vectors` directory, resolved from the tool's manifest, not the current
 working directory. `generate` replaces every CBOR file (one per kernel, the base operations, the
-channel delay of the PC engine and the signal generator) and this document. It
+channel delay of the PC engine, the signal generator and the bus formats) and this document. It
 does not delete other files. `check` renders in memory, compares every byte,
 and fails on missing, changed or unexpected `.cbor` files. It also checks this
 document. It never writes. There are no timestamps, random seeds from the OS,
@@ -51,7 +51,7 @@ Do not interpret these byte strings as CBOR floating-point arrays.
 | Key | Value |
 | --- | --- |
 | 0 | Format version, currently 1 |
-| 1 | Kind code: 0 base (`base.cbor` and `channel_delay.cbor`); 1..27 the `FxKind` wire code; 256 the signal generator (not an FX kind) |
+| 1 | Kind code: 0 base (`base.cbor` and `channel_delay.cbor`); 1..27 the `FxKind` wire code; 256 the signal generator; 257 the bus formats (`panner.cbor`). 256 and 257 are not FX kinds |
 | 2 | Human-readable kind name |
 | 3 | DSP spec path relative to the Lambda workspace |
 | 4 | Array of case maps |
@@ -118,6 +118,8 @@ are zero-based. A ramp's first affected frame uses its first step.
 | 11 | Stereo mode and width of a stereo channel; 1 = mode code 0..5 (L/R, R/L, mono, L/L, R/R, M/S), 2 = width 0..1; stereo input only |
 | 12 | Signal generator; IDs are `Generator::PARAMS` (1 kind, 2 frequency Hz, 3 level dBFS, 4 on); no input planes (input width 0), one output plane |
 | 13 | Channel delay of the PC engine; 1 = whole-sample delay; as code 4 with a 340 ms ring (16 320 frames at 48 kHz, 32 640 at 96 kHz). In `channel_delay.cbor`. Code 4 is the 10 ms ring of the Qubit role |
+| 14 | Panner gains of a bus format; 1 = format code (the channel count), 2 = azimuth °, 3 = elevation °, 4 = divergence 0..1, 5 = centre share 0..1, 6 = LCR pan −1..+1. One input frame of 1.0; one output plane per channel holding its gain. In `panner.cbor` |
+| 15 | Fold to stereo; 1 = format code. Input planes are the bus channels in order; output planes are Lo and Ro. In `panner.cbor` |
 
 The generator cases start from a new generator (off, sine, 1 kHz, -20 dBFS,
 noise at its seed `0x6C616D62`, key 11). Set every listed parameter in table

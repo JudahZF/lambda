@@ -527,6 +527,7 @@ impl FakeLink {
             key_lags: Vec::new(),
             plugin_editors: None,
             max_channel_delay_ms: *lambda_model::range::ALIGN_MS.end(),
+            bus_formats: lambda_model::BusFormat::ALL.to_vec(),
             loudness: None,
             groups: FakeLink::group_latencies(show),
         }

@@ -1,7 +1,7 @@
 //! Channels, buses, sends and the small enums that they use.
 
-use lambda_dsp::Width;
 use lambda_dsp::base::StereoMode;
+use lambda_dsp::{BusFormat, Width};
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
@@ -79,6 +79,69 @@ pub const fn channel_count(width: Width) -> u16 {
     match width {
         Width::Mono => 1,
         Width::Stereo => 2,
+    }
+}
+
+/// The number of audio channels of a bus in `format`: 1 to 12.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "a format has at most 12 channels"
+)]
+pub const fn format_channels(format: BusFormat) -> u16 {
+    format.channels() as u16
+}
+
+/// The position of a source for surround sends (`spec/dsp/base.md`,
+/// "Position"). A channel has one; a send to a surround bus has its own.
+/// CDDL `position`. Each key is absent at its default.
+#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct Position {
+    /// Key 0: azimuth in degrees, −180 to 180, 0 at the front, positive to
+    /// the right.
+    #[cbor(n(0), with = "crate::cbor::float", skip_if = "crate::cbor::is_default")]
+    pub azimuth: f32,
+    /// Key 1: elevation in degrees, 0 to 90.
+    #[cbor(n(1), with = "crate::cbor::float", skip_if = "crate::cbor::is_default")]
+    pub elevation: f32,
+    /// Key 2: divergence in percent, 0 to 100.
+    #[cbor(n(2), with = "crate::cbor::float", skip_if = "crate::cbor::is_default")]
+    pub divergence: f32,
+    /// Key 3: the centre share in percent, 0 to 100. Absent while 100.
+    #[cbor(n(3), with = "crate::cbor::full_width", has_nil)]
+    pub centre: f32,
+    /// Key 4: the spread of a stereo source in degrees, 0 to 90. Absent
+    /// while 30.
+    #[cbor(n(4), with = "crate::cbor::spread", has_nil)]
+    pub spread: f32,
+}
+
+impl Position {
+    /// The default: the front, on the ear layer, no divergence, centre
+    /// share 100 %, spread 30°.
+    pub const DEFAULT: Self = Self {
+        azimuth: 0.0,
+        elevation: 0.0,
+        divergence: 0.0,
+        centre: 100.0,
+        spread: lambda_dsp::surround::DEFAULT_SPREAD_DEG,
+    };
+
+    /// The position in DSP units: shares from percent to 0..1.
+    pub fn dsp(self) -> lambda_dsp::surround::Position {
+        lambda_dsp::surround::Position {
+            azimuth: self.azimuth,
+            elevation: self.elevation,
+            divergence: self.divergence / 100.0,
+            centre: self.centre / 100.0,
+            spread: self.spread,
+        }
+    }
+}
+
+impl Default for Position {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -237,6 +300,14 @@ pub struct BusSend {
     /// Key 4: true if the send is on.
     #[n(4)]
     pub on: bool,
+    /// Key 5: the send's own position into a surround bus (follow pan
+    /// off, a pre-fader send, or a send from a bus). Absent at the default.
+    #[cbor(n(5), skip_if = "crate::cbor::is_default")]
+    pub position: Position,
+    /// Key 6: the LFE level into a format with LFE, in dB
+    /// ([`crate::range::SEND_DB`]); `-inf` is off. Absent while off.
+    #[cbor(n(6), with = "crate::cbor::off_db", has_nil)]
+    pub lfe_db: f32,
 }
 
 impl BusSend {
@@ -248,6 +319,8 @@ impl BusSend {
             pan: 0.0,
             tap,
             on: true,
+            position: Position::DEFAULT,
+            lfe_db: f32::NEG_INFINITY,
         }
     }
 }
@@ -318,6 +391,10 @@ pub struct Channel {
     /// 100.
     #[cbor(n(15), with = "crate::cbor::full_width", has_nil)]
     pub stereo_width: f32,
+    /// Key 16: the position for sends to a surround bus. Absent at the
+    /// default.
+    #[cbor(n(16), skip_if = "crate::cbor::is_default")]
+    pub position: Position,
 }
 
 impl Channel {
@@ -349,6 +426,7 @@ impl Channel {
             solo: Solo::Off,
             stereo_mode: StereoMode::LeftRight,
             stereo_width: 100.0,
+            position: Position::DEFAULT,
         }
     }
 
@@ -384,9 +462,11 @@ pub struct Bus {
     /// Key 3: the preset.
     #[n(3)]
     pub preset: BusPreset,
-    /// Key 4: mono or stereo.
-    #[cbor(n(4), with = "crate::cbor::width")]
-    pub width: Width,
+    /// Key 4: the format: mono, stereo, LCR or a surround format. It
+    /// encodes as the channel count; 1 and 2 are the widths of a document
+    /// before formats.
+    #[cbor(n(4), with = "crate::cbor::bus_format")]
+    pub format: BusFormat,
     /// Key 5: the input profile.
     #[n(5)]
     pub profile: BusProfile,
@@ -443,21 +523,31 @@ pub struct Bus {
 }
 
 impl Bus {
-    /// Sets every value that only a stereo bus uses back to its default. A
-    /// change to mono calls it.
-    pub fn clear_stereo_values(&mut self) {
-        self.invert[1] = false;
-        self.follow_pan = true;
+    /// Sets the values that the bus's format does not have back to their
+    /// default: the right polarity (only a stereo bus has it) and follow
+    /// pan (a mono bus keeps it on). A change of format calls it.
+    pub fn clear_format_values(&mut self) {
+        if self.format != BusFormat::Stereo {
+            self.invert[1] = false;
+        }
+        if self.format == BusFormat::Mono {
+            self.follow_pan = true;
+        }
     }
 
     /// A new bus with the preset's name, empty inserts and default values.
-    pub fn new(id: BusId, preset: BusPreset, width: Width, profile: BusProfile) -> Self {
+    pub fn new(
+        id: BusId,
+        preset: BusPreset,
+        format: impl Into<BusFormat>,
+        profile: BusProfile,
+    ) -> Self {
         Self {
             id,
             name: preset.default_name().into(),
             colour: Colour::default(),
             preset,
-            width,
+            format: format.into(),
             profile,
             inserts: vec![None; usize::from(STRIP_INSERTS)],
             mute: false,
@@ -478,8 +568,15 @@ impl Bus {
 pub trait Strip {
     /// The reference to this strip.
     fn strip_ref(&self) -> StripRef;
-    /// Mono or stereo.
+    /// The width of the strip's FX instances: a channel's width, mono for
+    /// a mono bus, stereo for every other bus.
     fn width(&self) -> Width;
+    /// The format: a channel is mono or stereo.
+    fn format(&self) -> BusFormat;
+    /// The audio channel count: 1 to 12.
+    fn channels(&self) -> u16 {
+        format_channels(self.format())
+    }
     /// The insert positions.
     fn inserts(&self) -> &[Option<FxId>];
     /// The insert positions, for change. The count is fixed.
@@ -500,13 +597,16 @@ pub trait Strip {
 
 /// Implements [`Strip`] for a type with the shared fields.
 macro_rules! impl_strip {
-    ($ty:ident, $variant:ident) => {
+    ($ty:ident, $variant:ident, $width:expr, $format:expr) => {
         impl Strip for $ty {
             fn strip_ref(&self) -> StripRef {
                 StripRef::$variant(self.id)
             }
             fn width(&self) -> Width {
-                self.width
+                $width(self)
+            }
+            fn format(&self) -> BusFormat {
+                $format(self)
             }
             fn inserts(&self) -> &[Option<FxId>] {
                 &self.inserts
@@ -536,5 +636,15 @@ macro_rules! impl_strip {
     };
 }
 
-impl_strip!(Channel, Channel);
-impl_strip!(Bus, Bus);
+impl_strip!(
+    Channel,
+    Channel,
+    |channel: &Channel| channel.width,
+    |channel: &Channel| BusFormat::from(channel.width)
+);
+impl_strip!(
+    Bus,
+    Bus,
+    |bus: &Bus| bus.format.kernel_width(),
+    |bus: &Bus| bus.format
+);

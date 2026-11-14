@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use lambda_dsp::base::StereoMode;
-use lambda_dsp::{FxKind, Width};
+use lambda_dsp::{BusFormat, FxKind, Width};
 
 use crate::aes67::AES67_CHANNELS;
 use crate::control::MidiAction;
@@ -18,7 +18,7 @@ use crate::patch::{DirectTap, MAX_ALIGNMENT_GROUPS, MAX_FIXED_LATENCY_US};
 use crate::scene::{GroupSet, RecallScope, StripSet};
 use crate::show::{CueSource, Show};
 use crate::softkey::{MAX_SOFT_KEYS, SoftKeyAction};
-use crate::strip::{Bus, STRIP_INSERTS, channel_count};
+use crate::strip::{Bus, STRIP_INSERTS};
 use crate::template::MAX_TEMPLATE_INSERTS;
 
 /// The most bytes of one free text of a show: its name, a strip, scene,
@@ -175,7 +175,7 @@ impl Show {
     pub fn bus_inputs(&self, bus: BusId) -> u32 {
         self.strips()
             .filter(|strip| strip.sends().iter().any(|send| send.bus == bus))
-            .map(|strip| u32::from(channel_count(strip.width())))
+            .map(|strip| u32::from(strip.channels()))
             .sum()
     }
 
@@ -228,10 +228,31 @@ impl Show {
             }
             let mut targets = HashSet::new();
             for send in strip.sends() {
-                self.bus(send.bus).map_err(|_| ModelError::Dangling {
+                let to = self.bus(send.bus).map_err(|_| ModelError::Dangling {
                     from: at.into(),
                     to: ObjectRef::Bus(send.bus),
                 })?;
+                let from = strip.format();
+                if let StripRef::Bus(from_id) = at
+                    && from.is_surround()
+                    && to.format.is_surround()
+                    && to.format != from
+                {
+                    return Err(ModelError::SendFormat {
+                        from: from_id,
+                        to: send.bus,
+                    });
+                }
+                if !to.format.is_surround()
+                    && (send.position != crate::strip::Position::DEFAULT
+                        || send.lfe_db != f32::NEG_INFINITY)
+                {
+                    return Err(ModelError::NoSuchParam(ParamRef::Send {
+                        from: at,
+                        to: send.bus,
+                        param: crate::param::SendParam::Azimuth,
+                    }));
+                }
                 if !targets.insert(send.bus) {
                     return Err(ModelError::DuplicateSend {
                         from: at,
@@ -260,10 +281,17 @@ impl Show {
                 return Err(ModelError::NoSuchParam(ParamRef::Channel(ch.id, param)));
             }
         }
-        for bus in self.buses.iter().filter(|bus| bus.width == Width::Mono) {
+        for bus in self
+            .buses
+            .iter()
+            .filter(|bus| bus.format != BusFormat::Stereo)
+        {
             let stereo_only = [
                 (bus.invert[1], BusParam::InvertRight),
-                (!bus.follow_pan, BusParam::FollowPan),
+                (
+                    !bus.follow_pan && bus.format == BusFormat::Mono,
+                    BusParam::FollowPan,
+                ),
             ];
             if let Some((_, param)) = stereo_only.into_iter().find(|(set, _)| *set) {
                 return Err(ModelError::NoSuchParam(ParamRef::Bus(bus.id, param)));

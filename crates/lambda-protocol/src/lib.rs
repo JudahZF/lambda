@@ -29,7 +29,7 @@ pub use aes67::{
     StreamEncoding, StreamReport, StreamState,
 };
 pub use capabilities::{
-    Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
+    Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities, DEFAULT_BUS_FORMATS,
     DEFAULT_CHANNEL_DELAY_MS, DspLoad, EngineKind, FxSupport, GroupLatency, KeyLag, MeterSupport,
 };
 pub use editor::{

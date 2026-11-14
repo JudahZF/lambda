@@ -389,7 +389,9 @@ Confirm, which removes the template and leaves the form open. "Patch inputs" (on
 each new channel to the next input that no channel uses, in order; a
 stereo channel takes the next free pair. Channels past the last free input
 stay unpatched. The add-bus form starts on Main when the show has no main
-bus, else on Aux. For a main bus, "Send strips to it" adds a post-fader
+bus, else on Aux. Its Format row offers the formats that the engine runs
+(`Capabilities::bus_formats`): Mono, Stereo, LCR, 5.1, 7.1, 5.1.4, 7.1.4;
+"Patch outputs" then takes the first free run of that many outputs. For a main bus, "Send strips to it" adds a post-fader
 send from every channel, group and FX return that sends to no main bus,
 and "Patch outputs" patches it to the first free outputs. Both are on, and
 everything goes in one transaction. For an FX return, "Effect" offers None
@@ -462,7 +464,9 @@ section) has one of three roles:
 - A strip that can send to B (every channel, and a bus that B does not
   feed) shows its send to B in place of its own pan and fader, in a frame
   of B's colour: On and Pre, Remove (two steps: Remove, then Confirm), the
-  send pan when B is stereo, and the send level on the fader, with its
+  send pan when B is stereo or LCR (LCR adds its centre share), the
+  surround controls when B is a surround bus (below, §5), and the send
+  level on the fader, with its
   thumb in B's colour. The footer says `send`. The strip's own meter, Mute,
   PFL, AFL and Mix stay and act on the strip.
 - A bus that B feeds, through any chain of sends, cannot send to B: a send
@@ -652,16 +656,32 @@ an engine that does not state one); before the capabilities arrive, at
 the show model's 340 ms. The
 input popout of a bus has its input connections (32, 64, 128 or 256, as
 the engine offers; a pick sends `SetBusProfile`, and a refusal shows as
-usual), then its trim, polarity (Invert, or Invert L and R), the delay
+usual), then its trim, its Format (the formats that the engine runs; a
+pick sends `SetBusFormat`, a new plan, so it fades the bus and can be
+refused), on a surround bus its channel meters (one narrow bar per
+channel with its label under it: `L R C LFE Ls Rs` and so on), its
+polarity (Invert, or Invert L and R on a stereo bus), the delay
 unit and the delay (0 to 680 ms). "Pre-fader sends" picks After inserts
 or Before inserts: a pick sends `SetPreFaderPoint` (a new plan, so it can
-be refused). A stereo bus has "Post-fader sends: Follow pan", a parameter.
+be refused). A stereo or surround bus has "Post-fader sends: Follow
+pan", a parameter.
 Then Mix (the bus becomes the active mix and the
 mixer shows), "+ Add source" (a picker of the strips that can send to the
 bus and do not; a click adds the send at the bus's preset tap), and its
 sources: each strip that sends to it, with On, Pre fader, Remove (two
-steps), the level, and the pan when the bus is stereo. A click on a
-source's name selects that strip.
+steps), the level, the pan when the bus is stereo or LCR, and the
+surround controls. A click on a source's name selects that strip.
+
+**Surround sends** (`screens/surround.rs`). A send to an LCR bus adds
+"Centre share" (0 to 100 %) under its pan. A send to a surround bus has a
+position pad: the loudspeakers of the format from above (the front at the
+top, the ear layer on the outer ring, the height layer inside it), the
+source as a dot, and its reading `30°, up 0°`; a click or a drag sets the
+azimuth by the angle and the elevation by the distance in. Under it:
+Divergence, Centre share, Spread (a stereo source) and LFE (a format with
+LFE; off by default). With follow pan on a post-fader send from a channel,
+a dim line says the send follows the channel, and the controls set the
+channel's position; otherwise the send's own.
 
 "Delay unit" picks ms, m, ft or samples (one lit) for the channel alignment
 and the bus delay: one choice for both, in `View::delay`. The show always
@@ -773,7 +793,8 @@ the plug-in's window: it comes here for fine control." A write is a normal
 parameter set.
 
 At the right: the sends card (on, pre fader, remove, level and pan of each
-send, and Add send) and the output card (pan, fader and meter, Mute, PFL,
+send, the surround controls of a send to an LCR or surround bus, and Add
+send) and the output card (pan, fader and meter, Mute, PFL,
 AFL).
 
 ### 5.1 Effect views
@@ -1059,7 +1080,7 @@ Cue. Each section
 is a row of cells that wraps to the window width; the screen scrolls when
 the show is large, and only the cells in view are drawn. A cell is 48 px
 wide: the latch line, a vertical meter 132 px tall (one bar per audio
-channel), then the number in mono 10 px and the name, cut to fit.
+channel: up to 12 narrow bars with hairline gaps for a surround bus), then the number in mono 10 px and the name, cut to fit.
 
 - Channels and Buses, in show order, numbered as on the mixer (`01`, `M1`,
   `B1`). A strip's meter reads the tap of the tap choice over the
@@ -1220,6 +1241,10 @@ after the number, `In 3 · capture_3`, cut at its start when long.
 Over the input list, "All to A" and "All to B" put every channel on one
 source in one request: a virtual soundcheck plays the recording on source
 B.
+
+A surround bus in the output list shows its format (`5.1`) and, under its
+row, each output it feeds by its channel's name: `Out 1 Main L · Out 2
+Main R · Out 3 Main C · Out 4 Main LFE · …`.
 
 In the list, each output that a bus, the cue bus or a direct output feeds
 has a small vertical meter after its picker, one bar per channel, of the

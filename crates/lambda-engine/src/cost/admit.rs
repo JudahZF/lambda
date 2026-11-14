@@ -2,11 +2,13 @@
 
 use std::time::Duration;
 
-use lambda_dsp::Width;
-use lambda_model::{BusProfile, ClockSource, ObjectRef, OutputSource, Show, channel_count};
+use lambda_model::{
+    BusFormat, BusProfile, ClockSource, ObjectRef, OutputSource, Show, channel_count,
+    format_channels,
+};
 use lambda_protocol::{DspLoad, Limit, Reason};
 
-use super::{BUS_PROFILES, CostModel, Policy, TaskCost, WorkerChoice};
+use super::{BUS_FORMATS, BUS_PROFILES, CostModel, Policy, TaskCost, WorkerChoice};
 use crate::plan::{BlockFrames, Layout, PlanConfig, RackPlan};
 use crate::rack::{
     COST_MARGIN_PERCENT, MAX_RACK_FRAMES, MAX_RACK_PLUGINS, MAX_RACKS, RackRules, hop_margin,
@@ -59,7 +61,7 @@ pub fn admit(
     policy: &Policy,
     aes67: bool,
 ) -> Result<Admission, Vec<Reason>> {
-    let mut reasons = check_caps(show, *plan, BUS_PROFILES, aes67);
+    let mut reasons = check_caps(show, *plan, BUS_PROFILES, BUS_FORMATS, aes67);
     let budget_ns = u64::try_from(plan.period().as_nanos() * u128::from(policy.budget.get()) / 100)
         .unwrap_or(u64::MAX);
     let layers = layer_costs(costs, model);
@@ -362,6 +364,7 @@ fn check_caps(
     show: &Show,
     plan: PlanConfig,
     bus_profiles: &[BusProfile],
+    bus_formats: &[BusFormat],
     aes67: bool,
 ) -> Vec<Reason> {
     let mut reasons = Vec::new();
@@ -382,11 +385,29 @@ fn check_caps(
         });
     }
     check_patch(show, plan, &mut reasons);
+    // A format that the engine does not run is refused, never folded.
+    let largest = bus_formats
+        .iter()
+        .map(|format| format.code())
+        .max()
+        .unwrap_or(0);
+    for bus in show
+        .buses
+        .iter()
+        .filter(|bus| !bus_formats.contains(&bus.format))
+    {
+        reasons.push(Reason {
+            limit: Limit::BusFormat,
+            needed: u64::from(bus.format.code()),
+            available: u64::from(largest),
+            objects: vec![ObjectRef::Bus(bus.id)],
+        });
+    }
     for bus in &show.buses {
         let inputs = show
             .strips()
             .filter(|strip| strip.sends().iter().any(|send| send.bus == bus.id))
-            .map(|strip| u64::from(channel_count(strip.width())))
+            .map(|strip| u64::from(strip.channels()))
             .fold(0, u64::saturating_add);
         let supported = bus_profiles.contains(&bus.profile);
         let available = if supported {
@@ -420,7 +441,7 @@ fn check_patch(show: &Show, plan: PlanConfig, reasons: &mut Vec<Reason>) {
             check_io(
                 reasons,
                 patch.input.0,
-                channel.width,
+                channel_count(channel.width),
                 plan.io.inputs,
                 Some(ObjectRef::Channel(channel.id)),
             );
@@ -433,25 +454,19 @@ fn check_patch(show: &Show, plan: PlanConfig, reasons: &mut Vec<Reason>) {
                     check_io(
                         reasons,
                         patch.output.0,
-                        bus.width,
+                        format_channels(bus.format),
                         plan.io.outputs,
                         Some(ObjectRef::Bus(id)),
                     );
                 }
             }
-            OutputSource::Cue => check_io(
-                reasons,
-                patch.output.0,
-                Width::Stereo,
-                plan.io.outputs,
-                None,
-            ),
+            OutputSource::Cue => check_io(reasons, patch.output.0, 2, plan.io.outputs, None),
             OutputSource::Direct { channel, .. } => {
                 if let Ok(channel) = show.channel(channel) {
                     check_io(
                         reasons,
                         patch.output.0,
-                        channel.width,
+                        channel_count(channel.width),
                         plan.io.outputs,
                         Some(ObjectRef::Channel(channel.id)),
                     );
@@ -464,11 +479,11 @@ fn check_patch(show: &Show, plan: PlanConfig, reasons: &mut Vec<Reason>) {
 fn check_io(
     reasons: &mut Vec<Reason>,
     first: u16,
-    width: Width,
+    channels: u16,
     available: u16,
     object: Option<ObjectRef>,
 ) {
-    let needed = u64::from(first) + u64::from(channel_count(width));
+    let needed = u64::from(first) + u64::from(channels);
     if needed > u64::from(available) {
         reasons.push(Reason {
             limit: Limit::IoChannels,
@@ -484,7 +499,7 @@ mod tests {
     use std::collections::HashMap;
     use std::num::NonZeroU16;
 
-    use lambda_dsp::SampleRate;
+    use lambda_dsp::{SampleRate, Width};
     use lambda_model::{
         Bus, BusId, BusPreset, BusSend, Channel, ChannelId, ClockSource, InputPatch, IoChannel,
         OutputPatch, ShowId, SourceSide, Tap,
@@ -653,7 +668,7 @@ mod tests {
         });
         let bus_id = bus.id;
         show.buses.push(bus);
-        let reasons = check_caps(&show, plan, BUS_PROFILES, true);
+        let reasons = check_caps(&show, plan, BUS_PROFILES, BUS_FORMATS, true);
         assert_eq!(
             reasons
                 .iter()
@@ -676,6 +691,35 @@ mod tests {
         let free = CostModel::free(plan.rate, plan.block);
         let live = admit(&show, &[], &free, &plan, &policy, true).unwrap_err();
         assert_eq!(live, reasons);
+    }
+
+    /// An engine that does not run a bus format refuses the show with the
+    /// format reason, naming the bus (decision 9: never a silent fold);
+    /// an engine that runs it admits the format.
+    #[test]
+    fn a_format_that_the_engine_does_not_run_is_refused() {
+        let (mut show, plan, _) = setup();
+        let bus = Bus::new(
+            BusId::generate(),
+            BusPreset::Main,
+            lambda_dsp::BusFormat::Surround51,
+            BusProfile::In32,
+        );
+        let bus_id = bus.id;
+        show.buses.push(bus);
+        let stereo_only = [lambda_dsp::BusFormat::Mono, lambda_dsp::BusFormat::Stereo];
+        let reasons = check_caps(&show, plan, BUS_PROFILES, &stereo_only, true);
+        assert_eq!(
+            reasons,
+            [Reason {
+                limit: Limit::BusFormat,
+                needed: 6,
+                available: 2,
+                objects: vec![ObjectRef::Bus(bus_id)],
+            }]
+        );
+        let every = lambda_dsp::BusFormat::ALL;
+        assert!(check_caps(&show, plan, BUS_PROFILES, &every, true).is_empty());
     }
 
     #[test]

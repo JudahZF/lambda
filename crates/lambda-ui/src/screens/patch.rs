@@ -28,10 +28,10 @@ pub mod matrix;
 
 use egui::{Sense, Ui, Vec2};
 use lambda_model::{
-    AlignmentGroup, AlignmentGroupId, Bus, Channel, ChannelId, ChannelParam, ClockSource,
-    DirectTap, Edit, IoChannel, MAX_ALIGNMENT_GROUPS, MAX_FIXED_LATENCY_US, OutputPatch,
-    OutputSource, PacketTime, ParamRef, ParamValue, ReceiveDelay, SampleRate, Show, SourceSide,
-    StreamId, Width, channel_count,
+    AlignmentGroup, AlignmentGroupId, Bus, BusFormat, Channel, ChannelId, ChannelParam,
+    ClockSource, DirectTap, Edit, IoChannel, MAX_ALIGNMENT_GROUPS, MAX_FIXED_LATENCY_US,
+    OutputPatch, OutputSource, PacketTime, ParamRef, ParamValue, ReceiveDelay, SampleRate, Show,
+    SourceSide, StreamId, Width, channel_count, format_channels,
 };
 use lambda_protocol::{
     Aes67Report, Backend, BackendKind, Capabilities, ClockIdentity, FoundStream, GroupLatency,
@@ -208,21 +208,20 @@ pub fn port_names<'a>(show: &Show, caps: Option<&'a Capabilities>) -> (&'a [Stri
     })
 }
 
-/// The first channels that an object of `width` can take of `count`:
-/// every channel for mono, every pair for stereo.
-pub fn starts(count: u16, width: Width) -> impl Iterator<Item = IoChannel> {
-    let step = usize::from(channel_count(width));
+/// The first channels that an object of `format` can take of `count`:
+/// every channel for mono, every pair for stereo, every run of its channel
+/// count for a surround bus.
+pub fn starts(count: u16, format: impl Into<BusFormat>) -> impl Iterator<Item = IoChannel> {
+    let size = format_channels(format.into());
     (0..count)
-        .step_by(step)
-        .filter(move |first| {
-            u32::from(*first) + u32::from(channel_count(width)) <= u32::from(count)
-        })
+        .step_by(usize::from(size))
+        .filter(move |first| u32::from(*first) + u32::from(size) <= u32::from(count))
         .map(IoChannel)
 }
 
-/// True if the range from `first` of `width` covers `channel`.
-pub fn covers(first: IoChannel, width: Width, channel: IoChannel) -> bool {
-    (first.0..first.0.saturating_add(channel_count(width))).contains(&channel.0)
+/// True if the range from `first` of `format` covers `channel`.
+pub fn covers(first: IoChannel, format: impl Into<BusFormat>, channel: IoChannel) -> bool {
+    (first.0..first.0.saturating_add(format_channels(format.into()))).contains(&channel.0)
 }
 
 /// The operator name of a direct output tap.
@@ -248,14 +247,15 @@ pub fn offered_taps(caps: Option<&Capabilities>) -> Vec<DirectTap> {
     )
 }
 
-/// The width of an output source.
-pub fn source_width(show: &Show, source: OutputSource) -> Width {
+/// The format of an output source: a channel's width, a bus's format, the
+/// stereo cue bus.
+pub fn source_format(show: &Show, source: OutputSource) -> BusFormat {
     match source {
-        OutputSource::Bus(id) => show.bus(id).map_or(Width::Stereo, |bus| bus.width),
-        OutputSource::Cue => Width::Stereo,
-        OutputSource::Direct { channel, .. } => {
-            show.channel(channel).map_or(Width::Mono, |ch| ch.width)
-        }
+        OutputSource::Bus(id) => show.bus(id).map_or(BusFormat::Stereo, |bus| bus.format),
+        OutputSource::Cue => BusFormat::Stereo,
+        OutputSource::Direct { channel, .. } => show
+            .channel(channel)
+            .map_or(BusFormat::Mono, |ch| ch.width.into()),
     }
 }
 
@@ -510,12 +510,33 @@ fn outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             cell(ui, detail, 72.0, Role::Body, Token::Dim);
             cell(
                 ui,
-                width_name(source_width(show, source)),
+                source_format(show, source).name(),
                 WIDTH,
                 Role::Body,
                 Token::Dim,
             );
         });
+        // The outputs of a surround bus, each by its channel's name.
+        if let OutputSource::Bus(id) = source
+            && let Ok(bus) = show.bus(id)
+            && bus.format.is_surround()
+        {
+            let names = super::surround::channel_names(&bus.name, bus.format);
+            for patch in show
+                .patch
+                .outputs
+                .iter()
+                .filter(|patch| patch.source == source)
+            {
+                let labels: Vec<String> = (patch.output.0..)
+                    .zip(&names)
+                    .map(|(output, name)| {
+                        format!("{} {name}", io_label("Out", IoChannel(output), 1))
+                    })
+                    .collect();
+                note(ui, &labels.join(" · "), Token::Dim);
+            }
+        }
     }
 }
 
@@ -644,7 +665,7 @@ fn output_row(
     source: OutputSource,
     head: impl FnOnce(&mut Ui, &mut Cx<'_>),
 ) {
-    let width = source_width(show, source);
+    let width = source_format(show, source);
     let (_, names) = port_names(show, cx.mirror.capabilities());
     let patch = if names.is_empty() { PATCH } else { NAMED_PATCH };
     let metered = meters::cue_and_outputs(cx.mirror);
@@ -657,7 +678,7 @@ fn output_row(
             .iter()
             .filter(|output| output.source == source);
         for output in feeds {
-            let label = port_label("Out", output.output, channel_count(width), names);
+            let label = port_label("Out", output.output, format_channels(width), names);
             let response = picker(ui, &label, Token::Text, patch).on_hover_text(format!(
                 "{label}: move this output to another, or remove it"
             ));
@@ -668,7 +689,7 @@ fn output_row(
                 ));
             }
             if metered {
-                output_meter(ui, cx, output.output, channel_count(width));
+                output_meter(ui, cx, output.output, format_channels(width));
             }
             if !show.patch.groups.is_empty() {
                 let (name, token) = match output.group.and_then(|id| show.patch.group(id).ok()) {

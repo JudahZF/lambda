@@ -454,4 +454,19 @@ pub enum ModelError {
     #[error("phantom power of preamp {0:?} must be a transaction of its own")]
     #[n(111)]
     PhantomNotAlone(#[n(0)] PreampId),
+    /// A send from a surround bus to a bus whose format it cannot feed:
+    /// a surround bus sends only to a bus of its own format (channel for
+    /// channel) or to a mono or stereo bus (its fold to stereo).
+    #[error(
+        "a send from {from:?} cannot feed {to:?}: a surround bus sends only to its own format, a stereo bus or a mono bus"
+    )]
+    #[n(112)]
+    SendFormat {
+        /// The sending bus.
+        #[n(0)]
+        from: BusId,
+        /// The receiving bus.
+        #[n(1)]
+        to: BusId,
+    },
 }

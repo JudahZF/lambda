@@ -457,7 +457,7 @@ mod tests {
         let (mut tx, mut rx) = RingBuffer::new(METER_RING);
         let mono = sine(-23.0, 1.0, 0);
         push(&mut tx, metered.mark(0), 1, &mono, &mono);
-        show.buses[0].width = Width::Stereo;
+        show.buses[0].format = lambda_dsp::BusFormat::Stereo;
         assert!(
             !metered.sync(&show, &rings),
             "a width change keeps the slot"

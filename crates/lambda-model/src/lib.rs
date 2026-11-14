@@ -73,8 +73,8 @@ pub use loudness::{
 };
 pub use migrate::{LoadError, load_show};
 pub use param::{
-    BusParam, ChannelParam, CueParam, MAX_RAMP_MS, ParamGroup, ParamRef, ParamSet, ParamValue,
-    Ramp, SendParam, ValueSpec, range,
+    BusParam, ChannelParam, CueParam, MAX_RAMP_MS, POSITION_PARAMS, ParamGroup, ParamRef, ParamSet,
+    ParamValue, Ramp, SendParam, ValueSpec, range, send_position,
 };
 pub use patch::{
     AlignmentGroup, DirectTap, InputPatch, IoChannel, MAX_ALIGNMENT_GROUPS, MAX_FIXED_LATENCY_US,
@@ -96,8 +96,8 @@ pub use signals::{Generator, GeneratorParam, Signal, Talkback, TalkbackParam};
 pub use softkey::{MAX_SOFT_KEYS, SoftKey, SoftKeyAction};
 pub use starter::{STANDARD_TEMPLATE, Starter, standard_template};
 pub use strip::{
-    Bus, BusPreset, BusProfile, BusSend, Channel, Colour, PreFaderPoint, STRIP_INSERTS, Solo,
-    SourceSide, Strip, Tap, channel_count,
+    Bus, BusPreset, BusProfile, BusSend, Channel, Colour, Position, PreFaderPoint, STRIP_INSERTS,
+    Solo, SourceSide, Strip, Tap, channel_count, format_channels,
 };
 pub use template::{ChannelTemplate, MAX_TEMPLATE_INSERTS, TemplateFx};
 pub use validate::MAX_TEXT_BYTES;
@@ -105,4 +105,6 @@ pub use validate::MAX_TEXT_BYTES;
 /// The `lambda-dsp` types that the model uses in its public API.
 pub use lambda_dsp::base::StereoMode;
 pub use lambda_dsp::generator::GeneratorKind;
-pub use lambda_dsp::{FxKind, ParamDesc, ParamId, ParamKind, SampleRate, Taper, Unit, Width};
+pub use lambda_dsp::{
+    BusFormat, FxKind, ParamDesc, ParamId, ParamKind, SampleRate, Taper, Unit, Width,
+};

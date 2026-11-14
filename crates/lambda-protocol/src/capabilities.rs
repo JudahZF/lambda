@@ -1,6 +1,8 @@
 //! Engine capabilities: what an engine runs and what it admits.
 
-use lambda_model::{AlignmentGroupId, BusProfile, DirectTap, FxId, FxKind, PacketTime, SampleRate};
+use lambda_model::{
+    AlignmentGroupId, BusFormat, BusProfile, DirectTap, FxId, FxKind, PacketTime, SampleRate,
+};
 use minicbor::{Decode, Encode};
 
 use crate::editor::EditorMode;
@@ -223,6 +225,64 @@ pub struct Capabilities {
     /// no alignment groups, and every output plays at key 3.
     #[cbor(n(16), default, skip_if = "Vec::is_empty")]
     pub groups: Vec<GroupLatency>,
+    /// Key 41: the bus formats that the engine runs (`spec/dsp/base.md`,
+    /// "Bus formats"). Absent: mono and stereo, as on the Qubit role. A
+    /// show with a bus in another format is not admitted
+    /// ([`crate::Limit::BusFormat`]).
+    #[cbor(n(41), with = "bus_formats", has_nil)]
+    pub bus_formats: Vec<BusFormat>,
+}
+
+/// The formats of an engine that states none: mono and stereo.
+pub const DEFAULT_BUS_FORMATS: [BusFormat; 2] = [BusFormat::Mono, BusFormat::Stereo];
+
+/// Codec for [`Capabilities::bus_formats`]: an array of format codes. The
+/// key is left out while it holds [`DEFAULT_BUS_FORMATS`]; a missing key
+/// decodes as them.
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    clippy::ptr_arg,
+    reason = "the derive passes the field by reference"
+)]
+mod bus_formats {
+    use lambda_model::BusFormat;
+    use minicbor::decode::{self, Decoder};
+    use minicbor::encode::{self, Encoder, Write};
+
+    use super::DEFAULT_BUS_FORMATS;
+
+    pub fn encode<Ctx, W: Write>(
+        formats: &Vec<BusFormat>,
+        e: &mut Encoder<W>,
+        _: &mut Ctx,
+    ) -> Result<(), encode::Error<W::Error>> {
+        e.array(formats.len() as u64)?;
+        for format in formats {
+            e.u8(format.code())?;
+        }
+        Ok(())
+    }
+
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<Vec<BusFormat>, decode::Error> {
+        let mut formats = Vec::new();
+        for code in d.array_iter::<u8>()? {
+            let code = code?;
+            formats.push(
+                BusFormat::from_code(code)
+                    .ok_or_else(|| decode::Error::unknown_variant(i64::from(code)))?,
+            );
+        }
+        Ok(formats)
+    }
+
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub fn nil() -> Option<Vec<BusFormat>> {
+        Some(DEFAULT_BUS_FORMATS.to_vec())
+    }
+
+    pub fn is_nil(formats: &Vec<BusFormat>) -> bool {
+        formats[..] == DEFAULT_BUS_FORMATS
+    }
 }
 
 /// The latency of one output alignment group. CDDL `group-latency`.

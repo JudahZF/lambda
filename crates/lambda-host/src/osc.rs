@@ -66,7 +66,7 @@ enum Arg {
 /// channel and the bus parameter that it names, and its argument. Both
 /// directions use this table: an address to a parameter, and a parameter to
 /// its feedback address.
-const KEYS: [(&str, Option<ChannelParam>, Option<BusParam>, Arg); 12] = {
+const KEYS: [(&str, Option<ChannelParam>, Option<BusParam>, Arg); 17] = {
     use BusParam as B;
     use ChannelParam as C;
     [
@@ -92,6 +92,11 @@ const KEYS: [(&str, Option<ChannelParam>, Option<BusParam>, Arg); 12] = {
         ("stereo/width", Some(C::StereoWidth), None, Arg::Float),
         ("delay", None, Some(B::Delay), Arg::Float),
         ("followpan", None, Some(B::FollowPan), Arg::Switch),
+        ("position/azimuth", Some(C::Azimuth), None, Arg::Float),
+        ("position/elevation", Some(C::Elevation), None, Arg::Float),
+        ("position/divergence", Some(C::Divergence), None, Arg::Float),
+        ("position/centre", Some(C::CentreShare), None, Arg::Float),
+        ("position/spread", Some(C::Spread), None, Arg::Float),
     ]
 };
 
@@ -488,7 +493,14 @@ pub fn feedback(show: &Show, target: ParamRef) -> Option<OscMessage> {
             let param = match param {
                 SendParam::Level => "level",
                 SendParam::On => "on",
-                SendParam::Pan | SendParam::Tap => return None,
+                SendParam::Pan
+                | SendParam::Tap
+                | SendParam::Azimuth
+                | SendParam::Elevation
+                | SendParam::Divergence
+                | SendParam::CentreShare
+                | SendParam::Spread
+                | SendParam::Lfe => return None,
             };
             format!("{}/send/{}/{param}", strip_address(show, from)?, bus + 1)
         }
@@ -1238,6 +1250,17 @@ mod tests {
             Width::Mono,
             BusProfile::In32,
         ));
+        // A 5.1 bus: the channel that sends to it has the position values.
+        let surround = BusId::generate();
+        show.buses.push(Bus::new(
+            surround,
+            BusPreset::Group,
+            lambda_model::BusFormat::Surround51,
+            BusProfile::In32,
+        ));
+        show.channels[1]
+            .sends
+            .push(BusSend::new(surround, Tap::PostFader));
         show
     }
 

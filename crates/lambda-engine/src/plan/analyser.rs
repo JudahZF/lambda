@@ -31,6 +31,9 @@ use atomic_refcell::AtomicRefCell;
 use lambda_protocol::MeterTap;
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use lambda_dsp::BusFormat;
+use lambda_dsp::surround::fold_frame;
+
 use super::Planar;
 
 /// The most analyser slots: different spectrum taps at a time.
@@ -251,6 +254,23 @@ impl Analyser {
                 continue;
             }
             let mut staging = self.staging[slot].borrow_mut();
+            if let Some(format) =
+                BusFormat::from_channels(signal.channels()).filter(|format| format.is_surround())
+            {
+                // A surround tap is analysed and metered as its fold.
+                for frame in 0..signal.frames() {
+                    let [left, right] = fold_frame(format, |k| signal.channel(k)[frame]);
+                    if slot >= SPECTRUM_TAPS {
+                        if let Some(out) = staging.get_mut(2 * frame..2 * frame + 2) {
+                            out[0] = left;
+                            out[1] = right;
+                        }
+                    } else if let Some(out) = staging.get_mut(frame) {
+                        *out = 0.5 * (left + right);
+                    }
+                }
+                continue;
+            }
             let mut sides = signal.iter();
             if slot >= SPECTRUM_TAPS {
                 let left = sides.next();

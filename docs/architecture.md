@@ -81,9 +81,12 @@ the workspace keeps zero warnings.
 - Times in parameters are in milliseconds; frequencies in hertz.
 - System rates are 48 000 and 96 000 Hz. A block has 1 to `MAX_BLOCK_FRAMES`
   (1024) frames.
-- Buffers are planar (one slice per channel). A strip, bus or FX instance is
-  mono or stereo. An FX instance has the width of the strip it is inserted
-  on: input width equals output width.
+- Buffers are planar (one slice per channel). A channel or an FX instance
+  is mono or stereo. A bus has a format: mono, stereo, LCR, 5.1, 7.1, 5.1.4
+  or 7.1.4, 1 to 12 channels in a fixed order (`spec/dsp/base.md`, "Bus
+  formats"). An FX instance has the width of the strip it is inserted on
+  (stereo on a surround bus, which runs it per channel group): input width
+  equals output width.
 - Kernels keep their state free of subnormal numbers.
 
 ## 4. Real-time rules
@@ -129,13 +132,43 @@ call. They match Tunnel `docs/architecture.md` section 10.
   of 10 ms stages (`COMPENSATION_STAGE_MS`), whatever the channel range.
   Admission prices a bus's trim, polarity and delay as one `Op::BusInput`
   per bus, and a channel's alignment is part of its `Op::Strip`.
+- **Bus formats** (14 November 2026, the faults and console features plan,
+  E1; the arithmetic is `spec/dsp/base.md`, "Bus formats"). A surround bus
+  (LCR and up) has taps of N channels and no pan stage; its output is the
+  post-fader tap, on N consecutive outputs. Trim, the strip fade, mute and
+  fader are linked over the channels; polarity is one switch; the delay
+  runs per channel. A send into it reads the tap before pan and runs a
+  `SurroundPan` (lambda-dsp): the send's own position, or, for a
+  post-fader send from a channel with follow pan, a copy of the channel's
+  pan and position that takes the channel's parameter records, so it ramps
+  as the channel does. The LFE channel gets only the send's LFE level. A
+  surround bus sends channel for channel to a bus of its format, and its
+  fold to stereo (BS.775, LFE dropped) to a stereo or mono bus, to the cue
+  bus (PFL, AFL and the idle source), to a side-chain key and to the
+  analyser and meter slots; validation refuses any other pair
+  (`ModelError::SendFormat`). A native FX runs one kernel per channel group
+  (each left and right pair stereo, C and LFE mono) with one wet share; a
+  kind that takes a key keys every group from the fold of its input (or
+  its external key), so the groups act as one processor. Dynamics kinds
+  without a key input run their groups unlinked. A plug-in on a surround
+  bus is a placeholder (decision 8). Meters carry one peak per channel.
+  The engine states the formats it runs (`Capabilities::bus_formats`, key
+  41; absent means mono and stereo); admission refuses a show with another
+  format (`Limit::BusFormat`, never a silent fold). Admission prices a
+  surround stage as `Op::Wide`: channels times the per-channel cost, the
+  larger of the measured mono op and half the measured stereo op; a
+  source into a surround bus counts source channels times bus channels, a
+  fold one source per bus channel, an FX one measured kernel per group.
+  The calibration table keeps format 5.
 - **Recompile.** A new plan takes over the state of what survives: a strip
-  by its ID and width, an FX instance by its ID, kind and width (also after
-  `MoveFx`), a bus source by its sending strip, that strip's width and the
-  bus, a rack by its strip, width and plug-in IDs. So effects, delay lines
+  by its ID and format (a channel's width), an FX instance by its ID, kind,
+  width and the format of its strip (also after `MoveFx`), a bus source by
+  its sending strip, that strip's format, the bus and the bus's format, a
+  rack by its strip, format and plug-in IDs. So effects, delay lines
   and ramps continue. A new strip or send fades in from off (the 10 ms
-  gain ramp). A width change (`Edit::SetWidth`) keeps the strip's ID in
-  the model but rebuilds its path: its strip state, sends, kernels (with
+  gain ramp). A width change (`Edit::SetWidth`), or a bus format change
+  (`Edit::SetBusFormat`), keeps the strip's ID in the model but rebuilds
+  its path: its strip state, sends, kernels (with
   the show's values) and rack start again at the new width. A change of
   structure does not click (`spec/dsp/base.md`, "Structure changes"):
   - **Inserts with no latency.** A new instance on a strip that does not
@@ -753,8 +786,9 @@ are atomics in the plan; the control thread reads them about every 33 ms
 (`METER_INTERVAL`) and sends each client one `MeterFrame` with what its
 `Subscribe` asks for. A plan swap starts new cells.
 
-- **Always on**: the strip meters, the gain reduction of each insert and
-  the cue meter (in the cue task, after the cue level).
+- **Always on**: the strip meters (one peak per channel: up to 12 on a
+  surround bus), the gain reduction of each insert and the cue meter (in
+  the cue task, after the cue level).
 - **FX detail meters** (`Subscribe::fx`, `FxMeters`): the sample peaks
   before and after an insert, and the kernel's meter values
   (`Kernel::METERS`, `Kernel::meters`; the Meters section of each kind's
@@ -777,7 +811,8 @@ are atomics in the plan; the control thread reads them about every 33 ms
   - Real-time side. The control thread asks each plan for a source per
     slot. The lead latches the requests before each block, so a slot has
     one writer per block. The task that owns the source copies its block
-    (a stereo tap as the mean of its sides) into the slot's staging
+    (a stereo tap as the mean of its sides; a surround tap as its fold to
+    stereo) into the slot's staging
     buffer; after the block the lead pushes it into the slot's `rtrb` ring
     (`SPECTRUM_RING`, 16 384 samples). A task does not push itself: an
     `rtrb` producer is not `Sync`, and the owner task runs on any worker.
@@ -2763,6 +2798,30 @@ a unit file and a README; it needs the glibc version that the README names.
 `checks.x86_64-linux.appliance` is a NixOS VM test of the service.
 
 ## 10. Recorded plan choices and deferred work
+
+- Bus formats (14 November 2026, the faults and console features plan, E1;
+  decisions 7, 8 and 9). A bus has a format; channels and FX kernels stay
+  mono or stereo. The format encodes as the channel count in the bus's old
+  width key, so an old show loads unchanged. The loudspeaker directions are
+  the nominal ones of ITU-R BS.2051-3 (upper layer at 30°; 7.1.4 upper
+  layer checked against the published tables) and BS.775 for the 5.1
+  surrounds at 110°. A channel has the position values only while it
+  sends to a surround bus, and a send has its own only while its bus is
+  one, so old shows keep their parameter lists and scenes. A stereo source
+  into LCR is balanced on L and R and gives C nothing; at centre share 0 a
+  mono send into LCR is bit-identical to the same send into a stereo bus,
+  but a post-fader send that follows the channel's pan reaches LCR through
+  the panner, not the channel's panned tap, so its rounding differs from a
+  stereo bus by a few ulps. A surround bus has one polarity switch.
+  Dynamics: the keyed kinds (compressor, gate, expander, dual expander,
+  character compressor) are linked through the fold key; the limiter,
+  de-esser, multiband, dynamic EQ and transient shaper run their groups
+  unlinked. A metered tap on a surround bus measures the fold, with no
+  per-channel BS.1770 weights. OSC reaches the channel's position values
+  (`position/...` keys); a send's position and LFE level are reachable by
+  MIDI and clients but not by OSC, as a send's pan is not. Not done:
+  object positions to a renderer (E2), bass management, a plug-in per
+  channel pair on a surround bus, a surround channel input.
 
 - v1 has channel direct outputs at the pre-insert, pre-fader and
   post-fader taps (section 5). Output sources are buses, the cue bus and

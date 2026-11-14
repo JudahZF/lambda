@@ -288,6 +288,28 @@ kernel the audio channels (in place, as `process`), the key channels
   (key listen).
 - **Latency** stays 0 frames: an external key does not change it.
 
+### Linked groups
+
+*Added 14 November 2026.* On a surround bus the engine runs one instance as
+several kernels, one per channel group (`base.md`, "Bus formats"): a
+stereo kernel per left and right pair, a mono kernel for C and one for
+LFE, each with the same parameters. For a kind that takes a key (the four
+kinds above and the character compressor, `character.md`), every
+group's kernel is keyed from the **same** key: the instance's external key
+when it has one (and its delay is full), otherwise the fold to stereo of
+the instance's input (`base.md`, "Fold to stereo": LFE is not in it). By
+"Key width" above, every kernel then has the same level `v[n]`, the same
+detector and gain computer history and the same gain on every frame: one
+loud channel reduces the gain of every channel by the same amount, as one
+processor. Key listen plays the first group's key. The groups' gain
+reduction meter is the first group's.
+
+Dynamics kinds that do not take a key (limiter, de-esser, multiband,
+dynamic EQ, transient shaper) run their groups **unlinked** on
+a surround bus in this version: each group reacts only to its own
+channels. A linked detector for them needs a key input that they do not
+have.
+
 ## Equations
 
 ### Numbers, level conversion and flush

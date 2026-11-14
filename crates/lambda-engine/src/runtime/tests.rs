@@ -80,6 +80,10 @@ impl Fixture {
         let channel = ChannelId::generate();
         let mut strip = Channel::new(channel, "in", Width::Stereo);
         strip.sends.push(BusSend::new(main, Tap::PostFader));
+        // A 7.1.4 bus with a compressor: its panner, groups and fold run
+        // in every plan.
+        let surround = BusId::generate();
+        strip.sends.push(BusSend::new(surround, Tap::PostFader));
         show.channels.push(strip);
         show.buses.push(Bus::new(
             main,
@@ -87,6 +91,17 @@ impl Fixture {
             Width::Stereo,
             BusProfile::In32,
         ));
+        let mut wide = Bus::new(
+            surround,
+            BusPreset::Group,
+            lambda_model::BusFormat::Surround714,
+            BusProfile::In32,
+        );
+        let compressor = FxInstance::new(FxId::generate(), FxKind::Compressor, Width::Stereo);
+        wide.inserts[0] = Some(compressor.id);
+        wide.sends.push(BusSend::new(main, Tap::PostFader));
+        show.fx.push(compressor);
+        show.buses.push(wide);
         show.patch.inputs.push(InputPatch {
             channel,
             side: SourceSide::A,
@@ -150,6 +165,10 @@ impl Fixture {
             (
                 ChannelParam::Mute,
                 ParamValue::Switch(round.is_multiple_of(7)),
+            ),
+            (
+                ChannelParam::Azimuth,
+                ParamValue::Number(if up { 120.0 } else { -45.0 }),
             ),
         ];
         targets
