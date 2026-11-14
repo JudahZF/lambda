@@ -448,4 +448,19 @@ pub enum ModelError {
     #[error("a text of the show has {0} bytes, too many")]
     #[n(90)]
     TextSize(#[n(0)] u32),
+    /// A send from a surround bus to a bus whose format it cannot feed:
+    /// a surround bus sends only to a bus of its own format (channel for
+    /// channel) or to a mono or stereo bus (its fold to stereo).
+    #[error(
+        "a send from {from:?} cannot feed {to:?}: a surround bus sends only to its own format, a stereo bus or a mono bus"
+    )]
+    #[n(111)]
+    SendFormat {
+        /// The sending bus.
+        #[n(0)]
+        from: BusId,
+        /// The receiving bus.
+        #[n(1)]
+        to: BusId,
+    },
 }

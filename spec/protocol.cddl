@@ -134,6 +134,8 @@ capabilities = {
                                               ; absent: no groups, every output plays at key 3
   ? 20 => loudness-support,                   ; meters of the metered taps; absent: none (the
                                               ; Qubit role); the show keeps its taps
+  ? 41 => [* bus-format],                     ; bus formats that it runs; absent: mono and
+                                              ; stereo (the Qubit role; encoders leave that out)
 }
 
 ; How the engine meters the metered taps of the show (spec/dsp/meters.md).
@@ -409,10 +411,12 @@ accepted = {
 ; MAX_MESSAGE_BYTES = 1048576, so every client can still subscribe.
 ; plugin-cost: ns, rack-window's need + the measured plug-in costs x 1.25;
 ; objects: the plug-ins with a measured cost.
+; bus-format: a bus in a format that the engine does not run; needed the
+; format code, available the largest code that it runs; objects: the bus.
 limit = &( dsp-budget: 0, io-channels: 1, bus-inputs: 3,
            rate: 4, aes67: 5, racks: 6, rack-plugins: 7, rack-block: 8,
            plugin-platform: 9, rack-window: 10, plugin-workers: 11,
-           plugin-cores: 12, message: 13, plugin-cost: 14 )
+           plugin-cores: 12, message: 13, plugin-cost: 14, bus-format: 35 )
 
 reason = {
   0 => limit,
@@ -856,6 +860,9 @@ group-ref  = [0, dca-id] / [1, mute-group-id]    ; GroupRef: Dca, Mute
 
 rate          = 48000 / 96000                 ; Hz
 width         = 1 / 2                         ; mono, stereo
+; A bus format, by its channel count: mono, stereo, LCR, 5.1, 7.1, 5.1.4,
+; 7.1.4 (spec/dsp/base.md, "Bus formats", for the channel order).
+bus-format    = 1 / 2 / 3 / 6 / 8 / 10 / 12
 fx-kind       = 1..27                         ; 12: Plugin, a hosted VST3 plug-in;
                                               ; new kind needs a new major protocol version
 param-id      = u16                           ; catalogue parameter ID
@@ -1003,6 +1010,22 @@ send = {
   2 => f32,                                   ; pan, -100..100
   3 => tap,
   4 => bool,                                  ; on
+  ? 5 => position,                            ; own position into a surround bus;
+                                              ; absent: the default (encoders leave it out)
+  ? 6 => f32,                                 ; LFE level, dB, -inf..10, into a format with
+                                              ; LFE; absent: -inf, off
+}
+
+; The position of a source on a surround bus. Each key is absent at its
+; default (encoders leave it out).
+position = {
+  ? 0 => f32,                                 ; azimuth, degrees, -180..180, positive right;
+                                              ; absent: 0
+  ? 1 => f32,                                 ; elevation, degrees, 0..90; absent: 0
+  ? 2 => f32,                                 ; divergence, %, 0..100; absent: 0
+  ? 3 => f32,                                 ; centre share, %, 0..100; absent: 100
+  ? 4 => f32,                                 ; spread of a stereo source, degrees, 0..90;
+                                              ; absent: 30
 }
 
 channel = {
@@ -1025,6 +1048,8 @@ channel = {
                                               ; (encoders leave it out)
   ? 15 => f32,                                ; stereo width, %, 0..100, stereo channel only;
                                               ; absent: 100 (encoders leave out 100)
+  ? 16 => position,                           ; for sends to a surround bus; absent: the
+                                              ; default (encoders leave it out)
 }
 
 ; How a stereo channel reads its input sides. mid-side: left is mid, right is side.
@@ -1036,7 +1061,7 @@ bus = {
   1 => tstr,                                  ; name
   2 => colour,
   3 => bus-preset,
-  4 => width,
+  4 => bus-format,                            ; 1 and 2 are the widths of older shows
   5 => bus-profile,
   6 => [* fx-id / null],                      ; inserts; 8 positions; a list of
                                               ; 4 (older shows) reads as 8
@@ -1046,10 +1071,12 @@ bus = {
   10 => [* send],
   11 => solo,
   ? 12 => pre-fader-point,                    ; absent: after-inserts (encoders leave it out)
-  ? 13 => bool,                               ; follow pan, stereo bus only; absent: true
+  ? 13 => bool,                               ; follow pan, not a mono bus; absent: true
                                               ; (encoders leave out true)
   ? 14 => f32,                                ; trim, dB, -24..24; absent: 0
-  ? 15 => [bool, bool],                       ; polarity invert: left, right; absent: both false
+  ? 15 => [bool, bool],                       ; polarity invert: left (every channel of a
+                                              ; surround bus), right (stereo only); absent:
+                                              ; both false
   ? 16 => f32,                                ; delay, ms, 0..680; absent: 0
 }
 
@@ -1323,11 +1350,16 @@ preset-label = {
 channel-param = &( source: 0, trim: 1, invert-left: 2, invert-right: 3,
                    align: 4, mute: 5, fader: 6, pan: 7,
                    stereo-mode: 8,            ; a Number: the stereo-mode code
-                   stereo-width: 9 )          ; invert-right and both stereo-*: stereo only
+                   stereo-width: 9,           ; invert-right and both stereo-*: stereo only
+                   azimuth: 10, elevation: 11, divergence: 12, centre-share: 13,
+                   spread: 14 )               ; the position: while a send feeds a surround bus
 bus-param     = &( mute: 0, fader: 1, pan: 2, trim: 3, invert-left: 4,
                    invert-right: 5, delay: 6,
-                   follow-pan: 7 )            ; invert-right, follow-pan: stereo bus only
-send-param    = &( level: 0, pan: 1, tap: 2, on: 3 )
+                   follow-pan: 7 )            ; invert-right: stereo; follow-pan: not mono
+send-param    = &( level: 0, pan: 1, tap: 2, on: 3,
+                   azimuth: 4, elevation: 5, divergence: 6, centre-share: 7,
+                   spread: 8,                 ; the send's position: to a surround bus only
+                   lfe: 9 )                   ; to a format with LFE only
 ; Cue bus monitor values; scenes do not store them.
 cue-param     = &( dim: 0, dim-level: 1, mono: 2, pfl-trim: 3 )
 ; Generator and talkback values; scenes do not store them.
@@ -1484,6 +1516,7 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [37, layer-id, u32]                    ; MoveLayer: layer, to
      / [38, layer-size]                       ; SetLayerSize
      / [39, strip-ref, width]                 ; SetWidth: the strip keeps its ID
+     / [113, bus-id, bus-format]              ; SetBusFormat: the bus keeps its ID; new plan
      / [40, bus-id, pre-fader-point]          ; SetPreFaderPoint
      / [45, scene-pointers]                   ; SetScenePointers
      / [48, dca, u32]                         ; AddDca: group, at
@@ -1594,3 +1627,5 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [70, u32]                               ; FixedLatency: µs, above 100000
             / [71, io-channel]                        ; NotPatched: no output starts there
             / [90, u32]                               ; TextSize: bytes of the longest text
+            / [111, bus-id, bus-id]                   ; SendFormat: a surround bus to a bus
+                                                      ; of another surround format

@@ -94,7 +94,7 @@ fn parts(show: &mut Show, strip: StripRef) -> (&mut Vec<BusSend>, &mut Vec<Optio
         }
         StripRef::Bus(id) => {
             let bus = show.buses.iter_mut().find(|bus| bus.id == id).expect("bus");
-            (&mut bus.sends, &mut bus.inserts, bus.width)
+            (&mut bus.sends, &mut bus.inserts, bus.format.kernel_width())
         }
     }
 }

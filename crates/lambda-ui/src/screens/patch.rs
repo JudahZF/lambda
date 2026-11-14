@@ -251,7 +251,9 @@ pub fn offered_taps(caps: Option<&Capabilities>) -> Vec<DirectTap> {
 /// The width of an output source.
 pub fn source_width(show: &Show, source: OutputSource) -> Width {
     match source {
-        OutputSource::Bus(id) => show.bus(id).map_or(Width::Stereo, |bus| bus.width),
+        OutputSource::Bus(id) => show
+            .bus(id)
+            .map_or(Width::Stereo, |bus| bus.format.kernel_width()),
         OutputSource::Cue => Width::Stereo,
         OutputSource::Direct { channel, .. } => {
             show.channel(channel).map_or(Width::Mono, |ch| ch.width)

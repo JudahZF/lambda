@@ -22,7 +22,7 @@ use std::ops::Range;
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     Bus, BusId, BusPreset, BusSend, DcaId, Edit, GroupRef, OutputPatch, OutputSource, ParamRef,
-    ParamValue, SendParam, Show, SourceSide, StripRef, Tap, Width, channel_count,
+    ParamValue, SendParam, Show, SourceSide, StripRef, Tap, channel_count,
 };
 
 use super::patch::{PatchMode, io_label, source_name, source_width};
@@ -868,7 +868,7 @@ fn editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             cx.set(target(SendParam::Tap), ParamValue::Tap(tap));
         }
     });
-    if bus.width == Width::Stereo {
+    if bus.format == lambda_model::BusFormat::Stereo {
         text(ui, "Pan", Role::Label, Token::Dim);
         if let Some(pan) = inline_slider(
             ui,
@@ -950,6 +950,7 @@ mod tests {
 
     use super::*;
     use crate::edits::new_dca;
+    use lambda_model::Width;
 
     /// A channel patched to In 1 that sends post fader to an aux, which
     /// sends to a main bus on Out 1–2, and a DCA that holds the channel.

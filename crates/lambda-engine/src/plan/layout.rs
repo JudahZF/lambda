@@ -326,6 +326,13 @@ pub(super) enum Target {
     SendPan(usize),
     SendTap(usize),
     SendOn(usize),
+    /// A position value of a channel (a [`ChannelParam`] of the position):
+    /// the sends of the channel to surround buses with follow pan read it.
+    Position(usize, ChannelParam),
+    /// A position value of a send's own position.
+    SendPosition(usize, ChannelParam),
+    /// The LFE level of a send.
+    SendLfe(usize),
     Fx(usize, ParamId),
     Bypass(usize),
     Solo(usize),
@@ -1061,6 +1068,11 @@ fn slot_table(
                     ChannelParam::Pan => Target::Pan(i),
                     ChannelParam::StereoMode => Target::StereoMode(i),
                     ChannelParam::StereoWidth => Target::StereoWidth(i),
+                    ChannelParam::Azimuth
+                    | ChannelParam::Elevation
+                    | ChannelParam::Divergence
+                    | ChannelParam::CentreShare
+                    | ChannelParam::Spread => Target::Position(i, param),
                 }
             }
             ParamRef::Bus(id, param) => {
@@ -1083,6 +1095,14 @@ fn slot_table(
                     SendParam::Pan => Target::SendPan(s),
                     SendParam::Tap => Target::SendTap(s),
                     SendParam::On => Target::SendOn(s),
+                    SendParam::Lfe => Target::SendLfe(s),
+                    SendParam::Azimuth
+                    | SendParam::Elevation
+                    | SendParam::Divergence
+                    | SendParam::CentreShare
+                    | SendParam::Spread => {
+                        Target::SendPosition(s, lambda_model::send_position(param)?)
+                    }
                 }
             }
             ParamRef::Fx(id, param) => Target::Fx(*fx.get(&id)?, param),

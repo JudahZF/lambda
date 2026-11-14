@@ -323,6 +323,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             key_lags: Vec::new(),
             plugin_editors: None,
             max_channel_delay_ms: 340.0,
+            bus_formats: lambda_model::BusFormat::ALL.to_vec(),
             loudness: Some(lambda_protocol::LoudnessSupport {
                 taps: 4,
                 goniometer_pairs: 256,
@@ -353,6 +354,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             key_lags: Vec::new(),
             plugin_editors: None,
             max_channel_delay_ms: DEFAULT_CHANNEL_DELAY_MS,
+            bus_formats: lambda_protocol::DEFAULT_BUS_FORMATS.to_vec(),
             loudness: None,
             groups: Vec::new(),
         })),
@@ -778,6 +780,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 (Limit::PluginCores, 1, 0),
                 (Limit::Message, 1_200_000, 1_048_576),
                 (Limit::PluginCost, 452_500, 300_000),
+                (Limit::BusFormat, 6, 2),
             ]
             .map(|(limit, needed, available)| Reason {
                 limit,
@@ -998,6 +1001,10 @@ fn all_model_errors() -> Vec<ModelError> {
         ModelError::TooManyLayers(65),
         ModelError::ShowStateSize(130_000_000),
         ModelError::TextSize(5000),
+        ModelError::SendFormat {
+            from: MAIN,
+            to: MAIN,
+        },
         ModelError::NotFound(ObjectRef::Layer(FRONT)),
         ModelError::OutOfRange {
             target: ParamRef::Plugin(PLUGIN, PluginParamId(u32::MAX)),
@@ -1264,6 +1271,7 @@ fn meter_views_round_trip_and_match_the_schema() {
             key_lags: Vec::new(),
             plugin_editors: None,
             max_channel_delay_ms: 340.0,
+            bus_formats: lambda_model::BusFormat::ALL.to_vec(),
             loudness: None,
             groups: Vec::new(),
         })),
@@ -3093,4 +3101,45 @@ fn alignment_groups_round_trip_and_match_the_schema() {
         &cbor::encode(&reasons),
         "group latency reasons",
     );
+}
+
+/// A show with a bus in each surround format, a channel position and a
+/// send's own position and LFE level, and `SetBusFormat` (edit 113),
+/// round-trip and match the schema; a format code that no format has does
+/// not decode.
+#[test]
+fn bus_formats_round_trip_and_match_the_schema() {
+    use lambda_model::{BusFormat, Position};
+    let mut show = example_show();
+    show.patch.outputs.clear();
+    show.channels[0].position = Position {
+        azimuth: -110.0,
+        elevation: 30.0,
+        divergence: 25.0,
+        centre: 0.0,
+        spread: 45.0,
+    };
+    show.apply(&[Edit::SetBusFormat {
+        bus: MAIN,
+        format: BusFormat::Surround714,
+    }])
+    .unwrap();
+    show.channels[0].sends[0].position.azimuth = 135.0;
+    show.channels[0].sends[0].lfe_db = -6.0;
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a 7.1.4 show");
+    let edits: Vec<Edit> = BusFormat::ALL
+        .map(|format| Edit::SetBusFormat { bus: MAIN, format })
+        .to_vec();
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "SetBusFormat edits");
+    let mut bytes = cbor::encode(&edits[3]);
+    assert_eq!(bytes.last(), Some(&6), "5.1 is 6");
+    if let Some(code) = bytes.last_mut() {
+        *code = 4;
+    }
+    assert!(cbor::decode::<Edit>(&bytes).is_err());
 }

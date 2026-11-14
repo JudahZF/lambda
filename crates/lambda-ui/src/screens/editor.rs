@@ -185,7 +185,7 @@ pub fn kind_text(show: &Show, strip: StripRef) -> String {
                 format!(
                     "{} bus, {}, {} inputs",
                     bus.preset.default_name(),
-                    width_name(bus.width),
+                    bus.format.name(),
                     bus.profile.get()
                 )
             },
@@ -1138,12 +1138,12 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
     }
     ui.add_space(space::S8);
     row(ui, "Polarity", |ui| {
-        let sides: &[(&str, usize, BusParam)] = match bus.width {
-            Width::Mono => &[("Invert", 0, BusParam::InvertLeft)],
-            Width::Stereo => &[
+        let sides: &[(&str, usize, BusParam)] = match bus.format {
+            lambda_model::BusFormat::Stereo => &[
                 ("Invert L", 0, BusParam::InvertLeft),
                 ("Invert R", 1, BusParam::InvertRight),
             ],
+            _ => &[("Invert", 0, BusParam::InvertLeft)],
         };
         for (label, index, target) in sides {
             let on = bus.invert[*index];
@@ -1181,7 +1181,7 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
             }
         }
     });
-    if bus.width == Width::Stereo {
+    if bus.format != lambda_model::BusFormat::Mono {
         row(ui, "Post-fader sends", |ui| {
             let on = bus.follow_pan;
             if toggle(ui, "Follow pan", cx.online, on, Token::Text, None)
@@ -1198,7 +1198,10 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
 /// mixer's faders, and Add source; then each strip that sends to the bus,
 /// with its send. A click on a source's name selects that strip.
 fn bus_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
-    let Ok(stereo) = show.bus(bus).map(|bus| bus.width == Width::Stereo) else {
+    let Ok(stereo) = show
+        .bus(bus)
+        .map(|bus| bus.format == lambda_model::BusFormat::Stereo)
+    else {
         return;
     };
     let fed = sources(show, bus);

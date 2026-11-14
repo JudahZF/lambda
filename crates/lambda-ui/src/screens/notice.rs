@@ -146,6 +146,11 @@ pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
                 ChannelParam::Pan => "pan",
                 ChannelParam::StereoMode => "stereo mode",
                 ChannelParam::StereoWidth => "stereo width",
+                ChannelParam::Azimuth => "azimuth",
+                ChannelParam::Elevation => "elevation",
+                ChannelParam::Divergence => "divergence",
+                ChannelParam::CentreShare => "centre share",
+                ChannelParam::Spread => "spread",
             };
             format!("{} {what}", name(ObjectRef::Channel(id)))
         }
@@ -168,6 +173,12 @@ pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
                 SendParam::Pan => "pan",
                 SendParam::Tap => "tap point",
                 SendParam::On => "switch",
+                SendParam::Azimuth => "azimuth",
+                SendParam::Elevation => "elevation",
+                SendParam::Divergence => "divergence",
+                SendParam::CentreShare => "centre share",
+                SendParam::Spread => "spread",
+                SendParam::Lfe => "LFE level",
             };
             format!(
                 "{} send to {} {what}",
@@ -385,6 +396,11 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
         ModelError::TextSize(bytes) => {
             format!("A name or note has {bytes} bytes, too many")
         }
+        ModelError::SendFormat { from, to } => format!(
+            "{} cannot send to {}: a surround bus sends only to a bus of its own format, a stereo bus or a mono bus",
+            name(ObjectRef::Bus(*from)),
+            name(ObjectRef::Bus(*to))
+        ),
         ModelError::LatencyReserve { fx: id, frames } => format!(
             "The latency reserve of {} is {frames} frames, too large",
             fx(*id)
@@ -537,6 +553,10 @@ pub fn reason_text(reason: &Reason) -> String {
             "Plug-in CPU: the measured time needs {:.3} ms per block, the rack has {:.3} ms. Use a larger block, or fewer plug-ins in this rack",
             ms(needed),
             ms(available)
+        ),
+        Limit::BusFormat => format!(
+            "Bus format: this engine does not run a {}-channel bus (it runs up to {} channels). Change the bus format",
+            needed, available
         ),
     }
 }

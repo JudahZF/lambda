@@ -4,7 +4,7 @@
 //! model applies them deterministically: the engine broadcasts committed
 //! changes, and every client replays them on its own copy of the show.
 
-use lambda_dsp::{SampleRate, Width};
+use lambda_dsp::{BusFormat, SampleRate, Width};
 use minicbor::{Decode, Encode};
 
 use crate::aes67::{Aes67Receive, Aes67Send, ReceiveDelay};
@@ -18,7 +18,7 @@ use crate::id::{
 };
 use crate::layer::{Layer, LayerItem, LayerSize};
 use crate::loudness::{LoudnessMarks, LoudnessTap};
-use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet};
+use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet, SendParam};
 use crate::patch::{AlignmentGroup, InputPatch, IoChannel, OutputPatch, OutputSource};
 use crate::preamp::{Preamp, PreampValue};
 use crate::scene::{RecallScope, Scene, ScenePointers, StripSet};
@@ -27,6 +27,7 @@ use crate::signals::Signal;
 use crate::softkey::{SoftKey, SoftKeyAction};
 use crate::strip::{
     Bus, BusProfile, BusSend, Channel, Colour, PreFaderPoint, SourceSide, Strip, channel_count,
+    format_channels,
 };
 use crate::template::ChannelTemplate;
 
@@ -297,6 +298,25 @@ pub enum Edit {
         /// The new width.
         #[cbor(n(1), with = "crate::cbor::width")]
         width: Width,
+    },
+    /// Sets the format of a bus: mono, stereo, LCR or a surround format
+    /// (`spec/dsp/base.md`, "Bus formats"). The bus keeps its ID, its
+    /// values, its sends and its place in scenes, safes, the MIDI map and
+    /// the layers; each of its FX instances gets the format's kernel width.
+    /// The values that the new format does not have go back to their
+    /// defaults, and every reference to them goes (the right polarity off
+    /// stereo, follow pan on mono, the surround values of the sends to the
+    /// bus off a surround format). The patch does not move: the show must
+    /// validate in the new format. A structure change: a new plan with the
+    /// strip fade. The same format changes nothing.
+    #[n(113)]
+    SetBusFormat {
+        /// The bus.
+        #[n(0)]
+        bus: BusId,
+        /// The new format.
+        #[cbor(n(1), with = "crate::cbor::bus_format")]
+        format: BusFormat,
     },
     /// Sets where a bus takes its pre-fader sources. It changes the
     /// buffers and the compensation of the bus's sources.
@@ -574,8 +594,14 @@ enum Gone {
     Fx(FxId),
     Send(StripRef, BusId),
     Scene(SceneId),
-    /// The stereo-only parameters of a strip that became mono.
+    /// The stereo-only parameters of a strip that became mono, or of a bus
+    /// that is no longer stereo (follow pan stays on a surround bus).
     StereoParams(StripRef),
+    /// The right polarity of a bus that is no longer stereo.
+    RightPolarity(BusId),
+    /// The surround values of every send to a bus that is no longer a
+    /// surround bus, or (true) only their LFE level.
+    SurroundSends(BusId, bool),
     Group(GroupRef),
 }
 
@@ -601,6 +627,15 @@ impl Gone {
             }
             (Self::StereoParams(StripRef::Bus(gone)), ParamRef::Bus(id, param)) => {
                 gone == id && stereo_only_bus(param)
+            }
+            (Self::RightPolarity(gone), ParamRef::Bus(id, BusParam::InvertRight)) => gone == id,
+            (Self::SurroundSends(gone, lfe_only), ParamRef::Send { to, param, .. }) => {
+                gone == to
+                    && match param {
+                        SendParam::Lfe => true,
+                        SendParam::Level | SendParam::Pan | SendParam::Tap | SendParam::On => false,
+                        _ => !lfe_only,
+                    }
             }
             (
                 Self::Strip(StripRef::Channel(gone)),
@@ -900,6 +935,7 @@ impl Show {
                 Ok(())
             }
             Edit::SetWidth { strip, width } => self.set_width(*strip, *width),
+            Edit::SetBusFormat { bus, format } => self.set_bus_format(*bus, *format),
             Edit::SetPreFaderPoint { bus, point } => {
                 let index = self.bus_index(*bus)?;
                 self.buses[index].pre_point = *point;
@@ -1124,15 +1160,7 @@ impl Show {
                 }
                 &channel.inserts
             }
-            StripRef::Bus(id) => {
-                let index = self.bus_index(id)?;
-                let bus = &mut self.buses[index];
-                bus.width = width;
-                if width == Width::Mono {
-                    bus.clear_stereo_values();
-                }
-                &bus.inserts
-            }
+            StripRef::Bus(id) => return self.set_bus_format(id, width.into()),
         };
         for fx in &mut self.fx {
             if inserts.contains(&Some(fx.id)) {
@@ -1142,6 +1170,47 @@ impl Show {
         if width == Width::Mono {
             self.purge_all(&[Gone::StereoParams(strip)]);
         }
+        Ok(())
+    }
+
+    /// Sets the format of a bus and the width of its FX instances, and
+    /// clears the values that the new format does not have. Validation
+    /// checks the patch, the sends and the bus inputs in the new format.
+    fn set_bus_format(&mut self, id: BusId, format: BusFormat) -> Result<(), ModelError> {
+        let index = self.bus_index(id)?;
+        let bus = &mut self.buses[index];
+        let old = bus.format;
+        if old == format {
+            return Ok(());
+        }
+        bus.format = format;
+        bus.clear_format_values();
+        let inserts = bus.inserts.clone();
+        for fx in &mut self.fx {
+            if inserts.contains(&Some(fx.id)) {
+                fx.width = format.kernel_width();
+            }
+        }
+        let mut gone = Vec::new();
+        if format == BusFormat::Mono {
+            gone.push(Gone::StereoParams(StripRef::Bus(id)));
+        } else if old == BusFormat::Stereo {
+            gone.push(Gone::RightPolarity(id));
+        }
+        if old.is_surround() && !format.is_surround() {
+            gone.push(Gone::SurroundSends(id, false));
+        } else if old.lfe().is_some() && format.lfe().is_none() {
+            gone.push(Gone::SurroundSends(id, true));
+        }
+        if !format.is_surround() || format.lfe().is_none() {
+            for strip in self.channels.iter_mut().map(|ch| &mut ch.sends) {
+                reset_surround_sends(strip, id, format);
+            }
+            for strip in self.buses.iter_mut().map(|bus| &mut bus.sends) {
+                reset_surround_sends(strip, id, format);
+            }
+        }
+        self.purge_all(&gone);
         Ok(())
     }
 
@@ -1356,11 +1425,24 @@ impl Show {
     /// missing bus or channel counts 1; validation rejects its patch.
     pub(crate) fn output_width(&self, source: OutputSource) -> u16 {
         match source {
-            OutputSource::Bus(id) => self.bus(id).map_or(1, |bus| channel_count(bus.width)),
+            OutputSource::Bus(id) => self.bus(id).map_or(1, |bus| format_channels(bus.format)),
             OutputSource::Cue => 2,
             OutputSource::Direct { channel, .. } => self
                 .channel(channel)
                 .map_or(1, |ch| channel_count(ch.width)),
+        }
+    }
+}
+
+/// Sets the surround values of the sends to `bus` in `sends` that `format`
+/// does not have back to their defaults.
+fn reset_surround_sends(sends: &mut [BusSend], bus: BusId, format: BusFormat) {
+    for send in sends.iter_mut().filter(|send| send.bus == bus) {
+        if !format.is_surround() {
+            send.position = crate::strip::Position::DEFAULT;
+        }
+        if format.lfe().is_none() {
+            send.lfe_db = f32::NEG_INFINITY;
         }
     }
 }

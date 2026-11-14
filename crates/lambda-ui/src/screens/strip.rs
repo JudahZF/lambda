@@ -143,7 +143,7 @@ impl<'a> StripView<'a> {
             strip: StripRef::Bus(bus.id),
             name: &bus.name,
             colour: bus.colour,
-            width: bus.width,
+            width: bus.format.kernel_width(),
             inserts: &bus.inserts,
             mute: bus.mute,
             fader_db: bus.fader_db,
@@ -1203,7 +1203,7 @@ fn send_controls(
     {
         cx.transact(vec![Edit::RemoveSend { from, to }]);
     }
-    if bus.width == Width::Stereo
+    if bus.format == lambda_model::BusFormat::Stereo
         && let Some(value) = inline_slider(
             ui,
             lower.id.with("send-pan"),

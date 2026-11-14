@@ -420,6 +420,7 @@ impl EngineControl {
                 .map_or_else(Vec::new, |plan| plan.key_lags()),
             plugin_editors: self.racks.as_ref().and_then(|racks| racks.editors),
             max_channel_delay_ms: lambda_dsp::base::MAX_ALIGNMENT_MS,
+            bus_formats: crate::cost::BUS_FORMATS.to_vec(),
             loudness: Some(LoudnessSupport {
                 taps: u8::try_from(MAX_LOUDNESS_TAPS).unwrap_or(u8::MAX),
                 goniometer_pairs: u16::try_from(GONIOMETER_PAIRS).unwrap_or(u16::MAX),

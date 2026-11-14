@@ -365,7 +365,7 @@ impl StripState {
         let acting = Acting::of(show, StripRef::Bus(bus.id));
         let input = InputStage::new(
             rate,
-            bus.width,
+            bus.format.kernel_width(),
             bus.trim_db,
             bus.invert,
             bus.delay_ms,

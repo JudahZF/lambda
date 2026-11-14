@@ -873,6 +873,11 @@ fn param_text(show: &Show, target: ParamRef) -> (String, String) {
             ChannelParam::Pan => "pan",
             ChannelParam::StereoMode => "stereo mode",
             ChannelParam::StereoWidth => "stereo width",
+            ChannelParam::Azimuth => "azimuth",
+            ChannelParam::Elevation => "elevation",
+            ChannelParam::Divergence => "divergence",
+            ChannelParam::CentreShare => "centre share",
+            ChannelParam::Spread => "spread",
         }
         .to_owned(),
         ParamRef::Bus(_, param) => match param {
@@ -892,6 +897,12 @@ fn param_text(show: &Show, target: ParamRef) -> (String, String) {
                 SendParam::Pan => "pan",
                 SendParam::Tap => "tap",
                 SendParam::On => "on",
+                SendParam::Azimuth => "azimuth",
+                SendParam::Elevation => "elevation",
+                SendParam::Divergence => "divergence",
+                SendParam::CentreShare => "centre share",
+                SendParam::Spread => "spread",
+                SendParam::Lfe => "LFE level",
             };
             format!("send to {} {what}", name(ObjectRef::Bus(to)))
         }

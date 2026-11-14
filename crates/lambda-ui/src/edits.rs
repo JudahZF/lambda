@@ -1442,14 +1442,14 @@ pub fn reset_strip(show: &Show, strip: StripRef) -> Result<Vec<ParamSet>, ModelE
         }
         StripRef::Bus(id) => {
             let bus = show.bus(id)?;
-            let fresh = Bus::new(id, bus.preset, bus.width, bus.profile);
+            let fresh = Bus::new(id, bus.preset, bus.format, bus.profile);
             let param = |param| ParamRef::Bus(id, param);
             changes.set(param(BusParam::Trim), ParamValue::Number(fresh.trim_db));
             changes.set(
                 param(BusParam::InvertLeft),
                 ParamValue::Switch(fresh.invert[0]),
             );
-            if bus.width == Width::Stereo {
+            if bus.format == lambda_model::BusFormat::Stereo {
                 changes.set(
                     param(BusParam::InvertRight),
                     ParamValue::Switch(fresh.invert[1]),

@@ -7,7 +7,7 @@ use std::net::Ipv4Addr;
 
 use lambda_model::{
     AES67_CHANNELS, Aes67, Aes67Send, AlignmentGroupId, MulticastGroup, OutputSource, PacketTime,
-    PtpDomain, SampleRate, Show, StreamId, channel_count,
+    PtpDomain, SampleRate, Show, StreamId, channel_count, format_channels,
 };
 use lambda_protocol::EngineId;
 use quanta_aes67::sdp::StreamDescription;
@@ -198,7 +198,7 @@ fn check_send(send: &Aes67Send, show: &Show) -> Option<String> {
     let first = u32::from(send.output.0);
     let end = first + u32::from(send.channels.get());
     let width = |source: OutputSource| match source {
-        OutputSource::Bus(id) => show.bus(id).map_or(1, |bus| channel_count(bus.width)),
+        OutputSource::Bus(id) => show.bus(id).map_or(1, |bus| format_channels(bus.format)),
         OutputSource::Cue => 2,
         OutputSource::Direct { channel, .. } => {
             (show.channel(channel)).map_or(1, |channel| channel_count(channel.width))

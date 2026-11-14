@@ -22,7 +22,7 @@ mod model;
 
 use std::num::NonZeroU16;
 
-use lambda_dsp::{FxKind, Width};
+use lambda_dsp::{BusFormat, FxKind, Width};
 use lambda_model::BusProfile;
 
 pub(crate) use admit::admit_layout;
@@ -32,6 +32,9 @@ pub use model::{CalibrationError, CostModel};
 
 /// The bus input profiles that the PC engine runs.
 pub const BUS_PROFILES: &[BusProfile] = BusProfile::ALL;
+
+/// The bus formats that the PC engine runs (capabilities key 41).
+pub const BUS_FORMATS: &[BusFormat] = &[BusFormat::Mono, BusFormat::Stereo];
 
 /// One unit of DSP work that the cost model prices. Each op runs one block
 /// at the model's rate and block size.

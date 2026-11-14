@@ -446,6 +446,119 @@ pub mod width {
     }
 }
 
+/// Codec for [`lambda_dsp::BusFormat`]: its channel count, 1, 2, 3, 6, 8,
+/// 10 or 12. CDDL `bus-format`. An engine that does not know a code fails
+/// to decode the document.
+pub mod bus_format {
+    use lambda_dsp::BusFormat;
+
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+
+    /// Encodes `format`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        format: &BusFormat,
+        e: &mut Encoder<W>,
+        _: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        e.u8(format.code())?.ok()
+    }
+
+    /// Decodes a format.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error, or an unknown-variant error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<BusFormat, DecodeError> {
+        let position = d.position();
+        let code = d.u8()?;
+        BusFormat::from_code(code)
+            .ok_or_else(|| DecodeError::unknown_variant(i64::from(code)).at(position))
+    }
+}
+
+/// Codec for a stereo spread in degrees whose default is 30. Use it with
+/// `has_nil`, as [`full_width`].
+pub mod spread {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
+    use lambda_dsp::surround::DEFAULT_SPREAD_DEG;
+
+    /// Encodes `value`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &f32,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        float::encode(value, e, ctx)
+    }
+
+    /// Decodes a value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
+        float::decode(d, ctx)
+    }
+
+    /// The value of a missing key.
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<f32> {
+        Some(DEFAULT_SPREAD_DEG)
+    }
+
+    /// True if the key is left out.
+    pub fn is_nil(value: &f32) -> bool {
+        !super::WIDE.get() && value.to_bits() == DEFAULT_SPREAD_DEG.to_bits()
+    }
+}
+
+/// Codec for a level in dB whose default is `-inf` (off). Use it with
+/// `has_nil`, as [`full_width`].
+pub mod off_db {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
+
+    /// Encodes `value`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &f32,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        float::encode(value, e, ctx)
+    }
+
+    /// Decodes a value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
+        float::decode(d, ctx)
+    }
+
+    /// The value of a missing key.
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<f32> {
+        Some(f32::NEG_INFINITY)
+    }
+
+    /// True if the key is left out.
+    pub fn is_nil(value: &f32) -> bool {
+        !super::WIDE.get() && value.to_bits() == f32::NEG_INFINITY.to_bits()
+    }
+}
+
 /// Codec for [`lambda_dsp::FxKind`]: its wire code. CDDL `fx-kind`.
 pub mod fx_kind {
     use lambda_dsp::FxKind;

@@ -94,6 +94,12 @@ pub enum Limit {
     /// with a stored cost.
     #[n(14)]
     PluginCost,
+    /// A bus in a format that the engine does not run
+    /// ([`crate::Capabilities::bus_formats`]): needed is the format code
+    /// (its channel count), available the largest code that the engine
+    /// runs. The object is the bus. The engine never folds it silently.
+    #[n(35)]
+    BusFormat,
 }
 
 /// One reason for a rejection. CDDL `reason`.
