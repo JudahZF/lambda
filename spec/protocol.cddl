@@ -372,10 +372,12 @@ accepted = {
 ; plugin-cores: racks with no plug-in core set; needed 1, available 0.
 ; message: bytes of the show's snapshot or of the change's delta, at most
 ; MAX_MESSAGE_BYTES = 1048576, so every client can still subscribe.
+; plugin-cost: ns, rack-window's need + the measured plug-in costs x 1.25;
+; objects: the plug-ins with a measured cost.
 limit = &( dsp-budget: 0, io-channels: 1, bus-inputs: 3,
            rate: 4, aes67: 5, racks: 6, rack-plugins: 7, rack-block: 8,
            plugin-platform: 9, rack-window: 10, plugin-workers: 11,
-           plugin-cores: 12, message: 13 )
+           plugin-cores: 12, message: 13, plugin-cost: 14 )
 
 reason = {
   0 => limit,
@@ -592,6 +594,18 @@ rack-report = {
   4 => u64,                                   ; fallbacks after it played the plug-ins
   5 => u64,                                   ; replacements: new workers after a fault
   6 => u32,                                   ; latency the plug-ins report, frames
+  7 => u32,                                   ; worker window, ns; 0: not sent
+  ? 8 => rack-time,                           ; last period of about 1 s; absent:
+                                              ; no block time yet
+  ? 9 => [+ fx-id],                           ; plug-ins with no measured cost:
+                                              ; admission does not count their CPU
+}
+
+; The worker's time for one block of the whole rack, claim to completion.
+; It is one time for all the rack's plug-ins, not one for each plug-in.
+rack-time = {
+  0 => u32,                                   ; 99th percentile, ns (2 µs resolution)
+  1 => u32,                                   ; largest, ns
 }
 
 ; The role of an engine in a protected group of Tunnel flows (architecture

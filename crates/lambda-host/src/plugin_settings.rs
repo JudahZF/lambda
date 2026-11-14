@@ -1,23 +1,34 @@
-//! The plug-in settings: the plug-in cores (Linux), the worker cap and the
-//! qualification table (product plan sections 04 and 09, P1).
+//! The plug-in settings: the plug-in cores (Linux), the worker cap, the
+//! qualification table (product plan sections 04 and 09, P1) and the
+//! measured plug-in costs (architecture section 5.1, "Admission").
 //!
 //! They live in their own file, `plugins/settings`, in the data directory,
 //! apart from the host settings. `lambda-engine serve` writes them from its
-//! options.
+//! options, and imports costs from a `plugins check` report
+//! (`--plugin-costs`, [`PluginSettings::import_costs`]). The host adds the
+//! cost of a plug-in that runs alone in a rack when it has none
+//! ([`PluginSettings::store_cost`]).
 
 use std::fmt;
 use std::time::Duration;
 
 use lambda_engine::plan::BlockFrames;
-use lambda_engine::rack::{MAX_RACK_FRAMES, MixedQualification, Qualification, RackRules};
-use lambda_model::PluginPlatform;
+use lambda_engine::rack::{
+    MAX_RACK_FRAMES, MixedQualification, PluginCost, Qualification, RackRules,
+};
 use lambda_model::cbor::{self, CborError};
+use lambda_model::{PluginPlatform, SampleRate};
 use lambda_protocol::{PluginLimits, RackFloor, RackPlatform};
 
 use crate::paths::{Paths, PathsError, write_atomic};
 
-/// The version of the plug-in settings document.
-const VERSION: u16 = 1;
+/// The version of the plug-in settings document. Version 1 had no costs;
+/// [`PluginSettings::load`] still reads it.
+const VERSION: u16 = 2;
+
+/// The `plugins check` report format that [`PluginSettings::import_costs`]
+/// reads (`plugins::check::REPORT_FORMAT`).
+const CHECK_REPORT_FORMAT: u32 = 1;
 
 /// The default cap on plug-in worker processes (segments) for one show.
 pub const DEFAULT_MAX_WORKERS: u16 = 16;
@@ -168,6 +179,9 @@ pub struct PluginSettings {
     pub max_workers: u16,
     /// The qualification table. `None` uses [`default_table`].
     pub table: Option<Vec<QualifiedBlock>>,
+    /// The measured plug-in costs, at most one for each class, version,
+    /// platform, block size and rate.
+    pub costs: Vec<PluginCost>,
 }
 
 impl Default for PluginSettings {
@@ -176,13 +190,61 @@ impl Default for PluginSettings {
             cores: Vec::new(),
             max_workers: DEFAULT_MAX_WORKERS,
             table: None,
+            costs: Vec::new(),
         }
     }
 }
 
-/// The settings document: version, cores, worker cap, and the table rows as
-/// (platform, block, floor in µs).
-type Document = (u16, Vec<u16>, u16, Option<Vec<(u8, u16, u32)>>);
+/// The table rows of the document as (platform, block, floor in µs).
+type Rows = Option<Vec<(u8, u16, u32)>>;
+
+/// The costs of the document as (class ID, version, platform, block, rate
+/// in Hz, time in ns).
+type Costs = Vec<(String, String, u8, u16, u32, u64)>;
+
+/// The settings document: version, cores, worker cap, table rows, costs.
+type Document = (u16, Vec<u16>, u16, Rows, Costs);
+
+/// The document of version 1, without costs.
+type DocumentV1 = (u16, Vec<u16>, u16, Rows);
+
+/// The code of a plug-in platform in the document.
+fn platform_code(platform: PluginPlatform) -> u8 {
+    match platform {
+        PluginPlatform::Native => 0,
+        PluginPlatform::Windows => 1,
+    }
+}
+
+/// The parts of a `plugins check` report that the cost import reads.
+#[derive(serde::Deserialize)]
+struct CheckReport {
+    format: u32,
+    platform: String,
+    rate: u32,
+    plugins: Vec<CheckPlugin>,
+}
+
+#[derive(serde::Deserialize)]
+struct CheckPlugin {
+    plugin: Option<CheckClass>,
+    timing: Vec<CheckTiming>,
+}
+
+#[derive(serde::Deserialize)]
+struct CheckClass {
+    version: String,
+    class_id: String,
+    platform: String,
+}
+
+#[derive(serde::Deserialize)]
+struct CheckTiming {
+    block: u16,
+    status: String,
+    blocks: u64,
+    p99_us: f64,
+}
 
 impl PluginSettings {
     /// Reads the plug-in settings, or the defaults if there is no file.
@@ -200,11 +262,31 @@ impl PluginSettings {
             Err(source) => return Err(PathsError::Io { path, source }),
         };
         let malformed = || PathsError::Settings(CborError::Malformed);
-        let (version, cores, max_workers, table): Document =
-            cbor::decode(&bytes).map_err(PathsError::Settings)?;
-        if version != VERSION {
+        let (version, cores, max_workers, table, costs): Document =
+            match cbor::decode::<DocumentV1>(&bytes) {
+                Ok((1, cores, max_workers, table)) => (1, cores, max_workers, table, Vec::new()),
+                _ => cbor::decode(&bytes).map_err(PathsError::Settings)?,
+            };
+        if version != VERSION && version != 1 {
             return Err(PathsError::Settings(CborError::UnknownValue));
         }
+        let costs = costs
+            .into_iter()
+            .map(|(class_id, version, platform, block, rate, nanos)| {
+                Ok(PluginCost {
+                    class_id,
+                    version,
+                    platform: match platform {
+                        0 => PluginPlatform::Native,
+                        1 => PluginPlatform::Windows,
+                        _ => return Err(malformed()),
+                    },
+                    block: BlockFrames::new(block).ok_or_else(malformed)?,
+                    rate: SampleRate::try_from(rate).map_err(|_| malformed())?,
+                    time: Duration::from_nanos(nanos),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let table = table
             .map(|rows| {
                 rows.into_iter()
@@ -227,6 +309,7 @@ impl PluginSettings {
             cores: cores.into_iter().map(usize::from).collect(),
             max_workers,
             table,
+            costs,
         })
     }
 
@@ -254,8 +337,114 @@ impl PluginSettings {
                     })
                     .collect()
             }),
+            (self.costs.iter())
+                .map(|cost| {
+                    (
+                        cost.class_id.clone(),
+                        cost.version.clone(),
+                        platform_code(cost.platform),
+                        cost.block.get(),
+                        cost.rate.hz(),
+                        u64::try_from(cost.time.as_nanos()).unwrap_or(u64::MAX),
+                    )
+                })
+                .collect(),
         );
         write_atomic(&paths.plugins().join("settings"), &cbor::encode(&document))
+    }
+
+    /// Adds `cost` if no cost is stored for its class, version, platform,
+    /// block size and rate: a measurement of the running rack fills a gap
+    /// but does not replace an imported or earlier cost. True if added.
+    pub fn store_cost(&mut self, cost: PluginCost) -> bool {
+        let stored = (self.costs.iter()).any(|old| {
+            (
+                &old.class_id,
+                &old.version,
+                old.platform,
+                old.block,
+                old.rate,
+            ) == (
+                &cost.class_id,
+                &cost.version,
+                cost.platform,
+                cost.block,
+                cost.rate,
+            )
+        });
+        if !stored {
+            self.costs.push(cost);
+        }
+        !stored
+    }
+
+    /// Imports the costs of a `plugins check` report (its JSON): the 99th
+    /// percentile of each timing step that passed, for each plug-in class,
+    /// at the report's rate. An imported cost replaces the stored one of
+    /// the same key. Returns how many costs it stored.
+    ///
+    /// # Errors
+    ///
+    /// The text is not a report of format 1, or the report is from another
+    /// system (its `platform`, for example `linux-x86_64`).
+    pub fn import_costs(&mut self, json: &str) -> Result<usize, String> {
+        let report: CheckReport =
+            serde_json::from_str(json).map_err(|error| format!("not a check report: {error}"))?;
+        if report.format != CHECK_REPORT_FORMAT {
+            return Err(format!(
+                "the report has format {}; this engine reads {CHECK_REPORT_FORMAT}",
+                report.format
+            ));
+        }
+        let system = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        if report.platform != system {
+            return Err(format!(
+                "the report is from {}, this system is {system}",
+                report.platform
+            ));
+        }
+        let rate = SampleRate::try_from(report.rate)
+            .map_err(|_| format!("the report's rate {} Hz is not valid", report.rate))?;
+        let mut stored = 0;
+        for plugin in report.plugins {
+            let Some(class) = plugin.plugin else { continue };
+            let platform = match class.platform.as_str() {
+                "native" => PluginPlatform::Native,
+                "windows" => PluginPlatform::Windows,
+                _ => continue,
+            };
+            for timing in plugin.timing {
+                let (Some(block), Ok(time)) = (
+                    BlockFrames::new(timing.block),
+                    Duration::try_from_secs_f64(timing.p99_us / 1e6),
+                ) else {
+                    continue;
+                };
+                if timing.status != "pass" || timing.blocks == 0 {
+                    continue;
+                }
+                let cost = PluginCost {
+                    class_id: class.class_id.clone(),
+                    version: class.version.clone(),
+                    platform,
+                    block,
+                    rate,
+                    time,
+                };
+                self.costs.retain(|old| {
+                    (
+                        &old.class_id,
+                        &old.version,
+                        old.platform,
+                        old.block,
+                        old.rate,
+                    ) != (&cost.class_id, &cost.version, platform, block, rate)
+                });
+                self.costs.push(cost);
+                stored += 1;
+            }
+        }
+        Ok(stored)
     }
 
     /// The qualification table in use.
@@ -351,6 +540,7 @@ impl PluginSettings {
             max_workers: self.max_workers,
             // macOS has no core pinning: the system places the workers.
             worker_cores: !self.cores.is_empty() || !cfg!(target_os = "linux"),
+            costs: self.costs.clone(),
         }
     }
 }
@@ -454,6 +644,133 @@ pub fn parse_row(text: &str) -> Result<QualifiedBlock, String> {
 mod tests {
     use super::*;
     use crate::paths::DataDir;
+
+    /// A `plugins check` report of this system at 48 kHz: the native fake
+    /// plug-in passed at 32 frames with a 99th percentile of `p99_us` and
+    /// failed at 64; a bundle without a class has no timing.
+    fn check_report(p99_us: f64) -> String {
+        serde_json::json!({
+            "format": 1,
+            "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+            "rate": 48_000,
+            "plugins": [
+                {
+                    "bundle": "/plugins/Fake.vst3",
+                    "plugin": {
+                        "name": "Fake gain",
+                        "vendor": "Lambda tests",
+                        "version": "1.0.0",
+                        "class_id": "FA4E0000000000000000000000000001",
+                        "platform": "native",
+                    },
+                    "timing": [
+                        {"block": 32, "status": "pass", "blocks": 2000, "max_us": 610.0,
+                         "p99_us": p99_us, "window_us": 666.7},
+                        {"block": 64, "status": "fail", "blocks": 10, "max_us": 9000.0,
+                         "p99_us": 9000.0, "window_us": 1333.3},
+                    ],
+                },
+                {"bundle": "/plugins/Broken.vst3", "plugin": null, "timing": []},
+            ],
+        })
+        .to_string()
+    }
+
+    /// Spec (A4 step 2): the import of a `plugins check` report stores the
+    /// 99th percentile of each passed timing step, survives a restart, and
+    /// the next admission counts it: 500 µs × 1.25 + the 100 µs floor is
+    /// over the 667 µs window at 32 frames, so the rack is refused with
+    /// `PluginCost`. A new import replaces the cost; a report from another
+    /// system is refused.
+    #[test]
+    fn an_imported_check_report_gives_costs_that_the_next_admission_counts() {
+        use lambda_engine::StartError;
+        use lambda_engine::offline::{Offline, OfflineConfig};
+        use lambda_engine::plan::IoChannels;
+        use lambda_engine::rack::RackConfig;
+        use lambda_engine::rack::fake::{FakeRacks, fake_catalog};
+        use lambda_model::{Channel, ChannelId, ClockSource, FxId, FxInstance, Show, ShowId};
+        use lambda_protocol::Limit;
+
+        let root = std::env::temp_dir().join(format!("lambda-costs-{}", uuid::Uuid::now_v7()));
+        let paths = Paths::open(&DataDir::At(root.clone())).unwrap();
+        let mut settings = PluginSettings {
+            cores: vec![0],
+            table: Some(vec![parse_row("native:32:100").unwrap()]),
+            ..PluginSettings::default()
+        };
+        assert_eq!(settings.import_costs(&check_report(500.0)), Ok(1));
+        settings.save(&paths).unwrap();
+
+        let mut show = Show::new(
+            ShowId::generate(),
+            "Costs",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        let mut channel = Channel::new(ChannelId::generate(), "A", lambda_model::Width::Mono);
+        let fx = FxInstance::plugin(
+            FxId::generate(),
+            lambda_model::Width::Mono,
+            fake_catalog()[0].clone(),
+        );
+        channel.inserts[0] = Some(fx.id);
+        let id = fx.id;
+        show.fx.push(fx);
+        show.channels.push(channel);
+        let admit = |settings: &PluginSettings| {
+            let racks = RackConfig {
+                host: Box::new(FakeRacks::new()),
+                rules: settings.rules(),
+                editors: None,
+            };
+            let config = OfflineConfig {
+                block: BlockFrames::new(32).unwrap(),
+                io: IoChannels {
+                    inputs: 1,
+                    outputs: 1,
+                },
+                workers: std::num::NonZeroU16::MIN,
+                fx: lambda_engine::FxKinds::default(),
+            };
+            Offline::with_racks(show.clone(), config, Some(racks))
+        };
+        let loaded = PluginSettings::load(&paths).unwrap();
+        let Err(StartError::Rejected(reasons)) = admit(&loaded) else {
+            panic!("the imported cost must refuse the rack");
+        };
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert_eq!(reasons[0].limit, Limit::PluginCost);
+        assert_eq!(reasons[0].needed, 725_000);
+        assert_eq!(reasons[0].objects, [lambda_model::ObjectRef::Fx(id)]);
+
+        let mut lighter = loaded;
+        assert_eq!(lighter.import_costs(&check_report(300.0)), Ok(1));
+        assert_eq!(lighter.costs.len(), 1, "the import replaces the cost");
+        assert!(admit(&lighter).is_ok(), "300 µs × 1.25 + 100 µs fits");
+
+        let foreign = check_report(1.0).replace(std::env::consts::OS, "plan9");
+        assert!(lighter.import_costs(&foreign).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The running rack's measurement fills a gap only: it does not replace
+    /// a stored cost.
+    #[test]
+    fn a_measured_cost_does_not_replace_a_stored_one() {
+        let mut settings = PluginSettings::default();
+        let cost = |micros| PluginCost {
+            class_id: "C".into(),
+            version: "1".into(),
+            platform: PluginPlatform::Native,
+            block: BlockFrames::new(64).unwrap(),
+            rate: SampleRate::Hz48000,
+            time: Duration::from_micros(micros),
+        };
+        assert!(settings.store_cost(cost(200)));
+        assert!(!settings.store_cost(cost(100)));
+        assert_eq!(settings.costs, [cost(200)]);
+    }
 
     /// Spec (P1 defaults): native at 32, 64 and 128 frames, Windows at 64
     /// and 128 only, mixed racks at 128 only, with the measured floors.
@@ -576,10 +893,25 @@ mod tests {
             cores: parse_cores("6-8,11").unwrap(),
             max_workers: 4,
             table: Some(vec![parse_row("windows:32:333").unwrap()]),
+            costs: vec![PluginCost {
+                class_id: "FA4E0000000000000000000000000002".into(),
+                version: "1.0.0".into(),
+                platform: PluginPlatform::Windows,
+                block: BlockFrames::new(64).unwrap(),
+                rate: SampleRate::Hz96000,
+                time: Duration::from_nanos(123_456),
+            }],
         };
         assert_eq!(settings.cores, [6, 7, 8, 11]);
         settings.save(&paths).unwrap();
         assert_eq!(PluginSettings::load(&paths).unwrap(), settings);
+
+        // A version 1 file, from before costs, still loads.
+        let old: DocumentV1 = (1, vec![2], 3, Some(vec![(0, 32, 100)]));
+        write_atomic(&paths.plugins().join("settings"), &cbor::encode(&old)).unwrap();
+        let loaded = PluginSettings::load(&paths).unwrap();
+        assert_eq!((loaded.cores, loaded.max_workers), (vec![2], 3));
+        assert!(loaded.costs.is_empty());
         assert!(parse_row("arm:32:1").is_err());
         assert!(parse_cores("3-1").is_err());
         std::fs::remove_dir_all(root).unwrap();

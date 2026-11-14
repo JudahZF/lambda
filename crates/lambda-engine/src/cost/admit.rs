@@ -8,7 +8,9 @@ use lambda_protocol::{DspLoad, Limit, Reason};
 
 use super::{BUS_PROFILES, CostModel, Policy, TaskCost, WorkerChoice};
 use crate::plan::{BlockFrames, Layout, PlanConfig, RackPlan};
-use crate::rack::{MAX_RACK_FRAMES, MAX_RACK_PLUGINS, MAX_RACKS, RackRules, hop_margin};
+use crate::rack::{
+    COST_MARGIN_PERCENT, MAX_RACK_FRAMES, MAX_RACK_PLUGINS, MAX_RACKS, RackRules, hop_margin,
+};
 
 /// An admitted plan: its worker count and schedule bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,12 +142,19 @@ fn layer_costs(costs: &[Vec<TaskCost>], model: &CostModel) -> Vec<(u64, u64)> {
 /// layout has none. Control thread.
 ///
 /// Rack reasons follow the others, in this order: block size, rack count,
-/// plug-ins per rack, platform qualification, worker window, worker
-/// processes, plug-in cores. A rack's window is one block period less the
-/// schedule bound up to the end of its layer, at the admitted worker
-/// count; it is checked only when the DSP budget fits. Admission stores
-/// it in the rack's plan ([`RackPlan::window`]): the lane's read deadline
-/// uses the same value.
+/// plug-ins per rack, platform qualification, worker window or plug-in
+/// cost, worker processes, plug-in cores. A rack's window is one block
+/// period less the schedule bound up to the end of its layer, at the
+/// admitted worker count; it is checked only when the DSP budget fits.
+/// Admission stores it in the rack's plan ([`RackPlan::window`]): the
+/// lane's read deadline uses the same value.
+///
+/// The window must hold `(segments − 1) × hop margin + floor`
+/// ([`Limit::RackWindow`]), and also the stored costs of the rack's
+/// plug-ins ([`RackRules::costs`]) × [`COST_MARGIN_PERCENT`]
+/// ([`Limit::PluginCost`], with the measured plug-ins as its objects). A
+/// plug-in with no stored cost adds nothing; admission lists it in
+/// [`RackPlan::unmeasured`].
 ///
 /// A mixed rack (more than one platform) needs each of its platforms and
 /// [`RackRules::mixed`] at the block size; the mixed floor replaces the
@@ -168,7 +177,7 @@ pub(crate) fn admit_layout(
         return admitted;
     };
     let workers = admitted.as_ref().ok().map(|admission| admission.workers);
-    let rack_reasons = check_racks(layout, model, workers, rules);
+    let rack_reasons = check_racks(show, layout, model, workers, rules);
     match admitted {
         Ok(admission) if rack_reasons.is_empty() => Ok(admission),
         Ok(_) => Err(rack_reasons),
@@ -180,6 +189,7 @@ pub(crate) fn admit_layout(
 }
 
 fn check_racks(
+    show: &Show,
     layout: &mut Layout,
     model: &CostModel,
     workers: Option<usize>,
@@ -246,22 +256,17 @@ fn check_racks(
             });
             continue;
         };
-        let Some(&end) = ends.get(rack.layer) else {
-            continue;
-        };
-        let hops = u32::try_from(rack.segments() - 1).unwrap_or(u32::MAX);
-        let needed = u64::try_from((hop * hops + floor).as_nanos()).unwrap_or(u64::MAX);
-        let window = u64::try_from(period.as_nanos())
-            .unwrap_or(u64::MAX)
-            .saturating_sub(end);
-        rack.window = Duration::from_nanos(window);
-        if window < needed {
-            reasons.push(Reason {
-                limit: Limit::RackWindow,
-                needed,
-                available: window,
-                objects: objects(&rack.ids),
-            });
+        if let Some(&end) = ends.get(rack.layer) {
+            let hops = u32::try_from(rack.segments() - 1).unwrap_or(u32::MAX);
+            let window = period.saturating_sub(Duration::from_nanos(end));
+            reasons.extend(check_window(
+                show,
+                rack,
+                rules,
+                plan,
+                window,
+                hop * hops + floor,
+            ));
         }
     }
     let segments: usize = layout.racks.iter().map(RackPlan::segments).sum();
@@ -282,6 +287,58 @@ fn check_racks(
         });
     }
     reasons
+}
+
+/// Sets the `window` of `rack`, checks that it holds `needed` (the hop
+/// margins and the floor) and then also the stored costs of its plug-ins
+/// at the plan's block size and rate, with the margin
+/// ([`COST_MARGIN_PERCENT`]). Sets [`RackPlan::unmeasured`] to the
+/// plug-ins with no cost.
+fn check_window(
+    show: &Show,
+    rack: &mut RackPlan,
+    rules: &RackRules,
+    plan: PlanConfig,
+    window: Duration,
+    needed: Duration,
+) -> Option<Reason> {
+    let mut cost = Duration::ZERO;
+    let mut measured = Vec::new();
+    rack.unmeasured.clear();
+    for &id in &rack.ids {
+        let stored = (show.fx(id).ok())
+            .and_then(|fx| fx.plugin.as_deref())
+            .and_then(|data| rules.cost(&data.plugin, plan.block, plan.rate));
+        match stored {
+            Some(time) => {
+                cost = cost.saturating_add(time);
+                measured.push(ObjectRef::Fx(id));
+            }
+            None => rack.unmeasured.push(id),
+        }
+    }
+    let cost = cost
+        .checked_mul(COST_MARGIN_PERCENT)
+        .map_or(Duration::MAX, |cost| cost / 100);
+    rack.window = window;
+    let nanos = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+    let (needed, available) = (nanos(needed), nanos(window));
+    let with_cost = needed.saturating_add(nanos(cost));
+    if available < needed {
+        Some(Reason {
+            limit: Limit::RackWindow,
+            needed,
+            available,
+            objects: rack.ids.iter().map(|id| ObjectRef::Fx(*id)).collect(),
+        })
+    } else {
+        (available < with_cost).then_some(Reason {
+            limit: Limit::PluginCost,
+            needed: with_cost,
+            available,
+            objects: measured,
+        })
+    }
 }
 
 /// The window floor of `rack` at `block`: the largest floor of its

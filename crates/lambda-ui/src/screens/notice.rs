@@ -499,6 +499,11 @@ pub fn reason_text(reason: &Reason) -> String {
             needed.div_ceil(1024),
             available / 1024
         ),
+        Limit::PluginCost => format!(
+            "Plug-in CPU: the measured time needs {:.3} ms per block, the rack has {:.3} ms. Use a larger block, or fewer plug-ins in this rack",
+            ms(needed),
+            ms(available)
+        ),
     }
 }
 

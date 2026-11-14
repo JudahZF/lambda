@@ -706,7 +706,22 @@ impl Plan {
                     fallbacks: counts.fallbacks,
                     replacements: counts.replacements,
                     latency: counts.latency,
+                    window_ns: u32::try_from(rack.window.as_nanos()).unwrap_or(u32::MAX),
+                    time: counts.time,
+                    unmeasured: rack.unmeasured.clone(),
                 }
+            })
+            .collect()
+    }
+
+    /// The measured block time of each rack that holds one plug-in: the
+    /// 99th percentile of its last [`crate::rack::MEASURE_BLOCKS`] timed
+    /// blocks. Control thread; allocates.
+    pub fn rack_measurements(&self) -> Vec<(FxId, std::time::Duration)> {
+        (self.layout.racks.iter().zip(&self.rack_stats))
+            .filter_map(|(rack, stats)| match rack.ids[..] {
+                [fx] => Some((fx, stats.read().measured?)),
+                _ => None,
             })
             .collect()
     }

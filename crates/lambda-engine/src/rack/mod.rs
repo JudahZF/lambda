@@ -52,8 +52,13 @@
 //! a rack's worker window is below `(segments − 1) × hop margin + floor`,
 //! when it breaks the worker ABI limits ([`MAX_RACKS`],
 //! [`MAX_RACK_PLUGINS`], [`MAX_RACK_FRAMES`]), when it needs more worker
-//! processes than the cap, or when no plug-in core is set. Plug-in CPU is
-//! not costed in v1.
+//! processes than the cap, or when no plug-in core is set.
+//!
+//! Plug-in CPU counts only where the host has measured it
+//! ([`RackRules::costs`]): a rack needs `(segments − 1) × hop margin +
+//! floor + Σ cost × 1.25` ([`COST_MARGIN_PERCENT`]), else it is refused
+//! ([`lambda_protocol::Limit::PluginCost`]). A plug-in with no stored cost
+//! adds nothing; the rack report lists it as not measured.
 
 pub mod fake;
 
@@ -85,6 +90,19 @@ pub const DRY_DELAY_CAPACITY: u32 = 65_536;
 /// The least hop margin between two segments of a mixed rack.
 pub const MIN_HOP_MARGIN: Duration = Duration::from_micros(100);
 
+/// The safety factor on a stored plug-in cost, in percent: admission adds
+/// each cost × 1.25 to what a rack needs. The cost is a 99th percentile: a
+/// single late block is a miss, so the rack needs room above it for the
+/// plug-in's own spread and for other audio than in the measurement. The
+/// floor already holds the wake latency and the system's jitter.
+pub const COST_MARGIN_PERCENT: u32 = 125;
+
+/// The block times of one measurement of a rack's cost: the rack gives the
+/// 99th percentile of each span of this many timed blocks. 20 000 blocks
+/// put 200 blocks above the percentile, so a few outliers do not set it;
+/// that is 27 s at 48 kHz and 64 frames, 107 s at 256 frames.
+pub const MEASURE_BLOCKS: u32 = 20_000;
+
 /// What a [`RackLane::read`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Read {
@@ -93,6 +111,9 @@ pub enum Read {
     Ready {
         /// The reported latency, in frames.
         latency: u32,
+        /// The worker's time for the block, from its claim of the request
+        /// to its completion, if the worker gives one.
+        time: Option<Duration>,
     },
     /// The output is not ready: a miss. The slot is abandoned.
     Late,
@@ -130,7 +151,8 @@ pub enum Publish {
 ///   when the gate refuses (for example a slot that is still pending).
 /// - [`RackLane::read`] is the lane's non-blocking consume for the ticket of
 ///   the last publish: ready gives [`Read::Ready`] with the rack's
-///   `worker_latency_samples`, late gives [`Read::Late`], and a protocol
+///   `worker_latency_samples` and the block's claim-to-completion time,
+///   late gives [`Read::Late`], and a protocol
 ///   fault or worker exit gives [`Read::Fault`]. Do not wait. The engine
 ///   keeps its own gate state, fallback, dry delay and fades, so the lane's
 ///   own fades must be off.
@@ -271,6 +293,25 @@ pub struct MixedQualification {
     pub floor: Duration,
 }
 
+/// The measured cost of one plug-in: the worker's time for one block (the
+/// 99th percentile, claim to completion) of a rack that holds only this
+/// plug-in, for one build at one block size and rate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginCost {
+    /// The VST3 class ID.
+    pub class_id: String,
+    /// The plug-in version.
+    pub version: String,
+    /// The worker build.
+    pub platform: PluginPlatform,
+    /// The block size.
+    pub block: BlockFrames,
+    /// The rate.
+    pub rate: SampleRate,
+    /// The 99th percentile of the worker's time for one block.
+    pub time: Duration,
+}
+
 /// What the host qualified for racks: admission checks a show against it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RackRules {
@@ -288,6 +329,9 @@ pub struct RackRules {
     /// cores are set; a host whose system places them sets it always.
     /// False: racks are refused ([`lambda_protocol::Limit::PluginCores`]).
     pub worker_cores: bool,
+    /// The measured plug-in costs. A plug-in with no cost here is admitted
+    /// and its CPU is not counted.
+    pub costs: Vec<PluginCost>,
 }
 
 impl RackRules {
@@ -298,6 +342,26 @@ impl RackRules {
             .iter()
             .find(|q| q.platform == platform && q.block == block)
             .map(|q| q.floor)
+    }
+
+    /// The stored cost of `plugin` at `block` and `rate`, without the
+    /// margin, or `None` if it is not measured.
+    pub fn cost(
+        &self,
+        plugin: &PluginRef,
+        block: BlockFrames,
+        rate: SampleRate,
+    ) -> Option<Duration> {
+        self.costs
+            .iter()
+            .find(|cost| {
+                cost.class_id == plugin.class_id
+                    && cost.version == plugin.version
+                    && cost.platform == plugin.platform
+                    && cost.block == block
+                    && cost.rate == rate
+            })
+            .map(|cost| cost.time)
     }
 
     /// The window floor of a mixed rack at `block`, or `None` if mixed

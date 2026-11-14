@@ -506,7 +506,19 @@ code.
   it.
 - **Report.** The engine counts misses, worker faults, fallbacks and
   replacements per rack, with the reported latency and the state
-  (`EngineControl::racks`, `HostReport::racks`).
+  (`EngineControl::racks`, `HostReport::racks`). The report also has the
+  rack's window (`RackReport::window_ns`), the worker's time for a block
+  over the last period (`RackReport::time`: the 99th percentile and the
+  largest, claim to completion), and the plug-ins with no measured cost
+  (`RackReport::unmeasured`). Each valid read gives the block's time
+  (`Read::Ready::time`); the rack keeps it in a 2 µs histogram on the DSP
+  worker (no allocation, no atomic per bucket) and publishes the period's
+  two values in one atomic at the end of each period: one second of
+  blocks (`rate / block`). A period with no time (a rack in fallback, a
+  worker that gives none) publishes none, so the peak falls back after
+  one second. The time is one time for the whole rack: the first
+  segment's claim to its completion, all plug-ins together. There is no
+  split per plug-in.
 - **Admission.** `RackRules` holds what the host qualified. After the DSP
   budget, admission refuses (with the plug-ins as objects): a block over
   256 frames (`RackBlock`), more than 64 racks (`Racks`), more than 8
@@ -521,8 +533,44 @@ code.
   set; macOS has no plug-in cores and never refuses for this). The
   window is one block period less the schedule bound up to the end of the
   rack's layer, at the admitted worker count. The hop margin is an eighth
-  of a block, at least 100 µs. Plug-in CPU is not costed in v1; a rack's
-  insert costs two sources (its delays).
+  of a block, at least 100 µs. A rack's insert costs two sources (its
+  delays) in the DSP budget.
+- **Plug-in cost.** Admission counts plug-in CPU only where it is
+  measured. `RackRules::costs` holds a cost for each plug-in class,
+  version, platform, block size and rate: the 99th percentile of the
+  worker's time for one block, claim to completion, of a rack that held
+  only that plug-in. A rack needs
+
+  `window ≥ (segments − 1) × hop margin + floor + Σ cost × 1.25`
+
+  else it is refused with `PluginCost` (needed: the whole sum; available:
+  the window; objects: the plug-ins with a cost). A rack that fails
+  without its costs is `RackWindow`, as before. The statistic is the
+  99th percentile, not the largest: the floor was measured with a small
+  test plug-in and holds the wake latency and the system's jitter, which
+  the largest time of a run holds again, so the largest would count the
+  system twice; and one run's largest is one sample. The safety factor
+  (`COST_MARGIN_PERCENT`, 125 %) covers the plug-in's spread above its
+  99th percentile and other audio than in the measurement, since one late
+  block is a miss. A plug-in with no cost adds nothing and is admitted
+  (product plan decision 4: only a measured cost refuses a show); the
+  rack report lists it in `unmeasured`, and the plug-in page says "not
+  measured". The engine has no file or OS code for costs: the host passes
+  them in `RackRules`, as it passes the qualification table (section 8.9,
+  "Plug-in settings"). Sources: an import of a `plugins check` report,
+  and a rack that holds one plug-in, after `MEASURE_BLOCKS` (20 000)
+  timed blocks (`EngineControl::rack_measurements`). 20 000 blocks put
+  200 blocks above the percentile, so a few outliers do not set it; that
+  is 27 s at 48 kHz and 64 frames.
+- **Not covered by the cost.** On macOS the workers are not pinned: they
+  share cores with the DSP pool, so a plug-in's time is also time that
+  the DSP pool does not have. The DSP budget does not count it, and no
+  test here covers that (the tests run on Linux, with the fake worker).
+  Linux pins the workers to the plug-in cores, apart from the pool. A
+  cost measured with quiet input or other settings can be low for loud
+  input or heavier settings; the 25 % margin is the only cover. Blocks
+  that miss give no time, so a rack that misses often measures low. A
+  rack of more plug-ins gives no cost: its one time cannot be split.
 - **Platforms.** `FxKinds` also holds the plug-in platforms that run
   (`FxKinds::with_platform`). A plug-in of another platform is a
   placeholder: it makes no rack, has no latency, passes audio and keeps
@@ -530,7 +578,9 @@ code.
   plug-ins, so they are placeholders there.
 - **Tests.** `rack::fake::FakeRacks` is an in-process host whose workers
   run inside the wake, so offline renders with racks are deterministic for
-  any worker count. It can crash, hang and change its latency.
+  any worker count. It can crash, hang, change its latency and take a
+  time for each block (`FakeRack::set_time`: a time over the window is a
+  miss).
 
 ### 5.2 Meters and the analyser
 
@@ -1328,7 +1378,7 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 | `peer-client/` | The token and certificate pin for the other engine of a protected group (section 8.8) | `lambda-engine pair-peer` |
 | `control-side` | The side of the protected group in control, `main` or `backup` (section 8.8) | host |
 | `tunnel/` | Tunnel device state and the `endpoints` ID file | Tunnel |
-| `plugins/settings` | Plug-in settings, CBOR, version 1: cores, worker cap, qualification table (section 8.9) | `PluginSettings`, `lambda-engine serve` |
+| `plugins/settings` | Plug-in settings, CBOR, version 2: cores, worker cap, qualification table, measured plug-in costs (section 8.9) | `PluginSettings`, `lambda-engine serve`, the host |
 | `plugins/catalog.json`, `plugins/quarantine.json` | Superposition's scan catalogue and quarantine | plug-in supervisor |
 | `plugins/wine/` | The Wine prefix: Windows plug-ins and their licences (unless `SUPERPOSITION_WINE_PREFIX` names another) | Wine, installers |
 
@@ -1755,8 +1805,11 @@ time exactly. No allocation, no lock. The lane also keeps its window
 there. `Plugins::take_block_times(strip)` reads and clears it on the
 control thread (the block count, the largest time, the 99th percentile
 to 2 µs, the window). The lane gives one time for the whole first
-segment, not one for each plug-in. Only the compatibility check reads it
-today.
+segment, not one for each plug-in. Only the compatibility check reads
+this histogram. The lane also gives each time to the engine
+(`Read::Ready::time`), which keeps its own per-period histogram for the
+rack report and the measured cost (section 5.1, "Report" and "Plug-in
+cost").
 
 **Replacement.** A miss or a fault closes the lane's gate, and the lane asks
 for a quiet bank. When it is quiet, the supervisor stops the first
@@ -1954,6 +2007,28 @@ stores no table, and so does a table that equals the default: a machine
 keeps the defaults of a newer Lambda until its operator changes a row.
 `--qualify` and `--plugin-workers` write the same file. A lower floor
 admits more plug-ins and can cause drop-outs.
+
+**Plug-in costs.** `plugins/settings` (version 2; version 1, without
+costs, still loads) also holds the measured plug-in costs, one per class
+ID, version, platform, block size and rate (`PluginCost`), and gives them
+to `RackRules::costs` (section 5.1, "Plug-in cost"). Two sources:
+
+- `lambda-engine serve --plugin-costs REPORT` imports a `plugins check`
+  report before the host starts (`PluginSettings::import_costs`): the
+  99th percentile of each timing step that passed, at the report's rate.
+  It replaces a stored cost of the same key. A report of another format or
+  from another system (its `platform`) is refused.
+- At each check of the session, the host takes the engine's measurement
+  of each rack that holds one plug-in (`EngineControl::rack_measurements`,
+  after 20 000 timed blocks) and stores it when that key has no cost
+  (`PluginSettings::store_cost`), then saves the file. It never replaces
+  a stored cost. The running session keeps its rules, so a new cost never
+  refuses an edit of the show that runs; the next session (a restart, a
+  settings change, a new clock) admits with it, and may refuse the show
+  with `PluginCost`.
+
+`lambda-engine serve` prints the count of stored costs. The host report
+names the plug-ins with no cost in each rack (`RackReport::unmeasured`).
 
 **Compatibility check** (`plugins::check`, `lambda-engine plugins check
 DIR`). It needs no audio device and opens no window on the desktop. It

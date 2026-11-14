@@ -297,8 +297,10 @@ nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report repo
   and refuses the option), `--plugin-workers N` (16 by default) and
   `--qualify PLATFORM:BLOCK:FLOOR_US` (repeat; replaces the default
   qualification table: on Linux the P1 smoke values, on macOS the values
-  measured on 10 November 2026). `serve` prints the qualification table
-  and the plug-in notes. The Setup screen, "Plug-ins", changes the rack
+  measured on 10 November 2026), and `--plugin-costs REPORT` (imports the
+  block times of a `plugins check` JSON report of this system as measured
+  plug-in costs). `serve` prints the qualification table, the count of
+  measured costs and the plug-in notes. The Setup screen, "Plug-ins", changes the rack
   time of each row and the worker cap too, and "Reset to measured values"
   puts the default rows back; both write the same plug-in settings file.
   The host saves these options in
@@ -404,6 +406,16 @@ plug-ins in `DIR` run under Wine when the helpers have the Windows
 worker. Set `SUPERPOSITION_WINE_PREFIX` to the engine's prefix to use its
 licences; without it the check makes a new prefix, which takes a minute.
 On macOS Windows plug-ins are reported as not run.
+
+Admission counts a plug-in's CPU only when the engine has a measured cost
+for it (at that block size and rate): `serve --plugin-costs REPORT` imports
+the 99th percentiles of a report, and a plug-in that runs alone in a rack
+gets its cost from the running engine after 20 000 blocks, for the next
+session. A rack then needs its window to hold the floor plus each cost ×
+1.25, or the show is refused with the plug-in named. A plug-in with no
+cost is admitted; the plug-in page says "not measured". The page also
+shows the rack's time for a block as a part of its window, and warns above
+70 %.
 
 On macOS the system places the plug-in workers (there are no plug-in
 cores), and the default DSP pool leaves one more performance core free
@@ -529,7 +541,11 @@ Verified by tests on Linux (x86_64):
   hang and a latency change beyond the reserve fall back and recover as
   Superposition does, other outputs stay bit-identical, and admission
   refuses rack shows with the reason. The real-time side does not
-  allocate.
+  allocate. The rack report gives the rack's window and its block time
+  (99th percentile and peak of the last second), and admission counts
+  the measured cost of each plug-in that has one (an import of a `plugins
+  check` report, or the running rack of one plug-in); tested with a slow
+  fake worker (`engine_rack_cost`) and an imported report.
 - Plug-in inserts show the plug-in's name. The generic page hides hidden
   parameters, shows the plug-in's own display text with the unit, a toggle
   for an on/off parameter, a snapping slider for a stepped one, and the
@@ -791,7 +807,11 @@ Not done:
   start time after a cycle change, and a client that reconnects to the
   backup. The simulated checks above stand in for them until then.
 - macOS: AES67 and Tunnel, Windows plug-ins, plug-in editor windows, AU
-  plug-ins, and the helpers inside an app bundle.
+  plug-ins, and the helpers inside an app bundle. Plug-in CPU on macOS:
+  the workers share cores with the DSP pool, and the DSP budget does not
+  count their time (architecture 5.1, "Not covered by the cost").
+- Plug-in CPU of a plug-in with no measured cost is not counted, and a
+  rack of more plug-ins gives no cost (its one time cannot be split).
 - Distribution: a signed macOS app. The Linux tarball needs a new glibc
   (2.43); a build against an older glibc is not done.
 - The appliance on its hardware (plan phase P3): the disk image, the BIOS and

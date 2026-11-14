@@ -88,6 +88,12 @@ pub enum Limit {
     /// subscribe and follow.
     #[n(13)]
     Message,
+    /// A rack's worker window, in nanoseconds, with the measured costs of
+    /// its plug-ins: needed is (segments − 1) × hop margin + the floor +
+    /// the stored costs with their margin. The objects are the plug-ins
+    /// with a stored cost.
+    #[n(14)]
+    PluginCost,
 }
 
 /// One reason for a rejection. CDDL `reason`.

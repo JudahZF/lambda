@@ -17,8 +17,9 @@
 //! - `fresh_worker` advances the bank handoff that the supervisor drives and
 //!   reports each worker that it installed once.
 //!
-//! Each ready read records the worker's time for the block, from its claim
-//! of the request to its completion, in a [`Histogram`] (the lane's block
+//! Each ready read gives the engine the worker's time for the block, from
+//! its claim of the request to its completion (the engine's rack report
+//! and measured cost), and records it in a [`Histogram`] (the lane's block
 //! timing; `plugins check` reads it with [`super::Plugins::take_block_times`]).
 //!
 //! A measurement can cap the window (`SupervisorConfig::window_cap`). Then
@@ -252,15 +253,16 @@ impl RackLane for Lane {
                 }
             }
             let timing = lane.completion_timing();
-            if timing.is_valid() && timing.worker_claimed_tick != 0 {
+            let time = (timing.is_valid() && timing.worker_claimed_tick != 0).then(|| {
                 // The ticks come from the worker's shared memory: a faulty
                 // worker must not make this subtraction overflow.
                 let ticks = timing
                     .completion_published_tick
                     .saturating_sub(timing.worker_claimed_tick);
-                self.shared
-                    .times
-                    .record(self.clock.ticks_to_duration(ticks));
+                self.clock.ticks_to_duration(ticks)
+            });
+            if let Some(time) = time {
+                self.shared.times.record(time);
             }
             if self.cap.is_some()
                 && timing.is_valid()
@@ -273,6 +275,7 @@ impl RackLane for Lane {
             }
             return Read::Ready {
                 latency: self.latency,
+                time,
             };
         }
         match lane.gate_state() {
@@ -488,7 +491,16 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
             input.fill(0.0);
             let read = assert_no_alloc(|| lane.read(&mut output));
-            assert_eq!(read, Read::Ready { latency: 0 });
+            assert!(
+                matches!(
+                    read,
+                    Read::Ready {
+                        latency: 0,
+                        time: Some(_)
+                    }
+                ),
+                "{read:?}"
+            );
             assert!(
                 output
                     .channel(0)
@@ -517,17 +529,9 @@ mod tests {
     /// test machine does not change the result.
     #[test]
     fn a_capped_lane_misses_a_completion_after_the_capped_window() {
-        for (delay, cap, expected) in [
-            (
-                Duration::ZERO,
-                Duration::from_millis(40),
-                Read::Ready { latency: 0 },
-            ),
-            (
-                Duration::from_millis(5),
-                Duration::from_millis(1),
-                Read::Late,
-            ),
+        for (delay, cap, late) in [
+            (Duration::ZERO, Duration::from_millis(40), false),
+            (Duration::from_millis(5), Duration::from_millis(1), true),
         ] {
             let banks = [
                 SharedMemoryRegion::create(1).unwrap(),
@@ -568,11 +572,16 @@ mod tests {
             lane.wake();
             // The read comes long after the cap, as in a device block.
             thread::sleep(Duration::from_millis(60));
-            assert_eq!(assert_no_alloc(|| lane.read(&mut output)), expected);
+            let read = assert_no_alloc(|| lane.read(&mut output));
+            if late {
+                assert_eq!(read, Read::Late);
+            } else {
+                assert!(matches!(read, Read::Ready { latency: 0, .. }), "{read:?}");
+            }
             // The next block drives the handoff: a miss makes the bank quiet.
             assert!(!lane.fresh_worker());
             let quiet = recovery.state() == RackRecoveryState::Quiescent;
-            assert_eq!(quiet, expected == Read::Late, "{delay:?}");
+            assert_eq!(quiet, late, "{delay:?}");
             stop.store(true, Ordering::Release);
             worker.join().unwrap();
         }

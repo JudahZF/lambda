@@ -126,6 +126,7 @@ fn rules(block: u16) -> RackRules {
         }],
         max_workers: 16,
         worker_cores: true,
+        costs: Vec::new(),
     }
 }
 

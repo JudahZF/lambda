@@ -40,8 +40,8 @@ use lambda_engine::rack::{Qualification, RackConfig, RackHost, RackRules};
 use lambda_model::{
     Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, IoChannel,
     MAX_PLUGIN_STATE_BYTES, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue,
-    PluginParamId, PluginPlatform, PluginRef, SampleRate, Show, ShowId, SourceSide, StripRef,
-    Width,
+    PluginParamId, PluginPlatform, PluginRef, PluginState, SampleRate, Show, ShowId, SourceSide,
+    StripRef, Width,
 };
 use lambda_protocol::{PluginRequest, RackReport, RackState, Request, Response, Transaction};
 use serde::Serialize;
@@ -51,6 +51,8 @@ use super::supervisor::{QUARANTINE_THRESHOLD, lock};
 use super::{BlockTimes, PluginHost, Plugins, RESTART_LIMIT, SupervisorConfig};
 
 /// The version of the report's JSON shape. A change to the shape raises it.
+/// The cost import reads this format too
+/// ([`crate::plugin_settings::PluginSettings::import_costs`]).
 pub const REPORT_FORMAT: u32 = 1;
 
 /// The period of the input sine, in frames: 1.5 kHz at 48 kHz. It divides
@@ -343,6 +345,7 @@ impl Paced {
             mixed: Vec::new(),
             max_workers: 16,
             worker_cores: true,
+            costs: Vec::new(),
         };
         let offline = Offline::with_racks(
             show,
@@ -930,7 +933,7 @@ impl Rack {
         }]))
     }
 
-    fn save(&mut self) -> Result<Vec<u8>, String> {
+    fn save(&mut self) -> Result<PluginState, String> {
         let fx = self.fx;
         match (self.paced.offline()).request(Request::Plugin(PluginRequest::State(fx))) {
             Response::PluginState(state) => Ok(state),
@@ -938,7 +941,7 @@ impl Rack {
         }
     }
 
-    fn restore(&mut self, state: Vec<u8>) -> Response {
+    fn restore(&mut self, state: PluginState) -> Response {
         let fx = self.fx;
         let offline = self.paced.offline();
         let base = offline.control().revision();

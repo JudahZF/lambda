@@ -30,7 +30,9 @@
 //! state as `Edit::SetPluginState` when it changed. The latency reserve is a
 //! number field; a new reserve recompiles the show, so it needs a second
 //! click. Beside it, the latency that the rack's plug-ins report and the
-//! latency that the rack declares.
+//! latency that the rack declares, the rack's time for a block as a part
+//! of its window, with a warning above 70 %, and "not measured" for a
+//! plug-in that has no measured cost.
 //!
 //! [`Mirror::plugin`]: crate::mirror::Mirror::plugin
 
@@ -42,7 +44,8 @@ use lambda_model::{
     PluginParamId, PluginPlatform, PluginRef, Show,
 };
 use lambda_protocol::{
-    EditorMode, EditorState, PluginParam, PluginRequest, RequestId, Response, StateRefusal,
+    EditorMode, EditorState, PluginParam, PluginRequest, RackReport, RequestId, Response,
+    StateRefusal,
 };
 
 use super::notice::{model_error_text, reason_text};
@@ -351,7 +354,69 @@ fn latency(ui: &mut Ui, cx: &Cx<'_>, show: &Show, fx: FxId) {
             Token::Warn,
         );
     }
+    rack_time(ui, rack);
+    if rack.unmeasured.contains(&fx) {
+        text(
+            ui,
+            "CPU cost not measured: admission does not count this plug-in's time",
+            Role::Body,
+            Token::Dim,
+        );
+    }
     ui.add_space(space::S8);
+}
+
+/// The share of its window above which a rack's time is a warning.
+const RACK_TIME_WARN_PERCENT: u64 = 70;
+
+/// The worker's time for one block of the rack, as a part of its window:
+/// the 99th percentile and the peak of the last second. The lane gives one
+/// time for the whole rack, so a rack of more plug-ins says so. In the
+/// warning colour, with a note, when the peak is above
+/// [`RACK_TIME_WARN_PERCENT`] of the window.
+fn rack_time(ui: &mut Ui, rack: &RackReport) {
+    let window = u64::from(rack.window_ns);
+    if window == 0 {
+        return;
+    }
+    let us = |ns: u32| (u64::from(ns) + 500) / 1000;
+    let percent = |ns: u32| u64::from(ns) * 100 / window;
+    let who = if rack.fx.len() == 1 {
+        "Rack time".to_owned()
+    } else {
+        format!("Rack time (all {} plug-ins)", rack.fx.len())
+    };
+    let Some(time) = rack.time else {
+        let line = format!(
+            "{who}: no block time yet · window {} µs",
+            us(rack.window_ns)
+        );
+        text(ui, line, Role::Body, Token::Dim);
+        return;
+    };
+    let line = format!(
+        "{who} {} µs of {} µs, {} % · peak {} µs, {} %",
+        us(time.p99_ns),
+        us(rack.window_ns),
+        percent(time.p99_ns),
+        us(time.max_ns),
+        percent(time.max_ns),
+    );
+    let warn = percent(time.max_ns) > RACK_TIME_WARN_PERCENT;
+    text(
+        ui,
+        line,
+        Role::Body,
+        if warn { Token::Warn } else { Token::Dim },
+    );
+    if warn {
+        note(
+            ui,
+            "The rack uses more than 70 % of its time: a slower block is a miss and the \
+             rack plays its fallback. Use a larger block or fewer plug-ins in this rack.",
+            Token::Warn,
+        );
+    }
 }
 
 /// A plug-in's display text with its unit: `3.5 dB`. The text alone when

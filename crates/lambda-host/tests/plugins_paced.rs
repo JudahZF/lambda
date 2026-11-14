@@ -36,7 +36,7 @@ use lambda_host::plugins::check::rack_show;
 use lambda_host::plugins::{PluginHost, SupervisorConfig};
 use lambda_model::{
     Edit, FxId, ParamRef, ParamSet, ParamValue, PluginParamId, PluginPlatform, PluginRef,
-    SampleRate,
+    PluginState, SampleRate,
 };
 use lambda_protocol::{PluginRequest, RackReport, RackState, Request, Response, Transaction};
 use support::{DataRoot, wait_long};
@@ -91,7 +91,7 @@ struct Rig {
 /// channel A (input 1) through Lambda Test FX to output 1, and channel B
 /// (input 2) without a rack to output 2. The plug-in has `state` and no
 /// values. Returns when the rack plays.
-fn start(state: Vec<u8>) -> Rig {
+fn start(state: PluginState) -> Rig {
     let data = DataRoot::new();
     let dir = data.0.join("plugins");
     std::fs::create_dir_all(&dir).unwrap();
@@ -135,6 +135,7 @@ fn start(state: Vec<u8>) -> Rig {
         mixed: Vec::new(),
         max_workers: 16,
         worker_cores: true,
+        costs: Vec::new(),
     };
     let offline = Offline::with_racks(
         show,
@@ -299,11 +300,22 @@ impl Rig {
     }
 
     /// The plug-in's state, saved from its worker into the show.
-    fn save(&mut self) -> Vec<u8> {
+    fn save(&mut self) -> PluginState {
         match (self.offline).request(Request::Plugin(PluginRequest::State(self.fx))) {
             Response::PluginState(state) => state,
             other => panic!("no state: {other:?}"),
         }
+    }
+
+    /// The show's state of the plug-in with its bytes, as a show file
+    /// holds it: a response names a state by reference only, and another
+    /// engine does not have those bytes.
+    fn stored_state(&self) -> PluginState {
+        let document = self.offline.control().document();
+        let instance = document.fx(self.fx).expect("the show has the plug-in");
+        let data = instance.plugin.as_deref().expect("a plug-in instance");
+        assert!(data.state.bytes().is_some(), "the document holds the bytes");
+        data.state.clone()
     }
 
     fn set(&mut self, param: usize, value: f32) {
@@ -323,7 +335,7 @@ impl Rig {
 #[test]
 #[ignore = "requires the plug-in helpers and the test plug-ins (nix develop .#plugins)"]
 fn a_native_rack_plays_the_plugin_at_its_declared_latency_with_its_value_and_state() {
-    let mut rig = start(Vec::new());
+    let mut rig = start(PluginState::default());
     // Half gain tells the wet path from the dry fallback.
     rig.set(0, HALF);
     rig.until_level("half gain", RACK_IN * 0.5);
@@ -402,7 +414,7 @@ fn a_native_rack_plays_the_plugin_at_its_declared_latency_with_its_value_and_sta
 #[test]
 #[ignore = "requires the plug-in helpers and the test plug-ins (nix develop .#plugins)"]
 fn a_crash_and_a_hang_fall_back_to_the_dry_signal_and_the_new_worker_plays_the_show_values() {
-    let mut rig = start(Vec::new());
+    let mut rig = start(PluginState::default());
     let wet = RACK_IN * 0.5;
     rig.set(0, HALF);
     rig.until_level("half gain", wet);
@@ -440,10 +452,11 @@ fn a_crash_and_a_hang_fall_back_to_the_dry_signal_and_the_new_worker_plays_the_s
 fn a_new_worker_restores_the_saved_state() {
     let wet = RACK_IN * 0.5;
     let saved = {
-        let mut rig = start(Vec::new());
+        let mut rig = start(PluginState::default());
         rig.set(0, HALF);
         rig.until_level("half gain", wet);
-        rig.save()
+        rig.save();
+        rig.stored_state()
     };
     let mut rig = start(saved);
     rig.until_level("the saved state at half gain", wet);
