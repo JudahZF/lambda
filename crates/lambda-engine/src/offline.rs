@@ -119,6 +119,13 @@ impl Offline {
         &self.engine.control
     }
 
+    /// The engine control, to change what no request changes, such as the
+    /// input gains of the host ([`EngineControl::set_input_gain`]). A
+    /// record reaches the audio at the next block.
+    pub fn control_mut(&mut self) -> &mut EngineControl {
+        &mut self.engine.control
+    }
+
     /// The simulated time of the next block.
     pub fn now(&self) -> Instant {
         self.now

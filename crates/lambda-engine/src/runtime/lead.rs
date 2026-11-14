@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer};
 
+use super::gain::{GainAt, GainState, InputGain};
 use super::{RING_BLOCKS, Shared};
 use crate::exec::{Pool, Priority};
 use crate::plan::{MeterTx, ParamRecord, Plan, PlanId};
@@ -20,6 +21,7 @@ pub(super) struct Rings {
     pub(super) plans: Consumer<Arc<Plan>>,
     pub(super) returns: Producer<Arc<Plan>>,
     pub(super) params: Consumer<ParamRecord>,
+    pub(super) gains: Consumer<InputGain>,
     pub(super) input: Vec<Consumer<f32>>,
     pub(super) output: Vec<Producer<f32>>,
     /// One per analyser slot.
@@ -61,6 +63,8 @@ pub struct Lead {
     /// The plan at the front of the plan ring that waits for the installed
     /// plan to hand over ([`Plan::prepare`]), and the frames left.
     hold: Option<(PlanId, u32)>,
+    /// The compensation gain of each engine input. Not part of a plan.
+    gains: Vec<GainState>,
 }
 
 impl Lead {
@@ -74,13 +78,14 @@ impl Lead {
         Self {
             pool,
             current,
-            rings,
             shared,
             period,
             taken: 0,
             published: 0,
             analysing: false,
             hold: None,
+            gains: vec![GainState::UNITY; rings.input.len()],
+            rings,
         }
     }
 
@@ -122,8 +127,8 @@ impl Lead {
     /// 2. Apply parameter records: a record for an older plan is dropped (the
     ///    new plan already holds the show value); a record for a newer plan
     ///    stays in the ring until that plan is installed.
-    /// 3. Latch the analyser taps. Copy the input block into the plan, run
-    ///    the pool, copy the plan's output block into the output rings, and
+    /// 3. Latch the analyser taps. Copy the input block into the plan and
+    ///    apply the input gains ([`InputGain`]) at their frames, run the pool, copy the plan's output block into the output rings, and
     ///    push the analyser blocks into the spectrum rings. If the I/O side
     ///    has not taken the older output blocks (only after a long lead
     ///    stall), the new output block is not written.
@@ -224,7 +229,12 @@ impl Lead {
         }
     }
 
-    /// Copies one input block from the input rings into the plan.
+    /// Copies one input block from the input rings into the plan, then
+    /// applies the input gain records whose frame is in or before this
+    /// block, in ring order, each from its frame. A record for a later
+    /// block stays in the ring, and so do the records behind it. A record
+    /// for a frame before this block applies from its first frame and
+    /// counts as late.
     fn take_input(&mut self) {
         let mut input = self.current.input_mut();
         for (ring, channel) in self.rings.input.iter_mut().zip(input.iter_mut()) {
@@ -232,6 +242,36 @@ impl Lead {
             if ring.pop_entire_slice(channel).is_err() {
                 channel.fill(0.0);
             }
+        }
+        let frames = self.current.config().block.frames();
+        let start = self.taken * frames as u64;
+        let end = start + frames as u64;
+        while let Ok(&record) = self.rings.gains.peek() {
+            let offset = match record.at {
+                GainAt::Next => 0,
+                GainAt::Frame(frame) if frame >= end => break,
+                GainAt::Frame(frame) if frame < start => {
+                    let shared = &*self.shared;
+                    shared.late_gains.fetch_add(1, Relaxed);
+                    shared.late_frames.fetch_max(start - frame, Relaxed);
+                    0
+                }
+                // Inside this block: below `frames`.
+                GainAt::Frame(frame) => usize::try_from(frame - start).unwrap_or(0),
+            };
+            let index = usize::from(record.input.0);
+            if let Some(state) = self.gains.get_mut(index)
+                && index < input.channels()
+            {
+                state.run(input.channel_mut(index), offset);
+                state.set(record.gain, record.ramp);
+            }
+            // An `InputGain` is `Copy`: popping frees nothing.
+            let _ = self.rings.gains.pop();
+        }
+        for (state, channel) in self.gains.iter_mut().zip(input.iter_mut()) {
+            state.run(channel, frames);
+            state.next_block();
         }
         drop(input);
         self.taken += 1;
