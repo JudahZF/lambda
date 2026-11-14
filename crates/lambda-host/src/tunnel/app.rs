@@ -354,10 +354,45 @@ mod tests {
 
     /// Runs one cycle of `frames`.
     fn run(app: &mut EngineApp, frames: usize) {
+        run_at(app, frames, 0);
+    }
+
+    /// Runs one cycle of `frames` at presentation time `time`.
+    fn run_at(app: &mut EngineApp, frames: usize, time: u64) {
         let endpoints = Endpoints::generate();
         let layout = AudioLayout::new(&endpoints.decls());
         let mut buffers = AudioBuffers::new(&layout);
-        app.process(&mut buffers.block(&layout, MediaTime(0), frames));
+        app.process(&mut buffers.block(&layout, MediaTime(time), frames));
+    }
+
+    /// The gain compensation seam (plan F2): a presentation time maps to
+    /// the engine input frame of that sample. A cycle that the engine
+    /// dropped (an overrun) has no frames, so the cycle after it takes the
+    /// next frame.
+    #[test]
+    fn the_frame_map_follows_the_cycles_that_the_engine_took() {
+        let (mut app, mut link) =
+            EngineApp::new(Box::new(NoWithhold), Arc::new(AtomicBool::new(true)));
+        let map = link.frame_map();
+        let mut engine = engine(12);
+        link.attach(engine.io).map_err(|_| "attach").unwrap();
+        assert_eq!(map.frame(5_000), None, "no cycle yet");
+        run_at(&mut app, 12, 5_000);
+        assert_eq!(map.frame(5_000), Some(0));
+        assert_eq!(map.frame(5_011), Some(11));
+        assert_eq!(map.frame(4_999), None);
+        run_at(&mut app, 12, 5_012);
+        // The lead took neither block: the rings are full, this one drops.
+        run_at(&mut app, 12, 5_024);
+        assert_eq!(map.frame(5_024), Some(24));
+        assert_eq!(engine.lead.step(), Step::Ran);
+        assert_eq!(engine.lead.step(), Step::Ran);
+        run_at(&mut app, 12, 5_036);
+        assert_eq!(
+            map.frame(5_036),
+            Some(24),
+            "the dropped cycle has no frames"
+        );
     }
 
     /// Counts the cycles that the app marks as not rendered.
