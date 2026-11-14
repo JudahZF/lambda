@@ -668,7 +668,8 @@ plays from that loudspeaker alone with gain exactly 1.
 `G_N` is the mono pan law of [Mono pan and stereo
 balance](#mono-pan-and-stereo-balance) on L and R, bit for bit (C 0), and
 `G_C` is the pair law on the line L, C, R with `t = p + 1` between L and C
-for `p < 0` and `t = p` between C and R for `p >= 0`. Then the centre
+for `p < 0` and `t = p` between C and R for `p >= 0` (at `p = +1`, exactly
+R alone). Then the centre
 share as above. At `c = 0` an LCR bus's L and R get exactly the gains of a
 stereo bus; at `c = 1` and `p = 0` C alone plays, gain exactly 1.
 

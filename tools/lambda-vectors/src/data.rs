@@ -127,6 +127,10 @@ pub(crate) enum Operation {
     Generator,
     #[n(13)]
     ChannelDelay,
+    #[n(14)]
+    Panner,
+    #[n(15)]
+    Fold,
 }
 
 #[derive(Clone, Debug, Encode, Decode)]

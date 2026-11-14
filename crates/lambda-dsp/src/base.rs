@@ -2,6 +2,7 @@
 //! and meter taps. The signal contract is in `spec/dsp/base.md`.
 
 use crate::flush_subnormal;
+use crate::surround::MAX_BUS_CHANNELS;
 use crate::{Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Unit, Width};
 
 /// The trim, fader and send gain ramp time, in milliseconds.
@@ -40,7 +41,7 @@ pub fn delay_samples(rate: SampleRate, delay_ms: f32, max_ms: f32) -> usize {
 // Evaluate a ramp from its start, not by repeated addition. This keeps every
 // step between the endpoints and makes block boundaries irrelevant.
 #[derive(Debug)]
-struct Ramp {
+pub(crate) struct Ramp {
     value: f32,
     start: f32,
     target: f32,
@@ -49,7 +50,7 @@ struct Ramp {
 }
 
 impl Ramp {
-    fn new(value: f32, frames: u32) -> Self {
+    pub(crate) fn new(value: f32, frames: u32) -> Self {
         let value = flush_subnormal(value);
         Self {
             value,
@@ -60,7 +61,7 @@ impl Ramp {
         }
     }
 
-    fn set_target(&mut self, target: f32) {
+    pub(crate) fn set_target(&mut self, target: f32) {
         let target = flush_subnormal(target);
         if self.target.to_bits() != target.to_bits() {
             self.start = self.value;
@@ -73,7 +74,7 @@ impl Ramp {
         clippy::cast_possible_truncation,
         reason = "audio gains use f32 precision"
     )]
-    fn tick(&mut self) -> f32 {
+    pub(crate) fn tick(&mut self) -> f32 {
         if self.elapsed < self.frames {
             self.elapsed += 1;
             self.value = if self.elapsed == self.frames {
@@ -90,10 +91,20 @@ impl Ramp {
         self.value
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.value = self.target;
         self.start = self.target;
         self.elapsed = self.frames;
+    }
+
+    /// True while no ramp runs.
+    pub(crate) const fn is_settled(&self) -> bool {
+        self.elapsed >= self.frames
+    }
+
+    /// The value of the last frame.
+    pub(crate) const fn value(&self) -> f32 {
+        self.value
     }
 }
 
@@ -102,7 +113,7 @@ impl Ramp {
     clippy::cast_sign_loss,
     reason = "only fixed positive 5..20 ms constants reach this helper"
 )]
-fn ramp_frames(rate: SampleRate, milliseconds: f32) -> u32 {
+pub(crate) fn ramp_frames(rate: SampleRate, milliseconds: f32) -> u32 {
     (f64::from(rate.hz()) * f64::from(milliseconds) / 1000.0).round() as u32
 }
 
@@ -668,25 +679,31 @@ pub fn sum_into(source: &[f32], gain: f32, destination: &mut [f32]) {
     }
 }
 
-/// Absolute sample peaks since the last read, independently per channel side.
+/// Absolute sample peaks since the last read, independently per channel.
 #[derive(Debug)]
 pub struct PeakMeter {
-    width: Width,
-    peaks: [f32; 2],
+    channels: usize,
+    peaks: [f32; MAX_BUS_CHANNELS],
 }
 
 impl PeakMeter {
     /// Makes a zeroed meter. A mono meter leaves the right peak at zero.
     pub fn new(width: Width) -> Self {
+        Self::with_channels(width.channels())
+    }
+
+    /// Makes a zeroed meter of `channels` (1 to [`MAX_BUS_CHANNELS`]; more
+    /// are not metered), for a bus format.
+    pub fn with_channels(channels: usize) -> Self {
         Self {
-            width,
-            peaks: [0.0; 2],
+            channels: channels.min(MAX_BUS_CHANNELS),
+            peaks: [0.0; MAX_BUS_CHANNELS],
         }
     }
 
     /// Accumulates equal-length planar channels at the meter's width.
     pub fn accumulate(&mut self, channels: &[&[f32]]) {
-        debug_assert_eq!(channels.len(), self.width.channels());
+        debug_assert!(channels.len() <= self.channels);
         for (peak, samples) in self.peaks.iter_mut().zip(channels) {
             for &sample in *samples {
                 *peak = peak.max(flush_subnormal(sample.abs()));
@@ -694,12 +711,20 @@ impl PeakMeter {
         }
     }
 
-    /// Returns left and right peaks and clears them. Mono's right peak is zero.
+    /// Returns left and right peaks and clears every peak. Mono's right
+    /// peak is zero.
     pub fn read_and_reset(&mut self) -> [f32; 2] {
-        std::mem::replace(&mut self.peaks, [0.0; 2])
+        let [left, right, ..] = self.read_channels_and_reset();
+        [left, right]
     }
 
-    /// Clears both accumulated peaks.
+    /// Returns the peak of every channel, in order, and clears them.
+    /// Channels past the meter's count read zero.
+    pub fn read_channels_and_reset(&mut self) -> [f32; MAX_BUS_CHANNELS] {
+        std::mem::replace(&mut self.peaks, [0.0; MAX_BUS_CHANNELS])
+    }
+
+    /// Clears every accumulated peak.
     pub fn reset(&mut self) {
         self.peaks.fill(0.0);
     }
