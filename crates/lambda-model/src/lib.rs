@@ -31,6 +31,7 @@ mod groups;
 #[macro_use]
 mod id;
 mod layer;
+mod loudness;
 mod migrate;
 mod param;
 mod patch;
@@ -65,6 +66,10 @@ pub use id::{
     SoftKeyId, StreamId, StripRef, TemplateId,
 };
 pub use layer::{Layer, LayerItem, LayerSize, Layers, MAX_LAYER_COLUMNS, MAX_LAYERS};
+pub use loudness::{
+    LOUDNESS_TARGET_LUFS, Loudness, LoudnessMarks, LoudnessTap, MAX_LOUDNESS_TAPS, MeterTap,
+    TRUE_PEAK_LIMIT_DB,
+};
 pub use migrate::{LoadError, load_show};
 pub use param::{
     BusParam, ChannelParam, CueParam, MAX_RAMP_MS, ParamGroup, ParamRef, ParamSet, ParamValue,

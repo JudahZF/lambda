@@ -4,6 +4,7 @@ use lambda_model::{BusProfile, DirectTap, FxId, FxKind, PacketTime, SampleRate};
 use minicbor::{Decode, Encode};
 
 use crate::editor::EditorMode;
+use crate::loudness::LoudnessSupport;
 
 /// The kind of engine. CDDL `engine-kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
@@ -211,6 +212,11 @@ pub struct Capabilities {
     /// [`DEFAULT_CHANNEL_DELAY_MS`], as on the Qubit role.
     #[cbor(n(15), with = "channel_delay", has_nil)]
     pub max_channel_delay_ms: f32,
+    /// Key 20: how the engine meters the metered taps of the show
+    /// (loudness, true peak, correlation, goniometer). Absent: it does
+    /// not, as on the Qubit role; the show keeps its taps.
+    #[n(20)]
+    pub loudness: Option<LoudnessSupport>,
 }
 
 /// The largest channel alignment delay of an engine that does not state one

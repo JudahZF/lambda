@@ -1,0 +1,218 @@
+# Loudness, true-peak and correlation meters
+
+Status: **draft, PC only**, 14 November 2026. Code:
+`crates/lambda-dsp/src/loudness.rs` (`Loudness`, `KWeighting`),
+`crates/lambda-dsp/src/true_peak.rs` (`TruePeak`, the annex 2 table) and
+`crates/lambda-dsp/src/correlation.rs` (`Correlation`). The engine side is
+in `docs/architecture.md` section 5.2, "Metered taps". The Qubit role does
+not offer these meters; its capabilities leave out key 20.
+
+## Purpose
+
+The meters of a metered tap: loudness after ITU-R BS.1770-4 and EBU R 128
+(momentary, short-term, integrated and loudness range after EBU Tech 3342),
+the true peak of each side after BS.1770-4 annex 2, the phase correlation
+of a stereo tap, and the goniometer pairs. They are not kernels: they do not
+change audio, they run on the control thread from a copy of the tap, and
+they have no parameters, no latency and no reference vectors. The tests in
+the files above are the checks; the tolerances are in "Tolerances".
+
+LUFS is loudness, not sound pressure level. Nothing here measures a sound
+level in a room.
+
+## Input
+
+A metered tap is a strip at a meter tap (`spec/dsp/base.md`, "Engine
+meters"). The meters get every frame of the tap, the left and right sides
+apart, in order, at the system rate. A mono tap is one channel. A gap (a
+full ring, see the architecture) drops frames; the meters then go on with
+the next frames, and the engine reports the count of dropped frames.
+
+## Loudness
+
+### K-weighting
+
+Each channel goes through two second-order sections in `f64`, direct form
+I: a high shelf (the head) and then a high pass (the revised low-frequency
+B curve). Both come from their analogue prototypes by the bilinear
+transform with the centre frequency prewarped, at 48 kHz and at 96 kHz.
+The 96 kHz coefficients are not the 48 kHz table.
+
+```text
+Shelf:     f0 = 1681.974450955533 Hz, G = 3.999843853973347 dB,
+           Q = 0.7071752369554196
+           K = tan(pi * f0 / fs), Vh = 10^(G / 20), Vb = Vh^0.4996667741545416
+           a0 = 1 + K / Q + K^2
+           b0 = (Vh + Vb * K / Q + K^2) / a0
+           b1 = 2 * (K^2 - Vh) / a0
+           b2 = (Vh - Vb * K / Q + K^2) / a0
+           a1 = 2 * (K^2 - 1) / a0
+           a2 = (1 - K / Q + K^2) / a0
+High pass: f0 = 38.13547087602444 Hz, Q = 0.5003270373238773
+           K = tan(pi * f0 / fs), a0 = 1 + K / Q + K^2
+           b = [1, -2, 1]
+           a1 = 2 * (K^2 - 1) / a0
+           a2 = (1 - K / Q + K^2) / a0
+y[n] = b0 x[n] + b1 x[n-1] + b2 x[n-2] - a1 y[n-1] - a2 y[n-2]
+```
+
+The prototype values are those that reproduce the 48 kHz table of
+BS.1770-4 (as in the open-source libebur128). At 48 kHz they give the
+table within 1e-8:
+
+| Section | b0 | b1 | b2 | a1 | a2 |
+| --- | --- | --- | --- | --- | --- |
+| Shelf | 1.53512485958697 | -2.69169618940638 | 1.19839281085285 | -1.69065929318241 | 0.73248077421585 |
+| High pass | 1.0 | -2.0 | 1.0 | -1.99004745483398 | 0.99007225036621 |
+
+An output below 1e-20 in magnitude is stored as 0, so silence reads
+`-inf`.
+
+### Blocks and windows
+
+```text
+B          = 0.100 * fs frames          // 4800 at 48 kHz, 9600 at 96 kHz
+z[j]       = sum over the frames of block j and the channels of y^2, / B
+lufs(z)    = -0.691 + 10 * log10(z)     // 0 gives -inf
+M          = lufs(mean of the last 4 blocks)     // momentary, 400 ms
+S          = lufs(mean of the last 30 blocks)    // short-term, 3 s
+```
+
+Each channel has the weight 1. Blocks before the meter started count as
+silence, so M and S read low for their first 400 ms and 3 s. The values
+move in steps of one block (10 per second); a meter frame shows the latest.
+
+### Integrated loudness
+
+A gating block is the 400 ms window that ends at a block: the blocks
+overlap by 75%. A gating block counts once the meter has seen 4 blocks.
+
+```text
+l_g        = lufs(mean of the 4 blocks of gating block g)
+absolute   : keep g with l_g > -70 LUFS
+G_r        = lufs(mean of z over the kept blocks) - 10 LU
+I          = lufs(mean of z over the kept blocks with l_g > G_r)
+```
+
+The meter keeps a histogram, not the blocks, so its memory is fixed over a
+show of any length: 1000 bins of 0.1 LU from -70 LUFS up (a block above
++30 LUFS counts in the last bin), each with its block count and the sum of
+its block energies. A mean over bins is exact. The relative gate takes a
+whole bin when the mean loudness of the bin is above `G_r`. A bin that
+holds blocks on both sides of `G_r` therefore counts all or none of them:
+the error is at most the effect of those blocks, far below 0.1 LU for
+programme. `I` reads `-inf` until a block passes both gates.
+
+### Loudness range
+
+After EBU Tech 3342. A short-term value is S at the end of a block, once
+the meter has seen 30 blocks (10 per second).
+
+```text
+absolute   : keep values s_k > -70 LUFS
+G_r        = lufs(mean of the energies of the kept values) - 20 LU
+kept       : values with s_k > G_r (by bin, as above)
+LRA        = P95 - P10 of the kept values
+P(p)       = the value at index round((n - 1) * p) of the sorted kept values
+```
+
+A second histogram of the same shape holds the short-term values; a value
+in a percentile is the mean loudness of its bin. LRA reads 0 until two
+values pass the gates.
+
+### Running, stopped and reset
+
+While a tap runs, its blocks reach the integrated loudness and the range.
+Stopped, M, S, the true peak and the correlation run on; I and LRA hold.
+Reset clears I, LRA and the held true-peak maximum, and does not change the
+running state. A new metered tap runs.
+
+## True peak
+
+The interpolator is the 48-tap FIR of BS.1770-4 annex 2, in 4 phases of 12
+taps. Phase p gives the point `(p + 0.5) / 4` of a sample after `x[n - 6]`:
+
+```text
+v_p[n] = sum(h_p[k] * x[n - k] for k = 0 .. 11)     // f32
+```
+
+| k | phase 0 | phase 1 | phase 2 | phase 3 |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 0.0017089843750 | -0.0291748046875 | -0.0189208984375 | -0.0083007812500 |
+| 1 | 0.0109863281250 | 0.0292968750000 | 0.0330810546875 | 0.0148925781250 |
+| 2 | -0.0196533203125 | -0.0517578125000 | -0.0582275390625 | -0.0266113281250 |
+| 3 | 0.0332031250000 | 0.0891113281250 | 0.1015625000000 | 0.0476074218750 |
+| 4 | -0.0594482421875 | -0.1665039062500 | -0.2003173828125 | -0.1022949218750 |
+| 5 | 0.1373291015625 | 0.4650878906250 | 0.7797851562500 | 0.9721679687500 |
+| 6 | 0.9721679687500 | 0.7797851562500 | 0.4650878906250 | 0.1373291015625 |
+| 7 | -0.1022949218750 | -0.2003173828125 | -0.1665039062500 | -0.0594482421875 |
+| 8 | 0.0476074218750 | 0.1015625000000 | 0.0891113281250 | 0.0332031250000 |
+| 9 | -0.0266113281250 | -0.0582275390625 | -0.0517578125000 | -0.0196533203125 |
+| 10 | 0.0148925781250 | 0.0330810546875 | 0.0292968750000 | 0.0109863281250 |
+| 11 | -0.0083007812500 | -0.0189208984375 | -0.0291748046875 | 0.0017089843750 |
+
+Source: the table of ITU-R BS.1770-4 annex 2, written from memory of the
+published recommendation; no copy of the document was at hand. The checks
+that the table passes: it is one symmetric 48-tap filter (phase 3 is phase
+0 reversed, phase 2 is phase 1 reversed), each value is a multiple of 2^-13,
+and the DC gains are exactly 1.0015869140625 (phases 0 and 3, +0.014 dB)
+and 0.9730224609375 (phases 1 and 2, -0.24 dB). An implementation that has
+the published document MUST check the table against it.
+
+- 48 kHz: all 4 phases (4× oversampling).
+- 96 kHz: phases 0 and 2, two points half a sample apart (2×).
+
+The level of a channel is the largest of `abs(x[n])` and every
+`abs(v_p[n])`. Each side has its own value. The meter reports, per meter
+frame, the largest level since the last frame, and a held maximum since the
+start or the last reset, both in dBTP (`20 * log10`, `-inf` for silence).
+The points lag the input by 6 samples. The meter applies no headroom
+attenuation: it works in floating point.
+
+## Correlation
+
+For a stereo tap only; a mono tap has none.
+
+```text
+c       = -expm1(-1000 / (300 * fs))        // a 300 ms time constant
+P_LR   += c * (L * R - P_LR)                 // f64, per frame
+P_LL   += c * (L * L - P_LL)
+P_RR   += c * (R * R - P_RR)
+rho     = P_LR / sqrt(P_LL * P_RR), clamped to -1 .. +1
+rho     = 0 when P_LL * P_RR < 1e-20         // silence
+```
+
++1 is the same signal on both sides (mono), -1 is one side inverted, 0 is
+two unrelated signals or silence.
+
+## Goniometer
+
+For the one metered tap that a client asks for. The engine keeps every
+k-th frame of the tap, `k = max(1, floor(fs * 0.033 / 256))` (6 at 48 kHz,
+12 at 96 kHz), in a ring of 256 pairs, and sends the ring in each meter
+frame, oldest first. A pair is `(L, R)`; each value is a signed byte,
+`round(127 * clamp(x, -1, 1))`. A mono tap sends `L = R`. A view draws
+`(R - L, L + R)` rotated by 45°, the usual vector scope.
+
+## Tolerances
+
+The tests in the three files check, with generated signals:
+
+| Check | Signal | Tolerance |
+| --- | --- | --- |
+| K-weighting table | 48 kHz coefficients | Within 1e-8 of the BS.1770-4 table |
+| Level (EBU Tech 3341 cases 1 and 2) | 1 kHz stereo sine at -23 and -33 dBFS peak, 20 s, 48 and 96 kHz | M, S and I within 0.1 LU of the level |
+| Mono | 1 kHz mono sine at -23 dBFS | 3.01 LU below the stereo reading, within 0.01 |
+| Gates (Tech 3341 case 3, and a quiet middle) | -36, -23, -36 dBFS for 10, 60, 10 s; -23, -36, -23 dBFS for 20, 10, 20 s | I within 0.1 LU of -23 |
+| Loudness range (Tech 3342 case 1) | 20 s at -20 dBFS, then 20 s at -30 dBFS | 10 ±1 LU |
+| True peak | Sine at fs/4, 45° of phase, both rates | 3.01 ±0.2 dB over the sample peak |
+| Correlation | L = R; L = -R; two independent noise sources; silence | +1 and -1 within 1e-6; 0 within 0.1; 0 |
+| Stop and reset | A level, then stop and a quieter level, then reset | I holds while stopped, M follows; reset gives `-inf` |
+
+Measured on 14 November 2026: the -23 dBFS sine reads -22.993 LUFS (M, S
+and I) at 48 kHz and -23.011 at 96 kHz (the shelf's 1 kHz gain differs by
+0.017 dB between the rates after the transform); -33 dBFS reads -32.993 and
+-33.011. The gate cases read -23.014 and -23.024 at 48 kHz, -23.031 and
+-23.042 at 96 kHz. The range case reads 10.00 LU at both rates. The fs/4
+sine reads 2.84 dB over its sample peak: the nearest points of the filter
+lie 11.25° from the crest.

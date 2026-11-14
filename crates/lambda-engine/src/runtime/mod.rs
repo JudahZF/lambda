@@ -22,6 +22,7 @@
 //! | input, one per channel | I/O | lead | `f32` | 2 blocks |
 //! | output, one per channel | lead | I/O | `f32` | 2 blocks |
 //! | spectrum, one per analyser slot | lead | control | `f32` | [`SPECTRUM_RING`] |
+//! | meter, one per meter slot | lead | control | `f32` (L, R) | [`METER_RING`](crate::plan::METER_RING) |
 //!
 //! The I/O rings move whole blocks only. Shared block counters tell
 //! each side how many whole blocks wait, so that all channels stay in step
@@ -50,7 +51,7 @@ use std::time::Duration;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::exec::{Pool, PoolConfig, StartError, Telemetry, WorkerHooks};
-use crate::plan::{ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS};
+use crate::plan::{MeterRx, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS, meter_rings};
 
 pub use io::{IoBlock, IoSide};
 pub use lead::{Lead, Step};
@@ -131,6 +132,8 @@ pub struct RuntimeLink {
     params: Producer<ParamRecord>,
     /// The mono blocks of each analyser slot, in order.
     spectrum: Vec<Consumer<f32>>,
+    /// The stereo blocks of each meter slot.
+    meters: MeterRx,
     shared: Arc<Shared>,
     telemetry: Arc<Telemetry>,
 }
@@ -227,6 +230,11 @@ impl RuntimeLink {
         &mut self.spectrum
     }
 
+    /// The meter rings, by meter slot. Drain them at every control tick.
+    pub fn meter_rings(&mut self) -> &mut MeterRx {
+        &mut self.meters
+    }
+
     /// Tells the lead to stop. [`Lead::run`] returns after its current
     /// block; [`Lead::step`] returns [`Step::Stopped`]. The I/O side then
     /// plays silence.
@@ -276,6 +284,7 @@ pub fn start<H: WorkerHooks>(
     let (spectrum_tx, spectrum_rx): (Vec<_>, Vec<_>) = (0..SPECTRUM_TAPS)
         .map(|_| RingBuffer::new(SPECTRUM_RING))
         .unzip();
+    let (meters_tx, meters_rx) = meter_rings();
     let (input_tx, input_rx): (Vec<_>, Vec<_>) = (0..config.io.inputs)
         .map(|_| RingBuffer::new(RING_BLOCKS * frames))
         .unzip();
@@ -289,6 +298,7 @@ pub fn start<H: WorkerHooks>(
         returns: returns_rx,
         params: params_tx,
         spectrum: spectrum_rx,
+        meters: meters_rx,
         shared: Arc::clone(&shared),
         telemetry: Arc::clone(pool.telemetry()),
     };
@@ -303,6 +313,7 @@ pub fn start<H: WorkerHooks>(
             input: input_rx,
             output: output_tx,
             spectrum: spectrum_tx,
+            meters: meters_tx,
         },
         shared,
         config.period(),

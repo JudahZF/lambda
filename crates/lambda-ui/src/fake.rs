@@ -62,11 +62,12 @@ use lambda_protocol::{
     ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EditorInput,
     EditorMode, EngineHello, EngineId, EngineKind, EngineMessage, ExtraDevice, Failure,
     FoundStream, FxSupport, HostChange, HostReport, HostRequest, HostSettings, InputReport, Limit,
-    MAX_PRESET_PAGE, MeterFrame, MeterSupport, PROTOCOL_VERSION, Picture, PictureRect,
-    PictureWindow, PluginLimits, PluginParam, PluginRequest, PresetEntry, PresetPage,
-    PresetRequest, PtpState, RackFloor, RackPlatform, Reason, RefClock, Refusal, RefusalReason,
-    Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest,
-    StateMode, StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
+    LoudnessRequest, LoudnessSupport, MAX_PRESET_PAGE, MeterFrame, MeterSupport, PROTOCOL_VERSION,
+    Picture, PictureRect, PictureWindow, PluginLimits, PluginParam, PluginRequest, PresetEntry,
+    PresetPage, PresetRequest, PtpState, RackFloor, RackPlatform, Reason, RefClock, Refusal,
+    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
+    ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport, StreamState, Subscribe,
+    Subscribed, Transaction,
 };
 use uuid::Uuid;
 
@@ -125,6 +126,8 @@ struct FakeEngine {
     /// The local devices in place of the JACK device, if set.
     local_backends: Option<Vec<Backend>>,
     meters: Option<MeterSupport>,
+    loudness: Option<LoudnessSupport>,
+    loudness_requests: Vec<LoudnessRequest>,
     /// How the capabilities declare plug-in editors.
     editors: Option<EditorMode>,
     /// The streamed editor's window: the instance, its size and colour.
@@ -196,6 +199,8 @@ impl FakeLink {
             port_names: (Vec::new(), Vec::new()),
             local_backends: None,
             meters: None,
+            loudness: None,
+            loudness_requests: Vec::new(),
             editors: None,
             window: None,
             window_sent: false,
@@ -355,6 +360,17 @@ impl FakeLink {
         self.0.borrow_mut().meters = meters;
     }
 
+    /// Declares the metered-tap meters in the capabilities, from the next
+    /// hello. `None` (the default): none.
+    pub fn set_loudness(&self, loudness: Option<LoudnessSupport>) {
+        self.0.borrow_mut().loudness = loudness;
+    }
+
+    /// The loudness requests that the fake took, in order.
+    pub fn loudness_requests(&self) -> Vec<LoudnessRequest> {
+        self.0.borrow().loudness_requests.clone()
+    }
+
     /// The latest subscription, while the link is open.
     pub fn subscription(&self) -> Option<Subscribe> {
         self.0.borrow().subscription.clone()
@@ -503,6 +519,7 @@ impl FakeLink {
             key_lags: Vec::new(),
             plugin_editors: None,
             max_channel_delay_ms: *lambda_model::range::ALIGN_MS.end(),
+            loudness: None,
         }
     }
 }
@@ -593,6 +610,7 @@ impl FakeEngine {
     fn capabilities_message(&self) -> EngineMessage {
         let mut capabilities = FakeLink::capabilities(&self.show, &self.fx, self.aes67);
         capabilities.meters = self.meters;
+        capabilities.loudness = self.loudness;
         if let Some(local) = &self.local_backends {
             capabilities
                 .backends
@@ -713,6 +731,10 @@ impl FakeEngine {
                 return;
             }
             Request::Host(host) => self.host_request(host, &mut then),
+            Request::Loudness(request) => {
+                self.loudness_requests.push(request);
+                Response::Done
+            }
         };
         // The response goes before the deltas that the request committed.
         self.outbox

@@ -30,8 +30,8 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelTemplate, ClockSource,
-    CueSource, FxId, FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, ParamValues,
-    Show, ShowId, Solo, SourceSide, StripRef, Tap, TemplateFx, TemplateId,
+    CueSource, FxId, FxInstance, InputPatch, IoChannel, LoudnessTap, OutputPatch, OutputSource,
+    ParamValues, Show, ShowId, Solo, SourceSide, StripRef, Tap, TemplateFx, TemplateId,
 };
 use lambda_protocol::{EngineMessage, MeterTap, Request, SpectrumTap, Subscribe};
 
@@ -310,15 +310,25 @@ fn reference_show_render_matches_the_golden_hash_with_one_two_and_eight_workers(
 }
 
 /// Architecture section 5 (determinism): FX detail meters on every insert,
-/// the cue and output meters and four spectrum taps leave the render
-/// bit-identical, with 1, 2 and 8 workers. The frames prove that every
-/// feature ran.
+/// the cue and output meters, four spectrum taps and four metered taps
+/// (loudness, with a goniometer) leave the render bit-identical, with 1, 2
+/// and 8 workers. The frames prove that every feature ran.
 #[test]
 fn meters_and_the_analyser_leave_the_render_bit_identical() {
-    let show = reference_show();
+    let mut show = reference_show();
     let input = reference_input();
     let plain = fnv1a(&render(&show, &input, 1));
     let channel = |index: usize| StripRef::Channel(show.channels[index].id);
+    let metered: Vec<LoudnessTap> = [
+        (StripRef::Bus(show.buses[0].id), MeterTap::PostFader),
+        (channel(0), MeterTap::Input),
+        (channel(33), MeterTap::PreFader),
+        (StripRef::Bus(show.buses[1].id), MeterTap::PostFader),
+    ]
+    .into_iter()
+    .map(|(strip, tap)| LoudnessTap { strip, tap })
+    .collect();
+    show.loudness.taps.clone_from(&metered);
     let taps = [
         SpectrumTap::Strip(channel(0), MeterTap::PreFader),
         SpectrumTap::Strip(channel(33), MeterTap::Input),
@@ -338,6 +348,8 @@ fn meters_and_the_analyser_leave_the_render_bit_identical() {
                 cue: all,
                 outputs: all,
                 spectrum: Some(tap),
+                loudness: all,
+                goniometer: all.then_some(metered[0]),
                 ..Subscribe::default()
             };
             engine.client(ClientId(id), Request::Subscribe(subscribe));
@@ -356,5 +368,15 @@ fn meters_and_the_analyser_leave_the_render_bit_identical() {
         assert_eq!(frame.outputs.len(), usize::from(OUTPUTS));
         let spectrum = frame.spectrum.expect("a spectrum");
         assert!(spectrum.bands.iter().any(|band| band.is_finite()));
+        let taps: Vec<LoudnessTap> = frame.loudness.iter().map(|meter| meter.tap).collect();
+        assert_eq!(taps, metered);
+        assert!(
+            frame
+                .loudness
+                .iter()
+                .any(|meter| meter.momentary.is_finite())
+        );
+        let goniometer = frame.goniometer.expect("a goniometer");
+        assert!(goniometer.pairs.iter().any(|&byte| byte != 0));
     }
 }

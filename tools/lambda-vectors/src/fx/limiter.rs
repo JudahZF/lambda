@@ -19,6 +19,7 @@ pub(super) fn points() -> Vec<(&'static str, Vec<(u16, f32)>)> {
         ("defaults", vec![]),
         ("drive24_ceiling_minus12_release10", HARD.to_vec()),
         ("drive6_ceiling_minus6", vec![(1, 6.0), (2, -6.0)]),
+        ("true_peak", vec![(4, 1.0)]),
     ]
 }
 

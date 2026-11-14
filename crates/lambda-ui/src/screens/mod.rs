@@ -12,6 +12,7 @@ pub mod editor;
 pub mod fx;
 pub mod inserts;
 pub mod library;
+pub mod loudness;
 pub mod meters;
 pub mod mixer;
 pub mod names;

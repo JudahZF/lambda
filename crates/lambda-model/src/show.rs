@@ -12,6 +12,7 @@ use crate::fx::FxInstance;
 use crate::groups::{Dca, MuteGroup, SoloMode};
 use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StripRef};
 use crate::layer::Layers;
+use crate::loudness::Loudness;
 use crate::patch::Patch;
 use crate::scene::{RecallScope, Scene, ScenePointers};
 use crate::signals::{Generator, Talkback};
@@ -215,6 +216,10 @@ pub struct Show {
     /// Key 22: talkback. Absent in the document at its default.
     #[cbor(n(22), default, skip_if = "crate::cbor::is_default")]
     pub talkback: Talkback,
+    /// Key 24: the metered taps and the loudness marks. Absent in the
+    /// document while empty, so older shows load unchanged.
+    #[cbor(n(24), default, skip_if = "Loudness::is_default")]
+    pub loudness: Loudness,
 }
 
 impl Show {
@@ -244,6 +249,7 @@ impl Show {
             soft_keys: Vec::new(),
             generator: Generator::default(),
             talkback: Talkback::default(),
+            loudness: Loudness::default(),
         }
     }
 

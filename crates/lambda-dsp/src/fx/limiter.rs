@@ -1,9 +1,10 @@
 //! The look-ahead peak limiter. The contract is `spec/dsp/limiter.md`.
 
 use super::dynamics::time_step;
+use crate::true_peak::{DELAY, interval_peak};
 use crate::{
-    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SUBNORMAL_FLOOR,
-    SampleRate, Smoother, Unit, db_to_gain, flush_subnormal, gain_to_db,
+    Kernel, KernelConfig, MeterDesc, MeterId, MeterRead, PARAM_RAMP_MS, ParamDesc, ParamId,
+    SUBNORMAL_FLOOR, SampleRate, Smoother, Unit, db_to_gain, flush_subnormal, gain_to_db,
 };
 
 /// The fixed-point scale of the moving average: `e = 1` is `Q`.
@@ -14,6 +15,14 @@ const Q: u32 = 1 << 24;
 const MAX_LOOK_AHEAD: usize = 144;
 /// The largest window: the look-ahead and the current frame.
 const MAX_WINDOW: usize = MAX_LOOK_AHEAD + 1;
+/// The stated true-peak margin of true-peak mode, in dB over the ceiling
+/// (`spec/dsp/limiter.md`, "Ceiling guarantee").
+pub const TRUE_PEAK_MARGIN_DB: f32 = 0.1;
+/// The detector uses every phase of the annex 2 filter at both rates: 4×
+/// oversampling, so the margin at 96 kHz is as small as at 48 kHz.
+const ALL_PHASES: [usize; 4] = [0, 1, 2, 3];
+/// The labels of the `detect` choice.
+const DETECT_LABELS: &[&str] = &["Sample", "True peak"];
 
 /// A linked look-ahead peak limiter with a fixed 1.5 ms look-ahead.
 ///
@@ -22,6 +31,11 @@ const MAX_WINDOW: usize = MAX_LOOK_AHEAD + 1;
 /// of each undelayed frame, takes its sliding minimum over `L + 1` frames,
 /// lets it recover with the release time and averages it over the same
 /// window, so the gain is down when a peak leaves the delay.
+///
+/// In true-peak mode the gain computer also reads the oversampled peak of
+/// the driven signal (BS.1770 annex 2), [`DELAY`] frames late, so true
+/// peaks stay within a stated margin of the ceiling. Sample mode runs the
+/// sample-peak code alone.
 #[derive(Debug)]
 pub struct Limiter {
     rate: SampleRate,
@@ -51,6 +65,15 @@ pub struct Limiter {
     frame: u32,
     reduction: f32,
     detector_db: f32,
+    /// True in true-peak mode.
+    true_peak: bool,
+    /// The true-peak needed gain `t` that entered in each of the last `L`
+    /// frames: `t[n - D]` at frame n. Indexed with `cursor`.
+    true_needed: [f32; MAX_LOOK_AHEAD],
+    /// The interpolated peak between the frames `n - D - 1` and `n - D`.
+    interval: f32,
+    /// The largest level that the gain computer saw in the block.
+    detected_db: f32,
 }
 
 /// The sliding minimum of the needed gain: a monotonic deque of (frame,
@@ -125,6 +148,30 @@ impl Limiter {
     fn span(&self) -> u32 {
         self.look_ahead as u32
     }
+
+    /// The true-peak needed gain `t[n - D]` and its level `z[n - D]`, at
+    /// frame n before `driven` enters the delay: the largest of the sample
+    /// `s[n - D]` and the interpolated points on both sides of it, over the
+    /// channels.
+    fn true_needed_gain(&mut self, driven: [f32; 2], channels: usize) -> (f32, f32) {
+        let span = self.look_ahead;
+        let mut interval = 0.0_f32;
+        let mut sample = 0.0_f32;
+        for (audio, newest) in self.audio.iter().zip(driven).take(channels) {
+            let at = |k: usize| {
+                if k == 0 {
+                    newest
+                } else {
+                    audio[(self.cursor + span - k) % span]
+                }
+            };
+            interval = interval.max(interval_peak(&ALL_PHASES, at));
+            sample = sample.max(at(DELAY).abs());
+        }
+        let level = sample.max(self.interval).max(interval);
+        self.interval = interval;
+        (needed_gain(level, self.ceiling), level)
+    }
 }
 
 /// The settled static curve of a [`Limiter`].
@@ -146,9 +193,20 @@ impl Kernel for Limiter {
         ParamDesc::linear(1, "drive_db", "Drive", Unit::Db, 0.0, 24.0, 0.0),
         ParamDesc::linear(2, "ceiling_db", "Ceiling", Unit::Db, -12.0, 0.0, -1.0),
         ParamDesc::log(3, "release_ms", "Release", Unit::Ms, 10.0, 1_000.0, 100.0),
+        ParamDesc::choice(4, "detect", "Detect", DETECT_LABELS, 0),
     ];
 
-    const METERS: &'static [MeterDesc] = &[MeterDesc::DETECTOR];
+    const METERS: &'static [MeterDesc] = &[
+        MeterDesc::DETECTOR,
+        MeterDesc {
+            id: MeterId(2),
+            key: "detected_peak_db",
+            name: "Detected peak",
+            unit: Unit::Db,
+            read: MeterRead::Max,
+            group: None,
+        },
+    ];
 
     /// 1.5 ms: 72 frames at 48 kHz, 144 at 96 kHz.
     fn latency(rate: SampleRate) -> u32 {
@@ -178,6 +236,10 @@ impl Kernel for Limiter {
             frame: 0,
             reduction: 0.0,
             detector_db: f32::NEG_INFINITY,
+            true_peak: false,
+            true_needed: [1.0; MAX_LOOK_AHEAD],
+            interval: 0.0,
+            detected_db: f32::NEG_INFINITY,
         };
         kernel.reset();
         kernel
@@ -191,6 +253,15 @@ impl Kernel for Limiter {
                 self.ceiling = db_to_gain(value);
             }
             3 => self.release_step = time_step(value, self.rate),
+            4 => {
+                let true_peak = value >= 0.5;
+                if true_peak && !self.true_peak {
+                    // Frames already in the delay keep the sample guard.
+                    self.true_needed.fill(1.0);
+                    self.interval = 0.0;
+                }
+                self.true_peak = true_peak;
+            }
             _ => {}
         }
     }
@@ -207,6 +278,7 @@ impl Kernel for Limiter {
         let window_q = (window as f64) * f64::from(Q);
         let mut peak = 0.0_f32;
         let mut lowest_gain = 1.0_f32;
+        let mut detected = 0.0_f32;
         for frame in 0..channels[0].len() {
             // Steps 1 and 2: drive and the needed gain.
             let drive = db_to_gain(self.drive.tick());
@@ -218,8 +290,20 @@ impl Kernel for Limiter {
                 level = level.max(sample.abs());
             }
             let needed = needed_gain(level, self.ceiling);
+            // In true-peak mode: the needed gain of frame n - D from its
+            // oversampled peak, which the window takes with the sample gain.
+            let mut true_needed = 1.0;
+            let entering = if self.true_peak {
+                let (gain, level) = self.true_needed_gain(driven, channels.len());
+                true_needed = gain;
+                detected = detected.max(level);
+                needed.min(gain)
+            } else {
+                detected = detected.max(level);
+                needed
+            };
             // Step 3: the sliding minimum.
-            let held = self.window.push(self.frame, needed, span);
+            let held = self.window.push(self.frame, entering, span);
             self.frame = self.frame.wrapping_add(1);
             // Step 4: the release, in dB.
             let target = if held < 1.0 { -gain_to_db(held) } else { 0.0 };
@@ -245,7 +329,13 @@ impl Kernel for Limiter {
             let average = (self.sum as f64 / window_q) as f32;
             // Step 6: the applied gain is at most the needed gain of the
             // frame that leaves the delay.
-            let leaving = std::mem::replace(&mut self.needed[self.cursor], needed);
+            let mut leaving = std::mem::replace(&mut self.needed[self.cursor], needed);
+            if self.true_peak {
+                // The true-peak gain of the leaving frame entered L - D
+                // frames ago.
+                leaving = leaving.min(self.true_needed[(self.cursor + DELAY) % self.look_ahead]);
+                self.true_needed[self.cursor] = true_needed;
+            }
             let gain = average.min(leaving);
             lowest_gain = lowest_gain.min(gain);
             // Step 7: the delayed audio.
@@ -262,6 +352,7 @@ impl Kernel for Limiter {
             0.0
         };
         self.detector_db = gain_to_db(peak.max(SUBNORMAL_FLOOR));
+        self.detected_db = gain_to_db(detected.max(SUBNORMAL_FLOOR));
     }
 
     fn reset(&mut self) {
@@ -277,6 +368,9 @@ impl Kernel for Limiter {
         self.frame = 0;
         self.reduction = 0.0;
         self.detector_db = f32::NEG_INFINITY;
+        self.true_needed.fill(1.0);
+        self.interval = 0.0;
+        self.detected_db = f32::NEG_INFINITY;
     }
 
     fn gain_reduction_db(&self) -> f32 {
@@ -284,8 +378,8 @@ impl Kernel for Limiter {
     }
 
     fn meters(&self, values: &mut [f32]) {
-        if let Some(value) = values.first_mut() {
-            *value = self.detector_db;
+        for (value, meter) in values.iter_mut().zip([self.detector_db, self.detected_db]) {
+            *value = meter;
         }
     }
 }
@@ -469,6 +563,117 @@ mod tests {
                     ceilings[n - l]
                 );
             }
+        }
+    }
+
+    /// The 4× true peak of `signal`, linear: the largest of the samples and
+    /// every point of the annex 2 filter, at both rates.
+    fn true_peak_4x(signal: &[f32]) -> f32 {
+        let at = |n: usize, k: usize| if k <= n { signal[n - k] } else { 0.0 };
+        (0..signal.len()).fold(0.0_f32, |peak, n| {
+            peak.max(signal[n].abs())
+                .max(interval_peak(&[0, 1, 2, 3], |k| at(n, k)))
+        })
+    }
+
+    /// The test signals of the true-peak check: the worst cases, and bursts
+    /// of sines at fs/4 (45° of phase), fs/3 and 0.45 fs, 12 dB over the
+    /// ceiling, whose true peaks lie between the samples.
+    fn true_peak_cases(rate: SampleRate, ceiling: f32) -> Vec<(String, Vec<f32>)> {
+        let mut cases = worst_cases(rate, ceiling);
+        let fs = f64::from(rate.hz());
+        let on = frames(rate, 20);
+        for (name, freq_hz, phase) in [
+            ("fs/4 at 45°", fs / 4.0, std::f64::consts::FRAC_PI_4),
+            ("fs/3", fs / 3.0, 0.3),
+            ("0.45 fs", 0.45 * fs, 0.0),
+        ] {
+            let burst = (0..6 * on)
+                .map(|n| {
+                    let x =
+                        4.0 * f64::from(ceiling) * (TAU * freq_hz * n as f64 / fs + phase).sin();
+                    if (n / on) % 2 == 1 { 0.0 } else { x as f32 }
+                })
+                .collect();
+            cases.push((format!("{name} burst 12 dB over"), burst));
+        }
+        cases
+    }
+
+    /// True-peak mode: sample peaks stay at or under the ceiling exactly,
+    /// and the 4× true peak of the output stays under the ceiling plus the
+    /// margin of the spec, on every test signal, at both rates, mono and
+    /// stereo. The latency does not change.
+    #[test]
+    fn true_peak_mode_keeps_true_peaks_within_the_margin() {
+        const MARGIN_DB: f32 = TRUE_PEAK_MARGIN_DB;
+        for rate in SampleRate::ALL {
+            for params in [
+                &[(4, 1.0)][..],
+                &[(4, 1.0), (1, 12.0), (2, -6.0), (3, 10.0)],
+            ] {
+                let ceiling_db = params.iter().find(|p| p.0 == 2).map_or(-1.0, |p| p.1);
+                let ceiling = db_to_gain(ceiling_db);
+                for (name, left) in true_peak_cases(rate, ceiling) {
+                    let right: Vec<f32> = left.iter().map(|x| -0.7 * x).collect();
+                    for width in Width::ALL {
+                        let input = [left.clone(), right.clone()][..width.channels()].to_vec();
+                        let mut kernel = limiter(rate, width, params);
+                        let output = render(&mut kernel, &input, 64);
+                        let what = format!("{rate:?} {width:?} {params:?} {name}");
+                        assert_below(&output, ceiling, &what);
+                        for channel in &output {
+                            let over = gain_to_db(true_peak_4x(channel)) - ceiling_db;
+                            assert!(over <= MARGIN_DB, "{what}: {over} dB over the ceiling");
+                        }
+                    }
+                }
+            }
+            assert_eq!(
+                Limiter::latency(rate),
+                rate.hz() * 3 / 2_000,
+                "the latency is the look-ahead in both modes"
+            );
+        }
+    }
+
+    /// Sample mode does not reach its true peaks: the fs/4 burst at 45°
+    /// comes out about 3 dB over the ceiling between the samples. This is
+    /// the case that true-peak mode is for.
+    #[test]
+    fn sample_mode_leaves_inter_sample_peaks() {
+        let rate = SampleRate::Hz48000;
+        let ceiling = db_to_gain(-1.0);
+        let (_, burst) = true_peak_cases(rate, ceiling)
+            .into_iter()
+            .find(|(name, _)| name.starts_with("fs/4"))
+            .expect("the fs/4 case");
+        let output = render(&mut limiter(rate, Width::Mono, &[]), &[burst], 64);
+        let over = gain_to_db(true_peak_4x(&output[0])) + 1.0;
+        assert!(over > 2.5, "{over} dB");
+    }
+
+    /// Mode changes every 64 frames on loud noise keep every sample at or
+    /// under the ceiling, and give the same output for any block split.
+    #[test]
+    fn mode_changes_keep_the_sample_ceiling() {
+        for rate in SampleRate::ALL {
+            let input = noise(frames(rate, 300), 8.0, 5);
+            let ceiling = db_to_gain(-1.0);
+            let run = |block: usize| {
+                let mut kernel = limiter(rate, Width::Mono, &[]);
+                let mut output = input.clone();
+                for (index, chunk) in output.chunks_mut(64).enumerate() {
+                    kernel.set_param(ParamId(4), (index % 2) as f32);
+                    for part in chunk.chunks_mut(block) {
+                        kernel.process(&mut [part]);
+                    }
+                }
+                output
+            };
+            let whole = run(64);
+            assert_below(std::slice::from_ref(&whole), ceiling, "mode changes");
+            assert_eq!(run(7), whole, "{rate:?}");
         }
     }
 

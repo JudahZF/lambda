@@ -12,9 +12,12 @@
 //! operator clears it: a click on the latch clears that meter, "Clear
 //! clips" clears all ([`Clips`]). The latch shows here, on the mixer
 //! columns and on the name bar tiles.
+//!
+//! When the engine meters the show's metered taps, the Loudness part comes
+//! first ([`crate::screens::loudness`]).
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
-use lambda_model::{IoChannel, OutputSource, Show, Strip, channel_count};
+use lambda_model::{IoChannel, LoudnessTap, OutputSource, Show, Strip, channel_count};
 use lambda_protocol::MeterTap;
 
 use crate::app::{Cx, Screen};
@@ -45,6 +48,9 @@ pub struct MetersView {
     pub tap: MeterTap,
     /// When the operator cleared the latches.
     pub clips: Clips,
+    /// The metered tap whose goniometer the Loudness part shows. `None`:
+    /// the first.
+    pub loudness: Option<LoudnessTap>,
 }
 
 impl Default for MetersView {
@@ -52,6 +58,7 @@ impl Default for MetersView {
         Self {
             tap: MeterTap::PostFader,
             clips: Clips::default(),
+            loudness: None,
         }
     }
 }
@@ -149,6 +156,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                 ui.add_space(space::S16);
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width() - space::S16);
+                    crate::screens::loudness::part(ui, cx, show, cx.view.meters.tap);
                     sections(ui, cx, show);
                 });
             });

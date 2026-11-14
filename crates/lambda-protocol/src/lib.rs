@@ -15,6 +15,7 @@ mod capabilities;
 mod editor;
 mod hello;
 mod host;
+mod loudness;
 mod message;
 mod plugin;
 mod preset;
@@ -41,6 +42,10 @@ pub use host::{
     ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, NotReady,
     PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState,
 };
+pub use lambda_model::MeterTap;
+pub use loudness::{
+    GONIOMETER_PAIRS, Goniometer, LoudnessAction, LoudnessMeter, LoudnessRequest, LoudnessSupport,
+};
 pub use message::{ClientMessage, EngineMessage, MAX_MESSAGE_BYTES};
 pub use plugin::{
     EditorState, ParamText, PluginLive, PluginParam, PluginRequest, RackFault, RackReport,
@@ -55,6 +60,6 @@ pub use response::{
     Accepted, Failure, Limit, Reason, Rejected, Response, Revision, ShowEntry, Subscribed,
 };
 pub use stream::{
-    Delta, DspTime, FxMeter, FxMeters, FxReduction, MeterFrame, MeterTap, SPECTRUM_BANDS, Spectrum,
+    Delta, DspTime, FxMeter, FxMeters, FxReduction, MeterFrame, SPECTRUM_BANDS, Spectrum,
     SpectrumTap, StripMeters, TapLimit, Telemetry, TunnelCounters, spectrum_band_hz,
 };

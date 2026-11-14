@@ -323,6 +323,10 @@ fn engine_messages() -> Vec<EngineMessage> {
             key_lags: Vec::new(),
             plugin_editors: None,
             max_channel_delay_ms: 340.0,
+            loudness: Some(lambda_protocol::LoudnessSupport {
+                taps: 4,
+                goniometer_pairs: 256,
+            }),
         })),
         EngineMessage::Capabilities(Box::new(Capabilities {
             kind: EngineKind::Qubit,
@@ -343,6 +347,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             key_lags: Vec::new(),
             plugin_editors: None,
             max_channel_delay_ms: DEFAULT_CHANNEL_DELAY_MS,
+            loudness: None,
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -1202,6 +1207,7 @@ fn meter_views_round_trip_and_match_the_schema() {
                 bands,
                 refused: None,
             }),
+            ..MeterFrame::default()
         }),
         EngineMessage::Meters(MeterFrame {
             spectrum: Some(Spectrum {
@@ -1240,6 +1246,7 @@ fn meter_views_round_trip_and_match_the_schema() {
             key_lags: Vec::new(),
             plugin_editors: None,
             max_channel_delay_ms: 340.0,
+            loudness: None,
         })),
     ];
     for message in &clients {
@@ -2581,4 +2588,147 @@ fn disabled_fx_and_fx_scope_rules_round_trip_and_match_the_schema() {
     let error = ModelError::FxRule(COMP);
     round_trip(&error);
     assert_matches_schema("model-error", &cbor::encode(&error), "the FX rule error");
+}
+
+// ------------------------------------------------------------ metered taps
+
+/// The metered taps: the show key, its edits and errors, the subscription
+/// keys, the request, the meter frame keys and the capability round-trip
+/// and match the schema. An old show without the key loads unchanged.
+#[test]
+fn metered_taps_round_trip_and_match_the_schema() {
+    use lambda_model::{LoudnessMarks, LoudnessTap};
+    use lambda_protocol::{
+        Goniometer, LoudnessAction, LoudnessMeter, LoudnessRequest, LoudnessSupport, MeterTap,
+    };
+
+    let main = LoudnessTap {
+        strip: StripRef::Bus(MAIN),
+        tap: MeterTap::PostFader,
+    };
+    let kick = LoudnessTap {
+        strip: StripRef::Channel(KICK),
+        tap: MeterTap::Input,
+    };
+    let marks = LoudnessMarks {
+        target_lufs: Some(-23.0),
+        true_peak_db: Some(-1.0),
+    };
+    let edits = vec![
+        Edit::SetLoudnessTap {
+            tap: main,
+            on: true,
+        },
+        Edit::SetLoudnessTap {
+            tap: kick,
+            on: false,
+        },
+        Edit::SetLoudnessMarks(marks),
+        Edit::SetLoudnessMarks(LoudnessMarks::default()),
+    ];
+    let change = Change::Edits(edits);
+    round_trip(&change);
+    assert_matches_schema("change", &cbor::encode(&change), "loudness edits");
+
+    let errors = vec![ModelError::LoudnessTaps(5), ModelError::LoudnessMark];
+    round_trip(&errors);
+    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "loudness errors");
+
+    let plain = example_show();
+    let mut show = plain.clone();
+    show.apply(&[
+        Edit::SetLoudnessTap {
+            tap: main,
+            on: true,
+        },
+        Edit::SetLoudnessMarks(marks),
+    ])
+    .unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with metered taps");
+    assert_eq!(
+        cbor::encode(&plain),
+        cbor::encode(&{
+            let mut back = show.clone();
+            back.apply(&[
+                Edit::SetLoudnessTap {
+                    tap: main,
+                    on: false,
+                },
+                Edit::SetLoudnessMarks(LoudnessMarks::default()),
+            ])
+            .unwrap();
+            back
+        }),
+        "an empty key is left out, so an old show's bytes do not change"
+    );
+
+    let requests = vec![
+        ClientMessage::Request(
+            RequestId(70),
+            Request::Subscribe(Subscribe {
+                loudness: true,
+                goniometer: Some(main),
+                ..Subscribe::default()
+            }),
+        ),
+        ClientMessage::Request(
+            RequestId(71),
+            Request::Loudness(LoudnessRequest {
+                tap: main,
+                action: LoudnessAction::Reset,
+            }),
+        ),
+    ];
+    for message in &requests {
+        round_trip(message);
+        assert_matches_schema("client-message", &cbor::encode(message), "loudness request");
+    }
+
+    let frame = EngineMessage::Meters(MeterFrame {
+        loudness: vec![
+            LoudnessMeter {
+                tap: main,
+                momentary: -22.5,
+                short_term: -23.25,
+                integrated: -23.0,
+                range: 6.5,
+                true_peak: vec![-1.5, -2.0],
+                true_peak_max: vec![-0.5, -0.75],
+                correlation: Some(0.75),
+                running: true,
+                dropped: 0,
+            },
+            LoudnessMeter {
+                tap: kick,
+                momentary: f32::NEG_INFINITY,
+                short_term: f32::NEG_INFINITY,
+                integrated: f32::NEG_INFINITY,
+                range: 0.0,
+                true_peak: vec![f32::NEG_INFINITY],
+                true_peak_max: vec![-6.0],
+                correlation: None,
+                running: false,
+                dropped: 480,
+            },
+        ],
+        goniometer: Some(Goniometer {
+            tap: main,
+            pairs: vec![0, 0, 127, 129, 255, 1],
+        }),
+        ..MeterFrame::default()
+    });
+    round_trip(&frame);
+    assert_matches_schema("engine-message", &cbor::encode(&frame), "loudness meters");
+
+    let support = LoudnessSupport {
+        taps: 4,
+        goniometer_pairs: 256,
+    };
+    round_trip(&support);
+    assert_matches_schema(
+        "loudness-support",
+        &cbor::encode(&support),
+        "loudness support",
+    );
 }

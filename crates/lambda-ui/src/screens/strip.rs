@@ -408,6 +408,7 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
     let [input, _, post] = peaks(cx, view.strip, view.width);
     chips(&mut body, cx, show, &view);
     input_meter(&mut body, cx, &input);
+    crate::screens::loudness::column_readings(&mut body, cx, show, view.strip);
     slots(&mut body, cx, show, &view);
     toggles(&mut body, cx, show, &view);
     mix_toggle(&mut body, cx, show, &view);

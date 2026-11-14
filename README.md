@@ -536,6 +536,16 @@ Verified by tests on Linux (x86_64):
   lists them); on Linux and macOS with the plug-in helpers, plug-ins run
   in racks; elsewhere they are placeholders. On macOS a Windows plug-in is
   a placeholder.
+- Loudness, true-peak and correlation meters of up to 4 metered taps of
+  the show (`spec/dsp/meters.md`): EBU Tech 3341 and 3342 level, gating
+  and range cases, the true peak of a sine at a quarter of the rate, and
+  the correlation of equal, inverted and unrelated sides read within their
+  tolerances, at 48 and 96 kHz. The integrated value survives a plan swap
+  and a client that subscribes again; the stereo copy on the DSP side does
+  not allocate. The Meters screen has a Loudness part with a goniometer,
+  and the main bus column shows its short-term loudness. The limiter has
+  a true-peak mode (Detect). The BS.1770 true-peak table is not checked
+  against the published document.
 - Plug-in racks in the engine, with an in-process fake worker: a rack
   plays at its declared latency (one block plus its reserve), a crash, a
   hang and a latency change beyond the reserve fall back and recover as

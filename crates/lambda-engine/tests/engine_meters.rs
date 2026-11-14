@@ -6,6 +6,8 @@
 //!   rendered audio.
 //! - A sine of a known level reads that level in its spectrum band.
 //! - A fifth different spectrum tap is refused until a slot frees.
+//! - A metered tap's integrated loudness runs on through a plan swap and a
+//!   client that subscribes again; reset and the requests act on it.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -22,12 +24,12 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueSource, FxId,
-    FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, Show, ShowId, SourceSide,
-    StripRef, Tap,
+    FxInstance, InputPatch, IoChannel, LoudnessTap, OutputPatch, OutputSource, Show, ShowId,
+    SourceSide, StripRef, Tap,
 };
 use lambda_protocol::{
-    EngineMessage, FxMeters, MeterFrame, MeterTap, Request, Response, SPECTRUM_BANDS, SpectrumTap,
-    Subscribe, TapLimit,
+    EngineMessage, Failure, FxMeters, LoudnessAction, LoudnessMeter, LoudnessRequest, MeterFrame,
+    MeterTap, Request, Response, SPECTRUM_BANDS, SpectrumTap, Subscribe, TapLimit, Transaction,
 };
 
 const BLOCK: u16 = 64;
@@ -326,4 +328,120 @@ fn a_fifth_spectrum_tap_is_refused_until_a_slot_frees() {
     let spectrum = frame.spectrum.expect("a spectrum entry");
     assert_eq!(spectrum.refused, None);
     assert_eq!(spectrum.bands.len(), SPECTRUM_BANDS);
+}
+
+/// The latest meters of `tap` that `client` received.
+fn last_loudness(offline: &mut Offline, client: ClientId, tap: LoudnessTap) -> LoudnessMeter {
+    frames(offline.take_messages(), client)
+        .into_iter()
+        .flat_map(|frame| frame.loudness)
+        .rev()
+        .find(|meter| meter.tap == tap)
+        .expect("loudness meters of the tap")
+}
+
+/// `seconds` of the fixture sine at `gain_db` from its level.
+fn quieter(seconds: f64, gain_db: f32) -> Planar {
+    let mut input = sine(0, seconds);
+    for sample in input.channel_mut(0) {
+        *sample *= db_to_gain(gain_db);
+    }
+    input
+}
+
+/// The state of a metered tap is the engine's: the integrated loudness of
+/// the first part survives a plan swap and a client that subscribes again,
+/// so after a quieter second part it reads the gated mean of both parts,
+/// not the second part alone. Stop holds it, reset clears it, and a tap
+/// that the show does not meter is refused.
+#[test]
+fn integrated_loudness_survives_a_plan_swap_and_a_new_subscription() {
+    let mut fixture = Fixture::new();
+    let main = LoudnessTap {
+        strip: StripRef::Bus(fixture.main),
+        tap: MeterTap::PostFader,
+    };
+    fixture.show.loudness.taps.push(main);
+    // Without the compressor, the second part is 6 dB down at main too.
+    fixture.show.fx[0].bypass = true;
+    let mut offline = fixture.offline();
+    let client = ClientId(1);
+    let watch = Subscribe {
+        loudness: true,
+        ..Subscribe::default()
+    };
+    subscribe(&mut offline, client, watch.clone());
+    offline.render(&sine(0, 5.0));
+    let first = last_loudness(&mut offline, client, main);
+    assert!(first.integrated.is_finite() && first.running, "{first:?}");
+    assert_eq!(first.correlation, None, "a mono tap has no correlation");
+
+    // A plan swap: a new channel. Then the client goes and comes back.
+    let Response::Subscribed(subscribed) =
+        offline.client(client, Request::Subscribe(Subscribe::default()))
+    else {
+        panic!("a subscription");
+    };
+    let added = Channel::new(ChannelId::generate(), "new", Width::Mono);
+    let response = offline.request(Request::Transaction(Transaction {
+        base: subscribed.revision,
+        edits: vec![lambda_model::Edit::AddChannel {
+            channel: added,
+            at: 1,
+        }],
+    }));
+    assert!(matches!(response, Response::Accepted(_)), "{response:?}");
+    offline.render(&quieter(5.0, -6.0));
+    offline.take_messages();
+    subscribe(&mut offline, client, watch);
+    offline.render(&quieter(0.1, -6.0));
+    let second = last_loudness(&mut offline, client, main);
+    let energy = |lufs: f32| 10.0_f64.powf(f64::from(lufs) / 10.0);
+    let both = 10.0 * f64::midpoint(energy(first.integrated), energy(second.short_term)).log10();
+    near(
+        second.integrated,
+        both as f32,
+        0.2,
+        "integrated over both parts",
+    );
+    assert!(
+        second.integrated > second.short_term + 1.5,
+        "not the second part alone: {second:?}"
+    );
+
+    let act = |offline: &mut Offline, tap, action| {
+        offline.client(client, Request::Loudness(LoudnessRequest { tap, action }))
+    };
+    assert_eq!(
+        act(&mut offline, main, LoudnessAction::Stop),
+        Response::Done
+    );
+    offline.render(&quieter(2.0, -12.0));
+    let stopped = last_loudness(&mut offline, client, main);
+    assert!(!stopped.running);
+    near(stopped.integrated, second.integrated, 0.05, "stop holds");
+    assert_eq!(
+        act(&mut offline, main, LoudnessAction::Reset),
+        Response::Done
+    );
+    assert_eq!(
+        act(&mut offline, main, LoudnessAction::Start),
+        Response::Done
+    );
+    offline.render(&quieter(2.0, -12.0));
+    let reset = last_loudness(&mut offline, client, main);
+    near(
+        reset.integrated,
+        reset.short_term,
+        0.2,
+        "after a reset, only the new part",
+    );
+    let other = LoudnessTap {
+        strip: StripRef::Channel(fixture.vox),
+        tap: MeterTap::Input,
+    };
+    assert_eq!(
+        act(&mut offline, other, LoudnessAction::Reset),
+        Response::Failed(Failure::Unsupported)
+    );
 }

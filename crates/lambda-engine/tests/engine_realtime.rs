@@ -10,7 +10,9 @@
 //!   destination edit too). An allocation or a free
 //!   there aborts the test binary. Each added channel runs with the FX
 //!   detail meters of its inserts, the output meters and an analyser tap
-//!   on, through every plan swap. Each added channel also changes to
+//!   on, through every plan swap. Each added channel is a metered tap too
+//!   (loudness, with its stereo copy), with a goniometer, as the main bus
+//!   is for the whole test. Each added channel also changes to
 //!   stereo, so a width change swaps the plan too. Its compressor keys
 //!   from another channel and its gate from its own pre-insert tap, with
 //!   key listen on the compressor: a plan swap that adds side-chain keys
@@ -40,8 +42,8 @@ use lambda_engine::{EngineConfig, EngineControl, start};
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
     ChannelTemplate, ClockSource, CueParam, Dca, DcaId, DirectTap, Edit, FxId, FxInstance,
-    GeneratorParam, GroupRef, InputPatch, InsertSlot, IoChannel, KeySource, MuteGroup, MuteGroupId,
-    ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues,
+    GeneratorParam, GroupRef, InputPatch, InsertSlot, IoChannel, KeySource, LoudnessTap, MuteGroup,
+    MuteGroupId, ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues,
     PreFaderPoint, Ramp, SendParam, Show, ShowId, Signal, Solo, SourceSide, StereoMode, StripRef,
     TalkbackParam, Tap, TemplateFx, TemplateId,
 };
@@ -274,6 +276,11 @@ impl Fixture {
         fx.solo = Solo::Pfl;
         wide.solo = Solo::Afl;
         show.channels.extend([sig, fx, wide]);
+        // Main is a metered tap for the whole test.
+        show.loudness.taps.push(LoudnessTap {
+            strip: StripRef::Bus(main.id),
+            tap: MeterTap::PostFader,
+        });
         show.buses.extend([main, aux, stage]);
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Cue,
@@ -381,6 +388,8 @@ impl Driver {
                 MeterTap::PreFader,
             )),
             listen: inserts.last().copied(),
+            loudness: true,
+            goniometer: Some(metered(channel)),
             ..Subscribe::default()
         }));
         assert!(matches!(response, Response::Subscribed(_)), "{response:?}");
@@ -417,7 +426,7 @@ impl Driver {
     /// with the channel, its detail meters and its analyser tap.
     fn wait_for_meter(&mut self, channel: ChannelId, first: FxId) {
         let strip = StripRef::Channel(channel);
-        let (mut input, mut detail, mut spectrum) = (false, false, false);
+        let (mut input, mut detail, mut spectrum, mut loud) = (false, false, false, false);
         self.tick_until("the new channel's meters", |_, out| {
             for outgoing in out {
                 let EngineMessage::Meters(frame) = &outgoing.message else {
@@ -434,8 +443,11 @@ impl Driver {
                     .spectrum
                     .as_ref()
                     .is_some_and(|spectrum| spectrum.bands.iter().any(|band| band.is_finite()));
+                loud |= frame.loudness.iter().any(|meter| {
+                    meter.tap == metered(channel) && meter.true_peak.iter().any(|db| db.is_finite())
+                });
             }
-            input && detail && spectrum
+            input && detail && spectrum && loud
         });
     }
 
@@ -460,6 +472,10 @@ impl Driver {
             side: SourceSide::A,
             input: IoChannel(1),
         }));
+        edits.push(Edit::SetLoudnessTap {
+            tap: metered(id),
+            on: true,
+        });
         self.accept(edits);
         inserts
     }
@@ -794,6 +810,14 @@ fn start_live(fixture: Fixture, probe: &Arc<Probe>) -> (Driver, [JoinHandle<()>;
         delay: None,
     };
     (driver, [io, lead])
+}
+
+/// The metered tap of an added channel: before its fader.
+fn metered(channel: ChannelId) -> LoudnessTap {
+    LoudnessTap {
+        strip: StripRef::Channel(channel),
+        tap: MeterTap::PreFader,
+    }
 }
 
 #[test]

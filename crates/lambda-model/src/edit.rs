@@ -17,6 +17,7 @@ use crate::id::{
     StreamId, StripRef, TemplateId,
 };
 use crate::layer::{Layer, LayerItem, LayerSize};
+use crate::loudness::{LoudnessMarks, LoudnessTap};
 use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
 use crate::scene::{RecallScope, Scene, ScenePointers, StripSet};
@@ -463,6 +464,22 @@ pub enum Edit {
         #[n(1)]
         scenes: Vec<SceneId>,
     },
+    /// Adds a metered tap at the end of the list, or removes it. A tap that
+    /// already is (or is not) metered stays so. No new plan: the engine
+    /// starts or ends the tap's meters.
+    #[n(72)]
+    SetLoudnessTap {
+        /// The strip at a meter tap.
+        #[n(0)]
+        tap: LoudnessTap,
+        /// True to add, false to remove.
+        #[n(1)]
+        on: bool,
+    },
+    /// Sets the loudness marks: the target and the true-peak limit. No new
+    /// plan.
+    #[n(73)]
+    SetLoudnessMarks(#[n(0)] LoudnessMarks),
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -930,6 +947,19 @@ impl Show {
                 Ok(())
             }
             Edit::UpdateFxInScenes { fx, scenes } => self.update_fx_in_scenes(*fx, scenes),
+            Edit::SetLoudnessTap { tap, on } => {
+                let taps = &mut self.loudness.taps;
+                match (taps.contains(tap), *on) {
+                    (false, true) => taps.push(*tap),
+                    (true, false) => taps.retain(|old| old != tap),
+                    _ => {}
+                }
+                Ok(())
+            }
+            Edit::SetLoudnessMarks(marks) => {
+                self.loudness.marks = *marks;
+                Ok(())
+            }
         }
     }
 
@@ -1158,6 +1188,7 @@ impl Show {
                 fx.key = None;
             }
         }
+        self.loudness.taps.retain(|tap| !strip_gone(&tap.strip));
         let group_gone = |group: GroupRef| {
             gone.iter()
                 .any(|g| matches!(g, Gone::Group(gone) if *gone == group))

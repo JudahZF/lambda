@@ -8,6 +8,7 @@ use crate::edit::{Edit, InsertSlot};
 use crate::error::ModelError;
 use crate::fx::{FxInstance, ParamValues};
 use crate::id::{BusId, ChannelId, FxId, StripRef, TemplateId};
+use crate::loudness::{LoudnessTap, MeterTap};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
 use crate::strip::{Bus, BusPreset, BusProfile, BusSend, Channel, SourceSide};
 use crate::template::{ChannelTemplate, TemplateFx};
@@ -23,12 +24,12 @@ pub enum Starter {
     /// The Standard template only.
     #[n(0)]
     Empty,
-    /// A stereo main bus on outputs 1 and 2.
+    /// A stereo main bus on outputs 1 and 2, metered after its fader.
     #[n(1)]
     MainOnly,
     /// Main, one mono channel per input (at most 16) with a send to main
     /// and its fader off, four monitor auxes, and a reverb and a delay
-    /// return into main.
+    /// return into main. Main is metered after its fader.
     #[n(2)]
     FrontOfHouse,
     /// One mono channel per input (at most 16), and one mono monitor aux
@@ -151,12 +152,26 @@ impl Starter {
         let buses = (0u32..)
             .zip(buses)
             .map(|(at, bus)| Edit::AddBus { bus, at });
+        let metered = main.map(meter_main);
         Ok(std::iter::once(Edit::PutTemplate(template))
             .chain(buses)
             .chain(channels)
             .chain(inserts)
             .chain(patches)
+            .chain(metered)
             .collect())
+    }
+}
+
+/// The edit that meters the main bus `bus` after its fader: loudness, true
+/// peak and correlation for the whole show.
+fn meter_main(bus: BusId) -> Edit {
+    Edit::SetLoudnessTap {
+        tap: LoudnessTap {
+            strip: StripRef::Bus(bus),
+            tap: MeterTap::PostFader,
+        },
+        on: true,
     }
 }
 
