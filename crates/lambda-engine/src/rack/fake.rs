@@ -10,8 +10,9 @@
 //!
 //! A test can make a rack's worker crash ([`FakeRack::crash`]: the next
 //! read or publish faults), hang ([`FakeRack::hang`]: the next read is
-//! late), or change its latency, and then replace the worker
-//! ([`FakeRack::replace`]).
+//! late), take a time for each block ([`FakeRack::set_time`]: a slow worker;
+//! a time over the rack's window is a miss), or change its latency, and
+//! then replace the worker ([`FakeRack::replace`]).
 //!
 //! Every fake plug-in has an editor. It opens at once; a new worker closes
 //! it, as a real window dies with its worker. A test turns a knob in it
@@ -21,6 +22,7 @@
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use atomic_refcell::AtomicRefCell;
 use lambda_dsp::Width;
@@ -159,6 +161,7 @@ impl RackHost for FakeRacks {
             gains,
             states: Mutex::new(states),
             latency: AtomicU32::new(0),
+            time_ns: AtomicU64::new(0),
             crashed: AtomicBool::new(false),
             hung: AtomicBool::new(false),
             workers: AtomicU64::new(1),
@@ -170,6 +173,7 @@ impl RackHost for FakeRacks {
         let ring = usize::try_from(MAX_FAKE_LATENCY).unwrap_or(usize::MAX) + frames;
         Box::new(FakeLane {
             control,
+            window: rack.window,
             worker: 0,
             work: AtomicRefCell::new(Work {
                 input: Planar::new(channels, frames),
@@ -179,6 +183,7 @@ impl RackHost for FakeRacks {
                 bypass: 0,
                 slot: Slot::Idle,
                 latency: 0,
+                time: Duration::ZERO,
             }),
         })
     }
@@ -280,6 +285,8 @@ pub struct FakeRack {
     /// The state of each plug-in, as the worker holds it.
     states: Mutex<Vec<Vec<u8>>>,
     latency: AtomicU32,
+    /// The worker's time for each block, in nanoseconds; 0: it gives none.
+    time_ns: AtomicU64,
     crashed: AtomicBool,
     hung: AtomicBool,
     /// The worker generation: +1 for each new worker.
@@ -313,6 +320,14 @@ impl FakeRack {
     /// [`MAX_FAKE_LATENCY`], and delay their output by it.
     pub fn set_latency(&self, frames: u32) {
         self.latency.store(frames.min(MAX_FAKE_LATENCY), Relaxed);
+    }
+
+    /// The worker takes `time` for each block from now on, and gives it with
+    /// each read: a slow worker. A time over the rack's window is a miss.
+    /// `Duration::ZERO` (the default): the worker gives no time.
+    pub fn set_time(&self, time: Duration) {
+        let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        self.time_ns.store(nanos, Relaxed);
     }
 
     /// A new worker and bank replace the old ones, as the supervisor does.
@@ -387,12 +402,14 @@ struct Work {
     slot: Slot,
     /// The latency of the last processed request.
     latency: u32,
+    /// The time of the last processed request; zero: none.
+    time: Duration,
 }
 
 impl Work {
     /// Runs the plug-ins on the request: delay by `latency`, then each
     /// gain that is not bypassed.
-    fn process(&mut self, latency: u32, gain: f32) {
+    fn process(&mut self, latency: u32, gain: f32, time: Duration) {
         let ring = self.rings.frames();
         let delay = usize::try_from(latency).unwrap_or(0);
         let mut write = self.write;
@@ -409,6 +426,7 @@ impl Work {
         }
         self.write = write;
         self.latency = latency;
+        self.time = time;
         self.slot = Slot::Done;
     }
 
@@ -422,6 +440,8 @@ impl Work {
 /// The lane of one fake rack.
 struct FakeLane {
     control: Arc<FakeRack>,
+    /// The rack's least worker window ([`RackSpec::window`]).
+    window: Duration,
     /// The worker generation that this lane uses.
     worker: u64,
     work: AtomicRefCell<Work>,
@@ -433,7 +453,7 @@ impl RackLane for FakeLane {
             return Read::Fault;
         }
         let mut work = self.work.borrow_mut();
-        if work.slot != Slot::Done {
+        if work.slot != Slot::Done || work.time > self.window {
             return Read::Late;
         }
         for (to, from) in output.iter_mut().zip(work.output.iter()) {
@@ -442,6 +462,7 @@ impl RackLane for FakeLane {
         work.slot = Slot::Idle;
         Read::Ready {
             latency: work.latency,
+            time: (!work.time.is_zero()).then_some(work.time),
         }
     }
 
@@ -487,9 +508,12 @@ impl RackLane for FakeLane {
             .filter(|(bit, _)| bypass & (1 << bit) == 0)
             .map(|(_, gain)| f32::from_bits(gain.load(Relaxed)))
             .product();
-        work.process(control.latency.load(Relaxed), gain);
+        let time = Duration::from_nanos(control.time_ns.load(Relaxed));
+        work.process(control.latency.load(Relaxed), gain, time);
     }
 
-    /// The fake worker runs inside the wake, so it has no deadline.
-    fn set_window(&mut self, _window: std::time::Duration) {}
+    /// A block time over the window is a miss.
+    fn set_window(&mut self, window: Duration) {
+        self.window = window;
+    }
 }

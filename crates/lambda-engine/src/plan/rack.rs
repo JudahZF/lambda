@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 use std::time::Duration;
 
 use lambda_dsp::SampleRate;
-use lambda_protocol::{RackFault, RackState};
+use lambda_protocol::{RackFault, RackState, RackTime};
 
 use crate::rack::{DRY_DELAY_CAPACITY, Publish, RackLane, Read, WET_RECOVERY_BLOCKS};
 
@@ -15,6 +15,12 @@ use super::state::Compensation;
 
 /// The fade from the fallback to wet audio, in frames.
 const FADE_FRAMES: u16 = 16;
+
+/// The width of one block-time bucket, in nanoseconds.
+const TIME_BUCKET_NS: u32 = 2_000;
+/// The block-time buckets: 2 µs each, to 8.19 ms. The last one also holds
+/// every longer time.
+const TIME_BUCKETS: usize = 4096;
 
 /// The counters and state of one rack. The rack writes them on a DSP
 /// worker; the control thread reads them for the host report. The plan
@@ -28,6 +34,9 @@ pub(crate) struct RackStats {
     replacements: AtomicU64,
     latency: AtomicU32,
     state: AtomicU8,
+    /// The block times of the last period (about one second), packed as
+    /// `max_ns << 32 | p99_ns`; 0 before the first period with a time.
+    time: AtomicU64,
 }
 
 /// A copy of [`RackStats`].
@@ -39,6 +48,8 @@ pub(crate) struct RackCounts {
     pub(crate) fallbacks: u64,
     pub(crate) replacements: u64,
     pub(crate) latency: u32,
+    /// The block times of the last period.
+    pub(crate) time: Option<RackTime>,
 }
 
 impl RackStats {
@@ -50,7 +61,83 @@ impl RackStats {
             fallbacks: self.fallbacks.load(Relaxed),
             replacements: self.replacements.load(Relaxed),
             latency: self.latency.load(Relaxed),
+            time: match self.time.load(Relaxed) {
+                0 => None,
+                packed => {
+                    let p99_ns = u32::try_from(packed & u64::from(u32::MAX)).unwrap_or(0);
+                    let max_ns = u32::try_from(packed >> 32).unwrap_or(u32::MAX);
+                    Some(RackTime { p99_ns, max_ns })
+                }
+            },
         }
+    }
+}
+
+/// A histogram of a rack's block times, on the DSP worker.
+#[derive(Debug)]
+struct Times {
+    buckets: Box<[u32]>,
+    blocks: u32,
+    max_ns: u32,
+}
+
+impl Times {
+    /// Allocates the buckets.
+    fn new() -> Self {
+        Self {
+            buckets: vec![0; TIME_BUCKETS].into_boxed_slice(),
+            blocks: 0,
+            max_ns: 0,
+        }
+    }
+
+    /// Records one time of at least 1 ns, so that 0 means "no time" in
+    /// [`RackStats`].
+    fn record(&mut self, time: Duration) {
+        let nanos = u32::try_from(time.as_nanos()).unwrap_or(u32::MAX).max(1);
+        let bucket = usize::try_from(nanos / TIME_BUCKET_NS).unwrap_or(usize::MAX);
+        let count = &mut self.buckets[bucket.min(TIME_BUCKETS - 1)];
+        *count = count.saturating_add(1);
+        self.blocks = self.blocks.saturating_add(1);
+        self.max_ns = self.max_ns.max(nanos);
+    }
+
+    /// The 99th percentile and the largest time, in nanoseconds, and clears
+    /// the histogram. The percentile is the upper edge of its bucket, or
+    /// the largest time if that is less or the bucket is the last one.
+    /// `None` without a time.
+    fn take(&mut self) -> Option<RackTime> {
+        if self.blocks == 0 {
+            return None;
+        }
+        let used = usize::try_from(self.max_ns / TIME_BUCKET_NS)
+            .unwrap_or(usize::MAX)
+            .min(TIME_BUCKETS - 1)
+            + 1;
+        let rank = self.blocks - self.blocks / 100;
+        let mut seen = 0_u32;
+        let bucket = (self.buckets[..used].iter())
+            .position(|count| {
+                seen = seen.saturating_add(*count);
+                seen >= rank
+            })
+            .unwrap_or(used - 1);
+        let edge = u32::try_from(bucket + 1)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(TIME_BUCKET_NS);
+        let p99_ns = if bucket == TIME_BUCKETS - 1 {
+            self.max_ns
+        } else {
+            edge.min(self.max_ns)
+        };
+        let time = RackTime {
+            p99_ns,
+            max_ns: self.max_ns,
+        };
+        self.buckets[..used].fill(0);
+        self.blocks = 0;
+        self.max_ns = 0;
+        Some(time)
     }
 }
 
@@ -113,6 +200,12 @@ pub(super) struct Rack {
     wet: Planar,
     /// The dry input, delayed to the declared latency.
     dry: Planar,
+    /// The block times of this period.
+    period_times: Times,
+    /// The blocks of one period: about one second.
+    period: u32,
+    /// The blocks of this period so far.
+    blocks: u32,
     /// Delays the wet signal by `reserve − latency`, one per side.
     wet_delay: Box<[Compensation]>,
     /// Delays the dry signal by one block plus `reserve`, one per side;
@@ -165,6 +258,11 @@ impl Rack {
             window,
             wet: Planar::new(channels, frames),
             dry: Planar::new(channels, frames),
+            period_times: Times::new(),
+            period: u32::try_from(usize::try_from(rate.hz()).unwrap_or(usize::MAX) / frames.max(1))
+                .unwrap_or(u32::MAX)
+                .max(1),
+            blocks: 0,
             wet_delay: delays(reserve),
             dry_delay: (declared <= DRY_DELAY_CAPACITY).then(|| delays(declared)),
             mix: 0.0,
@@ -173,7 +271,8 @@ impl Rack {
     }
 
     /// Takes over the worker of `old`, the same rack in the plan before:
-    /// its lane, gate and counts, and gives the lane this plan's window.
+    /// its lane, gate, counts and block times, and gives the lane this
+    /// plan's window.
     /// With `same_delays` (same reserve and block) it also takes the delay
     /// lines and the fade, so audio continues. No allocation.
     pub(super) fn take_over(&mut self, old: &mut Self, same_delays: bool) {
@@ -185,6 +284,8 @@ impl Rack {
         }
         self.gate = old.gate;
         self.valid = old.valid;
+        std::mem::swap(&mut self.period_times, &mut old.period_times);
+        self.blocks = old.blocks;
         self.latency = old.latency;
         self.over_reserve = old.latency > self.reserve;
         if same_delays {
@@ -221,6 +322,19 @@ impl Rack {
         let wet = self.plays_wet() && !all_bypassed;
         self.write_output(signal, wet);
         self.stats.state.store(encode_state(self.state()), Relaxed);
+        self.blocks += 1;
+        if self.blocks >= self.period {
+            self.blocks = 0;
+            let packed = self.period_times.take().map_or(0, |time| {
+                u64::from(time.max_ns) << 32 | u64::from(time.p99_ns)
+            });
+            self.stats.time.store(packed, Relaxed);
+        }
+    }
+
+    /// Records the worker's time for a block.
+    fn record(&mut self, time: Duration) {
+        self.period_times.record(time);
     }
 
     /// Takes a fresh worker, or reads the request of the last block.
@@ -237,8 +351,11 @@ impl Rack {
                 }
             }
             Gate::Open { pending: true } => match lane.read(&mut self.wet) {
-                Read::Ready { latency } => {
+                Read::Ready { latency, time } => {
                     self.gate = Gate::Open { pending: false };
+                    if let Some(time) = time {
+                        self.record(time);
+                    }
                     self.accept(latency);
                 }
                 Read::Late => {

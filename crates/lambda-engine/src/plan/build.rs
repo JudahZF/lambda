@@ -463,6 +463,8 @@ impl Plan {
                     fallbacks: counts.fallbacks,
                     replacements: counts.replacements,
                     latency: counts.latency,
+                    window_ns: u32::try_from(rack.window.as_nanos()).unwrap_or(u32::MAX),
+                    time: counts.time,
                 }
             })
             .collect()

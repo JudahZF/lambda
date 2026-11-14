@@ -563,6 +563,16 @@ rack-report = {
   4 => u64,                                   ; fallbacks after it played the plug-ins
   5 => u64,                                   ; replacements: new workers after a fault
   6 => u32,                                   ; latency the plug-ins report, frames
+  7 => u32,                                   ; worker window, ns; 0: not sent
+  ? 8 => rack-time,                           ; last period of about 1 s; absent:
+                                              ; no block time yet
+}
+
+; The worker's time for one block of the whole rack, claim to completion.
+; It is one time for all the rack's plug-ins, not one for each plug-in.
+rack-time = {
+  0 => u32,                                   ; 99th percentile, ns (2 µs resolution)
+  1 => u32,                                   ; largest, ns
 }
 
 ; The role of an engine in a protected group of Tunnel flows (architecture

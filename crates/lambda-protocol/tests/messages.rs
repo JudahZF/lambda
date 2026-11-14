@@ -30,8 +30,8 @@ use lambda_protocol::{
     Failure, FoundStream, FxReduction, FxSupport, HostChange, HostEffect, HostFault, HostReport,
     HostRequest, HostSettings, InputReport, Limit, MeterFrame, NotReady, PROTOCOL_VERSION,
     PeerRequest, PeerStatus, PluginLimits, PluginParam, PluginRequest, ProtectSide,
-    ProtocolVersion, PtpState, RackFault, RackFloor, RackPlatform, RackReport, RackState, Reason,
-    RedundancyReport, RedundancyState, RefClock, Refusal, RefusalReason, Rejected, Request,
+    ProtocolVersion, PtpState, RackFault, RackFloor, RackPlatform, RackReport, RackState, RackTime,
+    Reason, RedundancyReport, RedundancyState, RefClock, Refusal, RefusalReason, Rejected, Request,
     RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest, StateMode,
     StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters, Subscribe, Subscribed,
     Telemetry, Transaction, TunnelCounters,
@@ -649,6 +649,11 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 0,
                     replacements: 0,
                     latency: 12,
+                    window_ns: 300_000,
+                    time: Some(RackTime {
+                        p99_ns: 212_000,
+                        max_ns: 251_500,
+                    }),
                 },
                 RackReport {
                     fx: vec![PLUGIN, COMP],
@@ -658,6 +663,8 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 3,
                     replacements: 2,
                     latency: 0,
+                    window_ns: 0,
+                    time: None,
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -667,6 +674,8 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 1,
                     replacements: 0,
                     latency: 4_096,
+                    window_ns: 666_666,
+                    time: None,
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -676,6 +685,8 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 1,
                     replacements: 1,
                     latency: 0,
+                    window_ns: 666_666,
+                    time: None,
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -685,6 +696,8 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 0,
                     replacements: 0,
                     latency: 0,
+                    window_ns: 666_666,
+                    time: None,
                 },
             ],
             redundancy: Some(RedundancyReport {

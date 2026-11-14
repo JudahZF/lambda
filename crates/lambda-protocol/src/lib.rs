@@ -44,7 +44,7 @@ pub use host::{
 pub use message::{ClientMessage, EngineMessage};
 pub use plugin::{
     EditorState, ParamText, PluginLive, PluginParam, PluginRequest, RackFault, RackReport,
-    RackState,
+    RackState, RackTime,
 };
 pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
 pub use request::{

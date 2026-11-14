@@ -233,4 +233,28 @@ pub struct RackReport {
     /// Key 6: the latency that the plug-ins report, in frames.
     #[n(6)]
     pub latency: u32,
+    /// Key 7: the rack's worker window, in nanoseconds: one block period
+    /// less the schedule bound up to the end of the rack's layer. 0 from an
+    /// engine that does not send it.
+    #[cbor(n(7), default)]
+    pub window_ns: u32,
+    /// Key 8: the worker's time for one block of the whole rack (all its
+    /// plug-ins), over the last period of about one second. `None` before
+    /// the first period with a block time, and from a worker that gives no
+    /// times.
+    #[n(8)]
+    pub time: Option<RackTime>,
+}
+
+/// The worker's time for the blocks of one rack in one period, from its
+/// claim of the request to its completion. CDDL `rack-time`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(map)]
+pub struct RackTime {
+    /// Key 0: the 99th percentile, in nanoseconds (2 µs resolution).
+    #[n(0)]
+    pub p99_ns: u32,
+    /// Key 1: the largest time, in nanoseconds.
+    #[n(1)]
+    pub max_ns: u32,
 }

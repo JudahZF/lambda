@@ -93,6 +93,9 @@ pub enum Read {
     Ready {
         /// The reported latency, in frames.
         latency: u32,
+        /// The worker's time for the block, from its claim of the request
+        /// to its completion, if the worker gives one.
+        time: Option<Duration>,
     },
     /// The output is not ready: a miss. The slot is abandoned.
     Late,
@@ -130,7 +133,8 @@ pub enum Publish {
 ///   when the gate refuses (for example a slot that is still pending).
 /// - [`RackLane::read`] is the lane's non-blocking consume for the ticket of
 ///   the last publish: ready gives [`Read::Ready`] with the rack's
-///   `worker_latency_samples`, late gives [`Read::Late`], and a protocol
+///   `worker_latency_samples` and the block's claim-to-completion time,
+///   late gives [`Read::Late`], and a protocol
 ///   fault or worker exit gives [`Read::Fault`]. Do not wait. The engine
 ///   keeps its own gate state, fallback, dry delay and fades, so the lane's
 ///   own fades must be off.
