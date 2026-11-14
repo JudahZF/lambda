@@ -218,8 +218,14 @@ and the DC gains are exactly 1.0015869140625 (phases 0 and 3, +0.014 dB)
 and 0.9730224609375 (phases 1 and 2, -0.24 dB). An implementation that has
 the published document MUST check the table against it.
 
-- 48 kHz: all 4 phases (4× oversampling).
-- 96 kHz: phases 0 and 2, two points half a sample apart (2×).
+- 48 kHz: all 4 phases (4× oversampling): points 1/8, 3/8, 5/8 and 7/8 of
+  a sample after each sample.
+- 96 kHz: phases 0 and 2 (2×): points 1/8 and 5/8 of a sample after each
+  sample, so the gaps between the sample and the points are 1/8, 1/2 and
+  3/8 of a 96 kHz sample. The largest gap is a quarter of a 48 kHz sample,
+  as at 48 kHz: the oversampled grid is at least as fine in time as the
+  4× grid at 48 kHz, which is what BS.1770-4 asks of a lower ratio at a
+  higher rate.
 
 The level of a channel is the largest of `abs(x[n])` and every
 `abs(v_p[n])`. Each side has its own value. The meter reports, per meter
@@ -227,6 +233,15 @@ frame, the largest level since the last frame, and a held maximum since the
 start or the last reset, both in dBTP (`20 * log10`, `-inf` for silence).
 The points lag the input by 6 samples. The meter applies no headroom
 attenuation: it works in floating point.
+
+A reset starts from silence: the held maximum and the peak since the last
+frame go to 0. The 12-sample history stays, so a signal that goes on
+through the reset has no edge; a point counts again once both samples that
+it lies between come after the reset (6 samples). A transient just before
+the reset therefore leaves only the ringing of the filter's outer taps in
+the points after it (below -12 dBTP for a 0.9 impulse on the last sample).
+Audio that the engine measures as before a reset goes into the history
+only.
 
 ## Correlation
 
@@ -264,14 +279,27 @@ The tests in the three files check, with generated signals:
 | Mono | 1 kHz mono sine at -23 dBFS | 3.01 LU below the stereo reading, within 0.01 |
 | Gates (Tech 3341 case 3, and a quiet middle) | -36, -23, -36 dBFS for 10, 60, 10 s; -23, -36, -23 dBFS for 20, 10, 20 s | I within 0.1 LU of -23 |
 | Loudness range (Tech 3342 case 1) | 20 s at -20 dBFS, then 20 s at -30 dBFS | 10 ±1 LU |
+| K-weighting away from 1 kHz | Sine at 100 Hz, 1 kHz and 10 kHz through the filter, both rates | The prototype's gain at the warped frequency (the table at 48 kHz) within 0.002 dB |
+| Gating | Gating blocks: 49.5 % at -50.09, 49.5 % at -50.01, 1 % at -20.50 LUFS; 40 random level sequences | I within 0.001 LU of block-by-block gating; I and LRA equal to block-by-block gating on the bin centres within 1e-9, and within 0.001 (I) and 0.002 LU (LRA) of the exact blocks when no block is within 0.001 LU of a gate |
+| Loud and over range | 20 s at +45 dBFS, then 20 s at +35 dBFS; then 1 s at +70 dBFS | LRA 10 ±0.1 LU; then I and LRA `+inf` |
+| Reset and start | 10.05 s at -10 dBFS, reset, 400 ms at -40 dBFS; 2.05 s at -10 dBFS stopped, start, 1 s at -40 dBFS | I within 0.3 LU (the filter's response to the step) and 0.1 LU of -40 |
 | True peak | Sine at fs/4, 45° of phase, both rates | 3.01 ±0.2 dB over the sample peak |
+| True peak at 96 kHz | Sine of peak 0.5 at fs/4 and 45°, and at 20 kHz over 64 phases, after 200 samples | 0.045 ±0.005 dB over the peak; 20 kHz at worst 0.12 dB under, and 96 kHz no worse than 48 kHz |
+| True-peak reset | 0.1 for 50 samples, a read, a 0.9 impulse 100 or 1 samples before a reset, then silence | Held maximum `-inf`; below -12 dBTP |
 | Correlation | L = R; L = -R; two independent noise sources; silence | +1 and -1 within 1e-6; 0 within 0.1; 0 |
 | Stop and reset | A level, then stop and a quieter level, then reset | I holds while stopped, M follows; reset gives `-inf` |
 
 Measured on 14 November 2026: the -23 dBFS sine reads -22.993 LUFS (M, S
-and I) at 48 kHz and -23.011 at 96 kHz (the shelf's 1 kHz gain differs by
-0.017 dB between the rates after the transform); -33 dBFS reads -32.993 and
--33.011. The gate cases read -23.014 and -23.024 at 48 kHz, -23.031 and
--23.042 at 96 kHz. The range case reads 10.00 LU at both rates. The fs/4
-sine reads 2.84 dB over its sample peak: the nearest points of the filter
-lie 11.25° from the crest.
+and I) at 48 kHz and -22.989 at 96 kHz (the shelf's 1 kHz gain differs by
+0.0043 dB between the rates after the transform); -33 dBFS reads -32.993
+and -32.989. The gate cases read -23.014 and -23.024 at 48 kHz, -23.010 and
+-23.020 at 96 kHz. The range case reads 10.00 LU at both rates. The
+adversarial gating case reads -37.2977 LUFS against -37.2987 block by
+block. A sine of peak 0.5 at fs/4 and 45°, after its first 200 samples,
+reads 0.045 dB over its true peak at both rates (3.055 dB over its sample
+peak: phases 1 and 2, 1/8 of a sample from the crest, have a gain of about
++0.21 dB at fs/4); from the first sample, with the start edge, it reads
+3.09 dB over the sample peak at 48 kHz. A 20 kHz sine reads at worst
+0.108 dB under its peak at 48 kHz and 0.019 dB under at 96 kHz, over 64
+phases. (An earlier text gave 2.84 dB for the fs/4 sine; that was the
+geometry of the points alone, not a measurement.)

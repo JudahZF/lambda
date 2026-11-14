@@ -213,7 +213,7 @@ impl Metered {
             LoudnessAction::Stop => slot.loudness.set_running(false),
             LoudnessAction::Reset => {
                 slot.loudness.reset();
-                slot.peaks.iter_mut().for_each(TruePeak::reset_max);
+                slot.peaks.iter_mut().for_each(TruePeak::reset);
             }
         }
         true
