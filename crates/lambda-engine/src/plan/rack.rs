@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 use std::time::Duration;
 
 use lambda_dsp::SampleRate;
+use lambda_dsp::base::GainStage;
 use lambda_protocol::{RackFault, RackState};
 
 use crate::rack::{DRY_DELAY_CAPACITY, Publish, RackLane, Read, WET_RECOVERY_BLOCKS};
@@ -121,6 +122,10 @@ pub(super) struct Rack {
     dry_delay: Option<Box<[Compensation]>>,
     /// The wet share of the output, 0 to 1: the fade-in position.
     mix: f32,
+    /// The share that bypass leaves, 0 to 1: a 10 ms crossfade to the dry
+    /// signal while every plug-in is bypassed (`spec/dsp/base.md`, "Insert
+    /// bypass").
+    unbypassed: GainStage,
     stats: Arc<RackStats>,
 }
 
@@ -168,6 +173,7 @@ impl Rack {
             wet_delay: delays(reserve),
             dry_delay: (declared <= DRY_DELAY_CAPACITY).then(|| delays(declared)),
             mix: 0.0,
+            unbypassed: GainStage::new(rate, 0.0),
             stats,
         }
     }
@@ -190,6 +196,7 @@ impl Rack {
         if same_delays {
             std::mem::swap(&mut self.wet_delay, &mut old.wet_delay);
             std::mem::swap(&mut self.dry_delay, &mut old.dry_delay);
+            std::mem::swap(&mut self.unbypassed, &mut old.unbypassed);
             self.mix = old.mix;
         } else if !self.over_reserve {
             for delay in &mut self.wet_delay {
@@ -212,13 +219,15 @@ impl Rack {
     /// Runs one block in place on `signal`: reads the last block's output,
     /// publishes this block's input, and writes wet audio or the fallback.
     /// `bypass` has bit `i` set if plug-in `i` is bypassed; `all_bypassed`
-    /// selects the delayed dry signal while the rack keeps running.
+    /// crossfades to the delayed dry signal while the rack keeps running.
     pub(super) fn process(&mut self, signal: &mut Planar, bypass: u8, all_bypassed: bool) {
         self.delay_dry(signal);
         self.published = false;
         self.read();
         self.publish(signal, bypass);
-        let wet = self.plays_wet() && !all_bypassed;
+        self.unbypassed
+            .set_gain_db(if all_bypassed { f32::NEG_INFINITY } else { 0.0 });
+        let wet = self.plays_wet();
         self.write_output(signal, wet);
         self.stats.state.store(encode_state(self.state()), Relaxed);
     }
@@ -338,30 +347,36 @@ impl Rack {
     }
 
     /// Writes the output: the fallback, or wet audio that fades in from the
-    /// fallback. The cut to the fallback is at once: the wet audio is gone.
+    /// fallback, times the bypass share. The cut to the fallback is at
+    /// once: the wet audio is gone.
     fn write_output(&mut self, signal: &mut Planar, wet: bool) {
-        if !wet {
-            self.mix = 0.0;
+        let unbypassed = self.unbypassed.settled();
+        if !wet || unbypassed.is_some_and(|share| share == 0.0) {
+            if !wet {
+                self.mix = 0.0;
+            }
+            if unbypassed.is_none() {
+                for _ in 0..signal.frames() {
+                    self.unbypassed.next_gain();
+                }
+            }
             for (output, dry) in signal.iter_mut().zip(self.dry.iter()) {
                 output.copy_from_slice(dry);
             }
             return;
         }
         let step = 1.0 / f32::from(FADE_FRAMES);
-        let start = self.mix;
-        let mut end = start;
-        for ((output, wet), dry) in signal.iter_mut().zip(self.wet.iter()).zip(self.dry.iter()) {
-            let mut mix = start;
-            for ((sample, wet), dry) in output.iter_mut().zip(wet).zip(dry) {
-                mix = (mix + step).min(1.0);
-                *sample = if mix >= 1.0 {
-                    *wet
+        for frame in 0..signal.frames() {
+            self.mix = (self.mix + step).min(1.0);
+            let mix = self.mix * self.unbypassed.next_gain();
+            let sides = signal.iter_mut().zip(self.wet.iter()).zip(self.dry.iter());
+            for ((output, wet), dry) in sides {
+                output[frame] = if mix >= 1.0 {
+                    wet[frame]
                 } else {
-                    wet * mix + dry * (1.0 - mix)
+                    wet[frame] * mix + dry[frame] * (1.0 - mix)
                 };
             }
-            end = mix;
         }
-        self.mix = end;
     }
 }

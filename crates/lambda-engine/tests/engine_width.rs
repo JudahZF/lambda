@@ -3,12 +3,12 @@
 //!
 //! - A strip whose width changes is new to the plan: its strip state,
 //!   sends, kernels and rack start again at the new width with the show's
-//!   values. So from the swap the engine plays exactly what a fresh engine
-//!   with the new show plays, apart from the fade-in of the rebuilt path.
-//! - The rebuilt path fades in from off, as a new strip or send does. The
-//!   old path stops at the swap, as a removed strip's path does: the step
-//!   there is the old signal. A direct output has no fade, so its signal
-//!   changes at the swap, as it starts at once on a new channel.
+//!   values.
+//! - The old path fades down first (the 5 ms strip fade, on every tap of
+//!   the strip), the plan swaps, and the rebuilt path fades up from zero.
+//!   So no output steps: not on a send into main and not on a direct
+//!   output. Once the fades end, the engine plays exactly what a fresh
+//!   engine with the new show plays.
 //! - A rack ends and a new one opens at the new width.
 
 use std::num::NonZeroU16;
@@ -28,12 +28,17 @@ use lambda_protocol::{Request, Response, Transaction};
 
 const BLOCK: u16 = 64;
 const FRAMES: usize = BLOCK as usize;
-/// The 10 ms fade-in of a rebuilt path at 48 kHz, with one block to spare.
+/// Blocks that the old path plays after the edit: the 5 ms strip fade (240
+/// frames) in blocks of 64.
+const HOLD: usize = 4;
+/// From the swap until the rebuilt path plays as a fresh engine does: the
+/// 10 ms fade-in of its fader, with one block to spare.
 const FADE: usize = 480 + FRAMES;
-/// The largest step between two output samples while the signal plays:
-/// the slope of the inputs (at most 0.0144 per frame) through the EQ boost
-/// (at most 2x), plus the fade-in (at most 0.5 / 480 per frame).
-const STEP: f32 = 0.035;
+/// The largest step between two output samples, at any time: the slope of
+/// the inputs (at most 0.0144 per frame; 0.0154 after the compressor and
+/// the EQ, whose boost is above the inputs), plus a fade (at most 0.5 / 240
+/// per frame). A cut of either path steps by up to its peak, 0.25 or more.
+const STEP: f32 = 0.02;
 
 /// Input 0 and input 1: two sines, so each side is its own signal.
 fn input(side: usize, frame: usize) -> f32 {
@@ -166,11 +171,12 @@ fn largest_step(samples: &[f32]) -> f32 {
 }
 
 /// A mono channel with a compressor and an EQ becomes stereo in a running
-/// engine, and later mono again. From each swap, the pre-fader direct
-/// output plays exactly what a fresh engine with the new width plays: both
-/// input sides through the same settings, at the declared latency. The
-/// post-fader path into main fades in from off and then plays exactly the
-/// fresh engine's signal. Output is bit-identical for 1, 2 and 8 workers.
+/// engine, and later mono again. Each change fades the old path down and
+/// the rebuilt path up: no output steps by more than [`STEP`] at any time.
+/// After the fades, the pre-fader direct output and main play exactly what
+/// a fresh engine with the new width plays: both input sides through the
+/// same settings, at the declared latency. Output is bit-identical for 1, 2
+/// and 8 workers.
 #[test]
 fn a_running_channel_changes_width_and_plays_both_sides_at_the_same_latency() {
     let ch = ChannelId::generate();
@@ -199,76 +205,68 @@ fn a_running_channel_changes_width_and_plays_both_sides_at_the_same_latency() {
     }
     let [mono, stereo, mono_again] = &renders[0];
 
-    // From the swap (one block late), the stereo channel plays as a fresh
-    // stereo engine does. Its pre-fader direct output has no fade.
-    let reference = fresh(ch, Width::Stereo, before * FRAMES, change);
+    // No step on any output, from the end of the engine's start through
+    // both changes.
+    for side in 0..4 {
+        let samples: Vec<f32> = (mono.channel(side)[2 * FRAMES..].iter())
+            .chain(stereo.channel(side))
+            .chain(mono_again.channel(side))
+            .copied()
+            .collect();
+        let step = largest_step(&samples);
+        assert!(step < STEP, "output {side} steps by {step}");
+    }
+
+    // The rebuilt path starts at the swap (one block late) from silence.
+    let swap = (HOLD + 1) * FRAMES;
+    for side in 0..4 {
+        let at_swap = stereo.channel(side)[swap].abs();
+        assert!(at_swap < STEP / 10.0, "output {side} starts from silence");
+    }
+
+    // After the fades, the stereo channel plays as a fresh stereo engine
+    // does, on both sides of its direct output and on main.
+    let reference = fresh(ch, Width::Stereo, (before + HOLD) * FRAMES, change - HOLD);
+    for side in 0..4 {
+        same_bits(
+            stereo,
+            swap + FADE,
+            &reference,
+            FRAMES + FADE,
+            side,
+            "stereo",
+        );
+    }
     for side in [0, 1] {
-        same_bits(stereo, FRAMES, &reference, FRAMES, side, "direct, stereo");
         assert!(
-            largest_step(&stereo.channel(side)[FRAMES..]) > 0.001,
+            largest_step(&stereo.channel(side)[swap + FADE..]) > 0.001,
             "side {side} plays"
         );
     }
-    assert_ne!(stereo.channel(0)[FRAMES..], stereo.channel(1)[FRAMES..]);
-    for side in [2, 3] {
-        same_bits(
-            stereo,
-            FRAMES + FADE,
-            &reference,
-            FRAMES + FADE,
-            side,
-            "main, stereo",
-        );
-    }
-
-    // The post-fader path: the old path stops at the swap (the step there
-    // is no larger than the old signal), and the new one starts from
-    // silence and fades in with no step above STEP.
-    for side in [2, 3] {
-        let old = &mono.channel(side)[mono.frames() - 2 * FRAMES..];
-        assert!(largest_step(old) < STEP, "the old path plays smoothly");
-        let peak = old
-            .iter()
-            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-        let cut = (stereo.channel(side)[FRAMES] - stereo.channel(side)[FRAMES - 1]).abs();
-        assert!(cut <= peak + STEP, "main {side}: only the old path stops");
-        let new = &stereo.channel(side)[FRAMES..FRAMES + 2 * FADE];
-        assert!(
-            new[0].abs() < STEP / 10.0,
-            "main {side} starts from silence"
-        );
-        assert!(
-            largest_step(new) < STEP,
-            "main {side} fades in without a step"
-        );
-        let fade_end = stereo.channel(side)[FRAMES + FADE..]
-            .iter()
-            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-        assert!(fade_end > 0.1, "main {side} plays after the fade");
-    }
+    assert_ne!(
+        stereo.channel(0)[swap + FADE..],
+        stereo.channel(1)[swap + FADE..]
+    );
 
     // Back at mono: the mono path plays as a fresh mono engine does, and
     // output 1 has no source.
-    let reference = fresh(ch, Width::Mono, (before + change) * FRAMES, back);
-    same_bits(
-        mono_again,
-        FRAMES,
-        &reference,
-        FRAMES,
-        0,
-        "direct, mono again",
+    let reference = fresh(
+        ch,
+        Width::Mono,
+        (before + change + HOLD) * FRAMES,
+        back - HOLD,
     );
-    assert!(mono_again.channel(1)[FRAMES..].iter().all(|s| *s == 0.0));
-    for side in [2, 3] {
+    for side in [0, 2, 3] {
         same_bits(
             mono_again,
-            FRAMES + FADE,
+            swap + FADE,
             &reference,
             FRAMES + FADE,
             side,
-            "main, mono",
+            "mono again",
         );
     }
+    assert!(mono_again.channel(1)[swap..].iter().all(|s| *s == 0.0));
 }
 
 /// A width change ends the strip's rack and opens a new one at the new
@@ -329,7 +327,8 @@ fn a_width_change_ends_the_rack_and_opens_one_at_the_new_width() {
     assert_eq!((fake.opened(), old.width()), (1, Width::Mono));
 
     run.set_width(StripRef::Channel(ch), Width::Stereo);
-    run.render(1);
+    // The old rack runs while its strip fades down.
+    run.render(HOLD + 1);
     let new = fake.rack(id).unwrap();
     assert_eq!(fake.opened(), 2, "a new rack");
     assert_eq!((new.ids(), new.width()), ([id].as_slice(), Width::Stereo));
@@ -350,7 +349,7 @@ fn a_width_change_ends_the_rack_and_opens_one_at_the_new_width() {
     let end = output.frames();
     for side in [0, 1] {
         for frame in end - 2 * FRAMES..end {
-            let expected = 0.5 * input(side, 21 * FRAMES + frame - latency);
+            let expected = 0.5 * input(side, (21 + HOLD) * FRAMES + frame - latency);
             let got = output.channel(side)[frame];
             assert!(
                 (got - expected).abs() < 1e-6,

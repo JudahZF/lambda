@@ -207,6 +207,89 @@ pub(super) struct StripState {
     /// True if the post-fader sources of a stereo bus follow the sending
     /// strip's pan. A channel and a mono bus keep true.
     pub(super) follow_pan: bool,
+    pub(super) fade: StripFade,
+}
+
+/// The strip fade (`spec/dsp/base.md`, "Structure changes"): the 5 ms mute
+/// ramp, after the inserts and the delay of a bus, before the pre-fader
+/// tap. So every send, direct output, key and solo of the strip follows it.
+/// Before a new plan changes the strip's path, the old plan fades the strip
+/// to zero; the new plan holds it at zero until the new path's empty delays
+/// fill, then fades it up. It does nothing while settled at unity.
+#[derive(Debug)]
+pub(super) struct StripFade {
+    ramp: Mute,
+    /// Frames to stay at zero before the ramp up starts.
+    wait: u32,
+    /// True while the pre-insert tap follows the fade too: the path before
+    /// the inserts changes (a new strip, a width change, or a delay that
+    /// reads that tap and starts empty).
+    pre_insert: bool,
+}
+
+impl StripFade {
+    /// Settled at unity, or with `rise` at zero: it fades up after that
+    /// many frames.
+    fn new(rate: SampleRate, rise: Option<u32>) -> Self {
+        let mut fade = Self {
+            ramp: Mute::new(rate),
+            wait: 0,
+            pre_insert: rise.is_some(),
+        };
+        if let Some(wait) = rise {
+            fade.ramp.set_muted(true);
+            fade.ramp.reset();
+            fade.up(wait);
+        }
+        fade
+    }
+
+    /// Starts the ramp to zero. With `pre_insert`, the pre-insert tap
+    /// follows it.
+    pub(super) fn down(&mut self, pre_insert: bool) {
+        self.ramp.set_muted(true);
+        self.wait = 0;
+        self.pre_insert |= pre_insert;
+    }
+
+    /// Starts the ramp to unity after `wait` frames.
+    pub(super) fn up(&mut self, wait: u32) {
+        self.wait = wait;
+        if wait == 0 {
+            self.ramp.set_muted(false);
+        }
+    }
+
+    /// Applies one block of the fade to the pre-fader signal and, while it
+    /// follows, to the pre-insert tap, with the same gain on each frame.
+    pub(super) fn apply(&mut self, taps: &mut Taps) {
+        if (self.ramp.settled()).is_some_and(|gain| gain.to_bits() == 1.0_f32.to_bits()) {
+            self.pre_insert = false;
+            return;
+        }
+        let Taps {
+            pre, pre_insert, ..
+        } = taps;
+        let mut tap = pre_insert.as_mut().filter(|_| self.pre_insert);
+        let Self { ramp, wait, .. } = self;
+        let mut frame = 0;
+        linked_gain(pre, || {
+            let gain = ramp.next_gain();
+            if *wait > 0 {
+                *wait -= 1;
+                if *wait == 0 {
+                    ramp.set_muted(false);
+                }
+            }
+            if let Some(tap) = &mut tap {
+                for side in tap.iter_mut() {
+                    side[frame] = flush_subnormal(side[frame] * gain);
+                }
+            }
+            frame += 1;
+            gain
+        });
+    }
 }
 
 /// The fader dB and the mute that act on a strip: its own values with its
@@ -229,8 +312,15 @@ impl Acting {
 
 impl StripState {
     /// The state of `channel`, settled at its show values and the acting
-    /// fader and mute. With `fade`, the fader ramps up from off.
-    pub(super) fn channel(rate: SampleRate, channel: &Channel, show: &Show, fade: bool) -> Self {
+    /// fader and mute. With `fade` (a new path in a running engine: the
+    /// strip's insert latency), the fader ramps up from off, and the strip
+    /// fade after the alignment and the inserts fill.
+    pub(super) fn channel(
+        rate: SampleRate,
+        channel: &Channel,
+        show: &Show,
+        fade: Option<u32>,
+    ) -> Self {
         let acting = Acting::of(show, StripRef::Channel(channel.id));
         let mut input = InputStage::new(
             rate,
@@ -247,14 +337,17 @@ impl StripState {
             image.reset();
             input.image = Some(image);
         }
-        let mut state = Self::base(rate, input, acting, channel.pan, fade);
+        let align = delay_samples(rate, channel.align_ms, MAX_ALIGNMENT_MS);
+        let mut state = Self::base(rate, input, acting, channel.pan, rise(fade, align));
         state.source = channel.source;
         state
     }
 
     /// The state of `bus`, settled at its show values and the acting fader
-    /// and mute. With `fade`, the fader ramps up from off.
-    pub(super) fn bus(rate: SampleRate, bus: &Bus, show: &Show, fade: bool) -> Self {
+    /// and mute. With `fade` (a new path in a running engine: the strip's
+    /// insert latency), the fader ramps up from off, and the strip fade
+    /// after the inserts and the bus delay fill.
+    pub(super) fn bus(rate: SampleRate, bus: &Bus, show: &Show, fade: Option<u32>) -> Self {
         let acting = Acting::of(show, StripRef::Bus(bus.id));
         let input = InputStage::new(
             rate,
@@ -264,12 +357,21 @@ impl StripState {
             bus.delay_ms,
             MAX_BUS_DELAY_MS,
         );
-        let mut state = Self::base(rate, input, acting, bus.pan, fade);
+        let delay = delay_samples(rate, bus.delay_ms, MAX_BUS_DELAY_MS);
+        let mut state = Self::base(rate, input, acting, bus.pan, rise(fade, delay));
         state.follow_pan = bus.follow_pan;
         state
     }
 
-    fn base(rate: SampleRate, input: InputStage, acting: Acting, pan: f32, fade: bool) -> Self {
+    /// With `rise`, the fader fades in and the strip fade rises after that
+    /// many frames.
+    fn base(
+        rate: SampleRate,
+        input: InputStage,
+        acting: Acting,
+        pan: f32,
+        rise: Option<u32>,
+    ) -> Self {
         let mut mute = Mute::new(rate);
         mute.set_muted(acting.muted);
         mute.reset();
@@ -280,9 +382,10 @@ impl StripState {
             source: SourceSide::A,
             input,
             mute,
-            fader: faded_gain(rate, acting.fader_db, fade),
+            fader: faded_gain(rate, acting.fader_db, rise.is_some()),
             pan: panner,
             follow_pan: true,
+            fade: StripFade::new(rate, rise),
         }
     }
 }
@@ -293,6 +396,13 @@ impl StripState {
 pub(super) struct Insert {
     pub(super) fx: Option<Fx>,
     pub(super) bypass: bool,
+    /// The wet share of the output (`spec/dsp/base.md`, "Insert bypass"):
+    /// 1 plays the kernel, 0 the delayed dry path. A linear 10 ms ramp, the
+    /// gain ramp; a bypass change crossfades.
+    wet: GainStage,
+    /// True once the next plan has no place for the instance: it crosses
+    /// to dry, whatever the bypass.
+    leaving: bool,
     /// Last applied targets. They carry with the kernel and do not restart equal ramps.
     params: Box<[(ParamId, f32)]>,
     /// One per side; empty for a kind with no latency.
@@ -301,8 +411,10 @@ pub(super) struct Insert {
 }
 
 impl Insert {
-    /// An instance of `instance`, settled at its show values.
-    pub(super) fn new(rate: SampleRate, frames: usize, instance: &FxInstance) -> Self {
+    /// An instance of `instance`, settled at its show values. With `fade`
+    /// (a new instance on a strip that does not fade), a kind with no
+    /// latency starts dry and crosses to wet, so it needs no strip fade.
+    pub(super) fn new(rate: SampleRate, frames: usize, instance: &FxInstance, fade: bool) -> Self {
         let config = KernelConfig::new(rate, instance.width, frames)
             .expect("BlockFrames is in 1..=MAX_BLOCK_FRAMES");
         let Some(mut fx) = Fx::new(instance.kind, &config) else {
@@ -310,7 +422,7 @@ impl Insert {
             // keeps only its bypass.
             return Self {
                 bypass: instance.bypass,
-                ..Self::placeholder()
+                ..Self::placeholder(rate)
             };
         };
         for desc in instance.kind.params() {
@@ -318,6 +430,9 @@ impl Insert {
         }
         fx.reset();
         let latency = fx.latency();
+        let share = wet_db(instance.bypass);
+        let mut wet = GainStage::new(rate, if fade && latency == 0 { OFF } else { share });
+        wet.set_gain_db(share);
         let hold = if latency == 0 {
             Box::default()
         } else {
@@ -328,6 +443,8 @@ impl Insert {
         Self {
             fx: Some(fx),
             bypass: instance.bypass,
+            wet,
+            leaving: false,
             params: instance
                 .kind
                 .params()
@@ -340,10 +457,12 @@ impl Insert {
     }
 
     /// A pass-through insert with no kernel, buffers or compensation.
-    pub(super) fn placeholder() -> Self {
+    pub(super) fn placeholder(rate: SampleRate) -> Self {
         Self {
             fx: None,
             bypass: false,
+            wet: GainStage::new(rate, 0.0),
+            leaving: false,
             params: Box::default(),
             hold: Box::default(),
             dry: Planar::new(0, 1),
@@ -362,9 +481,20 @@ impl Insert {
         }
     }
 
-    /// Selects the delayed dry path without resetting either path.
+    /// Crossfades to the delayed dry path, or back, without resetting
+    /// either path.
     pub(super) fn set_bypass(&mut self, bypass: bool) {
         self.bypass = bypass;
+        if !self.leaving {
+            self.wet.set_gain_db(wet_db(bypass));
+        }
+    }
+
+    /// Crosses to dry before the next plan, which has no place for the
+    /// instance, installs: so a reverb tail fades and is not cut.
+    pub(super) fn leave(&mut self) {
+        self.leaving = true;
+        self.wet.set_gain_db(OFF);
     }
 
     /// Feeds both paths so their histories stay current through bypass.
@@ -416,12 +546,51 @@ impl Insert {
         {
             right.copy_from_slice(left);
         }
-        if self.bypass {
-            for (output, dry) in signal.iter_mut().zip(&self.dry) {
-                output.copy_from_slice(dry);
+        match self.wet.settled() {
+            Some(share) if share.to_bits() == 1.0_f32.to_bits() => {}
+            Some(_) => {
+                for (output, dry) in signal.iter_mut().zip(&self.dry) {
+                    output.copy_from_slice(dry);
+                }
             }
+            None => self.crossfade(signal),
         }
     }
+
+    /// One block of the bypass crossfade on `signal` (the kernel's output):
+    /// `F(wet * g + dry * (1 - g))`, one share `g` per frame for both sides.
+    fn crossfade(&mut self, signal: &mut Planar) {
+        let mix =
+            |wet: f32, dry: f32, share: f32| flush_subnormal(wet * share + dry * (1.0 - share));
+        let mut sides = signal.iter_mut().zip(self.dry.iter());
+        match (sides.next(), sides.next()) {
+            (Some((left, dry_left)), Some((right, dry_right))) => {
+                let frames = left
+                    .iter_mut()
+                    .zip(right)
+                    .zip(dry_left.iter().zip(dry_right));
+                for ((left, right), (dry_left, dry_right)) in frames {
+                    let share = self.wet.next_gain();
+                    *left = mix(*left, *dry_left, share);
+                    *right = mix(*right, *dry_right, share);
+                }
+            }
+            (Some((mono, dry)), None) => {
+                for (sample, dry) in mono.iter_mut().zip(dry) {
+                    *sample = mix(*sample, *dry, self.wet.next_gain());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The wet share's gain stage is off: the insert plays dry.
+const OFF: f32 = f32::NEG_INFINITY;
+
+/// The wet share in dB for a bypass switch: 0 dB is unity.
+const fn wet_db(bypass: bool) -> f32 {
+    if bypass { OFF } else { 0.0 }
 }
 
 /// The side-chain key of one keyed instance: a copy of the key tap,
@@ -873,6 +1042,12 @@ impl Compensation {
     pub(super) fn reset(&mut self) {
         self.stages.iter_mut().for_each(AlignmentDelay::reset);
     }
+}
+
+/// The frames that a new strip waits at zero: its insert latency `fade`
+/// plus its input delay, which both start empty.
+fn rise(fade: Option<u32>, delay: usize) -> Option<u32> {
+    fade.map(|latency| latency.saturating_add(u32::try_from(delay).unwrap_or(u32::MAX)))
 }
 
 /// A gain stage at `db`. With `fade`, it starts off and ramps to `db`.
