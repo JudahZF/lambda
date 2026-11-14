@@ -85,10 +85,9 @@ Dependencies outside this repository:
   revision as the `sp-*` crates in `Cargo.toml`, because the package
   builds Superposition's plug-in helpers from it.
 
-The plug-in tests run in the `plugins` shell: the JACK tests on Linux, and
-on macOS the paced tests, which need no audio device. The check test
-(`plugins check` on the test plug-ins) needs no audio device and runs on
-both:
+The plug-in tests run in the `plugins` shell: the JACK and editor tests on
+Linux, and the paced tests and the check test (`plugins check` on the test
+plug-ins), which need no audio device, on Linux and macOS:
 
 ```sh
 nix develop .#plugins -c cargo test -p lambda-host --test plugins_jack -- --include-ignored
@@ -105,7 +104,7 @@ Some tests are `#[ignore]` because they need more than the build:
 | `lambda-host` `plugins_jack` (JACK tests) | The `plugins` dev shell: `jackd`, the plug-in helpers, the test plug-ins (built from source), the pinned Wine and Xvfb. The Wine prefix is kept in `LAMBDA_TEST_WINE_PREFIX` (default `$TMPDIR/lambda-test-wine`); the first run makes it, which takes a minute. |
 | `lambda-host` `plugins_editor` (Linux) | The `plugins` dev shell: the native plug-in helpers with the window streamer, the native test plug-ins, Xvfb, and `jackd` for the streamed-editor test. No Wine. The window opens on the private display, never on the desktop. |
 | `lambda-host` `plugins_check` | The `plugins` dev shell: the native plug-in helpers and the native test plug-ins; on Linux also Xvfb and the window streamer, for ZamComp's editor. No audio device, no Wine. The scan visits only a temporary folder with links to `LAMBDA_TEST_VST3` and one broken bundle. |
-| `lambda-host` `plugins_paced` (macOS) | The `plugins` dev shell on macOS: the native plug-in helpers and the native test plug-ins (built from source). No audio device. The scan visits only `LAMBDA_TEST_VST3`. |
+| `lambda-host` `plugins_paced` (Linux, macOS) | The `plugins` dev shell: the native plug-in helpers and the native test plug-ins (built from source). No audio device, no JACK. The scan visits only `LAMBDA_TEST_VST3`. |
 | `lambda-host` `midi_osc_control` (ALSA test) | Access to `/dev/snd/seq`. Without it, the test prints a skip message. |
 | `lambda-host` `server_control` (DNS-SD test) | A network interface with multicast. |
 | `lambda-host` `aes67_gstreamer` | Unprivileged user namespaces (`unshare`) and the `aes67` dev shell: GStreamer with its Python bindings, and `ptp4l`. |
@@ -742,13 +741,22 @@ runs comes from the probe stream that `best_path` opens on the same
 device, and whether a workgroup can span a worker process (Superposition
 has no workgroup code).
 
-Known problem (seen on macOS, not checked on Linux, where the worker code
-is the same): plug-in values that a new worker gets before its first
-block do not change the test plug-in. The supervisor writes them while
-the slot is inactive; Superposition flushes them at activation with a
-zero-frame process call, and the DPF plug-in keeps its default. So a
-replacement worker plays the plug-in's defaults until a value changes.
-A state restored into a new worker is not checked.
+Checked on Linux on 13 November 2026, values and states in a new worker
+(`plugins_paced`, Superposition `39f6b9e`): before the fix, a worker that
+replaced a crashed one played the test plug-in's default gain until a
+value changed (first seen on macOS). The supervisor wrote the show's values
+while the slot was off; Superposition sends such values at activation in a
+process call with 0 frames, and the DPF plug-in does not apply them. Now it
+writes them to the active slot, and the first real block delivers them.
+After a crash and after a hang, the new worker plays the show's half gain
+with no second write, and the output fades from the dry level to it with
+no step. A state saved from a worker restores the plug-in in a new rack's
+first worker and in the worker that replaces it after a crash. The show
+keeps Crash and Hang at 1; the new worker gets them before its first
+block, where the test plug-in ignores them, so it does not fail again.
+3 tests; they passed in each of 3 runs (about 12 s each, with other builds
+running on the machine). Not checked on macOS since the fix: these tests,
+and the best_path rack runs above.
 
 Not checked on macOS: any audible audio or listening test, device inputs
 and the microphone permission, a device that runs at another rate than the

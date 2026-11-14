@@ -793,11 +793,11 @@ Tests never touch the user's audio server, MIDI devices or network:
   (`tools/test-plugins`), a pass-through with a gain that crashes, hangs or
   changes its latency on command, each native and for Windows (mingw-w64).
   The child test process scans only those folders.
-- On macOS the plug-in tests (`lambda-host` `plugins_paced`) need no audio
-  device: the offline engine runs the real supervisor, lane and workers,
-  and the test renders one block per block period in real time, on a
-  thread with the worker's real-time time constraint (as a device callback
-  has). They scan only the `plugins` shell's test folder
+- The paced plug-in tests (`lambda-host` `plugins_paced`, macOS and Linux)
+  need no audio device: the offline engine runs the real supervisor, lane
+  and workers, and the test renders one block per block period in real
+  time, on a thread with the worker's real-time policy (as a device
+  callback has). They scan only the `plugins` shell's test folder
   (`SupervisorConfig::folders`) and check that the catalogue holds nothing
   else. A scan of the standard folders on macOS would load the user's own
   plug-ins: `/Library/Audio/Plug-Ins/VST3` is absolute, so a temporary
@@ -1717,6 +1717,21 @@ the re-activation can click. Above it the rack plays its fallback.
 (`DeactivateSlot`, the state transfer, `ActivateSlot`). `save_state`
 captures both VST3 streams. The blob is CBOR `[1, component, controller]`.
 The supervisor keeps each plug-in's last state and values for a new worker.
+A new worker loads the plug-ins (they start active), restores each state,
+then writes the values to the active slot. The values wait in the
+plug-in's parameter queue, and the first real block delivers them at its
+frame 0. The supervisor does not turn the slot off and on around the
+values: Superposition's activation sends queued values in a process call
+with 0 frames, and a plug-in can ignore that call (the DPF test plug-in
+does). The engine plays wet audio only after three valid blocks, so no
+audible block has the plug-in's defaults. The supervisor restores every
+value as the show holds it. A value that makes a plug-in fail makes each
+new worker fail too, until the replacement limit (5 in 60 s) stops the
+rack. The test plug-in acts on Crash and Hang only after its first block,
+so a new worker survives them. Limits: the queue holds 4096 changes per
+block (vst3-host); a plug-in whose latency depends on a value reports the
+new latency after its first block, and the supervisor then re-activates
+it (latency changes, above).
 
 **Live state** (`plugins::live`). After a worker starts, the supervisor
 reads each parameter's live metadata from the running instance
