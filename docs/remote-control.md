@@ -404,9 +404,17 @@ host (architecture section 8.4):
   display name, the engine inputs that it feeds now, what it offers (gain
   spans in dB, pad, phantom, a high-pass range), the device's true values
   (absent: the device does not answer, "Offline") and `owner`: this engine
-  changes the device. A client finds a channel's preamp from the input of
-  its active source, and shows the true values; the show keeps the values
-  that were set, which the device may clamp.
+  changes the device. `unconfirmed` (key 6, absent: none) lists the
+  owner's values that the device has not confirmed after a second, or
+  that wait behind one (a change that raises the level waits until the
+  device confirms the one that lowers it); the host sends them again with
+  a back-off. `phantom_differs` (key 7, absent: they agree, or not the
+  owner) is the show's phantom power while the device's differs: the host
+  switched nothing (a show load, a recall, an ownership change, a
+  takeover), and only a phantom edit of the operator's own switches it.
+  A client finds a channel's preamp from the input of its active source,
+  and shows the true values; the show keeps the values that were set,
+  which the device may clamp.
 - `compensation` (key 30, absent: no offset and nothing late): the gain
   compensation of the engine inputs (architecture section 8.10). When
   another controller steps the gain of a preamp that this engine does not
@@ -415,10 +423,14 @@ host (architecture section 8.4):
   lists each input whose offset is not 0, in dB, in input order. `late`
   (key 1) counts the steps whose report came after their sample (the
   engine applied them at the next block), and `late_frames` (key 2) is the
-  most frames by which one came late. The host keeps the offsets outside
-  the show: a scene or an edit does not change them, and an engine restart
-  sets them all to 0. A client shows the analogue gain, the offset and the
-  channel's trim as three values.
+  most frames by which one came late. `rejected` (key 3) counts the device
+  reports that the host dropped: malformed, not finite, or outside what
+  the device offers. The host keeps the offsets outside the show: a scene
+  or an edit does not change them, a link outage keeps them, a reboot of
+  the device or a route change clears its inputs' offsets, and an engine
+  restart sets them all to 0. An offset stays within the device's gain
+  span. A client shows the analogue gain, the offset and the channel's
+  trim as three values.
 
 The host sends the report after each hello and capabilities, and again to every
 client with an accepted hello whenever it changes, also while the engine is
@@ -487,10 +499,14 @@ may send it.
 - `HostChange::PreampOwner(targets)` (index 13, effect `Now`) is the
   complete new list of the preamp targets that this engine owns, each
   once (a target twice is refused). The owner's host pushes the show's
-  preamp values to the device, and again after the device comes back,
-  phantom last. An engine of a protected pair pushes only while it is in
-  control. With no owner set, the host changes no device. The list lives
-  in the data directory's `preamps` file.
+  gain, pad and high-pass to the device, the change that lowers the level
+  first, and again after the device reboots. It switches phantom power
+  only for an operator's phantom edit (below), and after a reboot back to
+  the phantom power that it had confirmed on that device. An engine of a
+  protected pair pushes only while it is in control; the pair is one
+  owner, so give both engines the same list. With no owner set, the host
+  changes no device. The list lives in the data directory's `preamps`
+  file.
 - `Devices` lists the audio devices again. When the backends changed,
   every client gets new `Capabilities` before the answer, `Done`. The host
   lists devices only when a client asks.
@@ -881,7 +897,13 @@ and a high-pass of 10 to 1000 Hz (`Invalid(PreampRange)` else); the device
 clamps to what it offers. Only the owner's host sends values to the device
 (see "Host settings"); on another engine the edit changes the show only,
 and a client shows the preamp read-only, with the channel's trim as the
-control. Ask for a held press before a client sends `Phantom`.
+control. Ask for a held press before a client sends `Phantom`, and send
+it as a transaction of its own: a transaction with a `Phantom` edit and
+another edit is refused (`Invalid(PhantomNotAlone)`, model error 111).
+That transaction is the only change that makes the owner's host switch
+phantom power; a show load, a recall or any other edit leaves the device
+as it is, and the host report gives the difference (`phantom_differs`).
+To apply the show's value, send it again as such a transaction.
 
 ### Not in version 1
 

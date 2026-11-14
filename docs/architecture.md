@@ -2377,47 +2377,105 @@ preamp until the operator changes the safes (decision 10). A show from
 before preamps keeps its own safes. Phantom power and the high-pass
 filter are never in a scene: a scene has no place for them.
 
+**Phantom power is an operator's action.** A client sends a phantom edit
+as a transaction of its own: a transaction that holds a phantom
+`SetPreamp` and another edit is refused (`ModelError::PhantomNotAlone`,
+111; `lambda_model::check_phantom_alone`, checked on
+`Request::Transaction`). So the host can tell an operator's phantom
+action from every other change of the show (below).
+
 **Host.** `lambda_host::preamp` has one backend trait,
 `PreampBackend`: `targets` lists the targets that the backend knows now
 (also those whose device is away), each with a display name, what it
 offers (`PreampOffer`: gain spans, pad, phantom, a high-pass range) and
 the engine inputs that it feeds now; `set` asks for one value; `poll`
 gives the state reports since the last call (`PreampState`: the true
-values or none while the device does not answer, whether the device takes
-this controller's values, and a gain step, `GainStep`, if the report is
-one); `set_owned` tells a backend which targets this engine owns now.
-Reports may come later than the `set`, as a Tunnel backend's do. `Preamps` runs on the control thread: on every pass
-it polls the backend, pushes the show's values of each target that this
-engine owns, and builds the host report part. A value goes to the device
-only when it differs from the last value pushed to it; the record is
-dropped while the target cannot be pushed, so a device that comes back
-(it boots at phantom off, pad in and minimum gain) gets every value
-again, in the order gain, pad, high-pass, phantom (phantom last). A value
-that the device refuses is not sent again until it changes.
+values or none while the device does not answer, who holds the target
+(`Holder`: nobody, this controller's identity, or another), the device's
+boot number, a gain step (`GainStep`) and whether the report is a
+restore); `set_owned` tells a backend which targets this engine's pair
+owns now; `rejected` counts device messages that the backend dropped. A
+device reports a value once it is in effect (a gain: at or after its
+scheduled media time), and a lost request gets no report. `Preamps` runs
+on the control thread, in one pass of the control loop
+(`ControlLoop::follow_preamps`): it polls the backend first, then reads
+the targets and routes, checks every report, pushes the values of each
+target that this engine pushes, and builds the host report part.
 
-**Ownership** (decision 11). This engine owns a target when the host
-setting `preamp_owner` names it (`HostChange::PreampOwner`, 13, the whole
-list; host settings key 14; the `preamps` file of the data directory),
-the engine is in control of its protected pair (a standalone engine always
-is; an engine that follows pushes nothing), and the device takes its
-values. With no owner set the host changes no device. Who may set a
-Phonon input is the device's rule too; that schema is Phonon's.
+- *Checked reports.* A report is dropped and counted (host report key 30,
+  `rejected`) when it names a target that the backend does not list, or
+  holds a value that is not finite or is outside the target's offer (with
+  0.05 dB and 0.5 Hz of slack for a wire format). No device value reaches
+  an offset or the report unchecked.
+- *Gain, pad and high-pass* follow the show. The host sends the device's
+  nearest offered value. A value counts as pushed only when the device's
+  report shows it; until then the host sends it again after 1 s, 2 s, 4 s,
+  then every 8 s (`CONFIRM_WAIT`, `MAX_BACKOFF`), and after 1 s the report
+  lists it as not confirmed. When several values of one preamp differ, the
+  changes that lower the level (`PreampValue::level_change`: less gain, or
+  the pad in) go first, and the changes that raise it (more gain, the pad
+  out) wait until the device has confirmed them: pad in before gain up,
+  gain down before pad out. A device that does not confirm keeps the
+  raising change unsent. The high-pass filter does neither and goes at
+  once.
+- *Phantom power* changes a device only (a) for an operator's own phantom
+  edit, committed as a transaction of its own while this engine pushes the
+  target (the host's client path hands it to `Preamps::phantom_action`),
+  and (b) for the re-push to a device that rebooted (a new boot number) of
+  phantom on, when this engine had confirmed phantom on on that device in
+  this run while the show agreed and the show still says on. An action
+  stays in force for 10 s (`PHANTOM_WINDOW`) while the device does not
+  confirm it, with the same back-off; then it lapses, as a switch long
+  after the press would surprise. Phantom on waits until gain, pad and
+  high-pass are confirmed; phantom off goes at once. Every other way the
+  show's phantom power comes to differ from the device's (a show load, a
+  new show, an upload, a recall or its undo, a paste, a template or
+  preset, a follower that applies the main's show, an ownership change, a
+  takeover, a new or retargeted preamp, a route change, an engine start)
+  switches nothing in either direction: the report gives
+  `phantom_differs`, and the UI offers the held press to apply the show's
+  value. A preamp that leaves the show, or a target that this engine stops
+  pushing, forgets its confirmed state.
+- *What a show load does to a device*: the owner in control pushes the new
+  show's gain, pad and high-pass in the safe order above, and leaves
+  phantom power as the device has it. A scene recall and its undo change
+  gain and pad the same way. A takeover pushes the new engine's show (the
+  same values, normally, so nothing changes) and no phantom. A device that
+  reboots gets gain, pad and high-pass again, then the confirmed phantom
+  power. A link outage pushes nothing; the values that wait are sent again
+  when the device answers.
+
+**Ownership** (decision 11). A protected pair is one owner. The pair owns
+a target when the device names this controller's identity as its holder,
+or names no holder and the host setting `preamp_owner` names it
+(`HostChange::PreampOwner`, 13, the whole list; host settings key 14; the
+`preamps` file of the data directory). Only the engine of the pair that is
+in control pushes, and only to a target that its own setting names; the
+engine that follows pushes nothing, and neither compensates a step of a
+target that the pair owns. Give both engines of a pair the same owner
+list. With no owner set the host changes no device. Who may set a Phonon
+input is the device's rule too; that schema is Phonon's.
 
 **Report.** Host report key 9 lists each target that the backend knows:
 the target, its name, the engine inputs that it feeds, the offer, the true
-values (absent: the device does not answer) and `owner`. A UI finds a
-channel's preamp from the input of its active source.
+values (absent: the device does not answer), `owner` (this engine pushes
+it), `unconfirmed` (key 6: values that the device has not confirmed after
+1 s, or that wait behind one) and `phantom_differs` (key 7: the show's
+phantom power while this engine is the owner and the device's differs). A
+UI finds a channel's preamp from the input of its active source.
 
 **Fake device.** `FakePreamps` has N preamps on the first N engine inputs
 (`Local { device: "lambda-fake-preamps", input }`) with Phonon's ranges
 (gain 5.6 dB, then 13.6 to 68.6 dB in 1 dB steps; pad; phantom with a
-0.5 s ramp; high-pass 20 to 400 Hz) and test switches: off the network
-and back at the boot state, held by another controller, refusing values,
-and a gain step by another controller of X dB at media time T
-(`step_gain`). Its media time is the engine input frame count.
-`HostConfig::fake_preamps` makes it the backend; `lambda-engine serve
---fake-preamps N` and the desktop app's `--fake-preamps N` are
-development options for it.
+0.5 s ramp; high-pass 20 to 400 Hz) and test switches: a link outage
+(`set_online`: it keeps its values), a reboot (boot state, new boot
+number), held by another controller, refusing values, losing every set,
+a gain that applies some time after its set while the pad applies at once
+(`set_gain_lead`, so a test sees a wrong order), and a gain step by
+another controller of X dB at media time T (`step_gain`). Its media time
+is the engine input frame count. `HostConfig::fake_preamps` makes it the
+backend; `lambda-engine serve --fake-preamps N` and the desktop app's
+`--fake-preamps N` are development options for it.
 
 **Gain compensation** (package F2). When another controller (the gain
 owner) steps the analogue gain of a target, the backend reports the old
@@ -2425,31 +2483,42 @@ gain, the new gain and the engine input frame N of the first sample at the
 new gain (`GainStep`). An engine that does not own the target applies the
 opposite digital gain to each engine input that the target feeds, from
 frame N exactly, as a step with no ramp. The owner does not compensate: it
-hears its own change.
+hears its own change; nor does the other engine of its protected pair.
 
 - *Where the offset lives.* Not in the channel trim: a scene or an edit
   would write over it, and ±24 dB cannot follow the device's range. The
   host's `Preamps` keeps one offset per engine input (dB, rounded to
-  0.01 dB; steps that cancel leave none), outside the show. The lead
+  0.01 dB; steps that cancel leave none; at most the device's gain span
+  either way, 63 dB for Phonon), outside the show. The lead
   applies it to the input block before any task reads it, so every channel
   that reads the input (an input split: all of them) gets the same gain.
 - *How it crosses.* `Preamps::take_gains` turns each change into an
   `InputGain { input, gain, at, ramp }` (linear gain; `at` is
   `GainAt::Frame(N)` or `GainAt::Next`). `EngineControl::set_input_gain`
-  queues it and sends it on its own control-to-lead ring (`INPUT_GAIN_RING`,
-  256 records, `Copy`, so a pop frees nothing); a full ring keeps the rest
-  for the next tick, in order. A frame more than 2 s ahead of the frames
-  that the lead took becomes `Next`: such a time is wrong, and it would hold
-  every record behind it. In `Lead::take_input`, after the input copy, the
-  lead applies every record whose frame is before the end of the block, in
-  ring order: the gain before the record runs to its frame in the block,
-  the new gain from there. A record for a later block stays at the front of
-  the ring, with the records behind it. The gain state is one
-  preallocated entry per engine input in the lead, not in a plan, so it
-  survives plan swaps. At unity with no ramp the lead does no
-  multiplication, so an engine with no offset renders today's samples bit
-  for bit (the golden render keeps its hash). The offline engine has the
-  same API (`Offline::control_mut().set_input_gain`).
+  refuses a gain that is not finite or is outside ±72 dB
+  (`InputGain::is_sane`, `MAX_INPUT_GAIN_DB`), so no caller can put Inf or
+  NaN into the audio; the lead drops such a record too. It queues the rest
+  and sends them on their own control-to-lead ring (`INPUT_GAIN_RING`, 256
+  records, `Copy`, so a pop frees nothing). A frame more than 2 s ahead of
+  the frames that the lead took becomes `Next`: such a time is wrong. The
+  lead has one slot per engine input for that input's next record of a
+  later block, so records of different inputs do not hold each other; the
+  control side sends an input's next record only after the frame of its
+  last one has run, so the slot is free (records of one input stay in
+  order, and an input's clear waits only behind its own step). Due records
+  of one input that wait (the ring was full) fold into the last one, which
+  holds the input's whole offset; more than 8 waiting records of one input
+  fold into one from the next block; folded records count as late. In
+  `Lead::take_input`, after the input copy, the lead first applies the
+  slot records that are due, then takes at most 64 records from the ring
+  (`INPUT_GAINS_PER_BLOCK`), so a burst cannot make it miss its deadline:
+  a due record applies, the gain before it running to its frame in the
+  block and the new gain from there; a later one goes to its input's slot.
+  The gain state and the slots are preallocated per engine input in the
+  lead, not in a plan, so they survive plan swaps. At unity with no ramp
+  the lead does no multiplication, so an engine with no offset renders
+  today's samples bit for bit (the golden render keeps its hash). The
+  offline engine has the same API (`Offline::control_mut().set_input_gain`).
 - *Late reports.* A record for a frame that the lead has taken applies
   from the first frame of the next block. The lead counts it
   (`RuntimeCounters::late_gains`) and keeps the largest lateness in frames
@@ -2461,17 +2530,23 @@ hears its own change.
   app records, at each cycle that the engine takes, the presentation time
   of the engine's input frame 0 (`tunnel::FrameMap`; `IoSide::next_frame`),
   so a dropped cycle (an overrun) has no frames.
-- *Reference.* An offset is 0 when the engine starts, when the device
-  joins or comes back, and when the target stops feeding the input (a
-  route change): the gain at that time is the reference. A report for an
-  input that no channel reads still changes its offset.
+- *Reference.* An offset is 0 when the engine starts. It clears when the
+  device reports a new boot number or a restore step (the owner's first
+  gain after a boot), and when the engine input gets another source (a
+  route change), in the pass that sees the change: the gain at that time
+  is the reference, and a step of the old source in that pass does not
+  reach the input. A link outage keeps every offset: the device did not
+  change its gain. A report for an input that no channel reads still
+  changes its offset.
   `HostRequest::ClearCompensation(input)` sets an offset back to 0 over
   10 ms (`CLEAR_RAMP`, a linear ramp): the gain now becomes the reference.
   An engine restart loses every offset; the new engine's inputs start at
-  unity.
+  unity. Without its backend (`Preamps::remove_backend`) the part clears
+  every offset.
 - *Report.* Host report key 30 (`CompensationReport`): each engine input
-  whose offset is not 0, and the late count and largest lateness of the
-  running engine. Absent while there is neither.
+  whose offset is not 0, the late count and largest lateness of the
+  running engine, and the device reports that the host dropped
+  (`rejected`). Absent while there is none of them.
 
 **Phonon over Tunnel, a draft** (package F3, decision 12).
 `preamp::PhononDraft` speaks Lambda's draft schema
@@ -2479,20 +2554,28 @@ hears its own change.
 Tunnel product channel, namespace 6, which the Tunnel and Phonon change
 proposal asks for and which neither has accepted. It finds Phonons in the
 registry (a source endpoint of a device whose model starts with
-"Phonon"), the engine inputs that each Phonon input feeds from the routes
-into "Lambda inputs", and the flow latencies from the flows; it reads them
-again every second. It subscribes to each active Phonon every second, with
-this engine's owned inputs as claims; a `hello` with a new boot number, a
-subscribe that cannot be delivered, or an inactive endpoint makes every
-input of that Phonon read offline, so the owner pushes everything again,
-phantom last, when its state comes back. A `gain-step` becomes a
-`GainStep`, except a restore (the owner's first gain set after a boot),
-whose gain is the new reference. The host starts it only with
+"Phonon", at most 64 inputs), the engine inputs that each Phonon input
+feeds from the routes into "Lambda inputs" (read every 250 ms), and the
+flow latencies from the flows (every second). It subscribes to each
+active Phonon every second under this engine's controller identity
+(`owner_identity`: the "Lambda inputs" endpoint ID of a standalone engine;
+one identity from the protected group for both engines of a pair), with
+the inputs that the pair owns as claims, so the engine in control pushes
+after a takeover with no new claim. Each state report carries the boot
+number of the last `hello`. A subscribe that cannot be delivered, or an
+inactive endpoint, makes every input of that Phonon read offline; its
+boot number and values stay. A `gain-step` becomes a `GainStep`; a restore
+(the owner's first gain set after a boot) is a report whose gain is the
+new reference. Every message is checked: one that does not decode, names
+an input that the Phonon does not have, or holds a gain or high-pass
+outside the offer is dropped and counted. The host starts it only with
 `HostConfig::phonon_draft` (`lambda-engine serve --phonon-draft on`, a
 development option, off by default and ignored with `--fake-preamps`), on
 the Tunnel clock, once the Tunnel device is adopted; a new Tunnel device
-gets a new backend. The tests run it against a simulated Phonon on
-`tunnel-device`'s simulated product channel (`tests/phonon_draft_sim.rs`).
+gets a new backend. Each control pass removes it, and clears every offset
+that it made, while the show is not on the Tunnel clock. The tests run it
+against a simulated Phonon on `tunnel-device`'s simulated product channel
+(`tests/phonon_draft_sim.rs`).
 
 ## 9. Applications
 
@@ -2907,8 +2990,10 @@ a unit file and a README; it needs the glibc version that the README names.
   packages F2 and F3, section 8.10). The offset is a gain of the engine
   input, applied by the lead before every task, on its own ring: a plan
   slot would not survive a plan swap, and the trim belongs to the show.
-  Records apply in order, so a record for a later block holds the ones
-  behind it; a frame more than 2 s ahead applies at once. The Phonon
+  The records of one input apply in order; each input has its own slot
+  in the lead for a record of a later block, so inputs do not hold each
+  other (review of the same day); a frame more than 2 s ahead applies at
+  once. The Phonon
   backend is built against Lambda's own draft of the schema
   (`docs/preamp-phonon-draft.md`), marked as a draft, behind a development
   option. The draft adds three things to the proposal's `gain-step` sketch:
@@ -2921,6 +3006,28 @@ a unit file and a README; it needs the glibc version that the README names.
   boxes (no single standard), a test against real Phonon firmware (none
   exists), and an owner claim that the device enforces (open in the
   draft).
+- Preamp safety (14 November 2026, review of packages F1 to F3). Phantom
+  power follows only an operator's own phantom edit (a transaction of its
+  own) and the re-push of a confirmed state after a reboot; every other
+  difference is reported, never pushed, in both directions, as turning
+  phantom off mid-show is unsafe too. The choices that cannot hurt
+  equipment or ears: an unconfirmed phantom action lapses after 10 s; a
+  reboot re-pushes phantom on only where this engine confirmed it on while
+  the show agreed, and the show still says on (an engine that took over
+  has no such state, so the operator applies it); phantom on waits for
+  gain and pad, phantom off does not; the host sends a change that lowers
+  the level first and holds a raising one until the device confirms it;
+  a value counts as pushed only on the device's report, with a back-off
+  from 1 s to 8 s. "Keep the device's 48 V" sets the show to the device's
+  value with a phantom edit that switches nothing. Compensation is bounded
+  at each layer: device reports against the offer, an offset to the
+  device's gain span, an engine input gain to ±72 dB. A pair's controller
+  identity comes from the protected group number, which both engines
+  share and which is unique in one Tunnel system. Not closed: a route
+  change reaches the compensation up to 250 ms plus one registry query
+  late (Tunnel gives no route-change notice with a media time); a gain
+  that a device reports as confirmed before it is in effect would defeat
+  the order (the draft asks Phonon to report a gain once in effect).
 - Presets (9 November 2026, plan P3 item 3f): presets live in the engine's
   data directory, not in the show, so every show on that engine has them,
   with export (`Get`) and import (`Save`) of one CBOR document. A recall
