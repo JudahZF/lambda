@@ -121,6 +121,14 @@ capabilities = {
   ? 14 => editor-mode,                        ; how it shows plug-in editors; absent: it does not
   ? 15 => f32,                                ; largest channel alignment delay, ms; the engine
                                               ; clamps a larger value; absent: 10 (the Qubit role)
+  ? 20 => loudness-support,                   ; meters of the metered taps; absent: none (the
+                                              ; Qubit role); the show keeps its taps
+}
+
+; How the engine meters the metered taps of the show (spec/dsp/meters.md).
+loudness-support = {
+  0 => u8,                                    ; most metered taps at a time
+  1 => u16,                                   ; goniometer pairs in a meter frame
 }
 
 ; Screen: the editor is a window on the engine's screen. Stream: the engine
@@ -158,6 +166,9 @@ request = [0, subscribe]
         / [8, host-request]                   ; Host: the host answers it, also while following
         / [9, preset-request]                 ; Preset: never changes the show; also while following
         / [10]                                ; ClearSolo: every solo off in one delta; Committed
+        / [14, loudness-request]              ; Loudness: start, stop or reset a metered tap;
+                                              ; Done, or Failed(unsupported) for a tap that the
+                                              ; show does not meter; not in the show
 
 state-mode = [0]                              ; Off
            / [1]                              ; Snapshot
@@ -174,6 +185,16 @@ subscribe = {
   ? 7 => spectrum-tap,                        ; spectrum of one tap; absent: none
   ? 8 => fx-id,                               ; key listen: this instance's filtered key on
                                               ; the cue bus; absent: none
+  ? 12 => bool,                               ; meters of every metered tap; absent: false
+  ? 13 => loudness-tap,                       ; goniometer of one metered tap; absent: none
+}
+
+loudness-action = &( start: 0, stop: 1, reset: 2 )
+
+loudness-request = {
+  0 => loudness-tap,
+  1 => loudness-action,                       ; stop holds I and LRA; reset clears them and
+                                              ; the held true peak
 }
 
 transaction = {
@@ -501,6 +522,31 @@ meter-frame = {
   ? 2 => [* f32],                             ; peak of each I/O output channel
   ? 3 => [* fx-meters],                       ; subscribed FX that run
   ? 4 => spectrum,                            ; the subscribed tap
+  ? 5 => [* loudness-meter],                  ; every metered tap, in show order (subscribe 12)
+  ? 6 => goniometer,                          ; the subscribed metered tap (subscribe 13)
+}
+
+; The meters of a metered tap (spec/dsp/meters.md). Loudness in LUFS and
+; LU, true peaks in dBTP; -inf is silence or no value yet. LUFS is not a
+; sound level.
+loudness-meter = {
+  0 => loudness-tap,
+  1 => f32,                                   ; momentary loudness, 400 ms
+  2 => f32,                                   ; short-term loudness, 3 s
+  3 => f32,                                   ; integrated loudness since the reset, gated
+  4 => f32,                                   ; loudness range since the reset, LU
+  5 => [1*2 f32],                             ; true peak per side since the last frame
+  6 => [1*2 f32],                             ; held true peak per side since the reset
+  ? 7 => f32,                                 ; correlation, -1..1; absent: a mono tap
+  8 => bool,                                  ; running: I and LRA take blocks
+  ? 9 => u64,                                 ; frames dropped (full ring); absent: 0
+}
+
+; The latest thinned (left, right) pairs, oldest first: L, R, L, R... each a
+; signed byte (two's complement), round(127 * clamp(x, -1, 1)).
+goniometer = {
+  0 => loudness-tap,
+  1 => bstr,
 }
 
 dsp-time = [mean: u32, max: u32]              ; ns
@@ -763,6 +809,23 @@ show = {
   ? 20 => [* soft-key],                       ; operator order, at most 24; absent: none
   ? 21 => generator,                          ; absent: the default generator
   ? 22 => talkback,                           ; absent: the default talkback
+  ? 24 => loudness,                           ; absent: no metered tap, no marks
+}
+
+; The metered taps of the show (spec/dsp/meters.md): the engine measures
+; their loudness, true peak and correlation for the whole show, with no
+; client connected. Edits 72 and 73 change them; no plan.
+loudness-tap = [strip-ref, meter-tap]
+
+loudness = {
+  ? 0 => [* loudness-tap],                    ; at most 4, each once; absent: none
+  ? 1 => loudness-marks,                      ; absent: no marks
+}
+
+; Marks that a view draws; the engine enforces neither.
+loudness-marks = {
+  ? 0 => f32,                                 ; loudness target, LUFS, -60..0
+  ? 1 => f32,                                 ; true-peak limit, dBTP, -24..0
 }
 
 ; The signal generator and talkback (spec/dsp/generator.md). Each is one
@@ -1284,6 +1347,9 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
                                               ; values into the scenes; [] is every scene
                                               ; that is not locked; a named locked scene
                                               ; refuses the edit; no plan
+     / [72, loudness-tap, bool]               ; SetLoudnessTap: true adds at the end, false
+                                              ; removes; no plan
+     / [73, loudness-marks]                   ; SetLoudnessMarks; no plan
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -1342,3 +1408,5 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [54, signal, bus-id]                    ; DuplicateSignalBus
             / [58, fx-id]                             ; FxRule: an FX twice in a scope, or a group
                                                       ; other than inserts
+            / [62, u32]                               ; LoudnessTaps: more than 4, or one twice
+            / [63]                                    ; LoudnessMark: out of range

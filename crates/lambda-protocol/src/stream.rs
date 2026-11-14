@@ -1,10 +1,11 @@
 //! Messages that the engine pushes: deltas, meters and telemetry.
 
-use lambda_model::{Change, FxId, StripRef};
+use lambda_model::{Change, FxId, MeterTap, StripRef};
 use minicbor::{Decode, Encode};
 
 use crate::Revision;
 use crate::aes67::Aes67Telemetry;
+use crate::loudness::{Goniometer, LoudnessMeter};
 use crate::plugin::PluginLive;
 
 /// A committed change and the new revision, from any client, MIDI, OSC or
@@ -54,24 +55,6 @@ pub struct StripMeters {
     /// Key 4: the gain reduction of the strip's FX that report it.
     #[n(4)]
     pub reduction: Vec<FxReduction>,
-}
-
-/// A meter tap of a strip (`spec/dsp/base.md`, "Engine meters"). CDDL
-/// `meter-tap`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
-#[cbor(index_only)]
-pub enum MeterTap {
-    /// Channel: after source selection, before trim. Bus: the summed
-    /// sources, before the inserts.
-    #[n(0)]
-    Input,
-    /// After the inserts, before mute.
-    #[n(1)]
-    PreFader,
-    /// After mute and fader: before pan on a mono strip, after balance on a
-    /// stereo strip.
-    #[n(2)]
-    PostFader,
 }
 
 /// One meter value of an FX kind (`lambda_dsp::MeterDesc`). CDDL
@@ -211,6 +194,13 @@ pub struct MeterFrame {
     /// Key 4: the spectrum of the subscribed tap.
     #[n(4)]
     pub spectrum: Option<Spectrum>,
+    /// Key 5: the meters of every metered tap of the show, in show order,
+    /// if the client subscribes to them ([`crate::Subscribe::loudness`]).
+    #[cbor(n(5), default, skip_if = "Vec::is_empty")]
+    pub loudness: Vec<LoudnessMeter>,
+    /// Key 6: the goniometer of the subscribed metered tap.
+    #[n(6)]
+    pub goniometer: Option<Goniometer>,
 }
 
 /// DSP time over a report interval. CDDL `dsp-time`: `[mean, max]`.

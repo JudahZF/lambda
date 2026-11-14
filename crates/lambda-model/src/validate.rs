@@ -12,6 +12,7 @@ use crate::error::ModelError;
 use crate::fx::{MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES};
 use crate::id::{BusId, FxId, ObjectRef, StripRef};
 use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
+use crate::loudness::{LOUDNESS_TARGET_LUFS, MAX_LOUDNESS_TAPS, TRUE_PEAK_LIMIT_DB};
 use crate::param::{BusParam, ChannelParam, CueParam, ParamRef, ParamValue, ValueSpec};
 use crate::patch::DirectTap;
 use crate::scene::{GroupSet, RecallScope, StripSet};
@@ -80,7 +81,33 @@ impl Show {
         }
         self.check_scope(&self.safes)?;
         self.check_midi()?;
-        self.check_soft_keys()
+        self.check_soft_keys()?;
+        self.check_loudness()
+    }
+
+    /// The metered taps: at most [`MAX_LOUDNESS_TAPS`], each once, each on a
+    /// strip of the show; and the marks in their ranges.
+    fn check_loudness(&self) -> Result<(), ModelError> {
+        let taps = &self.loudness.taps;
+        let repeated = (taps.iter().enumerate()).any(|(i, tap)| taps[..i].contains(tap));
+        if taps.len() > MAX_LOUDNESS_TAPS || repeated {
+            return Err(ModelError::LoudnessTaps(
+                u32::try_from(taps.len()).unwrap_or(u32::MAX),
+            ));
+        }
+        for tap in taps {
+            self.strip(tap.strip)?;
+        }
+        let marks = self.loudness.marks;
+        let inside = |value: Option<f32>, (low, high): (f32, f32)| {
+            value.is_none_or(|value| (low..=high).contains(&value))
+        };
+        if !inside(marks.target_lufs, LOUDNESS_TARGET_LUFS)
+            || !inside(marks.true_peak_db, TRUE_PEAK_LIMIT_DB)
+        {
+            return Err(ModelError::LoudnessMark);
+        }
+        Ok(())
     }
 
     /// The mono input connections that the sends into `bus` use. A source

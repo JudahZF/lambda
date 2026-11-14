@@ -1,12 +1,13 @@
 //! Client requests.
 
 use lambda_model::{
-    ClockSource, Edit, FxId, ParamSet, Ramp, RecallScope, SceneId, ShowId, Starter, StripRef,
+    ClockSource, Edit, FxId, LoudnessTap, ParamSet, Ramp, RecallScope, SceneId, ShowId, Starter,
+    StripRef,
 };
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::{Decode, Encode};
 
-use crate::{PluginRequest, PresetRequest, Revision, RunId, SpectrumTap};
+use crate::{LoudnessRequest, PluginRequest, PresetRequest, Revision, RunId, SpectrumTap};
 
 /// A request ID, chosen by the client. The response echoes it. CDDL
 /// `request-id`.
@@ -81,6 +82,15 @@ pub struct Subscribe {
     /// it or when the client goes.
     #[n(8)]
     pub listen: Option<FxId>,
+    /// Key 12: true for the meters of every metered tap of the show
+    /// ([`crate::LoudnessMeter`]).
+    #[cbor(n(12), default, skip_if = "std::ops::Not::not")]
+    pub loudness: bool,
+    /// Key 13: the metered tap whose goniometer the client wants
+    /// ([`crate::Goniometer`]). A tap that the show does not meter sends
+    /// none.
+    #[n(13)]
+    pub goniometer: Option<LoudnessTap>,
 }
 
 /// Structural edits that commit together or not at all. CDDL
@@ -315,6 +325,9 @@ pub enum Request {
     /// current revision and no delta when no strip is soloed.
     #[n(10)]
     ClearSolo,
+    /// Starts, stops or resets the meters of a metered tap.
+    #[n(14)]
+    Loudness(#[n(0)] LoudnessRequest),
 }
 
 /// A request that the engine's host answers. CDDL `host-request`.

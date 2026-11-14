@@ -1312,3 +1312,72 @@ fn a_move_onto_an_fx_swaps_the_two() {
     assert_eq!(show, before);
     show.validate().unwrap();
 }
+
+/// Metered taps (decision 6 of the console features plan): the main
+/// starters meter main after its fader, a show holds at most 4 taps, each
+/// once, a mark stays in its range, and a removed strip leaves the list.
+#[test]
+fn metered_taps_follow_their_rules() {
+    use lambda_model::{Edit, LoudnessMarks, LoudnessTap, MeterTap, ModelError, StripRef};
+
+    for starter in Starter::ALL {
+        let mut show = Show::new(
+            ShowId::generate(),
+            "New",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        show.apply(&starter.edits(2, 2).unwrap()).unwrap();
+        let expected: Vec<LoudnessTap> = show
+            .buses
+            .iter()
+            .filter(|bus| {
+                matches!(starter, Starter::MainOnly | Starter::FrontOfHouse) && bus.name == "Main"
+            })
+            .map(|bus| LoudnessTap {
+                strip: StripRef::Bus(bus.id),
+                tap: MeterTap::PostFader,
+            })
+            .collect();
+        assert_eq!(show.loudness.taps, expected, "{starter:?}");
+    }
+
+    let mut show = Show::new(
+        ShowId::generate(),
+        "New",
+        SampleRate::Hz48000,
+        ClockSource::Tunnel,
+    );
+    show.apply(&Starter::FrontOfHouse.edits(8, 2).unwrap())
+        .unwrap();
+    let ids: Vec<_> = show.channels.iter().map(|channel| channel.id).collect();
+    let tap = |index: usize| LoudnessTap {
+        strip: StripRef::Channel(ids[index]),
+        tap: MeterTap::PreFader,
+    };
+    let add = |tap| Edit::SetLoudnessTap { tap, on: true };
+    show.apply(&[add(tap(0)), add(tap(0)), add(tap(1)), add(tap(2))])
+        .unwrap();
+    assert_eq!(show.loudness.taps.len(), 4, "adding a tap twice keeps one");
+    assert_eq!(
+        show.clone().apply(&[add(tap(3))]),
+        Err(ModelError::LoudnessTaps(5))
+    );
+    let loud = LoudnessMarks {
+        target_lufs: Some(6.0),
+        true_peak_db: None,
+    };
+    assert_eq!(
+        show.clone().apply(&[Edit::SetLoudnessMarks(loud)]),
+        Err(ModelError::LoudnessMark)
+    );
+    let gone = ids[1];
+    show.apply(&[Edit::RemoveChannel(gone)]).unwrap();
+    assert!(
+        show.loudness
+            .taps
+            .iter()
+            .all(|tap| tap.strip != StripRef::Channel(gone))
+    );
+    assert_eq!(show.loudness.taps.len(), 3);
+}

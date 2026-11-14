@@ -501,3 +501,58 @@ mod tests {
         }
     }
 }
+
+/// Codec for an optional `f32` as [`float`] encodes it. Use it with
+/// `has_nil`: `None` leaves the key out, and a missing key decodes as
+/// `None`.
+#[allow(
+    clippy::ref_option,
+    reason = "the derive passes the field by reference"
+)]
+pub mod opt_float {
+    use minicbor::decode::{Decoder, Error as DecodeError};
+    use minicbor::encode::{Encoder, Error as EncodeError, Write};
+
+    use super::float;
+
+    /// Encodes `value`; `None` as null.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &Option<f32>,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        match value {
+            Some(value) => float::encode(value, e, ctx),
+            None => e.null().map(|_| ()),
+        }
+    }
+
+    /// Decodes a value or null.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<Option<f32>, DecodeError> {
+        if d.datatype()? == minicbor::data::Type::Null {
+            d.null()?;
+            Ok(None)
+        } else {
+            float::decode(d, ctx).map(Some)
+        }
+    }
+
+    /// The value of a missing key.
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<Option<f32>> {
+        Some(None)
+    }
+
+    /// True if the key is left out.
+    pub fn is_nil(value: &Option<f32>) -> bool {
+        value.is_none()
+    }
+}

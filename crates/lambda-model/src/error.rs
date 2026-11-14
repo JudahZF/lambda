@@ -405,4 +405,14 @@ pub enum ModelError {
     #[error("a scope rule for {0:?} is not valid")]
     #[n(58)]
     FxRule(#[n(0)] FxId),
+    /// The show has more metered taps than a show may hold, or names a tap
+    /// twice.
+    #[error("the show has {0} metered taps, or one twice")]
+    #[n(62)]
+    LoudnessTaps(#[n(0)] u32),
+    /// A loudness target or a true-peak limit is not finite or is out of
+    /// its range.
+    #[error("a loudness mark is out of range")]
+    #[n(63)]
+    LoudnessMark,
 }
