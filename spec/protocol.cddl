@@ -713,7 +713,8 @@ redundancy-state = &( in-control: 0,          ; accepts edits
                       following: 1 )          ; follows the engine in control; refuses edits
 
 not-ready = [0, tstr]                         ; Link: no link to the engine in control, why
-          / [1]                               ; Syncing: waits for a snapshot
+          / [1]                               ; Syncing: waits for a snapshot, or its audio
+                                              ; side has not installed the last change yet
           / [2, tstr]                         ; Diverged: a change did not apply, why
           / [3]                               ; Inventory: FX kinds or plug-ins differ
           / [4, control: u32, own: u32]       ; Latency: declared latencies differ, samples

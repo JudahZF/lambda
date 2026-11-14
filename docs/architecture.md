@@ -2684,7 +2684,9 @@ a unit file and a README; it needs the glibc version that the README names.
   chosen, because the programme would swell for the fill. The fade tests
   also require each output to come back to what a new engine with the
   edited show plays. `EngineControl::installed_revision` (section 5) is
-  for redundancy; the host does not use it yet. Not done: a key listen
+  for redundancy: an engine that follows is not ready (`not-ready` 1,
+  Syncing) while its audio side has not installed the last change, so a
+  hand-over in those milliseconds is refused and asked again. Not done: a key listen
   that ends by a new subscription or a disconnect still cuts the key
   (the cue sources fade back); a change of a send's tap parameter
   switches at the next frame, as before.

@@ -471,8 +471,15 @@ impl EngineControl {
     /// fade installs some milliseconds after its commit (architecture
     /// section 5, "Recompile"). It reads the lead's installed plan ID, an
     /// atomic, so the audio path takes no lock. No allocation.
+    ///
+    /// Before the lead's first block nothing plays and a plan installs at
+    /// once when the lead starts, so the result is the show revision.
     pub fn installed_revision(&self) -> Revision {
-        let installed = self.link.installed();
+        let counters = self.link.counters();
+        if counters.blocks == 0 {
+            return self.revision;
+        }
+        let installed = counters.installed;
         (self.plan_revisions.iter())
             .find(|&&(plan, _)| plan > installed)
             .map_or(self.revision, |&(_, revision)| {

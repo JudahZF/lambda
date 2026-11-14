@@ -135,7 +135,9 @@ pub enum NotReady {
     #[n(0)]
     Link(#[n(0)] String),
     /// The engine waits for a snapshot of the show of the engine in
-    /// control.
+    /// control, or its audio side has not installed the last change yet
+    /// (a plan with a strip fade installs some milliseconds after its
+    /// commit).
     #[n(1)]
     Syncing,
     /// The engine did not apply a change of the engine in control, for

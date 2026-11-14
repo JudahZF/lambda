@@ -255,6 +255,15 @@ impl Redundancy {
                 &*control
             });
             follower.not_ready(&mut self.not_ready);
+            // A plan with a strip fade installs some milliseconds after
+            // its commit: until then the audio side runs the show before
+            // the last change, so the engine does not count as ready.
+            if let Some(control) = control
+                && control.installed_revision() != control.revision()
+                && !self.not_ready.contains(&NotReady::Syncing)
+            {
+                self.not_ready.push(NotReady::Syncing);
+            }
             // The capabilities of the other engine are those of its last
             // link. While the link is down they can be stale (it may be
             // dead), so they are compared only on an open link.
