@@ -1,5 +1,6 @@
 //! Remote preamps in the host report: what each known target offers, its
-//! true state, and whether this engine changes it.
+//! true state, whether this engine changes it, and the gain compensation
+//! of the engine inputs.
 
 use lambda_model::{IoChannel, PreampTarget, PreampValues};
 use minicbor::{Decode, Encode};
@@ -112,4 +113,35 @@ pub struct PreampReport {
     /// device takes its values. False: the values are read-only here.
     #[n(5)]
     pub owner: bool,
+}
+
+/// The gain compensation of the engine inputs: the offset of each input
+/// that has one, and the reports that came late. The host keeps the
+/// offsets outside the show. CDDL `compensation-report`.
+#[derive(Clone, Debug, Default, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct CompensationReport {
+    /// Key 0: each engine input whose offset is not 0, in input order.
+    #[n(0)]
+    pub offsets: Vec<InputOffset>,
+    /// Key 1: gain steps whose compensation the engine applied after the
+    /// step's frame: at the next block instead. From engine start.
+    #[n(1)]
+    pub late: u64,
+    /// Key 2: the most frames by which one of them came late.
+    #[n(2)]
+    pub late_frames: u64,
+}
+
+/// The compensation offset of one engine input. CDDL `input-offset`.
+#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+#[cbor(array)]
+pub struct InputOffset {
+    /// The engine input.
+    #[n(0)]
+    pub input: IoChannel,
+    /// The digital gain that the engine applies to it, dB: the opposite of
+    /// the analogue gain steps since the reference.
+    #[cbor(n(1), with = "lambda_model::cbor::float")]
+    pub db: f32,
 }

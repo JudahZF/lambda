@@ -360,6 +360,11 @@ pub enum HostRequest {
     /// Answer: `Done`, then a new hello.
     #[n(4)]
     Restart,
+    /// Sets the gain compensation offset of an engine input back to 0
+    /// over 10 ms: the preamp's gain now is the new reference. Answer:
+    /// `Done`, also when the input had no offset.
+    #[n(25)]
+    ClearCompensation(#[n(0)] lambda_model::IoChannel),
 }
 
 /// One change of the host settings. CDDL `host-change`.
