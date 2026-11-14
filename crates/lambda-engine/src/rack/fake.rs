@@ -14,6 +14,10 @@
 //! a time over the rack's window is a miss), or change its latency, and
 //! then replace the worker ([`FakeRack::replace`]).
 //!
+//! A slot that is off ([`RackLane::switch`]) passes audio with no gain. A
+//! switch applies at once, or after a number of blocks
+//! ([`FakeRack::set_switch_wait`]: a slow `DeactivateSlot`).
+//!
 //! Every fake plug-in has an editor. It opens at once; a new worker closes
 //! it, as a real window dies with its worker. A test turns a knob in it
 //! with [`FakeRack::window_edit`]. The display text of the gain is its
@@ -29,7 +33,7 @@ use lambda_dsp::Width;
 use lambda_model::{FxId, PluginParamId, PluginPlatform, PluginRef};
 use lambda_protocol::{EditorState, ParamText, PluginLive, PluginParam};
 
-use super::{PluginNews, Publish, RackHost, RackLane, RackSpec, Read};
+use super::{PluginNews, Publish, RackHost, RackLane, RackSpec, Read, Switch};
 use crate::plan::Planar;
 
 /// The gain parameter of every fake plug-in.
@@ -148,6 +152,10 @@ impl RackHost for FakeRacks {
                     .unwrap_or_default()
             })
             .collect();
+        let off = (0..u8::BITS)
+            .zip(&rack.plugins)
+            .filter(|(_, fx)| fx.disabled)
+            .fold(0_u8, |off, (bit, _)| off | 1 << bit);
         let control = Arc::new(FakeRack {
             ids: rack.plugins.iter().map(|fx| fx.id).collect(),
             width: rack.width,
@@ -166,6 +174,9 @@ impl RackHost for FakeRacks {
             hung: AtomicBool::new(false),
             workers: AtomicU64::new(1),
             published: AtomicU64::new(0),
+            off: AtomicU32::new(u32::from(off)),
+            switch_wait: AtomicU32::new(0),
+            switches: AtomicU64::new(0),
         });
         self.shared().racks.push(Arc::clone(&control));
         let channels = rack.width.channels();
@@ -185,6 +196,7 @@ impl RackHost for FakeRacks {
                 latency: 0,
                 time: Duration::ZERO,
             }),
+            switching: None,
         })
     }
 
@@ -294,6 +306,12 @@ pub struct FakeRack {
     workers: AtomicU64,
     /// Requests published to this rack.
     published: AtomicU64,
+    /// The slots that the worker runs off, one bit per plug-in.
+    off: AtomicU32,
+    /// The blocks that each switch waits before it applies.
+    switch_wait: AtomicU32,
+    /// Switches applied.
+    switches: AtomicU64,
 }
 
 impl FakeRack {
@@ -378,6 +396,22 @@ impl FakeRack {
         self.published.load(Relaxed)
     }
 
+    /// The slots that the worker runs off: bit `i` for plug-in `i`.
+    pub fn off(&self) -> u8 {
+        u8::try_from(self.off.load(Relaxed)).unwrap_or(u8::MAX)
+    }
+
+    /// Each switch of slots waits `blocks` calls of [`RackLane::switch`]
+    /// before it applies, as a slow `DeactivateSlot` or `ActivateSlot`.
+    pub fn set_switch_wait(&self, blocks: u32) {
+        self.switch_wait.store(blocks, Relaxed);
+    }
+
+    /// The switches of slots that the worker applied.
+    pub fn switches(&self) -> u64 {
+        self.switches.load(Relaxed)
+    }
+
     fn lock_states(&self) -> std::sync::MutexGuard<'_, Vec<Vec<u8>>> {
         self.states.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -446,6 +480,8 @@ struct FakeLane {
     /// The worker generation that this lane uses.
     worker: u64,
     work: AtomicRefCell<Work>,
+    /// The switch that waits, and the calls that it still waits.
+    switching: Option<(u8, u32)>,
 }
 
 impl RackLane for FakeLane {
@@ -484,6 +520,29 @@ impl RackLane for FakeLane {
         Publish::Sent
     }
 
+    fn switch(&mut self, off: u8) -> Switch {
+        let control = &self.control;
+        if control.crashed.load(Relaxed) {
+            return Switch::Fault;
+        }
+        if u32::from(off) == control.off.load(Relaxed) {
+            self.switching = None;
+            return Switch::Done;
+        }
+        let wait = match self.switching {
+            Some((wanted, wait)) if wanted == off => wait,
+            _ => control.switch_wait.load(Relaxed),
+        };
+        if wait > 0 {
+            self.switching = Some((off, wait - 1));
+            return Switch::Waiting;
+        }
+        self.switching = None;
+        control.off.store(u32::from(off), Relaxed);
+        control.switches.fetch_add(1, Relaxed);
+        Switch::Done
+    }
+
     fn fresh_worker(&mut self) -> bool {
         let worker = self.control.workers.load(Relaxed);
         if worker == self.worker || self.control.crashed.load(Relaxed) {
@@ -503,10 +562,10 @@ impl RackLane for FakeLane {
         if work.slot != Slot::Requested {
             return;
         }
-        let bypass = work.bypass;
+        let passes = work.bypass | control.off();
         let gain = (0..u8::BITS)
             .zip(control.gains.iter())
-            .filter(|(bit, _)| bypass & (1 << bit) == 0)
+            .filter(|(bit, _)| passes & (1 << bit) == 0)
             .map(|(_, gain)| f32::from_bits(gain.load(Relaxed)))
             .product();
         let time = Duration::from_nanos(control.time_ns.load(Relaxed));

@@ -6,6 +6,15 @@
 //! rack, which the host makes ([`RackHost::open`]). This module has no OS
 //! code.
 //!
+//! # Disabled plug-ins
+//!
+//! A disabled plug-in stays in its rack as a slot that is off, while
+//! another plug-in of the rack is enabled: the rack keeps its workers, its
+//! lane and its latency. A disable or an enable fades the strip down; the
+//! new plan's rack then turns the slot off or on with
+//! [`RackLane::switch`], publishes nothing until the workers run the new
+//! slots, and holds the strip down until the new path is full.
+//!
 //! # One block
 //!
 //! The strip task reaches the rack in insert order. It reads the rack
@@ -130,6 +139,20 @@ pub enum Publish {
     Fault,
 }
 
+/// What a [`RackLane::switch`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    /// The workers run the slots as asked: every request that the engine
+    /// publishes from now on is processed so.
+    Done,
+    /// The host has not applied the slots yet. The engine asks again at the
+    /// next block and publishes nothing until then.
+    Waiting,
+    /// The worker failed. The engine closes the rack, as after
+    /// [`Read::Fault`].
+    Fault,
+}
+
 /// One rack's lane: its bank pair and the wake of its workers. The host
 /// makes it ([`RackHost::open`]); the engine calls it on DSP workers.
 ///
@@ -163,6 +186,12 @@ pub enum Publish {
 ///   replacement after a fault), and the lane has switched to that bank.
 ///   After a `Late` or `Fault`, the engine stops using the lane until this
 ///   returns true.
+/// - [`RackLane::switch`] asks the supervisor to turn slots off or on
+///   (`DeactivateSlot`, `ActivateSlot`) and says when the workers run them
+///   so. The engine calls it only between a read and the next publish, so
+///   no request is in flight; it publishes nothing until `Done`. A slot
+///   that is off passes audio and does no processing. A slot that comes on
+///   must play the show's values: write them after the activation.
 ///
 /// Dropping the lane (on the control thread) ends the rack: the host stops
 /// its workers.
@@ -177,6 +206,12 @@ pub trait RackLane: Send + Sync + 'static {
 
     /// True once after the host has installed a new worker and bank.
     fn fresh_worker(&mut self) -> bool;
+
+    /// Asks the workers to run plug-in `i` of the rack as a slot that is
+    /// off where bit `i` of `off` is set, and on where it is clear. Returns
+    /// [`Switch::Done`] once they run exactly that, also at once when they
+    /// do already.
+    fn switch(&mut self, off: u8) -> Switch;
 
     /// Wakes the rack's workers for the request that was just published.
     fn wake(&self);
@@ -204,7 +239,10 @@ pub struct RackSpec {
     /// while the schedule holds. The lane sends it as the read deadline.
     pub window: Duration,
     /// The plug-in instances in signal order, with their plug-in data,
-    /// state, values and bypass. Each has [`FxInstance::plugin`].
+    /// state, values and bypass. Each has [`FxInstance::plugin`]. A
+    /// disabled instance ([`FxInstance::disabled`]) is a slot that is off:
+    /// load it, keep it off, and keep its values for when it comes on
+    /// ([`RackLane::switch`]). At least one instance is enabled.
     pub plugins: Vec<FxInstance>,
 }
 

@@ -47,7 +47,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use lambda_engine::plan::Planar;
-use lambda_engine::rack::{PluginNews, Publish, RackHost, RackLane, RackSpec, Read};
+use lambda_engine::rack::{PluginNews, Publish, RackHost, RackLane, RackSpec, Read, Switch};
 use lambda_model::{FxId, PluginParamId, PluginRef, StripRef};
 use lambda_protocol::{EditorState, ParamText, PluginLive, PluginParam};
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
@@ -245,7 +245,11 @@ impl Plugins {
             0,
             Arc::clone(&recovery),
         )?;
-        let shared = Arc::new(LaneShared::default());
+        let off = (0..u8::BITS)
+            .zip(&spec.plugins)
+            .filter(|(_, fx)| fx.disabled)
+            .fold(0_u8, |off, (bit, _)| off | 1 << bit);
+        let shared = Arc::new(LaneShared::new(off));
         let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         lanes.retain(|(_, lane)| lane.strong_count() > 0);
         lanes.push((spec.strip, Arc::downgrade(&shared)));
@@ -370,6 +374,10 @@ impl RackLane for NoLane {
 
     fn fresh_worker(&mut self) -> bool {
         false
+    }
+
+    fn switch(&mut self, _off: u8) -> Switch {
+        Switch::Fault
     }
 
     fn wake(&self) {}

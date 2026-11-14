@@ -1,4 +1,21 @@
 //! The real-time state of one plug-in rack (see [`crate::rack`]).
+//!
+//! # Bypass
+//!
+//! While every plug-in is bypassed, the rack crossfades to its own delayed
+//! dry signal over 10 ms. The worker bypasses its slots itself, so the
+//! order matters: when the bypass turns on, the rack keeps sending the
+//! worker the bypass that it had until the crossfade ends, then sends the
+//! new one; when it turns off, the rack sends it at once and stays dry
+//! until the worker's output of that request leaves the wet delay (one
+//! block, then `reserve − latency` frames), then crossfades to wet.
+//!
+//! # Slots that are off
+//!
+//! When the plan's slots that are off ([`RackPlan::off`]) differ from what
+//! the worker runs, the rack asks the lane ([`RackLane::switch`]) after its
+//! read, publishes nothing and plays dry until the switch is done. The
+//! strip task holds the strip fade down meanwhile.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -10,10 +27,11 @@ use lambda_dsp::base::GainStage;
 use lambda_protocol::{RackFault, RackState, RackTime};
 
 use crate::rack::{
-    DRY_DELAY_CAPACITY, MEASURE_BLOCKS, Publish, RackLane, Read, WET_RECOVERY_BLOCKS,
+    DRY_DELAY_CAPACITY, MEASURE_BLOCKS, Publish, RackLane, Read, Switch, WET_RECOVERY_BLOCKS,
 };
 
 use super::Planar;
+use super::layout::RackPlan;
 use super::state::Compensation;
 
 /// The fade from the fallback to wet audio, in frames.
@@ -232,6 +250,21 @@ pub(super) struct Rack {
     /// signal while every plug-in is bypassed (`spec/dsp/base.md`, "Insert
     /// bypass").
     unbypassed: GainStage,
+    /// The bypass that the worker got last, one bit per slot.
+    sent: u8,
+    /// True if `sent` bypasses every enabled slot: the worker's output is
+    /// the dry signal.
+    worker_dry: bool,
+    /// Frames before the bypass share may rise again: the worker's first
+    /// output with its plug-ins on has not left the wet delay yet.
+    hold: u32,
+    /// The slots of the plan that are off, one bit per slot.
+    off: u8,
+    /// The slots that are on, one bit per slot.
+    on: u8,
+    /// The slots that are off as the worker runs them; `None` until the
+    /// lane says.
+    running: Option<u8>,
     stats: Arc<RackStats>,
 }
 
@@ -246,17 +279,21 @@ impl std::fmt::Debug for Rack {
 }
 
 impl Rack {
-    /// A rack of `channels` sides that waits for its first worker.
-    /// Allocates its buffers and delays.
+    /// The rack of `plan`, of `channels` sides, that waits for its first
+    /// worker. Allocates its buffers and delays.
     pub(super) fn new(
         rate: SampleRate,
         frames: usize,
         channels: usize,
-        reserve: u32,
-        window: Duration,
+        plan: &RackPlan,
         lane: Option<Box<dyn RackLane>>,
         stats: Arc<RackStats>,
     ) -> Self {
+        let (reserve, window) = (plan.reserve, plan.window);
+        let off = plan.off_mask();
+        let slots = (0..u8::BITS)
+            .take(plan.ids.len())
+            .fold(0_u8, |mask, bit| mask | 1 << bit);
         let declared = u32::try_from(frames)
             .unwrap_or(u32::MAX)
             .saturating_add(reserve);
@@ -286,15 +323,21 @@ impl Rack {
             dry_delay: (declared <= DRY_DELAY_CAPACITY).then(|| delays(declared)),
             mix: 0.0,
             unbypassed: GainStage::new(rate, 0.0),
+            sent: 0,
+            worker_dry: false,
+            hold: 0,
+            off,
+            on: slots & !off,
+            running: None,
             stats,
         }
     }
 
     /// Takes over the worker of `old`, the same rack in the plan before:
-    /// its lane, gate, counts and block times, and gives the lane this
-    /// plan's window.
+    /// its lane, gate, counts, block times, the bypass and the slots that
+    /// the worker has, and gives the lane this plan's window.
     /// With `same_delays` (same reserve and block) it also takes the delay
-    /// lines and the fade, so audio continues. No allocation.
+    /// lines and the fades, so audio continues. No allocation.
     pub(super) fn take_over(&mut self, old: &mut Self, same_delays: bool) {
         std::mem::swap(&mut self.lane, &mut old.lane);
         if self.window != old.window
@@ -309,11 +352,15 @@ impl Rack {
         self.blocks = old.blocks;
         self.latency = old.latency;
         self.over_reserve = old.latency > self.reserve;
+        self.sent = old.sent;
+        self.worker_dry = old.worker_dry;
+        self.running = old.running;
         if same_delays {
             std::mem::swap(&mut self.wet_delay, &mut old.wet_delay);
             std::mem::swap(&mut self.dry_delay, &mut old.dry_delay);
             std::mem::swap(&mut self.unbypassed, &mut old.unbypassed);
             self.mix = old.mix;
+            self.hold = old.hold;
         } else if !self.over_reserve {
             for delay in &mut self.wet_delay {
                 delay.set(self.reserve - self.latency);
@@ -334,17 +381,31 @@ impl Rack {
 
     /// Runs one block in place on `signal`: reads the last block's output,
     /// publishes this block's input, and writes wet audio or the fallback.
-    /// `bypass` has bit `i` set if plug-in `i` is bypassed; `all_bypassed`
-    /// crossfades to the delayed dry signal while the rack keeps running.
-    pub(super) fn process(&mut self, signal: &mut Planar, bypass: u8, all_bypassed: bool) {
+    /// `bypass` has bit `i` set if slot `i` is bypassed; `all_bypassed`
+    /// (every enabled slot) crossfades to the delayed dry signal while the
+    /// rack keeps running. Returns true while the rack waits for a switch
+    /// of its slots: then it publishes nothing and plays dry.
+    pub(super) fn process(&mut self, signal: &mut Planar, bypass: u8, all_bypassed: bool) -> bool {
         self.delay_dry(signal);
         self.published = false;
         self.read();
-        self.publish(signal, bypass);
+        let switching = self.switch();
+        if !switching {
+            let held = all_bypassed && self.unbypassed.settled() != Some(0.0);
+            self.publish(signal, if held { self.sent } else { bypass });
+        }
+        let wet_share = !all_bypassed && self.hold == 0;
         self.unbypassed
-            .set_gain_db(if all_bypassed { f32::NEG_INFINITY } else { 0.0 });
-        let wet = self.plays_wet();
-        self.write_output(signal, wet);
+            .set_gain_db(if wet_share { 0.0 } else { f32::NEG_INFINITY });
+        if switching {
+            self.play_dry(signal);
+        } else {
+            let wet = self.plays_wet();
+            self.write_output(signal, wet);
+        }
+        self.hold = self
+            .hold
+            .saturating_sub(u32::try_from(signal.frames()).unwrap_or(u32::MAX));
         self.stats.state.store(encode_state(self.state()), Relaxed);
         self.blocks += 1;
         if self.blocks >= self.period {
@@ -353,6 +414,31 @@ impl Rack {
                 u64::from(time.max_ns) << 32 | u64::from(time.p99_ns)
             });
             self.stats.time.store(packed, Relaxed);
+        }
+        switching
+    }
+
+    /// Asks the lane for the plan's slots when a worker runs other ones.
+    /// Runs after the read, so no request is in flight. True while the
+    /// lane has not applied them.
+    fn switch(&mut self) -> bool {
+        let (Some(lane), Gate::Open { pending: false }) = (&mut self.lane, self.gate) else {
+            return false;
+        };
+        if self.running == Some(self.off) {
+            return false;
+        }
+        match lane.switch(self.off) {
+            Switch::Done => {
+                self.running = Some(self.off);
+                false
+            }
+            Switch::Waiting => true,
+            Switch::Fault => {
+                count(&self.stats.faults);
+                self.close(RackFault::Worker);
+                false
+            }
         }
     }
 
@@ -377,6 +463,7 @@ impl Rack {
                         count(&self.stats.replacements);
                     }
                     self.valid = 0;
+                    self.running = None;
                     self.gate = Gate::Open { pending: false };
                 }
             }
@@ -401,7 +488,9 @@ impl Rack {
         }
     }
 
-    /// Publishes this block's input while a worker runs.
+    /// Publishes this block's input while a worker runs, with `bypass` for
+    /// the worker. A worker whose plug-ins come out of bypass makes the
+    /// bypass share wait until this request's output leaves the wet delay.
     fn publish(&mut self, signal: &Planar, bypass: u8) {
         let (Some(lane), Gate::Open { .. }) = (&mut self.lane, self.gate) else {
             return;
@@ -410,6 +499,13 @@ impl Rack {
             Publish::Sent => {
                 self.published = true;
                 self.gate = Gate::Open { pending: true };
+                let dry = bypass & self.on == self.on;
+                if self.worker_dry && !dry {
+                    let frames = u32::try_from(signal.frames()).unwrap_or(u32::MAX);
+                    self.hold = frames.saturating_add(self.reserve.saturating_sub(self.latency));
+                }
+                self.worker_dry = dry;
+                self.sent = bypass;
             }
             Publish::Fault => {
                 count(&self.stats.faults);
@@ -488,19 +584,11 @@ impl Rack {
     /// fallback, times the bypass share. The cut to the fallback is at
     /// once: the wet audio is gone.
     fn write_output(&mut self, signal: &mut Planar, wet: bool) {
-        let unbypassed = self.unbypassed.settled();
-        if !wet || unbypassed.is_some_and(|share| share == 0.0) {
+        if !wet || self.unbypassed.settled() == Some(0.0) {
             if !wet {
                 self.mix = 0.0;
             }
-            if unbypassed.is_none() {
-                for _ in 0..signal.frames() {
-                    self.unbypassed.next_gain();
-                }
-            }
-            for (output, dry) in signal.iter_mut().zip(self.dry.iter()) {
-                output.copy_from_slice(dry);
-            }
+            self.play_dry(signal);
             return;
         }
         let step = 1.0 / f32::from(FADE_FRAMES);
@@ -515,6 +603,19 @@ impl Rack {
                     wet[frame] * mix + dry[frame] * (1.0 - mix)
                 };
             }
+        }
+    }
+
+    /// Writes the delayed dry signal and advances the bypass share. The
+    /// fade-in position stays.
+    fn play_dry(&mut self, signal: &mut Planar) {
+        if self.unbypassed.settled().is_none() {
+            for _ in 0..signal.frames() {
+                self.unbypassed.next_gain();
+            }
+        }
+        for (output, dry) in signal.iter_mut().zip(self.dry.iter()) {
+            output.copy_from_slice(dry);
         }
     }
 }

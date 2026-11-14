@@ -293,7 +293,8 @@ fn check_racks(
 /// margins and the floor) and then also the stored costs of its plug-ins
 /// at the plan's block size and rate, with the margin
 /// ([`COST_MARGIN_PERCENT`]). Sets [`RackPlan::unmeasured`] to the
-/// plug-ins with no cost.
+/// plug-ins with no cost. A disabled plug-in (a slot that is off) does no
+/// processing, so it has no cost and is not unmeasured.
 fn check_window(
     show: &Show,
     rack: &mut RackPlan,
@@ -305,7 +306,8 @@ fn check_window(
     let mut cost = Duration::ZERO;
     let mut measured = Vec::new();
     rack.unmeasured.clear();
-    for &id in &rack.ids {
+    let on = (rack.ids.iter().zip(&rack.off)).filter(|(_, off)| !**off);
+    for (&id, _) in on {
         let stored = (show.fx(id).ok())
             .and_then(|fx| fx.plugin.as_deref())
             .and_then(|data| rules.cost(&data.plugin, plan.block, plan.rate));

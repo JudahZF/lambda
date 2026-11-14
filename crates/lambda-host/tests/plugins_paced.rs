@@ -35,8 +35,8 @@ use lambda_engine::rack::{Qualification, RackConfig, RackHost, RackRules};
 use lambda_host::plugins::check::rack_show;
 use lambda_host::plugins::{PluginHost, SupervisorConfig};
 use lambda_model::{
-    Edit, FxId, ParamRef, ParamSet, ParamValue, PluginParamId, PluginPlatform, PluginRef,
-    PluginState, SampleRate,
+    Edit, FxId, FxInstance, ParamRef, ParamSet, ParamValue, PluginParamId, PluginPlatform,
+    PluginRef, PluginState, SampleRate, Width,
 };
 use lambda_protocol::{PluginRequest, RackReport, RackState, Request, Response, Transaction};
 use support::{DataRoot, wait_long};
@@ -79,6 +79,8 @@ struct Rig {
     offline: Offline,
     host: PluginHost,
     fx: FxId,
+    /// A second Lambda Test FX after `fx` in the same rack, if asked for.
+    neighbour: Option<FxId>,
     params: [PluginParamId; 3],
     /// When the next block is due.
     next: Instant,
@@ -90,8 +92,9 @@ struct Rig {
 /// Starts the supervisor on the test folder and an engine with one rack:
 /// channel A (input 1) through Lambda Test FX to output 1, and channel B
 /// (input 2) without a rack to output 2. The plug-in has `state` and no
-/// values. Returns when the rack plays.
-fn start(state: PluginState) -> Rig {
+/// values. With `neighbour`, a second Lambda Test FX with no state and no
+/// values follows it in the rack. Returns when the rack plays.
+fn start(state: PluginState, neighbour: bool) -> Rig {
     let data = DataRoot::new();
     let dir = data.0.join("plugins");
     std::fs::create_dir_all(&dir).unwrap();
@@ -119,7 +122,14 @@ fn start(state: PluginState) -> Rig {
             .unwrap_or_else(|| panic!("no {name} in {params:?}"))
             .id
     });
-    let (mut show, fx) = rack_show(plugin, SampleRate::Hz48000);
+    let (mut show, fx) = rack_show(plugin.clone(), SampleRate::Hz48000);
+    let neighbour = neighbour.then(|| {
+        let second = FxInstance::plugin(FxId::generate(), Width::Mono, plugin);
+        let id = second.id;
+        show.channels[0].inserts[1] = Some(id);
+        show.fx.push(second);
+        id
+    });
     if let Some(data) = (show.fx.iter_mut())
         .find(|instance| instance.id == fx)
         .and_then(|instance| instance.plugin.as_deref_mut())
@@ -166,6 +176,7 @@ fn start(state: PluginState) -> Rig {
         offline,
         host,
         fx,
+        neighbour,
         params,
         next: Instant::now(),
         _policy: policy,
@@ -318,9 +329,10 @@ impl Rig {
         data.state.clone()
     }
 
-    fn set(&mut self, param: usize, value: f32) {
+    /// Sets parameter `param` (Gain, Crash, Hang) of plug-in `fx`.
+    fn set(&mut self, fx: FxId, param: usize, value: f32) {
         let response = self.offline.request(Request::Set(vec![ParamSet {
-            target: ParamRef::Plugin(self.fx, self.params[param]),
+            target: ParamRef::Plugin(fx, self.params[param]),
             value: ParamValue::Number(value),
             ramp: None,
         }]));
@@ -335,9 +347,9 @@ impl Rig {
 #[test]
 #[ignore = "requires the plug-in helpers and the test plug-ins (nix develop .#plugins)"]
 fn a_native_rack_plays_the_plugin_at_its_declared_latency_with_its_value_and_state() {
-    let mut rig = start(PluginState::default());
+    let mut rig = start(PluginState::default(), false);
     // Half gain tells the wet path from the dry fallback.
-    rig.set(0, HALF);
+    rig.set(rig.fx, 0, HALF);
     rig.until_level("half gain", RACK_IN * 0.5);
 
     // An impulse on both channels, at frame 5 of a block, after the DC has
@@ -372,10 +384,10 @@ fn a_native_rack_plays_the_plugin_at_its_declared_latency_with_its_value_and_sta
     // The worker's state comes back and restores the plug-in. A state
     // request also stores the state in the show, so the second request
     // makes the first state a change.
-    rig.set(0, UNITY);
+    rig.set(rig.fx, 0, UNITY);
     rig.until_level("unity gain", RACK_IN);
     let saved = rig.save();
-    rig.set(0, HALF);
+    rig.set(rig.fx, 0, HALF);
     rig.until_level("half gain again", RACK_IN * 0.5);
     assert_ne!(rig.save(), saved, "the state holds the gain");
     let revision = rig.offline.control().revision();
@@ -414,13 +426,13 @@ fn a_native_rack_plays_the_plugin_at_its_declared_latency_with_its_value_and_sta
 #[test]
 #[ignore = "requires the plug-in helpers and the test plug-ins (nix develop .#plugins)"]
 fn a_crash_and_a_hang_fall_back_to_the_dry_signal_and_the_new_worker_plays_the_show_values() {
-    let mut rig = start(PluginState::default());
+    let mut rig = start(PluginState::default(), false);
     let wet = RACK_IN * 0.5;
-    rig.set(0, HALF);
+    rig.set(rig.fx, 0, HALF);
     rig.until_level("half gain", wet);
     for (round, param) in [(1, 1), (2, 2)] {
         let before = rig.report();
-        rig.set(param, 1.0);
+        rig.set(rig.fx, param, 1.0);
         let states = rig.until_level("the dry fallback", RACK_IN);
         assert!(
             states
@@ -452,21 +464,91 @@ fn a_crash_and_a_hang_fall_back_to_the_dry_signal_and_the_new_worker_plays_the_s
 fn a_new_worker_restores_the_saved_state() {
     let wet = RACK_IN * 0.5;
     let saved = {
-        let mut rig = start(PluginState::default());
-        rig.set(0, HALF);
+        let mut rig = start(PluginState::default(), false);
+        rig.set(rig.fx, 0, HALF);
         rig.until_level("half gain", wet);
         rig.save();
         rig.stored_state()
     };
-    let mut rig = start(saved);
+    let mut rig = start(saved, false);
     rig.until_level("the saved state at half gain", wet);
-    rig.set(1, 1.0);
+    rig.set(rig.fx, 1, 1.0);
     rig.until_level("the dry fallback", RACK_IN);
     rig.recover("the saved state from the new worker", wet);
     let report = rig.report();
     assert_eq!(
         (report.state, report.replacements),
         (RackState::Running, 1),
+        "{report:?}"
+    );
+}
+
+/// Spec (architecture 5.1 and 8.9, "Slots that are off"; the faults and
+/// console features plan, item A2): in a rack of two test plug-ins, a
+/// disable of the first turns its slot off in the running worker. The rack
+/// stays (no miss, fault, fallback or replacement), the latency does not
+/// move, and the second plug-in's output continues with no dry block: on
+/// the way the output never reaches the dry level. A gain set while the
+/// first plug-in is disabled is not heard; after the enable the plug-in
+/// plays it (the supervisor writes it after the activation).
+#[test]
+#[ignore = "requires the plug-in helpers and the test plug-ins (nix develop .#plugins)"]
+fn a_disable_keeps_the_rack_and_the_enable_plays_the_value_set_meanwhile() {
+    let mut rig = start(PluginState::default(), true);
+    let (first, second) = (rig.fx, rig.neighbour.expect("two plug-ins"));
+    rig.set(first, 0, HALF);
+    rig.set(second, 0, HALF);
+    rig.until_level("both at half gain", RACK_IN * 0.25);
+    assert_eq!(rig.report().fx, [first, second]);
+
+    let disabled = |rig: &mut Rig, disabled: bool| {
+        let response = rig.offline.request(Request::Transaction(Transaction {
+            base: rig.offline.control().revision(),
+            edits: vec![Edit::SetFxDisabled {
+                fx: first,
+                disabled,
+            }],
+        }));
+        let Response::Accepted(accepted) = response else {
+            panic!("{response:?}");
+        };
+        assert_eq!(accepted.latency, u32::try_from(LATENCY).unwrap());
+    };
+    // Below the dry level all the way: no block of the dry fallback.
+    let below = |rig: &mut Rig, what: &str, level: f32| {
+        rig.until(what, |out, _| {
+            assert!(out.iter().all(|s| *s <= level), "{what}: {out:?}");
+            out.iter().all(|s| s.to_bits() == level.to_bits())
+        });
+    };
+    disabled(&mut rig, true);
+    below(&mut rig, "the second plug-in alone", RACK_IN * 0.5);
+    rig.set(first, 0, 0.75);
+    for _ in 0..20 {
+        let [out, _] = rig.block([&[RACK_IN; FRAMES], &[PLAIN_IN; FRAMES]]);
+        assert!(
+            out.iter().all(|s| *s == RACK_IN * 0.5),
+            "the value of a disabled plug-in is not heard"
+        );
+    }
+    disabled(&mut rig, false);
+    below(
+        &mut rig,
+        "the value set while disabled",
+        RACK_IN * 1.5 * 0.5,
+    );
+
+    let report = rig.report();
+    assert_eq!(report.fx, [first, second], "the same rack");
+    assert_eq!(
+        (
+            report.state,
+            report.misses,
+            report.faults,
+            report.fallbacks,
+            report.replacements
+        ),
+        (RackState::Running, 0, 0, 0, 0),
         "{report:?}"
     );
 }

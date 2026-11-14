@@ -369,7 +369,8 @@ host (architecture section 8.4):
   by session name), and the state of each show stream. The host does not
   fill it yet (AES67 plan, phase A4).
 - `racks`: one entry per plug-in rack of the running plan, in strip order:
-  its plug-in instances, its state (`Starting`, `Running`, `Recovering`, or
+  its plug-in instances (also the disabled ones of the rack: slots that
+  are off), its state (`Starting`, `Running`, `Recovering`, or
   `Fallback` with `Miss`, `Worker` or `Latency`), the counts of misses,
   worker faults, fallbacks and replacements, and the latency that the
   plug-ins report. `Fallback(Latency)` tells the operator that the plug-ins
@@ -792,8 +793,11 @@ and show no values.
 `Edit::SetFxDisabled { fx, disabled }` (index 68), in a transaction,
 disables or enables an FX instance (`FxInstance::disabled`, key 7). A
 disabled instance keeps its position and settings and stays in scenes,
-but the engine does not run it: no cost, no latency, no rack slot. The
-edit needs a new plan, so enabling can be `Rejected` (a DSP budget reason
+but the engine does not run it: no cost and no latency. A disabled
+plug-in in a rack with an enabled plug-in is the exception: it stays in
+the rack as a slot that is off, with its latency reserve, so a disable or
+an enable moves no latency and does not restart the rack (the strip dips
+for about 10 ms). The edit needs a new plan, so enabling can be `Rejected` (a DSP budget reason
 names the instance). Scenes do not hold the state. Show an insert as
 disabled from this flag, before placeholder and bypass.
 

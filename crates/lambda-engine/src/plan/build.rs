@@ -843,9 +843,11 @@ impl Plan {
             .collect()
     }
 
-    /// True if `fx` is a plug-in in a rack of this plan.
+    /// True if `fx` is an enabled plug-in in a rack of this plan. A
+    /// disabled one is a slot that is off: it does not run.
     pub fn runs_plugin(&self, fx: FxId) -> bool {
-        self.layout.racks.iter().any(|rack| rack.ids.contains(&fx))
+        (self.layout.racks.iter())
+            .any(|rack| (rack.ids.iter().zip(&rack.off)).any(|(id, off)| *id == fx && !off))
     }
 
     /// The frames that the lead runs `old` after [`Plan::prepare`] before it
@@ -1177,7 +1179,14 @@ impl Plan {
                 let detail = (plugins.clone())
                     .any(|p| self.meters.fx(index, p).is_some_and(FxCells::detail));
                 let input = if detail { peaks(&taps.pre) } else { [0.0; 2] };
-                self.run_rack(rack, range, &mut taps.pre);
+                if self.run_rack(rack, range, &mut taps.pre) {
+                    // The rack waits for a switch of its slots: the strip
+                    // stays down until the new path is full (architecture
+                    // 5.1, "Slots that are off").
+                    let wait =
+                        insert_latency(plan).saturating_add(u32::from(self.config.block.get()));
+                    state.fade.hold(wait);
+                }
                 if detail {
                     let output = peaks(&taps.pre);
                     for cells in plugins.filter_map(|p| self.meters.fx(index, p)) {
@@ -1257,20 +1266,23 @@ impl Plan {
         feed
     }
 
-    /// One rack on `signal`: the bypass of its plug-ins, then
-    /// [`Rack::process`]. The bypass of every plug-in selects the delayed
-    /// dry signal, as a bypassed insert does.
-    fn run_rack(&self, rack: usize, fx: Range<usize>, signal: &mut Planar) {
+    /// One rack on `signal`: the bypass of its enabled plug-ins, by slot,
+    /// then [`Rack::process`]. The bypass of every enabled plug-in selects
+    /// the delayed dry signal, as a bypassed insert does. True while the
+    /// rack waits for a switch of its slots.
+    fn run_rack(&self, rack: usize, fx: Range<usize>, signal: &mut Planar) -> bool {
+        let slots = (0..u8::BITS).zip(&self.layout.racks[rack].off);
+        let on = slots.filter(|(_, off)| !**off).map(|(bit, _)| bit);
         let mut bypass = 0_u8;
         let mut all = true;
-        for (bit, insert) in (0..u8::BITS).zip(&self.fx[fx]) {
+        for (bit, insert) in on.zip(&self.fx[fx]) {
             if insert.borrow().bypass {
                 bypass |= 1 << bit;
             } else {
                 all = false;
             }
         }
-        self.racks[rack].borrow_mut().process(signal, bypass, all);
+        self.racks[rack].borrow_mut().process(signal, bypass, all)
     }
 
     /// The cue bus: the sum of the soloed strips at their PFL or AFL tap
@@ -1505,8 +1517,7 @@ impl Racks {
                     config.rate,
                     config.block.frames(),
                     width.channels(),
-                    plan.reserve,
-                    plan.window,
+                    plan,
                     lane,
                     Arc::clone(&stats[n]),
                 ))

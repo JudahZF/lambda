@@ -260,6 +260,15 @@ impl StripFade {
         }
     }
 
+    /// Keeps a strip that waits to rise at zero for at least `frames` more
+    /// frames: a rack of the strip switches its slots. No effect on a strip
+    /// that does not wait to rise.
+    pub(super) fn hold(&mut self, frames: u32) {
+        if self.wait > 0 {
+            self.wait = self.wait.max(frames);
+        }
+    }
+
     /// Applies one block of the fade to the pre-fader signal and, while it
     /// follows, to the pre-insert tap, with the same gain on each frame.
     /// `listen` (the key listen of an instance of the strip) follows it
