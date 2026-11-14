@@ -48,8 +48,8 @@ use lambda_client::{FileStore, PairingCode, RemoteError, RemoteLink};
 use lambda_engine::EngineControl;
 use lambda_engine::control::{ClientId, Outgoing};
 use lambda_protocol::{
-    Capabilities, Failure, GroupLatency, NotReady, PeerRequest, PeerStatus, RedundancyReport,
-    RedundancyState, Request, Response, ShowRequest,
+    Capabilities, Failure, NotReady, PeerRequest, PeerStatus, RedundancyReport, RedundancyState,
+    Request, Response, ShowRequest,
 };
 
 pub use follow::{CLAIM_RETRY, LinkState, PeerLink, RETRY, RemotePeer, SYNC_TIMEOUT};
@@ -605,10 +605,14 @@ fn same_inventory(leader: &Capabilities, own: &Capabilities) -> bool {
 /// engine in control and this one, in the leader's order, then this
 /// engine's: every group must play at the same latency, or a receiver's
 /// cut moves that group's audio in time. A group that one engine does not
-/// have counts 0 there.
+/// have counts 0 there. An engine that sends no group table has no groups:
+/// every output plays at its declared latency, so each group counts that.
 fn group_latency_difference(leader: &Capabilities, own: &Capabilities) -> Option<NotReady> {
-    let latency = |groups: &[GroupLatency], group| {
-        (groups.iter())
+    let latency = |engine: &Capabilities, group| {
+        if engine.groups.is_empty() {
+            return engine.latency;
+        }
+        (engine.groups.iter())
             .find(|entry| entry.group == group)
             .map_or(0, |entry| entry.latency)
     };
@@ -616,8 +620,8 @@ fn group_latency_difference(leader: &Capabilities, own: &Capabilities) -> Option
         .map(|entry| entry.group)
         .map(|group| NotReady::GroupLatency {
             group,
-            control: latency(&leader.groups, group),
-            own: latency(&own.groups, group),
+            control: latency(leader, group),
+            own: latency(own, group),
         })
         .find(|reason| matches!(reason, NotReady::GroupLatency { control, own, .. } if control != own))
 }

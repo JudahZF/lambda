@@ -562,6 +562,31 @@ fn a_follower_with_another_group_latency_is_not_ready() {
     assert!(!pair.backup().sends());
 }
 
+/// An engine that sends no group table (an engine from before alignment
+/// groups) plays every output at its declared latency. With the same
+/// declared latency the two engines agree; the missing table is not a
+/// latency of 0.
+#[test]
+fn an_engine_without_a_group_table_counts_its_declared_latency() {
+    let pair = Pair::new(24, 24);
+    pair.settle();
+    let own = pair.backup().control.capabilities();
+    assert!(!own.groups.is_empty(), "this engine reports its groups");
+    let mut old = own.clone();
+    old.groups.clear();
+    assert_eq!(super::group_latency_difference(&old, &own), None);
+    assert_eq!(super::group_latency_difference(&own, &old), None);
+    old.latency += 1;
+    assert_eq!(
+        super::group_latency_difference(&old, &own),
+        Some(NotReady::GroupLatency {
+            group: None,
+            control: own.latency + 1,
+            own: own.latency,
+        })
+    );
+}
+
 /// A gap in the deltas and a new link each take a new snapshot, so the
 /// follower never applies a delta to the wrong show.
 #[test]
