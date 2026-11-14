@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use lambda_dsp::base::{
-    GAIN_RAMP_MS, GainStage, MAX_BUS_DELAY_MS, MUTE_RAMP_MS, PeakMeter, StereoMode, delay_samples,
-    sum_into,
+    GAIN_RAMP_MS, GainStage, MAX_BUS_DELAY_MS, MUTE_RAMP_MS, Mute, PeakMeter, StereoMode,
+    delay_samples, sum_into,
 };
 use lambda_dsp::{MAX_METERS, SampleRate, Width};
 use lambda_model::{
@@ -29,7 +29,7 @@ use super::rack::{Rack, RackStats};
 use super::signals::{Reads, Signals};
 use super::state::{
     Compensation, Cue, CueDelay, Insert, KeyFeed, Listen, Monitor, Source, StripState, Taps,
-    linked_gain, pan_into, polarity,
+    linked_gain, pan_into, polarity, rising,
 };
 use super::{FxCells, Layout, Meters, ParamSlot, PlanConfig, PlanId, Planar};
 
@@ -94,15 +94,22 @@ struct StripCell {
     state: AtomicRefCell<StripState>,
 }
 
-/// The scratch and compensation of one output patch entry.
+/// The scratch, compensation and fade of one output patch entry.
 #[derive(Debug)]
 struct OutputState {
     scratch: Planar,
     delays: Box<[Compensation]>,
+    /// The 5 ms fade of the entry, at the input of its delay (a cue entry:
+    /// on its copy into the output block). A new entry in a running engine
+    /// rises from zero, so its delay fills with silence; an entry that the
+    /// next plan leaves out fades to zero before that plan installs.
+    /// Settled at unity otherwise.
+    fade: Mute,
 }
 
 impl OutputState {
-    fn new(output: &OutputPlan, rate: SampleRate, frames: usize) -> Self {
+    /// With `fade`, the entry rises from zero.
+    fn new(output: &OutputPlan, rate: SampleRate, frames: usize, fade: bool) -> Self {
         let channels = if output.source == OutputSignal::Cue {
             0
         } else {
@@ -113,6 +120,7 @@ impl OutputState {
             delays: (0..channels)
                 .map(|_| Compensation::new(rate, output.delay))
                 .collect(),
+            fade: rising(rate, fade),
         }
     }
 }
@@ -247,8 +255,9 @@ impl Carry {
 
 /// What the plan before does before this plan installs (architecture
 /// section 5, "Recompile"): the strips that fade down, the inserts that
-/// cross to dry, and the frames that the lead waits. Empty if the change
-/// affects no strip: then the plan installs at once.
+/// cross to dry, the sends and outputs that go, and the frames that the
+/// lead waits. Empty if the change affects none of them: then the plan
+/// installs at once.
 #[derive(Debug, Default)]
 struct Handover {
     /// Old strip indices, and true if the pre-insert tap fades too.
@@ -259,17 +268,23 @@ struct Handover {
     /// the frames to wait first: the strip's insert latency, so that new
     /// kernels and racks fill.
     rise: Vec<(usize, u32)>,
-    /// Frames from the request to the install: the fade and the longest
-    /// old delay that reads a faded strip and does not carry, or the
-    /// crossfade to dry.
+    /// Old source indices that this plan leaves out (a removed send): their
+    /// gates close.
+    sends: Vec<usize>,
+    /// Old output entry indices that this plan leaves out (unpatched, or a
+    /// new source on the output): they fade out.
+    outputs: Vec<usize>,
+    /// Frames from the request to the install: the longest of the strip
+    /// fade with the flush of the old delays that read a faded strip and
+    /// do not carry, the crossfade to dry, the gate of a removed send, and
+    /// the fade of a removed output entry with the flush of its delay.
     frames: u32,
 }
 
 impl Handover {
     /// The handover from `old` to the plan of `new`: the strips of `old`
-    /// that fade ([`fades`]), the inserts that cross to dry instead, and
-    /// the frames to wait: the 5 ms fade and the flush of the old delays
-    /// that read a faded strip and do not carry, or the 10 ms crossfade.
+    /// that fade ([`fades`]), the inserts that cross to dry instead, the
+    /// sends and output entries that go, and the frames to wait.
     fn new(old: &Plan, new: &Layout, carry: &Carry, show: &Show, rate: SampleRate) -> Self {
         let before = &old.layout;
         let mut carried = vec![None; before.strips.len()];
@@ -287,6 +302,24 @@ impl Handover {
         let fade_frames =
             fading.then(|| ramp(MUTE_RAMP_MS).saturating_add(flush(before, carry, &fade)));
         let dry_frames = (!dry.is_empty()).then(|| ramp(GAIN_RAMP_MS));
+        let sources: HashSet<_> = (new.sources.iter())
+            .map(|source| source_identity(new, source))
+            .collect();
+        let sends: Vec<usize> = (before.sources.iter().enumerate())
+            .filter(|(_, source)| !sources.contains(&source_identity(before, source)))
+            .map(|(i, _)| i)
+            .collect();
+        let send_frames = (!sends.is_empty()).then(|| ramp(MUTE_RAMP_MS));
+        let entries: HashSet<_> = (new.outputs.iter())
+            .map(|output| (output.origin, output.first))
+            .collect();
+        let outputs: Vec<usize> = (before.outputs.iter().enumerate())
+            .filter(|(_, output)| !entries.contains(&(output.origin, output.first)))
+            .map(|(i, _)| i)
+            .collect();
+        let output_frames = (outputs.iter())
+            .map(|&o| ramp(MUTE_RAMP_MS).saturating_add(before.outputs[o].delay))
+            .max();
         Self {
             rise: (carried.iter().enumerate())
                 .filter_map(|(o, n)| n.filter(|_| faded(o)))
@@ -296,12 +329,21 @@ impl Handover {
                 .filter_map(|(o, pre_insert)| pre_insert.map(|pre_insert| (o, pre_insert)))
                 .collect(),
             dry,
-            frames: fade_frames.max(dry_frames).unwrap_or(0),
+            sends,
+            outputs,
+            frames: [fade_frames, dry_frames, send_frames, output_frames]
+                .into_iter()
+                .flatten()
+                .max()
+                .unwrap_or(0),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.fade.is_empty() && self.dry.is_empty()
+        self.fade.is_empty()
+            && self.dry.is_empty()
+            && self.sends.is_empty()
+            && self.outputs.is_empty()
     }
 
     /// True for each FX of `layout` that starts dry ([`Insert::new`]): on a
@@ -327,7 +369,14 @@ impl Handover {
 /// - its inserts change in a way that a crossfade does not cover
 ///   ([`insert_change`]);
 /// - a delay that reads it (bus source, output, cue) keeps its identity but
-///   does not carry: it starts empty, and the fade covers the gap.
+///   does not carry: it starts empty, and the fade covers the gap; with
+///   the pre-insert tap if the old or the new source reads it;
+/// - a source that carries changes between the pre-insert tap and the tap
+///   after the inserts (the bus's pre-fader point): with the pre-insert
+///   tap;
+/// - the side-chain key of an instance that carries comes, goes or does
+///   not carry: the key that the instance plays to key listen changes
+///   source, so the listen follows the strip fade.
 fn fades(
     before: &Layout,
     new: &Layout,
@@ -349,15 +398,28 @@ fn fades(
             Some(None) => mark(o, false),
         }
     }
+    for &(o, n) in &carry.fx {
+        let keys = (before.fx[o].key, new.fx[n].key);
+        let kept = match keys {
+            (None, None) => true,
+            (Some(old), Some(new)) => carry.keys.contains(&(old, new)),
+            _ => false,
+        };
+        if !kept && let Some(strip) = (before.strips.iter()).position(|s| s.inserts.contains(&o)) {
+            mark(strip, false);
+        }
+    }
     let kept: HashSet<usize> = carry.sources.iter().map(|&(o, _)| o).collect();
-    let identity = |layout: &Layout, source: &super::layout::SourcePlan| {
-        let from = &layout.strips[source.from];
-        (from.strip, from.width, source.bus)
-    };
-    let identities: HashSet<_> = new.sources.iter().map(|s| identity(new, s)).collect();
+    let taps: HashMap<_, bool> = (new.sources.iter())
+        .map(|source| (source_identity(new, source), source.pre_insert))
+        .collect();
     for (i, source) in before.sources.iter().enumerate() {
-        if !kept.contains(&i) && identities.contains(&identity(before, source)) {
-            mark(source.from, source.pre_insert);
+        // A source that goes closes its gate instead (`Handover::sends`).
+        let Some(&pre_insert) = taps.get(&source_identity(before, source)) else {
+            continue;
+        };
+        if !kept.contains(&i) || pre_insert != source.pre_insert {
+            mark(source.from, source.pre_insert || pre_insert);
         }
     }
     let kept: HashSet<usize> = carry.outputs.iter().map(|&(o, _)| o).collect();
@@ -463,6 +525,15 @@ fn insert_latency(strip: &super::layout::StripPlan) -> u32 {
     strip.latency - strip.input_latency
 }
 
+/// The identity of a bus source: (sending strip, its width, bus).
+fn source_identity(
+    layout: &Layout,
+    source: &super::layout::SourcePlan,
+) -> (StripRef, lambda_dsp::Width, BusId) {
+    let from = &layout.strips[source.from];
+    (from.strip, from.width, source.bus)
+}
+
 /// The strip that an output entry reads, and true if it reads the
 /// pre-insert tap. `None` for the cue bus.
 fn output_strip(source: OutputSignal) -> Option<(usize, bool)> {
@@ -488,9 +559,12 @@ impl Plan {
     /// `previous` plan, a new strip or send fades in from off, and so does
     /// a strip whose width changed, with its sends. It also marks what
     /// `previous` does before this plan installs ([`Plan::hold_frames`]):
-    /// the strips that the change affects fade down there and up here, and
-    /// an FX with no latency that goes crosses to dry there; one that comes
-    /// starts dry here. Without a `previous` plan (an engine start), the
+    /// the strips that the change affects fade down there and up here, an
+    /// FX with no latency that goes crosses to dry there (one that comes
+    /// starts dry here), and a send or output entry that goes fades out
+    /// there. A new send or output entry fades in at the input of its
+    /// delay, and a new key feeds its detector the instance's own input
+    /// until its delay is full. Without a `previous` plan (an engine start), the
     /// generator and talkback start off, whatever the show holds, so
     /// power-on never starts a tone.
     ///
@@ -569,7 +643,7 @@ impl Plan {
             })
             .collect();
         let keys = (layout.keys.iter())
-            .map(|key| AtomicRefCell::new(KeyFeed::new(rate, frames, key.width, key.delay)))
+            .map(|key| AtomicRefCell::new(KeyFeed::new(rate, frames, key.width, key.delay, fade)))
             .collect();
         let scratch = (layout.channels..layout.strips.len())
             .map(|_| AtomicRefCell::new(Planar::new(2, frames)))
@@ -580,7 +654,7 @@ impl Plan {
         let outputs = layout
             .outputs
             .iter()
-            .map(|output| AtomicRefCell::new(OutputState::new(output, rate, frames)))
+            .map(|output| AtomicRefCell::new(OutputState::new(output, rate, frames, fade)))
             .collect();
 
         Self {
@@ -776,14 +850,16 @@ impl Plan {
 
     /// The frames that the lead runs `old` after [`Plan::prepare`] before it
     /// installs this plan, or `None` if this plan installs at once: it
-    /// affects no strip, or it was not built against `old`. No allocation.
+    /// fades no strip, send or output and crosses no insert to dry, or it
+    /// was not built against `old`. No allocation.
     pub(crate) fn hold_frames(&self, old: &Plan) -> Option<u32> {
         (self.carry.from == Some(old.id) && old.id != self.id && !self.handover.is_empty())
             .then_some(self.handover.frames)
     }
 
-    /// Asks `old` to hand over: its affected strips fade down, and the
-    /// inserts with no latency that this plan leaves out cross to dry. The
+    /// Asks `old` to hand over: its affected strips fade down, the inserts
+    /// with no latency that this plan leaves out cross to dry, and the
+    /// sends and output entries that this plan leaves out fade out. The
     /// lead calls it once, between blocks, when [`Plan::hold_frames`] is
     /// `Some`. No allocation.
     pub(crate) fn prepare(&self, old: &Plan) {
@@ -792,6 +868,12 @@ impl Plan {
         }
         for &fx in &self.handover.dry {
             old.fx[fx].borrow_mut().leave();
+        }
+        for &source in &self.handover.sends {
+            old.sources[source].borrow_mut().leave();
+        }
+        for &output in &self.handover.outputs {
+            old.outputs[output].borrow_mut().fade.set_muted(true);
         }
     }
 
@@ -843,6 +925,7 @@ impl Plan {
             let mut old_cue = old.cue.borrow_mut();
             mem::swap(&mut cue.level, &mut old_cue.level);
             mem::swap(&mut cue.monitor, &mut old_cue.monitor);
+            mem::swap(&mut cue.normal, &mut old_cue.normal);
             for &(o, n) in &self.carry.cue {
                 if old_cue.solos[o] != Solo::Off {
                     mem::swap(&mut cue.delays[n], &mut old_cue.delays[o]);
@@ -988,7 +1071,21 @@ impl Plan {
             let cue = self.cue.borrow();
             for (plan, state) in self.layout.outputs.iter().zip(&self.outputs) {
                 match plan.source {
-                    OutputSignal::Cue => copy_out(&mut output, plan, &cue.bus),
+                    OutputSignal::Cue => {
+                        copy_out(&mut output, plan, &cue.bus);
+                        let fade = &mut state.borrow_mut().fade;
+                        if (fade.settled()).is_none_or(|gain| gain.to_bits() != 1.0_f32.to_bits()) {
+                            let sides =
+                                plan.first..plan.first + plan.channels.min(cue.bus.channels());
+                            for frame in 0..output.frames() {
+                                let gain = fade.next_gain();
+                                for side in sides.clone() {
+                                    let sample = &mut output.channel_mut(side)[frame];
+                                    *sample = lambda_dsp::flush_subnormal(*sample * gain);
+                                }
+                            }
+                        }
+                    }
                     _ => copy_out(&mut output, plan, &state.borrow().scratch),
                 }
             }
@@ -1101,7 +1198,9 @@ impl Plan {
                 .then(|| self.listen.key.borrow_mut());
             insert.process(
                 &mut taps.pre,
-                key.as_deref().map(|key| &key.signal),
+                (key.as_deref())
+                    .filter(|key| key.full)
+                    .map(|key| &key.signal),
                 listen.as_deref_mut(),
             );
             drop(listen);
@@ -1124,7 +1223,11 @@ impl Plan {
         if index >= self.layout.channels {
             state.input.delay(&mut taps.pre);
         }
-        state.fade.apply(taps);
+        let mut listen = (self.listen.running())
+            .filter(|fx| plan.inserts.contains(fx))
+            .map(|_| self.listen.key.borrow_mut());
+        state.fade.apply(taps, listen.as_deref_mut());
+        drop(listen);
         self.tap(index, MeterTap::PreFader, &taps.pre, analysing);
         for (post, pre) in taps.post.iter_mut().zip(&taps.pre) {
             post.copy_from_slice(pre);
@@ -1184,8 +1287,16 @@ impl Plan {
             scratch,
             delays,
             idle,
+            normal,
         } = &mut *cue;
         monitor.start_block(self.config.block.frames());
+        let listening = self.listen.running().is_some();
+        if listening {
+            normal.set_muted(true);
+            normal.reset();
+        } else {
+            normal.set_muted(false);
+        }
         let soloed = solos.iter().any(|solo| *solo != Solo::Off);
         bus.fill(0.0);
         if let Some(index) = self.layout.cue_idle {
@@ -1216,11 +1327,13 @@ impl Plan {
             }
         }
         // Key listen plays in place of the solos and the idle source; the
-        // solo delays above keep running.
-        if self.listen.running().is_some() {
+        // solo delays above keep running. When it ends, they fade back.
+        if listening {
             for (to, from) in bus.iter_mut().zip(self.listen.key.borrow().iter()) {
                 to.copy_from_slice(from);
             }
+        } else if (normal.settled()).is_none_or(|gain| gain.to_bits() != 1.0_f32.to_bits()) {
+            linked_gain(bus, || normal.next_gain());
         }
         monitor.mono(bus);
         linked_gain(bus, || level.next_gain());
@@ -1261,9 +1374,19 @@ impl Plan {
                 OutputSignal::Cue => continue,
             };
             let mut state = state.borrow_mut();
-            let OutputState { scratch, delays } = &mut *state;
-            for ((destination, source), delay) in scratch.iter_mut().zip(signal).zip(delays) {
+            let OutputState {
+                scratch,
+                delays,
+                fade,
+            } = &mut *state;
+            for (destination, source) in scratch.iter_mut().zip(signal) {
                 destination.copy_from_slice(source);
+            }
+            if (fade.settled()).is_none_or(|gain| gain.to_bits() != 1.0_f32.to_bits()) {
+                linked_gain(scratch, || fade.next_gain());
+            }
+            let sides = signal.channels();
+            for (destination, delay) in scratch.iter_mut().zip(delays).take(sides) {
                 delay.process(destination);
             }
         }
@@ -1427,6 +1550,7 @@ fn new_cue(layout: &Layout, show: &Show) -> Cue {
             .map(|strip| CueDelay::new(rate, strip.cue_delay))
             .collect(),
         idle: CueDelay::new(rate, idle_delay),
+        normal: Mute::new(rate),
     }
 }
 

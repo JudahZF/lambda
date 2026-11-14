@@ -115,9 +115,10 @@ impl Lead {
     /// 1. Install every plan in the plan ring, in order, while the return
     ///    ring has room: `new.install(&current)`, `pool.install(new)`, push
     ///    the old plan into the return ring, update `installed`. A plan that
-    ///    changes the structure of a strip ([`Plan::hold_frames`]) first
-    ///    asks the current plan to hand over and waits that many frames of
-    ///    blocks; the plans behind it wait too. Before the first block (or
+    ///    changes the structure of a strip or removes a send or an output
+    ///    ([`Plan::hold_frames`]) first asks the current plan to hand over
+    ///    and waits that many frames of blocks; the plans behind it wait
+    ///    too. Before the first block (or
     ///    with no clock) nothing plays, so a plan installs at once.
     /// 2. Apply parameter records: a record for an older plan is dropped (the
     ///    new plan already holds the show value); a record for a newer plan

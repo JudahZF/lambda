@@ -145,22 +145,58 @@ call. They match Tunnel `docs/architecture.md` section 10.
   - **The strip fade.** `Plan::build` (control thread) marks the strips
     of the plan before that the change affects: a strip that does not
     carry (removed, or a width change), a strip where an FX with latency
-    or a plug-in comes or goes or an FX moves, and a strip with a delay
-    (bus source, output, cue source) that keeps its identity but changes
-    its `Compensation` stage count, so that it starts empty. The lead
+    or a plug-in comes or goes or an FX moves, a strip with a delay (bus
+    source, output, cue source) that keeps its identity but changes its
+    `Compensation` stage count, so that it starts empty, a strip with a
+    send that changes between the pre-insert tap and the tap after the
+    inserts (the bus's pre-fader point), and a strip with a carried
+    instance whose side-chain key comes, goes or does not carry. The lead
     holds the new plan and asks the plan before to fade those strips down:
     the 5 ms mute ramp after the inserts and the bus delay, on every tap
-    after them, and on the pre-insert tap too when the path before the
-    inserts changes. It installs the new plan after the fade and the
-    longest dropped old delay that reads a faded strip, counted in frames
-    of blocks, never in wall time, so offline renders stay deterministic.
-    Plans behind it wait, in order. The new plan holds those strips at
-    zero until their new delays are full (the insert latency, and a new
-    alignment or bus delay), then fades them up. So the affected strip
-    dips (5 ms down, the flush, the fill, 5 ms up), and the change takes
-    effect about 5 ms later. A change that affects no strip installs at
-    once, as before. Before the first block (or with no clock) the lead
-    installs at once: nothing plays.
+    after them, on the key listen of their instances, and on the
+    pre-insert tap too when the path before the inserts changes (also
+    when the old or the new send reads that tap). It installs the new
+    plan after the fade and the longest dropped old delay that reads a
+    faded strip, counted in frames of blocks, never in wall time, so
+    offline renders stay deterministic. Plans behind it wait, in order.
+    The new plan holds those strips at zero until their new delays are
+    full (the insert latency, and a new alignment or bus delay), then
+    fades them up. So the affected strip dips (5 ms down, the flush, the
+    fill, 5 ms up), and the change takes effect about 5 ms later. A change
+    that affects no strip, send or output installs at once, as before.
+    Before the first block (or with no clock) the lead installs at once:
+    nothing plays.
+  - **New and removed paths.** A new bus source (a new send, or one
+    whose delay starts empty) and a new output patch entry fade up over
+    5 ms at the input of their delay, so the delay fills with silence and
+    the first sample that leaves it does not step, whatever the delay. A
+    send that the new plan leaves out closes its 5 ms gate (after its
+    delay) before the plan installs. An output entry that the new plan
+    leaves out (unpatched, or the output takes a new source) fades out
+    over 5 ms at the input of its delay, and the plan installs once the
+    delay holds only silence; the new source fades in. A cue entry fades
+    on its copy into the output block.
+  - **Keys.** A new key delay in a running engine starts empty; until it
+    is full, the keyed instance's detector reads its own input, as with no
+    key, not the silence of the empty delay. Then it reads the key.
+  - **Key listen.** The listen of an instance follows its strip's fade
+    and, through the key tap, the key strip's fade. An instance with no
+    latency that goes crosses to dry, and its listen fades with that
+    crossfade. When the listen ends, the solos and the idle source fade
+    back over 5 ms (a ramp that carries over a recompile); so a listen
+    that ends because its instance or strip goes fades out and back, and
+    does not cut.
+  - **Installed revision.** The control side commits an edit when it
+    accepts it, but a held plan reaches the audio 5 to 10 ms later (more
+    with long new delays). `EngineControl::installed_revision` gives the
+    newest revision that the audio side runs: the revision before the
+    oldest plan that the lead has not installed, or the show revision if
+    the lead runs the newest plan (a parameter record reaches the audio
+    at the next block). The control side maps plan IDs to the revisions
+    that they commit and reads the lead's installed plan ID (an atomic in
+    the runtime's shared state, `RuntimeLink::installed`), so the audio
+    path takes no lock. Redundancy can use it to count a backup ready
+    only when its audio runs the main's revision (section 8.8).
   - **The longest path.** A change of the longest path of a group (a
     limiter on the main bus) moves the compensation of every other output
     of the group. An output or
@@ -169,9 +205,6 @@ call. They match Tunnel `docs/architecture.md` section 10.
     (a short comb), with no step. One whose stage count changes dips with
     its strip's fade. A group with a fixed latency does not move while the
     path stays inside it ("Alignment groups" below).
-  - **Not covered.** Removing a send or an output patch entry cuts that
-    path at once. A key delay that starts empty feeds its detector silence
-    for its length.
 - **Alignment groups** (`Patch::groups`, `OutputPatch::group`, the faults
   and console features plan, item C2). The show holds up to 16 named
   output groups with stable IDs; each output patch entry may name one, and
@@ -461,7 +494,9 @@ call. They match Tunnel `docs/architecture.md` section 10.
     Off, it costs one relaxed load per keyed-kind insert and one in the cue
     task. It is not in admission: one instance at a time listens. An
     instance that the plan does not run, or a plan with no cue task,
-    leaves the cue bus as it was.
+    leaves the cue bus as it was. Listen starts at once; when it ends, the
+    solos and the idle source fade back over 5 ms ("Recompile", "Key
+    listen").
 - Shared buffers and FX state are borrowed through `AtomicRefCell`. The
   layer schedule guarantees that a borrow never conflicts; a conflict is a
   bug and panics in tests.
@@ -2637,8 +2672,22 @@ a unit file and a README; it needs the glibc version that the README names.
   its stage count starts empty and the strip fade covers it: the lead
   waits until the dropped old delays hold silence. Moving the old content
   into the new delay was not chosen: a longer delay needs older history
-  than the old one kept. Not done: a click-free send removal, output
-  unpatch and key delay.
+  than the old one kept. Review fixes (14 November 2026): a new send or
+  output fades in at the input of its delay, so no delay length can make
+  its first sample step; a removed send closes its gate and a removed or
+  re-sourced output fades out before the new plan installs; a change of
+  a bus's pre-fader point fades the pre-insert tap too; key listen
+  follows the strip fade, and the cue sources fade back when it ends. A
+  key change fades the keyed strip, for its key listen; the programme
+  dips as for an insert change. A new key delay feeds the detector its
+  own input until it is full; holding the gain computer at unity was not
+  chosen, because the programme would swell for the fill. The fade tests
+  also require each output to come back to what a new engine with the
+  edited show plays. `EngineControl::installed_revision` (section 5) is
+  for redundancy; the host does not use it yet. Not done: a key listen
+  that ends by a new subscription or a disconnect still cuts the key
+  (the cue sources fade back); a change of a send's tap parameter
+  switches at the next frame, as before.
 - Remote preamps (14 November 2026, the faults and console features plan,
   package F1, section 8.10). Preamp values are edits, not parameters: a
   parameter would need a slot in the engine's plan, and a preamp has no
