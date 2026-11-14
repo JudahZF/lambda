@@ -805,7 +805,7 @@ impl PluginSettings {
         let learned = (self.learned.iter())
             .map(|(key, cost)| (key, row(key, &cost.name, cost.time(), CostKind::Learned)));
         let mut rows: Vec<_> = imported.chain(learned).collect();
-        rows.sort_by(|(a, _), (b, _)| a.cmp(b));
+        rows.sort_by_key(|(key, _)| *key);
         rows.into_iter().map(|(_, row)| row).collect()
     }
 
@@ -1051,7 +1051,7 @@ mod tests {
     /// Spec (A4 step 2): the import of a `plugins check` report of this
     /// machine stores the 99th percentile of each passed timing step,
     /// survives a restart, and the next admission counts it: 500 µs × 1.25
-    /// + the 100 µs floor is over the 667 µs window at 32 frames, so the
+    /// plus the 100 µs floor is over the 667 µs window at 32 frames, so the
     /// rack is refused with `PluginCost`. A new import replaces the cost
     /// (a keyed merge: one cost per key); a report from another system is
     /// refused.

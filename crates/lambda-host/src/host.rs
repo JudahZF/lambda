@@ -3252,6 +3252,7 @@ mod tests {
     /// report gives the learned cost and the 1450 µs that the rack needs,
     /// above its window, for the warning.
     #[test]
+    #[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
     fn a_cleared_imported_cost_lets_the_show_run_and_a_learned_one_only_warns() {
         use crate::plugin_settings::{CostKey, ImportedCost, PluginSettings, parse_row};
         use lambda_model::{Channel, ChannelId, FxId, FxInstance, Width};
@@ -3278,7 +3279,7 @@ mod tests {
             key.clone(),
             ImportedCost {
                 name: plugin.name.clone(),
-                time: Duration::from_micros(1000),
+                time: Duration::from_millis(1),
                 foreign: false,
             },
         );
@@ -3338,7 +3339,7 @@ mod tests {
         assert!(stored.imported.is_empty(), "the clear is saved");
 
         let mut learned = settings;
-        learned.learn(key, "Fake gain", Duration::from_micros(1000), true);
+        learned.learn(key, "Fake gain", Duration::from_millis(1), true);
         control.context.plugins = PluginSide::fake(learned);
         let state = control.manual_restart(state, Instant::now());
         assert_eq!(limits(&state), [], "a learned cost never refuses");

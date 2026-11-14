@@ -17,7 +17,7 @@ use lambda_protocol::{
 };
 
 use crate::paths::{Paths, PathsError};
-use crate::plugin_settings::{CostKey, PluginSettings};
+use crate::plugin_settings::{CostKey, LearnedCost, PluginSettings};
 
 /// The plug-in supervisor and the settings it runs racks with, if any.
 pub(crate) struct PluginSide {
@@ -208,7 +208,7 @@ impl PluginSide {
         for &(fx, _, data) in plugins.iter().filter(|(_, disabled, _)| !disabled) {
             let key = self.key(&data.plugin, plan);
             let imported = settings.imported.get(&key);
-            let learned = settings.learned.get(&key).map(|cost| cost.time());
+            let learned = settings.learned.get(&key).map(LearnedCost::time);
             if imported.is_none() && learned.is_none() {
                 continue;
             }

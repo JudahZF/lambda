@@ -233,6 +233,16 @@ enum Slots {
     Fallback,
 }
 
+/// How long a rack has waited for a switch of its slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwitchWait {
+    /// The blocks that the current switch has waited: 0 when none waits.
+    Held(u32),
+    /// Past the limit, or the host cannot switch now: the rack plays its
+    /// fallback ([`RackFault::Switch`]) until the switch comes.
+    Late,
+}
+
 /// The run-time state of one rack.
 pub(super) struct Rack {
     /// The host's lane. `None` in a new plan until a carried rack swaps it
@@ -289,13 +299,10 @@ pub(super) struct Rack {
     /// The slots that are off as the worker runs them; `None` until the
     /// lane says, and while a request waits for its answer.
     running: Option<u8>,
-    /// The blocks that the current switch has waited.
-    switch_blocks: u32,
+    /// The wait for a switch of the slots.
+    wait: SwitchWait,
     /// The most blocks that a switch holds the strip: [`SWITCH_WAIT`].
     switch_limit: u32,
-    /// True while the rack plays its fallback for a switch that did not
-    /// come ([`RackFault::Switch`]).
-    switch_late: bool,
     stats: Arc<RackStats>,
 }
 
@@ -363,9 +370,8 @@ impl Rack {
             off,
             on: slots & !off,
             running: None,
-            switch_blocks: 0,
+            wait: SwitchWait::Held(0),
             switch_limit: u32::try_from(switch_limit).unwrap_or(u32::MAX).max(1),
-            switch_late: false,
             stats,
         }
     }
@@ -392,8 +398,7 @@ impl Rack {
         self.sent = old.sent;
         self.worker_dry = old.worker_dry;
         self.running = old.running;
-        self.switch_blocks = old.switch_blocks;
-        self.switch_late = old.switch_late;
+        self.wait = old.wait;
         if same_delays {
             std::mem::swap(&mut self.wet_delay, &mut old.wet_delay);
             std::mem::swap(&mut self.dry_delay, &mut old.dry_delay);
@@ -436,11 +441,11 @@ impl Rack {
         let wet_share = !all_bypassed && self.hold == 0;
         self.unbypassed
             .set_gain_db(if wet_share { 0.0 } else { f32::NEG_INFINITY });
-        if slots != Slots::Run {
-            self.play_dry(signal);
-        } else {
+        if slots == Slots::Run {
             let wet = self.plays_wet();
             self.write_output(signal, wet);
+        } else {
+            self.play_dry(signal);
         }
         self.hold = self
             .hold
@@ -475,8 +480,7 @@ impl Rack {
         match answer {
             Switch::Done => {
                 self.running = Some(self.off);
-                self.switch_blocks = 0;
-                if std::mem::take(&mut self.switch_late) {
+                if std::mem::replace(&mut self.wait, SwitchWait::Held(0)) == SwitchWait::Late {
                     // As after a new worker: wet returns after three valid
                     // blocks, with the fade in.
                     self.valid = 0;
@@ -484,14 +488,15 @@ impl Rack {
                 Slots::Run
             }
             Switch::Waiting => {
-                self.switch_blocks = self.switch_blocks.saturating_add(1);
-                if self.switch_blocks > self.switch_limit {
-                    self.switch_fallback();
+                if let SwitchWait::Held(blocks) = &mut self.wait {
+                    *blocks = blocks.saturating_add(1);
+                    if *blocks > self.switch_limit {
+                        self.switch_fallback();
+                    }
                 }
-                if self.switch_late {
-                    Slots::Fallback
-                } else {
-                    Slots::Hold
+                match self.wait {
+                    SwitchWait::Late => Slots::Fallback,
+                    SwitchWait::Held(_) => Slots::Hold,
                 }
             }
             Switch::Unavailable => {
@@ -501,8 +506,7 @@ impl Rack {
             Switch::Fault => {
                 count(&self.stats.faults);
                 self.close(RackFault::Worker);
-                self.switch_blocks = 0;
-                self.switch_late = false;
+                self.wait = SwitchWait::Held(0);
                 Slots::Run
             }
         }
@@ -511,11 +515,11 @@ impl Rack {
     /// Plays the fallback for a switch that did not come, with the strip
     /// up. Counts a fallback once if the rack played wet before.
     fn switch_fallback(&mut self) {
-        if !self.switch_late {
+        if self.wait != SwitchWait::Late {
             if self.plays_wet() {
                 count(&self.stats.fallbacks);
             }
-            self.switch_late = true;
+            self.wait = SwitchWait::Late;
             self.mix = 0.0;
         }
     }
@@ -542,8 +546,7 @@ impl Rack {
                     }
                     self.valid = 0;
                     self.running = None;
-                    self.switch_blocks = 0;
-                    self.switch_late = false;
+                    self.wait = SwitchWait::Held(0);
                     self.gate = Gate::Open { pending: false };
                 }
             }
@@ -634,14 +637,16 @@ impl Rack {
         matches!(self.gate, Gate::Open { .. })
             && self.valid >= WET_RECOVERY_BLOCKS
             && !self.over_reserve
-            && !self.switch_late
+            && self.wait != SwitchWait::Late
     }
 
     fn state(&self) -> RackState {
         match self.gate {
             Gate::Waiting(None) => RackState::Starting,
             Gate::Waiting(Some(fault)) => RackState::Fallback(fault),
-            Gate::Open { .. } if self.switch_late => RackState::Fallback(RackFault::Switch),
+            Gate::Open { .. } if self.wait == SwitchWait::Late => {
+                RackState::Fallback(RackFault::Switch)
+            }
             Gate::Open { .. } if self.over_reserve => RackState::Fallback(RackFault::Latency),
             Gate::Open { .. } if self.valid >= WET_RECOVERY_BLOCKS => RackState::Running,
             Gate::Open { .. } => RackState::Recovering,

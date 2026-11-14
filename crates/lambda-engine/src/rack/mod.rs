@@ -408,7 +408,10 @@ pub struct RackRules {
 /// the build in the catalogue). The host's catalogue can change with a
 /// scan, so admission asks at each check. Control thread; it may lock.
 #[derive(Clone)]
-pub struct PluginVersions(Arc<dyn Fn(&PluginRef) -> Option<String> + Send + Sync>);
+pub struct PluginVersions(Arc<FindVersion>);
+
+/// The host's lookup of [`PluginVersions`].
+type FindVersion = dyn Fn(&PluginRef) -> Option<String> + Send + Sync;
 
 impl PluginVersions {
     /// Versions from `find`: the version that runs for a reference, or
