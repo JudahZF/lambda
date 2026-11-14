@@ -5,13 +5,16 @@
 //! It needs the phase V0 VM in agent mode with the Lambda test plug-in
 //! (`tools/vm-v0`, `V0_MODE=agent`): `LAMBDA_TEST_VM_DIR` names its directory.
 //! The host gets no local plug-in helpers, so the VM is its only plug-in
-//! runtime.
+//! runtime. With `LAMBDA_TEST_VM_INSTALLER` (a small Windows program that
+//! exits by itself), the test also sends that file to the VM and waits until
+//! it ran there.
 #![cfg(target_os = "linux")]
 
 #[allow(dead_code)]
 mod support;
 
 use std::ffi::OsString;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use lambda_host::plugin_settings::{PluginSettings, parse_row};
@@ -21,8 +24,8 @@ use lambda_model::{
     SampleRate, Show, ShowId, StripRef, Width,
 };
 use lambda_protocol::{
-    HostRequest, PluginRequest, RackState, Request, Response, RuntimeKind, ScreenRequest,
-    StateMode, Subscribe, Transaction,
+    Chunk, HostRequest, MAX_CHUNK, PluginRequest, RackState, Request, Response, RuntimeKind,
+    ScreenRequest, StateMode, Subscribe, Transaction,
 };
 use support::{DataRoot, Jackd, TestClient, in_private_jack_with, wait_for_clock, wait_long};
 
@@ -52,6 +55,47 @@ fn the_vm_screen_shows(client: &mut TestClient<impl support::Link>) {
     assert!(!picture.rects.is_empty());
     let stop = Request::Host(HostRequest::VmScreen(ScreenRequest::StopPicture));
     assert_eq!(client.request(stop), Response::Done);
+}
+
+/// A client sends the program at `path` to the VM in chunks; the guest runs it, and the
+/// supervisor's note says that it ended.
+fn the_vm_runs_an_upload(client: &mut TestClient<impl support::Link>, host: &Host, path: &Path) {
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    let bytes = std::fs::read(path).unwrap();
+    for (index, data) in bytes.chunks(MAX_CHUNK).enumerate() {
+        let chunk = Chunk {
+            offset: (index * MAX_CHUNK) as u64,
+            total: bytes.len() as u64,
+            data: data.to_vec(),
+        };
+        let request = HostRequest::VmInstall {
+            name: name.clone(),
+            chunk,
+        };
+        assert_eq!(client.request(Request::Host(request)), Response::Done);
+    }
+    let ended = format!("VM install {name} ended");
+    wait_long("the upload ran in the VM", START, || {
+        let notes = host.plugins()?.notes(0);
+        notes
+            .iter()
+            .any(|note| note.starts_with(&ended))
+            .then_some(())
+    });
+}
+
+/// The edits that add a channel with `plugin` in its first insert.
+fn vm_rack(plugin: PluginRef) -> Vec<Edit> {
+    let channel = Channel::new(ChannelId::generate(), "VM", Width::Mono);
+    let slot = InsertSlot {
+        strip: StripRef::Channel(channel.id),
+        index: 0,
+    };
+    let fx = FxInstance::plugin(FxId::generate(), Width::Mono, plugin);
+    vec![
+        Edit::AddChannel { channel, at: 0 },
+        Edit::CreateFx { fx, slot },
+    ]
 }
 
 #[test]
@@ -103,21 +147,11 @@ fn a_windows_rack_runs_in_the_vm_through_the_whole_host() {
             });
 
             the_vm_screen_shows(&mut client);
+            if let Some(installer) = std::env::var_os("LAMBDA_TEST_VM_INSTALLER") {
+                the_vm_runs_an_upload(&mut client, &host, Path::new(&installer));
+            }
 
-            let channel = Channel::new(ChannelId::generate(), "VM", Width::Mono);
-            let edits = vec![
-                Edit::AddChannel {
-                    channel: channel.clone(),
-                    at: 0,
-                },
-                Edit::CreateFx {
-                    fx: FxInstance::plugin(FxId::generate(), Width::Mono, fixture),
-                    slot: InsertSlot {
-                        strip: StripRef::Channel(channel.id),
-                        index: 0,
-                    },
-                },
-            ];
+            let edits = vm_rack(fixture);
             let Response::Subscribed(subscribed) = client.request(Request::Subscribe(Subscribe {
                 state: StateMode::Snapshot,
                 meters: Vec::new(),

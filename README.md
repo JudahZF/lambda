@@ -756,7 +756,8 @@ Not done:
   on a machine, the `windows-vm` rack times, the iLok key in the host
   report, and the editor button for a VM plug-in (its window opens on the
   VM screen). After the merge of `main`, `plugins_vm` has run only on a
-  loaded machine, where the rack missed 1 to 3 blocks in 10 s.
+  loaded machine: the rack ran in the VM, the VM screen and an upload
+  worked, and the 10 s without a miss passed in 1 run of 5.
 - macOS: AES67 and Tunnel, Windows plug-ins, plug-in editor windows, AU
   plug-ins, and the helpers inside an app bundle.
 - Distribution: a signed macOS app. The Linux tarball needs a new glibc
