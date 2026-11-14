@@ -356,11 +356,12 @@ host (architecture section 8.4):
   report more latency than the rack's reserve: raise the reserve with
   `Edit::SetLatencyReserve` (a recompile) to bring the rack back. Each
   entry also has the rack's worker window in ns (`window_ns`; 0 from an
-  engine that does not send it) and the worker's time for one block over
-  the last second (`time`: the 99th percentile and the largest, in ns;
-  absent before the first time). The time is one time for the whole rack,
-  not one for each plug-in. A client warns when the largest time is above
-  70 % of the window.
+  engine that does not send it), the worker's time for one block over the
+  last second (`time`: the 99th percentile and the largest, in ns; absent
+  before the first time), and the plug-ins with no measured cost
+  (`unmeasured`: admission does not count their CPU). The time is one time
+  for the whole rack, not one for each plug-in. A client warns when the
+  largest time is above 70 % of the window.
 - `redundancy`: absent on a standalone engine. The protected group, this
   engine's side (`main` or `backup`), the state (`in-control` or
   `following`) and, for an engine that follows, why it is not ready: `Link`
@@ -546,7 +547,9 @@ report's `unadmitted` gives the reason: `Racks` (more than 64),
 `RackPlugins` (more than 8 in one rack), `RackBlock` (block over 256
 frames), `PluginPlatform` (the platform is not qualified at this block
 size), `RackWindow` (too little worker time in the block: the floor of the
-host setting, `HostChange::RackFloor`), `PluginWorkers`
+host setting, `HostChange::RackFloor`), `PluginCost` (the window does not
+hold the floor and the measured costs of the rack's plug-ins × 1.25; the
+objects are the plug-ins with a cost), `PluginWorkers`
 (more worker processes than the cap) or `PluginCores` (no plug-in core
 set; Linux only, macOS has no plug-in cores).
 

@@ -649,8 +649,10 @@ an ellipsis. A plug-in's page (`screens/plugin.rs`) has, in order:
   time for the whole rack, so a rack of more plug-ins says "Rack time (all
   3 plug-ins)"; there is no split per plug-in. Before the first time:
   "Rack time: no block time yet · window 300 µs". In the warning token
-  with a note when the peak is above 70 % of the window. No other screen
-  shows rack times;
+  with a note when the peak is above 70 % of the window. For a plug-in
+  with no measured cost (`RackReport::unmeasured`), one dim line: "CPU
+  cost not measured: admission does not count this plug-in's time". No
+  other screen shows rack times;
 - "Store state in show": the engine keeps a plug-in's state in the show
   only when a client asks (`PluginRequest::State`; it commits
   `SetPluginState` when the state changed), and when the plug-in's window
