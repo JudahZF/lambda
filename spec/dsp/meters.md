@@ -24,7 +24,11 @@ level in a room.
 
 A metered tap is a strip at a meter tap (`spec/dsp/base.md`, "Engine
 meters"). The meters get every frame of the tap, the left and right sides
-apart, in order, at the system rate. A mono tap is one channel. A gap (a
+apart, in order, at the system rate. A mono tap is one channel. A tap of
+a surround bus (more than two channels) is metered as its fold to stereo
+(`spec/dsp/base.md`, "Fold to stereo"), in this version: the loudness,
+true peak, correlation and goniometer read `Lo, Ro`, not the channels of
+the format, and the loudness has no per-channel BS.1770 weights. A gap (a
 full ring, see the architecture) drops frames; the meters then go on with
 the next frames, and the engine reports the count of dropped frames.
 
