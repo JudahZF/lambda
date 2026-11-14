@@ -873,7 +873,17 @@ impl EngineControl {
             Ok(fits) => fits,
             Err(response) => return response,
         };
-        let replan = self.unadmitted.is_some() || edits.iter().any(needs_plan);
+        // Edits that only change the metered taps or their marks never plan,
+        // even for a show that is not admitted: the taps reach the DSP side
+        // as requests, like the analyser's.
+        let meters = !edits.is_empty()
+            && (edits.iter()).all(|edit| {
+                matches!(
+                    edit,
+                    Edit::SetLoudnessTap { .. } | Edit::SetLoudnessMarks(_)
+                )
+            });
+        let replan = !meters && (self.unadmitted.is_some() || edits.iter().any(needs_plan));
         // A new receive delay changes the declared latency, not the plan.
         let previous_capabilities = (replan
             || edits
@@ -2087,6 +2097,8 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::SetPreamp { .. }
             | Edit::RemovePreamp(_)
             | Edit::RenameAlignmentGroup { .. }
+            | Edit::SetLoudnessTap { .. }
+            | Edit::SetLoudnessMarks(_)
     )
 }
 

@@ -786,7 +786,13 @@ are atomics in the plan; the control thread reads them about every 33 ms
     slots, in the same mask: the owner task copies its block as
     interleaved (left, right) frames (a mono tap on both sides) into the
     slot's staging buffer, and the lead pushes it into the slot's ring
-    (`METER_RING`: 1 s of stereo frames at 96 kHz) and clears the buffer.
+    (`METER_RING`: about 1 s of stereo frames at 96 kHz) and clears the
+    buffer. Each block starts with a header (`METER_HEADER`, 3 values):
+    the mark of the request that the lead latched for the block, the width
+    that the task copied (0 when no task wrote it) and the frame count. The
+    control thread writes the mark with each request, after the source
+    (release), and the lead reads it before the sources (acquire), so a
+    block never carries a newer mark than its source.
     A tap that the running plan lacks (for example a strip whose plan is
     not installed yet) gets the code of no task, so the slot pushes
     silence and keeps its time; the other slots run on. A full ring drops
@@ -794,12 +800,27 @@ are atomics in the plan; the control thread reads them about every 33 ms
     reports the count. The rings and the counters live in the lead, so a
     plan swap needs no allocation. The meters cost one copy of the tap per
     block on the DSP side, so they are not in admission or the cost table.
-  - Control side (`control/loudness.rs`). At every tick the control thread
-    drains each ring into the slot's meters (`lambda_dsp::loudness`,
-    `true_peak`, `correlation`): K-weighting, 100 ms blocks, gating by
-    histogram so the memory is fixed over a show of any length. A slot is
-    keyed by its tap and lives in the control state, so its integrated
-    value survives a plan swap and a client that subscribes again. Each
+  - Control side (`control/loudness.rs`). At every tick, after the
+    parameters, the control thread drains each ring into the slot's meters
+    (`lambda_dsp::loudness`, `true_peak`, `correlation`): K-weighting,
+    100 ms blocks, gating by histogram so the memory is fixed over a show
+    of any length. A tick measures at most `TICK_FRAMES` (4096) frames and
+    one block per slot: 8.5 times the audio of a 5 ms tick at 96 kHz, so
+    after a stall a slot catches up a full ring in about 25 ticks, and the
+    ring bounds how far it can fall behind; a full ring drops blocks and
+    counts them. A worst-case tick (4 full rings at 96 kHz) measured
+    0.65 ms in a release build (14 November 2026, load average 23 on 12
+    cores; 2.7 ms once). The mark is the slot's generation and its running
+    bit. A new tap in a slot and a reset take a new generation, so a block
+    of an earlier tap is dropped, and a block from before a reset reaches
+    M, S and the true-peak history but not I, LRA or the held maximum.
+    Start and Stop change the running bit, so each block counts with the
+    state that it was latched with: an action takes effect at the first
+    block latched after the request, and queued audio is measured as
+    before it. A block is measured at the width in its header, so audio
+    queued before a width change keeps its width. A slot is keyed by its
+    tap and lives in the control state, so its integrated value survives a
+    plan swap and a client that subscribes again. Each
     engine of a protected group (section 8.8) meters its own audio: the
     values of the two are not synchronised, a request reaches only the
     engine that gets it, and after a takeover the new engine's integrated
@@ -2662,7 +2683,15 @@ a unit file and a README; it needs the glibc version that the README names.
 - Loudness, true-peak and correlation meters (14 November 2026, plan D1,
   decision 6): the show names at most 4 metered taps (show key 24, edits
   72 and 73, model errors 62 and 63; gaps before them for parallel work),
-  and their state is the engine's (section 5.2). Capabilities key 20,
+  and their state is the engine's (section 5.2). After review (14 November
+  2026): gating runs block by block on a 0.002 LU histogram (-70 to
+  +61.072 LUFS, `+inf` over range), within 0.001 LU of the exact blocks;
+  ring blocks carry a mark, so a tap change, a reset, a start or a stop
+  takes effect at a defined block and a width change keeps the queued
+  audio's width; a tick does a bounded amount of meter work; edits 72 and
+  73 make no plan (they did compile one), also for a show that is not
+  admitted; the 96 kHz K-weighting keeps the 48 kHz table's high-pass gain
+  (it read 0.022 LU low). Capabilities key 20,
   subscribe keys 12 and 13, request 14, meter frame keys 5 and 6. The
   true-peak table of BS.1770-4 annex 2 is written from memory of the
   recommendation and checked for its symmetry and DC gains, not against

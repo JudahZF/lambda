@@ -2808,3 +2808,80 @@ fn partial_uploads_share_one_budget_and_expire() {
     );
     assert_eq!(put(control, 2, 0, now + UPLOAD_EXPIRY), Response::Done);
 }
+
+/// Edits of the metered taps and their marks make no plan (architecture
+/// section 5.2): the plan ID stays, the new tap is metered from a request
+/// to the running plan, and a show that is not admitted still takes them
+/// (before, they compiled a plan and the show could refuse them).
+#[test]
+fn loudness_edits_make_no_plan() {
+    let mut show = show_with_channel(channel("One"));
+    let id = show.channels[0].id;
+    show.patch.inputs.push(lambda_model::InputPatch {
+        channel: id,
+        side: SourceSide::A,
+        input: lambda_model::IoChannel(0),
+    });
+    let mut engine = engine(show, 16);
+    let now = Instant::now();
+    let tap = lambda_model::LoudnessTap {
+        strip: lambda_model::StripRef::Channel(id),
+        tap: MeterTap::Input,
+    };
+    let marks = lambda_model::LoudnessMarks {
+        target_lufs: Some(-23.0),
+        true_peak_db: Some(-1.0),
+    };
+    let plan = engine.control.plans.back().unwrap().id();
+    let next = engine.control.next_plan;
+    for edit in [
+        Edit::SetLoudnessTap { tap, on: true },
+        Edit::SetLoudnessMarks(marks),
+    ] {
+        let base = engine.control.revision;
+        let response = request(
+            &mut engine.control,
+            Request::Transaction(Transaction {
+                base,
+                edits: vec![edit],
+            }),
+            now,
+        );
+        assert!(matches!(response, Response::Accepted(_)), "{response:?}");
+    }
+    assert_eq!(engine.control.next_plan, next);
+    assert_eq!(engine.control.plans.back().unwrap().id(), plan);
+    assert!(engine.control.pending_plans.is_empty());
+    let input = [0.5; 128];
+    let (mut left, mut right) = ([0.0; 128], [0.0; 128]);
+    for block in 0..8_u64 {
+        engine
+            .io
+            .process_planar(&[&input, &input], &mut [&mut left, &mut right]);
+        assert_eq!(engine.lead.step(), Step::Ran);
+        engine
+            .control
+            .tick(now + Duration::from_millis(block), &mut vec![]);
+    }
+    let meter = engine.control.metered.meters(&[tap]).remove(0);
+    assert!(meter.true_peak_max[0] > -7.0, "{meter:?}");
+
+    // A show that is not admitted takes the edits too, and stays so.
+    let costly = show_with_channel(channel("Too costly"));
+    let mut config = config(8, None);
+    let ops = HashMap::from([(Op::Strip(Width::Mono), 1_000_000_000)]);
+    config.costs = CostModel::measured(config.plan.rate, config.plan.block, ops, vec![0]);
+    let mut engine = start(config, costly, ()).unwrap();
+    assert!(engine.control.unadmitted().is_some());
+    let base = engine.control.revision;
+    let response = request(
+        &mut engine.control,
+        Request::Transaction(Transaction {
+            base,
+            edits: vec![Edit::SetLoudnessMarks(marks)],
+        }),
+        now,
+    );
+    assert!(matches!(response, Response::Accepted(_)), "{response:?}");
+    assert!(engine.control.unadmitted().is_some());
+}
