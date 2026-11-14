@@ -2,7 +2,7 @@
 //! true state, whether this engine changes it, and the gain compensation
 //! of the engine inputs.
 
-use lambda_model::{IoChannel, PreampTarget, PreampValues};
+use lambda_model::{IoChannel, PreampTarget, PreampValue, PreampValues};
 use minicbor::{Decode, Encode};
 
 /// A run of gain values that a device offers: `min`, then each `step` up
@@ -113,10 +113,23 @@ pub struct PreampReport {
     /// device takes its values. False: the values are read-only here.
     #[n(5)]
     pub owner: bool,
+    /// Key 6: the owner's values that the device has not confirmed: sent
+    /// and not in its report after a second, or held back behind such a
+    /// value (a change that raises the level waits for one that lowers
+    /// it). The host sends them again with a back-off. Absent: none.
+    #[cbor(n(6), default, skip_if = "Vec::is_empty")]
+    pub unconfirmed: Vec<PreampValue>,
+    /// Key 7: the show's phantom power, while this engine is the owner and
+    /// the device's phantom power differs from it. The host does not switch
+    /// it: only an operator's own phantom edit does (architecture 8.10).
+    /// Absent: they agree, or this engine is not the owner.
+    #[n(7)]
+    pub phantom_differs: Option<bool>,
 }
 
 /// The gain compensation of the engine inputs: the offset of each input
-/// that has one, and the reports that came late. The host keeps the
+/// that has one, the reports that came late, and the device reports that
+/// the host dropped. The host keeps the
 /// offsets outside the show. CDDL `compensation-report`.
 #[derive(Clone, Debug, Default, PartialEq, Encode, Decode)]
 #[cbor(map)]
@@ -131,6 +144,10 @@ pub struct CompensationReport {
     /// Key 2: the most frames by which one of them came late.
     #[n(2)]
     pub late_frames: u64,
+    /// Key 3: device reports that the host dropped since it started: not
+    /// in the draft schema, not finite, or outside what the device offers.
+    #[n(3)]
+    pub rejected: u64,
 }
 
 /// The compensation offset of one engine input. CDDL `input-offset`.

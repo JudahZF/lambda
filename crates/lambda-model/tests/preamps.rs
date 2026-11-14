@@ -5,8 +5,8 @@ mod example;
 
 use lambda_model::cbor;
 use lambda_model::{
-    Edit, ModelError, ObjectRef, Preamp, PreampId, PreampTarget, PreampValue, PreampValues, Ramp,
-    RecallScope, Scene, SceneId, Show, Starter, load_show,
+    Edit, LevelChange, ModelError, ObjectRef, Preamp, PreampId, PreampTarget, PreampValue,
+    PreampValues, Ramp, RecallScope, Scene, SceneId, Show, Starter, load_show,
 };
 use minicbor::data::Type;
 use uuid::Uuid;
@@ -195,4 +195,31 @@ fn a_recall_moves_gain_and_pad_only_without_the_safe_and_never_phantom() {
             high_pass_hz: Some(100.0),
         }
     );
+}
+
+/// Review of plan F1, finding 2: the order that keeps a level change
+/// safe. Less gain or the pad in lowers the level; more gain or the pad
+/// out raises it; the same value, the high-pass filter and phantom power
+/// do neither.
+#[test]
+fn each_value_lowers_raises_or_keeps_the_level() {
+    let from = PreampValues {
+        gain_db: 40.0,
+        pad: false,
+        phantom: false,
+        high_pass_hz: None,
+    };
+    let padded = PreampValues { pad: true, ..from };
+    for (value, at, change) in [
+        (PreampValue::Gain(20.0), from, LevelChange::Lowers),
+        (PreampValue::Gain(50.0), from, LevelChange::Raises),
+        (PreampValue::Gain(40.0), from, LevelChange::Keeps),
+        (PreampValue::Pad(true), from, LevelChange::Lowers),
+        (PreampValue::Pad(false), padded, LevelChange::Raises),
+        (PreampValue::Pad(false), from, LevelChange::Keeps),
+        (PreampValue::Phantom(true), from, LevelChange::Keeps),
+        (PreampValue::HighPass(Some(80.0)), from, LevelChange::Keeps),
+    ] {
+        assert_eq!(value.level_change(&at), change, "{value:?} from {at:?}");
+    }
 }

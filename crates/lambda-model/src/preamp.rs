@@ -16,6 +16,14 @@
 //! Scenes store and recall gain and pad only, in the parameter group
 //! [`ParamGroup::Preamps`](crate::ParamGroup::Preamps), which belongs to
 //! no strip. Phantom power and the high-pass filter are never in a scene.
+//!
+//! Phantom power changes a device only on an operator's own action: a
+//! client sends a phantom edit as a transaction of its own
+//! ([`check_phantom_alone`]), and the owner's host pushes only that.
+//!
+//! When several values of one preamp change, a device must take the
+//! change that lowers the level first ([`PreampValue::level_change`]):
+//! pad in before gain up, gain down before pad out.
 
 use minicbor::{Decode, Encode};
 
@@ -106,17 +114,6 @@ impl PreampValues {
         }
         self
     }
-
-    /// Each value, in the order that a device gets them: phantom power
-    /// last, so it never comes on before the gain and the pad are safe.
-    pub const fn in_push_order(self) -> [PreampValue; 4] {
-        [
-            PreampValue::Gain(self.gain_db),
-            PreampValue::Pad(self.pad),
-            PreampValue::HighPass(self.high_pass_hz),
-            PreampValue::Phantom(self.phantom),
-        ]
-    }
 }
 
 /// One value of a preamp. CDDL `preamp-value`.
@@ -135,6 +132,61 @@ pub enum PreampValue {
     /// The high-pass frequency in Hz, or off.
     #[n(3)]
     HighPass(#[cbor(n(0), with = "crate::cbor::float_or_nil")] Option<f32>),
+}
+
+/// What setting one value does to the level of the signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LevelChange {
+    /// Less gain, or the pad in.
+    Lowers,
+    /// More gain, or the pad out.
+    Raises,
+    /// No change of the value, the high-pass filter, or phantom power.
+    Keeps,
+}
+
+impl PreampValue {
+    /// What setting this value does to the level of a preamp at `from`.
+    pub fn level_change(self, from: &PreampValues) -> LevelChange {
+        match self {
+            Self::Gain(db) if db < from.gain_db => LevelChange::Lowers,
+            Self::Gain(db) if db > from.gain_db => LevelChange::Raises,
+            Self::Pad(on) if on != from.pad => {
+                if on {
+                    LevelChange::Lowers
+                } else {
+                    LevelChange::Raises
+                }
+            }
+            Self::Gain(_) | Self::Pad(_) | Self::Phantom(_) | Self::HighPass(_) => {
+                LevelChange::Keeps
+            }
+        }
+    }
+}
+
+/// The preamp rule of a client transaction: a phantom power edit is a
+/// transaction of its own, so that a host can tell an operator's phantom
+/// action from every other change of the show.
+///
+/// # Errors
+///
+/// [`ModelError::PhantomNotAlone`]: `edits` hold a `SetPreamp` of phantom
+/// power and another edit.
+pub fn check_phantom_alone(edits: &[Edit]) -> Result<(), ModelError> {
+    if edits.len() < 2 {
+        return Ok(());
+    }
+    match edits.iter().find_map(|edit| match edit {
+        Edit::SetPreamp {
+            preamp,
+            value: PreampValue::Phantom(_),
+        } => Some(*preamp),
+        _ => None,
+    }) {
+        Some(preamp) => Err(ModelError::PhantomNotAlone(preamp)),
+        None => Ok(()),
+    }
 }
 
 /// A preamp of the show. CDDL `preamp`.

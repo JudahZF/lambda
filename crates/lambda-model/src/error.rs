@@ -448,4 +448,10 @@ pub enum ModelError {
     #[error("a text of the show has {0} bytes, too many")]
     #[n(90)]
     TextSize(#[n(0)] u32),
+    /// A client transaction holds a phantom power edit of this preamp and
+    /// another edit. Phantom power is a transaction of its own
+    /// ([`crate::check_phantom_alone`]).
+    #[error("phantom power of preamp {0:?} must be a transaction of its own")]
+    #[n(111)]
+    PhantomNotAlone(#[n(0)] PreampId),
 }

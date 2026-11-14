@@ -553,6 +553,11 @@ impl EngineControl {
                 if transaction.base < self.structural || transaction.base > self.revision {
                     return Response::Stale(self.revision);
                 }
+                // A host tells an operator's phantom power action by its own
+                // transaction (architecture 8.10).
+                if let Err(error) = lambda_model::check_phantom_alone(&transaction.edits) {
+                    return self.invalid(error);
+                }
                 // A client names states by reference, after an upload.
                 let mut edits = transaction.edits;
                 if (edits.iter_mut())

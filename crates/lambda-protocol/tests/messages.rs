@@ -1001,6 +1001,7 @@ fn all_model_errors() -> Vec<ModelError> {
         ModelError::TooManyLayers(65),
         ModelError::ShowStateSize(130_000_000),
         ModelError::TextSize(5000),
+        ModelError::PhantomNotAlone(lambda_model::PreampId(Uuid::from_u128(0xa1))),
         ModelError::NotFound(ObjectRef::Layer(FRONT)),
         ModelError::OutOfRange {
             target: ParamRef::Plugin(PLUGIN, PluginParamId(u32::MAX)),
@@ -2835,6 +2836,7 @@ fn preamp_messages_round_trip_and_match_the_schema() {
     let errors = vec![
         ModelError::PreampTarget(id),
         ModelError::PreampRange(id),
+        ModelError::PhantomNotAlone(id),
         ModelError::NotFound(ObjectRef::Preamp(id)),
     ];
     for error in &errors {
@@ -2924,6 +2926,8 @@ fn preamp_messages_round_trip_and_match_the_schema() {
                 offer: offer.clone(),
                 state: Some(values),
                 owner: true,
+                unconfirmed: vec![PreampValue::Pad(false), PreampValue::Gain(45.6)],
+                phantom_differs: Some(true),
             },
             PreampReport {
                 target: local,
@@ -2937,6 +2941,8 @@ fn preamp_messages_round_trip_and_match_the_schema() {
                 },
                 state: None,
                 owner: false,
+                unconfirmed: vec![],
+                phantom_differs: None,
             },
         ],
         compensation: Some(CompensationReport {
@@ -2946,6 +2952,7 @@ fn preamp_messages_round_trip_and_match_the_schema() {
             }],
             late: 1,
             late_frames: 150,
+            rejected: 3,
         }),
     }));
     round_trip(&report);

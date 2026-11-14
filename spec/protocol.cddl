@@ -647,11 +647,14 @@ host-report = {
 ; another controller steps a preamp's gain, the host of an engine that is
 ; not the owner applies the opposite digital gain to each engine input
 ; that the preamp feeds, from the frame of the step. The host keeps these
-; offsets outside the show; an engine restart loses them.
+; offsets outside the show; an engine restart loses them. An offset stays
+; within the device's gain span.
 compensation-report = {
   0 => [* input-offset],                      ; inputs whose offset is not 0, in input order
   1 => uint,                                  ; steps applied late (after their frame)
   2 => uint,                                  ; the most frames that one came late
+  3 => uint,                                  ; device reports dropped: malformed, not finite,
+                                              ; or outside the offer
 }
 
 input-offset = [io-channel, f32]              ; dB
@@ -665,6 +668,10 @@ preamp-report = {
   ? 4 => preamp-values,                       ; true values; absent: the device does not answer
   5 => bool,                                  ; owner: the settings name it, the engine is in
                                               ; control, the device takes its values
+  ? 6 => [+ preamp-value],                    ; the owner's values that the device has not
+                                              ; confirmed, or that wait behind one
+  ? 7 => bool,                                ; the show's phantom power, while the owner's
+                                              ; device differs: only a held press switches it
 }
 
 preamp-offer = {
@@ -1610,3 +1617,5 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [70, u32]                               ; FixedLatency: µs, above 100000
             / [71, io-channel]                        ; NotPatched: no output starts there
             / [90, u32]                               ; TextSize: bytes of the longest text
+            / [111, preamp-id]                        ; PhantomNotAlone: a phantom edit with
+                                                      ; other edits in one client transaction

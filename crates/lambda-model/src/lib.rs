@@ -81,7 +81,8 @@ pub use patch::{
     OutputPatch, OutputSource, Patch,
 };
 pub use preamp::{
-    Preamp, PreampSetting, PreampTarget, PreampValue, PreampValues, range as preamp_range,
+    LevelChange, Preamp, PreampSetting, PreampTarget, PreampValue, PreampValues,
+    check_phantom_alone, range as preamp_range,
 };
 pub use preset::{
     MAX_PRESET_BYTES, MAX_PRESET_NAME_BYTES, Preset, PresetBody, PresetError, PresetFx, PresetId,
