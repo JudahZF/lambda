@@ -689,6 +689,29 @@ that goes away cannot leave key listen on. It changes no other output. An
 engine without a cue output, or an instance that the engine does not run,
 plays nothing for it.
 
+### Metered taps
+
+The show names at most 4 metered taps (`Show::loudness`, key 24): a strip
+at a meter tap. The engine measures their loudness (LUFS, BS.1770-4 and EBU
+R 128), the true peak of each side (dBTP) and the correlation for the
+whole show, also with no client (`spec/dsp/meters.md`). An engine that
+does this has `Capabilities::loudness` (key 20); without it, keep the taps
+and show no values.
+
+- `Edit::SetLoudnessTap { tap, on }` (72) adds a tap at the end or removes
+  it; `Edit::SetLoudnessMarks` (73) sets the loudness target and the
+  true-peak limit, marks for views only. A fifth tap, or one twice, is
+  `ModelError::LoudnessTaps` (62); a mark out of range is
+  `ModelError::LoudnessMark` (63). Removing the strip removes its taps.
+- `Request::Loudness` (14) starts, stops or resets one tap's integration.
+  The answer is `Done`, or `Failed(Unsupported)` for a tap that the show
+  does not meter. The state is the engine's: it is not in the show, not in
+  a delta and not undone, and each engine of a protected group has its own.
+- `Subscribe::loudness` (key 12) puts every tap's `LoudnessMeter` in each
+  meter frame (key 5); `Subscribe::goniometer` (key 13) names one tap for
+  its `Goniometer` (key 6): 256 thinned (left, right) pairs as signed
+  bytes.
+
 ### Disabled FX
 
 `Edit::SetFxDisabled { fx, disabled }` (index 68), in a transaction,

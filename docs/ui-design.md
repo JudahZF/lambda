@@ -406,7 +406,10 @@ own Mute stays as it is: the two are apart.
 
 A column is a card, 112 px in the main section. Top to bottom: the colour
 rail; the input chip (`In 3`, or `No input` in warn; a click opens the
-input picker) and the source side; the input meter; eight insert slots;
+input picker) and the source side; the input meter; on a main bus that the
+show meters (§5a, Loudness), one line with the short-term loudness
+(`S -23.4`, LUFS, in mono 10 px) and, for a stereo bus, a correlation bar
+from -1 to +1 (the warn colour under 0); eight insert slots;
 Mute; PFL and AFL; Mix; pan; the fader with its post-fader meter and
 scales; `fader` and the level, or `Rejected`. A double-click on the level
 types one (§3.3). Every selected strip has the accent ring (§3.4). The
@@ -791,7 +794,10 @@ the detector dot and the analyser move.
   both axes, lines every 20 dB and a dashed unity line. Beside it (under it
   when the popout is narrower than 544 px): the meter rows, Detector (the
   detector level in dBFS), and for the gate `Gate` with `Open` (success
-  dot) or `Closed` (faint dot). Handles: `T` on the threshold drags across
+  dot) or `Closed` (faint dot); for the limiter, `True peak` (or
+  `Detected peak` in sample mode), the largest level that its gain
+  computer read, in dBFS. The limiter's `Detect` choice (Sample, True
+  peak) is with its other controls. Handles: `T` on the threshold drags across
   (the dual-threshold expander has `U` and `L`). A kind with one threshold
   has a depth handle between the threshold and the end that the curve
   moves: `R` for the ratio or range, `A` for the de-esser's amount; drag
@@ -988,7 +994,9 @@ FX.
 ## 5a. Meters
 
 The Meters screen (`screens/meters.rs`, the tab after Strip) shows every
-meter at once, in sections: Channels, Buses, Outputs and Cue. Each section
+meter at once, in sections: Loudness (when the engine has the meters of
+the metered taps, `Capabilities::loudness`), Channels, Buses, Outputs and
+Cue. Each section
 is a row of cells that wraps to the window width; the screen scrolls when
 the show is large, and only the cells in view are drawn. A cell is 48 px
 wide: the latch line, a vertical meter 132 px tall (one bar per audio
@@ -1007,6 +1015,26 @@ channel), then the number in mono 10 px and the name, cut to fit.
   (`Capabilities::meters`).
 - A show with no channels and no buses shows one line: `Nothing to meter:
   the show has no channels and no buses.`
+- Loudness (`screens/loudness.rs`). One row of actions: `Target: -23 LUFS`
+  and `True-peak limit: -1 dBTP` each step to the next mark (none, then
+  -23, -24, -18, -16 and -14 LUFS; none, then -1, -2 and -3 dBTP; one
+  `SetLoudnessMarks`), and `Meter 02 Vox · Post fader` adds the selected
+  strip at the tap choice (`SetLoudnessTap`; off at 4 taps). Then a card
+  per metered tap, in show order, 720 px wide: the tap's name (`M1 Main ·
+  Post fader`), `Running` (success dot) or `Stopped` (faint dot), and
+  Stop or Start, Reset and Remove at the right; a line in mono with
+  `M -22.0  S -23.4  I -23.0 LUFS   LRA 6.5 LU` (`--` with no value, and
+  `480 frames lost` after a full ring); a line with `TP -1.5 / -2.0 dBTP
+  max -0.8   Corr +0.75` (no correlation on a mono tap); and three bars:
+  short-term loudness and the true peak from -60 to 0 with the target and
+  the limit as accent lines (the fill is warn over the mark), and the
+  correlation from -1 to +1. A click on a card selects its tap (UI state,
+  `MetersView::loudness`; the first by default) for the goniometer at the
+  right: 168 px square, the pairs as dots rotated by 45°, so a mono signal
+  is a vertical line (`M`) and an inverted side a horizontal one (`S`),
+  with the tap's name under it. With no tap: `No metered tap. Select a
+  strip, pick its tap above, and meter it.` LUFS and dBTP are loudness and
+  signal peaks; nothing on the screen is a sound level in the room.
 
 Every meter shows the level with the held peak (1.5 s, then 20 dB/s). The
 segments over -3 dBFS are in the fault colour when lit. The top segment
@@ -1031,7 +1059,10 @@ every strip on the DSP side anyway (architecture §5.2); a subscription
 only adds the strips to the 30 Hz frame. When `Capabilities::meters` says
 so, it also subscribes to the cue and output meters, on every screen; an
 engine without them gets no such request, and the UI shows no cue or
-output meter.
+output meter. With `Capabilities::loudness` it subscribes to the meters of
+the metered taps (`Subscribe::loudness`) on every screen, and to the
+goniometer of the selected tap while the Meters screen shows it
+(`Mirror::watch_goniometer`, as `Mirror::watch`).
 
 ## 6. Setup
 

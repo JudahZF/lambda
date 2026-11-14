@@ -549,9 +549,44 @@ are atomics in the plan; the control thread reads them about every 33 ms
     band narrower than a bin reads the nearest bin. A tap that the running
     plan does not have (a removed strip, or no output plays the cue bus)
     reads silence.
+- **Metered taps** (`Show::loudness`, `spec/dsp/meters.md`): loudness
+  (momentary, short-term, integrated, range), the true peak of each side
+  and the correlation of at most 4 strips at a meter tap (`METER_TAPS`,
+  `MAX_LOUDNESS_TAPS`). The show names them, so they run while the show
+  runs, with no client; a new "Front of house" or "Main only" show meters
+  the main bus after its fader. Edits 72 and 73 add or remove a tap and set
+  the marks (a loudness target and a true-peak limit, which a view draws;
+  the engine enforces neither); they make no plan. `Request::Loudness`
+  starts, stops and resets a tap; that state is the engine's, not the
+  show's. `Subscribe::loudness` (key 12) sends every tap's meters in each
+  frame, `Subscribe::goniometer` (key 13) the 256 thinned pairs of one tap.
+  - Real-time side. The analyser pool has 4 more slots, after the spectrum
+    slots, in the same mask: the owner task copies its block as
+    interleaved (left, right) frames (a mono tap on both sides) into the
+    slot's staging buffer, and the lead pushes it into the slot's ring
+    (`METER_RING`: 1 s of stereo frames at 96 kHz) and clears the buffer.
+    A tap that the running plan lacks (for example a strip whose plan is
+    not installed yet) gets the code of no task, so the slot pushes
+    silence and keeps its time; the other slots run on. A full ring drops
+    the block and counts its frames (`MeterRx::dropped`); the frame
+    reports the count. The rings and the counters live in the lead, so a
+    plan swap needs no allocation. The meters cost one copy of the tap per
+    block on the DSP side, so they are not in admission or the cost table.
+  - Control side (`control/loudness.rs`). At every tick the control thread
+    drains each ring into the slot's meters (`lambda_dsp::loudness`,
+    `true_peak`, `correlation`): K-weighting, 100 ms blocks, gating by
+    histogram so the memory is fixed over a show of any length. A slot is
+    keyed by its tap and lives in the control state, so its integrated
+    value survives a plan swap and a client that subscribes again. Each
+    engine of a protected group (section 8.8) meters its own audio: the
+    values of the two are not synchronised, a request reaches only the
+    engine that gets it, and after a takeover the new engine's integrated
+    value is the one it measured, not the old engine's. The Qubit role has
+    no such meters: its capabilities leave out key 20, and the show keeps
+    its taps.
 - **Determinism**: meters only read audio. The render is bit-identical
-  with every meter and the analyser on or off, for any worker count
-  (`engine_golden`).
+  with every meter, the analyser and the metered taps on or off, for any
+  worker count (`engine_golden`).
 - `Capabilities::meters` (`MeterSupport`) says which of these an engine
   sends. The Qubit role sends none of them, so the field is absent.
 
@@ -2029,6 +2064,30 @@ a unit file and a README; it needs the glibc version that the README names.
   is on sample peaks; true-peak (oversampled) limiting is not in it. A
   stored calibration table of format 2 has no cost for it and does not
   load (format 3); the host measures again.
+- The limiter has a true-peak mode (14 November 2026, plan D2): the
+  choice `detect` (parameter 4), Sample (the default, the 10 November code
+  path, bit-identical) or True peak, in which the gain computer also reads
+  the 4× oversampled peak of the BS.1770 annex 2 filter, 6 frames late,
+  inside the fixed look-ahead, so the latency stays 72 and 144 frames. The
+  output's true peak stays within the ceiling plus 0.1 dB on the test
+  signals of `spec/dsp/limiter.md` (0.057 dB measured), and sample peaks
+  stay at or under the ceiling exactly. The limiter uses 4× at 96 kHz too,
+  where the meters use 2×: at 2× the measured margin was 0.30 dB. The
+  vectors list the new parameter in every case and add the point
+  `true_peak`; the audio of every older case is unchanged. A stored
+  calibration table of format 4 measured only the sample mode and does not
+  load (format 5); the host measures again.
+- Loudness, true-peak and correlation meters (14 November 2026, plan D1,
+  decision 6): the show names at most 4 metered taps (show key 24, edits
+  72 and 73, model errors 62 and 63; gaps before them for parallel work),
+  and their state is the engine's (section 5.2). Capabilities key 20,
+  subscribe keys 12 and 13, request 14, meter frame keys 5 and 6. The
+  true-peak table of BS.1770-4 annex 2 is written from memory of the
+  recommendation and checked for its symmetry and DC gains, not against
+  the published document (`spec/dsp/meters.md`). Not done: OSC and MIDI
+  addresses for the meters, a sound-level (SPL) meter, enforcement of the
+  marks, metering the cue bus, carrying the integrated value to a backup
+  engine.
 - A mute stops every send (9 November 2026). Before, a pre-fader send was
   taken before the mute, so a muted channel still played in every monitor
   mix. Now the mute applies to pre-fader sends too, as on the reference
