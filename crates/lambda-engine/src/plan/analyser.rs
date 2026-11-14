@@ -257,11 +257,16 @@ impl Analyser {
             if let Some(format) =
                 BusFormat::from_channels(signal.channels()).filter(|format| format.is_surround())
             {
-                // A surround tap is analysed and metered as its fold.
+                // A surround tap is analysed and metered as its fold: a
+                // meter slot gets the stereo fold after the block header.
+                if slot >= SPECTRUM_TAPS {
+                    staging[1] = f32::from_bits(2);
+                }
                 for frame in 0..signal.frames() {
                     let [left, right] = fold_frame(format, |k| signal.channel(k)[frame]);
                     if slot >= SPECTRUM_TAPS {
-                        if let Some(out) = staging.get_mut(2 * frame..2 * frame + 2) {
+                        let at = METER_HEADER + 2 * frame;
+                        if let Some(out) = staging.get_mut(at..at + 2) {
                             out[0] = left;
                             out[1] = right;
                         }
