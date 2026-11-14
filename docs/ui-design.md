@@ -609,7 +609,20 @@ the reading (`39.6 dB`), Pad, 48V, and HPF with − and + and the
 frequency while it is on. The values are the device's true values from
 the host report; a device may clamp what the show holds. 48V needs a
 press held for one second: the button fills from the left as the press
-goes on, and only then sends; a click alone does nothing. When this
+goes on, and only then sends; a click alone does nothing, and a key never
+holds it. The press counts only while the pointer stays on the button: a
+drag off it, or a touch that slides off, cancels the press and its
+progress until the release. The held press sends one phantom edit as a
+transaction of its own, the only change that makes the host switch
+phantom power. While the device's phantom power differs from the show's
+(the host report's `phantom_differs`: after a show load, a recall or an
+ownership change, the host switched nothing), a row in warn reads
+`48 V differs: show on, device off. Hold 48V to apply the show's value.`
+(or the reverse), with "Keep the device's 48 V", which sets the show to
+the device's value and switches nothing; the held press then applies the
+show's value instead of turning it over. Values that the device has not
+confirmed read in a warn note, `Not confirmed by the device: gain
+45.6 dB. The host sends it again.` When this
 engine is not the owner, every control is off and a dim note says
 "Another controller sets this preamp. Use the channel's trim here.";
 when the device does not answer, `Offline`, the show's values in the

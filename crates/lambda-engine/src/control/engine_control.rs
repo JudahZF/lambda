@@ -209,8 +209,8 @@ pub struct EngineControl {
     limits: Limits,
     ramps: Ramps,
     waiting: Vec<ParamRecord>,
-    /// Input gain records that wait for room in their ring, in order.
-    gains: VecDeque<crate::runtime::InputGain>,
+    /// Input gain records that wait to go to the lead.
+    gains: input_gains::InputGains,
     recall_ends: Vec<(Instant, Vec<ParamSet>)>,
     /// What the last recall changed, for Undo. In memory only.
     undo: Option<UndoRecord>,
@@ -307,7 +307,7 @@ impl EngineControl {
             limits: Limits::default(),
             ramps: Ramps::default(),
             waiting: Vec::new(),
-            gains: VecDeque::new(),
+            gains: input_gains::InputGains::default(),
             recall_ends: Vec::new(),
             presets: config
                 .store
@@ -552,6 +552,11 @@ impl EngineControl {
             Request::Transaction(transaction) => {
                 if transaction.base < self.structural || transaction.base > self.revision {
                     return Response::Stale(self.revision);
+                }
+                // A host tells an operator's phantom power action by its own
+                // transaction (architecture 8.10).
+                if let Err(error) = lambda_model::check_phantom_alone(&transaction.edits) {
+                    return self.invalid(error);
                 }
                 // A client names states by reference, after an upload.
                 let mut edits = transaction.edits;

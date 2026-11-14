@@ -32,9 +32,10 @@ pub enum ToPhonon {
     /// sends a state report of every input.
     #[n(0)]
     Subscribe(#[n(0)] Subscribe),
-    /// Sets one value of one input. Only the owner of the input may.
-    /// Phonon answers with a state report of the input, also when it
-    /// refused or clamped the value.
+    /// Sets one value of one input. Only a subscriber whose identity owns
+    /// the input may. Phonon answers with a state report of the input once
+    /// the value is in effect (a gain: at or after its step's media time),
+    /// and at once when it refused or clamped the value.
     #[n(1)]
     Set(#[n(0)] Set),
 }
@@ -50,6 +51,12 @@ pub struct Subscribe {
     /// no state of this Phonon.
     #[n(1)]
     pub full: bool,
+    /// Key 2: the controller identity under which the sender claims and
+    /// sets. Both engines of a protected pair send the same identity, so
+    /// that the pair is one owner: the engine in control sets an input
+    /// that the pair claimed, with no new claim after a takeover.
+    #[cbor(n(2), with = "minicbor::bytes")]
+    pub owner: [u8; 16],
 }
 
 /// CDDL `set`.
@@ -131,7 +138,8 @@ pub struct State {
     /// Key 4: the high-pass frequency, Hz. Absent: off.
     #[n(4)]
     pub high_pass: Option<u16>,
-    /// Key 5: the endpoint ID of the input's gain owner. Absent: none.
+    /// Key 5: the controller identity of the input's gain owner, as its
+    /// subscribe named it. Absent: none.
     #[cbor(n(5), with = "minicbor::bytes")]
     pub owner: Option<[u8; 16]>,
 }

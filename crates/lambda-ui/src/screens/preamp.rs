@@ -15,7 +15,17 @@
 //! compensation" makes the gain now the reference
 //! (`HostRequest::ClearCompensation`). Phantom power needs a
 //! held press of [`HOLD`] seconds, with its progress on the button; a
-//! click alone does nothing (decision 10).
+//! click alone does nothing (decision 10). The press counts only while the
+//! pointer stays on the button: leaving it cancels the press. A key never
+//! holds it. The held press sends one phantom edit as a transaction of its
+//! own, the only change that makes the host switch phantom power.
+//!
+//! The host switches no phantom power for a show load, a recall or an
+//! ownership change: while the device's differs from the show's, the part
+//! reads "48 V differs", and the held press applies the show's value.
+//! "Keep the device's 48 V" sets the show to the device's value instead,
+//! which switches nothing. A value that the device has not confirmed reads
+//! "Not confirmed".
 
 use egui::{Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{Channel, Edit, IoChannel, Preamp, PreampValue, PreampValues, Show, StripRef};
@@ -237,7 +247,9 @@ fn controls(ui: &mut Ui, cx: &mut Cx<'_>, found: &ChannelPreamp<'_>, trim_db: f3
             set(cx, PreampValue::Pad(!preamp.values.pad));
         }
         if offer.phantom && phantom(ui, Id::new(("phantom", preamp.id)), enabled, values.phantom) {
-            set(cx, PreampValue::Phantom(!preamp.values.phantom));
+            // While the device differs, the press applies the show's value.
+            let on = report.phantom_differs.unwrap_or(!preamp.values.phantom);
+            set(cx, PreampValue::Phantom(on));
         }
         if offer.high_pass.is_some() {
             ui.add_space(space::S8);
@@ -275,6 +287,9 @@ fn controls(ui: &mut Ui, cx: &mut Cx<'_>, found: &ChannelPreamp<'_>, trim_db: f3
         text(ui, "Trim", Role::Body, Token::Dim);
         text(ui, offset_text(trim_db), Role::Mono, Token::Text);
     });
+    if online {
+        device_notes(ui, cx, found, enabled);
+    }
     if !online {
         note(
             ui,
@@ -290,6 +305,41 @@ fn controls(ui: &mut Ui, cx: &mut Cx<'_>, found: &ChannelPreamp<'_>, trim_db: f3
     }
 }
 
+/// The rows of a device that differs from what the show and the host
+/// want: "48 V differs", with "Keep the device's 48 V", and the values that
+/// the device has not confirmed.
+fn device_notes(ui: &mut Ui, cx: &mut Cx<'_>, found: &ChannelPreamp<'_>, enabled: bool) {
+    let report = found.report;
+    let values = found.values();
+    if let Some(show) = report.phantom_differs {
+        ui.horizontal(|ui| {
+            label(ui, "");
+            let words = format!(
+                "48 V differs: show {}, device {}. Hold 48V to apply the show's value.",
+                on_off(show),
+                on_off(values.phantom)
+            );
+            text(ui, words, Role::Body, Token::Warn);
+            if button(ui, "Keep the device's 48 V", ButtonKind::Outline, enabled).clicked() {
+                cx.transact(vec![Edit::SetPreamp {
+                    preamp: found.preamp.id,
+                    value: PreampValue::Phantom(values.phantom),
+                }]);
+            }
+        });
+    }
+    if !report.unconfirmed.is_empty() {
+        let words: Vec<String> = (report.unconfirmed.iter())
+            .map(|value| value_text(*value))
+            .collect();
+        let words = format!(
+            "Not confirmed by the device: {}. The host sends it again.",
+            words.join(", ")
+        );
+        note(ui, &words, Token::Warn);
+    }
+}
+
 /// A − or + button that gives `next` on a click, if there is one.
 fn step_button(ui: &mut Ui, word: &str, next: Option<f32>, enabled: bool) -> Option<f32> {
     let enabled = enabled && next.is_some();
@@ -299,9 +349,27 @@ fn step_button(ui: &mut Ui, word: &str, next: Option<f32>, enabled: bool) -> Opt
         .flatten()
 }
 
-/// The phantom power button: lit while `on`. A press that is held for
-/// [`HOLD`] seconds returns true once; the button fills as the press goes
-/// on. A click alone returns false.
+/// "on" or "off".
+const fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+/// One preamp value in words: `gain 39.6 dB`, `pad in`, `48 V off`.
+fn value_text(value: PreampValue) -> String {
+    match value {
+        PreampValue::Gain(db) => format!("gain {}", gain_text(db)),
+        PreampValue::Pad(on) => format!("pad {}", if on { "in" } else { "out" }),
+        PreampValue::Phantom(on) => format!("48 V {}", on_off(on)),
+        PreampValue::HighPass(Some(hz)) => format!("HPF {hz:.0} Hz"),
+        PreampValue::HighPass(None) => "HPF off".into(),
+    }
+}
+
+/// The phantom power button: lit while `on`. A press that starts on the
+/// button and stays on it for [`HOLD`] seconds returns true once; the
+/// button fills as the press goes on. A press that leaves the button (a
+/// drag, or a touch that slides off) is cancelled until its release, and
+/// its progress goes. A click alone, or a key, returns false.
 fn phantom(ui: &mut Ui, id: Id, enabled: bool, on: bool) -> bool {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(56.0, ROW), Sense::hover());
     toggle_at(ui, rect, id, "48V", enabled, on, Token::Warn);
@@ -315,24 +383,31 @@ fn phantom(ui: &mut Ui, id: Id, enabled: bool, on: bool) -> bool {
         .interact(rect, id.with("hold"), sense)
         .on_hover_text("Hold for 1 s to switch phantom power");
     let now = ui.input(|input| input.time);
-    // The time the press started, and true once it has switched.
-    let mut press: Option<(f64, bool)> = ui.data(|data| data.get_temp(id));
+    let inside = ui
+        .input(|input| input.pointer.interact_pos())
+        .is_some_and(|pos| rect.contains(pos));
+    // The time the press started, true once it has switched, and true once
+    // it left the button.
+    let mut press: Option<(f64, bool, bool)> = ui.data(|data| data.get_temp(id));
     let mut switched = false;
     if enabled && response.is_pointer_button_down_on() {
-        let (start, done) = press.get_or_insert((now, false));
-        let progress = ((now - *start) / HOLD).clamp(0.0, 1.0);
-        if progress >= 1.0 && !*done {
-            *done = true;
-            switched = true;
+        let (start, done, left) = press.get_or_insert((now, false, false));
+        *left |= !inside;
+        if !*left {
+            let progress = ((now - *start) / HOLD).clamp(0.0, 1.0);
+            if progress >= 1.0 && !*done {
+                *done = true;
+                switched = true;
+            }
+            #[allow(clippy::cast_possible_truncation, reason = "a fraction from 0 to 1")]
+            let fill = Rect::from_min_size(
+                rect.left_bottom() - Vec2::new(0.0, 3.0),
+                Vec2::new(rect.width() * progress as f32, 3.0),
+            );
+            ui.painter()
+                .rect_filled(fill, radius::SMALL, Token::Accent.color());
+            ui.ctx().request_repaint();
         }
-        #[allow(clippy::cast_possible_truncation, reason = "a fraction from 0 to 1")]
-        let fill = Rect::from_min_size(
-            rect.left_bottom() - Vec2::new(0.0, 3.0),
-            Vec2::new(rect.width() * progress as f32, 3.0),
-        );
-        ui.painter()
-            .rect_filled(fill, radius::SMALL, Token::Accent.color());
-        ui.ctx().request_repaint();
     } else {
         press = None;
     }
@@ -340,7 +415,7 @@ fn phantom(ui: &mut Ui, id: Id, enabled: bool, on: bool) -> bool {
         Some(press) => {
             data.insert_temp(id, press);
         }
-        None => data.remove::<(f64, bool)>(id),
+        None => data.remove::<(f64, bool, bool)>(id),
     });
     switched
 }

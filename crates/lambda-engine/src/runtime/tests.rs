@@ -21,7 +21,10 @@ use lambda_model::{
     ShowId, SourceSide, Tap,
 };
 
-use super::{GainAt, InputGain, IoSide, PLAN_RING, RuntimeLink, Step, start};
+use super::{
+    GainAt, INPUT_GAIN_RING, INPUT_GAINS_PER_BLOCK, InputGain, IoSide, PLAN_RING, RuntimeLink,
+    Step, start,
+};
 use crate::exec::{PoolConfig, WorkerHooks};
 use crate::plan::{
     BlockFrames, IoChannels, Layout, ParamRecord, ParamSlot, Plan, PlanConfig, PlanId,
@@ -494,6 +497,58 @@ fn real_time_threads_do_not_allocate_under_plan_swaps_and_parameters() {
     assert!(
         plans.iter().all(|plan| plan.strong_count() == 0),
         "every plan is freed"
+    );
+}
+
+/// Review of plan F2, findings 3 and 12: a full ring of late records
+/// takes [`INPUT_GAINS_PER_BLOCK`] blocks' worth per block, not more, with
+/// no allocation; a record that is not finite or is outside ±72 dB never
+/// reaches the audio, so the output stays finite.
+#[test]
+fn the_lead_takes_a_bounded_count_of_input_gains_per_block_and_drops_insane_ones() {
+    let fixture = Fixture::new();
+    let plan = fixture.plan(1, 1, None);
+    let (mut link, mut io, mut lead) = start(plan, pool(1), ()).expect("runtime starts");
+    cycle(&mut io, &SILENT);
+    assert_eq!(assert_no_alloc(|| lead.step()), Step::Ran);
+    let insane = [f32::NAN, f32::INFINITY, 1.0e9, -1.0];
+    for gain in insane {
+        let record = InputGain {
+            input: IoChannel(1),
+            gain,
+            at: GainAt::Next,
+            ramp: 0,
+        };
+        assert!(link.send_input_gain(record).is_ok());
+    }
+    let late = INPUT_GAIN_RING - insane.len();
+    for index in 0..late {
+        let record = InputGain {
+            input: IoChannel(u16::from(index % 2 == 0)),
+            gain: 0.5,
+            at: GainAt::Frame(0),
+            ramp: 0,
+        };
+        assert!(link.send_input_gain(record).is_ok());
+    }
+    let mut counts = Vec::new();
+    let mut played = Vec::new();
+    for block in 0..6 {
+        let input = if block == 0 { impulse(0) } else { SILENT };
+        played.push(cycle(&mut io, &input));
+        assert_eq!(assert_no_alloc(|| lead.step()), Step::Ran);
+        counts.push(link.counters().late_gains);
+    }
+    let per_block = (INPUT_GAINS_PER_BLOCK - insane.len()) as u64;
+    assert_eq!(counts[0], per_block, "the insane records count as nothing");
+    assert_eq!(counts[1], per_block + INPUT_GAINS_PER_BLOCK as u64);
+    assert_eq!(counts[5], late as u64, "the rest follow in later blocks");
+    assert!(
+        played
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|sample| sample.is_finite())
     );
 }
 

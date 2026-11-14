@@ -458,6 +458,10 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
                 name(ObjectRef::Preamp(*id))
             )
         }
+        ModelError::PhantomNotAlone(id) => format!(
+            "Phantom power of {} changes only on its own held press",
+            name(ObjectRef::Preamp(*id))
+        ),
         ModelError::TooManyAlignmentGroups(count) => format!(
             "the show has {count} alignment groups, at most {}",
             lambda_model::MAX_ALIGNMENT_GROUPS

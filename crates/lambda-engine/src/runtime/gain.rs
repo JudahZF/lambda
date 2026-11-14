@@ -11,6 +11,18 @@ use lambda_model::IoChannel;
 /// Input gain records that may wait in the input gain ring.
 pub const INPUT_GAIN_RING: usize = 256;
 
+/// Input gain records that the lead takes from the ring in one block, at
+/// most. The rest wait for the next block, so a burst cannot make the lead
+/// miss its deadline.
+pub const INPUT_GAINS_PER_BLOCK: usize = 64;
+
+/// The widest compensation gain, dB, either way: a gain outside ±72 dB is
+/// no compensation of a real preamp, and the engine refuses it.
+pub const MAX_INPUT_GAIN_DB: f32 = 72.0;
+
+/// [`MAX_INPUT_GAIN_DB`] as a linear gain: 10^(72/20).
+const MAX_LINEAR: f32 = 3_981.071_7;
+
 /// From which engine input frame an [`InputGain`] applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GainAt {
@@ -36,6 +48,14 @@ pub struct InputGain {
     /// 0: a step at `at`, exact. Above 0: a linear ramp over this many
     /// frames from `at`.
     pub ramp: u32,
+}
+
+impl InputGain {
+    /// True if the gain is finite and inside ±[`MAX_INPUT_GAIN_DB`]. No
+    /// other record may reach the audio.
+    pub fn is_sane(&self) -> bool {
+        (1.0 / MAX_LINEAR..=MAX_LINEAR).contains(&self.gain)
+    }
 }
 
 /// The gain of one engine input in the lead.

@@ -39,8 +39,10 @@
 //! offline runs stay deterministic. [`RuntimeLink::installed`] reads the
 //! plan that the lead runs, with no lock.
 //!
-//! The lead keeps one compensation gain per engine input ([`gain`]). It is
-//! not part of a plan, so it stays through plan swaps; it is 1 at start.
+//! The lead keeps one compensation gain per engine input ([`gain`]) and
+//! one slot for its next record of a later block. They are not part of a
+//! plan, so they stay through plan swaps; the gain is 1 at start. The lead
+//! takes at most [`INPUT_GAINS_PER_BLOCK`] records from the ring per block.
 
 mod gain;
 mod io;
@@ -59,7 +61,7 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use crate::exec::{Pool, PoolConfig, StartError, Telemetry, WorkerHooks};
 use crate::plan::{MeterRx, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS, meter_rings};
 
-pub use gain::{GainAt, INPUT_GAIN_RING, InputGain};
+pub use gain::{GainAt, INPUT_GAIN_RING, INPUT_GAINS_PER_BLOCK, InputGain, MAX_INPUT_GAIN_DB};
 pub use io::{IoBlock, IoSide};
 pub use lead::{Lead, Step};
 
@@ -202,9 +204,14 @@ impl RuntimeLink {
         Ok(())
     }
 
-    /// Sends one input gain record. The lead applies the records in the
-    /// order sent; a record for a later block waits, and the records
-    /// behind it wait too. No wait.
+    /// Sends one input gain record. The lead applies the records of one
+    /// input in the order sent, each at its frame, and drops a record that
+    /// is not sane ([`InputGain::is_sane`]). It holds one record of a later
+    /// block per input; a record of an input whose record waits stays in
+    /// the ring and holds the records behind it, so send the next record
+    /// of an input only after the frame of its last one has run
+    /// ([`EngineControl::set_input_gain`](crate::EngineControl::set_input_gain)
+    /// does). No wait.
     ///
     /// # Errors
     ///

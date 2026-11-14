@@ -2808,3 +2808,56 @@ fn partial_uploads_share_one_budget_and_expire() {
     );
     assert_eq!(put(control, 2, 0, now + UPLOAD_EXPIRY), Response::Done);
 }
+
+/// Architecture 8.10: a client's phantom power edit is a transaction of
+/// its own, so the host can tell it from every other change of the show.
+/// With another edit it is refused and changes nothing; alone it commits.
+#[test]
+fn a_phantom_edit_with_other_edits_is_refused() {
+    let mut engine = start(config(8, None), empty_show(), ()).unwrap();
+    let control = &mut engine.control;
+    let now = Instant::now();
+    let id = lambda_model::PreampId::generate();
+    let added = request(
+        control,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::AddPreamp(lambda_model::Preamp {
+                id,
+                target: lambda_model::PreampTarget::Local {
+                    device: "stage".into(),
+                    input: 0,
+                },
+                values: lambda_model::PreampValues::default(),
+            })],
+        }),
+        now,
+    );
+    let done =
+        |response: &Response| matches!(response, Response::Committed(_) | Response::Accepted(_));
+    assert!(done(&added), "{added:?}");
+    let set = |value| Edit::SetPreamp { preamp: id, value };
+    let phantom = set(lambda_model::PreampValue::Phantom(true));
+    let both = Request::Transaction(Transaction {
+        base: control.revision(),
+        edits: vec![set(lambda_model::PreampValue::Gain(20.0)), phantom.clone()],
+    });
+    let before = control.show().clone();
+    assert!(
+        matches!(
+            request(control, both, now),
+            Response::Invalid {
+                error: ModelError::PhantomNotAlone(refused),
+                ..
+            } if refused == id
+        ),
+        "a phantom edit with a gain edit is refused"
+    );
+    assert_eq!(control.show(), &before);
+    let alone = Request::Transaction(Transaction {
+        base: control.revision(),
+        edits: vec![phantom],
+    });
+    assert!(done(&request(control, alone, now)));
+    assert!(control.show().preamp(id).unwrap().values.phantom);
+}

@@ -540,9 +540,14 @@ Verified by tests on Linux (x86_64):
   keep every sample step within the signal's own (`engine_fades`).
 - Remote preamps (package F1 of the faults and console features plan),
   against a fake device only: a show holds a preamp per physical input
-  (gain, pad, phantom, high-pass), and the owner's host pushes its values
-  to the device, phantom last, also after the device comes back; a target
-  that another controller holds gets nothing. The host report gives the
+  (gain, pad, phantom, high-pass), and the owner's host pushes gain, pad
+  and high-pass to the device, the change that lowers the level first,
+  each until the device confirms it (else reported "not confirmed"); a
+  target that another controller holds gets nothing. Phantom power
+  switches only on an operator's held press (a transaction of its own),
+  and after a reboot back to the state that the host confirmed; a show
+  load or recall that differs reads "48 V differs". A protected pair is
+  one owner. The host report gives the
   device's true values, also when it clamps. A recall moves gain and pad
   only when the safes allow it (a new show keeps preamps safe), never
   phantom. The strip page has the preamp part (a held press for phantom)
@@ -550,8 +555,11 @@ Verified by tests on Linux (x86_64):
   another controller steps a preamp's gain, an engine that does not own
   it applies the opposite gain to the input from the exact sample of the
   step, before every channel that reads it; the host report gives each
-  input's offset and the late ones, and the strip page shows gain, offset
-  and trim with "Clear compensation". A draft Phonon backend (F3) runs
+  input's offset, the late ones and the dropped device reports, and the
+  strip page shows gain, offset and trim with "Clear compensation". An
+  offset survives a link outage, clears on a reboot or a route change, and
+  stays within the device's gain span; the engine refuses an input gain
+  outside ±72 dB. A draft Phonon backend (F3) runs
   against a simulated Phonon on Tunnel's simulated product channel, behind
   `--phonon-draft on`. Not built: the Core Audio backend (it needs code in
   `quanta-audio-io` and a Mac), ALSA and AES70; no real device was set,

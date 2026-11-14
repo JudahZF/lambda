@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use rtrb::{Consumer, Producer};
 
-use super::gain::{GainAt, GainState, InputGain};
+use super::gain::{GainAt, GainState, INPUT_GAINS_PER_BLOCK, InputGain};
 use super::{RING_BLOCKS, Shared};
 use crate::exec::{Pool, Priority};
 use crate::plan::{MeterTx, ParamRecord, Plan, PlanId};
@@ -65,6 +65,9 @@ pub struct Lead {
     hold: Option<(PlanId, u32)>,
     /// The compensation gain of each engine input. Not part of a plan.
     gains: Vec<GainState>,
+    /// The next input gain record of each engine input whose frame is in
+    /// a later block. Records of other inputs pass it.
+    pending: Vec<Option<InputGain>>,
 }
 
 impl Lead {
@@ -85,6 +88,7 @@ impl Lead {
             analysing: false,
             hold: None,
             gains: vec![GainState::UNITY; rings.input.len()],
+            pending: vec![None; rings.input.len()],
             rings,
         }
     }
@@ -129,7 +133,9 @@ impl Lead {
     ///    new plan already holds the show value); a record for a newer plan
     ///    stays in the ring until that plan is installed.
     /// 3. Latch the analyser taps. Copy the input block into the plan and
-    ///    apply the input gains ([`InputGain`]) at their frames, run the pool, copy the plan's output block into the output rings, and
+    ///    apply the input gains ([`InputGain`]) at their frames
+    ///    (`take_input`), run the pool, copy the plan's output
+    ///    block into the output rings, and
     ///    push the analyser blocks into the spectrum rings. If the I/O side
     ///    has not taken the older output blocks (only after a long lead
     ///    stall), the new output block is not written.
@@ -232,10 +238,19 @@ impl Lead {
 
     /// Copies one input block from the input rings into the plan, then
     /// applies the input gain records whose frame is in or before this
-    /// block, in ring order, each from its frame. A record for a later
-    /// block stays in the ring, and so do the records behind it. A record
-    /// for a frame before this block applies from its first frame and
-    /// counts as late.
+    /// block, each from its frame.
+    ///
+    /// Each input has one slot for its next record of a later block: the
+    /// lead first applies the slot records that are due, then takes at
+    /// most [`INPUT_GAINS_PER_BLOCK`] records from the ring, in ring order.
+    /// A due record applies; a later one goes to its input's slot, so the
+    /// records of other inputs behind it pass. A record of an input whose
+    /// slot is full stays at the front of the ring with the records behind
+    /// it (the control side sends no such record: it holds an input's next
+    /// record until its slot is free). A record for a frame before this
+    /// block applies from its first frame and counts as late. A record
+    /// that is not sane ([`InputGain::is_sane`]) or names an input that the
+    /// runtime does not have is dropped.
     fn take_input(&mut self) {
         let mut input = self.current.input_mut();
         for (ring, channel) in self.rings.input.iter_mut().zip(input.iter_mut()) {
@@ -247,25 +262,47 @@ impl Lead {
         let frames = self.current.config().block.frames();
         let start = self.taken * frames as u64;
         let end = start + frames as u64;
-        while let Ok(&record) = self.rings.gains.peek() {
-            let offset = match record.at {
-                GainAt::Next => 0,
-                GainAt::Frame(frame) if frame >= end => break,
-                GainAt::Frame(frame) if frame < start => {
-                    let shared = &*self.shared;
-                    shared.late_gains.fetch_add(1, Relaxed);
-                    shared.late_frames.fetch_max(start - frame, Relaxed);
-                    0
-                }
-                // Inside this block: below `frames`.
-                GainAt::Frame(frame) => usize::try_from(frame - start).unwrap_or(0),
-            };
-            let index = usize::from(record.input.0);
-            if let Some(state) = self.gains.get_mut(index)
-                && index < input.channels()
+        let shared = &*self.shared;
+        // The offset of `record` in this block, or `None` for a later block.
+        let offset_of = |record: &InputGain| match record.at {
+            GainAt::Next => Some(0),
+            GainAt::Frame(frame) if frame >= end => None,
+            GainAt::Frame(frame) if frame < start => {
+                shared.late_gains.fetch_add(1, Relaxed);
+                shared.late_frames.fetch_max(start - frame, Relaxed);
+                Some(0)
+            }
+            // Inside this block: below `frames`.
+            GainAt::Frame(frame) => Some(usize::try_from(frame - start).unwrap_or(0)),
+        };
+        let channels = input.channels().min(self.gains.len());
+        for (index, slot) in self.pending.iter_mut().enumerate().take(channels) {
+            if let Some(record) = slot
+                && let Some(offset) = offset_of(record)
             {
+                let state = &mut self.gains[index];
                 state.run(input.channel_mut(index), offset);
                 state.set(record.gain, record.ramp);
+                *slot = None;
+            }
+        }
+        for _ in 0..INPUT_GAINS_PER_BLOCK {
+            let Ok(&record) = self.rings.gains.peek() else {
+                break;
+            };
+            let index = usize::from(record.input.0);
+            if index < channels && record.is_sane() {
+                if self.pending[index].is_some() {
+                    break;
+                }
+                match offset_of(&record) {
+                    Some(offset) => {
+                        let state = &mut self.gains[index];
+                        state.run(input.channel_mut(index), offset);
+                        state.set(record.gain, record.ramp);
+                    }
+                    None => self.pending[index] = Some(record),
+                }
             }
             // An `InputGain` is `Copy`: popping frees nothing.
             let _ = self.rings.gains.pop();
