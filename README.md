@@ -316,6 +316,11 @@ nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report repo
   network from the next start.
 - `serve --web DIR` serves the web client from `DIR` on the control port
   (not saved). Build `DIR` with `nix build .#lambda-web`; see "Web client".
+- `--fake-preamps N` (on `serve` and the desktop) is a development option:
+  N fake remote preamps with Phonon's ranges on the first N inputs, so
+  the preamp controls can be tried with no hardware (not saved). Make the
+  engine the owner on Setup → "Audio and I/O" → Preamps, and add each
+  preamp to the show there.
 - Under systemd, `serve` reports readiness and sends watchdog keep-alives
   while its control loop runs (`Type=notify`, `WatchdogSec`).
 - `pair` prints a pairing code of the `serve` that runs with the same data
@@ -517,6 +522,16 @@ Verified by tests on Linux (x86_64):
   changes (an FX with latency, a plug-in, a removed channel, a width
   change) fade the strip 5 ms down and up. Offline renders of each edit
   keep every sample step within the signal's own (`engine_fades`).
+- Remote preamps (package F1 of the faults and console features plan),
+  against a fake device only: a show holds a preamp per physical input
+  (gain, pad, phantom, high-pass), and the owner's host pushes its values
+  to the device, phantom last, also after the device comes back; a target
+  that another controller holds gets nothing. The host report gives the
+  device's true values, also when it clamps. A recall moves gain and pad
+  only when the safes allow it (a new show keeps preamps safe), never
+  phantom. The strip page has the preamp part (a held press for phantom)
+  and the mixer column reads the gain. Not built: the Tunnel (Phonon) and
+  Core Audio backends and gain compensation; no real device was set.
 - An FX kind that the engine does not run stays in the show as a
   placeholder: it keeps its settings and passes audio through unchanged.
   The UI shows it as "Not running". The PC engine runs every catalogue
