@@ -1,8 +1,12 @@
 //! An engine that follows the engine in control: a snapshot, then
 //! contiguous deltas, applied to its own engine. A change that names a
 //! plug-in state that the engine does not have waits, with every later
-//! change, until the follower has fetched the state by hash. The same link
-//! carries its status and its claim of control to the engine in control.
+//! change, until the follower has fetched the state by hash; the queue has
+//! a bound ([`PENDING_BYTES`]) and a deadline ([`SYNC_TIMEOUT`] with no
+//! progress). The same link carries its status and its claim of control to
+//! the engine in control. After a release, the follower still applies the
+//! changes up to the released revision that wait, while the other engine
+//! answers.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -30,6 +34,10 @@ pub const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often a follower that the master selected asks again for control.
 pub const CLAIM_RETRY: Duration = Duration::from_millis(100);
+
+/// The most bytes of the changes that wait for plug-in states, encoded:
+/// 16 messages. Past it, the follower drops them and takes a new snapshot.
+pub const PENDING_BYTES: usize = 16 * 1024 * 1024;
 
 /// The state of the link to the other engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,16 +181,28 @@ pub(crate) struct Follower {
     claim: Option<RequestId>,
     /// When to send the next claim.
     next_claim: Instant,
-    /// The other engine released control after this revision.
-    released: Option<Revision>,
+    /// The other engine released control after this revision, at this
+    /// time.
+    released: Option<(Revision, Instant)>,
     next_request: u32,
     /// Changes in order, from the snapshot or the deltas, that wait for
     /// their plug-in states.
     pending: VecDeque<(Change, Revision)>,
+    /// The encoded bytes of `pending`.
+    pending_bytes: usize,
+    /// The bound of `pending_bytes`: [`PENDING_BYTES`]; tests make it small.
+    pending_limit: usize,
+    /// When the pending changes last made progress: one came first, a
+    /// chunk came, or one applied.
+    progress: Instant,
     /// The state that the follower fetches now.
     fetch: Option<Fetch>,
     /// The states that the first pending change still needs.
     missing: u32,
+    /// The run and the last revision of the other engine that this
+    /// follower knows of: in a snapshot, a delta or a release. It stays
+    /// across a link loss, as `applied` does.
+    seen: Option<(RunId, Revision)>,
 }
 
 impl Follower {
@@ -202,14 +222,25 @@ impl Follower {
             released: None,
             next_request: 0,
             pending: VecDeque::new(),
+            pending_bytes: 0,
+            pending_limit: PENDING_BYTES,
+            progress: now,
             fetch: None,
             missing: 0,
+            seen: None,
         }
+    }
+
+    /// Sets the bound of the pending changes, for a test.
+    #[cfg(test)]
+    pub(crate) fn set_pending_limit(&mut self, bytes: usize) {
+        self.pending_limit = bytes;
     }
 
     /// Reads the link and applies the snapshot and contiguous deltas of the
     /// engine in control to `control`. A gap, a new run, a new link or a
-    /// timeout takes a new snapshot. Stops reading at a release.
+    /// timeout takes a new snapshot. After a release it takes only the
+    /// changes up to the released revision, and the states that they name.
     pub(crate) fn poll(
         &mut self,
         control: &mut EngineControl,
@@ -220,13 +251,13 @@ impl Follower {
             LinkState::Down(reason) => {
                 self.session = None;
                 self.link_down = Some(reason);
-                self.forget_link(now);
+                self.forget_link(control, now);
                 return;
             }
             LinkState::Up { session } if self.session != Some(session) => {
                 self.session = Some(session);
                 self.link_down = None;
-                self.forget_link(now);
+                self.forget_link(control, now);
                 self.link.send(ClientMessage::Hello(ClientHello {
                     version: PROTOCOL_VERSION,
                     token: None,
@@ -234,14 +265,19 @@ impl Follower {
             }
             LinkState::Up { .. } => {}
         }
-        while self.released.is_none() {
-            let Some(message) = self.link.recv() else {
-                break;
-            };
+        while let Some(message) = self.link.recv() {
             self.receive(message, control, now, out);
         }
+        if !self.pending.is_empty() && now.saturating_duration_since(self.progress) >= SYNC_TIMEOUT
+        {
+            self.diverge(control, "a plug-in state did not come in time".into(), now);
+        }
         match &self.phase {
-            Phase::Diverged { retry, .. } if now >= *retry && self.leader => self.subscribe(now),
+            Phase::Diverged { retry, .. }
+                if now >= *retry && self.leader && self.released.is_none() =>
+            {
+                self.subscribe(now);
+            }
             // The link holds no state after a reconnect: a lost hello or
             // snapshot reply waits forever, so start over.
             Phase::Hello { since } | Phase::Subscribing { since, .. }
@@ -253,23 +289,54 @@ impl Follower {
         }
     }
 
-    /// Forgets the state of the last link. `applied` stays: the show did
-    /// not change.
-    fn forget_link(&mut self, now: Instant) {
+    /// Forgets the state of the last link. `applied` and `seen` stay: the
+    /// show did not change.
+    fn forget_link(&mut self, control: &mut EngineControl, now: Instant) {
         self.phase = Phase::Hello { since: now };
         self.run = None;
         self.leader = false;
         self.leader_capabilities = None;
         self.sent = None;
         self.claim = None;
-        self.drop_pending();
+        self.drop_pending(control);
     }
 
-    /// Drops the changes that wait for states, and the fetch.
-    fn drop_pending(&mut self) {
+    /// Drops the changes that wait for states, and the fetch. The engine
+    /// stops keeping the states that they named.
+    fn drop_pending(&mut self, control: &mut EngineControl) {
+        if !self.pending.is_empty() || self.fetch.is_some() {
+            control.release_states();
+        }
         self.pending.clear();
+        self.pending_bytes = 0;
         self.fetch = None;
         self.missing = 0;
+    }
+
+    /// Queues `change` at `revision` and applies what it can. Past the
+    /// bound, the queue goes and a new snapshot follows.
+    fn queue(
+        &mut self,
+        change: Change,
+        revision: Revision,
+        control: &mut EngineControl,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) {
+        if self.pending.is_empty() {
+            self.progress = now;
+        }
+        self.seen = self.run.map(|run| (run, revision));
+        self.pending_bytes += lambda_model::cbor::encoded_len(&change);
+        self.pending.push_back((change, revision));
+        if self.pending_bytes > self.pending_limit {
+            return self.diverge(
+                control,
+                "too many changes wait for plug-in states".into(),
+                now,
+            );
+        }
+        self.drain(control, now, out);
     }
 
     fn receive(
@@ -279,6 +346,20 @@ impl Follower {
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) {
+        if let Some((released, _)) = self.released {
+            // After a release only the changes up to it, and the states
+            // that they name: the other engine follows this one now.
+            match message {
+                EngineMessage::Response(id, response) => {
+                    self.response(id, *response, control, now, out);
+                }
+                EngineMessage::Delta(delta) if delta.revision <= released => {
+                    self.delta(delta, control, now, out);
+                }
+                _ => {}
+            }
+            return;
+        }
         match message {
             // A new link or a new run: revisions start again. The host
             // report follows the hello.
@@ -310,21 +391,29 @@ impl Follower {
             EngineMessage::Response(id, response) => {
                 self.response(id, *response, control, now, out);
             }
-            EngineMessage::Delta(delta) => {
-                let Phase::Synced { revision } = self.phase else {
-                    return;
-                };
-                if delta.revision == revision.next() {
-                    self.phase = Phase::Synced {
-                        revision: delta.revision,
-                    };
-                    self.pending.push_back((delta.change, delta.revision));
-                    self.drain(control, now, out);
-                } else {
-                    self.subscribe(now);
-                }
-            }
+            EngineMessage::Delta(delta) => self.delta(delta, control, now, out),
             EngineMessage::Meters(_) | EngineMessage::Telemetry(_) | EngineMessage::Midi(_) => {}
+        }
+    }
+
+    /// Queues the next delta, or takes a new snapshot after a gap.
+    fn delta(
+        &mut self,
+        delta: lambda_protocol::Delta,
+        control: &mut EngineControl,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) {
+        let Phase::Synced { revision } = self.phase else {
+            return;
+        };
+        if delta.revision == revision.next() {
+            self.phase = Phase::Synced {
+                revision: delta.revision,
+            };
+            self.queue(delta.change, delta.revision, control, now, out);
+        } else if self.released.is_none() {
+            self.subscribe(now);
         }
     }
 
@@ -341,7 +430,10 @@ impl Follower {
             // Any other answer means not yet: the next claim follows at
             // its time.
             if let Response::Released(revision) = response {
-                self.released = Some(revision);
+                self.released = Some((revision, now));
+                if let Some(run) = self.run {
+                    self.seen = Some((run, revision));
+                }
             }
             return;
         }
@@ -358,17 +450,16 @@ impl Follower {
         match response {
             Response::Subscribed(subscribed) => match subscribed.snapshot {
                 Some(show) => {
-                    self.drop_pending();
+                    self.drop_pending(control);
                     self.phase = Phase::Synced {
                         revision: subscribed.revision,
                     };
-                    self.pending
-                        .push_back((Change::Show(show), subscribed.revision));
-                    self.drain(control, now, out);
+                    self.queue(Change::Show(show), subscribed.revision, control, now, out);
                 }
-                None => self.diverge("the other engine sent no snapshot".into(), now),
+                None => self.diverge(control, "the other engine sent no snapshot".into(), now),
             },
             other => self.diverge(
+                control,
                 format!("the other engine refused the snapshot: {other:?}"),
                 now,
             ),
@@ -379,22 +470,35 @@ impl Follower {
     /// state that they name; else fetches the first missing state.
     fn drain(&mut self, control: &mut EngineControl, now: Instant, out: &mut Vec<Outgoing>) {
         while let Some((change, _)) = self.pending.front() {
-            let missing = control.missing_states(change);
+            let missing = match control.missing_states(change) {
+                Ok(missing) => missing,
+                Err(error) => return self.diverge(control, error.to_string(), now),
+            };
             self.missing = u32::try_from(missing.len()).unwrap_or(u32::MAX);
             if let Some(&state) = missing.first() {
                 if self.fetch.is_none() {
-                    self.fetch_chunk(state, Vec::new(), now);
+                    self.fetch_chunk(control, state, Vec::new(), now);
                 }
                 return;
             }
             if let Some((change, revision)) = self.pending.pop_front() {
+                self.pending_bytes = self
+                    .pending_bytes
+                    .saturating_sub(lambda_model::cbor::encoded_len(&change));
+                self.progress = now;
                 self.apply(change, revision, control, now, out);
             }
         }
     }
 
     /// Asks for the next chunk of `state`, after the `bytes` that came.
-    fn fetch_chunk(&mut self, state: StateRef, bytes: Vec<u8>, now: Instant) {
+    fn fetch_chunk(
+        &mut self,
+        control: &mut EngineControl,
+        state: StateRef,
+        bytes: Vec<u8>,
+        now: Instant,
+    ) {
         let request = self.request(Request::Plugin(PluginRequest::GetState {
             state: state.hash,
             offset: bytes.len() as u64,
@@ -407,7 +511,7 @@ impl Follower {
                     bytes,
                 });
             }
-            None => self.diverge("the state request was not sent".into(), now),
+            None => self.diverge(control, "the state request was not sent".into(), now),
         }
     }
 
@@ -436,6 +540,7 @@ impl Follower {
             }
             other => {
                 return self.diverge(
+                    control,
                     format!(
                         "the other engine did not send state {:?}: {other:?}",
                         state.hash
@@ -444,12 +549,17 @@ impl Follower {
                 );
             }
         };
+        self.progress = now;
         bytes.extend_from_slice(&chunk.data);
         if (bytes.len() as u64) < chunk.total {
-            return self.fetch_chunk(state, bytes, now);
+            return self.fetch_chunk(control, state, bytes, now);
         }
         if control.put_state(bytes) != state {
-            return self.diverge(format!("state {:?} has another hash", state.hash), now);
+            return self.diverge(
+                control,
+                format!("state {:?} has another hash", state.hash),
+                now,
+            );
         }
         self.drain(control, now, out);
     }
@@ -474,17 +584,18 @@ impl Follower {
                     .map(|reason| format!("{:?}", reason.limit))
                     .collect();
                 self.diverge(
+                    control,
                     format!("it does not fit this engine ({})", limits.join(", ")),
                     now,
                 );
             }
-            Response::Invalid { error, .. } => self.diverge(error.to_string(), now),
-            other => self.diverge(format!("{other:?}"), now),
+            Response::Invalid { error, .. } => self.diverge(control, error.to_string(), now),
+            other => self.diverge(control, format!("{other:?}"), now),
         }
     }
 
-    fn diverge(&mut self, reason: String, now: Instant) {
-        self.drop_pending();
+    fn diverge(&mut self, control: &mut EngineControl, reason: String, now: Instant) {
+        self.drop_pending(control);
         self.phase = Phase::Diverged {
             reason,
             retry: now + RETRY,
@@ -546,7 +657,30 @@ impl Follower {
 
     /// The last revision of the other engine after it released control.
     pub(crate) fn released(&self) -> Option<Revision> {
-        self.released
+        self.released.map(|(revision, _)| revision)
+    }
+
+    /// True once the follower can take control after a release: no change
+    /// up to the released revision waits any more, or the wait passed
+    /// [`SYNC_TIMEOUT`].
+    pub(crate) fn settled(&self, now: Instant) -> bool {
+        self.pending.is_empty()
+            || self
+                .released
+                .is_some_and(|(_, at)| now.saturating_duration_since(at) >= SYNC_TIMEOUT)
+    }
+
+    /// The changes of the other engine that this follower knows of and did
+    /// not apply: for the host report of an engine that takes control. A
+    /// snapshot of a run that it never applied counts as one.
+    pub(crate) fn lost(&self) -> u32 {
+        match (self.seen, self.applied) {
+            (Some((run, seen)), Some((applied_run, applied))) if run == applied_run => {
+                u32::try_from(seen.0.saturating_sub(applied.0)).unwrap_or(u32::MAX)
+            }
+            (Some(_), _) => 1,
+            (None, _) => 0,
+        }
     }
 
     /// The run and revision of the other engine that this engine's show is
@@ -558,13 +692,6 @@ impl Follower {
             }
             _ => None,
         }
-    }
-
-    /// True if the show here is the other engine's at `revision` of its
-    /// current run: nothing after it is missing.
-    pub(crate) fn has(&self, revision: Revision) -> bool {
-        self.run
-            .is_some_and(|run| self.applied == Some((run, revision)))
     }
 
     /// True while the link is open.

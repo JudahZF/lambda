@@ -558,6 +558,12 @@ impl NoticeText {
                     Failure::StateNotFound => {
                         "The engine no longer has this plug-in state. Copy the effect or read the preset again."
                     }
+                    Failure::UploadBusy => {
+                        "The engine takes no more uploads now. Try again when the others end."
+                    }
+                    Failure::UploadExpired => {
+                        "The upload stopped for too long and was dropped. Send it again."
+                    }
                 }
                 .to_owned(),
             ),

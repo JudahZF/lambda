@@ -7,35 +7,47 @@ use std::sync::Arc;
 
 use lambda_model::{PluginState, Show, StateHash, StateRef};
 
-/// The most bytes of the states that the running show does not name:
+/// The most bytes of the states that the store keeps for a while only:
 /// 64 MiB. They are uploads that no edit named yet, the states of presets
 /// that a client read, and states that an edit replaced, so a paste or a
 /// preset recall can name them for a while.
 pub const RECENT_STATE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Plug-in state bytes by hash. A state is in `named` while the running
-/// show names it, else in `recent`, oldest first.
+/// Plug-in state bytes by hash.
+///
+/// A state is *kept* while the running show names it, or while a change
+/// that names it is on its way (a show that loads, a change that the
+/// engine that follows fetches states for): a kept state is never
+/// dropped. Every other state is *recent*, oldest first, and the oldest go
+/// above [`RECENT_STATE_BYTES`]. [`States::retain`] sorts them again after
+/// each commit and after a change that did not commit.
 #[derive(Debug, Default)]
 pub struct States {
-    named: HashMap<StateHash, Arc<[u8]>>,
+    kept: HashMap<StateHash, Arc<[u8]>>,
     recent: VecDeque<(StateHash, Arc<[u8]>)>,
 }
 
 impl States {
     /// The bytes of the state with `hash`.
     pub fn get(&self, hash: &StateHash) -> Option<&Arc<[u8]>> {
-        self.named.get(hash).or_else(|| {
+        self.kept.get(hash).or_else(|| {
             (self.recent.iter())
                 .find(|(recent, _)| recent == hash)
                 .map(|(_, bytes)| bytes)
         })
     }
 
-    /// Keeps `bytes` and returns their reference. A state that the show
-    /// does not name becomes the newest recent state.
+    /// The bytes that `reference` names: the hash and the size match.
+    pub fn bytes(&self, reference: &StateRef) -> Option<&Arc<[u8]>> {
+        self.get(&reference.hash)
+            .filter(|bytes| bytes.len() == reference.size as usize)
+    }
+
+    /// Keeps `bytes` for a while and returns their reference: they become
+    /// the newest recent state, unless they are kept.
     pub fn put(&mut self, bytes: Arc<[u8]>) -> StateRef {
         let reference = StateRef::of(&bytes);
-        if !self.named.contains_key(&reference.hash) {
+        if !self.kept.contains_key(&reference.hash) {
             self.recent.retain(|(hash, _)| *hash != reference.hash);
             self.recent.push_back((reference.hash, bytes));
             self.trim();
@@ -43,24 +55,46 @@ impl States {
         reference
     }
 
-    /// Moves the attached bytes of `state` into the store: `state` is in
-    /// the wire form after it. True if the store has the state's bytes
-    /// (also for no state).
+    /// Keeps `bytes` until the next [`States::retain`] at least: a change
+    /// on its way names them.
+    pub fn keep(&mut self, bytes: Arc<[u8]>) -> StateRef {
+        let reference = StateRef::of(&bytes);
+        self.recent.retain(|(hash, _)| *hash != reference.hash);
+        self.kept.insert(reference.hash, bytes);
+        reference
+    }
+
+    /// For a change on its way: keeps the attached bytes of `state`, or
+    /// the stored bytes that it names, so they stay until the change
+    /// commits or fails. `state` is in the wire form after it. True if the
+    /// store has the bytes that the reference names, hash and size (also
+    /// for no state).
     pub fn take(&mut self, state: &mut PluginState) -> bool {
         if let Some(bytes) = state.detach() {
-            self.put(bytes);
+            self.keep(bytes);
         }
-        state
-            .reference()
-            .is_none_or(|reference| self.get(&reference.hash).is_some())
+        let Some(reference) = state.reference() else {
+            return true;
+        };
+        match self.bytes(&reference).cloned() {
+            Some(bytes) => {
+                self.keep(bytes);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Attaches the bytes of `state` from the store: the document form.
-    /// False if the store does not have them.
+    /// False if the store does not have the bytes that it names and they
+    /// are not attached yet.
     pub fn attach(&self, state: &mut PluginState) -> bool {
+        if state.bytes().is_some() {
+            return true;
+        }
         match state.reference() {
             None => true,
-            Some(reference) => match self.get(&reference.hash) {
+            Some(reference) => match self.bytes(&reference) {
                 Some(bytes) => {
                     state.attach(Arc::clone(bytes));
                     true
@@ -72,26 +106,36 @@ impl States {
 
     /// A copy of `show` with the bytes of its states attached: the show
     /// document.
-    pub fn document(&self, show: &Show) -> Show {
+    ///
+    /// # Errors
+    ///
+    /// The first state whose bytes the store does not have. A show file
+    /// without them would not load, so no caller writes one.
+    pub fn document(&self, show: &Show) -> Result<Show, StateRef> {
         let mut document = show.clone();
         for state in document.states_mut() {
-            self.attach(state);
+            if let Some(reference) = state.reference()
+                && !self.attach(state)
+            {
+                return Err(reference);
+            }
         }
-        document
+        Ok(document)
     }
 
-    /// Sorts the states after a commit: the states that `show` names are
-    /// named, every other state becomes recent.
+    /// Sorts the states after a commit, or after a change that did not
+    /// commit: the states that `show` names are kept, every other state
+    /// becomes recent.
     pub fn retain(&mut self, show: &Show) {
         let names: Vec<StateHash> = (show.states())
             .filter_map(|state| state.reference().map(|reference| reference.hash))
             .collect();
-        let old: Vec<StateHash> = (self.named.keys())
+        let old: Vec<StateHash> = (self.kept.keys())
             .filter(|hash| !names.contains(hash))
             .copied()
             .collect();
         for hash in old {
-            if let Some(bytes) = self.named.remove(&hash) {
+            if let Some(bytes) = self.kept.remove(&hash) {
                 self.recent.push_back((hash, bytes));
             }
         }
@@ -99,7 +143,7 @@ impl States {
             if let Some(at) = self.recent.iter().position(|(recent, _)| *recent == hash)
                 && let Some((hash, bytes)) = self.recent.remove(at)
             {
-                self.named.insert(hash, bytes);
+                self.kept.insert(hash, bytes);
             }
         }
         self.trim();
@@ -121,9 +165,9 @@ mod tests {
     use super::*;
 
     /// A state that the show stops naming stays recent until newer recent
-    /// states pass the bound; a named state is never dropped.
+    /// states pass the bound; a kept state is never dropped.
     #[test]
-    fn recent_states_are_bounded_and_named_states_stay() {
+    fn recent_states_are_bounded_and_kept_states_stay() {
         let mut states = States::default();
         let mut show = crate::store::test_support::show("States");
         let named = Arc::<[u8]>::from(vec![1; 1024]);
@@ -144,9 +188,25 @@ mod tests {
         assert!(states.get(&old.hash).is_none(), "the oldest goes first");
         assert_eq!(states.get(&reference.hash), Some(&named));
 
-        let mut document = states.document(&show);
+        let mut document = states.document(&show).unwrap();
         assert_eq!(document.states().next().unwrap().bytes(), Some(&named));
         assert!(states.take(document.states_mut().next().unwrap()));
         assert_eq!(document, show, "the wire form again");
+    }
+
+    /// Review finding 3: a reference names bytes by hash and size. One with
+    /// the right hash and another size names nothing.
+    #[test]
+    fn a_reference_with_another_size_names_nothing() {
+        let mut states = States::default();
+        let reference = states.put(vec![5; 4096].into());
+        let wrong = StateRef {
+            size: 1,
+            ..reference
+        };
+        assert!(states.take(&mut PluginState::named(reference)));
+        assert!(!states.take(&mut PluginState::named(wrong)));
+        assert!(!states.attach(&mut PluginState::named(wrong)));
+        assert!(states.bytes(&wrong).is_none());
     }
 }

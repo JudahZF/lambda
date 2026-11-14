@@ -436,12 +436,15 @@ plugin-param = {
 ; nothing-to-recall: Go with no next scene, or Undo with no recall to take
 ; back. too-large: the answer is over MAX_MESSAGE_BYTES; the server sends
 ; this in its place. state-not-found: the engine does not have a state that
-; the request or an edit names by hash. unsupported: also state bytes in a
-; client's edit or preset save (states go up with PutState).
+; the request, an edit or an uploaded show names by hash and size.
+; unsupported: also state bytes in a client's edit or preset save (states go
+; up with PutState). upload-busy: the partial uploads of all clients would
+; pass 160 MiB by their declared totals; nothing started. upload-expired: no
+; chunk for 30 s; start again at offset 0.
 failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4,
              not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8,
              preset-not-found: 9, read-only: 10, nothing-to-recall: 11, too-large: 12,
-             state-not-found: 13 )
+             state-not-found: 13, upload-busy: 44, upload-expired: 45 )
 
 ; ---------------------------------------------------------------- pushed
 
@@ -617,6 +620,8 @@ redundancy-report = {
   3 => protect-side,                          ; the side that this engine's flows are
   ? 4 => [* not-ready],                       ; in control: the other engine's last status;
                                               ; empty: ready; absent: it does not follow
+  ? 5 => u32,                                 ; in control: changes of the engine that was in
+                                              ; control that this one lost when it took over
 }
 
 protect-side = &( main: 0, backup: 1 )        ; Tunnel protect-role

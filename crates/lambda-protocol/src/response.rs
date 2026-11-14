@@ -222,6 +222,15 @@ pub enum Failure {
     /// edit names by hash. Upload it first ([`crate::PluginRequest::PutState`]).
     #[n(13)]
     StateNotFound,
+    /// The engine holds as many partial uploads of all clients as it takes
+    /// (`UPLOAD_BYTES` by their declared totals). Nothing started; try
+    /// again later.
+    #[n(44)]
+    UploadBusy,
+    /// The upload had no chunk for 30 s, and its bytes went. Start again
+    /// at offset 0.
+    #[n(45)]
+    UploadExpired,
 }
 
 /// The engine's response to a request. CDDL `response`.

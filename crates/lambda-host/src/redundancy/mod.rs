@@ -25,8 +25,13 @@
 //!
 //! A claim is lossless: the engine in control releases only when the
 //! claimant's status shows the current revision, and it accepts no edit
-//! after it. Loss of the link between the two engines alone changes no
-//! state. The engine records the side in control in its data directory.
+//! after it; it accepts a hand-over only on the same status. A released
+//! backup still applies the changes up to the released revision that wait
+//! for plug-in states, while the other engine answers; only a takeover
+//! without that (the other engine is gone or too slow) loses changes, and
+//! the host report counts them. Loss of the link between the two engines
+//! alone changes no state. The engine records the side in control in its
+//! data directory.
 
 mod follow;
 mod group;
@@ -138,6 +143,9 @@ pub struct Redundancy {
     peer: Option<(ClientId, PeerStatus)>,
     /// The report at the last poll.
     published: Option<RedundancyReport>,
+    /// In control: the changes of the other engine that this engine did
+    /// not apply when it took control.
+    lost: u32,
 }
 
 /// The role's hooks to the Tunnel master, through the device.
@@ -214,6 +222,7 @@ impl Redundancy {
             held: false,
             peer: None,
             published: None,
+            lost: 0,
         };
         if group.is_some() {
             role.state = if control == side {
@@ -239,7 +248,7 @@ impl Redundancy {
     ) -> bool {
         self.take_switches(now);
         self.not_ready.clear();
-        let mut take = false;
+        let mut take = None;
         if let State::Following(follower) = &mut self.state {
             let control = control.map(|control| {
                 follower.poll(control, now, out);
@@ -270,22 +279,26 @@ impl Redundancy {
                 synced: follower.synced(),
                 not_ready: self.not_ready.clone(),
             });
-            if let Some(revision) = follower.released() {
-                // The claimant's status showed `revision`, so this holds;
-                // the backup side takes control in any case (AB-29).
-                debug_assert!(follower.has(revision) || self.side == Side::Backup);
-                take = true;
+            if follower.released().is_some() {
+                // A released follower first applies the changes up to the
+                // released revision that wait for states, while the other
+                // engine answers; the backup side takes control in any
+                // case (AB-29).
+                if follower.settled(now) || !follower.link_up() {
+                    take = Some(follower.lost());
+                }
             } else if let Some(selected_at) = self.selected_at {
                 let timeout = now.saturating_duration_since(selected_at) >= CLAIM_TIMEOUT;
                 if self.side == Side::Backup && (!follower.link_up() || timeout) {
-                    take = true;
+                    take = Some(follower.lost());
                 } else if self.side == Side::Backup || self.not_ready.is_empty() {
                     follower.claim(now);
                 }
             }
         }
-        if take {
+        if let Some(lost) = take {
             self.enter(State::InControl);
+            self.lost = lost;
             self.not_ready.clear();
         }
         let renders = health.running && health.admitted;
@@ -367,6 +380,7 @@ impl Redundancy {
         self.selected_at = None;
         self.held = false;
         self.peer = None;
+        self.lost = 0;
         self.saved = write_record(&self.record, control);
     }
 
@@ -436,8 +450,10 @@ impl Redundancy {
     }
 
     /// Why the engine that follows is not ready to take control, from its
-    /// last status: `None` if it is ready. For a claim from `claimant`, its
-    /// show must also be at the current revision, so no edit is lost.
+    /// last status: `None` if it is ready. Its show must be at the current
+    /// revision with every state that it names, so no edit is lost: a
+    /// status from before the last commit is not enough, for a claim from
+    /// `claimant` and for a hand-over (`None`).
     fn peer_not_ready(
         &self,
         claimant: Option<ClientId>,
@@ -452,10 +468,19 @@ impl Redundancy {
         if !status.not_ready.is_empty() {
             return Some(status.not_ready.clone());
         }
-        let synced = status.synced.is_some_and(|(run, revision)| {
-            run == control.run() && (claimant.is_none() || revision == control.revision())
-        });
+        let synced = status
+            .synced
+            .is_some_and(|(run, revision)| run == control.run() && revision == control.revision());
         (!synced).then(|| vec![NotReady::Syncing])
+    }
+
+    /// The follow state, for a test.
+    #[cfg(test)]
+    fn follower(&mut self) -> Option<&mut Follower> {
+        match &mut self.state {
+            State::Following(follower) => Some(follower),
+            State::InControl | State::Standalone => None,
+        }
     }
 
     /// A client left. Its status goes.
@@ -503,6 +528,7 @@ impl Redundancy {
             not_ready: self.not_ready.clone(),
             side: self.side,
             peer,
+            lost: (self.lost > 0).then_some(self.lost),
         })
     }
 }

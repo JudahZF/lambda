@@ -2540,3 +2540,265 @@ fn a_show_with_a_large_plugin_state_loads_and_moves_by_reference() {
     let paste = request(control, create(PluginState::named(named), base), now);
     assert!(matches!(paste, Response::Accepted(_)), "{paste:?}");
 }
+
+/// A plug-in instance on a new mono channel of `show`, in its first insert.
+fn plugin_on_channel(show: &mut Show, state: PluginState) -> FxId {
+    use lambda_model::{FxInstance, PluginRef};
+
+    let mut strip = channel("Keys");
+    let mut fx = FxInstance::plugin(
+        FxId::generate(),
+        Width::Mono,
+        PluginRef {
+            class_id: "565354416D7031746F6E650000000000".into(),
+            name: "Sampler".into(),
+            ..PluginRef::default()
+        },
+    );
+    fx.plugin.as_deref_mut().unwrap().state = state;
+    strip.inserts[0] = Some(fx.id);
+    show.channels.push(strip);
+    let id = fx.id;
+    show.fx.push(fx);
+    id
+}
+
+/// Review finding 1: a show with five different 16 MiB states (more than
+/// the recent store holds) loads, starts and is followed with every state:
+/// a state that a change names is kept from the moment it enters the
+/// store, so none is dropped before the show names it.
+#[test]
+fn every_state_of_a_large_show_stays_on_load_start_and_follow() {
+    let test = crate::store::test_support::TestStore::new();
+    let mut stored = empty_show();
+    let mut hashes = Vec::new();
+    for n in 0..5_u8 {
+        let state = PluginState::new(vec![n; MAX_PLUGIN_STATE_BYTES]);
+        hashes.push(state.reference().unwrap());
+        plugin_on_channel(&mut stored, state);
+    }
+    const { assert!(5 * MAX_PLUGIN_STATE_BYTES > crate::store::RECENT_STATE_BYTES) };
+    test.store.save(&stored).unwrap();
+
+    let mut engine = start(config(8, Some(test.store.clone())), empty_show(), ()).unwrap();
+    let now = Instant::now();
+    let load = request(
+        &mut engine.control,
+        Request::Show(ShowRequest::Load(stored.id)),
+        now,
+    );
+    assert!(matches!(load, Response::Committed(_)), "{load:?}");
+    for reference in &hashes {
+        assert!(engine.control.states.bytes(reference).is_some(), "loaded");
+    }
+    let document = engine.control.states.document(engine.control.show());
+    assert!(document.is_ok(), "autosave can write the whole show");
+
+    // A restart starts from the document.
+    let restarted = start(config(8, None), document.unwrap(), ()).unwrap();
+    for reference in &hashes {
+        assert!(
+            restarted.control.states.bytes(reference).is_some(),
+            "restarted"
+        );
+    }
+
+    // An engine that follows fetches the states one by one.
+    let mut follower = engine_without_store();
+    for n in 0..5_u8 {
+        follower.control.put_state(vec![n; MAX_PLUGIN_STATE_BYTES]);
+    }
+    let snapshot = Change::Show(Box::new(engine.control.show().clone()));
+    assert_eq!(follower.control.missing_states(&snapshot), Ok(Vec::new()));
+    let applied = follower.control.follow(snapshot, now, &mut Vec::new());
+    assert!(matches!(applied, Response::Committed(_)), "{applied:?}");
+    for reference in &hashes {
+        assert!(
+            follower.control.states.bytes(reference).is_some(),
+            "followed"
+        );
+    }
+}
+
+fn engine_without_store() -> Engine {
+    engine(empty_show(), 8)
+}
+
+/// Review finding 3: a reference names bytes by hash and size. An edit
+/// that names an uploaded state with another size fails, so no follower
+/// is left with a reference that it cannot fetch.
+#[test]
+fn a_reference_with_the_wrong_size_is_refused() {
+    use lambda_model::{FxInstance, InsertSlot, PluginRef, StateRef};
+
+    let mut show = empty_show();
+    show.channels.push(channel("Keys"));
+    let strip = StripRef::Channel(show.channels[0].id);
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let bytes = vec![4; 4096];
+    let put = Request::Plugin(PluginRequest::PutState(Chunk {
+        offset: 0,
+        total: bytes.len() as u64,
+        data: bytes,
+    }));
+    let Response::PluginState(uploaded) = request(&mut engine.control, put, now) else {
+        panic!("the reference");
+    };
+    let reference = uploaded.reference().unwrap();
+    let create = |state: StateRef| {
+        let mut fx = FxInstance::plugin(
+            FxId::generate(),
+            Width::Mono,
+            PluginRef {
+                class_id: "565354416D7031746F6E650000000000".into(),
+                name: "Sampler".into(),
+                ..PluginRef::default()
+            },
+        );
+        fx.plugin.as_deref_mut().unwrap().state = PluginState::named(state);
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::CreateFx {
+                fx,
+                slot: InsertSlot { strip, index: 0 },
+            }],
+        })
+    };
+    let wrong = StateRef {
+        size: 1,
+        ..reference
+    };
+    assert_eq!(
+        request(&mut engine.control, create(wrong), now),
+        Response::Failed(Failure::StateNotFound)
+    );
+    assert!(matches!(
+        request(&mut engine.control, create(reference), now),
+        Response::Accepted(_)
+    ));
+}
+
+/// Review finding 4: the guard bounds the snapshot for every later value
+/// change. Plug-in values that enter at half precision and then all change
+/// to values that need single precision never make the snapshot pass one
+/// message.
+#[test]
+fn widening_every_value_never_makes_the_show_unsendable() {
+    use lambda_model::PluginParamId;
+
+    let mut show = empty_show();
+    let fx = plugin_on_channel(&mut show, PluginState::default());
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    control.limits.message = lambda_model::cbor::wide_len(control.show()) + 2000;
+    let now = Instant::now();
+    let target = |n: u32| ParamRef::Plugin(fx, PluginParamId(100_000 + n));
+    let mut added = 0;
+    loop {
+        let response = request(
+            control,
+            Request::Set(vec![set(target(added), ParamValue::Number(0.5))]),
+            now,
+        );
+        match response {
+            Response::Committed(_) => added += 1,
+            Response::Rejected(rejected) => {
+                assert_eq!(rejected.reasons[0].limit, Limit::Message);
+                assert_eq!(rejected.reasons[0].objects, [ObjectRef::Fx(fx)]);
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(added > 50, "{added} values");
+    for n in 0..added {
+        let widen = set(target(n), ParamValue::Number(0.1));
+        assert!(matches!(
+            request(control, Request::Set(vec![widen]), now),
+            Response::Committed(_)
+        ));
+    }
+    let snapshot = lambda_model::cbor::encoded_len(control.show()) + ENVELOPE_BYTES;
+    assert!(
+        snapshot <= control.limits.message,
+        "{snapshot} > {}",
+        control.limits.message
+    );
+}
+
+/// Review finding 5: Save As passes the same guard as every other commit,
+/// and a show's name is bounded. A name that would make the show too
+/// large for one message, or that is over the text limit, changes nothing
+/// and stores nothing.
+#[test]
+fn save_as_passes_the_message_guard_and_the_text_limit() {
+    let test = crate::store::test_support::TestStore::new();
+    let mut engine = start(config(8, Some(test.store.clone())), empty_show(), ()).unwrap();
+    let control = &mut engine.control;
+    let now = Instant::now();
+    let before = control.show().clone();
+    let save_as = |name: String| Request::Show(ShowRequest::SaveAs { name });
+    let long = request(
+        control,
+        save_as("n".repeat(lambda_model::MAX_TEXT_BYTES + 1)),
+        now,
+    );
+    assert!(
+        matches!(
+            long,
+            Response::Invalid {
+                error: ModelError::TextSize(_),
+                ..
+            }
+        ),
+        "{long:?}"
+    );
+    control.limits.message = lambda_model::cbor::wide_len(control.show()) + 1000;
+    let large = request(control, save_as("n".repeat(2000)), now);
+    assert!(
+        matches!(&large, Response::Rejected(rejected) if rejected.reasons[0].limit == Limit::Message),
+        "{large:?}"
+    );
+    assert_eq!(control.show(), &before);
+    assert_eq!(control.revision(), Revision(0));
+    assert!(test.store.list().unwrap().is_empty(), "nothing stored");
+    assert!(matches!(
+        request(control, save_as("Short".into()), now),
+        Response::Committed(_)
+    ));
+}
+
+/// Review finding 9: partial uploads share one budget, and an upload that
+/// stops expires. A refused or expired upload gets a clear failure, and
+/// its share goes to the next upload.
+#[test]
+fn partial_uploads_share_one_budget_and_expire() {
+    let mut engine = engine_without_store();
+    let control = &mut engine.control;
+    control.limits.uploads = 1000;
+    let now = Instant::now();
+    let put = |control: &mut EngineControl, client: u64, offset: u64, now: Instant| {
+        control.handle(
+            Origin::Client(ClientId(client)),
+            Request::Plugin(PluginRequest::PutState(Chunk {
+                offset,
+                total: 600,
+                data: vec![1; 100],
+            })),
+            now,
+            &mut Vec::new(),
+        )
+    };
+    assert_eq!(put(control, 1, 0, now), Response::Done);
+    assert_eq!(
+        put(control, 2, 0, now),
+        Response::Failed(Failure::UploadBusy)
+    );
+    control.tick(now + UPLOAD_EXPIRY, &mut Vec::new());
+    assert_eq!(
+        put(control, 1, 100, now + UPLOAD_EXPIRY),
+        Response::Failed(Failure::UploadExpired)
+    );
+    assert_eq!(put(control, 2, 0, now + UPLOAD_EXPIRY), Response::Done);
+}
