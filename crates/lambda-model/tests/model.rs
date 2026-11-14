@@ -15,11 +15,11 @@ use lambda_model::{
     Aes67, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId,
     ChannelParam, ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertSlot,
     IoChannel, Layer, LayerId, LayerItem, LayerSize, Layers, LoadError, MAX_LATENCY_RESERVE,
-    MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MidiAction, ModelError, ObjectRef,
-    OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind, ParamRef, ParamSet,
-    ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay, STANDARD_TEMPLATE,
-    SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo, SourceSide, Starter,
-    StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
+    MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MAX_TEXT_BYTES, MidiAction, ModelError,
+    ObjectRef, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind, ParamRef,
+    ParamSet, ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay,
+    STANDARD_TEMPLATE, SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo,
+    SourceSide, Starter, StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
 };
 use uuid::Uuid;
 
@@ -1322,8 +1322,8 @@ fn a_move_onto_an_fx_swaps_the_two() {
 /// Architecture section 6, "Plug-in states by reference": a show document
 /// holds a state's bytes, as every document before states by reference
 /// did, so it loads unchanged; the wire form holds the hash and size; the
-/// two forms are the same show. The different states of a show have a
-/// limit together.
+/// two forms are the same show. The states of a show have a limit
+/// together, each counted for each instance that holds it.
 #[test]
 fn plugin_states_have_a_document_form_and_a_wire_form() {
     use lambda_model::{MAX_SHOW_STATE_BYTES, PluginState, StateRef};
@@ -1355,9 +1355,10 @@ fn plugin_states_have_a_document_form_and_a_wire_form() {
     );
     assert_deterministic(&encoded);
 
-    // Two plug-ins with the same state count once; different ones add up.
+    // Each instance counts, also with the same state: the show document
+    // holds the bytes once for each instance, so it stays under its limit.
     let size = u32::try_from(MAX_PLUGIN_STATE_BYTES).unwrap();
-    let rack = |hashes: [u8; 8]| {
+    let rack = |hashes: &[u8]| {
         let mut show = Show::new(
             ShowId::generate(),
             "States",
@@ -1376,7 +1377,7 @@ fn plugin_states_have_a_document_form_and_a_wire_form() {
                 },
             );
             fx.plugin.as_mut().unwrap().state = PluginState::named(StateRef {
-                hash: lambda_model::StateHash([n; 32]),
+                hash: lambda_model::StateHash([*n; 32]),
                 size,
             });
             *slot = Some(fx.id);
@@ -1385,13 +1386,89 @@ fn plugin_states_have_a_document_form_and_a_wire_form() {
         show.channels.push(channel);
         show
     };
-    assert_eq!(rack([7; 8]).validate(), Ok(()), "one state, eight plug-ins");
+    assert_eq!(
+        rack(&[7; 7]).validate(),
+        Ok(()),
+        "one state, seven plug-ins"
+    );
     let total = 8 * u64::from(size);
     assert!(total > MAX_SHOW_STATE_BYTES);
-    assert_eq!(
-        rack([0, 1, 2, 3, 4, 5, 6, 7]).validate(),
-        Err(ModelError::ShowStateSize(total))
+    for hashes in [[7; 8], [0, 1, 2, 3, 4, 5, 6, 7]] {
+        assert_eq!(
+            rack(&hashes).validate(),
+            Err(ModelError::ShowStateSize(total))
+        );
+    }
+}
+
+/// Architecture section 6, "Limits": every free text of a show is bounded,
+/// so a long name cannot make the show too large for one message.
+#[test]
+fn a_text_over_its_limit_is_refused() {
+    let mut show = Show::new(
+        ShowId::generate(),
+        "x".repeat(MAX_TEXT_BYTES),
+        SampleRate::Hz48000,
+        ClockSource::Tunnel,
     );
+    assert_eq!(show.validate(), Ok(()));
+    show.name.push('x');
+    assert_eq!(
+        show.validate(),
+        Err(ModelError::TextSize(
+            u32::try_from(MAX_TEXT_BYTES + 1).unwrap()
+        ))
+    );
+    show.name.clear();
+    show.channels.push(Channel::new(
+        ChannelId::generate(),
+        "y".repeat(MAX_TEXT_BYTES + 2),
+        Width::Mono,
+    ));
+    assert!(matches!(show.validate(), Err(ModelError::TextSize(_))));
+}
+
+/// Architecture section 6, "Limits": the wide length bounds the encoded
+/// show after any parameter set that adds no key, also a set that widens a
+/// float (0.5 to 0.1) or fills a section that the document left out (the
+/// generator).
+#[test]
+fn no_parameter_set_makes_a_show_longer_than_its_wide_length() {
+    use lambda_model::GeneratorParam;
+
+    let mut show = example_show();
+    let wide = cbor::wide_len(&show);
+    assert_eq!(cbor::encoded_len(&show), cbor::encode(&show).len());
+    assert!(wide > cbor::encoded_len(&show));
+    let channel = show.channels[0].id;
+    let sets = [
+        (
+            ParamRef::Channel(channel, ChannelParam::Pan),
+            ParamValue::Number(0.1),
+        ),
+        (
+            ParamRef::Channel(channel, ChannelParam::Fader),
+            ParamValue::Number(-3.3),
+        ),
+        (
+            ParamRef::Generator(GeneratorParam::Level),
+            ParamValue::Number(-27.7),
+        ),
+        (
+            ParamRef::Generator(GeneratorParam::Frequency),
+            ParamValue::Number(1234.5),
+        ),
+    ]
+    .map(|(target, value)| ParamSet {
+        target,
+        value,
+        ramp: None,
+    });
+    let before = cbor::encoded_len(&show);
+    show.apply_sets(&sets).unwrap();
+    assert!(cbor::encoded_len(&show) > before);
+    assert!(cbor::encoded_len(&show) <= wide);
+    assert_eq!(cbor::wide_len(&show), wide, "values do not change it");
 }
 
 /// Metered taps (decision 6 of the console features plan): the main

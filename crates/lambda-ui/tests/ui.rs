@@ -491,6 +491,7 @@ fn redundancy(
             not_ready,
             side,
             peer,
+            lost: None,
         }),
         devices: None,
         preamps: Vec::new(),

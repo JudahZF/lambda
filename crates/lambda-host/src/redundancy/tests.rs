@@ -1089,3 +1089,223 @@ fn a_large_plugin_state_reaches_the_follower_before_it_is_ready() {
         "no state lost"
     );
 }
+
+/// An operator's request at `node`, with its deltas sent on.
+fn operator(node: &mut Node, request: Request) -> Response {
+    let mut out = Vec::new();
+    let response = node.handle(OPERATOR, request, &mut out);
+    node.deliver(out);
+    response
+}
+
+/// A new show on the main with a channel, followed by the backup.
+fn pair_with_a_channel() -> Pair {
+    let pair = Pair::new(12, 12);
+    pair.settle();
+    let new = Request::Show(ShowRequest::New {
+        name: "Front".into(),
+        starter: Starter::FrontOfHouse,
+    });
+    assert!(matches!(
+        operator(&mut pair.main(), new),
+        Response::Committed(_)
+    ));
+    pair.settle();
+    assert!(pair.synced());
+    pair
+}
+
+/// Uploads `bytes` as a plug-in state at `node` and makes the edit that
+/// puts a plug-in with it on the first channel, at insert `index`.
+fn plugin_edit(node: &mut Node, bytes: &[u8], index: u8) -> Request {
+    use lambda_model::{FxId, FxInstance, InsertSlot, PluginRef, StripRef, Width};
+    use lambda_protocol::{Chunk, MAX_CHUNK, PluginRequest};
+
+    let mut state = None;
+    for (n, data) in bytes.chunks(MAX_CHUNK).enumerate() {
+        let chunk = Chunk {
+            offset: (n * MAX_CHUNK) as u64,
+            total: bytes.len() as u64,
+            data: data.to_vec(),
+        };
+        if let Response::PluginState(named) =
+            operator(node, Request::Plugin(PluginRequest::PutState(chunk)))
+        {
+            state = Some(named);
+        }
+    }
+    let mut fx = FxInstance::plugin(
+        FxId::generate(),
+        Width::Mono,
+        PluginRef {
+            class_id: "565354416D7031746F6E650000000000".into(),
+            name: "Sampler".into(),
+            ..PluginRef::default()
+        },
+    );
+    fx.plugin.as_deref_mut().unwrap().state = state.expect("the reference");
+    Request::Transaction(Transaction {
+        base: node.control.revision(),
+        edits: vec![Edit::CreateFx {
+            fx,
+            slot: InsertSlot {
+                strip: StripRef::Channel(node.control.show().channels[0].id),
+                index,
+            },
+        }],
+    })
+}
+
+/// Sends the state chunks that `node` held.
+fn release_states(node: &mut Node) {
+    node.hold_states = false;
+    let held = std::mem::take(&mut node.held_states);
+    node.queue.extend(held);
+}
+
+/// Review finding 2, the engine in control: a hand-over needs the other
+/// engine's status at the current revision. A status from before the last
+/// commit is stale, so the hand-over is refused until the follower has
+/// the new edit and its states.
+#[test]
+fn a_hand_over_waits_for_a_status_of_the_current_revision() {
+    let pair = pair_with_a_channel();
+    let edit = plugin_edit(&mut pair.main(), &[5; 1000], 7);
+    assert!(matches!(
+        operator(&mut pair.main(), edit),
+        Response::Accepted(_)
+    ));
+    assert_eq!(
+        pair.main().hand_over(),
+        Response::PeerNotReady(vec![NotReady::Syncing]),
+        "the backup's last status is from the revision before"
+    );
+    pair.settle();
+    assert_eq!(pair.main().hand_over(), Response::Done);
+}
+
+/// Review finding 2, the engine that takes control: after a hand-over, an
+/// edit that the old main committed before the switch and whose state is
+/// still on its way is applied before the backup takes control, as long as
+/// the old main answers.
+#[test]
+fn a_released_backup_applies_the_changes_that_wait_before_it_takes_control() {
+    let pair = pair_with_a_channel();
+    assert_eq!(pair.main().hand_over(), Response::Done);
+    let edit = plugin_edit(&mut pair.main(), &vec![6; 300_000], 7);
+    pair.main().hold_states = true;
+    assert!(matches!(
+        operator(&mut pair.main(), edit),
+        Response::Accepted(_)
+    ));
+    pair.switch(Side::Backup);
+    pair.settle();
+    pair.tick(CLAIM_RETRY);
+    pair.settle();
+    assert_eq!(
+        pair.states(),
+        (Following, Following),
+        "released, but the edit waits for its state"
+    );
+    assert!(pair.backup().sends(), "the selected backup sends meanwhile");
+    release_states(&mut pair.main());
+    pair.settle();
+    pair.settle();
+    assert_eq!(pair.backup().state(), InControl);
+    assert_eq!(pair.backup().role.report().unwrap().lost, None);
+    assert_eq!(
+        pair.backup().control.show().fx.len(),
+        pair.main().control.show().fx.len()
+    );
+    let fx = pair.main().control.show().fx.clone();
+    assert_eq!(pair.backup().control.show().fx, fx, "no edit lost");
+}
+
+/// Review finding 2: when the old main is gone (not a hand-over that it
+/// answers), the backup takes control with what it has, and its host
+/// report says how many changes it lost.
+#[test]
+fn a_backup_that_takes_control_without_the_main_reports_the_lost_changes() {
+    let pair = pair_with_a_channel();
+    let edit = plugin_edit(&mut pair.main(), &vec![7; 300_000], 7);
+    pair.main().hold_states = true;
+    assert!(matches!(
+        operator(&mut pair.main(), edit),
+        Response::Accepted(_)
+    ));
+    pair.settle();
+    assert_eq!(pair.backup().not_ready(), vec![NotReady::States(1)]);
+    {
+        let mut main = pair.main();
+        main.up = false;
+        main.close();
+    }
+    pair.switch(Side::Backup);
+    pair.settle();
+    assert_eq!(pair.backup().state(), InControl);
+    assert_eq!(pair.backup().role.report().unwrap().lost, Some(1));
+}
+
+/// Review finding 7: the changes that wait for a state have a bound and a
+/// deadline. Past either, the follower drops them, says why it is not
+/// ready, and takes a new snapshot that brings it back.
+#[test]
+fn changes_that_wait_for_a_state_have_a_bound_and_a_deadline() {
+    let pair = pair_with_a_channel();
+    let diverged = |pair: &Pair| {
+        pair.backup()
+            .not_ready()
+            .iter()
+            .any(|reason| matches!(reason, NotReady::Diverged(_)))
+    };
+
+    // The deadline: no chunk for SYNC_TIMEOUT.
+    let edit = plugin_edit(&mut pair.main(), &[8; 1000], 7);
+    pair.main().hold_states = true;
+    assert!(matches!(
+        operator(&mut pair.main(), edit),
+        Response::Accepted(_)
+    ));
+    pair.settle();
+    assert_eq!(pair.backup().not_ready(), vec![NotReady::States(1)]);
+    pair.tick(super::SYNC_TIMEOUT);
+    pair.settle();
+    assert!(diverged(&pair), "{:?}", pair.backup().not_ready());
+    pair.main().held_states.clear();
+    pair.main().hold_states = false;
+    pair.tick(super::RETRY);
+    pair.settle();
+    assert!(pair.synced(), "a new snapshot brings it back");
+
+    // The bound: later changes pile up behind a state that does not come.
+    pair.backup()
+        .role
+        .follower()
+        .unwrap()
+        .set_pending_limit(1024);
+    let edit = plugin_edit(&mut pair.main(), &[9; 1000], 6);
+    pair.main().hold_states = true;
+    assert!(matches!(
+        operator(&mut pair.main(), edit),
+        Response::Accepted(_)
+    ));
+    for n in 0..200 {
+        assert!(matches!(
+            pair.main().rename(&format!("Rename {n}")),
+            Response::Accepted(_)
+        ));
+    }
+    pair.settle();
+    assert!(diverged(&pair), "{:?}", pair.backup().not_ready());
+    // The snapshot itself is larger than this small bound.
+    pair.backup()
+        .role
+        .follower()
+        .unwrap()
+        .set_pending_limit(super::follow::PENDING_BYTES);
+    release_states(&mut pair.main());
+    pair.tick(super::RETRY);
+    pair.settle();
+    pair.settle();
+    assert!(pair.synced(), "a new snapshot brings it back");
+}

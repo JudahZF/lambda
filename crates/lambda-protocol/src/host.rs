@@ -80,6 +80,12 @@ pub struct RedundancyReport {
     /// does not follow this one, and on an engine that follows.
     #[n(4)]
     pub peer: Option<Vec<NotReady>>,
+    /// Key 5: for an engine that took control, the changes of the engine
+    /// that was in control that this engine did not apply first: the
+    /// other engine was gone, or did not answer in time. Absent: none, or
+    /// the engine follows.
+    #[n(5)]
+    pub lost: Option<u32>,
 }
 
 /// The side of a Tunnel protected group (Tunnel `protect-role`): which of

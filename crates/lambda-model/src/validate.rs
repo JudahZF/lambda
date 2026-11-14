@@ -9,9 +9,7 @@ use crate::aes67::AES67_CHANNELS;
 use crate::control::MidiAction;
 use crate::edit::overlaps;
 use crate::error::ModelError;
-use crate::fx::{
-    MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES, MAX_SHOW_STATE_BYTES, PluginState, StateHash,
-};
+use crate::fx::{MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES, MAX_SHOW_STATE_BYTES, PluginState};
 use crate::id::{BusId, FxId, ObjectRef, StripRef};
 use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
 use crate::loudness::{LOUDNESS_TARGET_LUFS, MAX_LOUDNESS_TAPS, TRUE_PEAK_LIMIT_DB};
@@ -22,6 +20,12 @@ use crate::show::{CueSource, Show};
 use crate::softkey::{MAX_SOFT_KEYS, SoftKeyAction};
 use crate::strip::{Bus, STRIP_INSERTS, channel_count};
 use crate::template::MAX_TEMPLATE_INSERTS;
+
+/// The most bytes of one free text of a show: its name, a strip, scene,
+/// template, group or stream name, a scene's notes, a soft key's label,
+/// the local clock device and a plug-in's name, vendor and version. A show
+/// stays far under one message whatever its texts hold.
+pub const MAX_TEXT_BYTES: usize = 4096;
 
 /// The state of a bus in the cycle search.
 #[derive(Clone, Copy, PartialEq)]
@@ -87,7 +91,8 @@ impl Show {
         self.check_preamps()?;
         self.check_midi()?;
         self.check_soft_keys()?;
-        self.check_loudness()
+        self.check_loudness()?;
+        self.check_texts()
     }
 
     /// The metered taps: at most [`MAX_LOUDNESS_TAPS`], each once, each on a
@@ -113,6 +118,56 @@ impl Show {
             return Err(ModelError::LoudnessMark);
         }
         Ok(())
+    }
+
+    /// Every name, label and note is at most [`MAX_TEXT_BYTES`].
+    fn check_texts(&self) -> Result<(), ModelError> {
+        let clock = match &self.clock {
+            crate::show::ClockSource::Local(device) => Some(device.as_str()),
+            _ => None,
+        };
+        let plugins = (self.fx.iter())
+            .filter_map(|fx| fx.plugin.as_deref())
+            .flat_map(|data| {
+                let plugin = &data.plugin;
+                [&plugin.name, &plugin.vendor, &plugin.version].map(String::as_str)
+            });
+        let texts = std::iter::once(self.name.as_str())
+            .chain(clock)
+            .chain(self.strips().map(crate::strip::Strip::name))
+            .chain(
+                self.scenes
+                    .iter()
+                    .flat_map(|scene| [&scene.name, &scene.notes])
+                    .map(String::as_str),
+            )
+            .chain(self.templates.iter().map(|template| template.name.as_str()))
+            .chain(self.dcas.iter().map(|dca| dca.name.as_str()))
+            .chain(self.mute_groups.iter().map(|group| group.name.as_str()))
+            .chain(self.patch.groups.iter().map(|group| group.name.as_str()))
+            .chain(
+                self.preamps
+                    .iter()
+                    .filter_map(|preamp| match &preamp.target {
+                        crate::preamp::PreampTarget::Local { device, .. } => Some(device.as_str()),
+                        crate::preamp::PreampTarget::Tunnel { .. } => None,
+                    }),
+            )
+            .chain(self.soft_keys.iter().map(|key| key.label.as_str()))
+            .chain(
+                self.aes67
+                    .receives
+                    .iter()
+                    .map(|receive| receive.session.as_str()),
+            )
+            .chain(self.aes67.sends.iter().map(|send| send.session.as_str()))
+            .chain(plugins);
+        match texts.map(str::len).max() {
+            Some(bytes) if bytes > MAX_TEXT_BYTES => Err(ModelError::TextSize(
+                u32::try_from(bytes).unwrap_or(u32::MAX),
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// The mono input connections that the sends into `bus` use. A source
@@ -266,12 +321,10 @@ impl Show {
                 }
             }
         }
-        // The engine keeps one copy of each different state.
-        let mut sizes: HashMap<StateHash, u64> = HashMap::new();
-        for reference in self.states().filter_map(PluginState::reference) {
-            sizes.insert(reference.hash, u64::from(reference.size));
-        }
-        let total: u64 = sizes.values().sum();
+        // The show document holds the bytes once for each instance.
+        let total: u64 = (self.states().filter_map(PluginState::reference))
+            .map(|reference| u64::from(reference.size))
+            .sum();
         if total > MAX_SHOW_STATE_BYTES {
             return Err(ModelError::ShowStateSize(total));
         }

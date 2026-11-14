@@ -14,8 +14,13 @@ loopback with advertisement disabled, except the ignored discovery test.
 message contains exactly one CBOR item. The server caps both a frame and a
 reassembled message at **1 MiB** (`MAX_MESSAGE_BYTES`). So that every client
 can still subscribe, the engine refuses a change after which its snapshot or
-the change's delta would be larger: `Rejected` with `Limit::Message` (needed
-and available in bytes). An answer that is larger anyway comes as
+the change's delta could be larger: `Rejected` with `Limit::Message` (needed
+and available in bytes). Every change that commits passes this check: edits,
+show loads, new shows, Save As, renames, scene recalls and their undo, and
+the changes of a followed engine. A structural change counts the snapshot
+with every value at its widest, so a later parameter set that adds no
+parameter key always fits; a set that adds plug-in or FX parameter keys
+counts 16 bytes for each. An answer that is larger anyway comes as
 `Failed(TooLarge)`, and the client stays connected.
 
 ## Operators
@@ -114,7 +119,9 @@ master to switch the protected group to the other engine. It sends
 answers `Done` once the request is sent to the master; the switch comes
 later, and the other engine takes control only when it has every edit. It
 answers `PeerNotReady` with the reasons while the other engine is not
-ready (none: it does not follow this engine), `Failed(NotInControl)` on
+ready (none: it does not follow this engine), and `PeerNotReady([Syncing])`
+while the other engine's last status is from before the last commit here:
+ask again a moment later. It answers `Failed(NotInControl)` on
 the engine that follows, `Failed(NotProtected)` on a standalone engine,
 and `Failed(NoMaster)` when the request could not be sent. A remote
 client sends the same request; the desktop shows it as "Return to main"
@@ -273,7 +280,15 @@ Unknown top-level ClientMessage variants are optional extensions and are ignored
 A known Request with an unknown inner enum value receives a matching
 `Response::Failed(Failure::Unsupported)`; it is not silently dropped. Show uploads
 have a total document cap of 128 MiB (`MAX_SHOW_BYTES`), separate from the
-64 KiB chunk cap.
+64 KiB chunk cap. A client has at most one show upload and one state upload
+in progress; offset 0 starts a new one in place of the old. The uploads of
+all clients together hold at most 160 MiB by their declared totals
+(`UPLOAD_BYTES`): a first chunk past it fails with `UploadBusy`, and
+nothing starts. An upload with no chunk for 30 s (`UPLOAD_EXPIRY`) expires:
+its next chunk fails with `UploadExpired`; start again at offset 0. An
+uploaded show holds its states' bytes, or names only states that the engine
+has (the stored file then gets their bytes); a state that the engine does
+not have fails the upload with `StateNotFound`, and nothing is stored.
 
 ### Rust remote client API
 
@@ -374,9 +389,12 @@ host (architecture section 8.4):
   for a snapshot), `Diverged` (a change did not apply here, with the
   reason), `Inventory` (the engines run different FX or plug-ins),
   `Latency` (the declared latencies differ), `Inputs` (no clock, the engine
-  is down, or the show is not admitted). Empty: ready. For an engine in
-  control, `peer` is the other engine's last status in the same terms;
-  absent while the other engine does not follow it.
+  is down, or the show is not admitted), `States` (plug-in states still to
+  fetch). Empty: ready. For an engine in control, `peer` is the other
+  engine's last status in the same terms; absent while the other engine
+  does not follow it. `lost` (absent: none) is, for an engine that took
+  control, the changes of the other engine that it did not apply first,
+  because the other engine was gone or did not send a state within 10 s.
 - `devices`: why connected extra Core Audio devices are silent in this
   session: Core Audio did not join them to the clock device, or left one
   out. Absent: every connected extra device runs, or there is none.
@@ -561,8 +579,9 @@ the static catalogue: the engine gives them.
   state blob into the show (as a committed `Edit::SetPluginState` delta when
   it changed) and answers `Response::PluginState` with the state by
   reference. `Edit::SetPluginState` loads a state, for example a preset. A
-  state blob is at most 16 MiB; the different states of one show at most
-  120 MiB together.
+  state blob is at most 16 MiB; the states of one show at most 120 MiB
+  together, each counted once for each instance that holds it (the show
+  file holds the bytes once for each).
 - **States by reference** (architecture section 6). In every message a
   plug-in state is its SHA-256 and size (`state-ref`), never its bytes: the
   snapshot, deltas, edits and presets. Show documents (download, upload)
@@ -571,8 +590,8 @@ the static catalogue: the engine gives them.
   64 KiB each (answer `Done`, then `Response::PluginState` with the
   reference after the last chunk), then name the reference in the edit or
   the preset save. Bytes inside an edit or a preset save fail with
-  `Unsupported`; a reference that the engine does not have fails with
-  `StateNotFound`. The engine keeps the show's states, and the most recent
+  `Unsupported`; a reference that the engine does not have, by hash and
+  size, fails with `StateNotFound`. The engine keeps the show's states, and the most recent
   64 MiB of others (uploads, states of presets that a client read, replaced
   states), so a paste or a preset recall can name them for a while. To read
   the bytes, ask `PluginRequest::GetState { state, offset }` for each

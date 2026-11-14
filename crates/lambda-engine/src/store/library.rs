@@ -5,10 +5,18 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use lambda_model::cbor::CborError;
-use lambda_model::{LoadError, ModelError, PresetError, PresetId, Show, ShowId, cbor, load_show};
+use lambda_model::{
+    FORMAT_VERSION, LoadError, MAX_TEXT_BYTES, ModelError, PresetError, PresetId, Show, ShowId,
+    StateRef, cbor, load_show,
+};
 use lambda_protocol::{Chunk, Failure, MAX_CHUNK, ShowEntry};
 
-use super::PresetStore;
+use super::{PresetStore, States};
+
+/// The bytes at the start of a show file that hold its list entry: the
+/// format version, the ID and the name, which has at most
+/// [`MAX_TEXT_BYTES`].
+const ENTRY_BYTES: usize = MAX_TEXT_BYTES + 64;
 
 /// A store operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +51,10 @@ pub enum StoreError {
     /// The engine has no store directory.
     #[error("the engine has no store")]
     NoStore,
+    /// An uploaded document names a plug-in state by reference that the
+    /// engine does not have.
+    #[error("the document names state {0:?}, which the engine does not have")]
+    StateNotFound(StateRef),
 }
 
 impl StoreError {
@@ -57,6 +69,7 @@ impl StoreError {
             Self::ChunkOrder => Failure::ChunkOrder,
             Self::PresetNotFound(_) => Failure::PresetNotFound,
             Self::ReadOnly(_) => Failure::ReadOnly,
+            Self::StateNotFound(_) => Failure::StateNotFound,
         }
     }
 }
@@ -110,8 +123,11 @@ impl ShowStore {
         Ok(())
     }
 
-    /// The stored shows, sorted by name, then ID.
-    /// Invalid documents and temporary files are skipped.
+    /// The stored shows, sorted by name, then ID. Each entry comes from
+    /// the start of its file only ([`ENTRY_BYTES`]): a list reads no
+    /// plug-in state. A file whose start is not a show of this format
+    /// version under its own ID, and temporary files, are skipped; a load
+    /// checks the whole document.
     ///
     /// # Errors
     ///
@@ -126,14 +142,14 @@ impl ShowStore {
             {
                 continue;
             }
-            let document = fs::read(&path)?;
-            if let Ok(show) = decode_show(&document)
+            let mut head = Vec::with_capacity(ENTRY_BYTES);
+            File::open(&path)?
+                .take(ENTRY_BYTES as u64)
+                .read_to_end(&mut head)?;
+            if let Some(show) = read_entry(&head)
                 && path == self.dir.join("shows").join(format!("{}.show", show.id))
             {
-                shows.push(ShowEntry {
-                    id: show.id,
-                    name: show.name,
-                });
+                shows.push(show);
             }
         }
         shows.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
@@ -211,13 +227,23 @@ impl ShowStore {
     }
 
     /// Validates an uploaded document and stores it in the current format.
-    /// Returns its ID.
+    /// A state by reference gets its bytes from `states`, so the stored
+    /// file is complete. Returns its ID.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Document`], [`StoreError::Invalid`] or [`StoreError::Io`].
-    pub fn store_document(&self, document: &[u8]) -> Result<ShowId, StoreError> {
-        let show = decode_show(document)?;
+    /// [`StoreError::Document`], [`StoreError::Invalid`],
+    /// [`StoreError::StateNotFound`] for a state by reference that
+    /// `states` does not have, or [`StoreError::Io`].
+    pub fn store_document(&self, document: &[u8], states: &States) -> Result<ShowId, StoreError> {
+        let mut show = decode_show(document)?;
+        for state in show.states_mut() {
+            if let Some(reference) = state.reference()
+                && !states.attach(state)
+            {
+                return Err(StoreError::StateNotFound(reference));
+            }
+        }
         self.save(&show)?;
         Ok(show.id)
     }
@@ -248,6 +274,20 @@ impl ShowStore {
             data,
         })
     }
+}
+
+/// The list entry at the start of a show document: a map whose first keys
+/// are the format version (0), the ID (1) and the name (2).
+fn read_entry(head: &[u8]) -> Option<ShowEntry> {
+    let mut d = minicbor::Decoder::new(head);
+    d.map().ok()?;
+    (d.u8().ok()? == 0).then_some(())?;
+    (d.u16().ok()? == FORMAT_VERSION).then_some(())?;
+    (d.u8().ok()? == 1).then_some(())?;
+    let id: ShowId = d.decode().ok()?;
+    (d.u8().ok()? == 2).then_some(())?;
+    let name = d.str().ok()?.to_owned();
+    Some(ShowEntry { id, name })
 }
 
 fn decode_show(document: &[u8]) -> Result<Show, StoreError> {
@@ -313,6 +353,11 @@ impl Default for Upload {
 }
 
 impl Upload {
+    /// The total that the first chunk declared, while the upload runs.
+    pub fn total(&self) -> Option<u64> {
+        self.total
+    }
+
     /// An upload of at most `limit` bytes.
     pub fn with_limit(limit: u64) -> Self {
         Self {
@@ -367,6 +412,78 @@ mod tests {
     use super::*;
     use crate::store::test_support::{TestStore, show};
 
+    /// A show with one plug-in whose state has `bytes`, attached.
+    fn show_with_state(bytes: Vec<u8>) -> Show {
+        let mut show = show("Large");
+        let mut channel = lambda_model::Channel::new(
+            lambda_model::ChannelId::generate(),
+            "Keys",
+            lambda_dsp::Width::Mono,
+        );
+        let mut fx = lambda_model::FxInstance::plugin(
+            lambda_model::FxId::generate(),
+            lambda_dsp::Width::Mono,
+            lambda_model::PluginRef {
+                class_id: "565354416D7031746F6E650000000000".into(),
+                name: "Sampler".into(),
+                ..lambda_model::PluginRef::default()
+            },
+        );
+        if let Some(data) = fx.plugin.as_deref_mut() {
+            data.state = lambda_model::PluginState::new(bytes);
+        }
+        channel.inserts[0] = Some(fx.id);
+        show.channels.push(channel);
+        show.fx.push(fx);
+        show
+    }
+
+    /// Review finding 11: an uploaded document holds its states' bytes, or
+    /// names only states that the engine has; the stored file then holds
+    /// the bytes. Else the upload is refused and nothing is stored.
+    #[test]
+    fn an_uploaded_show_without_its_state_bytes_is_refused() {
+        let test = TestStore::new();
+        let mut wire = show_with_state(vec![3; 1000]);
+        let bytes = wire.states_mut().next().unwrap().detach().unwrap();
+        let document = cbor::encode(&wire);
+        let reference = StateRef::of(&bytes);
+        assert!(matches!(
+            test.store.store_document(&document, &States::default()),
+            Err(StoreError::StateNotFound(missing)) if missing == reference
+        ));
+        assert!(test.store.list().unwrap().is_empty());
+        let mut states = States::default();
+        states.put(bytes.clone());
+        assert_eq!(
+            test.store.store_document(&document, &states).unwrap(),
+            wire.id
+        );
+        let stored = test.store.load(wire.id).unwrap();
+        assert_eq!(stored.states().next().unwrap().bytes(), Some(&bytes));
+    }
+
+    /// Review finding 10: a list reads only the start of each file, not its
+    /// plug-in states, so a file whose states are damaged still lists (its
+    /// load fails).
+    #[test]
+    fn a_list_reads_only_the_start_of_each_show_file() {
+        let test = TestStore::new();
+        let large = show_with_state(vec![9; 4 * 1024 * 1024]);
+        test.store.save(&large).unwrap();
+        let path = test.directory.join(format!("shows/{}.show", large.id));
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(ENTRY_BYTES as u64 * 2).unwrap();
+        assert_eq!(
+            test.store.list().unwrap(),
+            vec![ShowEntry {
+                id: large.id,
+                name: large.name.clone()
+            }]
+        );
+        assert!(test.store.load(large.id).is_err());
+    }
+
     #[test]
     fn interrupted_temp_write_keeps_previous_running_show() {
         let test = TestStore::new();
@@ -391,7 +508,7 @@ mod tests {
     fn chunked_documents_round_trip_and_library_skips_invalid_files() {
         let source = TestStore::new();
         let destination = TestStore::new();
-        let mut large = show("Z".repeat(MAX_CHUNK * 2 + 17));
+        let mut large = show_with_state(vec![7; MAX_CHUNK * 2 + 17]);
         source.store.save(&large).unwrap();
         let mut upload = Upload::default();
         let mut offset = 0;
@@ -404,7 +521,10 @@ mod tests {
             if let Some(document) = upload.push(chunk).unwrap() {
                 assert_eq!(document, cbor::encode(&large));
                 assert_eq!(
-                    destination.store.store_document(&document).unwrap(),
+                    destination
+                        .store
+                        .store_document(&document, &States::default())
+                        .unwrap(),
                     large.id
                 );
                 break;
@@ -528,7 +648,7 @@ mod tests {
         let valid = show("Valid");
         test.store.save(&valid).unwrap();
         assert!(matches!(
-            test.store.store_document(&[0xff]),
+            test.store.store_document(&[0xff], &States::default()),
             Err(StoreError::Document(_))
         ));
         let mut invalid = valid.clone();
@@ -540,7 +660,8 @@ mod tests {
         invalid.channels.push(channel.clone());
         invalid.channels.push(channel);
         assert!(matches!(
-            test.store.store_document(&cbor::encode(&invalid)),
+            test.store
+                .store_document(&cbor::encode(&invalid), &States::default()),
             Err(StoreError::Invalid(_))
         ));
         assert_eq!(test.store.load(valid.id).unwrap(), valid);

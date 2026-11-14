@@ -382,6 +382,9 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             "The plug-in states of the show have {} MiB together, too many",
             bytes.div_ceil(1024 * 1024)
         ),
+        ModelError::TextSize(bytes) => {
+            format!("A name or note has {bytes} bytes, too many")
+        }
         ModelError::LatencyReserve { fx: id, frames } => format!(
             "The latency reserve of {} is {frames} frames, too large",
             fx(*id)
@@ -585,6 +588,12 @@ impl NoticeText {
                     Failure::TooLarge => "The answer is larger than one message.",
                     Failure::StateNotFound => {
                         "The engine no longer has this plug-in state. Copy the effect or read the preset again."
+                    }
+                    Failure::UploadBusy => {
+                        "The engine takes no more uploads now. Try again when the others end."
+                    }
+                    Failure::UploadExpired => {
+                        "The upload stopped for too long and was dropped. Send it again."
                     }
                 }
                 .to_owned(),

@@ -10,6 +10,9 @@
 //! The field codecs are for types that `lambda-dsp` owns, and for fields
 //! whose stored form needs a rule. Use them with `#[cbor(with = "...")]`.
 
+use std::cell::Cell;
+use std::convert::Infallible;
+
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::encode::{Encoder, Error as EncodeError, Write};
 use minicbor::{Decode, Encode};
@@ -48,6 +51,43 @@ pub fn encode<T: Encode<()>>(value: &T) -> Vec<u8> {
     minicbor::to_vec(value).expect("encoding to a Vec does not fail")
 }
 
+/// The number of bytes that [`encode`] gives for `value`, with no buffer.
+pub fn encoded_len<T: Encode<()>>(value: &T) -> usize {
+    let mut count = Count(0);
+    // A counter never fails, and no impl of this crate reports an error.
+    let _ = minicbor::encode(value, &mut count);
+    count.0
+}
+
+/// The number of bytes of `value` with every value at its widest: each
+/// float in single precision, and each key that holds its default (left out
+/// by `skip_if`) present. A parameter set changes only such values (and adds
+/// parameter keys), so no set makes a show encode longer than this. The
+/// engine's message guard uses it (architecture section 6, "Limits").
+pub fn wide_len<T: Encode<()>>(value: &T) -> usize {
+    WIDE.set(true);
+    let len = encoded_len(value);
+    WIDE.set(false);
+    len
+}
+
+thread_local! {
+    /// True while [`wide_len`] encodes on this thread.
+    static WIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A writer that counts bytes.
+struct Count(usize);
+
+impl Write for Count {
+    type Error = Infallible;
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), Infallible> {
+        self.0 += buf.len();
+        Ok(())
+    }
+}
+
 /// Decodes one `T` that fills all of `bytes`.
 ///
 /// # Errors
@@ -82,7 +122,9 @@ pub mod float {
         _: &mut Ctx,
     ) -> Result<(), EncodeError<W::Error>> {
         let value = if value.is_nan() { f32::NAN } else { *value };
-        if value.is_nan() || half::f16::from_f32(value).to_f32().to_bits() == value.to_bits() {
+        let half =
+            value.is_nan() || half::f16::from_f32(value).to_f32().to_bits() == value.to_bits();
+        if half && !super::WIDE.get() {
             e.f16(value)?;
         } else {
             e.f32(value)?;
@@ -175,7 +217,7 @@ pub mod floats {
 /// holds its default is left out, so a document written before the key
 /// existed loads unchanged.
 pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
-    *value == T::default()
+    !WIDE.get() && *value == T::default()
 }
 
 /// Codec for a `bool` key whose default is true. Use it with `has_nil`: the

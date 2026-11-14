@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use lambda_model::{
     Change, ClockSource, DirectTap, Edit, FxId, LoudnessTap, MAX_LOUDNESS_TAPS, MAX_PAYLOAD_BYTES,
-    MAX_PLUGIN_STATE_BYTES, MAX_STREAM_CHANNELS, ModelError, ObjectRef, OutputSource, PacketTime,
-    ParamRef, ParamSet, ParamValue, PluginState, Ramp, SendParam, Show, ShowId, Starter, StateHash,
-    StateRef, StripRef, TalkbackParam,
+    MAX_PLUGIN_STATE_BYTES, MAX_SHOW_STATE_BYTES, MAX_STREAM_CHANNELS, ModelError, ObjectRef,
+    OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, PluginState, Ramp, SendParam, Show,
+    ShowId, Starter, StateHash, StateRef, StripRef, TalkbackParam,
 };
 use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, Chunk, ClientHello,
@@ -39,6 +39,51 @@ use crate::store::{Autosave, PresetStore, ShowStore, States, StoreError, Upload}
 /// or the edits that it carries: the message, response and delta envelopes.
 const ENVELOPE_BYTES: usize = 64;
 
+/// The most bytes that one new parameter key adds to the show: a plug-in
+/// parameter ID and its value in single precision, with room for a longer
+/// map header.
+const NEW_VALUE_BYTES: usize = 16;
+
+/// The most bytes of all partial uploads of all clients together, by their
+/// declared totals: one show and two states (architecture section 6).
+pub const UPLOAD_BYTES: u64 = 160 * 1024 * 1024;
+
+/// How long an upload may wait for its next chunk. Then it expires and
+/// its bytes go.
+pub const UPLOAD_EXPIRY: Duration = Duration::from_secs(30);
+
+/// The limits that the engine guards. Tests make them small.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    /// One message: [`MAX_MESSAGE_BYTES`].
+    message: usize,
+    /// All partial uploads: [`UPLOAD_BYTES`].
+    uploads: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            message: MAX_MESSAGE_BYTES,
+            uploads: UPLOAD_BYTES,
+        }
+    }
+}
+
+/// What a change makes of the show, for the message guard.
+enum After<'a> {
+    /// A new structure: the show after it, and the edits of its delta
+    /// (none for a whole show: the snapshot is the larger one).
+    Structure(&'a Show, &'a [Edit]),
+    /// Parameter sets on the running show.
+    Values(&'a [ParamSet]),
+}
+
+/// Proof that a change passed the message guard ([`EngineControl::guard`]):
+/// the bound on the snapshot after it. Only the guard makes one, and every
+/// commit takes one, so no path commits around the guard.
+struct Fits(usize);
+
 /// What one client receives.
 #[derive(Debug, Default)]
 #[allow(
@@ -49,9 +94,9 @@ struct Client {
     state: bool,
     meters: Vec<StripRef>,
     telemetry: bool,
-    upload: Option<Upload>,
+    upload: Transfer,
     /// The plug-in state that the client uploads.
-    state_upload: Option<Upload>,
+    state_upload: Transfer,
     /// FX detail meters, sorted.
     fx: Vec<FxId>,
     cue: bool,
@@ -66,6 +111,36 @@ struct Client {
     /// The display text mark of each subscribed plug-in instance
     /// ([`crate::rack::RackHost::live`]).
     texts: HashMap<FxId, u64>,
+}
+
+/// One upload slot of a client: a show or a plug-in state.
+#[derive(Debug, Default)]
+enum Transfer {
+    /// No upload.
+    #[default]
+    Idle,
+    /// An upload in progress, and when its last chunk came.
+    Open { upload: Upload, last: Instant },
+    /// The upload had no chunk for [`UPLOAD_EXPIRY`]; its bytes went. The
+    /// next chunk fails with `UploadExpired`.
+    Expired,
+}
+
+impl Transfer {
+    /// The bytes that the upload declared: its share of [`UPLOAD_BYTES`].
+    fn reserved(&self) -> u64 {
+        match self {
+            Self::Open { upload, .. } => upload.total().unwrap_or(0),
+            Self::Idle | Self::Expired => 0,
+        }
+    }
+}
+
+/// What a client uploads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadKind {
+    Show,
+    State,
 }
 
 impl Client {
@@ -118,11 +193,17 @@ pub struct EngineControl {
     /// Startup alone must not overwrite the last saved show.
     committed: bool,
     clients: HashMap<ClientId, Client>,
-    local_upload: Option<Upload>,
-    local_state_upload: Option<Upload>,
+    local_upload: Transfer,
+    local_state_upload: Transfer,
     /// The bytes of the plug-in states that the show names, and of recent
     /// ones. The show holds them by reference.
     states: States,
+    /// The bound on the encoded running show: its wide length
+    /// ([`lambda_model::cbor::wide_len`]) at the last structural commit,
+    /// plus [`NEW_VALUE_BYTES`] for each parameter key that a set added
+    /// since.
+    bound: usize,
+    limits: Limits,
     ramps: Ramps,
     waiting: Vec<ParamRecord>,
     recall_ends: Vec<(Instant, Vec<ParamSet>)>,
@@ -191,6 +272,7 @@ impl EngineControl {
             states.take(state);
         }
         states.retain(&show);
+        let bound = lambda_model::cbor::wide_len(&show);
         let mut control = Self {
             engine: config.engine,
             run: RunId::generate(),
@@ -212,9 +294,11 @@ impl EngineControl {
             unadmitted,
             committed: false,
             clients: HashMap::new(),
-            local_upload: None,
-            local_state_upload: None,
+            local_upload: Transfer::Idle,
+            local_state_upload: Transfer::Idle,
             states,
+            bound,
+            limits: Limits::default(),
             ramps: Ramps::default(),
             waiting: Vec::new(),
             recall_ends: Vec::new(),
@@ -350,7 +434,11 @@ impl EngineControl {
     /// (architecture section 6), for a file or for the next engine of a new
     /// session. [`EngineControl::show`] holds the states by reference.
     pub fn document(&self) -> Show {
-        self.states.document(&self.show)
+        let mut document = self.show.clone();
+        for state in document.states_mut() {
+            self.states.attach(state);
+        }
+        document
     }
 
     /// Why the startup show does not fit, while the runtime runs silence.
@@ -556,6 +644,7 @@ impl EngineControl {
             self.sets(due, now, out);
         }
         self.send_params();
+        self.expire_uploads(now);
         if interval_due(self.last_meters, now, METER_INTERVAL) {
             self.last_meters = Some(now);
             self.follow_plugins(now, out);
@@ -575,14 +664,15 @@ impl EngineControl {
 
     /// Flushes autosave and stops the runtime. Safe to call before drop.
     pub fn stop(&mut self) {
+        let document = self.states.document(&self.show);
         if let Some(autosave) = self.autosave.take() {
-            autosave.flush(&self.states.document(&self.show));
+            autosave.flush(document.ok());
         } else if self.committed
             && let Some(store) = &self.store
+            && let Ok(document) = document
         {
             // Retry persistence even if the OS could not start the storage thread.
-            let document = lambda_model::cbor::encode(&self.states.document(&self.show));
-            let _ = store.write_running(&document);
+            let _ = store.write_running(&lambda_model::cbor::encode(&document));
         }
         self.link.stop();
     }
@@ -646,32 +736,75 @@ impl EngineControl {
         }
     }
 
-    /// Refuses a change after which the snapshot of `show`, or a delta of
-    /// `delta` encoded bytes, would not fit one message: a client could not
-    /// subscribe or follow (architecture section 8.2). `objects` names
-    /// what the operator must change.
-    fn check_size(
+    /// The message guard, on every path that commits: refuses a change
+    /// after which the snapshot, or its delta, could pass one message, so
+    /// a client or the engine that follows could not subscribe or follow
+    /// (architecture sections 6 and 8.2). A structural change measures the
+    /// wide length of the show after it: every value at its widest. So a
+    /// later parameter set that adds no key can never pass the bound, and
+    /// costs no whole-show encode; a set that adds keys adds
+    /// [`NEW_VALUE_BYTES`] for each. `objects` names what the operator
+    /// must change.
+    fn guard(
         &self,
-        show: &Show,
-        delta: usize,
+        after: &After<'_>,
         objects: impl FnOnce() -> Vec<ObjectRef>,
-    ) -> Result<(), Response> {
-        let needed = (lambda_model::cbor::encode(show).len()).max(delta) + ENVELOPE_BYTES;
-        if needed <= MAX_MESSAGE_BYTES {
-            return Ok(());
+    ) -> Result<Fits, Response> {
+        let (bound, delta) = match after {
+            After::Structure(show, edits) => (
+                lambda_model::cbor::wide_len(*show),
+                lambda_model::cbor::encoded_len(edits),
+            ),
+            After::Values(sets) => (
+                self.bound + NEW_VALUE_BYTES * new_keys(&self.show, sets).len(),
+                lambda_model::cbor::encoded_len(sets),
+            ),
+        };
+        // A set that adds no key keeps the bound: it cannot pass it, also
+        // when a show from before this rule starts above it.
+        let grows = matches!(after, After::Structure(..)) || bound > self.bound;
+        let needed = if grows { bound.max(delta) } else { delta } + ENVELOPE_BYTES;
+        if needed <= self.limits.message {
+            return Ok(Fits(bound));
         }
+        let objects = match after {
+            After::Structure(..) => objects(),
+            After::Values(sets) => {
+                let mut fx: Vec<ObjectRef> = (new_keys(&self.show, sets).into_iter())
+                    .map(|(fx, _)| ObjectRef::Fx(fx))
+                    .collect();
+                fx.dedup();
+                fx
+            }
+        };
         Err(Response::Rejected(Rejected {
             revision: self.revision,
             reasons: vec![Reason {
                 limit: Limit::Message,
                 needed: needed as u64,
-                available: MAX_MESSAGE_BYTES as u64,
-                objects: objects(),
+                available: self.limits.message as u64,
+                objects,
             }],
         }))
     }
 
+    /// Applies `edits`. A refusal keeps no state that the edits named but
+    /// the show does not.
     fn edits(
+        &mut self,
+        edits: Vec<Edit>,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+        transaction: bool,
+    ) -> Response {
+        let response = self.try_edits(edits, now, out, transaction);
+        if !matches!(response, Response::Accepted(_) | Response::Committed(_)) {
+            self.states.retain(&self.show);
+        }
+        response
+    }
+
+    fn try_edits(
         &mut self,
         edits: Vec<Edit>,
         now: Instant,
@@ -689,8 +822,7 @@ impl EngineControl {
             return self.invalid(error);
         }
         let undo_lost = self.undo_lost(&mut candidate, &mut edits);
-        let delta = lambda_model::cbor::encode(&edits).len();
-        if let Err(response) = self.check_size(&candidate, delta, || {
+        let fits = match self.guard(&After::Structure(&candidate, &edits), || {
             let mut objects = added_objects(&self.show, &candidate);
             objects.extend(edits.iter().filter_map(|edit| match edit {
                 Edit::SetPluginState { fx, .. } => Some(ObjectRef::Fx(*fx)),
@@ -700,8 +832,9 @@ impl EngineControl {
             objects.dedup();
             objects
         }) {
-            return response;
-        }
+            Ok(fits) => fits,
+            Err(response) => return response,
+        };
         let replan = self.unadmitted.is_some() || edits.iter().any(needs_plan);
         // A new receive delay changes the declared latency, not the plan.
         let previous_capabilities = (replan
@@ -742,7 +875,7 @@ impl EngineControl {
             }
             self.send_params();
         }
-        self.commit(Change::Edits(edits), now, out);
+        self.commit(fits, Change::Edits(edits), now, out);
         if let Some(previous) = previous_capabilities
             && previous != self.capabilities()
         {
@@ -794,8 +927,12 @@ impl EngineControl {
             });
         }
         // Layout holds install targets too, so it must use current ramp
-        // values. Racks open with their states' bytes.
-        let mut dsp_show = self.states.document(candidate);
+        // values. Racks open with their states' bytes: the change took
+        // them into the store.
+        let mut dsp_show = candidate.clone();
+        for state in dsp_show.states_mut() {
+            self.states.attach(state);
+        }
         for (target, value) in self.ramps.values(now) {
             let _ = dsp_show.apply_sets(&[ParamSet {
                 target,
@@ -844,7 +981,8 @@ impl EngineControl {
         Ok(())
     }
 
-    fn commit(&mut self, change: Change, now: Instant, out: &mut Vec<Outgoing>) {
+    fn commit(&mut self, Fits(bound): Fits, change: Change, now: Instant, out: &mut Vec<Outgoing>) {
+        self.bound = bound;
         self.committed = true;
         self.revision = self.revision.next();
         if matches!(&change, Change::Edits(_) | Change::Show(_)) {
@@ -902,36 +1040,15 @@ impl EngineControl {
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
-        // Only a plug-in value that the show does not hold yet makes the
-        // show larger.
-        let mut grows: Vec<ObjectRef> = (sets.iter())
-            .filter_map(|set| match set.target {
-                ParamRef::Plugin(fx, param) => self
-                    .show
-                    .fx(fx)
-                    .ok()
-                    .and_then(|instance| instance.plugin.as_deref())
-                    .is_some_and(|data| !data.values.0.contains_key(&param))
-                    .then_some(ObjectRef::Fx(fx)),
-                _ => None,
-            })
-            .collect();
-        grows.sort_unstable();
-        grows.dedup();
-        if grows.is_empty() {
-            if let Err(error) = self.show.apply_sets(&sets) {
-                return self.invalid(error);
-            }
-        } else {
-            let mut candidate = self.show.clone();
-            if let Err(error) = candidate.apply_sets(&sets) {
-                return self.invalid(error);
-            }
-            let delta = lambda_model::cbor::encode(&sets).len();
-            if let Err(response) = self.check_size(&candidate, delta, || grows) {
-                return response;
-            }
-            self.show = candidate;
+        if let Err(error) = sets.iter().try_for_each(|set| self.show.check_set(set)) {
+            return self.invalid(error);
+        }
+        let fits = match self.guard(&After::Values(&sets), Vec::new) {
+            Ok(fits) => fits,
+            Err(response) => return response,
+        };
+        if let Err(error) = self.show.apply_sets(&sets) {
+            return self.invalid(error);
         }
         // A send tap change that moves the alignment (architecture section
         // 5, "Pre-fader point") goes to a new plan, not to the old one.
@@ -975,7 +1092,7 @@ impl EngineControl {
             }
         }
         self.send_params();
-        self.commit(Change::Sets(sets), now, out);
+        self.commit(fits, Change::Sets(sets), now, out);
         if let Some(previous) = previous_capabilities
             && previous != self.capabilities()
         {
@@ -1078,7 +1195,7 @@ impl EngineControl {
                         .map_or_else(Vec::new, |racks| racks.host.catalog()),
                 );
             }
-            PluginRequest::PutState(chunk) => return self.put_state_chunk(from, chunk),
+            PluginRequest::PutState(chunk) => return self.put_state_chunk(from, chunk, now),
             PluginRequest::GetState { state, offset } => return self.state_chunk(&state, offset),
             PluginRequest::Params(fx)
             | PluginRequest::State(fx)
@@ -1153,28 +1270,85 @@ impl EngineControl {
 
     /// Takes the next chunk of a client's state upload. After the last one
     /// the state is in the store, and the answer names it.
-    fn put_state_chunk(&mut self, from: Origin, chunk: Chunk) -> Response {
-        let upload = match from {
-            Origin::Client(client) => &mut self.clients.entry(client).or_default().state_upload,
-            Origin::Local => &mut self.local_state_upload,
-        };
-        if chunk.offset == 0 {
-            *upload = Some(Upload::with_limit(MAX_PLUGIN_STATE_BYTES as u64));
-        }
-        let result = upload
-            .as_mut()
-            .ok_or(StoreError::ChunkOrder)
-            .and_then(|upload| upload.push(chunk));
-        match result {
+    fn put_state_chunk(&mut self, from: Origin, chunk: Chunk, now: Instant) -> Response {
+        match self.upload(from, UploadKind::State, chunk, now) {
             Ok(Some(bytes)) => {
-                *upload = None;
                 Response::PluginState(PluginState::named(self.states.put(bytes.into())))
             }
             Ok(None) => Response::Done,
-            Err(error) => {
-                *upload = None;
-                Response::Failed(error.failure())
+            Err(failure) => Response::Failed(failure),
+        }
+    }
+
+    /// The upload slot of `kind` of `from`.
+    fn transfer(&mut self, from: Origin, kind: UploadKind) -> &mut Transfer {
+        match (from, kind) {
+            (Origin::Client(client), UploadKind::Show) => {
+                &mut self.clients.entry(client).or_default().upload
             }
+            (Origin::Client(client), UploadKind::State) => {
+                &mut self.clients.entry(client).or_default().state_upload
+            }
+            (Origin::Local, UploadKind::Show) => &mut self.local_upload,
+            (Origin::Local, UploadKind::State) => &mut self.local_state_upload,
+        }
+    }
+
+    /// Every upload slot.
+    fn transfers(&mut self) -> impl Iterator<Item = &mut Transfer> {
+        (self.clients.values_mut())
+            .flat_map(|client| [&mut client.upload, &mut client.state_upload])
+            .chain([&mut self.local_upload, &mut self.local_state_upload])
+    }
+
+    /// Expires each upload that had no chunk for [`UPLOAD_EXPIRY`].
+    fn expire_uploads(&mut self, now: Instant) {
+        for transfer in self.transfers() {
+            if let Transfer::Open { last, .. } = transfer
+                && now.saturating_duration_since(*last) >= UPLOAD_EXPIRY
+            {
+                *transfer = Transfer::Expired;
+            }
+        }
+    }
+
+    /// Takes the next chunk of an upload of `from`: a show or a state, one
+    /// of each per client. Offset zero starts a fresh upload (also after a
+    /// failed one), if every client's uploads, by their declared totals,
+    /// stay within [`UPLOAD_BYTES`]. The whole upload after its last chunk.
+    fn upload(
+        &mut self,
+        from: Origin,
+        kind: UploadKind,
+        chunk: Chunk,
+        now: Instant,
+    ) -> Result<Option<Vec<u8>>, Failure> {
+        let limit = self.limits.uploads;
+        let reserved: u64 = self.transfers().map(|transfer| transfer.reserved()).sum();
+        let transfer = self.transfer(from, kind);
+        if chunk.offset == 0 {
+            let others = reserved - transfer.reserved();
+            if others.saturating_add(chunk.total) > limit {
+                *transfer = Transfer::Idle;
+                return Err(Failure::UploadBusy);
+            }
+            let upload = match kind {
+                UploadKind::Show => Upload::default(),
+                UploadKind::State => Upload::with_limit(MAX_PLUGIN_STATE_BYTES as u64),
+            };
+            *transfer = Transfer::Open { upload, last: now };
+        }
+        match std::mem::take(transfer) {
+            Transfer::Idle => Err(Failure::ChunkOrder),
+            Transfer::Expired => Err(Failure::UploadExpired),
+            Transfer::Open { mut upload, .. } => match upload.push(chunk) {
+                Ok(Some(bytes)) => Ok(Some(bytes)),
+                Ok(None) => {
+                    *transfer = Transfer::Open { upload, last: now };
+                    Ok(None)
+                }
+                Err(error) => Err(error.failure()),
+            },
         }
     }
 
@@ -1199,9 +1373,18 @@ impl EngineControl {
 
     /// Keeps the bytes of a state that the engine that follows fetched
     /// from the engine in control, before the change that names it
-    /// (architecture section 8.8).
+    /// (architecture section 8.8). The store keeps them, unlike recent
+    /// states, until a commit or [`EngineControl::release_states`]: a
+    /// snapshot can name more states than the recent store holds.
     pub fn put_state(&mut self, bytes: Vec<u8>) -> StateRef {
-        self.states.put(bytes.into())
+        self.states.keep(bytes.into())
+    }
+
+    /// Lets the states that [`EngineControl::put_state`] kept and the
+    /// running show does not name become recent: the engine that follows
+    /// dropped the changes that named them.
+    pub fn release_states(&mut self) {
+        self.states.retain(&self.show);
     }
 
     /// The bytes of the plug-in state with `hash`, if the engine has them.
@@ -1211,7 +1394,13 @@ impl EngineControl {
 
     /// The states that `change` names and the engine does not have, each
     /// once: the engine that follows fetches them before it applies it.
-    pub fn missing_states(&self, change: &Change) -> Vec<StateRef> {
+    ///
+    /// # Errors
+    ///
+    /// The states that the change names have more bytes than one show may
+    /// hold ([`ModelError::ShowStateSize`]): the change cannot apply, so
+    /// the engine fetches none of them.
+    pub fn missing_states(&self, change: &Change) -> Result<Vec<StateRef>, ModelError> {
         let mut named: Vec<StateRef> = match change {
             Change::Show(show) => show.states().filter_map(PluginState::reference).collect(),
             Change::Edits(edits) => (edits.iter())
@@ -1220,10 +1409,17 @@ impl EngineControl {
                 .collect(),
             Change::Sets(_) => Vec::new(),
         };
-        named.retain(|reference| self.states.get(&reference.hash).is_none());
+        let total: u64 = named
+            .iter()
+            .map(|reference| u64::from(reference.size))
+            .sum();
+        if total > MAX_SHOW_STATE_BYTES {
+            return Err(ModelError::ShowStateSize(total));
+        }
+        named.retain(|reference| self.states.bytes(reference).is_none());
         named.sort_unstable();
         named.dedup();
-        named
+        Ok(named)
     }
 
     /// Commits what the plug-ins did on their own: a value changed in a
@@ -1295,7 +1491,7 @@ impl EngineControl {
             };
             if new.state != old.state {
                 let bytes =
-                    (new.state.reference()).and_then(|reference| self.states.get(&reference.hash));
+                    (new.state.reference()).and_then(|reference| self.states.bytes(&reference));
                 racks
                     .host
                     .set_state(fx.id, bytes.map_or(&[], AsRef::as_ref));
@@ -1328,38 +1524,35 @@ impl EngineControl {
                 |error| Response::Failed(error.failure()),
                 Response::ShowList,
             ),
-            ShowRequest::Save => store.save(&self.states.document(&self.show)).map_or_else(
-                |error| Response::Failed(error.failure()),
-                |()| Response::Done,
-            ),
+            ShowRequest::Save => match self.states.document(&self.show) {
+                Ok(document) => store.save(&document).map_or_else(
+                    |error| Response::Failed(error.failure()),
+                    |()| Response::Done,
+                ),
+                Err(_) => Response::Failed(Failure::StateNotFound),
+            },
             ShowRequest::Download { show, offset } => store.chunk(show, offset).map_or_else(
                 |error| Response::Failed(error.failure()),
                 Response::ShowChunk,
             ),
-            ShowRequest::SaveAs { name } => {
-                let mut show = self.show.clone();
-                show.id = ShowId::generate();
-                show.name = name;
-                if let Err(error) = store.save(&self.states.document(&show)) {
-                    return Response::Failed(error.failure());
-                }
-                // Only the ID and the name change, so the plan stays.
-                self.show = show;
-                self.commit(Change::Show(Box::new(self.show.clone())), now, out);
-                Response::Committed(self.revision)
-            }
+            ShowRequest::SaveAs { name } => self.save_as(&store, name, now, out),
             ShowRequest::Delete(id) => store.delete(id).map_or_else(
                 |error| Response::Failed(error.failure()),
                 |()| Response::Done,
             ),
             ShowRequest::Rename { show, name } => {
-                if let Err(error) = store.rename(show, &name) {
-                    return Response::Failed(error.failure());
-                }
+                // The running show first: its edit can be refused.
                 if show == self.show.id {
-                    self.edits(vec![Edit::RenameShow(name)], now, out, false)
-                } else {
-                    Response::Done
+                    let response =
+                        self.edits(vec![Edit::RenameShow(name.clone())], now, out, false);
+                    if !matches!(response, Response::Committed(_)) {
+                        return response;
+                    }
+                }
+                match store.rename(show, &name) {
+                    Ok(()) if show == self.show.id => Response::Committed(self.revision),
+                    Ok(()) => Response::Done,
+                    Err(error) => Response::Failed(error.failure()),
                 }
             }
             ShowRequest::Load(id) => match store.load(id) {
@@ -1371,35 +1564,46 @@ impl EngineControl {
                 }
                 Err(error) => Response::Failed(error.failure()),
             },
-            ShowRequest::Upload(chunk) => {
-                let upload = match from {
-                    Origin::Client(client) => &mut self.clients.entry(client).or_default().upload,
-                    Origin::Local => &mut self.local_upload,
-                };
-                // Offset zero starts a fresh transfer, including after a failed transfer.
-                if chunk.offset == 0 {
-                    *upload = Some(Upload::default());
-                }
-                let result = upload
-                    .as_mut()
-                    .ok_or(StoreError::ChunkOrder)
-                    .and_then(|upload| upload.push(chunk));
-                match result {
-                    Ok(Some(document)) => {
-                        *upload = None;
-                        store.store_document(&document).map_or_else(
-                            |error| Response::Failed(error.failure()),
-                            |_| Response::Done,
-                        )
-                    }
-                    Ok(None) => Response::Done,
-                    Err(error) => {
-                        *upload = None;
-                        Response::Failed(error.failure())
-                    }
-                }
-            }
+            ShowRequest::Upload(chunk) => match self.upload(from, UploadKind::Show, chunk, now) {
+                Ok(Some(document)) => store.store_document(&document, &self.states).map_or_else(
+                    |error| Response::Failed(error.failure()),
+                    |_| Response::Done,
+                ),
+                Ok(None) => Response::Done,
+                Err(failure) => Response::Failed(failure),
+            },
         }
+    }
+
+    /// Gives the running show a new ID and `name`, stores it and commits
+    /// it. Only the ID and the name change, so the plan stays.
+    fn save_as(
+        &mut self,
+        store: &ShowStore,
+        name: String,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        let mut show = self.show.clone();
+        show.id = ShowId::generate();
+        show.name = name;
+        if let Err(error) = show.validate() {
+            return self.invalid(error);
+        }
+        let fits = match self.guard(&After::Structure(&show, &[]), Vec::new) {
+            Ok(fits) => fits,
+            Err(response) => return response,
+        };
+        let saved = match self.states.document(&show) {
+            Ok(document) => store.save(&document).map_err(|error| error.failure()),
+            Err(_) => Err(Failure::StateNotFound),
+        };
+        if let Err(failure) = saved {
+            return Response::Failed(failure);
+        }
+        self.show = show;
+        self.commit(fits, Change::Show(Box::new(self.show.clone())), now, out);
+        Response::Committed(self.revision)
     }
 
     /// Answers a preset request from the preset store. It never changes the
@@ -1418,7 +1622,9 @@ impl EngineControl {
             PresetRequest::Get(id) => match self.presets.get(id) {
                 Ok(mut preset) => {
                     for state in preset.states_mut() {
-                        self.states.take(state);
+                        if let Some(bytes) = state.detach() {
+                            self.states.put(bytes);
+                        }
                     }
                     Response::Preset(Box::new(preset))
                 }
@@ -1466,8 +1672,18 @@ impl EngineControl {
     }
 
     /// Makes `candidate` the running show, as a show load does: it needs
-    /// admission and cancels every ramp.
-    fn install_show(
+    /// admission and cancels every ramp. Its states are kept from the
+    /// moment they enter the store; a refusal keeps none that the running
+    /// show does not name.
+    fn install_show(&mut self, candidate: Show, now: Instant, out: &mut Vec<Outgoing>) -> Response {
+        let response = self.try_install_show(candidate, now, out);
+        if !matches!(response, Response::Committed(_)) {
+            self.states.retain(&self.show);
+        }
+        response
+    }
+
+    fn try_install_show(
         &mut self,
         mut candidate: Show,
         now: Instant,
@@ -1481,9 +1697,10 @@ impl EngineControl {
         if let Err(error) = candidate.validate() {
             return self.invalid(error);
         }
-        if let Err(response) = self.check_size(&candidate, 0, Vec::new) {
-            return response;
-        }
+        let fits = match self.guard(&After::Structure(&candidate, &[]), Vec::new) {
+            Ok(fits) => fits,
+            Err(response) => return response,
+        };
         let previous_capabilities = self.capabilities();
         let added = added_objects(&self.show, &candidate);
         // Show loads cancel all ramps. Do not carry their values to the loaded show.
@@ -1498,7 +1715,7 @@ impl EngineControl {
         self.refused_states.clear();
         let before = std::mem::replace(&mut self.show, candidate);
         self.sync_plugins(&before);
-        self.commit(Change::Show(Box::new(self.show.clone())), now, out);
+        self.commit(fits, Change::Show(Box::new(self.show.clone())), now, out);
         if previous_capabilities != self.capabilities() {
             self.publish_capabilities(out);
         }
@@ -1739,9 +1956,37 @@ impl EngineControl {
         }
         if let Some(autosave) = &mut self.autosave {
             let (states, show) = (&self.states, &self.show);
-            autosave.poll(now, || states.document(show));
+            autosave.poll(now, || states.document(show).ok());
         }
     }
+}
+
+/// The parameter keys that `sets` add to `show`, each once, in order: an FX
+/// or plug-in parameter that the instance does not hold yet.
+fn new_keys(show: &Show, sets: &[ParamSet]) -> Vec<(FxId, u32)> {
+    let mut keys: Vec<(FxId, u32)> = (sets.iter())
+        .filter_map(|set| {
+            let (fx, param, held) = match set.target {
+                ParamRef::Fx(fx, param) => {
+                    let instance = show.fx(fx).ok()?;
+                    (
+                        fx,
+                        u32::from(param.0),
+                        instance.params.0.contains_key(&param),
+                    )
+                }
+                ParamRef::Plugin(fx, param) => {
+                    let data = show.fx(fx).ok()?.plugin.as_deref()?;
+                    (fx, param.0, data.values.0.contains_key(&param))
+                }
+                _ => return None,
+            };
+            (!held).then_some((fx, param))
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
 }
 
 fn interval_due(previous: Option<Instant>, now: Instant, interval: Duration) -> bool {

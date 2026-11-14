@@ -464,6 +464,8 @@ fn engine_messages() -> Vec<EngineMessage> {
             }),
         ),
         response(14, Response::Failed(Failure::StateNotFound)),
+        response(14, Response::Failed(Failure::UploadBusy)),
+        response(14, Response::Failed(Failure::UploadExpired)),
         response(15, Response::Plugins(vec![])),
         response(16, Response::Failed(Failure::NotInControl)),
         response(17, Response::Failed(Failure::NotProtected)),
@@ -658,6 +660,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 state: RedundancyState::Following,
                 side: ProtectSide::Main,
                 peer: None,
+                lost: None,
                 not_ready: vec![
                     NotReady::Link("the main engine disconnected".into()),
                     NotReady::Syncing,
@@ -756,6 +759,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 not_ready: vec![],
                 side: ProtectSide::Backup,
                 peer: Some(vec![NotReady::Syncing]),
+                lost: Some(2),
             }),
             devices: None,
             preamps: vec![],
@@ -992,6 +996,8 @@ fn all_model_errors() -> Vec<ModelError> {
             columns: 17,
         },
         ModelError::TooManyLayers(65),
+        ModelError::ShowStateSize(130_000_000),
+        ModelError::TextSize(5000),
         ModelError::NotFound(ObjectRef::Layer(FRONT)),
         ModelError::OutOfRange {
             target: ParamRef::Plugin(PLUGIN, PluginParamId(u32::MAX)),
