@@ -111,6 +111,9 @@ pub struct EngineControl {
     plans: VecDeque<Arc<Plan>>,
     /// Full plan rings never lose a committed graph. Retry in order.
     pending_plans: VecDeque<Arc<Plan>>,
+    /// The revision that each plan not yet installed commits, oldest first
+    /// ([`EngineControl::installed_revision`]).
+    plan_revisions: VecDeque<(PlanId, Revision)>,
     next_plan: PlanId,
     admission: Admission,
     /// Startup rejection while the runtime runs the silence plan.
@@ -207,6 +210,7 @@ impl EngineControl {
             link,
             plans: VecDeque::from([plan]),
             pending_plans: VecDeque::new(),
+            plan_revisions: VecDeque::new(),
             next_plan,
             admission,
             unadmitted,
@@ -372,6 +376,22 @@ impl EngineControl {
         self.revision
     }
 
+    /// The newest revision that the audio side runs: the revision before
+    /// the oldest plan that the lead has not installed yet, or
+    /// [`EngineControl::revision`] if it runs the newest plan (a parameter
+    /// record reaches the audio at the next block). A plan with a strip
+    /// fade installs some milliseconds after its commit (architecture
+    /// section 5, "Recompile"). It reads the lead's installed plan ID, an
+    /// atomic, so the audio path takes no lock. No allocation.
+    pub fn installed_revision(&self) -> Revision {
+        let installed = self.link.installed();
+        (self.plan_revisions.iter())
+            .find(|&&(plan, _)| plan > installed)
+            .map_or(self.revision, |&(_, revision)| {
+                Revision(revision.0.saturating_sub(1))
+            })
+    }
+
     /// The run ID, new at each engine start.
     pub fn run(&self) -> RunId {
         self.run
@@ -531,6 +551,8 @@ impl EngineControl {
         for _ in 0..returned {
             self.plans.pop_front();
         }
+        let installed = self.link.installed();
+        self.plan_revisions.retain(|&(plan, _)| plan > installed);
         self.analyser.drain(self.link.spectrum_rings());
         self.metered.drain(self.link.meter_rings());
         self.send_plans();
@@ -838,6 +860,9 @@ impl EngineControl {
         self.admission = admission;
         self.unadmitted = None;
         self.waiting.clear();
+        // Every compile that builds a plan is followed by its commit.
+        self.plan_revisions
+            .push_back((plan.id(), self.revision.next()));
         self.plans.push_back(Arc::clone(&plan));
         self.pending_plans.push_back(plan);
         self.send_plans();
