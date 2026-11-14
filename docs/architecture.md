@@ -179,7 +179,7 @@ call. They match Tunnel `docs/architecture.md` section 10.
     of the plan before that the change affects: a strip that does not
     carry (removed, or a width change), a strip where an FX with latency
     or a plug-in comes or goes or an FX moves, a strip with a delay (bus
-    source, output, cue source) that keeps its identity but changes its
+    source, cue source) that keeps its identity but changes its
     `Compensation` stage count, so that it starts empty, a strip with a
     send that changes what it reads, between the pre-insert tap and the
     tap after the inserts (the bus's pre-fader point, or the send's tap in
@@ -208,8 +208,11 @@ call. They match Tunnel `docs/architecture.md` section 10.
     delay) before the plan installs. An output entry that the new plan
     leaves out (unpatched, or the output takes a new source) fades out
     over 5 ms at the input of its delay, and the plan installs once the
-    delay holds only silence; the new source fades in. A cue entry fades
-    on its copy into the output block.
+    delay holds only silence; the new source fades in. So does an entry
+    that stays but whose delay changes its stage count: it fades out and
+    in on its own, and its strip does not fade for it, so no other output
+    of the strip moves. A cue entry fades on its copy into the output
+    block.
   - **Keys.** A new key delay in a running engine starts empty; until it
     is full, the keyed instance's detector reads its own input, as with no
     key, not the silence of the empty delay. Then it reads the key.
@@ -236,9 +239,11 @@ call. They match Tunnel `docs/architecture.md` section 10.
     of the group. An output or
     bus source whose delay keeps its stage count crossfades two taps over
     5 ms: for 5 ms the listener hears the old and the new alignment mixed
-    (a short comb), with no step. One whose stage count changes dips with
-    its strip's fade. A group with a fixed latency does not move while the
-    path stays inside it ("Alignment groups" below).
+    (a short comb), with no step. A bus source whose stage count changes
+    dips with its strip's fade; an output whose stage count changes dips
+    with its own fade. A group with a fixed latency does not move while the
+    path stays inside it ("Alignment groups" below), and no fade in another
+    group reaches its outputs.
 - **Alignment groups** (`Patch::groups`, `OutputPatch::group`, the faults
   and console features plan, item C2). The show holds up to 16 named
   output groups with stable IDs; each output patch entry may name one, and
@@ -3174,7 +3179,10 @@ a unit file and a README; it needs the glibc version that the README names.
   real one. A send tap change across inserts with latency fades its
   strip: the check compares what the source reads, not the bus's
   pre-fader point, and a tap change across uncompensated latency makes a
-  new plan too (it moves the send in time, not the alignment).
+  new plan too (it moves the send in time, not the alignment). An output
+  whose delay gains or loses a stage fades on its own fade, not its
+  strip's, so an edit in an automatic group leaves a fixed group's output
+  of the same strip bit-identical.
 - Gain compensation and the draft Phonon backend (14 November 2026,
   packages F2 and F3, section 8.10). The offset is a gain of the engine
   input, applied by the lead before every task, on its own ring: a plan

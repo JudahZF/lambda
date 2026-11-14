@@ -19,10 +19,10 @@ use lambda_engine::control::ClientId;
 use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
-    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueSource,
-    DirectTap, Edit, FxId, FxInstance, InputPatch, InsertSlot, IoChannel, KeySource, OutputPatch,
-    OutputSource, ParamRef, ParamSet, ParamValue, PreFaderPoint, SendParam, Show, ShowId,
-    SourceSide, StripRef, Tap,
+    AlignmentGroup, AlignmentGroupId, Bus, BusId, BusPreset, BusProfile, BusSend, Channel,
+    ChannelId, ClockSource, CueSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertSlot,
+    IoChannel, KeySource, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PreFaderPoint,
+    SendParam, Show, ShowId, SourceSide, StripRef, Tap,
 };
 use lambda_protocol::{Request, Response, Revision, Subscribe, Transaction};
 
@@ -732,6 +732,78 @@ fn a_send_tap_change_across_the_inserts_fades() {
         let (render, _) = check(&what, &fixture, &[(0, retap)], SETTLE);
         assert!(peak_before(&render, 0) > 0.4, "{what}: the bus plays");
     }
+}
+
+/// Finding: a fade in an automatic group does not touch an output of a
+/// fixed group. Channels C (input 0) and D (input 1) each have a
+/// post-fader direct output in the default group (outputs 0 and 2) and in
+/// a group fixed at 20 ms (outputs 1 and 3: 896 frames of path). Seven
+/// limiters on D make its path 504 frames, inside the fixed latency. C's
+/// default output goes from 0 to 504 frames of delay, with one more delay
+/// stage: it fades on its own, with no step. C's fixed output keeps its
+/// delay, so it is bit-identical through the edit.
+#[test]
+fn a_fade_in_an_automatic_group_leaves_a_fixed_group_alone() {
+    let mut show = Show::new(
+        ShowId::generate(),
+        "Groups",
+        SampleRate::Hz48000,
+        ClockSource::Tunnel,
+    );
+    let fixed = AlignmentGroupId::generate();
+    show.patch.groups.push(AlignmentGroup {
+        id: fixed,
+        name: "Fixed".into(),
+        fixed_us: Some(20_000),
+    });
+    let mut channels = Vec::new();
+    for (name, input) in [("C", 0), ("D", 1)] {
+        let ch = Channel::new(ChannelId::generate(), name, Width::Mono);
+        patch_input(&mut show, ch.id, input);
+        for (group, n) in [(None, 2 * input), (Some(fixed), 2 * input + 1)] {
+            let source = OutputSource::Direct {
+                channel: ch.id,
+                tap: DirectTap::PostFader,
+            };
+            show.patch.outputs.push(OutputPatch {
+                group,
+                ..output(source, n)
+            });
+        }
+        channels.push(ch.id);
+        show.channels.push(ch);
+    }
+    show.validate().unwrap();
+    let fixture = Fixture {
+        show,
+        outputs: 4,
+        listen: None,
+    };
+    let limiters = (0..7)
+        .map(|index| Edit::CreateFx {
+            fx: fx(FxKind::Limiter, Width::Mono, &[]),
+            slot: InsertSlot {
+                strip: StripRef::Channel(channels[1]),
+                index,
+            },
+        })
+        .collect();
+    let edit = [(0, transaction(limiters))];
+    let (render, _) = check(
+        "limiters inside a fixed group",
+        &fixture,
+        &edit,
+        LATE_SETTLE,
+    );
+    let (plain, _) = run(&fixture, &[], LATE_SETTLE, 1);
+    let same =
+        (render.channel(1).iter().zip(plain.channel(1))).all(|(a, b)| a.to_bits() == b.to_bits());
+    assert!(same, "C's output in the fixed group is bit-identical");
+    assert_ne!(
+        render.channel(0),
+        plain.channel(0),
+        "C's output in the default group moves to 504 frames"
+    );
 }
 
 /// The objects of [`listen_show`].
