@@ -29,3 +29,4 @@ pub mod setup;
 pub mod signals;
 pub mod softkeys;
 pub mod strip;
+pub mod surround;

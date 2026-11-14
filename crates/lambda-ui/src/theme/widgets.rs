@@ -1261,8 +1261,10 @@ const HOT_DB: f32 = -3.0;
 /// faint.
 pub fn vertical_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: bool) {
     let columns = peaks.len().max(1);
-    #[allow(clippy::cast_precision_loss, reason = "one or two columns")]
-    let column_width = (rect.width() - space::S2 * (columns - 1) as f32) / columns as f32;
+    // A surround bus has many narrow columns with a hairline gap.
+    let gap = if columns > 2 { HAIRLINE } else { space::S2 };
+    #[allow(clippy::cast_precision_loss, reason = "at most 12 columns")]
+    let column_width = (rect.width() - gap * (columns - 1) as f32) / columns as f32;
     let count = segment_count(rect.height());
     let painter = ui.painter();
     for column in 0..columns {
@@ -1270,7 +1272,7 @@ pub fn vertical_meter(ui: &Ui, rect: Rect, peaks: &[Peak], now: f64, online: boo
         let level = fraction(peak.level(now));
         let held = fraction(peak.held(now));
         #[allow(clippy::cast_precision_loss, reason = "small counts")]
-        let left = rect.left() + column as f32 * (column_width + space::S2);
+        let left = rect.left() + column as f32 * (column_width + gap);
         for index in 0..count {
             #[allow(clippy::cast_precision_loss, reason = "small counts")]
             let (bottom, base_fraction, top_fraction) = (

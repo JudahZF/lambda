@@ -35,7 +35,7 @@ use crate::screens::strip::{
 use crate::screens::{fx, inserts, plugin, preamp};
 use crate::theme::widgets::{
     ButtonKind, ChipTone, button, card, chip, dashed_rect, galley, inline_slider, note,
-    paint_state, paint_text, slider, text, text_field, toggle, toggle_at, two_step,
+    paint_state, paint_text, slider, text, text_field, toggle, toggle_at, two_step, vertical_meter,
 };
 use crate::theme::{CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, radius, shadow, space};
 
@@ -653,7 +653,10 @@ fn insert_block(
     };
     block_content(ui, cx, inner, bottom, instance, look);
     match (state, instance) {
-        (SlotState::NotRunning, Some(fx)) => response.on_hover_text(placeholder_text(fx)),
+        (SlotState::NotRunning, Some(fx)) => match cx.mirror.show() {
+            Some(show) => response.on_hover_text(placeholder_text(show, fx)),
+            None => response,
+        },
         (SlotState::Disabled, Some(_)) => {
             response.on_hover_text("Disabled: it uses no DSP and adds no latency")
         }
@@ -1114,6 +1117,42 @@ fn delay_unit(ui: &mut Ui, cx: &mut Cx<'_>) {
     }
 }
 
+/// The post-fader meter of a surround bus, one bar per channel with its
+/// label under it (`L`, `C`, `LFE`, …).
+fn channel_meters(ui: &mut Ui, cx: &Cx<'_>, strip: StripRef, format: lambda_model::BusFormat) {
+    let [_, _, post] = peaks(cx, strip, format.channels());
+    let labels = format.speakers();
+    #[allow(clippy::cast_precision_loss, reason = "at most 12 channels")]
+    let count = labels.len() as f32;
+    let width = ui.available_width().min(count * 28.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 96.0), Sense::hover());
+    let column = width / count;
+    for (index, speaker) in labels.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "at most 12 channels")]
+        let left = rect.left() + index as f32 * column;
+        let bar = Rect::from_min_max(
+            Pos2::new(left + column / 2.0 - 3.0, rect.top()),
+            Pos2::new(left + column / 2.0 + 3.0, rect.bottom() - LINE),
+        );
+        vertical_meter(
+            ui,
+            bar,
+            &post[index..=index.min(post.len().saturating_sub(1))],
+            cx.now,
+            cx.online,
+        );
+        paint_text(
+            ui,
+            Pos2::new(left + column / 2.0, rect.bottom()),
+            Align2::CENTER_BOTTOM,
+            speaker.label,
+            Role::Label,
+            Token::Dim,
+            column,
+        );
+    }
+}
+
 /// The input of a bus: trim and polarity of its sum, its delay (in the unit
 /// of [`delay_unit`]), where its pre-fader sends are taken
 /// (a pick sends `SetPreFaderPoint`), and follow pan for a stereo bus.
@@ -1135,6 +1174,29 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
         None,
     ) {
         cx.set(param(BusParam::Trim), ParamValue::Number(value));
+    }
+    ui.add_space(space::S8);
+    let formats = cx.mirror.capabilities().map_or_else(
+        || lambda_model::BusFormat::ALL.to_vec(),
+        |caps| caps.bus_formats.clone(),
+    );
+    row(ui, "Format", |ui| {
+        for format in formats {
+            let on = bus.format == format;
+            if toggle(ui, format.name(), cx.online, on, Token::Text, None)
+                .on_hover_text("A new plan: the bus fades out and back in")
+                .clicked()
+                && !on
+            {
+                cx.transact(vec![Edit::SetBusFormat {
+                    bus: bus_id,
+                    format,
+                }]);
+            }
+        }
+    });
+    if bus.format.is_surround() {
+        channel_meters(ui, cx, StripRef::Bus(bus_id), bus.format);
     }
     ui.add_space(space::S8);
     row(ui, "Polarity", |ui| {
@@ -1198,10 +1260,13 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
 /// mixer's faders, and Add source; then each strip that sends to the bus,
 /// with its send. A click on a source's name selects that strip.
 fn bus_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
-    let Ok(stereo) = show
-        .bus(bus)
-        .map(|bus| bus.format == lambda_model::BusFormat::Stereo)
-    else {
+    // A stereo or LCR bus takes the send pan.
+    let Ok(stereo) = show.bus(bus).map(|bus| {
+        matches!(
+            bus.format,
+            lambda_model::BusFormat::Stereo | lambda_model::BusFormat::Lcr
+        )
+    }) else {
         return;
     };
     let fed = sources(show, bus);
@@ -1238,6 +1303,7 @@ fn bus_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
             .map(|strip| strip.name().to_owned())
             .unwrap_or_default();
         send_controls(ui, cx, from, &send, &name, Some(from), stereo);
+        crate::screens::surround::send_controls(ui, cx, show, from, &send);
     }
 }
 
@@ -1287,7 +1353,7 @@ fn fx_page(
     if !running {
         note(
             ui,
-            &format!("Not running. {}", placeholder_text(instance)),
+            &format!("Not running. {}", placeholder_text(show, instance)),
             Token::Warn,
         );
         ui.add_space(space::S8);
@@ -1408,7 +1474,14 @@ fn sends(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect)
                 let name = show
                     .bus(send.bus)
                     .map_or_else(|_| "Missing bus".to_owned(), |bus| bus.name.clone());
-                send_controls(ui, cx, strip, send, &name, None, true);
+                let pan = show.bus(send.bus).is_ok_and(|bus| {
+                    matches!(
+                        bus.format,
+                        lambda_model::BusFormat::Stereo | lambda_model::BusFormat::Lcr
+                    )
+                });
+                send_controls(ui, cx, strip, send, &name, None, pan);
+                crate::screens::surround::send_controls(ui, cx, show, strip, send);
             }
         });
 }
@@ -1556,7 +1629,7 @@ fn output(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
         Pos2::new(inner.left(), column.cursor().top() + space::S8),
         Pos2::new(inner.right(), inner.bottom() - controls),
     );
-    let [_, _, post] = peaks(cx, strip, view.width());
+    let [_, _, post] = peaks(cx, strip, usize::from(view.channels()));
     let (shown, moved) = fader(
         &column,
         cx,

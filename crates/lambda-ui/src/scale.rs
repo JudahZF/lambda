@@ -171,6 +171,20 @@ impl Scale {
         curve: Curve::Linear,
         format: Format::Celsius,
     };
+    /// Divergence and centre share of a surround position, percent.
+    pub const SHARE: Self = Self {
+        min: *range::SHARE.start(),
+        max: *range::SHARE.end(),
+        curve: Curve::Linear,
+        format: Format::Percent,
+    };
+    /// The spread of a stereo source on a surround bus, degrees.
+    pub const SPREAD: Self = Self {
+        min: *range::SPREAD.start(),
+        max: *range::SPREAD.end(),
+        curve: Curve::Linear,
+        format: Format::Degrees,
+    };
     /// Pan or balance.
     pub const PAN: Self = Self {
         min: *range::PAN.start(),

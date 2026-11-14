@@ -406,7 +406,7 @@ fn tile_at(
     }
     let left = rect.left() + space::S8;
     match MixRole::of(show, cx.view.mix, strip) {
-        MixRole::Own => level(ui, cx, strip, view.width, id, left..=right, y),
+        MixRole::Own => level(ui, cx, strip, view.channels, id, left..=right, y),
         MixRole::Send { from, to } => send_state(ui, show, from, to, id, left, right, y),
         MixRole::Out => {}
     }
@@ -535,7 +535,7 @@ fn level(
     ui: &Ui,
     cx: &mut Cx<'_>,
     strip: StripRef,
-    width: lambda_model::Width,
+    channels: usize,
     id: Id,
     span: std::ops::RangeInclusive<f32>,
     y: f32,
@@ -552,7 +552,7 @@ fn level(
     ) {
         return;
     }
-    let [_, _, post] = peaks(cx, strip, width);
+    let [_, _, post] = peaks(cx, strip, channels);
     let meter = Rect::from_min_max(Pos2::new(left, y - 2.0), Pos2::new(right, y + 2.0));
     if meter.width() > space::S8 {
         horizontal_meter(ui, meter, &post, cx.now, cx.online);

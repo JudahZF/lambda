@@ -555,8 +555,7 @@ pub fn reason_text(reason: &Reason) -> String {
             ms(available)
         ),
         Limit::BusFormat => format!(
-            "Bus format: this engine does not run a {}-channel bus (it runs up to {} channels). Change the bus format",
-            needed, available
+            "Bus format: this engine does not run a {needed}-channel bus (it runs up to {available} channels). Change the bus format"
         ),
     }
 }
