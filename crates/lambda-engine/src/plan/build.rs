@@ -368,9 +368,9 @@ impl Handover {
 /// - a delay that reads it (bus source, output, cue) keeps its identity but
 ///   does not carry: it starts empty, and the fade covers the gap; with
 ///   the pre-insert tap if the old or the new source reads it;
-/// - a source that carries changes between the pre-insert tap and the tap
-///   after the inserts (the bus's pre-fader point): with the pre-insert
-///   tap;
+/// - a source changes what it reads, between the pre-insert tap and the
+///   tap after the inserts (the bus's pre-fader point, or the send's tap
+///   in a new plan): with the pre-insert tap;
 /// - the side-chain key of an instance that carries comes, goes or does
 ///   not carry: the key that the instance plays to key listen changes
 ///   source, so the listen follows the strip fade.
@@ -408,15 +408,18 @@ fn fades(
     }
     let kept: HashSet<usize> = carry.sources.iter().map(|&(o, _)| o).collect();
     let taps: HashMap<_, bool> = (new.sources.iter())
-        .map(|source| (source_identity(new, source), source.pre_insert))
+        .map(|source| (source_identity(new, source), source.before_inserts))
         .collect();
     for (i, source) in before.sources.iter().enumerate() {
         // A source that goes closes its gate instead (`Handover::sends`).
-        let Some(&pre_insert) = taps.get(&source_identity(before, source)) else {
+        let Some(&before_inserts) = taps.get(&source_identity(before, source)) else {
             continue;
         };
-        if !kept.contains(&i) || pre_insert != source.pre_insert {
-            mark(source.from, source.pre_insert || pre_insert);
+        if !kept.contains(&i) || before_inserts != source.before_inserts {
+            mark(
+                source.from,
+                source.pre_insert || source.before_inserts || before_inserts,
+            );
         }
     }
     let kept: HashSet<usize> = carry.outputs.iter().map(|&(o, _)| o).collect();
@@ -774,10 +777,10 @@ impl Plan {
     }
 
     /// True if a change of the tap of the send from `from` to `to` (a
-    /// parameter) moves the alignment, so that it needs a new plan: the bus
-    /// takes its pre-fader sources before the inserts, and the inserts of
-    /// the sending strip have latency that alignment counts. Control
-    /// thread; no allocation.
+    /// parameter) moves the send in time, so that it needs a new plan, with
+    /// the strip fade: the bus takes its pre-fader sources before the
+    /// inserts, and the inserts of the sending strip have latency, also
+    /// latency that alignment leaves out. Control thread; no allocation.
     pub fn tap_moves_alignment(&self, from: StripRef, to: BusId) -> bool {
         let layout = &self.layout;
         (layout.sources.iter()).any(|source| {
@@ -785,7 +788,7 @@ impl Plan {
             source.bus == to
                 && strip.strip == from
                 && source.pre_insert
-                && strip.aligned != strip.input_latency
+                && insert_latency(strip) > 0
         })
     }
 

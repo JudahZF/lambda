@@ -1565,6 +1565,7 @@ mod tests {
             delay,
             pre_delay: delay,
             pre_insert: false,
+            before_inserts: false,
         }
     }
 

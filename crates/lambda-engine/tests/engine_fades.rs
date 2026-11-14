@@ -21,8 +21,8 @@ use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueSource,
     DirectTap, Edit, FxId, FxInstance, InputPatch, InsertSlot, IoChannel, KeySource, OutputPatch,
-    OutputSource, ParamRef, ParamSet, ParamValue, PreFaderPoint, Show, ShowId, SourceSide,
-    StripRef, Tap,
+    OutputSource, ParamRef, ParamSet, ParamValue, PreFaderPoint, SendParam, Show, ShowId,
+    SourceSide, StripRef, Tap,
 };
 use lambda_protocol::{Request, Response, Revision, Subscribe, Transaction};
 
@@ -664,6 +664,74 @@ fn a_new_send_with_a_long_delay_fades_in() {
         send: BusSend::new(ids.monitor, Tap::PreFader),
     });
     check("a new send, 576 frames", &fixture, &edit, LATE_SETTLE);
+}
+
+/// Channel A (input 0) has a limiter (72 frames; with `uncompensated`,
+/// compensation off) and a send with `tap` to a mono bus that takes its
+/// pre-fader sources before the inserts (output 0). A is the bus's only
+/// source, so the bus arrival is 0 with a pre-fader send and 72 frames
+/// with a post-fader one. Returns the show and the request that changes
+/// the tap to the other one.
+fn tap_show(tap: Tap, uncompensated: bool) -> (Fixture, Request) {
+    let mut show = Show::new(
+        ShowId::generate(),
+        "Tap",
+        SampleRate::Hz48000,
+        ClockSource::Tunnel,
+    );
+    let bus = BusId::generate();
+    let mut ch = Channel::new(ChannelId::generate(), "A", Width::Mono);
+    ch.sends.push(BusSend::new(bus, tap));
+    let mut limiter = fx(FxKind::Limiter, Width::Mono, &[]);
+    limiter.uncompensated = uncompensated;
+    ch.inserts[0] = Some(limiter.id);
+    show.fx.push(limiter);
+    patch_input(&mut show, ch.id, 0);
+    let from = StripRef::Channel(ch.id);
+    show.channels.push(ch);
+    let mut monitor = Bus::new(bus, BusPreset::Aux, Width::Mono, BusProfile::In32);
+    monitor.pre_point = PreFaderPoint::BeforeInserts;
+    show.buses.push(monitor);
+    show.patch.outputs = vec![output(OutputSource::Bus(bus), 0)];
+    show.validate().unwrap();
+    let other = match tap {
+        Tap::PreFader => Tap::PostFader,
+        Tap::PostFader => Tap::PreFader,
+    };
+    let retap = Request::Set(vec![ParamSet {
+        target: ParamRef::Send {
+            from,
+            to: bus,
+            param: SendParam::Tap,
+        },
+        value: ParamValue::Tap(other),
+        ramp: None,
+    }]);
+    let fixture = Fixture {
+        show,
+        outputs: 1,
+        listen: None,
+    };
+    (fixture, retap)
+}
+
+/// Finding: a send tap change across the inserts while audio runs. The
+/// send reads the pre-insert tap before a 72-frame limiter, or the tap
+/// after it; both have a delay of one stage, so the delay carries. The
+/// strip fades over the change, so the bus never jumps by 72 frames: pre
+/// to post and post to pre, and with the limiter's compensation off.
+#[test]
+fn a_send_tap_change_across_the_inserts_fades() {
+    for (tap, uncompensated) in [
+        (Tap::PreFader, false),
+        (Tap::PostFader, false),
+        (Tap::PreFader, true),
+    ] {
+        let (fixture, retap) = tap_show(tap, uncompensated);
+        let what = format!("a {tap:?} send changes its tap (compensation off: {uncompensated})");
+        let (render, _) = check(&what, &fixture, &[(0, retap)], SETTLE);
+        assert!(peak_before(&render, 0) > 0.4, "{what}: the bus plays");
+    }
 }
 
 /// The objects of [`listen_show`].

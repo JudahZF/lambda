@@ -181,8 +181,9 @@ call. They match Tunnel `docs/architecture.md` section 10.
     or a plug-in comes or goes or an FX moves, a strip with a delay (bus
     source, output, cue source) that keeps its identity but changes its
     `Compensation` stage count, so that it starts empty, a strip with a
-    send that changes between the pre-insert tap and the tap after the
-    inserts (the bus's pre-fader point), and a strip with a carried
+    send that changes what it reads, between the pre-insert tap and the
+    tap after the inserts (the bus's pre-fader point, or the send's tap in
+    a new plan), and a strip with a carried
     instance whose side-chain key comes, goes or does not carry. The lead
     holds the new plan and asks the plan before to fade those strips down:
     the 5 ms mute ramp after the inserts and the bus delay, on every tap
@@ -310,11 +311,12 @@ call. They match Tunnel `docs/architecture.md` section 10.
   both of its taps (a tap later than the arrival gets none) and crossfades
   between them. The tap of a send is a parameter (in scenes): where the
   bus takes its pre-fader sources before the inserts and the sending
-  strip's inserts have latency that alignment counts
+  strip's inserts have latency, also latency that alignment leaves out
   (`Plan::tap_moves_alignment`), the control thread sends the new tap to a
-  new plan, not to the old one, and the strip fade covers a change of
-  stage count; if that plan cannot build, the old plan takes the tap. Any
-  other tap change keeps the alignment and needs no new plan. Each stereo
+  new plan, not to the old one, and the strip fade covers the change of
+  tap (the send moves in time, also when its delay keeps its stage
+  count); if that plan cannot build, the old plan takes the tap. Any
+  other tap change keeps the time of the send and needs no new plan. Each stereo
   bus has **follow
   pan** (`BusParam::FollowPan`, a parameter in the Sends scene group): off,
   its post-fader sources arrive from before the sending strip's pan, with
@@ -3169,7 +3171,10 @@ a unit file and a README; it needs the glibc version that the README names.
   and the real one, and carries both through every bus: a bus is as late
   as its latest source after its delay (the latest, not a mix, when its
   sources differ; with one source it is exact). Keys align against the
-  real one.
+  real one. A send tap change across inserts with latency fades its
+  strip: the check compares what the source reads, not the bus's
+  pre-fader point, and a tap change across uncompensated latency makes a
+  new plan too (it moves the send in time, not the alignment).
 - Gain compensation and the draft Phonon backend (14 November 2026,
   packages F2 and F3, section 8.10). The offset is a gain of the engine
   input, applied by the lead before every task, on its own ring: a plan

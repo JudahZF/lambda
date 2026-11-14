@@ -242,6 +242,9 @@ pub(super) struct SourcePlan {
     pub(super) pre_delay: u32,
     /// True if a pre-fader tap is the pre-insert tap.
     pub(super) pre_insert: bool,
+    /// True if the source reads the pre-insert tap now: its send uses the
+    /// pre-fader tap and `pre_insert` is true.
+    pub(super) before_inserts: bool,
 }
 
 impl SourcePlan {
@@ -424,7 +427,7 @@ impl Layout {
         for (bus, plan) in show.buses.iter().zip(channels..) {
             let start = sources.len();
             let pre_insert = bus.pre_point == PreFaderPoint::BeforeInserts;
-            for &from in &feeds[plan] {
+            for &(from, before_inserts) in &taps[plan] {
                 source_index.insert((strips[from].strip, bus.id), sources.len());
                 let pre_latency = if pre_insert {
                     strips[from].pre_insert = true;
@@ -439,6 +442,7 @@ impl Layout {
                     delay: arrival[plan].saturating_sub(strips[from].aligned),
                     pre_delay: arrival[plan].saturating_sub(pre_latency),
                     pre_insert,
+                    before_inserts,
                 });
             }
             strips[plan].sources = start..sources.len();
