@@ -380,6 +380,14 @@ host (architecture section 8.4):
 - `devices`: why connected extra Core Audio devices are silent in this
   session: Core Audio did not join them to the clock device, or left one
   out. Absent: every connected extra device runs, or there is none.
+- `preamps` (key 9, absent: none): each remote preamp target that the
+  host's backends know (architecture section 8.10): the target, its
+  display name, the engine inputs that it feeds now, what it offers (gain
+  spans in dB, pad, phantom, a high-pass range), the device's true values
+  (absent: the device does not answer, "Offline") and `owner`: this engine
+  changes the device. A client finds a channel's preamp from the input of
+  its active source, and shows the true values; the show keeps the values
+  that were set, which the device may clamp.
 
 The host sends the report after each hello and capabilities, and again to every
 client with an accepted hello whenever it changes, also while the engine is
@@ -408,7 +416,8 @@ may send it.
   it has in the channel layout and whether the host lists it now; and the
   plug-in rack limits (key 13, only on a host that runs plug-ins): the
   qualification rows of the platforms that it runs (platform, block size,
-  floor in µs, and whether the operator changed it) and the worker cap. The choices that the host knows: the MIDI inputs and the MIDI
+  floor in µs, and whether the operator changed it) and the worker cap;
+  and the preamp targets that this engine owns (key 14, absent: none). The choices that the host knows: the MIDI inputs and the MIDI
   outputs (key 11) that exist now (each absent when it cannot list them),
   and the smallest and largest block size of the show's local device, when
   the device reports them.
@@ -444,6 +453,13 @@ may send it.
   puts the default rows back. `PluginWorkers` (12) sets the worker cap, 1
   to 64. Each starts a new session; a host that runs no plug-ins refuses
   them. A lower floor admits more plug-ins and can cause drop-outs.
+- `HostChange::PreampOwner(targets)` (index 13, effect `Now`) is the
+  complete new list of the preamp targets that this engine owns, each
+  once (a target twice is refused). The owner's host pushes the show's
+  preamp values to the device, and again after the device comes back,
+  phantom last. An engine of a protected pair pushes only while it is in
+  control. With no owner set, the host changes no device. The list lives
+  in the data directory's `preamps` file.
 - `Devices` lists the audio devices again. When the backends changed,
   every client gets new `Capabilities` before the answer, `Done`. The host
   lists devices only when a client asks.
@@ -642,6 +658,12 @@ engine sends each result to every client as deltas.
   first makes the instance safe from every recall. A scope names an
   instance in at most one rule, with no other group; else
   `Invalid(FxRule)`. Removing the instance removes its rules.
+- Preamps: a scene stores the gain and pad of every preamp when its scope
+  holds `ParamGroup::Preamps` in a rule for every strip (`Scene::preamps`).
+  A recall that is not stopped by the safes commits `Edit::SetPreamp`
+  edits with the scene pointers. A new show's safes hold `Preamps`, so a
+  recall moves no preamp until the operator changes them. Phantom power
+  and the high-pass filter are never in a scene.
 - `Edit::UpdateFxInScenes { fx, scenes }` (index 69), in a transaction,
   copies the instance's current values into the listed scenes, or into
   every scene that is not locked when the list is empty. A named locked
@@ -778,6 +800,19 @@ not a bus (`ModelError::SignalBus`, 53) and a repeated one
   bus plays at its dim level; the `CueBus` Dim switch does not change.
 - An engine that follows in a protected group refuses these sets as it
   refuses every parameter set.
+
+### Remote preamps
+
+`Edit::AddPreamp(preamp)` (index 90) adds a preamp for a target that no
+preamp names (`Invalid(PreampTarget)` else); `SetPreamp { preamp, value }`
+(91) sets one value: `Gain(dB)`, `Pad`, `Phantom` or `HighPass(Hz or
+none)`; `RemovePreamp` (92) removes it and its scene values; the device
+keeps its state. None needs a plan. The model takes a gain of −30 to 90 dB
+and a high-pass of 10 to 1000 Hz (`Invalid(PreampRange)` else); the device
+clamps to what it offers. Only the owner's host sends values to the device
+(see "Host settings"); on another engine the edit changes the show only,
+and a client shows the preamp read-only, with the channel's trim as the
+control. Ask for a held press before a client sends `Phantom`.
 
 ### Not in version 1
 

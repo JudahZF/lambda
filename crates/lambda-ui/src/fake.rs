@@ -170,6 +170,7 @@ impl FakeLink {
                 racks: Vec::new(),
                 redundancy: None,
                 devices: None,
+                preamps: Vec::new(),
             },
             fx: FxKind::ALL.to_vec(),
             local: false,
@@ -194,6 +195,7 @@ impl FakeLink {
                 midi_outputs_available: Some(vec!["X-Touch".to_owned(), "Lamps".to_owned()]),
                 devices: Vec::new(),
                 plugins: Some(fake_plugin_limits()),
+                preamp_owner: Vec::new(),
             },
             host_requests: Vec::new(),
             port_names: (Vec::new(), Vec::new()),
@@ -1278,6 +1280,7 @@ pub fn fake_plugin_limits() -> PluginLimits {
 
 /// Applies one settings change as the fake host checks it. A new extra
 /// device takes its name and counts from the `local` backends.
+#[allow(clippy::too_many_lines, reason = "one arm per settings change")]
 fn fake_change(
     settings: &mut HostSettings,
     change: &HostChange,
@@ -1289,6 +1292,7 @@ fn fake_change(
             .is_some_and(|address| address.parse::<Ipv4Addr>().is_ok())
     };
     match change {
+        HostChange::PreampOwner(targets) => settings.preamp_owner.clone_from(targets),
         HostChange::Block(frames) => {
             if !(1..=1024).contains(frames) {
                 return Err("the block size must be 1 to 1024 frames");

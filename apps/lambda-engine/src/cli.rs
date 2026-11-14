@@ -17,7 +17,7 @@ Usage:
       [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off] [--aes67-priority1 N]
       [--role standalone|main|backup] [--group N] [--peer HOST[:PORT]]
       [--plugin-cores LIST] [--plugin-workers N] [--qualify PLATFORM:BLOCK:FLOOR_US ...]
-      [--plugin-costs REPORT] [--web DIR]
+      [--plugin-costs REPORT] [--web DIR] [--fake-preamps N]
   lambda-engine pair [--data-dir D]
   lambda-engine pair-peer --code DDDDDD [--data-dir D]
   lambda-engine hand-over [--data-dir D]
@@ -65,6 +65,9 @@ user or the Wine prefix in the data directory, on macOS into /Library/Audio/Plug
 or ~/Library/Audio/Plug-Ins/VST3. Then restart serve. These options are saved too.
 --web DIR serves the web client (a directory with index.html and its WebAssembly build)
 on the control port: open https://HOST:PORT/ in a browser. It is not saved.
+--fake-preamps N is a development option: N fake remote preamps (Phonon's ranges) on
+the first N inputs, so that the preamp controls can be tried with no hardware. It is
+not saved.
 protect sets the group on the Tunnel master once, from either engine, as that engine's
 user: with --peer-endpoint, the other engine's Lambda outputs ID, which protect with
 no options prints on that engine. It keeps the system's other groups. Without --master
@@ -125,6 +128,8 @@ pub(crate) struct Serve {
     pub qualify: Vec<lambda_host::plugin_settings::QualifiedBlock>,
     pub plugin_costs: Option<PathBuf>,
     pub web: Option<PathBuf>,
+    /// Development only: fake preamps on the first inputs.
+    pub fake_preamps: Option<u16>,
 }
 
 /// `protect`: without `peer`, print this engine's outputs endpoint.
@@ -411,6 +416,11 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
                 "--plugin-costs",
             )?,
             Some("--web") => unique(&mut options.web, PathBuf::from(value), "--web")?,
+            Some("--fake-preamps") => {
+                let text = value.to_str().ok_or("--fake-preamps must be text")?;
+                let count = lambda_host::options::fake_preamps(text)?;
+                unique(&mut options.fake_preamps, count, "--fake-preamps")?;
+            }
             Some("--name") => {
                 let name = value.into_string().map_err(|_| "--name must be text")?;
                 lambda_host::options::name(&name)?;

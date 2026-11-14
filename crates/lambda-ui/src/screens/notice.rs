@@ -100,6 +100,7 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
                 || format!("soft key {}", short_id(id.0)),
                 |index| format!("soft key {}", index + 1),
             ),
+        ObjectRef::Preamp(id) => format!("preamp {}", short_id(id.0)),
     }
 }
 
@@ -438,6 +439,16 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             "A scope names {} twice, or with a group other than Inserts",
             fx(*id)
         ),
+        ModelError::PreampTarget(id) => format!(
+            "{} names an input that another preamp names",
+            name(ObjectRef::Preamp(*id))
+        ),
+        ModelError::PreampRange(id) => {
+            format!(
+                "A value of {} is out of range",
+                name(ObjectRef::Preamp(*id))
+            )
+        }
     };
     capitalized(text)
 }

@@ -485,6 +485,12 @@ impl Redundancy {
             )
     }
 
+    /// True unless this engine follows the engine in control: a
+    /// standalone engine is always in control.
+    pub const fn in_control(&self) -> bool {
+        !matches!(self.state, State::Following(_))
+    }
+
     /// The host report field. None for a standalone engine.
     pub fn report(&self) -> Option<RedundancyReport> {
         let (state, peer) = match self.state {

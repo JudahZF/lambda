@@ -815,7 +815,8 @@ are atomics in the plan; the control thread reads them about every 33 ms
   left out of the document (the AES67 section, key 15, the layers,
   key 16, the DCA and mute groups, keys 17 and 18, the scene pointers,
   key 19, the soft keys, key 20, the generator and talkback, keys 21 and
-  22, and the cue bus monitor keys 2 to 6), so a document written
+  22, the preamps, key 43, a scene's preamp values, scene key 8, and the
+  cue bus monitor keys 2 to 6), so a document written
   before the section existed loads unchanged. A change that an
   older document cannot express gets a new format version and a migration
   in `migrate.rs`.
@@ -1413,6 +1414,7 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 | `peer-client/` | The token and certificate pin for the other engine of a protected group (section 8.8) | `lambda-engine pair-peer` |
 | `control-side` | The side of the protected group in control, `main` or `backup` (section 8.8) | host |
 | `tunnel/` | Tunnel device state and the `endpoints` ID file | Tunnel |
+| `preamps` | The preamp targets that this engine owns, CBOR, version 1 (section 8.10) | `Settings`, `HostRequest::Change` |
 | `plugins/settings` | Plug-in settings, CBOR, version 2: cores, worker cap, qualification table, measured plug-in costs (section 8.9) | `PluginSettings`, `lambda-engine serve`, the host |
 | `plugins/catalog.json`, `plugins/quarantine.json` | Superposition's scan catalogue and quarantine | plug-in supervisor |
 | `plugins/wine/` | The Wine prefix: Windows plug-ins and their licences (unless `SUPERPOSITION_WINE_PREFIX` names another) | Wine, installers |
@@ -2116,6 +2118,81 @@ rack test replaces a worker twice while an output without a rack stays
 bit-identical (no lost engine block at 128 frames); the 8-hour P2 gate
 (`best_path --rack`) counts replacements and underruns at 32 frames.
 
+### 8.10 Remote preamps
+
+The faults and console features plan, package F1, and decisions 10 and 11.
+A preamp is the analogue gain, pad, phantom power and high-pass filter of
+one physical input, such as an input of a Phonon stage box (Phonon 16·8
+spec, section 07) or of a local interface. No engine runs it; the host
+sets the device.
+
+**Model.** `Show::preamps` (show key 43, absent while empty) holds
+`Preamp { id, target, values }`. The target (`PreampTarget`) names the
+socket, not a channel or an I/O channel: a Tunnel endpoint ID and input,
+or a local device UID and input. One input can feed many channels, and
+the values follow the socket when a route changes. At most one preamp
+names a target (`ModelError::PreampTarget`, 79). The values are the gain
+in dB (−30 to 90 in the model), the pad, phantom power and the high-pass
+frequency (10 to 1000 Hz, or off); a value outside that refuses the show
+(`PreampRange`, 80). A device offers less: it clamps a value, the host
+report gives the true value, and the show keeps its own. A preamp whose
+device is away, or whose target no backend knows, stays with its values.
+`AddPreamp`, `SetPreamp` (one value) and `RemovePreamp` (edits 90 to 92)
+need no plan; a removal also takes the preamp out of every scene.
+
+**Scenes.** A scene stores the gain and pad of every preamp
+(`Scene::preamps`, key 8, absent while empty) when its scope holds the
+parameter group `Preamps` (code 6). As the DCA and mute groups, preamps
+belong to no strip: only a rule for every strip holds the group, in a
+scope and in the safes. A recall of gain and pad is a list of `SetPreamp`
+edits (`Show::plan_preamp_recall`), which the engine commits with the
+scene pointers, at the start of the recall; the undo record keeps the
+values before it. A new show's safes hold `Preamps`
+(`RecallScope::new_show_safes`, in every starter), so no recall moves a
+preamp until the operator changes the safes (decision 10). A show from
+before preamps keeps its own safes. Phantom power and the high-pass
+filter are never in a scene: a scene has no place for them.
+
+**Host.** `lambda_host::preamp` has one backend trait,
+`PreampBackend`: `targets` lists the targets that the backend knows now
+(also those whose device is away), each with a display name, what it
+offers (`PreampOffer`: gain spans, pad, phantom, a high-pass range) and
+the engine inputs that it feeds now; `set` asks for one value; `poll`
+gives the state reports since the last call (`PreampState`: the true
+values or none while the device does not answer, whether the device takes
+this controller's values, and the device's media time of the change, for
+gain compensation later). Reports may come later than the `set`, as a
+Tunnel backend's do. `Preamps` runs on the control thread: on every pass
+it polls the backend, pushes the show's values of each target that this
+engine owns, and builds the host report part. A value goes to the device
+only when it differs from the last value pushed to it; the record is
+dropped while the target cannot be pushed, so a device that comes back
+(it boots at phantom off, pad in and minimum gain) gets every value
+again, in the order gain, pad, high-pass, phantom (phantom last). A value
+that the device refuses is not sent again until it changes.
+
+**Ownership** (decision 11). This engine owns a target when the host
+setting `preamp_owner` names it (`HostChange::PreampOwner`, 13, the whole
+list; host settings key 14; the `preamps` file of the data directory),
+the engine is in control of its protected pair (a standalone engine always
+is; an engine that follows pushes nothing), and the device takes its
+values. With no owner set the host changes no device. Who may set a
+Phonon input is the device's rule too; that schema is Phonon's.
+
+**Report.** Host report key 9 lists each target that the backend knows:
+the target, its name, the engine inputs that it feeds, the offer, the true
+values (absent: the device does not answer) and `owner`. A UI finds a
+channel's preamp from the input of its active source.
+
+**Fake device.** `FakePreamps` has N preamps on the first N engine inputs
+(`Local { device: "lambda-fake-preamps", input }`) with Phonon's ranges
+(gain 5.6 dB, then 13.6 to 68.6 dB in 1 dB steps; pad; phantom with a
+0.5 s ramp; high-pass 20 to 400 Hz) and test switches: off the network
+and back at the boot state, held by another controller, and refusing
+values. `HostConfig::fake_preamps` makes it the backend; `lambda-engine
+serve --fake-preamps N` and the desktop app's `--fake-preamps N` are
+development options for it.
+
 ## 9. Applications
 
 **Desktop (`apps/lambda`).** One process runs the `Host`, the `Server` and
@@ -2424,6 +2501,17 @@ a unit file and a README; it needs the glibc version that the README names.
   into the new delay was not chosen: a longer delay needs older history
   than the old one kept. Not done: a click-free send removal, output
   unpatch and key delay.
+- Remote preamps (14 November 2026, the faults and console features plan,
+  package F1, section 8.10). Preamp values are edits, not parameters: a
+  parameter would need a slot in the engine's plan, and a preamp has no
+  DSP. The owner list lives in its own `preamps` file, beside the
+  settings, so the settings document keeps version 9. A stereo channel
+  shows the preamp of its first input. Not done: the Tunnel (Phonon)
+  backend on the product channel (package F3; it waits for the Tunnel and
+  Phonon change proposal and Phonon's message schema), the Core Audio
+  backend for local interfaces (F3, in `quanta-audio-io`), gain
+  compensation of a gain step at the reported media time (F2), identify,
+  and an owner claim that the device enforces.
 - Presets (9 November 2026, plan P3 item 3f): presets live in the engine's
   data directory, not in the show, so every show on that engine has them,
   with export (`Get`) and import (`Save`) of one CBOR document. A recall

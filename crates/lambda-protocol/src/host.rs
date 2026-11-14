@@ -6,14 +6,16 @@ use minicbor::{Decode, Encode};
 
 use crate::aes67::Aes67Report;
 use crate::plugin::RackReport;
+use crate::preamp::PreampReport;
 use crate::response::Reason;
+use lambda_model::PreampTarget;
 
 /// What the host of an engine runs: its clock, why the engine is down, why
 /// the show does not run, its MIDI and OSC inputs, its AES67 state and its
-/// plug-in racks and the redundancy role. The host sends it
+/// plug-in racks, the redundancy role and the preamps. The host sends it
 /// after each engine hello and whenever it changes, also while the engine
 /// is down. CDDL `host-report`.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
 pub struct HostReport {
     /// Key 0: the clock.
@@ -49,6 +51,10 @@ pub struct HostReport {
     /// extra device runs, or there is none.
     #[n(8)]
     pub devices: Option<String>,
+    /// Key 9: the preamp targets that the host's backends know, with
+    /// their true state. Absent: none.
+    #[cbor(n(9), default, skip_if = "Vec::is_empty")]
+    pub preamps: Vec<PreampReport>,
 }
 
 /// The role of an engine in a protected group of Tunnel flows, and its
@@ -261,6 +267,11 @@ pub struct HostSettings {
     /// Key 13: the plug-in rack limits. Absent: the host runs no plug-ins.
     #[n(13)]
     pub plugins: Option<PluginLimits>,
+    /// Key 14: the preamp targets that this engine owns: it pushes the
+    /// show's values to them (decision 11). Absent: none, and the host
+    /// changes no device.
+    #[cbor(n(14), default, skip_if = "Vec::is_empty")]
+    pub preamp_owner: Vec<PreampTarget>,
 }
 
 /// The plug-in rack limits of a host: the qualification table in use and

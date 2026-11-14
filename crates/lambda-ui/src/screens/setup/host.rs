@@ -90,6 +90,8 @@ pub enum Group {
     Network,
     /// The plug-in rack limits.
     Plugins,
+    /// The preamp owner switches.
+    Preamps,
 }
 
 /// A change that waits for its second click.
@@ -130,7 +132,7 @@ pub(super) fn escape(ui: &Ui, cx: &mut Cx<'_>) {
 }
 
 /// Sends `changes` of `group`.
-fn send(cx: &mut Cx<'_>, group: Group, changes: Vec<HostChange>) {
+pub(super) fn send(cx: &mut Cx<'_>, group: Group, changes: Vec<HostChange>) {
     cx.view.setup.host.sent = Some(group);
     cx.commands
         .push(Command::Request(Request::Host(HostRequest::Change(
@@ -175,7 +177,7 @@ fn armed_note(ui: &mut Ui, cx: &Cx<'_>, armed: Armed, what: &str) {
 }
 
 /// What became of the last change of `group`.
-fn outcome(ui: &mut Ui, cx: &Cx<'_>, group: Group) {
+pub(super) fn outcome(ui: &mut Ui, cx: &Cx<'_>, group: Group) {
     if cx.view.setup.host.sent != Some(group) {
         return;
     }

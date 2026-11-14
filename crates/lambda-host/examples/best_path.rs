@@ -548,6 +548,7 @@ fn run() -> Result<(), String> {
         plugins: None,
         vst3_folders: (!options.folders.is_empty()).then(|| options.folders.clone()),
         rack_window_cap: options.rack_window,
+        fake_preamps: None,
     })
     .map_err(|e| e.to_string())?;
 

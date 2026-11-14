@@ -7,6 +7,7 @@
 //! needs a confirmation. "Audio and I/O" lists the devices as clock
 //! sources, with the rate, the block size and the channels; with the AES67
 //! clock it shows the PTP state, the grandmaster and the offset from it.
+//! The remote preamps follow, with the owner switch of each target.
 //! The host settings ([`host`]) are host requests: the engine name,
 //! workers and budget, the block size, the MIDI inputs and outputs, the network audio
 //! interfaces, a new plug-in scan and a new session. The show library uses show
@@ -16,6 +17,7 @@
 //! engine's inputs receive; the host report says if they run.
 
 mod host;
+mod preamps;
 
 use std::num::NonZeroU16;
 
@@ -750,6 +752,7 @@ fn audio_io(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         "One clock domain per show: the other backend is not available in this show.",
         Token::Dim,
     );
+    preamps::list(ui, cx, show);
 }
 
 /// The confirmation of the clock source that the operator picked: Switch

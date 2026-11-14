@@ -82,6 +82,7 @@ impl Show {
             self.scene(scene)?;
         }
         self.check_scope(&self.safes)?;
+        self.check_preamps()?;
         self.check_midi()?;
         self.check_soft_keys()?;
         self.check_loudness()
@@ -132,7 +133,8 @@ impl Show {
             .chain(self.layers.layers.iter().map(|l| ObjectRef::Layer(l.id)))
             .chain(self.dcas.iter().map(|dca| ObjectRef::Dca(dca.id)))
             .chain(self.mute_groups.iter().map(|g| ObjectRef::MuteGroup(g.id)))
-            .chain(self.soft_keys.iter().map(|key| ObjectRef::SoftKey(key.id)));
+            .chain(self.soft_keys.iter().map(|key| ObjectRef::SoftKey(key.id)))
+            .chain(self.preamps.iter().map(|p| ObjectRef::Preamp(p.id)));
         let mut seen = HashSet::new();
         for object in objects {
             if !seen.insert(object.uuid()) {

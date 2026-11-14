@@ -1557,6 +1557,7 @@ mod tests {
                 values: Vec::new(),
                 notes: String::new(),
                 locked: false,
+                preamps: Vec::new(),
             });
         }
         show.pointers.next = Some(show.scenes[1].id);

@@ -10,7 +10,7 @@ Usage: lambda [--remote host[:port]] [--data-dir D] [--port P]
     [--midi-input NAME ...] [--midi-output NAME ...]
     [--tunnel-interface IPv4[/PREFIX] ...]
     [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off]
-    [--aes67-priority1 N] [--workers N] [--budget PERCENT]
+    [--aes67-priority1 N] [--workers N] [--budget PERCENT] [--fake-preamps N]
 
 With no --remote, the UI controls its in-process engine.
 --remote opens a pinned TLS connection in the background. If pairing is needed,
@@ -24,6 +24,9 @@ paths A and B. AES67 (Linux) needs --aes67-interface. By default the engine may
 be the PTP grandmaster at priority1 250; --aes67-master off only follows.
 The worker default is performance cores minus one on macOS; budget defaults to 70%. Use separate ports and data
 directories when the desktop and headless engines run on the same machine.
+--fake-preamps N is a development option for the in-process engine: N fake remote
+preamps (Phonon's ranges) on the first N inputs, to try the preamp controls with no
+hardware. It is not saved.
 LAMBDA_DATA_DIR overrides the default data directory.";
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -38,8 +41,11 @@ pub(crate) struct Options {
     pub aes67: lambda_host::options::Aes67Options,
     pub workers: Option<std::num::NonZeroU16>,
     pub budget: Option<u8>,
+    /// Development only: fake preamps on the first inputs.
+    pub fake_preamps: Option<u16>,
 }
 
+#[allow(clippy::too_many_lines, reason = "one branch per option")]
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> {
     let mut options = Options::default();
     let mut directory = None;
@@ -58,6 +64,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options,
             "--tunnel-interface",
             "--workers",
             "--budget",
+            "--fake-preamps",
         ]
         .iter()
         .chain(&lambda_host::options::Aes67Options::FLAGS)
@@ -102,6 +109,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options,
             }
             options.budget = Some(lambda_host::options::budget(
                 value.to_str().ok_or("--budget must be text")?,
+            )?);
+        } else if flag == "--fake-preamps" {
+            if options.fake_preamps.is_some() {
+                return Err("--fake-preamps was given more than once".into());
+            }
+            options.fake_preamps = Some(lambda_host::options::fake_preamps(
+                value.to_str().ok_or("--fake-preamps must be text")?,
             )?);
         } else if flag == "--midi-input" || flag == "--midi-output" {
             let name = value

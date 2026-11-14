@@ -234,6 +234,7 @@ fn the_plugin_page_shows_the_rack_latency() {
         }],
         redundancy: None,
         devices: None,
+        preamps: Vec::new(),
     };
     fake.send_host(report(24));
     let (mut ui, painted) = open_page(&fake);
@@ -313,6 +314,7 @@ fn the_plugin_page_shows_the_rack_time_and_warns_above_70_percent() {
         }],
         redundancy: None,
         devices: None,
+        preamps: Vec::new(),
     };
     let warning = "The rack uses more than 70 % of its time";
     let unmeasured = "CPU cost not measured: admission does not count this plug-in's time";

@@ -321,6 +321,8 @@ host-change = [0, 1..1024]                    ; Block: frames to ask a local dev
             / [10, rack-platform, 1..256, 1..100000]  ; RackFloor: platform, block, floor in us
             / [11]                            ; ResetRackFloors: the default table again
             / [12, 1..64]                     ; PluginWorkers: worker processes per show
+            / [13, [* preamp-target]]         ; PreampOwner: the targets this engine owns,
+                                              ; each once; the complete list
 
 ; now: at once. new-session: the host starts one after the answer.
 ; next-start: when the engine program starts again.
@@ -620,7 +622,28 @@ host-report = {
   6 => [* rack-report],                       ; racks of the running plan, in strip order
   ? 7 => redundancy-report,                   ; absent on a standalone engine
   ? 8 => tstr,                                ; why connected extra devices are silent
+  ? 9 => [+ preamp-report],                   ; preamp targets the backends know; absent: none
 }
+
+; A preamp target that a host backend knows, with the device's true values.
+preamp-report = {
+  0 => preamp-target,
+  1 => tstr,                                  ; display name
+  2 => [* io-channel],                        ; the engine inputs it feeds now
+  3 => preamp-offer,
+  ? 4 => preamp-values,                       ; true values; absent: the device does not answer
+  5 => bool,                                  ; owner: the settings name it, the engine is in
+                                              ; control, the device takes its values
+}
+
+preamp-offer = {
+  0 => [* gain-span],                         ; ascending; empty: no gain control
+  1 => bool,                                  ; has a pad
+  2 => bool,                                  ; has phantom power
+  ? 3 => [min: f32, max: f32],                ; high-pass range, Hz; absent: no filter
+}
+
+gain-span = [min: f32, max: f32, step: f32]   ; dB; min == max: one value
 
 rack-fault = &( miss: 0, worker: 1, latency: 2 )  ; latency: above the rack's reserve
 
@@ -703,6 +726,7 @@ host-settings = {
   ? 11 => [* tstr],                           ; MIDI outputs that exist now; absent: unknown
   ? 12 => [+ extra-device],                   ; extra local devices, in channel order; absent: none
   ? 13 => plugin-limits,                      ; absent: the host runs no plug-ins
+  ? 14 => [+ preamp-target],                  ; preamp targets this engine owns; absent: none
 }
 
 ; A rack is refused when it has less time in a block than its row's floor.
@@ -796,12 +820,13 @@ layer-id    = uuid
 dca-id      = uuid
 mute-group-id = uuid
 soft-key-id = uuid
+preamp-id   = uuid
 preset-id   = uuid                            ; factory: 6c616d62-6461-8000-8000-00000000xxxx
 
 strip-ref  = [0, channel-id] / [1, bus-id]
 object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
            / [4, template-id] / [5, stream-id] / [6, layer-id] / [7, dca-id]
-           / [8, mute-group-id] / [9, soft-key-id]
+           / [8, mute-group-id] / [9, soft-key-id] / [30, preamp-id]
 group-ref  = [0, dca-id] / [1, mute-group-id]    ; GroupRef: Dca, Mute
 
 ; ---------------------------------------------------------------- values
@@ -852,6 +877,7 @@ show = {
   ? 21 => generator,                          ; absent: the default generator
   ? 22 => talkback,                           ; absent: the default talkback
   ? 24 => loudness,                           ; absent: no metered tap, no marks
+  ? 43 => [* preamp],                         ; at most one per target; absent: none
 }
 
 ; The metered taps of the show (spec/dsp/meters.md): the engine measures
@@ -868,6 +894,33 @@ loudness = {
 loudness-marks = {
   ? 0 => f32,                                 ; loudness target, LUFS, -60..0
   ? 1 => f32,                                 ; true-peak limit, dBTP, -24..0
+}
+
+; A remote preamp names a physical input, not a channel or an io-channel:
+; one input can feed many channels, and the values follow the socket. No
+; engine runs it; the owner's host pushes its values (architecture 8.10).
+; A preamp whose device is away or whose target no backend knows stays,
+; with its values. The device clamps a value it does not offer; the show
+; keeps its own. Edits 90 to 92 change preamps; they need no plan.
+preamp-target = [0, bstr .size 16, u16]       ; Tunnel: endpoint ID, input of the endpoint
+              / [1, tstr, u16]                ; Local: device UID, input of the device
+
+preamp-values = {
+  0 => f32,                                   ; gain, dB, -30..90
+  1 => bool,                                  ; pad in
+  2 => bool,                                  ; phantom power on
+  ? 3 => f32,                                 ; high-pass, Hz, 10..1000; absent: off
+}
+
+preamp-value = [0, f32]                       ; Gain, dB
+             / [1, bool]                      ; Pad
+             / [2, bool]                      ; Phantom
+             / [3, ? f32]                     ; HighPass, Hz; absent: off
+
+preamp = {
+  0 => preamp-id,
+  1 => preamp-target,
+  2 => preamp-values,
 }
 
 ; The signal generator and talkback (spec/dsp/generator.md). Each is one
@@ -1264,10 +1317,13 @@ param-set = {
 
 ; ---------------------------------------------------------------- scenes
 
-; groups: the DCA faders and mutes and the mute group switches. They belong
-; to no strip: only a scope rule with strip-set All holds them.
-param-group  = &( input: 0, inserts: 1, fader-mute: 2, sends: 3, pan: 4, groups: 5 )
-group-set    = 0..63                          ; bit n is the group with code n
+; groups: the DCA faders and mutes and the mute group switches. preamps:
+; the gain and pad of every preamp (scene key 8). Both belong to no strip:
+; only a scope rule with strip-set All holds them. A new show's safes hold
+; preamps. Phantom power and the high-pass filter are in no scene.
+param-group  = &( input: 0, inserts: 1, fader-mute: 2, sends: 3, pan: 4, groups: 5,
+                  preamps: 6 )
+group-set    = 0..127                         ; bit n is the group with code n
 ; An FX rule ([2, fx-id]) decides for its instance before the strip rules:
 ; groups 2 (inserts only) holds the instance's bypass, parameters and
 ; plug-in values; groups 0 holds none of them. Other groups are invalid.
@@ -1289,6 +1345,13 @@ scene = {
   5 => [* setting],                           ; each target occurs at most once
   ? 6 => tstr,                                ; notes; absent: none
   ? 7 => bool,                                ; locked; absent: false
+  ? 8 => [* preamp-setting],                  ; each preamp at most once; absent: none
+}
+
+preamp-setting = {
+  0 => preamp-id,
+  1 => f32,                                   ; gain, dB
+  2 => bool,                                  ; pad in
 }
 
 ; Scenes are in number order. Go recalls next, sets last to it and moves
@@ -1403,6 +1466,9 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [72, loudness-tap, bool]               ; SetLoudnessTap: true adds at the end, false
                                               ; removes; no plan
      / [73, loudness-marks]                   ; SetLoudnessMarks; no plan
+     / [90, preamp]                           ; AddPreamp: a target no preamp names; no plan
+     / [91, preamp-id, preamp-value]          ; SetPreamp; no plan
+     / [92, preamp-id]                        ; RemovePreamp: also its scene values; no plan
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -1464,3 +1530,5 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [59, u64]                               ; ShowStateSize: bytes of all states
             / [62, u32]                               ; LoudnessTaps: more than 4, or one twice
             / [63]                                    ; LoudnessMark: out of range
+            / [79, preamp-id]                         ; PreampTarget: another preamp names it
+            / [80, preamp-id]                         ; PreampRange: a value is out of range

@@ -136,6 +136,7 @@ impl Node {
             racks: Vec::new(),
             redundancy: self.role.report(),
             devices: None,
+            preamps: Vec::new(),
         }
     }
 

@@ -89,6 +89,7 @@ pub const fn group_name(group: ParamGroup) -> &'static str {
         ParamGroup::Sends => "Sends",
         ParamGroup::Pan => "Pan",
         ParamGroup::Groups => "Groups",
+        ParamGroup::Preamps => "Preamps",
     }
 }
 
@@ -672,9 +673,9 @@ fn grid_rows(
             let name = format!("{}  {}", strip.name(), width_name(strip.width()));
             cell(ui, &name, NAME, Role::Body, Token::Text);
             for group in ParamGroup::ALL {
-                if group == ParamGroup::Groups {
-                    // The groups belong to no strip: only the every-strip
-                    // row holds them.
+                if matches!(group, ParamGroup::Groups | ParamGroup::Preamps) {
+                    // The groups and the preamps belong to no strip: only
+                    // the every-strip row holds them.
                     cell(ui, "", GROUP, Role::Label, Token::Dim);
                     continue;
                 }

@@ -505,6 +505,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                         ],
                         max_workers: 16,
                     }),
+                    preamp_owner: vec![],
                 }),
                 effects: vec![
                     HostEffect::Now,
@@ -531,6 +532,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     midi_outputs_available: None,
                     devices: vec![],
                     plugins: None,
+                    preamp_owner: vec![],
                 }),
                 effects: vec![],
             },
@@ -662,6 +664,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 ],
             }),
             devices: Some("Core Audio did not take Loopback Audio: its channels are silent".into()),
+            preamps: vec![],
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -748,6 +751,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 peer: Some(vec![NotReady::Syncing]),
             }),
             devices: None,
+            preamps: vec![],
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -777,6 +781,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             racks: vec![],
             redundancy: None,
             devices: None,
+            preamps: vec![],
         })),
         EngineMessage::Midi(MidiPattern {
             channel: MidiChannel::new(9).unwrap(),
@@ -2731,4 +2736,191 @@ fn metered_taps_round_trip_and_match_the_schema() {
         &cbor::encode(&support),
         "loudness support",
     );
+}
+
+/// Preamps (architecture 8.10): the show and scene keys, the edits and
+/// errors, the owner setting and its change, and the host report part.
+#[test]
+fn preamp_messages_round_trip_and_match_the_schema() {
+    use lambda_model::{
+        Preamp, PreampId, PreampSetting, PreampTarget, PreampValue, PreampValues, Scene,
+    };
+    use lambda_protocol::{GainSpan, HighPassRange, PreampOffer, PreampReport};
+
+    let id = PreampId(Uuid::from_u128(0xa1));
+    let stage = PreampTarget::Tunnel {
+        endpoint: [7; 16],
+        input: 2,
+    };
+    let local = PreampTarget::Local {
+        device: "AppleUSBAudioEngine:Focusrite".into(),
+        input: 0,
+    };
+    let values = PreampValues {
+        gain_db: 39.6,
+        pad: false,
+        phantom: true,
+        high_pass_hz: Some(80.0),
+    };
+    let mut show = example_show();
+    show.apply(&[Edit::AddPreamp(Preamp {
+        id,
+        target: stage.clone(),
+        values,
+    })])
+    .unwrap();
+    show.scenes[0].preamps.push(PreampSetting {
+        preamp: id,
+        gain_db: 39.6,
+        pad: false,
+    });
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with a preamp");
+    let scene: &Scene = &show.scenes[0];
+    assert_matches_schema("scene", &cbor::encode(scene), "a scene with preamps");
+
+    let edits = vec![
+        Edit::AddPreamp(Preamp {
+            id,
+            target: local.clone(),
+            values: PreampValues::default(),
+        }),
+        Edit::SetPreamp {
+            preamp: id,
+            value: PreampValue::Gain(75.5),
+        },
+        Edit::SetPreamp {
+            preamp: id,
+            value: PreampValue::Pad(true),
+        },
+        Edit::SetPreamp {
+            preamp: id,
+            value: PreampValue::Phantom(false),
+        },
+        Edit::SetPreamp {
+            preamp: id,
+            value: PreampValue::HighPass(None),
+        },
+        Edit::SetPreamp {
+            preamp: id,
+            value: PreampValue::HighPass(Some(120.0)),
+        },
+        Edit::RemovePreamp(id),
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "preamp edits");
+    let errors = vec![
+        ModelError::PreampTarget(id),
+        ModelError::PreampRange(id),
+        ModelError::NotFound(ObjectRef::Preamp(id)),
+    ];
+    for error in &errors {
+        round_trip(error);
+    }
+    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "preamp errors");
+
+    let change = ClientMessage::Request(
+        RequestId(1),
+        Request::Host(HostRequest::Change(vec![HostChange::PreampOwner(vec![
+            stage.clone(),
+            local.clone(),
+        ])])),
+    );
+    round_trip(&change);
+    assert_matches_schema("client-message", &cbor::encode(&change), "PreampOwner");
+
+    let settings = Response::HostSettings {
+        settings: Box::new(HostSettings {
+            name: "Lambda".into(),
+            block: 64,
+            blocks: None,
+            midi_inputs: vec![],
+            midi_available: None,
+            tunnel_interfaces: vec![],
+            aes67_interface: None,
+            aes67_master: None,
+            workers: None,
+            budget: None,
+            midi_outputs: vec![],
+            midi_outputs_available: None,
+            devices: vec![],
+            plugins: None,
+            preamp_owner: vec![stage.clone()],
+        }),
+        effects: vec![HostEffect::Now],
+    };
+    let settings = EngineMessage::Response(RequestId(1), Box::new(settings));
+    round_trip(&settings);
+    assert_matches_schema(
+        "engine-message",
+        &cbor::encode(&settings),
+        "the owner setting",
+    );
+
+    let offer = PreampOffer {
+        gain: vec![
+            GainSpan {
+                min: 5.6,
+                max: 5.6,
+                step: 0.0,
+            },
+            GainSpan {
+                min: 13.6,
+                max: 68.6,
+                step: 1.0,
+            },
+        ],
+        pad: true,
+        phantom: true,
+        high_pass: Some(HighPassRange {
+            min_hz: 20.0,
+            max_hz: 400.0,
+        }),
+    };
+    let report = EngineMessage::Host(Box::new(HostReport {
+        clock: ClockReport::Running,
+        fault: None,
+        unadmitted: vec![],
+        midi: InputReport::Off,
+        osc: InputReport::Off,
+        aes67: None,
+        racks: vec![],
+        redundancy: None,
+        devices: None,
+        preamps: vec![
+            PreampReport {
+                target: stage,
+                name: "Stage box 1 · In 3".into(),
+                inputs: vec![IoChannel(2), IoChannel(9)],
+                offer: offer.clone(),
+                state: Some(values),
+                owner: true,
+            },
+            PreampReport {
+                target: local,
+                name: "Interface · In 1".into(),
+                inputs: vec![],
+                offer: PreampOffer {
+                    gain: vec![],
+                    pad: false,
+                    phantom: true,
+                    high_pass: None,
+                },
+                state: None,
+                owner: false,
+            },
+        ],
+    }));
+    round_trip(&report);
+    assert_matches_schema(
+        "engine-message",
+        &cbor::encode(&report),
+        "the preamp report",
+    );
+    assert_eq!(offer.gain_steps().len(), 57);
+    assert_eq!(offer.nearest_gain(75.0).to_bits(), 68.6_f32.to_bits());
+    assert_eq!(offer.nearest_gain(9.0).to_bits(), 5.6_f32.to_bits());
 }

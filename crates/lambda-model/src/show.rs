@@ -14,6 +14,7 @@ use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StripRef};
 use crate::layer::Layers;
 use crate::loudness::Loudness;
 use crate::patch::Patch;
+use crate::preamp::Preamp;
 use crate::scene::{RecallScope, Scene, ScenePointers};
 use crate::signals::{Generator, Talkback};
 use crate::softkey::SoftKey;
@@ -220,6 +221,10 @@ pub struct Show {
     /// document while empty, so older shows load unchanged.
     #[cbor(n(24), default, skip_if = "Loudness::is_default")]
     pub loudness: Loudness,
+    /// Key 43: the remote preamps, at most one per target. Absent in the
+    /// document while empty.
+    #[cbor(n(43), default, skip_if = "Vec::is_empty")]
+    pub preamps: Vec<Preamp>,
 }
 
 impl Show {
@@ -250,6 +255,7 @@ impl Show {
             generator: Generator::default(),
             talkback: Talkback::default(),
             loudness: Loudness::default(),
+            preamps: Vec::new(),
         }
     }
 

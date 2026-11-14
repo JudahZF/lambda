@@ -406,7 +406,9 @@ own Mute stays as it is: the two are apart.
 
 A column is a card, 112 px in the main section. Top to bottom: the colour
 rail; the input chip (`In 3`, or `No input` in warn; a click opens the
-input picker) and the source side; the input meter; on a main bus that the
+input picker) and the source side; the input meter, with the preamp gain
+at its right in dB (`39.6`, faint while the device is offline) only where
+the input has a remote preamp; on a main bus that the
 show meters (§5a, Loudness), one line with the short-term loudness
 (`S -23.4`, LUFS, in mono 10 px) and, for a stereo bus, a correlation bar
 from -1 to +1 (the warn colour under 0); eight insert slots;
@@ -594,6 +596,25 @@ strips…" and Remove.
   the next strips of its kind in show order in one transaction.
 
 Under the header, the reasons of a rejection that names the strip.
+
+Then, on a channel, the preamp part (`screens/preamp.rs`; architecture
+§8.10). It shows the remote preamp of the input of the active source (A
+or B, the one in use; a stereo channel, its first input): the host report
+says which inputs each known target feeds, and the show holds at most one
+preamp per target. With none it reads "Preamp  Digital trim only". Else a
+title row (`Preamp`, the target's name, `Offline` in warn or `Read-only`
+in dim, and `Shared: this input feeds 2 channels` when more than one
+channel uses the input), then Gain with − and + in the device's steps and
+the reading (`39.6 dB`), Pad, 48V, and HPF with − and + and the
+frequency while it is on. The values are the device's true values from
+the host report; a device may clamp what the show holds. 48V needs a
+press held for one second: the button fills from the left as the press
+goes on, and only then sends; a click alone does nothing. When this
+engine is not the owner, every control is off and a dim note says
+"Another controller sets this preamp. Use the channel's trim here.";
+when the device does not answer, `Offline`, the show's values in the
+faint token, and a note that the show keeps them. Each change is one
+`SetPreamp` edit.
 
 The block row follows the signal: the input block (trim, polarity and
 alignment of a channel; preset, inputs and the count of sources of a bus),
@@ -1125,6 +1146,16 @@ names of the open device. The block size is a control only for a local
 device that takes one; for JACK, Tunnel and AES67 it is read-only and says
 who sets it.
 
+Under it, Preamps (`screens/setup/preamps.rs`), when the host knows a
+preamp target or the show holds a preamp: each target with its inputs
+(`In 3`) and `Offline` when its device does not answer; then Owner, a
+switch that sends the whole new owner list (`HostChange::PreampOwner`):
+only the owner changes a preamp; and "Add to show" (a preamp with the
+device's true values, so nothing moves) or "Remove from show". A preamp
+of the show that no backend knows reads "Offline: no backend knows its
+input", with Remove. With no owner, a dim line says that this engine
+changes no preamp.
+
 The host settings are host requests, the same on the in-process and a
 remote link. MIDI inputs and MIDI outputs are switches, one per port that
 the host lists; a set port that is missing says so. A MIDI output gets the
@@ -1241,7 +1272,11 @@ Remove, each with a second click. A locked scene has Update and Remove off,
 and their hover says why. Then Notes, a text field that commits on Enter or
 when it loses focus, the Locked switch, and the ramp times.
 
-The scope editor shows the selected scene's scope or the recall safes. For
+The scope editor shows the selected scene's scope or the recall safes.
+Its Preamps column (the gain and pad of every preamp) has a mark only in
+the "Every strip" row, as Groups. A new show's safes hold Preamps, so the
+"Every strip" Preamps mark of the safes is on until the operator turns it
+off. For
 a locked scene, a line says that the scope is locked, and the grid does not
 react and gives the reason on hover.
 Under the grid, each FX rule is a row: the FX as `Kick · Insert 2 ·
@@ -1265,6 +1300,10 @@ Compressor` (a plug-in's own name), what it does (`Safe`, `Not safe`,
   not exist yet), and soft keys on MIDI controllers (the MIDI map binds the
   same actions).
 - A keyboard map of the operator's own.
+- Remote preamps: a gain slider (− and + step the device's values), a
+  preamp part for each input of a stereo channel, identify, and the two
+  values (analogue gain and digital compensation) that gain compensation
+  will show (architecture §10).
 - Gangs stored in the show (the selection of many is UI state), and
   ganged pan, Pre and inserts. The strip page's output card does not
   gang.

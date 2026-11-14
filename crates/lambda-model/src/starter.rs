@@ -10,6 +10,7 @@ use crate::fx::{FxInstance, ParamValues};
 use crate::id::{BusId, ChannelId, FxId, StripRef, TemplateId};
 use crate::loudness::{LoudnessTap, MeterTap};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
+use crate::scene::RecallScope;
 use crate::strip::{Bus, BusPreset, BusProfile, BusSend, Channel, SourceSide};
 use crate::template::{ChannelTemplate, TemplateFx};
 
@@ -48,7 +49,8 @@ impl Starter {
     ];
 
     /// The edits that fill an empty show with this starter, for a backend
-    /// with `inputs` input and `outputs` output channels. A count of 0
+    /// with `inputs` input and `outputs` output channels. Every starter
+    /// sets the recall safes to [`RecallScope::new_show_safes`]. A count of 0
     /// means "not known". Every object gets a new ID. Objects that the
     /// backend has no I/O channel for stay unpatched.
     ///
@@ -153,7 +155,9 @@ impl Starter {
             .zip(buses)
             .map(|(at, bus)| Edit::AddBus { bus, at });
         let metered = main.map(meter_main);
-        Ok(std::iter::once(Edit::PutTemplate(template))
+        let safes = Edit::SetSafes(RecallScope::new_show_safes());
+        Ok([Edit::PutTemplate(template), safes]
+            .into_iter()
             .chain(buses)
             .chain(channels)
             .chain(inserts)
