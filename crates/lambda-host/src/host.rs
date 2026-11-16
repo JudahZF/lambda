@@ -2734,6 +2734,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_lines, reason = "one scenario of report changes")]
     fn host_report_changes() {
         let root = std::env::temp_dir().join(format!("lambda-report-{}", uuid::Uuid::now_v7()));
         let (mut control, mut session, hub, _learn) = test_loop(&root);

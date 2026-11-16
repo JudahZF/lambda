@@ -495,6 +495,7 @@ mod tests {
     /// Lambda's azimuth is positive to the right, ADM's to the left; front
     /// stays 0 (not -0), and the other values pass unchanged.
     #[test]
+    #[allow(clippy::float_cmp, reason = "a sign change is exact")]
     fn the_azimuth_changes_sign() {
         assert_eq!(adm_aed([30.0, 10.0, 0.5]), [-30.0, 10.0, 0.5]);
         assert_eq!(adm_aed([-110.0, 0.0, 1.0]), [110.0, 0.0, 1.0]);

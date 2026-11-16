@@ -49,10 +49,8 @@ fn holder<'a>(
     })
 }
 
-/// Draws the object part of `channel`.
-pub fn controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &Channel) {
-    ui.add_space(space::S8);
-    text(ui, "Object", Role::Label, Token::Dim);
+/// The direct outputs of `channel`: the audio that a renderer gets.
+fn direct_outputs(ui: &mut Ui, show: &Show, channel: &Channel) {
     let directs: Vec<String> = (show.patch.outputs.iter())
         .filter_map(|patch| match patch.source {
             OutputSource::Direct { channel: id, tap } if id == channel.id => Some(format!(
@@ -77,6 +75,13 @@ pub fn controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &Channel) {
     for direct in &directs {
         text(ui, direct, Role::Body, Token::Text);
     }
+}
+
+/// Draws the object part of `channel`.
+pub fn controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &Channel) {
+    ui.add_space(space::S8);
+    text(ui, "Object", Role::Label, Token::Dim);
+    direct_outputs(ui, show, channel);
     if show.renderers.is_empty() {
         note(ui, "No object renderer: add one in Setup.", Token::Dim);
         return;

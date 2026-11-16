@@ -33,11 +33,8 @@ fn renderer(id: RendererId, name: &str) -> Renderer {
     }
 }
 
-fn object(renderer: RendererId, number: u16) -> Option<ChannelObject> {
-    Some(ChannelObject::new(
-        renderer,
-        NonZeroU16::new(number).unwrap(),
-    ))
+fn object(renderer: RendererId, number: u16) -> ChannelObject {
+    ChannelObject::new(renderer, NonZeroU16::new(number).unwrap())
 }
 
 fn place(channel: lambda_model::ChannelId, object: Option<ChannelObject>) -> Edit {
@@ -66,7 +63,7 @@ fn an_old_show_document_loads_unchanged() {
     placed
         .apply(&[
             Edit::AddRenderer(renderer(ROOM, "Room")),
-            place(KICK, object(ROOM, 1)),
+            place(KICK, Some(object(ROOM, 1))),
         ])
         .unwrap();
     let bytes = cbor::encode(&placed);
@@ -82,12 +79,12 @@ fn edits_keep_one_channel_per_object() {
     show.apply(&[
         Edit::AddRenderer(renderer(ROOM, "Room")),
         Edit::AddRenderer(renderer(HALL, "Hall")),
-        place(KICK, object(ROOM, 1)),
-        place(VOX, object(HALL, 1)),
+        place(KICK, Some(object(ROOM, 1))),
+        place(VOX, Some(object(HALL, 1))),
     ])
     .unwrap();
     assert_eq!(
-        show.apply(&[place(VOX, object(ROOM, 1))]),
+        show.apply(&[place(VOX, Some(object(ROOM, 1)))]),
         Err(ModelError::ObjectTaken {
             renderer: ROOM,
             number: 1,
@@ -95,7 +92,7 @@ fn edits_keep_one_channel_per_object() {
     );
     let gone = RendererId(Uuid::from_u128(0xee));
     assert_eq!(
-        show.apply(&[place(KEYS, object(gone, 3))]),
+        show.apply(&[place(KEYS, Some(object(gone, 3)))]),
         Err(ModelError::Dangling {
             from: ObjectRef::Channel(KEYS),
             to: ObjectRef::Renderer(gone),
@@ -110,7 +107,7 @@ fn edits_keep_one_channel_per_object() {
     moved.port = NonZeroU16::new(9100).unwrap();
     show.apply(&[Edit::SetRenderer(moved.clone())]).unwrap();
     assert_eq!(show.renderer(ROOM).unwrap(), &moved);
-    assert_eq!(show.channel(KICK).unwrap().object, object(ROOM, 1));
+    assert_eq!(show.channel(KICK).unwrap().object, Some(object(ROOM, 1)));
     assert_eq!(
         show.apply(&[Edit::SetRenderer(renderer(gone, "None"))]),
         Err(ModelError::NotFound(ObjectRef::Renderer(gone)))
@@ -120,7 +117,7 @@ fn edits_keep_one_channel_per_object() {
     show.apply(&[Edit::RemoveRenderer(ROOM)]).unwrap();
     assert!(show.renderers.iter().all(|r| r.id != ROOM));
     assert_eq!(show.channel(KICK).unwrap().object, None);
-    assert_eq!(show.channel(VOX).unwrap().object, object(HALL, 1));
+    assert_eq!(show.channel(VOX).unwrap().object, Some(object(HALL, 1)));
     show.apply(&[place(VOX, None)]).unwrap();
     assert_eq!(show.channel(VOX).unwrap().object, None);
 }
@@ -140,7 +137,7 @@ fn an_object_gives_the_position_parameters() {
 
     show.apply(&[
         Edit::AddRenderer(renderer(ROOM, "Room")),
-        place(KICK, object(ROOM, 4)),
+        place(KICK, Some(object(ROOM, 4))),
     ])
     .unwrap();
     let params = show.strip_params(lambda_model::StripRef::Channel(KICK));
@@ -210,7 +207,7 @@ fn every_way_that_positions_go_takes_their_references() {
         let mut show = example_show();
         show.apply(&[
             Edit::AddRenderer(renderer(ROOM, "Room")),
-            place(KICK, object(ROOM, 1)),
+            place(KICK, Some(object(ROOM, 1))),
         ])
         .unwrap();
         show

@@ -92,6 +92,10 @@ impl ChannelObject {
 
 /// Codec for a distance whose default is 1. Use it with `has_nil`: the key
 /// is left out while 1, and a missing key decodes as 1.
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the derive passes the field by reference"
+)]
 mod full_distance {
     use minicbor::decode::{Decoder, Error as DecodeError};
     use minicbor::encode::{Encoder, Error as EncodeError, Write};

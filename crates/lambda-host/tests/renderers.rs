@@ -156,11 +156,8 @@ fn renderer(id: RendererId, socket: &UdpSocket) -> Renderer {
     }
 }
 
-fn object(renderer: RendererId, number: u16) -> Option<ChannelObject> {
-    Some(ChannelObject::new(
-        renderer,
-        NonZeroU16::new(number).unwrap(),
-    ))
+fn object(renderer: RendererId, number: u16) -> ChannelObject {
+    ChannelObject::new(renderer, NonZeroU16::new(number).unwrap())
 }
 
 /// A show with two mono channels and no renderer.
@@ -208,7 +205,7 @@ fn receive(socket: &UdpSocket) -> Option<(Bundle, Instant)> {
         number = n.parse().unwrap();
         match (*key, message.args.as_slice()) {
             ("aed", [OscType::Float(a), OscType::Float(e), OscType::Float(d)]) => {
-                aed = Some([*a, *e, *d])
+                aed = Some([*a, *e, *d]);
             }
             ("name", [OscType::String(text)]) => name = Some(text.clone()),
             other => panic!("unexpected {other:?}"),
@@ -243,7 +240,7 @@ fn a_moved_position_arrives_with_the_adm_address_and_sign() {
     let lead = show.channels[0].id;
     show.channels[0].position.azimuth = -45.0;
     show.renderers.push(renderer(room, &socket));
-    show.channels[0].object = object(room, 3);
+    show.channels[0].object = Some(object(room, 3));
     let engine = Engine::new(show);
     let _renderers = Renderers::start(&engine.hub).unwrap();
 
@@ -284,7 +281,7 @@ fn a_ramped_recall_sends_paced_values_and_the_final_value_last() {
     let mut show = show();
     let lead = show.channels[0].id;
     show.renderers.push(renderer(room, &socket));
-    show.channels[0].object = object(room, 1);
+    show.channels[0].object = Some(object(room, 1));
     let engine = Engine::new(show);
     let _renderers = Renderers::start(&engine.hub).unwrap();
     assert_eq!(receive(&socket).unwrap().0.aed, [0.0, 0.0, 1.0]);
@@ -330,7 +327,7 @@ fn adding_a_renderer_sends_the_present_positions_once() {
 
     let place = |channel, number| Edit::SetChannelObject {
         channel,
-        object: object(hall, number),
+        object: Some(object(hall, number)),
     };
     engine.send(Command::Edits(vec![
         Edit::AddRenderer(renderer(hall, &socket)),
@@ -369,8 +366,8 @@ fn an_unreachable_renderer_counts_errors_and_holds_nothing_up() {
     let [lead, choir] = [show.channels[0].id, show.channels[1].id];
     show.renderers.push(closed.clone());
     show.renderers.push(renderer(room, &socket));
-    show.channels[0].object = object(closed.id, 1);
-    show.channels[1].object = object(room, 1);
+    show.channels[0].object = Some(object(closed.id, 1));
+    show.channels[1].object = Some(object(room, 1));
     let engine = Engine::new(show);
     let renderers = Renderers::start(&engine.hub).unwrap();
     assert!(receive(&socket).is_some());
