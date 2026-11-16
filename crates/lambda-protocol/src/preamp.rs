@@ -299,6 +299,24 @@ pub struct DriverReport {
     /// Key 7: the inputs whose offer is refused. Absent: none.
     #[cbor(n(7), default, skip_if = "Vec::is_empty")]
     pub bad_offers: Vec<BadOffer>,
+    /// Key 8: the text settings that the manifest lists, in its order, so
+    /// that a client can offer a field for each before a value is stored.
+    /// Absent: the manifest has none, or does not read.
+    #[cbor(n(8), default, skip_if = "Vec::is_empty")]
+    pub settings: Vec<ManifestSetting>,
+}
+
+/// One text setting that a driver's manifest lists. CDDL
+/// `manifest-setting`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct ManifestSetting {
+    /// Key 0: the key, as `HostChange::DriverSetting` names it.
+    #[n(0)]
+    pub key: String,
+    /// Key 1: the label of its text field.
+    #[n(1)]
+    pub title: String,
 }
 
 /// The state of a driver package. CDDL `driver-state`.

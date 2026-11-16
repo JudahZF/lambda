@@ -2860,7 +2860,8 @@ fn preamp_messages_round_trip_and_match_the_schema() {
     };
     use lambda_protocol::{
         BadOffer, CompensationReport, DriverReport, DriverSettings, DriverState, DriverValue,
-        GainSpan, HighPassRange, InputOffset, OfferFault, PackageHash, PreampOffer, PreampReport,
+        GainSpan, HighPassRange, InputOffset, ManifestSetting, OfferFault, PackageHash,
+        PreampOffer, PreampReport,
     };
 
     let id = PreampId(Uuid::from_u128(0xa1));
@@ -3147,6 +3148,10 @@ fn preamp_messages_round_trip_and_match_the_schema() {
             dropped: 2,
             off_offer: 1,
             starts: 3,
+            settings: vec![ManifestSetting {
+                key: "interface".into(),
+                title: "Dante interface".into(),
+            }],
         })
         .collect(),
     }));

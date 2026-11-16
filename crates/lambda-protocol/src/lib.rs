@@ -55,8 +55,8 @@ pub use plugin::{
 };
 pub use preamp::{
     BadOffer, CompensationReport, DriverReport, DriverSettings, DriverState, DriverValue, GainSpan,
-    HighPassRange, InputOffset, MAX_GAIN_SPANS, MAX_GAIN_VALUES, OfferFault, PackageHash,
-    PreampOffer, PreampReport,
+    HighPassRange, InputOffset, MAX_GAIN_SPANS, MAX_GAIN_VALUES, ManifestSetting, OfferFault,
+    PackageHash, PreampOffer, PreampReport,
 };
 pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
 pub use request::{

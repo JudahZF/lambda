@@ -2712,7 +2712,9 @@ is usable (a manifest that reads, this platform, protocol 1), adds its
 one that is turned off, removed or changed; a new setting value starts
 it again. It builds host report key 61: each installed package with its
 state, the messages and values dropped (by the supervisor and by
-`Preamps`), the gains off the offer, the starts and the refused offers.
+`Preamps`), the gains off the offer, the starts, the refused offers and
+the manifest's settings (key and title, key 8). A driver target's name is
+"<box name> · <input name>": a client adds the driver's title.
 
 - *Trust.* `HostChange::DriverOn` takes the SHA-256 of the package as it
   is then: every entry of the folder in the order of the relative paths,

@@ -215,6 +215,28 @@ fn the_rules_hold_for_a_driver_target_in_control_and_following() {
         [IoChannel(0)],
         "the link"
     );
+    assert_eq!(
+        rig.report(&owned).unwrap().name,
+        "Simulated DT · In 1",
+        "the box and the input, not the driver's title"
+    );
+    let keys: Vec<(String, String)> = (rig.driver("example").settings.into_iter())
+        .map(|setting| (setting.key, setting.title))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            (
+                "time-scale".into(),
+                "Time scale, for tests (empty: 1)".into()
+            ),
+            (
+                "boot-number".into(),
+                "Boot number, for tests (on or off)".into()
+            ),
+        ],
+        "the manifest's settings, for a field before a value is stored"
+    );
 
     rig.in_control = true;
     rig.owners = vec![owned.clone()];

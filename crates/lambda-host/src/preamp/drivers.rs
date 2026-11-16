@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 use lambda_model::{PreampTarget, PreampValue};
 use lambda_preamp_driver::{MAX_TEXT_BYTES, SettingValue};
 use lambda_protocol::{
-    DriverReport, DriverSettings, DriverState, DriverValue, HostChange, PackageHash,
+    DriverReport, DriverSettings, DriverState, DriverValue, HostChange, ManifestSetting,
+    PackageHash,
 };
 
 use super::package::{self, Package};
@@ -250,6 +251,13 @@ impl Drivers {
                     off_offer: faults.off_offer,
                     starts,
                     bad_offers: faults.bad_offers,
+                    settings: (package.manifest.iter())
+                        .flat_map(|manifest| &manifest.settings)
+                        .map(|setting| ManifestSetting {
+                            key: setting.key.clone(),
+                            title: setting.title.clone(),
+                        })
+                        .collect(),
                 }
             })
             .collect()

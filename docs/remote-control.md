@@ -435,7 +435,11 @@ host (architecture section 8.4):
   with the reason, `Starting`, `Running`, `Stopped` with the reason), the
   messages and values that the host dropped, the gains in range that are
   not offered values, the starts, and each input whose offer the host
-  refuses, with the fault. `Stopped` that ends "it starts again" waits
+  refuses, with the fault; and (key 8, absent: none, or the manifest does
+  not read) each text setting that the manifest lists, its key and title,
+  so that a client offers a field before a value is stored. A driver
+  target's `name` in `preamps` is the box's name and the input's name
+  ("Simulated DT · In 1"), without the driver's title. `Stopped` that ends "it starts again" waits
   for its back-off; after 5 starts in a minute the reason says that it
   stays stopped until `StartDriver`. A driver's inputs are in `preamps`
   while its boxes are known, Offline (no `state`) while it does not run
