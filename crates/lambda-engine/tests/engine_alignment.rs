@@ -7,7 +7,7 @@
 use std::num::NonZeroU16;
 use std::time::Instant;
 
-use lambda_dsp::{FxKind, ParamId, SampleRate, Width};
+use lambda_dsp::{BusFormat, FxKind, ParamId, SampleRate, Width};
 use lambda_engine::FxKinds;
 use lambda_engine::cost::{BudgetPercent, Op, Policy, WorkerChoice, admit, calibrate};
 use lambda_engine::exec::PoolConfig;
@@ -669,4 +669,96 @@ fn delay_stages_of_a_fixed_latency_are_priced() {
         .map(|item| item.count)
         .sum();
     assert_eq!(stages, 64 * 9, "nine extra stages per output");
+}
+
+/// Re-check: a pre-insert send and a post-insert send of one strip meet at
+/// a later sum through two buses, and arrive there on the same sample. The
+/// channel has a limiter; bus P takes its pre-fader sources before the
+/// inserts, bus Q after them; both feed bus S, which pads P by the limiter.
+#[test]
+fn a_pre_insert_and_a_post_insert_send_meet_aligned() {
+    let mut build = Build::new();
+    let ch = build.channel();
+    let p = build.bus();
+    let q = build.bus();
+    let s = build.bus();
+    build.show.buses[0].pre_point = PreFaderPoint::BeforeInserts;
+    build.send(StripRef::Channel(ch), p, Tap::PreFader);
+    build.send(StripRef::Channel(ch), q, Tap::PostFader);
+    build.send(StripRef::Bus(p), s, Tap::PostFader);
+    build.send(StripRef::Bus(q), s, Tap::PostFader);
+    build.limiter(StripRef::Channel(ch), false);
+    build.output(OutputSource::Bus(s), 0, None);
+    let render = render(&build.done(), 1, impulses, BLOCKS, &[]);
+    let sounds = sounds(&render, 0, 0);
+    assert_eq!(sounds.len(), 1, "{sounds:?}");
+    assert_eq!(sounds[0].0, IMPULSE + FRAMES + LIMITER);
+    assert_close(sounds[0].1, 0.5);
+}
+
+/// Re-check with a 5.1 bus: channel A (an uncompensated limiter) and
+/// channel B feed a 5.1 bus with a compensated limiter, on outputs 0 to 5
+/// in a group fixed at 3 ms (144 frames: one block and 80 of path); B also
+/// has a direct output (output 6) in the default group. The bus plays B at
+/// the fixed latency and A 72 frames later; the direct output plays at one
+/// block. The capabilities give each group's latency.
+#[test]
+fn groups_and_compensation_off_on_a_surround_bus() {
+    let mut build = Build::new();
+    let a = build.channel();
+    let b = build.channel();
+    let surround = BusId::generate();
+    build.show.buses.push(Bus::new(
+        surround,
+        BusPreset::Group,
+        BusFormat::Surround51,
+        BusProfile::In32,
+    ));
+    let limiter = FxInstance::new(FxId::generate(), FxKind::Limiter, Width::Stereo);
+    build.show.buses[0].inserts[0] = Some(limiter.id);
+    build.show.fx.push(limiter);
+    for ch in [a, b] {
+        build.send(StripRef::Channel(ch), surround, Tap::PostFader);
+    }
+    build.limiter(StripRef::Channel(a), true);
+    let fixed = build.group("Surround", Some(3_000));
+    build.output(OutputSource::Bus(surround), 0, Some(fixed));
+    let direct = OutputSource::Direct {
+        channel: b,
+        tap: DirectTap::PostFader,
+    };
+    build.output(direct, 6, None);
+    let show = build.done();
+    let check = |offline: &mut Offline| {
+        let capabilities = offline.control().capabilities();
+        let latency = |group, latency, fixed| GroupLatency {
+            group,
+            latency,
+            fixed,
+            over: false,
+        };
+        assert_eq!(
+            capabilities.groups,
+            [
+                latency(None, 64, None),
+                latency(Some(fixed), 144, Some(144))
+            ]
+        );
+    };
+    let render = render(&show, 7, impulses, BLOCKS + 2, &[(0, &check)]);
+    // Each frame where the bus sounds, with the sum of its six outputs.
+    let mut bus: Vec<(usize, f32)> = Vec::new();
+    for output in 0..6 {
+        for (frame, sample) in sounds(&render, output, 0) {
+            match bus.iter_mut().find(|(at, _)| *at == frame) {
+                Some((_, sum)) => *sum += sample.abs(),
+                None => bus.push((frame, sample.abs())),
+            }
+        }
+    }
+    bus.sort_by_key(|(frame, _)| *frame);
+    let frames: Vec<usize> = bus.iter().map(|(frame, _)| *frame).collect();
+    assert_eq!(frames, [IMPULSE + 144, IMPULSE + 144 + LIMITER], "{bus:?}");
+    assert!(bus[0].1 < bus[1].1, "B (0.125) plays first, then A (0.25)");
+    assert_eq!(arrival(&render, 6), IMPULSE + FRAMES);
 }
