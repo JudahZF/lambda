@@ -7,7 +7,9 @@
 //! needs a confirmation. "Audio and I/O" lists the devices as clock
 //! sources, with the rate, the block size and the channels; with the AES67
 //! clock it shows the PTP state, the grandmaster and the offset from it.
-//! The remote preamps follow, with the owner switch of each target.
+//! The remote preamps follow, with the owner switch of each target, the
+//! link of a driver preamp and "Move to…" ([`preamps`]). The installed
+//! preamp driver packages ([`drivers`]) come after the plug-ins.
 //! The host settings ([`host`]) are host requests: the engine name,
 //! workers and budget, the block size, the MIDI inputs and outputs, the network audio
 //! interfaces, a new plug-in scan and a new session. The show library uses show
@@ -16,6 +18,7 @@
 //! it needs a confirmation. MIDI learn binds the next MIDI message that the
 //! engine's inputs receive; the host report says if they run.
 
+mod drivers;
 mod host;
 mod preamps;
 mod renderers;
@@ -80,6 +83,8 @@ pub struct SetupView {
     pub host: host::HostView,
     /// The object renderer form.
     pub renderers: renderers::RenderersView,
+    /// The open pickers of the preamp list.
+    pub preamps: preamps::PreampsView,
 }
 
 /// What the new-show form asks for.
@@ -128,6 +133,7 @@ impl SetupView {
         self.new_show = None;
         self.library = ShowLibrary::default();
         self.host = host::HostView::default();
+        self.preamps = preamps::PreampsView::default();
     }
 }
 
@@ -228,6 +234,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                     ui.set_width(COLUMN);
                     host::network(ui, cx, show);
                     host::plugins(ui, cx, show);
+                    drivers::list(ui, cx);
                     host::restart(ui, cx);
                 });
             });
