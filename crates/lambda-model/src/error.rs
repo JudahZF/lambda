@@ -5,8 +5,8 @@ use minicbor::{Decode, Encode};
 
 use crate::edit::InsertSlot;
 use crate::id::{
-    BusId, ChannelId, FxId, GroupRef, LayerId, ObjectRef, PreampId, SceneId, SoftKeyId, StreamId,
-    StripRef, TemplateId,
+    BusId, ChannelId, FxId, GroupRef, LayerId, ObjectRef, PreampId, RendererId, SceneId, SoftKeyId,
+    StreamId, StripRef, TemplateId,
 };
 use crate::param::ParamRef;
 use crate::patch::IoChannel;
@@ -469,4 +469,20 @@ pub enum ModelError {
         #[n(1)]
         to: BusId,
     },
+    /// Two channels name the same object of a renderer.
+    #[error("two channels name object {number} of renderer {renderer:?}")]
+    #[n(133)]
+    ObjectTaken {
+        /// The renderer.
+        #[n(0)]
+        renderer: RendererId,
+        /// The object number.
+        #[n(1)]
+        number: u16,
+    },
+    /// The show has more than [`crate::MAX_RENDERERS`] renderers: the
+    /// count.
+    #[error("the show has {0} object renderers, too many")]
+    #[n(134)]
+    Renderers(#[n(0)] u32),
 }

@@ -89,6 +89,7 @@ impl Show {
         }
         self.check_scope(&self.safes)?;
         self.check_preamps()?;
+        self.check_renderers()?;
         self.check_midi()?;
         self.check_soft_keys()?;
         self.check_loudness()?;
@@ -154,6 +155,7 @@ impl Show {
                     }),
             )
             .chain(self.soft_keys.iter().map(|key| key.label.as_str()))
+            .chain(self.renderers.iter().map(|renderer| renderer.name.as_str()))
             .chain(
                 self.aes67
                     .receives
@@ -192,6 +194,7 @@ impl Show {
             .chain(self.mute_groups.iter().map(|g| ObjectRef::MuteGroup(g.id)))
             .chain(self.soft_keys.iter().map(|key| ObjectRef::SoftKey(key.id)))
             .chain(self.preamps.iter().map(|p| ObjectRef::Preamp(p.id)))
+            .chain(self.renderers.iter().map(|r| ObjectRef::Renderer(r.id)))
             .chain(
                 self.patch
                     .groups

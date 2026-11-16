@@ -71,6 +71,9 @@ pub mod range {
     pub const SHARE: RangeInclusive<f32> = 0.0..=100.0;
     /// Spread of a stereo source, degrees.
     pub const SPREAD: RangeInclusive<f32> = 0.0..=90.0;
+    /// Distance of a renderer object, normalised: 0 at the centre, 1 at
+    /// the renderer's own reference distance.
+    pub const DISTANCE: RangeInclusive<f32> = 0.0..=1.0;
 }
 
 /// A parameter of a channel's base strip. CDDL `channel-param`.
@@ -107,7 +110,8 @@ pub enum ChannelParam {
     /// The stereo width, percent. Stereo only.
     #[n(9)]
     StereoWidth,
-    /// The azimuth of the position, for sends to a surround bus.
+    /// The azimuth of the position, for sends to a surround bus and for a
+    /// renderer object.
     #[n(10)]
     Azimuth,
     /// The elevation of the position.
@@ -122,6 +126,10 @@ pub enum ChannelParam {
     /// The spread of the position: a stereo source's half-angle.
     #[n(14)]
     Spread,
+    /// The distance of the channel's renderer object. Only a channel that
+    /// names an object has it.
+    #[n(35)]
+    Distance,
 }
 
 /// A parameter of a bus's base strip. CDDL `bus-param`.
@@ -356,7 +364,8 @@ impl ParamRef {
                 | ChannelParam::Elevation
                 | ChannelParam::Divergence
                 | ChannelParam::CentreShare
-                | ChannelParam::Spread,
+                | ChannelParam::Spread
+                | ChannelParam::Distance,
             )
             | Self::Bus(_, BusParam::Pan) => ParamGroup::Pan,
             Self::Send { .. } | Self::Bus(_, BusParam::FollowPan) => ParamGroup::Sends,
@@ -736,10 +745,14 @@ impl Show {
             | ChannelParam::Divergence
             | ChannelParam::CentreShare
             | ChannelParam::Spread
-                if self.sends_to_surround(&ch.sends) =>
+                if self.has_position(ch) =>
             {
                 position_param(&ch.position, param)
             }
+            ChannelParam::Distance => (
+                Number(ch.object?.distance),
+                ValueSpec::number(range::DISTANCE),
+            ),
             ChannelParam::InvertRight
             | ChannelParam::StereoMode
             | ChannelParam::StereoWidth
@@ -811,8 +824,12 @@ impl Show {
                     ChannelParam::Fader,
                     ChannelParam::Pan,
                 ]);
-                if self.sends_to_surround(view.sends()) {
+                let ch = self.channel(id).ok();
+                if ch.is_some_and(|ch| self.has_position(ch)) {
                     base.extend(POSITION_PARAMS);
+                }
+                if ch.is_some_and(|ch| ch.object.is_some()) {
+                    base.push(ChannelParam::Distance);
                 }
                 params.extend(base.into_iter().map(|p| ParamRef::Channel(id, p)));
             }
@@ -880,7 +897,7 @@ impl Show {
     }
 
     /// True if one of `sends` feeds a surround bus: then the sending
-    /// channel has the position parameters.
+    /// channel has the position parameters (see also [`Show::has_position`]).
     pub fn sends_to_surround(&self, sends: &[crate::strip::BusSend]) -> bool {
         sends
             .iter()
@@ -956,6 +973,7 @@ impl Show {
                     ChannelParam::Pan => Slot::Number(&mut ch.pan),
                     ChannelParam::StereoMode => Slot::Mode(&mut ch.stereo_mode),
                     ChannelParam::StereoWidth => Slot::Number(&mut ch.stereo_width),
+                    ChannelParam::Distance => Slot::Number(&mut ch.object.as_mut()?.distance),
                     // The position values.
                     _ => Slot::Number(position_slot(&mut ch.position, param)),
                 }

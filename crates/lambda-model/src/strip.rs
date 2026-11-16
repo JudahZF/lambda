@@ -7,6 +7,7 @@ use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
 
 use crate::id::{BusId, ChannelId, FxId, StripRef};
+use crate::renderer::ChannelObject;
 
 /// Defines an enum that encodes as one of a set of numbers, for example a
 /// bus profile as its input count.
@@ -395,6 +396,10 @@ pub struct Channel {
     /// default.
     #[cbor(n(16), skip_if = "crate::cbor::is_default")]
     pub position: Position,
+    /// Key 37: the renderer object that the channel's position goes to.
+    /// Absent: none.
+    #[n(37)]
+    pub object: Option<ChannelObject>,
 }
 
 impl Channel {
@@ -427,6 +432,7 @@ impl Channel {
             stereo_mode: StereoMode::LeftRight,
             stereo_width: 100.0,
             position: Position::DEFAULT,
+            object: None,
         }
     }
 
