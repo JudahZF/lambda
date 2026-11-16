@@ -135,8 +135,8 @@ values = {
 ; One value for one input. A newer set for the same input and kind of
 ; value replaces one that waits. A set that the driver has not written is
 ; void 2 s after it arrived. Key 3 is the set's number: it rises with each
-; set that the host sends to one driver process, from 1. A state's done
-; (input-state key 2) answers it.
+; set that the host sends to the driver, and does not start again with a
+; new driver process. A state's done (input-state key 2) answers it.
 set = {
   0 => device-id,
   1 => u16,                                   ; the input

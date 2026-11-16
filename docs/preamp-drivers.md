@@ -336,8 +336,9 @@ installed package:
    starts, and the state goes to `Running`.
 
 If the hash fails (section 4), the driver stays off and reads `Stopped`,
-with "it was not turned on: <reason>". A driver whose package cannot run
-here reads "Cannot run", with the reason, and its "Turn on" is off. A driver that stopped reads `Stopped`,
+with "it was not turned on: <reason>". It has "Turn on" again, not
+"Start again". A driver whose package cannot run
+here reads "Cannot run", with the reason, and its "Turn on" is off. A driver that is on and stopped reads `Stopped`,
 with the reason, and has "Start again".
 
 ### 2.8 Link a preamp to its engine input

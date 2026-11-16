@@ -1311,7 +1311,9 @@ run has "Turn on" off (or "Turn off", while the host settings still have
 it on). Why a driver does not run is a warn line: "Changed
 since it was turned on: turn it on again to run the new files.", "Not for
 this platform or protocol: <reason>.", "Stopped: <reason>."; a stopped one
-also has "Start again" (`HostRequest::StartDriver`). Its counters, when not
+that the settings have on also has "Start again"
+(`HostRequest::StartDriver`), and one whose turn-on failed has "Turn on"
+again. Its counters, when not
 0, are one line (`2 dropped · 1 gains off the offer · started 3 times`;
 the starts from 2), in warn when it dropped a value or a gain was off the
 offer. Each text setting that the driver's manifest lists (the host

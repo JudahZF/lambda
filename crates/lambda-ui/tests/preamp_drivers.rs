@@ -166,7 +166,8 @@ fn driver_requests(fake: &FakeLink) -> Vec<HostRequest> {
 
 /// Each state of a driver reads in words, with the reason where it does
 /// not run, its counters when not 0, and the action that fits: Turn on,
-/// Turn off or Start again. The trust line is above the list.
+/// Turn off or Start again. A driver whose turn-on failed gets Turn on
+/// again. The trust line is above the list.
 #[test]
 fn the_driver_list_draws_each_state_with_its_words_and_actions() {
     let fake = FakeLink::new(show(Vec::new()));
@@ -189,9 +190,21 @@ fn the_driver_list_draws_each_state_with_its_words_and_actions() {
                 "Stopped box",
                 DriverState::Stopped("it exited with status 1".into()),
             ),
+            driver(
+                "refused",
+                "Refused box",
+                DriverState::Stopped("it was not turned on: the package is too large".into()),
+            ),
         ],
     ));
-    let (_ui, painted) = open_setup(&fake, Vec::new());
+    // The stopped driver is on in the settings. The refused one is not:
+    // its turn-on failed, so the host has no hash for it.
+    let stopped = DriverSettings {
+        name: "stopped".into(),
+        on: Some(lambda_protocol::PackageHash([1; 32])),
+        values: Vec::new(),
+    };
+    let (_ui, painted) = open_setup(&fake, vec![stopped]);
     assert!(shows(&painted, "Preamp drivers"));
     assert!(shows(
         &painted,
@@ -212,9 +225,21 @@ fn the_driver_list_draws_each_state_with_its_words_and_actions() {
         assert!(shows(&painted, words), "the list lacks {words:?}");
     }
     let count = |words: &str| painted.iter().filter(|line| line.text == words).count();
-    assert_eq!(count("Turn on"), 3, "off, changed and unusable");
+    assert_eq!(
+        count("Turn on"),
+        4,
+        "off, changed, unusable, and the one whose turn-on failed"
+    );
     assert_eq!(count("Turn off"), 3, "starting, running and stopped");
-    assert_eq!(count("Start again"), 1, "only the stopped driver");
+    assert_eq!(
+        count("Start again"),
+        1,
+        "only the stopped driver that is on: the host refuses it for one that is off"
+    );
+    assert!(shows(
+        &painted,
+        "Stopped: it was not turned on: the package is too large."
+    ));
 }
 
 /// Turn on needs a second click, with a line that says what it does; then

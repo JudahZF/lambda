@@ -130,10 +130,15 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, driver: &DriverReport, stored: Option<&Driv
             Token::Dim,
         );
     });
+    // A driver whose turn-on failed (its package did not hash) reads
+    // Stopped with the reason, and the settings do not have it on: it gets
+    // "Turn on" again, not "Start again", which the host refuses.
     let on = match driver.state {
         DriverState::Off | DriverState::Changed => false,
-        DriverState::Starting | DriverState::Running | DriverState::Stopped(_) => true,
-        DriverState::Unusable(_) => stored.is_some_and(|stored| stored.on.is_some()),
+        DriverState::Starting | DriverState::Running => true,
+        DriverState::Stopped(_) | DriverState::Unusable(_) => {
+            stored.is_some_and(|stored| stored.on.is_some())
+        }
     };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
@@ -162,7 +167,8 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, driver: &DriverReport, stored: Option<&Driv
             };
             send(cx, Group::Drivers, vec![change]);
         }
-        if matches!(driver.state, DriverState::Stopped(_))
+        if on
+            && matches!(driver.state, DriverState::Stopped(_))
             && action(ui, "Start again", cx.online, false).clicked()
         {
             cx.view.setup.host.sent = Some(Group::Drivers);
