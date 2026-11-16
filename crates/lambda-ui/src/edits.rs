@@ -2015,6 +2015,37 @@ mod tests {
         assert_eq!(switches(&show, kick), (false, false));
     }
 
+    /// Finding: a new bus is patched to the first free run that fits, not
+    /// only to a multiple of its channel count. On eight outputs with a
+    /// stereo main on Out 1–2, a 5.1 main takes Out 3–8.
+    #[test]
+    fn a_new_surround_main_takes_the_first_free_run() {
+        let mut show = empty_show();
+        let stereo = NewBus {
+            preset: BusPreset::Main,
+            ..NewBus::default()
+        };
+        show.apply(&add_bus(&show, stereo, 8))
+            .expect("the stereo main applies");
+        let surround = NewBus {
+            format: BusFormat::Surround51,
+            feed_main: false,
+            ..stereo
+        };
+        let edits = add_bus(&show, surround, 8);
+        show.apply(&edits).expect("the 5.1 main applies");
+        let starts: Vec<(IoChannel, BusFormat)> = (show.patch.outputs.iter())
+            .map(|patch| (patch.output, source_format(&show, patch.source)))
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                (IoChannel(0), BusFormat::Stereo),
+                (IoChannel(2), BusFormat::Surround51)
+            ]
+        );
+    }
+
     /// A pasted strip's inserts follow the copy position by position, and
     /// the input values and pan come along; a mono copy pastes onto a
     /// stereo channel at the target's width.
