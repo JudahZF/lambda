@@ -136,6 +136,9 @@ capabilities = {
                                               ; Qubit role); the show keeps its taps
   ? 41 => [* bus-format],                     ; bus formats that it runs; absent: mono and
                                               ; stereo (the Qubit role; encoders leave that out)
+  ? 62 => [+ renderer-protocol],              ; the host sends object positions to renderers
+                                              ; of these protocols; absent: it sends none,
+                                              ; and the show keeps its renderers and objects
 }
 
 ; How the engine meters the metered taps of the show (spec/dsp/meters.md).
@@ -650,6 +653,18 @@ host-report = {
   ? 8 => tstr,                                ; why connected extra devices are silent
   ? 9 => [+ preamp-report],                   ; preamp targets the backends know; absent: none
   ? 30 => compensation-report,                ; absent: no offset and nothing late
+  ? 51 => [+ renderer-report],                ; the show's renderers, in show order; absent:
+                                              ; none, or the host sends no positions
+}
+
+; What the host sent to an object renderer since the renderer's socket
+; opened (a new address or port opens a new one). UDP gives no promise of
+; arrival: sent is not received.
+renderer-report = {
+  0 => renderer-id,
+  1 => uint,                                  ; datagrams sent
+  2 => uint,                                  ; send errors
+  ? 3 => tstr,                                ; the last error; absent: none
 }
 
 ; The gain compensation of the engine inputs (architecture 8.10): when
@@ -911,13 +926,14 @@ mute-group-id = uuid
 soft-key-id = uuid
 preamp-id   = uuid
 alignment-group-id = uuid
+renderer-id = uuid
 preset-id   = uuid                            ; factory: 6c616d62-6461-8000-8000-00000000xxxx
 
 strip-ref  = [0, channel-id] / [1, bus-id]
 object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
            / [4, template-id] / [5, stream-id] / [6, layer-id] / [7, dca-id]
            / [8, mute-group-id] / [9, soft-key-id] / [30, preamp-id]
-           / [20, alignment-group-id]
+           / [20, alignment-group-id] / [51, renderer-id]
 group-ref  = [0, dca-id] / [1, mute-group-id]    ; GroupRef: Dca, Mute
 
 ; ---------------------------------------------------------------- values
@@ -943,6 +959,7 @@ ptp-domain    = uint .le 127
 packet-time   = &( ms1: 0, us125: 1 )
 receive-delay = 1..100000                     ; µs
 ip4           = bstr .size 4                  ; IPv4 address, network order
+ip-addr       = [0, ip4] / [1, bstr .size 16] ; IPv4 or IPv6 address, network order
 
 ; ---------------------------------------------------------------- show
 
@@ -972,6 +989,31 @@ show = {
   ? 22 => talkback,                           ; absent: the default talkback
   ? 24 => loudness,                           ; absent: no metered tap, no marks
   ? 43 => [* preamp],                         ; at most one per target; absent: none
+  ? 64 => [* renderer],                       ; object renderers, at most 16; absent: none
+}
+
+; An object renderer (architecture 8.5, docs/osc.md "Object renderers"):
+; an outside device that places each channel's audio, which leaves on a
+; direct output. The host sends each channel's position to the renderer
+; object that the channel names. A renderer that the host cannot reach
+; stays in the show. Edits 134 to 137 change renderers and objects.
+renderer-protocol = &( adm-osc: 0 )           ; ADM-OSC v1.0 over UDP
+
+renderer = {
+  0 => renderer-id,
+  1 => tstr,                                  ; name
+  2 => renderer-protocol,
+  3 => ip-addr,                               ; an address: the host does no name lookup
+  4 => 1..65535,                              ; UDP port
+}
+
+; The renderer object of a channel. Two channels cannot name one object of
+; a renderer. While a channel names one, it has the position parameters
+; (also with no surround send) and the distance.
+channel-object = {
+  0 => renderer-id,
+  1 => 1..65535,                              ; object number on the renderer
+  ? 2 => f32,                                 ; distance, normalised, 0..1; absent: 1
 }
 
 ; The metered taps of the show (spec/dsp/meters.md): the engine measures
@@ -1112,8 +1154,10 @@ channel = {
                                               ; (encoders leave it out)
   ? 15 => f32,                                ; stereo width, %, 0..100, stereo channel only;
                                               ; absent: 100 (encoders leave out 100)
-  ? 16 => position,                           ; for sends to a surround bus; absent: the
-                                              ; default (encoders leave it out)
+  ? 16 => position,                           ; for sends to a surround bus and the renderer
+                                              ; object; absent: the default (encoders leave
+                                              ; it out)
+  ? 37 => channel-object,                     ; absent: none
 }
 
 ; How a stereo channel reads its input sides. mid-side: left is mid, right is side.
@@ -1416,7 +1460,9 @@ channel-param = &( source: 0, trim: 1, invert-left: 2, invert-right: 3,
                    stereo-mode: 8,            ; a Number: the stereo-mode code
                    stereo-width: 9,           ; invert-right and both stereo-*: stereo only
                    azimuth: 10, elevation: 11, divergence: 12, centre-share: 13,
-                   spread: 14 )               ; the position: while a send feeds a surround bus
+                   spread: 14,                ; the position: while a send feeds a surround
+                                              ; bus or the channel names a renderer object
+                   distance: 35 )             ; while the channel names a renderer object
 bus-param     = &( mute: 0, fader: 1, pan: 2, trim: 3, invert-left: 4,
                    invert-right: 5, delay: 6,
                    follow-pan: 7 )            ; invert-right: stereo; follow-pan: not mono
@@ -1623,6 +1669,13 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
                                               ; group), fixed µs (without: automatic)
      / [85, fx-id, bool]                      ; SetFxUncompensated: true leaves the FX's
                                               ; latency out of the alignment; new plan
+     / [134, renderer]                        ; AddRenderer: at the end; no plan
+     / [135, renderer]                        ; SetRenderer: replaces the one with its ID;
+                                              ; its objects stay; no plan
+     / [136, renderer-id]                     ; RemoveRenderer: its channels name no object
+                                              ; after it; new plan
+     / [137, channel-id, ? channel-object]    ; SetChannelObject: without it, clears it;
+                                              ; new plan
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -1695,3 +1748,6 @@ model-error = [0, object-ref]                         ; DuplicateId
                                                       ; other edits in one client transaction
             / [112, bus-id, bus-id]                   ; SendFormat: a surround bus to a bus
                                                       ; of another surround format
+            / [133, renderer-id, u16]                 ; ObjectTaken: two channels name this
+                                                      ; object of the renderer
+            / [134, u32]                              ; Renderers: more than 16, the count

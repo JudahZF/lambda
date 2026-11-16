@@ -178,6 +178,8 @@ pub struct EngineControl {
     plan_config: PlanConfig,
     fx: FxKinds,
     aes67: bool,
+    /// The renderer protocols that the host sends object positions in.
+    renderers: Vec<lambda_model::RendererProtocol>,
     policy: Policy,
     costs: CostModel,
     backends: Vec<Backend>,
@@ -288,6 +290,7 @@ impl EngineControl {
             plan_config: config.plan,
             fx: config.fx,
             aes67: config.aes67,
+            renderers: Vec::new(),
             policy: config.policy,
             costs: config.costs,
             backends: config.backends,
@@ -424,6 +427,7 @@ impl EngineControl {
             plugin_editors: self.racks.as_ref().and_then(|racks| racks.editors),
             max_channel_delay_ms: lambda_dsp::base::MAX_ALIGNMENT_MS,
             bus_formats: crate::cost::BUS_FORMATS.to_vec(),
+            renderers: self.renderers.clone(),
             loudness: Some(LoudnessSupport {
                 taps: u8::try_from(MAX_LOUDNESS_TAPS).unwrap_or(u8::MAX),
                 goniometer_pairs: u16::try_from(GONIOMETER_PAIRS).unwrap_or(u16::MAX),
@@ -1936,6 +1940,12 @@ impl EngineControl {
         self.tunnel_counters = Some(counters);
     }
 
+    /// Declares the renderer protocols that the host sends object positions
+    /// in (capabilities key 62). The host calls it before it greets clients.
+    pub fn set_renderers(&mut self, protocols: &[lambda_model::RendererProtocol]) {
+        protocols.clone_into(&mut self.renderers);
+    }
+
     /// Sets the clock's AES67 offset and receive counters. Control thread.
     pub fn set_aes67_telemetry(&mut self, telemetry: Aes67Telemetry) {
         self.aes67_telemetry = Some(telemetry);
@@ -2105,6 +2115,8 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::RenameAlignmentGroup { .. }
             | Edit::SetLoudnessTap { .. }
             | Edit::SetLoudnessMarks(_)
+            | Edit::AddRenderer(_)
+            | Edit::SetRenderer(_)
     )
 }
 

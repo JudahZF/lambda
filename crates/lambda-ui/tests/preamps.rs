@@ -113,6 +113,7 @@ fn report(state: Option<PreampValues>) -> HostReport {
         devices: None,
         preamps: vec![preamp(0, true), preamp(1, false)],
         compensation: None,
+        renderers: Vec::new(),
     }
 }
 

@@ -878,6 +878,7 @@ fn param_text(show: &Show, target: ParamRef) -> (String, String) {
             ChannelParam::Divergence => "divergence",
             ChannelParam::CentreShare => "centre share",
             ChannelParam::Spread => "spread",
+            ChannelParam::Distance => "distance",
         }
         .to_owned(),
         ParamRef::Bus(_, param) => match param {

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lambda_model::{Change, ParamRef, Show};
+use lambda_model::{Change, ParamRef, Ramp, Show};
 use lambda_protocol::{
     ClientHello, ClientMessage, EngineMessage, Failure, PROTOCOL_VERSION, Request, RequestId,
     Response, Revision, StateMode, Subscribe,
@@ -38,6 +38,9 @@ enum Pending {
 pub(crate) struct Changes {
     /// The targets of committed parameter sets, in order.
     pub(crate) sets: Vec<ParamRef>,
+    /// The committed parameter sets with a ramp that is not zero, in
+    /// order: the target and the ramp.
+    pub(crate) ramps: Vec<(ParamRef, Ramp)>,
     /// A structural edit committed.
     pub(crate) edited: bool,
     /// A new show or a new snapshot: anything may differ.
@@ -101,6 +104,10 @@ impl ControlLink {
                             match delta.change {
                                 Change::Sets(sets) => {
                                     self.changes.sets.extend(sets.iter().map(|set| set.target));
+                                    self.changes.ramps.extend(sets.iter().filter_map(|set| {
+                                        let ramp = set.ramp.filter(|ramp| *ramp != Ramp::ZERO)?;
+                                        Some((set.target, ramp))
+                                    }));
                                 }
                                 Change::Edits(_) => self.changes.edited = true,
                                 Change::Show(_) => self.changes.replaced = true,

@@ -1,7 +1,8 @@
 //! Engine capabilities: what an engine runs and what it admits.
 
 use lambda_model::{
-    AlignmentGroupId, BusFormat, BusProfile, DirectTap, FxId, FxKind, PacketTime, SampleRate,
+    AlignmentGroupId, BusFormat, BusProfile, DirectTap, FxId, FxKind, PacketTime, RendererProtocol,
+    SampleRate,
 };
 use minicbor::{Decode, Encode};
 
@@ -231,6 +232,11 @@ pub struct Capabilities {
     /// ([`crate::Limit::BusFormat`]).
     #[cbor(n(41), with = "bus_formats", has_nil)]
     pub bus_formats: Vec<BusFormat>,
+    /// Key 62: the renderer protocols that the engine's host sends object
+    /// positions in. Empty (absent): it sends none, as on the Qubit role;
+    /// the show keeps its renderers and objects.
+    #[cbor(n(62), default, skip_if = "Vec::is_empty")]
+    pub renderers: Vec<RendererProtocol>,
 }
 
 /// The formats of an engine that states none: mono and stereo.

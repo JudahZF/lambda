@@ -172,6 +172,7 @@ impl FakeLink {
                 devices: None,
                 preamps: Vec::new(),
                 compensation: None,
+                renderers: Vec::new(),
             },
             fx: FxKind::ALL.to_vec(),
             local: false,
@@ -530,6 +531,7 @@ impl FakeLink {
             bus_formats: lambda_model::BusFormat::ALL.to_vec(),
             loudness: None,
             groups: FakeLink::group_latencies(show),
+            renderers: vec![lambda_model::RendererProtocol::AdmOsc],
         }
     }
 

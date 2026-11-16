@@ -335,6 +335,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 fixed: Some(192),
                 over: false,
             }],
+            renderers: vec![lambda_model::RendererProtocol::AdmOsc],
         })),
         EngineMessage::Capabilities(Box::new(Capabilities {
             kind: EngineKind::Qubit,
@@ -358,6 +359,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             bus_formats: lambda_protocol::DEFAULT_BUS_FORMATS.to_vec(),
             loudness: None,
             groups: Vec::new(),
+            renderers: Vec::new(),
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -701,6 +703,12 @@ fn engine_messages() -> Vec<EngineMessage> {
             devices: Some("Core Audio did not take Loopback Audio: its channels are silent".into()),
             preamps: vec![],
             compensation: None,
+            renderers: vec![lambda_protocol::RendererReport {
+                renderer: lambda_model::RendererId(Uuid::from_u128(0xe1)),
+                sent: 1200,
+                errors: 3,
+                last_error: Some("Connection refused (os error 111)".into()),
+            }],
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -824,6 +832,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             devices: None,
             preamps: vec![],
             compensation: None,
+            renderers: Vec::new(),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -856,6 +865,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             devices: None,
             preamps: vec![],
             compensation: None,
+            renderers: Vec::new(),
         })),
         EngineMessage::Midi(MidiPattern {
             channel: MidiChannel::new(9).unwrap(),
@@ -1066,6 +1076,14 @@ fn all_model_errors() -> Vec<ModelError> {
             from: MAIN,
             to: MAIN,
         },
+        ModelError::ObjectTaken {
+            renderer: lambda_model::RendererId(Uuid::from_u128(0xe1)),
+            number: 3,
+        },
+        ModelError::Renderers(17),
+        ModelError::NotFound(ObjectRef::Renderer(lambda_model::RendererId(
+            Uuid::from_u128(0xe1),
+        ))),
         ModelError::NotFound(ObjectRef::Layer(FRONT)),
         ModelError::OutOfRange {
             target: ParamRef::Plugin(PLUGIN, PluginParamId(u32::MAX)),
@@ -1335,6 +1353,7 @@ fn meter_views_round_trip_and_match_the_schema() {
             bus_formats: lambda_model::BusFormat::ALL.to_vec(),
             loudness: None,
             groups: Vec::new(),
+            renderers: Vec::new(),
         })),
     ];
     for message in &clients {
@@ -3027,6 +3046,7 @@ fn preamp_messages_round_trip_and_match_the_schema() {
             late_frames: 150,
             rejected: 3,
         }),
+        renderers: Vec::new(),
     }));
     round_trip(&report);
     assert_matches_schema(
@@ -3233,4 +3253,69 @@ fn bus_formats_round_trip_and_match_the_schema() {
         *code = 4;
     }
     assert!(cbor::decode::<Edit>(&bytes).is_err());
+}
+
+/// Object renderers (plan E2): a show with renderers (IPv4 and IPv6) and
+/// channel objects, the four edits, a channel param of the distance and
+/// the capability and host report keys match the schema. A show without
+/// renderers has neither new key.
+#[test]
+fn renderer_messages_round_trip_and_match_the_schema() {
+    use lambda_model::{ChannelObject, Renderer, RendererId, RendererProtocol};
+    use std::net::{IpAddr, Ipv6Addr};
+    let plain = cbor::encode(&example_show());
+    let room = RendererId(Uuid::from_u128(0xe1));
+    let renderer = |id, address| Renderer {
+        id,
+        name: "Room".into(),
+        protocol: RendererProtocol::AdmOsc,
+        address,
+        port: NonZeroU16::new(4001).unwrap(),
+    };
+    let mut show = example_show();
+    let near = ChannelObject {
+        distance: 0.25,
+        ..ChannelObject::new(room, NonZeroU16::new(2).unwrap())
+    };
+    let edits = vec![
+        Edit::AddRenderer(renderer(room, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))),
+        Edit::AddRenderer(renderer(
+            RendererId(Uuid::from_u128(0xe2)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        )),
+        Edit::SetChannelObject {
+            channel: KICK,
+            object: Some(ChannelObject::new(room, NonZeroU16::new(1).unwrap())),
+        },
+        Edit::SetChannelObject {
+            channel: VOX,
+            object: Some(near),
+        },
+    ];
+    show.apply(&edits).unwrap();
+    round_trip(&show);
+    let bytes = cbor::encode(&show);
+    assert_matches_schema("show", &bytes, "a show with renderers");
+    assert!(bytes.len() > plain.len());
+
+    let more = vec![
+        Edit::SetRenderer(renderer(room, IpAddr::V4(Ipv4Addr::LOCALHOST))),
+        Edit::SetChannelObject {
+            channel: KICK,
+            object: None,
+        },
+        Edit::RemoveRenderer(room),
+    ];
+    let all: Vec<Edit> = edits.into_iter().chain(more).collect();
+    for edit in &all {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&all), "renderer edits");
+    let distance = ParamSet {
+        target: ParamRef::Channel(VOX, ChannelParam::Distance),
+        value: ParamValue::Number(0.5),
+        ramp: Ramp::from_ms(500),
+    };
+    round_trip(&distance);
+    assert_matches_schema("param-set", &cbor::encode(&distance), "a distance set");
 }
