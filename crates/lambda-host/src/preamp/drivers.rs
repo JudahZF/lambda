@@ -7,18 +7,27 @@
 //! host settings say which drivers are on, each with the hash of its
 //! package when the operator turned it on, and its setting values
 //! (`HostSettings::drivers`). [`Drivers::follow`] runs on each control
-//! pass: it lists the packages again every [`SCAN_EVERY`], starts a
-//! [`Supervisor`] for each driver that is on, usable and unchanged, adds
-//! its [`DriverBackend`] to [`Preamps`], and stops and removes one that is
-//! turned off, removed, changed or given new settings (which start it
-//! again). It builds the driver part of the host report.
+//! pass: it asks for a new list of the packages every [`SCAN_EVERY`],
+//! starts a [`Supervisor`] for each driver that is on, usable and
+//! unchanged, adds its [`DriverBackend`] to [`Preamps`], and stops and
+//! removes one that is turned off, removed, changed or given new settings
+//! (which start it again). It builds the driver part of the host report.
+//!
+//! **No disk I/O on the control thread.** A worker thread lists the
+//! packages, reads their manifests and hashes a package that the operator
+//! turns on; its results arrive at a later pass. Until the hash of a
+//! `DriverOn` arrives, the driver reads "starting"; the hash then goes into
+//! the settings, and the host saves them. Each start copies the package
+//! to `preamp-driver-run/<name>/` and checks and runs the copy, on the
+//! supervisor's start thread ([`package::copy_for_run`]).
 //!
 //! A driver's own files go to `preamp-driver-state/<name>/`, outside the
 //! hashed package folder; the hello gives that directory.
 
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use lambda_model::{PreampTarget, PreampValue};
@@ -41,8 +50,65 @@ pub const PACKAGES_DIR: &str = "preamp-drivers";
 /// The folder of the drivers' own files in the data directory.
 pub const STATE_DIR: &str = "preamp-driver-state";
 
+/// The folder of the drivers' run copies in the data directory.
+pub const RUN_DIR: &str = "preamp-driver-run";
+
 fn lock(supervisor: &Mutex<Supervisor>) -> MutexGuard<'_, Supervisor> {
     supervisor.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A job of the disk worker.
+enum Job {
+    /// List the packages.
+    Scan,
+    /// Hash the package `name` in `folder`, for its `DriverOn`.
+    Hash { name: String, folder: PathBuf },
+}
+
+/// What the disk worker hands back.
+enum Answer {
+    Scanned(Vec<Package>),
+    Hashed {
+        name: String,
+        hash: Result<PackageHash, String>,
+    },
+}
+
+/// The thread that does the drivers' disk I/O, off the control thread.
+/// It ends when its job queue closes.
+struct Worker {
+    jobs: Sender<Job>,
+    answers: Receiver<Answer>,
+}
+
+impl Worker {
+    fn start(root: PathBuf) -> Option<Self> {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let (give, answers) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("lambda-driver-disk".into())
+            .spawn(move || {
+                for job in queue {
+                    let answer = match job {
+                        Job::Scan => Answer::Scanned(package::scan(&root)),
+                        Job::Hash { name, folder } => Answer::Hashed {
+                            name,
+                            hash: package::hash(&folder),
+                        },
+                    };
+                    if give.send(answer).is_err() {
+                        return;
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => Some(Self { jobs, answers }),
+            Err(error) => {
+                eprintln!("preamp drivers: the disk worker did not start: {error}");
+                None
+            }
+        }
+    }
 }
 
 /// The preamp backend of one driver: its supervisor, which [`Drivers`]
@@ -82,10 +148,17 @@ struct Running {
 /// The installed driver packages and the drivers that run. Control
 /// thread.
 pub struct Drivers {
-    /// `preamp-drivers/` of the data directory.
-    root: PathBuf,
     /// `preamp-driver-state/` of the data directory.
     state_root: PathBuf,
+    /// `preamp-driver-run/` of the data directory.
+    run_root: PathBuf,
+    worker: Option<Worker>,
+    /// True while a scan is asked for and not answered.
+    scanning: bool,
+    /// The drivers turned on whose hash the worker makes.
+    approving: Vec<String>,
+    /// The drivers whose `DriverOn` failed, with the reason.
+    refused: Vec<(String, String)>,
     /// The supervisors' times run this many times faster: for tests.
     scale: u32,
     packages: Vec<Package>,
@@ -111,8 +184,12 @@ impl Drivers {
     /// times faster (0 and 1: real time); only tests set it.
     pub fn new(data: &std::path::Path, scale: u32) -> Self {
         Self {
-            root: data.join(PACKAGES_DIR),
+            worker: Worker::start(data.join(PACKAGES_DIR)),
             state_root: data.join(STATE_DIR),
+            run_root: data.join(RUN_DIR),
+            scanning: false,
+            approving: Vec::new(),
+            refused: Vec::new(),
             scale: scale.max(1),
             packages: Vec::new(),
             scanned: None,
@@ -142,6 +219,7 @@ impl Drivers {
             folder: package.folder.clone(),
             run: manifest.run.clone(),
             state_dir: self.state_root.join(&package.name),
+            run_dir: self.run_root.join(&package.name),
             hash: entry.on?,
             settings: (manifest.settings.iter())
                 .map(|setting| SettingValue {
@@ -152,23 +230,30 @@ impl Drivers {
         })
     }
 
-    /// One pass at `now`: lists the packages when due, stops each driver
-    /// that must not run, starts each that is on and does not run, and
-    /// builds the report. A new backend starts with the role `in_control`.
+    /// One pass at `now`: takes the worker's answers (a new list of the
+    /// packages, the hash of a driver turned on, which goes into
+    /// `settings`), asks for a new list when due, stops each driver that
+    /// must not run, starts each that is on and does not run, and builds
+    /// the report. A new backend starts with the role `in_control`.
+    /// Returns true if `settings` changed: the host saves them.
     pub fn follow(
         &mut self,
-        settings: &[DriverSettings],
+        settings: &mut Vec<DriverSettings>,
         in_control: bool,
         preamps: &mut Preamps,
         now: Instant,
-    ) {
-        if self
-            .scanned
-            .is_none_or(|at| now.saturating_duration_since(at) >= SCAN_EVERY)
+    ) -> bool {
+        let saved = self.take_answers(settings);
+        if !self.scanning
+            && self
+                .scanned
+                .is_none_or(|at| now.saturating_duration_since(at) >= SCAN_EVERY)
+            && let Some(worker) = &self.worker
         {
             self.scanned = Some(now);
-            self.packages = package::scan(&self.root);
+            self.scanning = worker.jobs.send(Job::Scan).is_ok();
         }
+        let settings: &[DriverSettings] = settings;
         self.reaping.retain(|thread| !thread.is_finished());
         self.changed
             .retain(|(name, hash)| on_hash(settings, name) == Some(*hash));
@@ -220,6 +305,51 @@ impl Drivers {
             });
         }
         self.report = self.build_report(settings, preamps);
+        saved
+    }
+
+    /// Takes the answers of the worker. A hash of a driver that is still
+    /// being turned on goes into `settings`; returns true then.
+    fn take_answers(&mut self, settings: &mut Vec<DriverSettings>) -> bool {
+        let mut saved = false;
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        while let Ok(answer) = worker.answers.try_recv() {
+            match answer {
+                Answer::Scanned(packages) => {
+                    self.packages = packages;
+                    self.scanning = false;
+                }
+                Answer::Hashed { name, hash } => {
+                    if !self.approving.contains(&name) {
+                        continue;
+                    }
+                    self.approving.retain(|other| *other != name);
+                    match hash {
+                        Ok(hash) => {
+                            if !settings.iter().any(|entry| entry.name == name) {
+                                settings.push(DriverSettings {
+                                    name: name.clone(),
+                                    on: None,
+                                    values: Vec::new(),
+                                });
+                            }
+                            if let Some(entry) = settings.iter_mut().find(|e| e.name == name) {
+                                entry.on = Some(hash);
+                                saved = true;
+                            }
+                            // The operator approves the package as it is
+                            // now, also one that changed back to the hash
+                            // it had.
+                            self.changed.retain(|(changed, _)| *changed != name);
+                        }
+                        Err(why) => self.refused.push((name, why)),
+                    }
+                }
+            }
+        }
+        saved
     }
 
     fn build_report(&self, settings: &[DriverSettings], preamps: &Preamps) -> Vec<DriverReport> {
@@ -230,8 +360,20 @@ impl Drivers {
                     |manifest| (manifest.title.clone(), manifest.version.clone()),
                 );
                 let running = self.running.iter().find(|run| run.name == package.name);
+                let refused = (self.refused.iter()).find(|(name, _)| *name == package.name);
                 let (state, starts, dropped) = match (package.unusable(), running) {
                     (Some(why), _) => (DriverState::Unusable(why), 0, 0),
+                    (None, None) if self.approving.contains(&package.name) => {
+                        (DriverState::Starting, 0, 0)
+                    }
+                    (None, None) if refused.is_some() => {
+                        let why = refused.map(|(_, why)| why.as_str()).unwrap_or_default();
+                        (
+                            DriverState::Stopped(format!("it was not turned on: {why}")),
+                            0,
+                            0,
+                        )
+                    }
                     (None, Some(run)) => {
                         let supervisor = lock(&run.supervisor);
                         let (starts, dropped) = supervisor.counts();
@@ -272,28 +414,31 @@ impl Drivers {
         &self.report
     }
 
-    /// Applies a driver change to the host settings' `drivers`:
-    /// `DriverOn` takes the hash of the package as it is now, and
-    /// `DriverSetting` sets one text value (an empty one removes it). The
-    /// next pass starts, starts again or stops the driver.
+    /// Applies a driver change to the host settings' `drivers`, against
+    /// the last list of the packages, with no disk I/O. `DriverOn` asks the
+    /// worker for the hash of the package as it is now: the driver reads
+    /// "starting", and a later [`Drivers::follow`] stores the hash, or
+    /// reports why it failed. `DriverSetting` sets one text value (an empty
+    /// one removes it). A later pass starts, starts again or stops the
+    /// driver.
     ///
     /// # Errors
     ///
-    /// The package is not installed, cannot run here or does not hash; the
-    /// key is not in its manifest; the value is longer than 128 bytes; or
-    /// `change` is no driver change.
+    /// The package is not in the last list or cannot run here; the key is
+    /// not in its manifest; the value is longer than 128 bytes; the worker
+    /// does not run; or `change` is no driver change.
     pub fn change(
         &mut self,
         settings: &mut Vec<DriverSettings>,
         change: &HostChange,
     ) -> Result<(), String> {
-        self.packages = package::scan(&self.root);
         let (HostChange::DriverOn { name, .. } | HostChange::DriverSetting { name, .. }) = change
         else {
             return Err("not a preamp driver change".into());
         };
         let package = (self.package(name))
-            .ok_or_else(|| format!("no preamp driver package {name:?} is installed"))?;
+            .ok_or_else(|| format!("no preamp driver package {name:?} is installed"))?
+            .clone();
         if !settings.iter().any(|entry| entry.name == *name) {
             settings.push(DriverSettings {
                 name: name.clone(),
@@ -309,12 +454,26 @@ impl Drivers {
                 if let Some(why) = package.unusable() {
                     return Err(why);
                 }
-                entry.on = Some(package::hash(&package.folder)?);
-                // The operator approves the package as it is now, also one
-                // that changed back to the hash it had.
-                self.changed.retain(|(changed, _)| changed != name);
+                let worker =
+                    (self.worker.as_ref()).ok_or("the drivers' disk worker does not run")?;
+                let job = Job::Hash {
+                    name: name.clone(),
+                    folder: package.folder.clone(),
+                };
+                worker
+                    .jobs
+                    .send(job)
+                    .map_err(|_| "the drivers' disk worker stopped")?;
+                self.refused.retain(|(refused, _)| refused != name);
+                if !self.approving.contains(name) {
+                    self.approving.push(name.clone());
+                }
             }
-            HostChange::DriverOn { on: false, .. } => entry.on = None,
+            HostChange::DriverOn { on: false, .. } => {
+                entry.on = None;
+                self.approving.retain(|approving| approving != name);
+                self.refused.retain(|(refused, _)| refused != name);
+            }
             HostChange::DriverSetting { key, value, .. } => {
                 let known = (package.manifest.as_ref()).is_ok_and(|manifest| {
                     manifest.settings.iter().any(|setting| setting.key == *key)
@@ -380,5 +539,173 @@ impl Drop for Drivers {
         for thread in self.reaping.drain(..) {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+
+    /// A data directory with the package `name`: a manifest for this host
+    /// and a program file that is no program.
+    fn data_with(test: &str, names: &[&str]) -> PathBuf {
+        let data =
+            std::env::temp_dir().join(format!("lambda-drivers-{test}-{}", uuid::Uuid::now_v7()));
+        for name in names {
+            let folder = data.join(PACKAGES_DIR).join(name);
+            fs::create_dir_all(folder.join("bin")).unwrap();
+            let platform = lambda_preamp_driver::Platform::current().unwrap().as_str();
+            let manifest = format!(
+                r#"{{"name": "{name}", "title": "T", "version": "1", "protocol": 1, "platform": "{platform}", "run": "bin/x"}}"#
+            );
+            fs::write(folder.join("driver.json"), manifest).unwrap();
+            fs::write(folder.join("bin/x"), b"not a program").unwrap();
+        }
+        data
+    }
+
+    fn state_of(drivers: &Drivers, name: &str) -> Option<DriverState> {
+        (drivers.report().iter())
+            .find(|report| report.name == name)
+            .map(|report| report.state.clone())
+    }
+
+    /// Passes until `ready`, at most 5 s.
+    fn until(
+        drivers: &mut Drivers,
+        settings: &mut Vec<DriverSettings>,
+        mut ready: impl FnMut(&Drivers, &[DriverSettings]) -> bool,
+    ) {
+        let mut preamps = Preamps::default();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !ready(drivers, settings) {
+            assert!(Instant::now() < end, "timed out");
+            drivers.follow(settings, true, &mut preamps, Instant::now());
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Review finding 7: discovery never blocks the control thread and
+    /// opens only regular files. A FIFO named `driver.json` with no writer
+    /// (an open of it would block) and a manifest over 64 KiB are listed
+    /// as unusable with the reason; each pass returns at once.
+    #[test]
+    fn a_fifo_manifest_does_not_block_the_control_pass() {
+        let data = data_with("fifo", &["big", "good"]);
+        let fifo = data.join(PACKAGES_DIR).join("fifo");
+        fs::create_dir_all(&fifo).unwrap();
+        let made = Command::new("mkfifo")
+            .arg(fifo.join("driver.json"))
+            .status();
+        assert!(made.unwrap().success(), "mkfifo");
+        let big = data.join(PACKAGES_DIR).join("big/driver.json");
+        fs::write(&big, vec![b' '; 70 * 1024]).unwrap();
+
+        let (done, passes) = mpsc::channel();
+        let root = data.clone();
+        thread::spawn(move || {
+            let mut drivers = Drivers::new(&root, 1);
+            let mut settings = Vec::new();
+            until(&mut drivers, &mut settings, |drivers, _| {
+                drivers.report().len() == 3
+            });
+            let states: Vec<_> = ["big", "fifo", "good"]
+                .iter()
+                .map(|name| state_of(&drivers, name))
+                .collect();
+            let _ = done.send(states);
+        });
+        let states = passes
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the control pass blocked");
+        assert!(
+            matches!(&states[0], Some(DriverState::Unusable(why)) if why.contains("64 KiB")),
+            "{states:?}"
+        );
+        assert!(
+            matches!(&states[1], Some(DriverState::Unusable(why)) if why.contains("not a regular file")),
+            "{states:?}"
+        );
+        assert_eq!(states[2], Some(DriverState::Off));
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    /// Review finding 9: `DriverOn` hashes the package on the worker, not
+    /// in the change: the change returns at once, also for a package that
+    /// does not hash, and the driver reads "starting" until the answer.
+    /// A failed hash leaves the driver off with the reason; a good one goes
+    /// into the settings (the caller saves them).
+    #[test]
+    fn turning_a_driver_on_hashes_off_the_control_thread() {
+        let data = data_with("on", &["one"]);
+        let program = data.join(PACKAGES_DIR).join("one/bin/x");
+        let mut drivers = Drivers::new(&data, 1);
+        let mut settings = Vec::new();
+        until(&mut drivers, &mut settings, |drivers, _| {
+            !drivers.report().is_empty()
+        });
+
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = fs::File::open(&program).is_err();
+        let on = HostChange::DriverOn {
+            name: "one".into(),
+            on: true,
+        };
+        if unreadable {
+            drivers.change(&mut settings, &on).unwrap();
+            assert!(
+                settings.iter().all(|entry| entry.on.is_none()),
+                "no hash yet"
+            );
+            until(
+                &mut drivers,
+                &mut settings,
+                |drivers, _| matches!(state_of(drivers, "one"), Some(DriverState::Stopped(why)) if why.contains("not turned on")),
+            );
+            assert!(settings.iter().all(|entry| entry.on.is_none()), "still off");
+        }
+
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o644)).unwrap();
+        drivers.change(&mut settings, &on).unwrap();
+        let mut preamps = Preamps::default();
+        drivers.follow(&mut settings, true, &mut preamps, Instant::now());
+        let hash = package::hash(&data.join(PACKAGES_DIR).join("one")).unwrap();
+        until(&mut drivers, &mut settings, |drivers, settings| {
+            let stored = settings.iter().any(|entry| entry.on == Some(hash));
+            if !stored {
+                assert_eq!(state_of(drivers, "one"), Some(DriverState::Starting));
+            }
+            stored
+        });
+        drop(drivers);
+        fs::remove_dir_all(data).unwrap();
+    }
+
+    /// The package size limit (review finding 8): a package over 128 MiB
+    /// does not hash and gets no run copy, with the reason. The file is
+    /// sparse: nothing of it is read.
+    #[test]
+    fn a_package_over_the_size_limit_does_not_hash_or_copy() {
+        let data = data_with("size", &["huge"]);
+        let folder = data.join(PACKAGES_DIR).join("huge");
+        let file = fs::File::create(folder.join("blob")).unwrap();
+        file.set_len(package::MAX_PACKAGE_BYTES).unwrap();
+        let why = package::hash(&folder).unwrap_err();
+        assert!(why.contains("128 MiB"), "{why}");
+        let run = data.join(RUN_DIR).join("huge");
+        assert!(
+            package::copy_for_run(&folder, &run)
+                .unwrap_err()
+                .contains("128 MiB")
+        );
+        assert!(!Path::new(&run).exists() || fs::read_dir(&run).unwrap().next().is_none());
+        fs::remove_dir_all(data).unwrap();
     }
 }

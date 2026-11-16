@@ -1653,12 +1653,17 @@ impl ControlLoop {
             self.phonon_draft = Some(Weak::new());
         }
         let drivers = self.drivers.report().to_vec();
-        (self.drivers).follow(
-            &self.context.settings.drivers,
+        let approved = (self.drivers).follow(
+            &mut self.context.settings.drivers,
             in_control,
             &mut self.preamps,
             now,
         );
+        // A driver that the operator turned on got its package hash: save
+        // it. A failed save keeps it for this run.
+        if approved {
+            let _ = self.context.settings.save(&self.context.paths);
+        }
         // An action whose preamp is on another target now (a move after the
         // edit) is dropped: it must not switch the new target. The report
         // gives the difference there.
