@@ -66,8 +66,9 @@ types, the [`Driver`] trait, [`run`] for `main`, and a test harness.
 ### 2.2 The trait
 
 A driver implements three functions of the [`Driver`] trait: `devices`,
-`read` and `write`. Two more have defaults: `boot` (no boot number) and
-`clock` (real time). The crate calls them from one thread. It owns the
+`read` and `write`. Three more have defaults: `read_all` (not supported),
+`boot` (no boot number) and `clock` (real time). The crate calls them from
+one thread. It owns the
 order of reads and writes, the checks before a write and every message
 (section 3).
 
@@ -216,6 +217,15 @@ What each function must do:
   is the longest time that the box mutes an input after a write.
 - `read` reads one input from the box. It returns an error when the box
   does not answer; the crate then reports the input as "does not answer".
+- `read_all` is optional. Implement it for a box that answers one request
+  with all its inputs (a DT's "get all", section 9): it returns
+  `Some(Ok(...))` with the number and the values of each input, or
+  `Some(Err(...))` when the box does not answer. The crate then reads a
+  box in one request for its periodic reads, not in one request for each
+  input. It still reads with `read` just before a write, and it reads with
+  `read` an input that the answer leaves out. The default returns `None`:
+  the crate reads input by input. The SB8 has no such command, so this
+  driver keeps the default.
 - `write` writes one value. `read` is what `Driver::read` gave for this
   input just before. A box that writes a whole record sends
   `read.with(value)`. Do not retry: the host does.
@@ -235,10 +245,15 @@ the host's hello, answers with the driver's hello, then calls your `make`
 function (here `AcmeDriver::from_hello`) with the hello: the settings and
 the state directory. When `make` returns an error, `run` writes it to
 standard error and the program exits with a failure. The engine's log then
-has the line `preamp driver acme-sb8: acme-sb8: a message that does not
-match the schema: <your text>` (the crate words a `make` error as a schema
-error). Setup shows the driver as stopped, with the reason, and the host
-starts it again after its back-off (section 6).
+has the line `preamp driver acme-sb8: acme-sb8: the driver could not
+start: <your text>`. Setup shows the driver as stopped ("the driver
+exited …"), and the host starts it again after its back-off (section 6).
+
+When the host's hello does not list the crate's protocol number (1), `run`
+answers with the driver's hello, writes `acme-sb8: the host supports
+protocols [...], and this driver speaks protocol 1` to standard error and
+exits with a failure. It does this before it calls `make`, so the driver
+writes to no box.
 
 ### 2.4 The manifest
 
@@ -266,7 +281,8 @@ Section 4 gives every field.
 cargo build --release -p acme-sb8-driver
 ```
 
-The program must run on the engine's machine as it is, from its folder:
+The program must run on the engine's machine as it is, from a copy of its
+folder:
 
 - A program for one platform only. The manifest names it (section 4).
 - On NixOS a program that a normal Linux build makes does not run: it
@@ -274,8 +290,13 @@ The program must run on the engine's machine as it is, from its folder:
   have. Build it static (for example for the target
   `x86_64-unknown-linux-musl`), or build it with Nix so that its store
   paths are on the machine.
-- The program may load files from its package folder (a link inside the
-  folder counts). The host refuses a link that leaves the folder.
+- The host runs the program from a run copy of the package (section 6),
+  and the copy is its working directory. The program may load the other
+  files of its package by a path relative to its working directory or to
+  its own program file. The host refuses a link that leaves the folder.
+  It copies a link as it is, so use relative links: an absolute link in
+  the copy names the original folder, which is outside the copy, and the
+  start fails.
 
 ### 2.6 Install
 
@@ -307,12 +328,16 @@ installed package:
 2. Under it is one text field for each setting of the manifest, labelled
    with its title: `Box address (IP:port)`. Type the value and press Enter.
    The host stores it (`HostChange::DriverSetting`).
-3. Click "Turn on", then "Confirm turn on". The host takes the hash of the
-   package files as they are now (`HostChange::DriverOn`).
-4. The state goes to `Starting`, then `Running`.
+3. Click "Turn on", then "Confirm turn on" (`HostChange::DriverOn`). The
+   first click arms this driver in its state now. If its state changes
+   before the second click, the arm goes, and you click "Turn on" again.
+4. The host takes the hash of the package files as they are now, on a
+   worker thread. Meanwhile the state is `Starting`. Then the driver
+   starts, and the state goes to `Running`.
 
-A driver whose package cannot run here reads "Cannot run", with the
-reason, and its "Turn on" is off. A driver that stopped reads `Stopped`,
+If the hash fails (section 4), the driver stays off and reads `Stopped`,
+with "it was not turned on: <reason>". A driver whose package cannot run
+here reads "Cannot run", with the reason, and its "Turn on" is off. A driver that stopped reads `Stopped`,
 with the reason, and has "Start again".
 
 ### 2.8 Link a preamp to its engine input
@@ -347,13 +372,15 @@ off. Each rule has its reason.
 | --- | --- |
 | The crate writes to a box only as the answer to a Set, and only the value in that Set. | A driver that "syncs" a box at start, or the driver of the engine that follows, would change levels with no operator action. |
 | No write before the first `InControl` that is true. Each `InControl`, also a repeated one, voids every Set that is not written yet. | The engine that follows must not write. A Set must not outlive a change of role or of ownership. |
-| The crate reads standard input on its own thread and stamps each Set when it arrives. A Set that is not written is void 2 s after it arrived (`SET_LIFE`). | A busy driver cannot make an old Set look new. |
+| The host's hello must list protocol 1. If it does not, the crate answers with the driver's hello, writes the reason to standard error and exits with a failure, before it calls `make`. | A driver that does not share the host's protocol writes to no box. |
+| The crate reads standard input on its own thread. That thread applies each message at the moment that it decodes it, under one lock: the role, the void of an `InControl`, a new Set with its arrival time, and the replacement of an older Set. A Set that is not written is void 2 s after it arrived (`SET_LIFE`). | A busy driver cannot make an old Set look new, and the check before a write sees every message that the crate has read. |
 | A newer Set for the same input and kind of value replaces one that waits. | "48 V on" that waits, then "48 V off", must leave the box off. |
 | The Sets of one input go one after the other. After a write, the next write for that input waits for a read that shows the written value, or for more than the box's longest mute (plus 250 ms, `MUTE_MARGIN`) after the write. The 2 s life does not end this wait. | Two whole-record writes that overlap undo each other: "48 V off", then a gain write built from a read that still shows 48 V on. A box can show the old record until its mute ends. |
 | After the driver starts, no write to a box until more than its longest mute (plus 250 ms) has passed. | A driver that starts again does not know that a write of the old process still mutes. It would read the old record and write 48 V back. |
-| Each write comes after a read of the input. The one check before the write (in control, not voided, not expired) comes after that read, with every message that arrived during it. | A write builds on the box's own record, and a role change during the read stops the write. |
-| A state comes only from `Driver::read`, sent at once after each write, and the crate does not wait for the box to settle. | The host counts a value as set only from a state. A driver that waited would get the value again, because the host retries after 1 s. The offer gives the pad's settle time, and the host waits for it. |
-| A Device message when a box is found or changes. A state of each input within 1 s of its announcement and then about every second (`POLL_EVERY`). "Does not answer" when a read fails. | The host shows an input as Offline after 10 s with no state, so a driver that hangs cannot show old values as live. |
+| Each write comes after a read of the input with `Driver::read`, made just before it. The check before the write (in control, not voided, not replaced, not expired) and the write itself hold the same lock as the input thread. The limit that remains: a message that is still in the pipe (sent by the host, not read yet) is not in the check. | A write builds on the box's own record. A role change or a newer Set that the crate has read stops the write, also one that arrived during the read. |
+| Each input of a state carries `done`: the newest Set number for that input such that every Set for it up to that number is over. A Set is over when it was written and a read then showed its value (or its turn ended after the box's longest mute), or when it was dropped: replaced, expired or voided. `done` is taken at the same moment as the read of the values. The crate reads the input of an expired Set again at once. | During a mute a box still shows its old record, so a state that happens to show the wanted value does not prove that the Set landed. The host confirms a value only from a state whose `done` reaches its Set (section 6). |
+| A state comes only from `Driver::read` or `Driver::read_all`, sent at once after each write, and the crate does not wait for the box to settle. | The host counts a value as set only from a state. A driver that waited would get the value again, because the host retries after 1 s. The offer gives the pad's settle time, and the host waits for it. |
+| A Device message when a box is found or changes. A state of each input within 1 s of its announcement and then about every second (`POLL_EVERY`). These periodic reads use `Driver::read_all` when the driver has it. "Does not answer" when a read fails. | The host shows an input as Offline after 10 s with no state, so a driver that hangs cannot show old values as live. |
 | The empty state about every second while the driver knows no box. | A driver that sends nothing for 10 s is stopped. A driver that waits for its box is not silent. |
 | A Set for an input that the driver did not announce is dropped, with a line on standard error. A box that breaks a limit (section 5.4) is left out, with a line on standard error. | The host sends Sets only for announced inputs. |
 
@@ -364,7 +391,7 @@ or hearing.
 
 | Rule | Why |
 | --- | --- |
-| `read` reads the box. It never answers from the driver's own copy of a Set, from a cache, or from the echo of a write. | The host counts a value as set only from a state. Many boxes echo a write before it is in effect. |
+| `read` and `read_all` read the box. They never answer from the driver's own copy of a Set, from a cache, or from the echo of a write. | The host counts a value as set only from a state. Many boxes echo a write before it is in effect. |
 | For a box that writes a whole record, `write` sends `read.with(value)`: every other field exactly as the read just before gave it. | A stale copy would switch 48 V on again after someone switched it off at the box. Two controllers that write in the same instant can still collide: a box that writes a whole record cannot arbitrate. |
 | The device ID comes from the hardware: a serial number or a MAC address. It does not change when the box is renamed. The name is for display. | The show names a box by its device ID. With the name as the ID, a rename orphans every preamp of the box, and two boxes that swap names swap their values. |
 | A boot number comes from the box. A box without one gives `None`. Never count the driver's own starts. | The host switches phantom power again by itself only after a box boots, and only with a boot number. A driver that starts again is not a box that booted. |
@@ -372,14 +399,17 @@ or hearing.
 | `pad_settle_ms` in the offer is the time that a pad change takes to settle. | The host waits that time after a pad change before it sends a change that raises the level. |
 | Each `read` and `write` returns in well under a second, also when the box is gone: use timeouts. All reads of one pass end well within 5 s. | The crate reads every input once a second from one thread. A slow pass delays every state, and the host shows the inputs Offline after 10 s. |
 | Exit within 1 s when standard input closes. [`run`] does this when your functions return. | The host closes the input to stop a driver, waits 1 s, then kills it. |
-| Do not write into the package folder. Use the state directory of the hello (`HostHello::state_dir`). The program's working directory is the package folder, so a relative path writes into it. | The host hashes every file of the package at each start. A file that changes turns the driver off until the operator turns it on again. |
+| Do not write into the package folder or into the working directory. Use the state directory of the hello (`HostHello::state_dir`). The working directory is the run copy of the package, so a relative path writes into the copy. | The host removes the run copy at the next start, so a file written there is lost. A file that changes in the package folder changes its hash: the driver is off at its next start until the operator turns it on again. |
 | Write diagnostics to standard error, one line each. Never write to standard output. | Standard output carries the messages. Standard error goes to the engine's log, with the driver's name, a line at most 512 bytes. |
 
 ## 4. The package and the manifest
 
 A package is a folder of `<data directory>/preamp-drivers/`. It holds
-`driver.json` (at most 64 KiB) and the program. The host lists at most 64
-packages, by name.
+`driver.json` (a regular file of at most 64 KiB) and the program. All its
+files together are at most 128 MiB. The host lists at most 64 packages,
+by name. A worker thread lists the packages, reads their manifests and
+makes their hashes, so the control loop does not scan, read or hash a
+package.
 
 | Field | Content |
 | --- | --- |
@@ -404,9 +434,19 @@ longer lists; Setup shows it labelled with its key.
 **The hash.** When the operator turns a driver on (`HostChange::DriverOn`),
 the host takes the SHA-256 of the package: every entry of the folder in the
 order of its relative path, a file as its path and its contents, a link as
-its path and the path that it names. Each start of the driver, also a
-start after a fault, hashes the package again. The host stores the hash in
+its path and the path that it names. The worker makes the hash; the
+driver reads `Starting` until it is done. The host then stores the hash in
 the `drivers` file of the data directory.
+
+**The run copy.** At each start, also a start after a fault, the host
+removes the older run copy and copies the package to a new folder under
+`<data directory>/preamp-driver-run/<name>/`. It hashes the copy, compares
+that hash with the hash that the operator approved, and runs the program
+of the copy. So what runs is exactly what was hashed, also when an update
+replaces the program between the hash and the start. The copy guards
+against a package that changes under a running system. It does not guard
+against another program with the engine's rights, which can change the
+copy too.
 
 **What turns a driver off, or keeps it off:**
 
@@ -415,12 +455,15 @@ the `drivers` file of the data directory.
   driver is off with the state `Changed`, until the operator turns it on
   again. This is also true when the files later return to how they were.
 - The package cannot run here (state `Unusable`, with the reason): the
-  manifest does not read or breaks a rule, it names another platform, or
-  its protocol is not 1.
+  manifest does not read or breaks a rule (also a `driver.json` that is
+  not a regular file or is larger than 64 KiB), it names another platform,
+  or its protocol is not 1.
 - The hash fails: a link leaves the folder, an entry is not a file, a link
-  or a folder, or the package has more than 10 000 files. The host refuses
-  `DriverOn`. At a start, the start fails with the reason, as a driver
-  that stopped, and the back-off follows.
+  or a folder, a file changes while the host reads it, the package has
+  more than 10 000 files, or its files are larger than 128 MiB together.
+  When the operator turns the driver on, it stays off and reads `Stopped`
+  with "it was not turned on: <reason>". At a start, the start fails with
+  the reason, as a driver that stopped, and the back-off follows.
 
 ## 5. The messages
 
@@ -442,10 +485,10 @@ to the host. The CDDL rule of each body is in
 | --- | --- | --- | --- | --- |
 | 0 | Hello | host | 0: the protocol numbers that the host supports (`[1]`). 1: the settings, `[key, value]` pairs, in the manifest's order. 2: the state directory, `<data directory>/preamp-driver-state/<name>/`. | `HostHello` |
 | 1 | InControl | host | 0: true on the engine in control, false on the engine that follows. | `HostMessage::InControl` |
-| 2 | Set | host | 0: the device ID. 1: the input. 2: the value: `[0, gain dB]`, `[1, pad]`, `[2, 48 V]` or `[3, high-pass Hz]` (`[3]`: off). | `Set`, `Value` |
+| 2 | Set | host | 0: the device ID. 1: the input. 2: the value: `[0, gain dB]`, `[1, pad]`, `[2, 48 V]` or `[3, high-pass Hz]` (`[3]`: off). 3: the Set's number, which rises with each Set that the host sends to the driver (absent: a host that does not number). | `Set`, `Value` |
 | 3 | Hello | driver | 0: the protocol number of the driver (1). 1: the name. 2: the version. | `DriverHello` |
 | 4 | Device | driver | 0: the device ID (1 to 128 bytes, from the hardware). 1: the display name. 2: the inputs, at most 128. Each input: 0: its 0-based number; 1: its display name; 2: its offer. | `Device`, `Input` |
-| 5 | State | driver | 0: the device ID. 1: one or more inputs, each 0: the number, 1: its values (absent: it does not answer). 2: the box's boot number (absent: it has none). The empty state has no key 0, an empty list and no key 2. | `State`, `InputState` |
+| 5 | State | driver | 0: the device ID. 1: one or more inputs, each 0: the number, 1: its values (absent: it does not answer), 2: `done`, the newest Set number for the input that is over (0: no numbered Set arrived; absent: a driver that does not number). 2: the box's boot number (absent: it has none). The empty state has no key 0, an empty list and no key 2. | `State`, `InputState` |
 
 An offer (`Offer`): 0: the gain spans, ascending, at most 8, each `[min,
 max, step]` in dB (`min == max` is one value; empty: no gain control); 1:
@@ -480,22 +523,31 @@ The order of a session:
 - The protocol number changes only for a change that is not an addition.
   This host supports protocol 1 only. A package whose manifest gives
   another number cannot run here ("the driver speaks protocol N, and this
-  host supports 1").
+  host supports 1"). A driver of this crate that gets a host hello without
+  its protocol number ends before it makes the driver (section 2.3).
+- The Set's number (key 3) and an input's `done` (key 2) are an addition
+  to protocol 1. A driver built with a crate from before them sends no
+  `done`. Its states never confirm a value that the host set: the value
+  stays "not confirmed" and is sent again with the back-off, and an
+  operator's phantom action lapses after 10 s, with the difference shown.
+  Build such a driver again with the current crate.
 
 ### 5.4 Limits
 
 | Limit | Value | What happens above it |
 | --- | --- | --- |
 | One message | 64 KiB | The reader stops; the driver stops with the reason. |
-| Boxes of one driver | 64 | More are left out and counted. |
+| Boxes of one driver | 64 in total, across its restarts | More are left out and counted. A start forgets the boxes that the show does not name, so a driver that gives new device IDs at each start does not fill the list. |
 | Inputs of one box | 128 | More are left out and counted. |
 | Gain spans of one offer | 8 | The host refuses the offer. |
 | Gain values of one offer | 512 | The host refuses the offer. |
 | Device ID | 1 to 128 bytes | The host drops the Device. |
 | A name, a version | 128 bytes | The host cuts it. The crate leaves out a box with a longer name. |
 | Settings | 16, each value 128 bytes | The manifest, or the change, is refused. |
-| Packages | 64 | The host lists the first 64 by name. |
+| Packages | 64 | The host looks at no more than 1024 entries of `preamp-drivers/` and lists the first 64 folders by name. |
+| `driver.json` | A regular file, 64 KiB | The package cannot run here (`Unusable`). |
 | Files of one package | 10 000 | The hash fails. |
+| Size of one package | 128 MiB, all files together | The hash fails; the package is not copied and does not start. |
 | Messages that wait for the driver | 1024 | A driver that does not read its input stops. |
 
 Between two control passes the host keeps the newest state of each input.
@@ -505,16 +557,19 @@ announced inputs.
 ## 6. What the host does with a driver
 
 **Start.** On each control pass, for each package that is on, usable and
-unchanged, the host starts the driver on a thread of its own: it hashes the
-package, checks the program, makes the state directory, and starts the
-program with the package folder as its working directory and three pipes.
-Then it sends Hello and InControl. While it waits for the driver's hello,
-the state is `Starting`; then it is `Running`.
+unchanged, the host starts the driver on a thread of its own: it makes the
+run copy and checks its hash (section 4), checks the program, makes the
+state directory, and starts the program of the copy with the copy as its
+working directory and three pipes. Then it sends Hello and InControl.
+While it waits for the driver's hello, the state is `Starting`; then it is
+`Running`. A start forgets the driver's boxes that the show does not name.
 
 **Stop.** To stop a driver (turned off, removed, changed, a new setting, a
 fault), the host closes its standard input, waits 1 s on a thread of its
 own, then kills and reaps it. The control loop never waits for a driver.
-When the host ends, it stops every driver and waits for them.
+A started process is always stopped and reaped, also when the host
+abandons its start (the driver is turned off or gets a new setting while
+it starts). When the host ends, it stops every driver and waits for them.
 
 **Silence.** An input with no state for 10 s reads Offline. A driver that
 sends no message for 10 s is stopped, as one that stopped. A Set that
@@ -522,7 +577,8 @@ waited in its pipe dies with it.
 
 **A driver that stops.** Its inputs read Offline, and the host voids what
 waited (an operator's 48 V press that is not confirmed ends). Its preamps
-stay in the show, and its boxes stay known. The host starts it again after
+stay in the show, and its boxes stay known until its next start. The host
+starts it again after
 1 s, then 2 s, 4 s and up to 30 s; a process that ran for a minute starts
 the back-off at 1 s again. After 5 starts in a minute it stays `Stopped`,
 with the reason, until the operator clicks "Start again"
@@ -535,25 +591,52 @@ and is left out of the report's preamps. The driver report lists it with
 the fault, and Setup shows it with the fault and no "Add to show".
 
 **A state.** The host drops and counts a state of an input that the driver
-did not announce, and values that are not finite or are outside the offer
-(with 0.05 dB and 0.5 Hz of slack). A gain that is in range but is not an
-offered value is kept, shown as the box reports it, and counted
-(`off_offer`).
+did not announce, and values that are outside the offer (with 0.05 dB and
+0.5 Hz of slack). Every number in a state must be finite, whatever the
+offer: also a gain of an input that offers no gain control. A gain that is
+in range but is not an offered value is kept, shown as the box reports it,
+and counted (`off_offer`).
 
 **Values.** For an input that this engine owns, the engine in control sends
-the show's gain, pad and high-pass, as the nearest offered values. A value
-counts as set only when a state shows it. Until then the host sends it
-again after 1 s, 2 s, 4 s, then every 8 s, and the UI shows it as not
-confirmed. When several values differ, the change that lowers the level
-goes first (gain down, pad in); the change that raises it waits until the
-box confirms that one and, after a pad change, for `pad_settle_ms`.
+the show's gain, pad and high-pass, as the nearest offered values. Each Set
+carries the next number of this driver; the numbers keep rising when the
+driver starts again. A value counts as set only from a state that shows it
+and whose `done` is at least the number of the host's newest Set of that
+kind for that input. Until then the host sends it again after 1 s, 2 s,
+4 s, then every 8 s, and the UI shows it as not confirmed. When `done`
+reaches the number but the state shows another value, the Set was dropped
+(expired, voided or replaced) or the box did something else: the host
+sends the value again at once, at most every 100 ms (`RESEND_FLOOR`). The
+reason for the numbers: during its mute a box still shows its old record,
+so a state that happens to show the wanted value does not prove that the
+Set landed. A state without `done` never confirms a value that the host
+set (section 5.3).
+
+**The order.** When several values differ, the change that lowers the
+level goes first (gain down, pad in); the change that raises it waits
+until the box confirms that one and, after a pad change, for
+`pad_settle_ms`. A new value that replaces a Set that is still open counts
+against the box's value and against that Set, which can still land: it
+raises the level if it raises it against either. While a Set that lowers
+the level is open, every change that raises it waits. A raising Set that
+waits in the driver while a lowering change must go first is cancelled
+with the box's own value.
 
 **Phantom power.** The host switches 48 V only for the operator's own
 phantom edit (a held press), and after a box boots (a new boot number) back
 to the 48 V on that this engine had confirmed on it. It never switches 48 V
 for a show load, a scene, a new driver, a driver that starts again, a move
 to a spare box, or a box without a boot number. Phantom on waits until
-gain, pad and high-pass are confirmed; phantom off goes at once.
+gain, pad and high-pass are confirmed; phantom off goes at once. The
+operator's action is bound to the input that the preamp has when the edit
+commits. If the preamp moves or its link changes before the action is
+confirmed, the action ends, and the report shows the difference. An
+action that the box does not confirm lapses after 10 s.
+
+**Moves.** "Move to…" takes this host's owner entry with the preamp. The
+moves of one transaction apply as one mapping, so two preamps that swap
+inputs each keep their own ownership. A move sends gain, pad and
+high-pass to the new input, never 48 V.
 
 **What the host never does for a driver.** It applies no gain
 compensation: a gain change by another controller shows as the box's true
@@ -561,8 +644,10 @@ gain, and the engine adds no offset. It does not sync a box at start. It
 gives a driver no part of the show but the values of its own inputs.
 
 **The host report.** Each installed package is in the host report (key 61)
-with its state: `Off`, `Changed`, `Unusable` with the reason, `Starting`,
-`Running` or `Stopped` with the reason. It also has the dropped count, the
+with its state: `Off`, `Changed`, `Unusable` with the reason, `Starting`
+(also while the hash of a `DriverOn` is made), `Running` or `Stopped` with
+the reason (also "it was not turned on: <reason>" when that hash failed).
+It also has the dropped count, the
 gains off the offer, the starts, the refused offers and the manifest's
 settings. [remote-control.md](remote-control.md#host-report) gives the
 fields.
@@ -571,7 +656,8 @@ fields.
 
 `lambda_preamp_driver::harness` plays the host. A `Session` sends the
 hello, `InControl` and Sets, and collects the Devices and States that the
-driver sends. It runs the driver in the test process over pipes
+driver sends. `Session::set` numbers each Set from 1, as a host does, and
+returns the number, so a test can check the `done` of a state. It runs the driver in the test process over pipes
 (`Session::in_process`) or as a program (`Session::spawn`). Times are
 driver time of the session's [`Clock`]: with `Clock::scaled(10)`, the 2 s
 life of a Set passes in 200 ms. A driver whose `clock` gives the same
@@ -667,6 +753,14 @@ driver in the test process at 10 times real time. Copy them:
 - A driver that starts again inside a mute writes nothing until the mute
   has passed.
 - Every announced input gets a state within 1 s, and again within 5 s.
+- A state's `done` counts a Set only after a read shows its value (not
+  during the 2 s mute of 48 V on), or after the Set was dropped (expired
+  or voided).
+- A poll of the 16 inputs of a box with `read_all` is one call of
+  `read_all`; without it, the crate reads each input alone.
+- A driver whose `make` fails ends with "the driver could not start".
+- A host hello without protocol 1 gets the driver's hello, and the driver
+  ends before it makes the driver.
 
 `tools/preamp-driver-example/tests/program.rs` runs the program as the
 host does (`Session::spawn`): the manifest reads and names the program and
@@ -694,9 +788,12 @@ path from Cargo.
   driver has the engine's rights. Install a driver only from a source that
   you trust.
 - **Text settings only.** No other kind of setting.
-- **One input at a time.** `Driver::read` reads one input. A box that
-  answers for all its inputs in one reply still gets one read for each
-  input.
+- **No view into the pipe.** The check before a write sees every message
+  that the crate has read. A message that the host sent and that is still
+  in the pipe is not in it.
+- **No guard against a local attacker.** The run copy guards against a
+  package that changes under a running system, not against another
+  program with the engine's rights.
 - **Linux only, in practice.** The crate and the host use the standard
   library only, but nothing of this was built or run on macOS.
 
@@ -725,6 +822,9 @@ How a DT maps to the contract, from those notes:
 - **The echo.** A DT answers a set with an echo of the set. The echo is not
   a state. `read` uses the DT's read command for the input; the crate
   sends the state from it.
+- **Get all.** A DT's "get all" answers for all 16 inputs in one reply.
+  Implement `read_all` with it, so that each periodic read of a DT is one
+  request, not 16. `read` still reads one input before each write.
 - **The mutes.** A pad change mutes the input for 100 ms and a 48 V change
   for 2 s. During a mute a read may show the old record. So
   `longest_mute` is 2 s, and the offer has `pad_settle_ms: 100`. The crate
@@ -749,8 +849,8 @@ How a DT maps to the contract, from those notes:
   does not retry: the host does, and shows "not confirmed".
 
 The simulated box of `tools/preamp-driver-example` has this shape: 16
-inputs, gain +5 to +60 dB in whole dB, one write for gain, pad and 48 V, an
-echo, mutes of 100 ms and 2 s that show the old record, its own state, no
+inputs, gain +5 to +60 dB in whole dB, one write for gain, pad and 48 V, a
+read of all inputs in one request, an echo, mutes of 100 ms and 2 s that show the old record, its own state, no
 boot number unless a setting gives one, and a second controller.
 
 [`Driver`]: ../crates/lambda-preamp-driver/src/driver.rs
