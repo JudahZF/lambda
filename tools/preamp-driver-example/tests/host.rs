@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use install::{BoxWrite, SCALE, command, install, target, writes};
+use install::{BoxWrite, SCALE, command, install, processes, target, writes};
 use lambda_host::preamp::{
     BackendKey, Drivers, FakePreamps, PreampBackend, PreampInfo, PreampState, Preamps,
 };
@@ -51,45 +51,85 @@ impl Rig {
     /// `packages`, each on with the time scale and its `boot-number`, and
     /// running. `preamps` holds the built-in backends.
     fn new(test: &str, packages: &[(&str, &str)], preamps: Preamps) -> Self {
+        Self::scaled(test, packages, preamps, SCALE)
+    }
+
+    /// [`Rig::new`] with the drivers and the supervisors at `scale`.
+    fn scaled(test: &str, packages: &[(&str, &str)], preamps: Preamps, scale: u32) -> Self {
+        let mut rig = Self::empty(test, preamps, scale);
+        for (name, boot) in packages {
+            rig.install(name, &[]);
+            rig.configure(name, boot, scale);
+            rig.turn_on(name);
+        }
+        for (name, _) in packages {
+            rig.until_running(name);
+        }
+        rig
+    }
+
+    /// A data directory with no package, and drivers at `scale`.
+    fn empty(test: &str, preamps: Preamps, scale: u32) -> Self {
         let data = std::env::temp_dir().join(format!(
             "lambda-driver-host-{test}-{}",
             uuid::Uuid::now_v7()
         ));
-        for (name, _) in packages {
-            install(&data, name);
-        }
-        let mut rig = Self {
-            drivers: Some(Drivers::new(&data, SCALE)),
+        fs::create_dir_all(&data).unwrap();
+        Self {
+            drivers: Some(Drivers::new(&data, scale)),
             data,
             preamps,
             settings: Vec::new(),
             show: Vec::new(),
             owners: Vec::new(),
             in_control: true,
-        };
-        for (name, boot) in packages {
-            rig.change(&HostChange::DriverSetting {
-                name: (*name).into(),
-                key: "time-scale".into(),
-                value: SCALE.to_string(),
-            });
-            rig.change(&HostChange::DriverSetting {
-                name: (*name).into(),
-                key: "boot-number".into(),
-                value: (*boot).into(),
-            });
-            rig.change(&HostChange::DriverOn {
-                name: (*name).into(),
-                on: true,
-            });
         }
-        for (name, _) in packages {
-            rig.until(&format!("{name} runs"), |rig| {
-                rig.driver(name).state == DriverState::Running
-                    && rig.state(&target(name, 15)).is_some()
-            });
+    }
+
+    /// Installs the example as package `name`, with the files `extra`
+    /// (name and contents) in the package folder, and waits until the
+    /// drivers list it.
+    fn install(&mut self, name: &str, extra: &[(&str, &[u8])]) {
+        install(&self.data, name);
+        for (file, contents) in extra {
+            fs::write(self.package(name).join(file), contents).unwrap();
         }
-        rig
+        self.until(&format!("{name} is listed"), |rig| {
+            (rig.drivers.as_ref().unwrap().report().iter()).any(|report| report.name == name)
+        });
+    }
+
+    /// The package folder of `name`.
+    fn package(&self, name: &str) -> PathBuf {
+        self.data.join("preamp-drivers").join(name)
+    }
+
+    /// The time scale and the boot number setting of `name`.
+    fn configure(&mut self, name: &str, boot: &str, scale: u32) {
+        self.change(&HostChange::DriverSetting {
+            name: name.into(),
+            key: "time-scale".into(),
+            value: scale.to_string(),
+        });
+        self.change(&HostChange::DriverSetting {
+            name: name.into(),
+            key: "boot-number".into(),
+            value: boot.into(),
+        });
+    }
+
+    fn turn_on(&mut self, name: &str) {
+        self.change(&HostChange::DriverOn {
+            name: name.into(),
+            on: true,
+        });
+    }
+
+    /// Passes until `name` runs and reports its last input.
+    fn until_running(&mut self, name: &str) {
+        self.until(&format!("{name} runs"), |rig| {
+            rig.driver(name).state == DriverState::Running && rig.state(&target(name, 15)).is_some()
+        });
     }
 
     fn drivers(&mut self) -> &mut Drivers {
@@ -106,7 +146,7 @@ impl Rig {
     fn pass(&mut self) {
         let now = Instant::now();
         let drivers = self.drivers.as_mut().unwrap();
-        drivers.follow(&self.settings, self.in_control, &mut self.preamps, now);
+        drivers.follow(&mut self.settings, self.in_control, &mut self.preamps, now);
         (self.preamps).follow(&self.show, &self.owners, self.in_control, now);
     }
 
@@ -175,8 +215,14 @@ impl Rig {
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        // Stops every driver and waits for its processes.
+        // Stops every driver and waits for its processes. A process that a
+        // failed test left is killed.
         drop(self.drivers.take());
+        for pid in processes(&self.data) {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
         let _ = fs::remove_dir_all(&self.data);
     }
 }
@@ -656,4 +702,264 @@ fn after_five_starts_in_a_minute_a_driver_stays_stopped_until_it_is_started() {
         let report = rig.driver("example");
         report.state == DriverState::Running && report.starts == 6
     });
+}
+
+/// Review finding 1, through the example's process at real time: an
+/// operator's 48 V off right after a 48 V on was written, inside the box's
+/// 2 s mute. The state then still shows 48 V off, but it is older than the
+/// off: the host shows the off "not confirmed" until a state after it
+/// shows it, and the off ends written: the box ends off, confirmed.
+#[test]
+fn an_early_phantom_off_ends_written_and_is_confirmed_only_then() {
+    let mut rig = Rig::scaled("early-off", &[("example", "")], Preamps::default(), 1);
+    let input = target("example", 0);
+    let off = PreampValues {
+        phantom: false,
+        ..SHOW
+    };
+    rig.add(input.clone(), off, 0);
+    rig.owners = vec![input.clone()];
+    rig.until("the show's gain", |rig| rig.state(&input) == Some(off));
+    let before = rig.writes("example").len();
+    rig.set_show(&input, SHOW);
+    rig.preamps.phantom_action(input.clone(), true);
+    rig.until("48 V on is written", |rig| {
+        rig.writes("example")[before..].iter().any(|w| w.phantom)
+    });
+    rig.set_show(&input, off);
+    rig.preamps.phantom_action(input.clone(), false);
+    rig.run_for(Duration::from_millis(1300));
+    let report = rig.report(&input).unwrap();
+    assert!(
+        !report.state.unwrap().phantom,
+        "the box reads its old record during the mute"
+    );
+    assert_eq!(
+        report.unconfirmed,
+        [PreampValue::Phantom(false)],
+        "a state older than the off does not confirm it"
+    );
+    rig.until("48 V off, confirmed", |rig| {
+        let report = rig.report(&input).unwrap();
+        report.state == Some(off) && report.unconfirmed.is_empty()
+    });
+    let last = *rig.writes("example").last().unwrap();
+    assert!(!last.phantom, "the last write is 48 V off");
+    rig.run_for(Duration::from_millis(500));
+    assert_eq!(rig.state(&input), Some(off));
+}
+
+/// Review finding 2, through the example's process at real time: pad in
+/// is written and still mutes, so the state shows pad out; the show
+/// changes to pad out and a lower gain. Gain down reaches the box before
+/// pad out: the level never rises before it falls.
+#[test]
+fn a_replacement_pad_out_reaches_the_box_after_the_lower_gain() {
+    let mut rig = Rig::scaled("pad-order", &[("example", "")], Preamps::default(), 1);
+    let input = target("example", 0);
+    let at = |gain_db, pad| PreampValues {
+        gain_db,
+        pad,
+        phantom: false,
+        high_pass_hz: None,
+    };
+    rig.add(input.clone(), at(30.0, false), 0);
+    rig.owners = vec![input.clone()];
+    rig.until("the start", |rig| {
+        rig.state(&input) == Some(at(30.0, false))
+    });
+    let before = rig.writes("example").len();
+    rig.set_show(&input, at(30.0, true));
+    rig.until("pad in is written", |rig| {
+        rig.writes("example")[before..].iter().any(|w| w.pad)
+    });
+    rig.set_show(&input, at(20.0, false));
+    rig.until("the end", |rig| rig.state(&input) == Some(at(20.0, false)));
+    let order: Vec<(i32, bool)> = (rig.writes("example").split_off(before).into_iter())
+        .map(|write| (write.gain_db, write.pad))
+        .collect();
+    assert_eq!(
+        order,
+        [(30, true), (20, true), (20, false)],
+        "gain down, then pad out"
+    );
+}
+
+/// Review finding 6: a started process is always stopped and reaped, also
+/// when the driver is turned off, gets a new setting, or goes with the host
+/// while its start is under way. The example is told to ignore a closed
+/// input (the stay file in its package), so only a kill ends it.
+#[test]
+fn a_process_whose_start_is_abandoned_is_stopped() {
+    let mut rig = Rig::empty("abandoned", Preamps::default(), SCALE);
+    rig.install("example", &[(preamp_driver_example::STAY_FILE, b"")]);
+    rig.configure("example", "", SCALE);
+    // Turns the driver on and waits, with no pass, until its start thread
+    // has started the process: the supervisor has not taken it yet.
+    let started = |rig: &mut Rig, count: usize| {
+        rig.until("the hash is stored", |rig| {
+            rig.settings.iter().any(|entry| entry.on.is_some())
+        });
+        let end = Instant::now() + TIMEOUT;
+        while processes(&rig.data).len() < count {
+            assert!(Instant::now() < end, "the process did not start");
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let gone = |rig: &Rig| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !processes(&rig.data).is_empty() {
+            assert!(
+                Instant::now() < end,
+                "a driver process was left: {:?}",
+                processes(&rig.data)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    rig.turn_on("example");
+    started(&mut rig, 1);
+    rig.change(&HostChange::DriverOn {
+        name: "example".into(),
+        on: false,
+    });
+    rig.pass();
+    gone(&rig);
+
+    rig.turn_on("example");
+    started(&mut rig, 1);
+    rig.change(&HostChange::DriverSetting {
+        name: "example".into(),
+        key: "boot-number".into(),
+        value: "on".into(),
+    });
+    rig.until_running("example");
+    rig.until("only the new start runs", |rig| {
+        processes(&rig.data).len() == 1
+    });
+
+    // A new setting starts it again; the host goes while that start is
+    // under way.
+    let old = processes(&rig.data);
+    rig.change(&HostChange::DriverSetting {
+        name: "example".into(),
+        key: "boot-number".into(),
+        value: "off".into(),
+    });
+    rig.pass();
+    let end = Instant::now() + TIMEOUT;
+    while !processes(&rig.data).iter().any(|pid| !old.contains(pid)) {
+        assert!(Instant::now() < end, "the new start did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    thread::sleep(Duration::from_millis(100));
+    drop(rig.drivers.take());
+    assert_eq!(
+        processes(&rig.data),
+        Vec::<u32>::new(),
+        "the host that goes leaves none"
+    );
+}
+
+/// Review finding 8: the host runs a private copy of the package, made
+/// and hashed at each start, from its run directory, not from the package
+/// folder; a start removes the older copy; a program that is replaced in
+/// the package after the operator's approval never runs.
+#[test]
+fn the_driver_runs_from_a_checked_copy_of_its_package() {
+    let mut rig = Rig::new("copy", &[("example", "")], Preamps::default());
+    let run_dir = rig.data.join("preamp-driver-run/example");
+    let copies = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|list| list.filter_map(Result::ok).map(|e| e.path()).collect())
+            .unwrap_or_default()
+    };
+    let [pid] = processes(&rig.data)[..] else {
+        panic!("one process: {:?}", processes(&rig.data));
+    };
+    let exe = fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+    let first = copies(&run_dir);
+    assert_eq!(first.len(), 1);
+    assert!(exe.starts_with(&first[0]), "{exe:?} is in the copy");
+    let program = rig.package("example").join("bin/preamp-driver-example");
+    assert_eq!(fs::read(&exe).unwrap(), fs::read(&program).unwrap());
+
+    rig.command("example", "stop");
+    rig.until("started again", |rig| {
+        let report = rig.driver("example");
+        report.starts == 2 && report.state == DriverState::Running
+    });
+    let second = copies(&run_dir);
+    assert_eq!(second.len(), 1, "the old copy is gone");
+    assert_ne!(second, first);
+
+    fs::write(&program, b"#!/bin/sh\nsleep 100\n").unwrap();
+    rig.command("example", "stop");
+    rig.until("changed", |rig| {
+        rig.driver("example").state == DriverState::Changed
+    });
+    assert_eq!(
+        processes(&rig.data),
+        Vec::<u32>::new(),
+        "the new program never ran"
+    );
+    assert_eq!(
+        copies(&run_dir),
+        Vec::<PathBuf>::new(),
+        "its copy is removed"
+    );
+}
+
+/// Review finding 11: at most 64 boxes for a driver in total, across its
+/// processes. A faulty driver that gives new device IDs at each start
+/// does not pile them up: a start forgets the boxes that the show does not
+/// name, and boxes past 64 are left out and counted.
+#[test]
+fn a_driver_that_gives_new_device_ids_at_each_start_keeps_at_most_64_boxes() {
+    let mut rig = Rig::new("boxes", &[("example", "")], Preamps::default());
+    let boxes = |rig: &Rig| -> Vec<String> {
+        let mut ids: Vec<String> = (rig.preamps.report().iter())
+            .filter_map(|report| match &report.target {
+                PreampTarget::Driver { device, .. } => Some(device.clone()),
+                _ => None,
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    };
+    rig.command("example", "boxes 40");
+    rig.until("41 boxes", |rig| boxes(rig).len() == 41);
+    let named: Vec<String> = (boxes(&rig).into_iter())
+        .filter(|id| id != preamp_driver_example::DEVICE_ID)
+        .take(30)
+        .collect();
+    for (id, input) in named.iter().zip(100..) {
+        let target = PreampTarget::Driver {
+            driver: "example".into(),
+            device: id.clone(),
+            input: 0,
+        };
+        rig.add(target, SHOW, input);
+    }
+    rig.run_for(Duration::from_millis(200));
+    let dropped = rig.driver("example").dropped;
+    rig.command("example", "stop");
+    rig.until("started again", |rig| {
+        let report = rig.driver("example");
+        report.starts == 2 && report.state == DriverState::Running
+    });
+    rig.command("example", "boxes 40");
+    rig.until("the limit", |rig| {
+        boxes(rig).len() == 64 && rig.driver("example").dropped >= dropped + 7
+    });
+    let now = boxes(&rig);
+    assert!(
+        named.iter().all(|id| now.contains(id)),
+        "the named boxes stay"
+    );
+    rig.run_for(Duration::from_millis(500));
+    assert_eq!(boxes(&rig).len(), 64);
 }

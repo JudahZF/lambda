@@ -1008,7 +1008,7 @@ fn follow_phantom(
     let wanted = device.phantom.map(|(on, _)| PreampValue::Phantom(on));
     if let Some(sent) = device.sent[slot]
         && over(&sent, state, &current)
-        && !(Some(sent.value) == wanted && !shows(&current, sent.value))
+        && (Some(sent.value) != wanted || shows(&current, sent.value))
     {
         // Over: confirmed, or a value that is no longer wanted. One that is
         // over without effect stays, to be sent again at once.
@@ -1028,12 +1028,71 @@ fn follow_phantom(
 }
 
 /// One value of a target that the device does not have yet for sure.
-struct Change {
+struct Open {
     value: PreampValue,
     /// Against the device's value and a request that it replaces.
-    change: LevelChange,
+    level: LevelChange,
     /// The request of its kind is over without effect: send it again now.
     again: bool,
+}
+
+/// The show's gain, pad and high-pass of one target that the device has
+/// not confirmed, after the device's report `state` (values `current`): a
+/// request that is over leaves its slot (one over without effect stays,
+/// to be sent again at once), and a pad that landed starts the settle
+/// time.
+fn open_levels(
+    device: &mut Device,
+    offer: &PreampOffer,
+    show: PreampValues,
+    state: &PreampState,
+    current: PreampValues,
+    now: Instant,
+) -> Vec<Open> {
+    let levels = [
+        (!offer.gain.is_empty()).then(|| PreampValue::Gain(offer.nearest_gain(show.gain_db))),
+        offer.pad.then_some(PreampValue::Pad(show.pad)),
+        Some(PreampValue::HighPass(
+            offer.nearest_high_pass(show.high_pass_hz),
+        )),
+    ];
+    let mut open = Vec::new();
+    for want in levels.into_iter().flatten() {
+        let slot = kind(want);
+        let mut again = false;
+        if let Some(sent) = device.sent[slot]
+            && over(&sent, state, &current)
+        {
+            let landed = shows(&current, sent.value);
+            if landed && matches!(sent.value, PreampValue::Pad(_)) {
+                device.pad_confirmed = Some(now);
+            }
+            if sent.value == want && !landed {
+                again = true;
+            } else {
+                device.sent[slot] = None;
+            }
+        }
+        let level = match device.sent[slot] {
+            // Nothing open: the device's value is the value.
+            None if shows(&current, want) => continue,
+            None => want.level_change(&current),
+            Some(sent) if sent.value == want => sent.change,
+            // The wanted value changed while a request is open: it counts
+            // against the device's value and against the open one, which
+            // may still land.
+            Some(sent) => combined([
+                want.level_change(&current),
+                want.level_change(&current.with(sent.value)),
+            ]),
+        };
+        open.push(Open {
+            value: want,
+            level,
+            again,
+        });
+    }
+    open
 }
 
 /// Pushes the values of one target that this engine pushes, at `now`: the
@@ -1054,63 +1113,19 @@ fn push(
     let Some(current) = state.values else {
         return (Vec::new(), None);
     };
-    let levels = [
-        (!offer.gain.is_empty()).then(|| PreampValue::Gain(offer.nearest_gain(show.gain_db))),
-        offer.pad.then_some(PreampValue::Pad(show.pad)),
-        Some(PreampValue::HighPass(
-            offer.nearest_high_pass(show.high_pass_hz),
-        )),
-    ];
-    // The values that are not confirmed: each to send (now or after its
-    // back-off) or open in the device.
-    let mut open: Vec<Change> = Vec::new();
-    for want in levels.into_iter().flatten() {
-        let slot = kind(want);
-        let mut again = false;
-        if let Some(sent) = device.sent[slot]
-            && over(&sent, state, &current)
-        {
-            let landed = shows(&current, sent.value);
-            if landed && matches!(sent.value, PreampValue::Pad(_)) {
-                device.pad_confirmed = Some(now);
-            }
-            if sent.value == want && !landed {
-                again = true;
-            } else {
-                device.sent[slot] = None;
-            }
-        }
-        let change = match device.sent[slot] {
-            // Nothing open: the device's value is the value.
-            None if shows(&current, want) => continue,
-            None => want.level_change(&current),
-            Some(sent) if sent.value == want => sent.change,
-            // The wanted value changed while a request is open: it counts
-            // against the device's value and against the open one, which
-            // may still land.
-            Some(sent) => combined([
-                want.level_change(&current),
-                want.level_change(&current.with(sent.value)),
-            ]),
-        };
-        open.push(Change {
-            value: want,
-            change,
-            again,
-        });
-    }
+    let open = open_levels(device, offer, show, state, current, now);
     let settle = Duration::from_millis(u64::from(offer.pad_settle_ms));
     let settling = device
         .pad_confirmed
         .is_some_and(|at| now.saturating_duration_since(at) < settle);
     // A lowering change to send, or a lowering request that is open in the
     // device, also one whose value is no longer wanted: it may still land.
-    let lowers = open.iter().any(|c| c.change == LevelChange::Lowers)
+    let lowers = open.iter().any(|c| c.level == LevelChange::Lowers)
         || (device.sent[..3].iter())
             .any(|sent| sent.is_some_and(|s| s.change == LevelChange::Lowers));
     let mut sends = Vec::new();
     for c in &open {
-        if c.change == LevelChange::Raises && (lowers || settling) {
+        if c.level == LevelChange::Raises && (lowers || settling) {
             // A raising request that is open in a driver must not reach the
             // device first: the device's own value replaces it, which
             // lowers or keeps the level.
@@ -1132,7 +1147,7 @@ fn push(
         }
     }
     for c in sends {
-        send(backend, device, target, c.value, c.change, c.again, now);
+        send(backend, device, target, c.value, c.level, c.again, now);
     }
     // A device without phantom power gets no phantom set.
     let phantom = (device.phantom)

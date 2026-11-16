@@ -1217,7 +1217,6 @@ fn an_early_phantom_off_is_confirmed_only_by_a_state_after_it() {
     // A state without `done` confirms no numbered request.
     let (sets, _) = pass(false, done_state(30.0, false, false, 4), 4600, false);
     assert_eq!(sets, []);
-    drop(pass);
     let lower = [linked(
         driver_target(0),
         PreampValues {

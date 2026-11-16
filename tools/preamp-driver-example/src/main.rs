@@ -14,8 +14,10 @@ fn main() -> ExitCode {
     let stay = Path::new(STAY_FILE).exists();
     let code =
         lambda_preamp_driver::run(NAME, env!("CARGO_PKG_VERSION"), ExampleDriver::from_hello);
-    while stay {
-        thread::sleep(Duration::from_secs(3600));
+    if stay {
+        loop {
+            thread::sleep(Duration::from_hours(1));
+        }
     }
     code
 }
