@@ -10,14 +10,16 @@
 //!
 //! The program takes its test switches from two places (README.md): the
 //! settings of the hello (`time-scale`, `boot-number`) and the file
-//! `control` in its state directory, read about once a second.
+//! `control` in its state directory, read about once a second. It appends
+//! each write that the box takes from it to the file `writes` there, so a
+//! host test can see what reached the box.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lambda_preamp_driver::{
     Clock, Device, Driver, Found, GainSpan, HostHello, Input, MAX_MESSAGE_BYTES, Offer, Value,
@@ -281,6 +283,11 @@ pub struct ExampleDriver {
     clock: Clock,
     /// The control file, and how many of its lines are applied.
     control: Option<(PathBuf, usize)>,
+    /// The log of the writes that the box took.
+    writes: Option<PathBuf>,
+    /// True while input 1 announces an offer whose gain step is not a
+    /// number.
+    bad_offer: bool,
 }
 
 impl ExampleDriver {
@@ -290,6 +297,8 @@ impl ExampleDriver {
             sim,
             clock,
             control: None,
+            writes: None,
+            bad_offer: false,
         }
     }
 
@@ -313,13 +322,47 @@ impl ExampleDriver {
         };
         let clock = Clock::scaled(scale);
         let sim = Arc::new(Mutex::new(SimBox::new(clock, boot)));
-        let control = (!hello.state_dir.is_empty())
-            .then(|| (PathBuf::from(&hello.state_dir).join("control"), 0));
+        let dir = (!hello.state_dir.is_empty()).then(|| PathBuf::from(&hello.state_dir));
+        // A driver that starts again does not apply the lines of the one
+        // before it (a `stop` would end it again).
+        let control = dir.as_ref().map(|dir| {
+            let path = dir.join("control");
+            let before = fs::read_to_string(&path).map_or(0, |text| text.lines().count());
+            (path, before)
+        });
         Ok(Self {
             sim,
             clock,
             control,
+            writes: dir.map(|dir| dir.join("writes")),
+            bad_offer: false,
         })
+    }
+
+    /// Appends one write to the log `writes`: the process ID, the Unix
+    /// time in ms, the input, and the record (gain, pad and 48 V as 1 or 0).
+    fn log(&self, input: u16, record: Record) {
+        let Some(path) = &self.writes else {
+            return;
+        };
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis());
+        let line = format!(
+            "{} {ms} {input} {} {} {}\n",
+            std::process::id(),
+            record.gain_db,
+            u8::from(record.pad),
+            u8::from(record.phantom)
+        );
+        let written = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(line.as_bytes()));
+        if let Err(error) = written {
+            eprintln!("{NAME}: the write log failed: {error}");
+        }
     }
 
     fn sim(&self) -> MutexGuard<'_, SimBox> {
@@ -344,7 +387,7 @@ impl ExampleDriver {
         }
     }
 
-    fn command(&self, line: &str) -> Result<(), String> {
+    fn command(&mut self, line: &str) -> Result<(), String> {
         let words: Vec<&str> = line.split_whitespace().collect();
         let on_off = |word: &str| match word {
             "on" => Ok(true),
@@ -366,7 +409,9 @@ impl ExampleDriver {
                     .and_then(|()| out.flush())
                     .map_err(|error| error.to_string())?;
             }
+            ["bad", "offer"] => self.bad_offer = true,
             ["bad", kind] => {
+                self.bad_offer &= *kind != "off";
                 let bad = match *kind {
                     "range" => Some(Bad::Range),
                     "step" => Some(Bad::Step),
@@ -413,10 +458,16 @@ impl Driver for ExampleDriver {
             pad_settle_ms: 100,
         };
         let inputs = (0..INPUTS)
-            .map(|number| Input {
-                number,
-                name: format!("In {}", number + 1),
-                offer: offer.clone(),
+            .map(|number| {
+                let mut offer = offer.clone();
+                if self.bad_offer && number == 1 {
+                    offer.gain[0].step = f32::NAN;
+                }
+                Input {
+                    number,
+                    name: format!("In {}", number + 1),
+                    offer,
+                }
             })
             .collect();
         vec![Found {
@@ -476,7 +527,10 @@ impl Driver for ExampleDriver {
             Some(_) => sim.read(input).ok_or("no such input")?.values(),
         };
         // The reply is an echo of the write, which is no state.
-        let _echo = sim.write(input, Record::nearest(&read.with(value)));
+        let record = Record::nearest(&read.with(value));
+        let _echo = sim.write(input, record);
+        drop(sim);
+        self.log(input, record);
         Ok(())
     }
 

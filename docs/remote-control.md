@@ -435,8 +435,15 @@ host (architecture section 8.4):
   with the reason, `Starting`, `Running`, `Stopped` with the reason), the
   messages and values that the host dropped, the gains in range that are
   not offered values, the starts, and each input whose offer the host
-  refuses, with the fault. This build lists none: the host runs no driver
-  yet.
+  refuses, with the fault; and (key 8, absent: none, or the manifest does
+  not read) each text setting that the manifest lists, its key and title,
+  so that a client offers a field before a value is stored. A driver
+  target's `name` in `preamps` is the box's name and the input's name
+  ("Simulated DT · In 1"), without the driver's title. `Stopped` that ends "it starts again" waits
+  for its back-off; after 5 starts in a minute the reason says that it
+  stays stopped until `StartDriver`. A driver's inputs are in `preamps`
+  while its boxes are known, Offline (no `state`) while it does not run
+  or an input sent no state for 10 s; their `inputs` are the show's link.
 - `compensation` (key 30, absent: no offset and nothing late): the gain
   compensation of the engine inputs (architecture section 8.10). When
   another controller steps the gain of a preamp that this engine does not
@@ -541,10 +548,15 @@ may send it.
   changes no device. The list lives in the data directory's `preamps`
   file.
 - `HostChange::DriverOn { name, on }` (index 23) turns a preamp driver
-  package on or off; on holds for the package as it is then.
+  package on or off; on holds for the package as it is then (the host
+  hashes every file of it): a package whose files change is off at its
+  next start (state `Changed`) until it is turned on again.
   `DriverSetting { name, key, value }` (24) sets one text setting of a
-  driver. This build refuses both (`HostRefused`): the host runs no
-  driver yet.
+  driver: a key of its manifest, at most 128 bytes, empty to remove it; a
+  running driver starts again with it. Both answer `HostRefused` for a
+  package that is not installed, and `DriverOn` for one that cannot run
+  here (another platform or protocol, a manifest that does not read, a
+  link that leaves the package).
 - `Devices` lists the audio devices again. When the backends changed,
   every client gets new `Capabilities` before the answer, `Done`. The host
   lists devices only when a client asks.
@@ -563,8 +575,10 @@ may send it.
   admission no longer counts it. A client reads the settings again for
   the new list. A host that does not run plug-ins answers
   `Failed(Unsupported)`.
-- `StartDriver(name)` (index 75) starts a stopped preamp driver again.
-  This build answers `Failed(Unsupported)`: the host runs no driver yet.
+- `StartDriver(name)` (index 75) starts a stopped preamp driver again,
+  with a fresh count of starts; a driver that runs keeps running. Answer:
+  `Done`; `HostRefused` for a package that is not installed, is off, or
+  changed since it was turned on.
 - `Failed(Storage)`: the settings file could not be written; nothing
   changed.
 
@@ -972,9 +986,13 @@ engine input is in one link at most (`Invalid(PreampLink)`, 144, and
 `Invalid(LinkTaken)`, 145). `Edit::MovePreamp { preamp, target }` (148)
 moves a preamp to another target, for example a spare box: its ID,
 values, link and scene values stay; a target that another preamp names
-is refused (`Invalid(PreampTarget)`). Neither edit needs a plan. This
-build has no driver backend, so a driver preamp stays in the show and
-reads Offline.
+is refused (`Invalid(PreampTarget)`). Neither edit needs a plan. The
+owner's host of a moved preamp moves its own owner entry from the old
+target to the new one (`preamp_owner` changes; read the settings again),
+and sends the new target gain, pad and high-pass, never phantom power. A
+driver preamp whose driver is not installed, is off, or does not know the
+box stays in the show and is not in the report's `preamps`; the report's
+`drivers` tells which.
 
 ### Object renderers
 

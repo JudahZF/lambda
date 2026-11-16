@@ -74,8 +74,8 @@ the first N inputs, so that the preamp controls can be tried with no hardware. I
 not saved.
 --phonon-draft on is a development option: on the Tunnel clock, the host controls Phonon
 preamps over the Tunnel product channel with Lambda's draft schema (namespace 6, not yet
-accepted by Tunnel or Phonon; docs/preamp-phonon-draft.md). It is off by default, is
-ignored with --fake-preamps, and is not saved.
+accepted by Tunnel or Phonon; docs/preamp-phonon-draft.md). It is off by default, runs
+beside --fake-preamps and the preamp drivers, and is not saved.
 protect sets the group on the Tunnel master once, from either engine, as that engine's
 user: with --peer-endpoint, the other engine's Lambda outputs ID, which protect with
 no options prints on that engine. It keeps the system's other groups. Without --master

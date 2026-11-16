@@ -731,6 +731,14 @@ driver-report = {
   5 => uint,                                  ; gains in range but not offered: shown, counted
   6 => uint,                                  ; starts since the host started
   ? 7 => [+ bad-offer],                       ; inputs whose offer is refused; absent: none
+  ? 8 => [+ manifest-setting],                ; the manifest's text settings, in its order;
+                                              ; absent: none, or the manifest does not read
+}
+
+; One text setting that a driver's manifest lists.
+manifest-setting = {
+  0 => tstr,                                  ; the key, as DriverSetting names it
+  1 => tstr,                                  ; the label of its text field
 }
 
 driver-state = [0]                            ; Off: not turned on

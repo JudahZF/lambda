@@ -39,7 +39,9 @@ through the control protocol. The repository was spelled `lamda` until
  :
   a driver process for each family of stage boxes, installed as a folder,
   with the safety rules kept in the host. Status: draft 6 of 16 November
-  2026, reviewed in five rounds by three models, not built.
+  2026, reviewed in five rounds by three models. Phases P1 (the contracts)
+  and P2 (the host) are built on 16 November 2026; the Setup UI (P3) and
+  the author's guide (P4) are not. No real box was used.
 - [Quanta product split](../plans/2026-10-02-quanta-product-split.html)
  : Lambda owns all mixing
   and effects, including later effects racks and bus placement across
@@ -334,7 +336,8 @@ nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report repo
   the host controls Phonon preamps over the Tunnel product channel with
   Lambda's draft schema, which Tunnel and Phonon have not accepted
   ([docs/preamp-phonon-draft.md](docs/preamp-phonon-draft.md)). Off by
-  default, not saved, ignored with `--fake-preamps`.
+  default, not saved; it runs beside `--fake-preamps` and the preamp
+  drivers.
 - Under systemd, `serve` reports readiness and sends watchdog keep-alives
   while its control loop runs (`Type=notify`, `WatchdogSec`).
 - `pair` prints a pairing code of the `serve` that runs with the same data
@@ -599,6 +602,18 @@ Verified by tests on Linux (x86_64):
   `--phonon-draft on`. Not built: the Core Audio backend (it needs code in
   `quanta-audio-io` and a Mac), ALSA and AES70; no real device was set,
   and the Phonon schema is Lambda's draft until Phonon writes its own.
+- Preamp driver packages (the driver packages plan, P1 and P2): a stage
+  box family's driver is a program in a folder of the data directory's
+  `preamp-drivers/`, turned on for the exact content of its files. The
+  host runs each driver that is on as its own process beside the fake
+  device and the Phonon draft, with the rules above for its inputs, a
+  pad's settle time before a raising change, no 48 V re-push without the
+  box's boot number, Offline after 10 s of silence, a restart back-off
+  that stops after 5 starts in a minute, and a move of a preamp to a
+  spare box that takes the ownership with it. Tested against the example
+  driver (`tools/preamp-driver-example`, one simulated box in the shape of
+  an Allen & Heath DT) run as a package. Not built: the Setup screens, the
+  author's guide; no driver for a real box, and nothing run on macOS.
 - Output alignment groups: the outputs of a group arrive on the same
   sample, and a faster group exactly its latency difference earlier; a
   fixed group latency keeps the group's other outputs bit-identical

@@ -2683,6 +2683,7 @@ dependencies = [
  "lambda-dsp",
  "lambda-engine",
  "lambda-model",
+ "lambda-preamp-driver",
  "lambda-protocol",
  "mdns-sd",
  "midir",
@@ -2697,6 +2698,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "sp-protocol",
  "sp-rack-lane",
@@ -3873,7 +3875,14 @@ dependencies = [
 name = "preamp-driver-example"
 version = "0.1.0"
 dependencies = [
+ "lambda-client",
+ "lambda-engine",
+ "lambda-host",
+ "lambda-model",
  "lambda-preamp-driver",
+ "lambda-protocol",
+ "quanta-audio-io",
+ "uuid",
 ]
 
 [[package]]
