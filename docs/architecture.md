@@ -3221,7 +3221,11 @@ a unit file and a README; it needs the glibc version that the README names.
   a bare delay stage, and that op is the smallest measured one that holds
   a delay line. It is conservative (on the test machine, 64 outputs at
   100 ms measure 0.95 ms per block in a debug build against 2.6 ms
-  admitted).
+  admitted). Tests also hold, with no change needed: a pre-insert and a
+  post-insert send of one strip meet aligned at a later sum through two
+  buses; compensation off in a rack with a disabled plug-in follows the
+  reserve rule of 5.1; groups, a fixed latency and compensation off work
+  on a 5.1 bus.
 - Gain compensation and the draft Phonon backend (14 November 2026,
   packages F2 and F3, section 8.10). The offset is a gain of the engine
   input, applied by the lead before every task, on its own ring: a plan
