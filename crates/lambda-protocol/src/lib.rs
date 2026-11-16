@@ -41,7 +41,8 @@ pub use hello::{
 };
 pub use host::{
     ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, NotReady,
-    PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState, StoredCost,
+    PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState, RendererReport,
+    StoredCost,
 };
 pub use lambda_model::MeterTap;
 pub use loudness::{

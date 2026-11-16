@@ -423,6 +423,7 @@ fn the_host_report_shows_as_notices() {
         devices: None,
         preamps: Vec::new(),
         compensation: None,
+        renderers: Vec::new(),
     });
     let painted = ui.frames(2);
     assert!(ui.app.shows_local_report());
@@ -465,6 +466,7 @@ fn a_start_fault_says_once_what_did_not_start() {
         devices: None,
         preamps: Vec::new(),
         compensation: None,
+        renderers: Vec::new(),
     };
     let notices = lambda_ui::screens::notice::report_notices(&report, 0.0, None, true);
     assert_eq!(
@@ -498,6 +500,7 @@ fn redundancy(
         devices: None,
         preamps: Vec::new(),
         compensation: None,
+        renderers: Vec::new(),
     }
 }
 

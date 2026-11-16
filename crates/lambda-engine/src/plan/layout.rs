@@ -1089,7 +1089,8 @@ fn slot_table(
                     | ChannelParam::Elevation
                     | ChannelParam::Divergence
                     | ChannelParam::CentreShare
-                    | ChannelParam::Spread => Target::Position(i, param),
+                    | ChannelParam::Spread
+                    | ChannelParam::Distance => Target::Position(i, param),
                 }
             }
             ParamRef::Bus(id, param) => {

@@ -14,13 +14,14 @@ use crate::fx::{FxInstance, KeySource, PluginFx, PluginState};
 use crate::groups::{Dca, MuteGroup, SoloMode};
 use crate::id::{
     AlignmentGroupId, BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef,
-    PreampId, SceneId, SoftKeyId, StreamId, StripRef, TemplateId,
+    PreampId, RendererId, SceneId, SoftKeyId, StreamId, StripRef, TemplateId,
 };
 use crate::layer::{Layer, LayerItem, LayerSize};
 use crate::loudness::{LoudnessMarks, LoudnessTap};
 use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet, SendParam};
 use crate::patch::{AlignmentGroup, InputPatch, IoChannel, OutputPatch, OutputSource};
 use crate::preamp::{Preamp, PreampValue};
+use crate::renderer::{ChannelObject, Renderer};
 use crate::scene::{RecallScope, Scene, ScenePointers, StripSet};
 use crate::show::{ClockSource, CueSource, Show};
 use crate::signals::Signal;
@@ -570,6 +571,33 @@ pub enum Edit {
         #[n(1)]
         uncompensated: bool,
     },
+    /// Adds an object renderer at the end of the renderer list. No new
+    /// plan.
+    #[n(134)]
+    AddRenderer(#[n(0)] Renderer),
+    /// Replaces the renderer with the same ID: its name, protocol,
+    /// address and port. Its objects stay. No new plan.
+    #[n(135)]
+    SetRenderer(#[n(0)] Renderer),
+    /// Removes a renderer. Each channel that names one of its objects
+    /// names none after it, and loses the parameters that it had only for
+    /// the object (with their scene values, MIDI bindings and soft keys).
+    /// No new plan: object positions drive no audio in Lambda.
+    #[n(136)]
+    RemoveRenderer(#[n(0)] RendererId),
+    /// Sets or clears the renderer object of a channel. With an object the
+    /// channel has the position parameters and the distance; without one
+    /// it keeps the position parameters only while it sends to a surround
+    /// bus. No new plan: object positions drive no audio in Lambda.
+    #[n(137)]
+    SetChannelObject {
+        /// The channel.
+        #[n(0)]
+        channel: ChannelId,
+        /// The object, or `None`.
+        #[n(1)]
+        object: Option<ChannelObject>,
+    },
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -698,7 +726,11 @@ fn move_to<T>(list: &mut Vec<T>, from: usize, to: u32) -> Result<(), ModelError>
 impl Show {
     /// Applies a transaction: every edit in order, then a full validation.
     /// Either the whole transaction applies or none of it: the show is
-    /// unchanged on error. The result depends only on the show and the
+    /// unchanged on error. Before the validation, the references to the
+    /// position parameters (and the distance) of each channel that no
+    /// longer has them go: scene values, MIDI bindings and soft keys. So
+    /// no edit fails because a channel's last surround send or its
+    /// renderer object went. The result depends only on the show and the
     /// edits, so every copy that applies the same edits stays equal.
     ///
     /// # Errors
@@ -709,6 +741,7 @@ impl Show {
         for edit in edits {
             next.apply_edit(edit)?;
         }
+        next.drop_lost_positions();
         next.validate()?;
         *self = next;
         Ok(())
@@ -1072,6 +1105,15 @@ impl Show {
             }
             Edit::SetPreamp { preamp, value } => self.set_preamp(*preamp, *value),
             Edit::RemovePreamp(id) => self.remove_preamp(*id),
+            Edit::AddRenderer(renderer) => {
+                self.renderers.push(renderer.clone());
+                Ok(())
+            }
+            Edit::SetRenderer(renderer) => self.set_renderer(renderer),
+            Edit::RemoveRenderer(id) => self.remove_renderer(*id),
+            Edit::SetChannelObject { channel, object } => {
+                self.set_channel_object(*channel, *object)
+            }
             Edit::AddAlignmentGroup(group) => {
                 self.patch.groups.push(group.clone());
                 Ok(())

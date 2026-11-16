@@ -12,8 +12,16 @@ restarts. A listener that does not start shows in `HostStatus::osc`.
 
 OSC has no authentication, pairing or encryption. Use a trusted control
 network and restrict access with the host firewall. Use the paired TLS
-WebSocket protocol for remote control over an untrusted network. The
-listener sends datagrams only to subscribers (see "Feedback").
+WebSocket protocol for remote control over an untrusted network.
+
+Lambda sends OSC to two kinds of destination, and to no other:
+
+1. **Subscribers** of the listener: senders that ask for feedback with
+   `/lambda/subscribe` (see "Feedback"). The listener sends only to them.
+2. **Object renderers** that the show names (`Show.renderers`, set on the
+   Setup screen): the host sends each channel's position to the renderer
+   object that the channel names (see "Object renderers"). This does not
+   need the listener; it runs while the listener is off.
 
 ## Addresses
 
@@ -64,11 +72,12 @@ has feedback, in the numbered form.
 | `/lambda/<s>/stereo/width` | `f` | The stereo width in percent, 0 to 100. | stereo channels |
 | `/lambda/<s>/delay` | `f` | Bus delay in ms, 0 to 680. | buses |
 | `/lambda/<s>/followpan` | `i` | 1: a post-fader source arrives through the sending strip's pan (and position, into a surround bus); 0: not. | stereo and surround buses |
-| `/lambda/<s>/position/azimuth` | `f` | The azimuth of the channel's position for surround sends, in degrees, -180 to 180, 0 at the front, positive to the right. | channels that send to a surround bus |
-| `/lambda/<s>/position/elevation` | `f` | The elevation, in degrees, 0 to 90. | channels that send to a surround bus |
-| `/lambda/<s>/position/divergence` | `f` | The divergence, in percent, 0 to 100. | channels that send to a surround bus |
-| `/lambda/<s>/position/centre` | `f` | The centre share, in percent, 0 to 100 (also the LCR control with the pan). | channels that send to a surround bus |
-| `/lambda/<s>/position/spread` | `f` | The spread of a stereo channel, in degrees, 0 to 90. | channels that send to a surround bus |
+| `/lambda/<s>/position/azimuth` | `f` | The azimuth of the channel's position for surround sends and its renderer object, in degrees, -180 to 180, 0 at the front, positive to the right. | channels that send to a surround bus or name a renderer object |
+| `/lambda/<s>/position/elevation` | `f` | The elevation, in degrees, 0 to 90. | channels that send to a surround bus or name a renderer object |
+| `/lambda/<s>/position/divergence` | `f` | The divergence, in percent, 0 to 100. | channels that send to a surround bus or name a renderer object |
+| `/lambda/<s>/position/centre` | `f` | The centre share, in percent, 0 to 100 (also the LCR control with the pan). | channels that send to a surround bus or name a renderer object |
+| `/lambda/<s>/position/spread` | `f` | The spread of a stereo channel, in degrees, 0 to 90. | channels that send to a surround bus or name a renderer object |
+| `/lambda/<s>/position/distance` | `f` | The distance of the channel's renderer object, normalised, 0 to 1. | channels that name a renderer object |
 | `/lambda/<s>/send/<b>/level` | `f` | The level of the send to bus `<b>` in dB, at most +10. Negative infinity means off. | all |
 | `/lambda/<s>/send/<b>/on` | `i` | The send to bus `<b>`: 0 off; 1 on. | all |
 
@@ -196,6 +205,89 @@ source port when it names none.
 Feedback is UDP: it gives no promise of arrival, and nothing is sent again
 if it is lost. The next change, or the next subscribe, sends the value
 again.
+
+## Object renderers
+
+Lambda renders no objects. A channel's audio leaves on a direct output
+(architecture section 5), and the host sends the channel's position to an
+outside object renderer, so that the operator places sources from the
+mixer. The show sets the destinations; nothing subscribes.
+
+- **Renderers.** `Show.renderers` (show key 64) lists at most 16
+  (`lambda_model::MAX_RENDERERS`). Each has a stable ID, a name, a protocol
+  (`RendererProtocol`; ADM-OSC is the only one), an IP address and a UDP
+  port (ADM-OSC's default is 4001, `lambda_model::ADM_OSC_PORT`). The
+  address is an IPv4 or IPv6 address, not a host name: the host does no
+  name lookup. Edits 134 to 136 add, change and remove a renderer.
+- **Objects.** A channel names at most one object of one renderer
+  (`Channel.object`: the renderer, the object number from 1, and the
+  distance). Two channels cannot name the same object of one renderer
+  (`ModelError::ObjectTaken`). Edit 137 sets or clears it. Removing a
+  renderer clears the objects of its channels. While a channel names an
+  object, it has the position values (azimuth, elevation, divergence,
+  centre share, spread; the same parameters as for a surround send) and
+  the distance (0 to 1, 1 by default). They are in the Pan group, so
+  scenes store them, and MIDI and the addresses above reach them. When the
+  object goes and no surround send remains, the values go out of every
+  scene, the MIDI map and the soft keys in the same transaction; the
+  channel keeps its position.
+- **Format.** ADM-OSC v1.0 (the living standard of 16 October 2026,
+  <https://immersive-audio-live.github.io/ADM-OSC/>, and its quick
+  reference). The addresses and conventions below were checked against
+  that page on 14 November 2026. Each datagram is one OSC bundle with the
+  time tag "immediately", for one object `<n>`:
+
+  | Address | OSC type | Value |
+  | --- | --- | --- |
+  | `/adm/obj/<n>/aed` | `fff` | Azimuth in degrees, -180 to 180, **positive to the left**; elevation in degrees, positive up; distance, 0 to 1. |
+  | `/adm/obj/<n>/name` | `s` | The channel's name, at most 128 characters. Only in the first bundle and after a rename. |
+
+  Lambda's azimuth is positive to the right, so the host sends its
+  negative: a channel at 30° (right) is `-30.0` in ADM. Elevation (Lambda:
+  0 to 90) and distance pass unchanged. Divergence, centre share and spread
+  are not sent: ADM-OSC has no such object values (its `w`, the extent, is
+  not the same thing). The host never sends `/adm/obj/<n>/gain` or
+  `/mute`: the channel's fader and mute act on the audio that Lambda sends,
+  and a renderer must not apply them twice. It never sends queries and
+  reads no replies.
+- **When.** The host sends the present position of each object once when
+  a renderer is added, its address, port or protocol changes, a channel
+  gets an object or another object number, and when an engine starts or
+  the show is replaced. Then it sends each change of the azimuth, the
+  elevation or the distance, from any cause: an edit, a client's set, a
+  scene recall, MIDI or OSC. An edit that changes no object sends nothing.
+- **Ramps.** A set with a ramp (a scene recall with a ramp time commits
+  its target values with the ramp in one delta) moves the values as the
+  engine moves its own: linearly from the value at the start to the
+  target. The host sends the values between, paced as below, and always
+  the exact target last. A new set of a value during its ramp replaces
+  the ramp, from the value at that time.
+- **Pace.** As the feedback: at most one bundle per object each 20 ms
+  (`osc::INTERVAL`), always the latest values; per renderer at most 4
+  datagrams at once (`osc::BURST`), then one each 2 ms (`osc::PACE`). A
+  value that did not change since the last bundle is not sent again.
+- **Execution.** One worker thread (`renderers::Renderers`, named
+  `lambda-objects`) follows the show as a hub client, as the OSC listener
+  does, and lives as long as the host. Each renderer has its own UDP
+  socket, bound to an ephemeral port of the address's family, connected
+  to the renderer and non-blocking. Sending never runs on the control
+  thread or the audio path, and never blocks: a send that the system
+  cannot take now is an error and is not retried.
+- **Errors.** A renderer that cannot be reached is not an error of the
+  show. A send that fails (on Linux a connected socket reports a closed
+  port as "Connection refused" on a later send) is counted, and the last
+  error text kept; nothing is logged per datagram. A socket that does not
+  open is tried again after 1 s. The host report (key 51,
+  `RendererReport`) gives, per renderer of the show in show order, the
+  datagrams sent, the errors and the last error, read about once a
+  second. UDP gives no promise of arrival: "sent" is not "received".
+- **Capability.** An engine whose host sends positions says so in
+  capabilities key 62 (the protocols: ADM-OSC on the PC engine). An engine
+  without it (the Qubit role) keeps the show's renderers and objects as
+  they are and sends nothing.
+
+No real renderer was used in the tests: they bind a UDP socket on
+127.0.0.1 as the renderer and decode the bundles.
 
 ## Execution
 

@@ -107,6 +107,10 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
                 |group| group.name.clone(),
             )
         }
+        ObjectRef::Renderer(id) => show.and_then(|show| show.renderer(id).ok()).map_or_else(
+            || format!("renderer {}", short_id(id.0)),
+            |renderer| renderer.name.clone(),
+        ),
     }
 }
 
@@ -151,6 +155,7 @@ pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
                 ChannelParam::Divergence => "divergence",
                 ChannelParam::CentreShare => "centre share",
                 ChannelParam::Spread => "spread",
+                ChannelParam::Distance => "distance",
             };
             format!("{} {what}", name(ObjectRef::Channel(id)))
         }
@@ -474,6 +479,14 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
                 name(ObjectRef::Preamp(*id))
             )
         }
+        ModelError::ObjectTaken { renderer, number } => format!(
+            "Another channel already is object {number} of {}",
+            name(ObjectRef::Renderer(*renderer))
+        ),
+        ModelError::Renderers(count) => format!(
+            "the show has {count} object renderers, at most {}",
+            lambda_model::MAX_RENDERERS
+        ),
         ModelError::PhantomNotAlone(id) => format!(
             "Phantom power of {} changes only on its own held press",
             name(ObjectRef::Preamp(*id))

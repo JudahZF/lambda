@@ -93,6 +93,7 @@ use crate::paths::{self, DataDir, Paths, PathsError, Settings};
 use crate::preamp::{FakePreamps, Preamps};
 use crate::racks::{Editors, PluginSide};
 use crate::redundancy::{Health, Redundancy};
+use crate::renderers::Renderers;
 use crate::tunnel::clock::TunnelClock;
 use crate::tunnel::{TunnelConfig, TunnelControl, TunnelIo};
 
@@ -264,6 +265,8 @@ pub struct HostStatus {
     /// The gain compensation offsets of the engine inputs, and the late
     /// compensations of the running engine.
     pub compensation: Option<lambda_protocol::CompensationReport>,
+    /// What the host sent to each object renderer of the show.
+    pub renderers: Vec<lambda_protocol::RendererReport>,
 }
 
 impl HostStatus {
@@ -295,6 +298,7 @@ impl HostStatus {
             },
             preamps: self.preamps.clone(),
             compensation: self.compensation.clone(),
+            renderers: self.renderers.clone(),
         }
     }
 }
@@ -944,6 +948,7 @@ impl Session {
             avoid: context.plugins.cores(),
         };
         let mut engine = lambda_engine::start(config, show, hooks)?;
+        engine.control.set_renderers(&crate::renderers::PROTOCOLS);
         let helpers = engine.lead.priorities().to_vec();
         let (lead, lead_priority) =
             spawn_lead(engine.lead, realtime, workgroup, context.plugins.cores())?;
@@ -979,6 +984,7 @@ impl Session {
             racks: engine.control.racks(),
             preamps: Vec::new(),
             compensation: None,
+            renderers: Vec::new(),
         };
         let mut session = Self {
             control: engine.control,
@@ -1374,7 +1380,8 @@ impl Clients {
     }
 }
 
-/// The MIDI ports and the OSC listener. Control thread.
+/// The MIDI ports, the OSC listener and the object sender. Control
+/// thread.
 struct Inputs {
     hub: Hub,
     /// Where each MIDI message also goes, for MIDI learn.
@@ -1387,6 +1394,9 @@ struct Inputs {
     osc_status: InputStatus<OscError>,
     /// The show's OSC settings at the last start, if any.
     osc_settings: Option<OscSettings>,
+    /// The object sender. It lives as long as the host; `None` if it did
+    /// not start.
+    renderers: Option<Renderers>,
 }
 
 impl Inputs {
@@ -1402,7 +1412,9 @@ impl Inputs {
             osc: None,
             osc_status: InputStatus::Off,
             osc_settings: None,
+            renderers: None,
         };
+        inputs.renderers = Renderers::start(&inputs.hub).ok();
         inputs.open_midi(&settings.midi_inputs, &settings.midi_outputs);
         inputs
     }
@@ -1468,6 +1480,7 @@ impl Inputs {
         HostStatus {
             midi: self.midi_status.clone(),
             osc: self.osc_status.clone(),
+            renderers: (self.renderers.as_ref()).map_or_else(Vec::new, Renderers::report),
             ..status.clone()
         }
     }
@@ -2616,10 +2629,11 @@ mod tests {
             client.try_recv().unwrap(),
             Some(EngineMessage::Hello(_))
         ));
-        assert!(matches!(
-            client.try_recv().unwrap(),
-            Some(EngineMessage::Capabilities(_))
-        ));
+        let Some(EngineMessage::Capabilities(capabilities)) = client.try_recv().unwrap() else {
+            panic!("capabilities must follow the hello");
+        };
+        // The host sends object positions: capabilities key 62.
+        assert_eq!(capabilities.renderers, crate::renderers::PROTOCOLS);
         let Some(EngineMessage::Host(report)) = client.try_recv().unwrap() else {
             panic!("the host report must follow capabilities");
         };
@@ -2720,6 +2734,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_lines, reason = "one scenario of report changes")]
     fn host_report_changes() {
         let root = std::env::temp_dir().join(format!("lambda-report-{}", uuid::Uuid::now_v7()));
         let (mut control, mut session, hub, _learn) = test_loop(&root);
@@ -2782,7 +2797,11 @@ mod tests {
             Some(EngineMessage::Host(Box::new(expected.clone())))
         );
         assert!(control.clients.greeted.contains(&waiting.id()));
-        assert_eq!(control.clients.pending.len(), 1);
+        // The object sender is a hub client too: count this client's work.
+        let held = (control.clients.pending.iter())
+            .filter(|event| matches!(event, Inbound::Message(id, _) if *id == waiting.id()))
+            .count();
+        assert_eq!(held, 1);
         control.status.lock().unwrap().fault = Some(Arc::new(HostError::DspHalted));
         control.publish(&state, Instant::now());
         expected.fault = Some(HostFault::DspHalted);
@@ -2840,6 +2859,7 @@ mod tests {
             devices: None,
             preamps: Vec::new(),
             compensation: None,
+            renderers: Vec::new(),
         };
         let mut clients = Clients {
             inbox,
@@ -2930,6 +2950,7 @@ mod tests {
             devices: None,
             preamps: Vec::new(),
             compensation: None,
+            renderers: Vec::new(),
         };
         let mut clients = Clients {
             inbox,

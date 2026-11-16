@@ -444,6 +444,12 @@ host (architecture section 8.4):
   restart sets them all to 0. An offset stays within the device's gain
   span. A client shows the analogue gain, the offset and the channel's
   trim as three values.
+- `renderers` (key 51, absent: none, or the host sends no positions):
+  for each object renderer of the show, in show order, the datagrams that
+  the host sent to it (`sent`), the send errors (`errors`) and the last
+  error text (`last_error`, absent: none), since its socket opened (a new
+  address or port opens a new one). The host reads them about once a
+  second. UDP gives no promise of arrival: `sent` is not "received".
 
 The host sends the report after each hello and capabilities, and again to every
 client with an accepted hello whenever it changes, also while the engine is
@@ -936,6 +942,26 @@ That transaction is the only change that makes the owner's host switch
 phantom power; a show load, a recall or any other edit leaves the device
 as it is, and the host report gives the difference (`phantom_differs`).
 To apply the show's value, send it again as such a transaction.
+
+### Object renderers
+
+The show's object renderers (`Show.renderers`) and a channel's object
+(`Channel.object`) are described in [osc.md](osc.md), "Object renderers".
+`Edit::AddRenderer(renderer)` (index 134) adds one at the end;
+`SetRenderer(renderer)` (135) replaces the one with its ID (its objects
+stay); `RemoveRenderer(id)` (136) removes it, and its channels name no
+object after it; `SetChannelObject { channel, object }` (137) sets or
+clears a channel's object (the renderer, the number from 1, the distance
+0 to 1). None needs a plan. Two channels cannot name one object of a
+renderer (`Invalid(ObjectTaken)`, model error 133); more than 16
+renderers is `Invalid(Renderers)` (134); a channel object that names no
+renderer is `Dangling` with `object-ref` 51. While a channel names an
+object it has the position parameters (`channel-param` 10 to 14) also
+with no surround send, and the distance (`channel-param` 35). An edit
+that takes them away also takes their scene values, MIDI bindings and
+soft keys. `Capabilities::renderers` (key 62) lists the protocols that
+the engine's host sends; empty (absent) on an engine that sends none,
+which keeps the renderers and objects of a show as they are.
 
 ### Not in version 1
 

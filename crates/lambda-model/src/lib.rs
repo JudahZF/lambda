@@ -1,6 +1,7 @@
 //! Versioned Lambda show model: channels, buses, inserts, FX instances,
 //! patch, cue bus, DCA and mute groups, scenes, AES67 streams, layers,
-//! soft keys, the signal generator, talkback and remote preamps.
+//! soft keys, the signal generator, talkback, remote preamps and object
+//! renderers.
 //!
 //! - [`Show`] is the show document. [`load_show`] reads one of any
 //!   supported format version; [`cbor::encode`] writes one.
@@ -37,6 +38,7 @@ mod param;
 mod patch;
 mod preamp;
 mod preset;
+mod renderer;
 mod scene;
 mod show;
 mod signals;
@@ -64,7 +66,7 @@ pub use fx::{
 pub use groups::{Dca, MAX_DCAS, MAX_MUTE_GROUPS, MuteGroup, SoloMode, combined_fader_db};
 pub use id::{
     AlignmentGroupId, BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef,
-    PreampId, SceneId, ShowId, SoftKeyId, StreamId, StripRef, TemplateId,
+    PreampId, RendererId, SceneId, ShowId, SoftKeyId, StreamId, StripRef, TemplateId,
 };
 pub use layer::{Layer, LayerItem, LayerSize, Layers, MAX_LAYER_COLUMNS, MAX_LAYERS};
 pub use loudness::{
@@ -88,6 +90,7 @@ pub use preset::{
     MAX_PRESET_BYTES, MAX_PRESET_NAME_BYTES, Preset, PresetBody, PresetError, PresetFx, PresetId,
     PresetInput, PresetKind, PresetLabel, StripPreset, factory_preset, factory_presets,
 };
+pub use renderer::{ADM_OSC_PORT, ChannelObject, MAX_RENDERERS, Renderer, RendererProtocol};
 pub use scene::{
     GroupSet, RecallPlan, RecallScope, Scene, ScenePointers, ScopeRule, Setting, StripSet,
 };

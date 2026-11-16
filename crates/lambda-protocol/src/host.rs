@@ -8,7 +8,7 @@ use crate::aes67::Aes67Report;
 use crate::plugin::{CostKind, RackReport};
 use crate::preamp::{CompensationReport, PreampReport};
 use crate::response::Reason;
-use lambda_model::{PluginPlatform, PreampTarget};
+use lambda_model::{PluginPlatform, PreampTarget, RendererId};
 
 /// What the host of an engine runs: its clock, why the engine is down, why
 /// the show does not run, its MIDI and OSC inputs, its AES67 state and its
@@ -59,6 +59,30 @@ pub struct HostReport {
     /// input has an offset and no compensation came late.
     #[n(30)]
     pub compensation: Option<CompensationReport>,
+    /// Key 51: what the host sent to each object renderer of the show, in
+    /// show order. Absent: none, or the host sends no positions.
+    #[cbor(n(51), default, skip_if = "Vec::is_empty")]
+    pub renderers: Vec<RendererReport>,
+}
+
+/// What the host sent to one object renderer since its socket opened. UDP
+/// gives no promise of arrival: sent is not received. CDDL
+/// `renderer-report`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct RendererReport {
+    /// Key 0: the renderer.
+    #[n(0)]
+    pub renderer: RendererId,
+    /// Key 1: datagrams sent.
+    #[n(1)]
+    pub sent: u64,
+    /// Key 2: send errors.
+    #[n(2)]
+    pub errors: u64,
+    /// Key 3: the last error. Absent: none.
+    #[n(3)]
+    pub last_error: Option<String>,
 }
 
 /// The role of an engine in a protected group of Tunnel flows, and its

@@ -15,6 +15,7 @@ use crate::layer::Layers;
 use crate::loudness::Loudness;
 use crate::patch::Patch;
 use crate::preamp::Preamp;
+use crate::renderer::Renderer;
 use crate::scene::{RecallScope, Scene, ScenePointers};
 use crate::signals::{Generator, Talkback};
 use crate::softkey::SoftKey;
@@ -225,6 +226,10 @@ pub struct Show {
     /// document while empty.
     #[cbor(n(43), default, skip_if = "Vec::is_empty")]
     pub preamps: Vec<Preamp>,
+    /// Key 64: the object renderers that channel positions go to. At most
+    /// [`crate::MAX_RENDERERS`]. Absent in the document while empty.
+    #[cbor(n(64), default, skip_if = "Vec::is_empty")]
+    pub renderers: Vec<Renderer>,
 }
 
 impl Show {
@@ -256,6 +261,7 @@ impl Show {
             talkback: Talkback::default(),
             loudness: Loudness::default(),
             preamps: Vec::new(),
+            renderers: Vec::new(),
         }
     }
 

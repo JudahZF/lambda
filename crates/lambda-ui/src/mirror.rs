@@ -131,7 +131,8 @@ impl Rejection {
                 | ObjectRef::MuteGroup(_)
                 | ObjectRef::SoftKey(_)
                 | ObjectRef::Preamp(_)
-                | ObjectRef::AlignmentGroup(_) => None,
+                | ObjectRef::AlignmentGroup(_)
+                | ObjectRef::Renderer(_) => None,
             })
             .collect()
     }

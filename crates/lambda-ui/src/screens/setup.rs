@@ -18,6 +18,7 @@
 
 mod host;
 mod preamps;
+mod renderers;
 
 use std::num::NonZeroU16;
 
@@ -77,6 +78,8 @@ pub struct SetupView {
     pub library: ShowLibrary,
     /// The host settings drafts.
     pub host: host::HostView,
+    /// The object renderer form.
+    pub renderers: renderers::RenderersView,
 }
 
 /// What the new-show form asks for.
@@ -212,6 +215,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                     library(ui, cx, show);
                     audio_io(ui, cx, show);
                     osc(ui, cx, show);
+                    renderers::list(ui, cx, show);
                 });
                 ui.vertical(|ui| {
                     ui.set_width(MIDI_COLUMN);
@@ -878,6 +882,7 @@ fn param_text(show: &Show, target: ParamRef) -> (String, String) {
             ChannelParam::Divergence => "divergence",
             ChannelParam::CentreShare => "centre share",
             ChannelParam::Spread => "spread",
+            ChannelParam::Distance => "distance",
         }
         .to_owned(),
         ParamRef::Bus(_, param) => match param {

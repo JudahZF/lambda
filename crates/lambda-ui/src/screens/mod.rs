@@ -19,6 +19,7 @@ pub mod mixer;
 pub mod names;
 pub mod network;
 pub mod notice;
+pub mod object;
 pub mod overlay;
 pub mod patch;
 pub mod plugin;
