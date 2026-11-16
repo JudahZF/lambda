@@ -443,9 +443,8 @@ impl PhononDraft {
                     PreampState {
                         values: Some(values),
                         holder,
-                        boot,
-                        step: None,
-                        restore: false,
+                        boot: Some(boot),
+                        ..PreampState::default()
                     },
                 ));
             }
@@ -476,13 +475,14 @@ impl PhononDraft {
                 let state = PreampState {
                     values: Some(*values),
                     holder: *holder,
-                    boot,
+                    boot: Some(boot),
                     step: frame.map(|frame| GainStep {
                         old_db: db(step.old),
                         new_db: db(step.new),
                         frame,
                     }),
                     restore: step.restore,
+                    voided: false,
                 };
                 self.reports.push((target(step.input), state));
             }
@@ -505,11 +505,8 @@ fn offline(
                 input,
             },
             PreampState {
-                values: None,
-                holder: Holder::Nobody,
-                boot: phonon.boot.unwrap_or(0),
-                step: None,
-                restore: false,
+                boot: phonon.boot,
+                ..PreampState::default()
             },
         ));
     }
@@ -579,7 +576,7 @@ impl PreampBackend for PhononDraft {
         std::mem::take(&mut self.reports)
     }
 
-    fn set_owned(&mut self, targets: &[PreampTarget]) {
+    fn set_owned(&mut self, targets: &[PreampTarget], _in_control: bool) {
         self.owned.clear();
         for target in targets {
             if let PreampTarget::Tunnel { endpoint, input } = *target {

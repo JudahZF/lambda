@@ -12,6 +12,9 @@
 //! | `tunnel/` | Tunnel device state and endpoint IDs |
 //! | `settings` | Host settings, CBOR |
 //! | `preamps` | The preamp targets that this engine owns, CBOR |
+//! | `drivers` | The preamp drivers that are on, with their package hashes and setting values, CBOR |
+//! | `preamp-drivers/` | The preamp driver packages, one folder each |
+//! | `preamp-driver-state/` | Each preamp driver's own files, one folder each |
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -367,6 +370,9 @@ pub struct Settings {
     /// The preamp targets that this engine owns, each once. The `preamps`
     /// file keeps them, beside the settings file.
     pub preamp_owner: Vec<lambda_model::PreampTarget>,
+    /// The preamp drivers that are on or have setting values, by name.
+    /// The `drivers` file keeps them, beside the settings file.
+    pub drivers: Vec<lambda_protocol::DriverSettings>,
 }
 
 /// The version of the `preamps` file: `[1, [* preamp-target]]`.
@@ -378,6 +384,23 @@ fn load_preamp_owner(paths: &Paths) -> Result<Vec<lambda_model::PreampTarget>, P
     match fs::read(&path) {
         Ok(bytes) => match cbor::decode::<(u16, Vec<lambda_model::PreampTarget>)>(&bytes) {
             Ok((PREAMPS_VERSION, targets)) => Ok(targets),
+            Ok(_) => Err(PathsError::Settings(CborError::UnknownValue)),
+            Err(error) => Err(PathsError::Settings(error)),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(source) => Err(PathsError::Io { path, source }),
+    }
+}
+
+/// The version of the `drivers` file: `[1, [* driver-setting]]`.
+const DRIVERS_VERSION: u16 = 1;
+
+/// Reads the `drivers` file: none when it does not exist.
+fn load_drivers(paths: &Paths) -> Result<Vec<lambda_protocol::DriverSettings>, PathsError> {
+    let path = paths.root().join("drivers");
+    match fs::read(&path) {
+        Ok(bytes) => match cbor::decode::<(u16, Vec<lambda_protocol::DriverSettings>)>(&bytes) {
+            Ok((DRIVERS_VERSION, drivers)) => Ok(drivers),
             Ok(_) => Err(PathsError::Settings(CborError::UnknownValue)),
             Err(error) => Err(PathsError::Settings(error)),
         },
@@ -457,6 +480,7 @@ impl Settings {
                 }
                 Ok(Self {
                     preamp_owner: load_preamp_owner(paths)?,
+                    drivers: load_drivers(paths)?,
                     engine,
                     name,
                     port,
@@ -496,6 +520,7 @@ impl Settings {
                     block: default_block(),
                     devices: Vec::new(),
                     preamp_owner: load_preamp_owner(paths)?,
+                    drivers: load_drivers(paths)?,
                 };
                 settings.save(paths)?;
                 Ok(settings)
@@ -555,7 +580,9 @@ impl Settings {
         );
         write_atomic(paths.settings(), &cbor::encode(&document))?;
         let owner = (PREAMPS_VERSION, &self.preamp_owner);
-        write_atomic(&paths.root().join("preamps"), &cbor::encode(&owner))
+        write_atomic(&paths.root().join("preamps"), &cbor::encode(&owner))?;
+        let drivers = (DRIVERS_VERSION, &self.drivers);
+        write_atomic(&paths.root().join("drivers"), &cbor::encode(&drivers))
     }
 }
 

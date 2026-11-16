@@ -246,9 +246,8 @@ impl Device {
             } else {
                 Holder::Nobody
             },
-            boot: self.boot,
-            step: None,
-            restore: false,
+            boot: Some(self.boot),
+            ..PreampState::default()
         }
     }
 

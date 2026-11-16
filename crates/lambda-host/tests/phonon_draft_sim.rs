@@ -25,7 +25,7 @@ use lambda_host::preamp::phonon_draft::messages::{
     self, FromPhonon, GainStep, Hello, Set, Setting, State, ToPhonon,
 };
 use lambda_host::preamp::phonon_draft::owner_identity;
-use lambda_host::preamp::{PhononDraft, Preamps};
+use lambda_host::preamp::{BackendKey, PhononDraft, Preamps};
 use lambda_host::tunnel::{Endpoints, Query, TunnelControl};
 use lambda_model::{
     IoChannel, Preamp, PreampId, PreampTarget, PreampValue, PreampValues, SampleRate, cbor,
@@ -373,7 +373,7 @@ fn engine(
     .unwrap();
     let engine = Engine {
         endpoints,
-        preamps: Preamps::new(Some(Box::new(backend))),
+        preamps: Preamps::new(vec![(BackendKey::PhononDraft, Box::new(backend))]),
         show: vec![Preamp {
             id: PreampId::generate(),
             target: target(0),

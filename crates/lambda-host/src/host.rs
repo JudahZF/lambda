@@ -90,7 +90,7 @@ use crate::clients::{ClientHandle, Hub, Inbound, Inbox};
 use crate::midi::{LEARN_CAPACITY, MidiError, MidiEvent, MidiPorts, RECONNECT_INTERVAL};
 use crate::osc::{OscError, OscServer};
 use crate::paths::{self, DataDir, Paths, PathsError, Settings};
-use crate::preamp::{FakePreamps, Preamps};
+use crate::preamp::{BackendKey, Drivers, FakePreamps, Preamps};
 use crate::racks::{Editors, PluginSide};
 use crate::redundancy::{Health, Redundancy};
 use crate::renderers::Renderers;
@@ -169,8 +169,13 @@ pub struct HostConfig {
     pub fake_preamps: Option<FakePreamps>,
     /// Development only (`--phonon-draft`): on the Tunnel clock, the
     /// Phonon preamp backend against the draft schema
-    /// ([`crate::preamp::PhononDraft`]). Ignored with `fake_preamps`.
+    /// ([`crate::preamp::PhononDraft`]). It runs beside the fake device
+    /// and the preamp drivers.
     pub phonon_draft: bool,
+    /// Tests only: the preamp driver supervisor's times (silence, Offline,
+    /// the restart back-off and window, the stop wait) run this many times
+    /// faster. 0 and 1: real time.
+    pub driver_time_scale: u32,
 }
 
 /// Where the cost model of the running engine comes from.
@@ -260,8 +265,10 @@ pub struct HostStatus {
     pub redundancy: Option<lambda_protocol::RedundancyReport>,
     /// The plug-in racks and their counters, read at each check.
     pub racks: Vec<lambda_protocol::RackReport>,
-    /// The preamp targets that the backend knows, and their true state.
+    /// The preamp targets that the backends know, and their true state.
     pub preamps: Vec<lambda_protocol::PreampReport>,
+    /// The installed preamp driver packages and their state.
+    pub drivers: Vec<lambda_protocol::DriverReport>,
     /// The gain compensation offsets of the engine inputs, and the late
     /// compensations of the running engine.
     pub compensation: Option<lambda_protocol::CompensationReport>,
@@ -299,7 +306,7 @@ impl HostStatus {
             preamps: self.preamps.clone(),
             compensation: self.compensation.clone(),
             renderers: self.renderers.clone(),
-            drivers: Vec::new(),
+            drivers: self.drivers.clone(),
         }
     }
 }
@@ -389,6 +396,7 @@ impl Host {
             rack_window_cap,
             fake_preamps,
             phonon_draft,
+            driver_time_scale,
         } = config;
         let paths = Paths::open(&data)?;
         let settings = Settings::load(&paths)?;
@@ -463,10 +471,18 @@ impl Host {
             redundancy,
             devices: DeviceList::default(),
             scans: Vec::new(),
-            phonon_draft: (phonon_draft && fake_preamps.is_none()).then(Weak::new),
+            phonon_draft: phonon_draft.then(Weak::new),
             preamps: Preamps::new(
-                fake_preamps.map(|fake| Box::new(fake) as Box<dyn crate::preamp::PreampBackend>),
+                (fake_preamps.into_iter())
+                    .map(|fake| {
+                        (
+                            BackendKey::Fake,
+                            Box::new(fake) as Box<dyn crate::preamp::PreampBackend>,
+                        )
+                    })
+                    .collect(),
             ),
+            drivers: Drivers::new(paths.root(), driver_time_scale),
         };
         let control = thread::Builder::new()
             .name("lambda-control".into())
@@ -685,7 +701,7 @@ impl Context {
                     present: self.devices.iter().any(|listed| listed.uid == device.uid),
                 })
                 .collect(),
-            drivers: Vec::new(),
+            drivers: settings.drivers.clone(),
         }
     }
 
@@ -985,6 +1001,7 @@ impl Session {
             redundancy: None,
             racks: engine.control.racks(),
             preamps: Vec::new(),
+            drivers: Vec::new(),
             compensation: None,
             renderers: Vec::new(),
         };
@@ -1511,8 +1528,10 @@ struct ControlLoop {
     /// The plug-in scans that clients wait for: the client, the request
     /// and the scan count at which it ended.
     scans: Vec<(ClientId, RequestId, u64)>,
-    /// The preamp backend and the owner's push.
+    /// The preamp backends and the owner's push.
     preamps: Preamps,
+    /// The preamp driver packages and the drivers that run.
+    drivers: Drivers,
     /// With the development setting `phonon_draft`: the Tunnel I/O that the
     /// draft Phonon backend uses (empty before it has one).
     phonon_draft: Option<Weak<Mutex<TunnelIo>>>,
@@ -1613,22 +1632,29 @@ impl ControlLoop {
     }
 
     /// The preamp pass at `now`: removes the draft backend off the Tunnel
-    /// clock, hands the operators' phantom actions to the preamp part,
-    /// follows the devices, and sends the offset changes to the engine.
-    /// Returns true if the report changed.
+    /// clock, starts and stops the preamp drivers, hands the operators'
+    /// phantom actions to the preamp part, follows the devices, moves this
+    /// host's owner entry with each moved preamp, and sends the offset
+    /// changes to the engine. Returns true if the report changed.
     fn follow_preamps(&mut self, state: &mut State, now: Instant) -> bool {
         let in_control = self.redundancy.in_control();
         let show = show_of(state);
-        // With the draft option, a backend can only be the draft's.
         if self.phonon_draft.is_some()
-            && self.preamps.has_backend()
             && show.clock != ClockSource::Tunnel
+            && self.preamps.remove_backend(&BackendKey::PhononDraft)
         {
             // The draft's targets and routes are Tunnel's: off the Tunnel
-            // clock it must change no engine input.
-            self.preamps.remove_backend();
+            // clock it must change no engine input. The other backends
+            // stay as they are.
             self.phonon_draft = Some(Weak::new());
         }
+        let drivers = self.drivers.report().to_vec();
+        (self.drivers).follow(
+            &self.context.settings.drivers,
+            in_control,
+            &mut self.preamps,
+            now,
+        );
         for (id, on) in self.clients.phantom.drain(..) {
             if let Ok(preamp) = show.preamp(id) {
                 self.preamps.phantom_action(preamp.target.clone(), on);
@@ -1636,6 +1662,8 @@ impl ControlLoop {
         }
         let owners = &self.context.settings.preamp_owner;
         let mut changed = (self.preamps).follow(&show.preamps, owners, in_control, now);
+        changed |= drivers != self.drivers.report();
+        self.follow_moves();
         if let State::Running(session) = state {
             for gain in self.preamps.take_gains(session.status.plan.rate) {
                 // `Preamps` bounds every offset to the device's gain span,
@@ -1649,6 +1677,31 @@ impl ControlLoop {
             session.status.compensation = compensation;
         }
         changed
+    }
+
+    /// Moves this host's owner entry from the old target of each moved
+    /// preamp to its new one (plan decision 5), and saves the settings. No
+    /// value is sent because of a move: the next pass pushes the new
+    /// target's gain, pad and high-pass, and never its phantom power.
+    fn follow_moves(&mut self) {
+        let mut moved = false;
+        for (old, new) in self.preamps.take_moves() {
+            let owners = &mut self.context.settings.preamp_owner;
+            let Some(at) = owners.iter().position(|target| *target == old) else {
+                continue;
+            };
+            if owners.contains(&new) {
+                owners.remove(at);
+            } else {
+                owners[at] = new;
+            }
+            moved = true;
+        }
+        // A failed save keeps the move for this run; the next change saves
+        // it again.
+        if moved {
+            let _ = self.context.settings.save(&self.context.paths);
+        }
     }
 
     /// Answers a host request, or starts the work that answers it later.
@@ -1678,7 +1731,16 @@ impl ControlLoop {
                 self.preamps.clear(input);
                 Response::Done
             }
-            HostRequest::StartDriver(_) => Response::Failed(Failure::Unsupported),
+            HostRequest::StartDriver(name) => {
+                match (self.drivers).start_again(
+                    &self.context.settings.drivers,
+                    &name,
+                    Instant::now(),
+                ) {
+                    Ok(()) => Response::Done,
+                    Err(reason) => Response::HostRefused(reason),
+                }
+            }
             HostRequest::ClearPluginCosts(class_id) => {
                 match (self.context.plugins).clear_costs(&self.context.paths, class_id.as_deref()) {
                     None => Response::Failed(Failure::Unsupported),
@@ -1704,13 +1766,18 @@ impl ControlLoop {
         let mut plugins = self.context.plugins.settings().cloned();
         let clock = show_of(state).clock.clone();
         for change in changes {
-            let checked = crate::options::change(
-                &mut settings,
-                &mut plugins,
-                change,
-                &clock,
-                &self.context.devices,
-            );
+            let checked = match change {
+                HostChange::DriverOn { .. } | HostChange::DriverSetting { .. } => {
+                    self.drivers.change(&mut settings.drivers, change)
+                }
+                _ => crate::options::change(
+                    &mut settings,
+                    &mut plugins,
+                    change,
+                    &clock,
+                    &self.context.devices,
+                ),
+            };
             if let Err(reason) = checked {
                 return Response::HostRefused(reason);
             }
@@ -1900,7 +1967,7 @@ impl ControlLoop {
         if let Ok(backend) = backend {
             self.phonon_draft = Some(Arc::downgrade(io));
             drop(slot);
-            self.preamps.set_backend(Box::new(backend));
+            (self.preamps).add_backend(BackendKey::PhononDraft, Box::new(backend));
         }
     }
 
@@ -1959,6 +2026,7 @@ impl ControlLoop {
         *status = self.inputs.report(current);
         status.redundancy = self.redundancy.report();
         status.preamps = self.preamps.report().to_vec();
+        status.drivers = self.drivers.report().to_vec();
         if matches!(state, State::Down { .. }) {
             status.compensation = None;
         }
@@ -2003,6 +2071,7 @@ impl ControlLoop {
                 let mut status = self.inputs.report(&session.status);
                 status.redundancy = self.redundancy.report();
                 status.preamps = self.preamps.report().to_vec();
+                status.drivers = self.drivers.report().to_vec();
                 self.clients.report = status.report();
                 self.clients.retry = None;
                 *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
@@ -2593,7 +2662,8 @@ mod tests {
             ),
             devices: DeviceList::default(),
             scans: Vec::new(),
-            preamps: Preamps::new(None),
+            preamps: Preamps::default(),
+            drivers: Drivers::new(paths.root(), 1),
             phonon_draft: None,
         };
         (control, session, hub, learn_tx)
@@ -3706,7 +3776,7 @@ mod tests {
                     std::env::temp_dir().join(format!("lambda-phantom-{}", uuid::Uuid::now_v7()));
                 let (mut control, session, hub, _learn) = test_loop(&root);
                 let device = crate::preamp::FakePreamps::with_ramp(1, Duration::ZERO);
-                control.preamps = Preamps::new(Some(Box::new(device.clone())));
+                control.preamps = Preamps::new(vec![(BackendKey::Fake, Box::new(device.clone()))]);
                 control.context.settings.preamp_owner = vec![crate::preamp::fake_target(0)];
                 let client = hub.attach();
                 client.send(client_hello()).unwrap();
@@ -3802,7 +3872,8 @@ mod tests {
                     std::env::temp_dir().join(format!("lambda-draft-{}", uuid::Uuid::now_v7()));
                 let (mut control, session, _hub, _learn) = test_loop(&root);
                 let device = crate::preamp::FakePreamps::with_ramp(1, Duration::ZERO);
-                control.preamps = Preamps::new(Some(Box::new(device.clone())));
+                control.preamps =
+                    Preamps::new(vec![(BackendKey::PhononDraft, Box::new(device.clone()))]);
                 control.phonon_draft = Some(Weak::new());
                 let mut state = State::Running(Box::new(session));
                 control.follow_preamps(&mut state, Instant::now());
@@ -3821,7 +3892,7 @@ mod tests {
                     retry: None,
                 };
                 control.follow_preamps(&mut state, Instant::now());
-                assert!(!control.preamps.has_backend());
+                assert!(!control.preamps.has_backend(&BackendKey::PhononDraft));
                 assert_eq!(control.preamps.compensation(0, 0), None);
                 device.step_gain(0, 12.0, 0);
                 assert!(!control.follow_preamps(&mut state, Instant::now()));

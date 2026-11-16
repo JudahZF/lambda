@@ -14,8 +14,8 @@ use lambda_protocol::InputOffset;
 
 use super::fake::{fake_target, phonon_offer};
 use super::{
-    CONFIRM_WAIT, FakePreamps, GainStep, Holder, PHANTOM_WINDOW, PreampBackend, PreampInfo,
-    PreampState, Preamps,
+    BackendKey, CONFIRM_WAIT, FakePreamps, GainStep, Holder, PHANTOM_WINDOW, PreampBackend,
+    PreampInfo, PreampState, Preamps,
 };
 
 /// A show preamp on fake input `index`.
@@ -40,7 +40,7 @@ const SHOW: PreampValues = PreampValues {
 /// drives it.
 fn rig() -> (FakePreamps, Preamps) {
     let device = FakePreamps::with_ramp(2, Duration::ZERO);
-    let part = Preamps::new(Some(Box::new(device.clone())));
+    let part = Preamps::new(vec![(BackendKey::Fake, Box::new(device.clone()))]);
     (device, part)
 }
 
@@ -189,7 +189,7 @@ fn a_rebooted_device_gets_back_only_the_phantom_power_that_was_confirmed() {
 fn the_change_that_lowers_the_level_goes_first_and_is_confirmed() {
     let device = FakePreamps::with_ramp(1, Duration::ZERO);
     device.set_gain_lead(Duration::from_millis(30));
-    let mut part = Preamps::new(Some(Box::new(device.clone())));
+    let mut part = Preamps::new(vec![(BackendKey::Fake, Box::new(device.clone()))]);
     let owners = [fake_target(0)];
     let loud = PreampValues {
         gain_db: 45.6,
@@ -239,7 +239,7 @@ fn the_change_that_lowers_the_level_goes_first_and_is_confirmed() {
 #[test]
 fn an_unconfirmed_lowering_change_holds_the_raising_one() {
     let device = FakePreamps::with_ramp(1, Duration::ZERO);
-    let mut part = Preamps::new(Some(Box::new(device.clone())));
+    let mut part = Preamps::new(vec![(BackendKey::Fake, Box::new(device.clone()))]);
     let owners = [fake_target(0)];
     let start = PreampValues {
         gain_db: 45.6,
@@ -546,20 +546,21 @@ fn report(values: PreampValues, holder: Holder, step: Option<(f32, f32)>) -> Pre
     PreampState {
         values: Some(values),
         holder,
-        boot: 7,
+        boot: Some(7),
         step: step.map(|(old_db, new_db)| GainStep {
             old_db,
             new_db,
             frame: 960,
         }),
         restore: false,
+        voided: false,
     }
 }
 
 fn scripted(targets: Vec<PreampInfo>) -> (Scripted, Preamps) {
     let backend = Scripted::default();
     backend.script().targets = targets;
-    let part = Preamps::new(Some(Box::new(backend.clone())));
+    let part = Preamps::new(vec![(BackendKey::PhononDraft, Box::new(backend.clone()))]);
     (backend, part)
 }
 
@@ -727,7 +728,7 @@ fn removing_the_backend_clears_every_offset() {
     backend.script().reports = vec![(target(0), report(SHOW, Holder::Other, Some((33.6, 39.6))))];
     part.follow(&[], &[], true, Instant::now());
     part.take_gains(SampleRate::Hz48000);
-    assert!(part.remove_backend());
+    assert!(part.remove_backend(&BackendKey::PhononDraft));
     assert_eq!(part.compensation(0, 0), None);
     assert_eq!(part.take_gains(SampleRate::Hz48000)[0].gain, 1.0);
     assert!(!part.follow(&[], &[], true, Instant::now()));
@@ -754,4 +755,369 @@ fn a_preamp_back_in_the_show_after_a_reboot_switches_no_phantom() {
     settle(&mut part, &show, &owners, now);
     assert!(!device.values(0).unwrap().phantom);
     assert_eq!(part.report()[0].phantom_differs, Some(true));
+}
+
+/// Input `index` of the box "BOX" of driver "example".
+fn driver_target(index: u16) -> PreampTarget {
+    PreampTarget::Driver {
+        driver: "example".into(),
+        device: "BOX".into(),
+        input: index,
+    }
+}
+
+/// The offer of the example driver's box: whole dB from 5 to 60, a pad
+/// that settles in 100 ms, phantom power, no high-pass filter.
+fn dt_offer() -> lambda_protocol::PreampOffer {
+    lambda_protocol::PreampOffer {
+        gain: vec![lambda_protocol::GainSpan {
+            min: 5.0,
+            max: 60.0,
+            step: 1.0,
+        }],
+        pad: true,
+        phantom: true,
+        high_pass: None,
+        pad_settle_ms: 100,
+    }
+}
+
+fn driver_info(index: u16) -> PreampInfo {
+    PreampInfo {
+        target: driver_target(index),
+        name: format!("Box · In {}", index + 1),
+        inputs: Vec::new(),
+        offer: dt_offer(),
+    }
+}
+
+/// A box's state as a driver reports it: no holder, no boot number.
+fn box_state(gain_db: f32, pad: bool, phantom: bool) -> PreampState {
+    PreampState {
+        values: Some(PreampValues {
+            gain_db,
+            pad,
+            phantom,
+            high_pass_hz: None,
+        }),
+        ..PreampState::default()
+    }
+}
+
+/// A show preamp on `target` with `values`, linked to `link`.
+fn linked(target: PreampTarget, values: PreampValues, link: &[u16]) -> Preamp {
+    Preamp {
+        id: PreampId::generate(),
+        target,
+        values,
+        link: link.iter().copied().map(IoChannel).collect(),
+    }
+}
+
+/// A scripted driver backend with `targets`, and the part that drives it.
+fn driver_rig(targets: Vec<PreampInfo>) -> (Scripted, Preamps) {
+    let backend = Scripted::default();
+    backend.script().targets = targets;
+    let part = Preamps::new(vec![(
+        BackendKey::Driver("example".into()),
+        Box::new(backend.clone()),
+    )]);
+    (backend, part)
+}
+
+/// The values that the backend received for `target`, and clears them.
+fn sets_to(backend: &Scripted, target: &PreampTarget) -> Vec<PreampValue> {
+    let mut script = backend.script();
+    let sets = std::mem::take(&mut script.sets);
+    sets.into_iter()
+        .filter(|(to, _)| to == target)
+        .map(|(_, value)| value)
+        .collect()
+}
+
+const BOX_SHOW: PreampValues = PreampValues {
+    gain_db: 30.0,
+    pad: false,
+    phantom: true,
+    high_pass_hz: None,
+};
+
+/// Plan section 04, offers and range (new). A driver's offer is checked
+/// before use: an input whose offer is refused leaves the report, is
+/// listed with its fault, and takes no value. A gain in range that is not
+/// an offered value shows as the box reports it and counts as a fault of
+/// the driver. A driver target feeds the engine inputs of its show link.
+#[test]
+fn a_bad_offer_takes_no_value_and_a_gain_off_the_offer_is_shown_and_counted() {
+    let mut bad = driver_info(1);
+    bad.offer.gain[0].step = f32::NAN;
+    let (backend, mut part) = driver_rig(vec![driver_info(0), bad]);
+    let show = [
+        linked(driver_target(0), BOX_SHOW, &[4, 5]),
+        linked(driver_target(1), BOX_SHOW, &[6]),
+    ];
+    let owners = [driver_target(0), driver_target(1)];
+    backend.script().reports = vec![
+        (driver_target(0), box_state(20.5, false, false)),
+        (driver_target(1), box_state(20.0, false, false)),
+    ];
+    part.follow(&show, &owners, true, Instant::now());
+    assert_eq!(part.report().len(), 1, "the bad offer is left out");
+    let report = &part.report()[0];
+    assert_eq!(report.state.unwrap().gain_db, 20.5, "shown as reported");
+    assert_eq!(report.inputs, [IoChannel(4), IoChannel(5)], "the link");
+    let faults = part.driver_faults("example");
+    assert_eq!(faults.off_offer, 1);
+    assert_eq!(faults.dropped, 0);
+    assert_eq!(
+        faults.bad_offers,
+        [lambda_protocol::BadOffer {
+            device: "BOX".into(),
+            input: 1,
+            fault: lambda_protocol::OfferFault::NotFinite,
+        }]
+    );
+    assert_eq!(
+        sets_to(&backend, &driver_target(0)),
+        [PreampValue::Gain(30.0)]
+    );
+    assert_eq!(sets_to(&backend, &driver_target(1)), []);
+    assert_eq!(
+        part.compensation(0, 0),
+        None,
+        "a driver's faults are its own"
+    );
+}
+
+/// Plan section 04, order (new): after the device confirms a pad change,
+/// the change that raises the level waits the offer's settle time.
+#[test]
+fn the_raising_change_waits_the_pad_settle_time_after_the_pad_is_confirmed() {
+    let (backend, mut part) = driver_rig(vec![driver_info(0)]);
+    let owners = [driver_target(0)];
+    let t0 = Instant::now();
+    let show = [linked(
+        driver_target(0),
+        PreampValues {
+            gain_db: 50.0,
+            pad: true,
+            ..BOX_SHOW
+        },
+        &[0],
+    )];
+    backend.script().reports = vec![(driver_target(0), box_state(40.0, false, true))];
+    part.follow(&show, &owners, true, t0);
+    assert_eq!(
+        sets_to(&backend, &driver_target(0)),
+        [PreampValue::Pad(true)],
+        "pad in first"
+    );
+    backend.script().reports = vec![(driver_target(0), box_state(40.0, true, true))];
+    let ms = Duration::from_millis;
+    for at in [10, 60, 109] {
+        part.follow(&show, &owners, true, t0 + ms(at));
+        assert_eq!(sets_to(&backend, &driver_target(0)), [], "at {at} ms");
+    }
+    part.follow(&show, &owners, true, t0 + ms(111));
+    assert_eq!(
+        sets_to(&backend, &driver_target(0)),
+        [PreampValue::Gain(50.0)]
+    );
+}
+
+/// Plan section 04, confirmation (new): when the wanted value changes
+/// while an earlier set is not confirmed, the new value goes as a set, also
+/// when the box shows it already, so that it replaces the set that waits
+/// in the driver: a gain that changes back, an operator's 48 V on and then
+/// off, and a raising gain that a lowering pad must now precede (the box's
+/// own gain replaces it).
+#[test]
+fn a_newer_wanted_value_replaces_a_set_that_waits() {
+    let (backend, mut part) = driver_rig(vec![driver_info(0)]);
+    let owners = [driver_target(0)];
+    let now = Instant::now();
+    let at = |gain_db, pad, phantom| {
+        [linked(
+            driver_target(0),
+            PreampValues {
+                gain_db,
+                pad,
+                phantom,
+                high_pass_hz: None,
+            },
+            &[0],
+        )]
+    };
+    backend.script().reports = vec![(driver_target(0), box_state(20.0, false, false))];
+    part.follow(&at(30.0, false, false), &owners, true, now);
+    assert_eq!(
+        sets_to(&backend, &driver_target(0)),
+        [PreampValue::Gain(30.0)]
+    );
+    part.follow(&at(20.0, false, false), &owners, true, now);
+    assert_eq!(
+        sets_to(&backend, &driver_target(0)),
+        [PreampValue::Gain(20.0)],
+        "back to the box's value: sent to replace 30 dB"
+    );
+    part.follow(&at(20.0, false, false), &owners, true, now);
+    assert_eq!(sets_to(&backend, &driver_target(0)), [], "once");
+
+    part.phantom_action(driver_target(0), true);
+    part.follow(&at(20.0, false, true), &owners, true, now);
+    assert_eq!(
+        sets_to(&backend, &driver_target(0)),
+        [PreampValue::Phantom(true)]
+    );
+    part.phantom_action(driver_target(0), false);
+    part.follow(&at(20.0, false, false), &owners, true, now);
+    assert_eq!(
+        sets_to(&backend, &driver_target(0)),
+        [PreampValue::Phantom(false)],
+        "48 V off replaces the 48 V on that waits"
+    );
+
+    part.follow(&at(30.0, false, false), &owners, true, now);
+    assert_eq!(
+        sets_to(&backend, &driver_target(0)),
+        [PreampValue::Gain(30.0)]
+    );
+    part.follow(&at(30.0, true, false), &owners, true, now);
+    assert_eq!(
+        sets_to(&backend, &driver_target(0)),
+        [PreampValue::Gain(20.0), PreampValue::Pad(true)],
+        "the box's gain replaces the waiting gain up; then pad in"
+    );
+}
+
+/// Plan section 04, phantom: a box without a boot number that comes back
+/// with 48 V off, also after its driver stopped (which voids an action
+/// that waits), never gets 48 V from the host; gain and pad follow the
+/// show. The follower sends nothing.
+#[test]
+fn a_box_without_a_boot_number_never_gets_phantom_again() {
+    let (backend, mut part) = driver_rig(vec![driver_info(0)]);
+    let owners = [driver_target(0)];
+    let now = Instant::now();
+    let show = [linked(driver_target(0), BOX_SHOW, &[0])];
+    backend.script().reports = vec![(driver_target(0), box_state(30.0, false, true))];
+    part.follow(&show, &owners, true, now);
+    assert_eq!(sets_to(&backend, &driver_target(0)), []);
+    assert_eq!(part.report()[0].phantom_differs, None, "confirmed on");
+
+    backend.script().reports = vec![(driver_target(0), box_state(5.0, true, false))];
+    for _ in 0..3 {
+        part.follow(&show, &owners, true, now);
+    }
+    assert_eq!(
+        sets_to(&backend, &driver_target(0)),
+        [PreampValue::Gain(30.0), PreampValue::Pad(false)],
+        "gain and pad follow the show; no phantom"
+    );
+    assert_eq!(part.report()[0].phantom_differs, Some(true));
+
+    // An action that waits, then the driver stops and comes back.
+    part.phantom_action(driver_target(0), true);
+    backend.script().reports = vec![(driver_target(0), box_state(30.0, false, false))];
+    part.follow(&show, &owners, true, now);
+    assert_eq!(
+        sets_to(&backend, &driver_target(0)),
+        [PreampValue::Phantom(true)]
+    );
+    let stopped = PreampState {
+        voided: true,
+        ..PreampState::default()
+    };
+    backend.script().reports = vec![(driver_target(0), stopped)];
+    part.follow(&show, &owners, true, now);
+    assert_eq!(part.report()[0].state, None, "Offline");
+    backend.script().reports = vec![(driver_target(0), box_state(30.0, false, false))];
+    for _ in 0..3 {
+        part.follow(&show, &owners, true, now);
+    }
+    assert_eq!(sets_to(&backend, &driver_target(0)), [], "the action ended");
+
+    backend.script().reports = vec![(driver_target(0), box_state(5.0, true, false))];
+    for _ in 0..3 {
+        part.follow(&show, &owners, false, now);
+    }
+    assert_eq!(sets_to(&backend, &driver_target(0)), [], "the follower");
+}
+
+/// Plan decision 5: a preamp that moves to a spare reports the move, so
+/// the host moves its owner entry; the spare gets gain and pad, and 48 V
+/// stays as the spare has it.
+#[test]
+fn a_move_to_a_spare_is_reported_and_sends_gain_and_pad_but_no_phantom() {
+    let (backend, mut part) = driver_rig(vec![driver_info(0), driver_info(8)]);
+    let now = Instant::now();
+    let mut show = [linked(driver_target(0), BOX_SHOW, &[0])];
+    backend.script().reports = vec![
+        (driver_target(0), box_state(30.0, false, true)),
+        (driver_target(8), box_state(20.0, true, false)),
+    ];
+    part.follow(&show, &[driver_target(0)], true, now);
+    assert_eq!(part.take_moves(), []);
+    show[0].target = driver_target(8);
+    part.follow(&show, &[driver_target(0)], true, now);
+    assert_eq!(part.take_moves(), [(driver_target(0), driver_target(8))]);
+    sets_to(&backend, &driver_target(8));
+    for _ in 0..3 {
+        part.follow(&show, &[driver_target(8)], true, now);
+    }
+    assert_eq!(
+        sets_to(&backend, &driver_target(8)),
+        [PreampValue::Gain(30.0), PreampValue::Pad(false)],
+        "both raise: both go, once within the back-off; no phantom"
+    );
+    assert_eq!(part.report()[1].phantom_differs, Some(true));
+}
+
+/// Plan P2: backends come and go by key. Removing the Phonon draft's
+/// backend clears the offsets that it made and leaves the fake device and
+/// a driver as they are: their report entries, device states and offsets.
+#[test]
+fn removing_one_backend_leaves_the_others_as_they_are() {
+    let fake = FakePreamps::with_ramp(1, Duration::ZERO);
+    let phonon = Scripted::default();
+    phonon.script().targets = vec![info(0, &[3])];
+    let driver = Scripted::default();
+    driver.script().targets = vec![driver_info(0)];
+    let mut part = Preamps::new(vec![
+        (
+            BackendKey::Driver("example".into()),
+            Box::new(driver.clone()),
+        ),
+        (BackendKey::Fake, Box::new(fake.clone())),
+        (BackendKey::PhononDraft, Box::new(phonon.clone())),
+    ]);
+    let show = [linked(driver_target(0), BOX_SHOW, &[7])];
+    let now = Instant::now();
+    fake.step_gain(0, 6.0, 0);
+    phonon.script().reports = vec![(target(0), report(SHOW, Holder::Other, Some((33.6, 39.6))))];
+    driver.script().reports = vec![(driver_target(0), box_state(30.0, false, true))];
+    part.follow(&show, &[], true, now);
+    let before: Vec<_> = (part.report().iter())
+        .filter(|report| report.target != target(0))
+        .cloned()
+        .collect();
+    assert_eq!(before.len(), 2);
+    assert_eq!(part.compensation(0, 0).unwrap().offsets.len(), 2);
+    part.take_gains(SampleRate::Hz48000);
+
+    assert!(part.remove_backend(&BackendKey::PhononDraft));
+    assert!(!part.remove_backend(&BackendKey::PhononDraft));
+    assert_eq!(
+        part.compensation(0, 0).unwrap().offsets,
+        [InputOffset {
+            input: IoChannel(0),
+            db: -6.0
+        }],
+        "only the draft's offset clears"
+    );
+    assert_eq!(part.take_gains(SampleRate::Hz48000)[0].input, IoChannel(3));
+    part.follow(&show, &[], true, now);
+    assert_eq!(part.report(), before, "the fake and the driver stay");
+    assert!(part.has_backend(&BackendKey::Fake));
+    assert!(part.has_backend(&BackendKey::Driver("example".into())));
 }

@@ -551,6 +551,7 @@ fn run() -> Result<(), String> {
         rack_window_cap: options.rack_window,
         fake_preamps: None,
         phonon_draft: false,
+        driver_time_scale: 0,
     })
     .map_err(|e| e.to_string())?;
 

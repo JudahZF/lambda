@@ -334,7 +334,8 @@ nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report repo
   the host controls Phonon preamps over the Tunnel product channel with
   Lambda's draft schema, which Tunnel and Phonon have not accepted
   ([docs/preamp-phonon-draft.md](docs/preamp-phonon-draft.md)). Off by
-  default, not saved, ignored with `--fake-preamps`.
+  default, not saved; it runs beside `--fake-preamps` and the preamp
+  drivers.
 - Under systemd, `serve` reports readiness and sends watchdog keep-alives
   while its control loop runs (`Type=notify`, `WatchdogSec`).
 - `pair` prints a pairing code of the `serve` that runs with the same data
