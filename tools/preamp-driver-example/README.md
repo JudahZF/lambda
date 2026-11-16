@@ -17,6 +17,7 @@ The simulated box (`SimBox` in `src/lib.rs`):
   pad settle time of 100 ms;
 - one write carries gain, pad and 48 V together, and its reply is an echo
   of the write;
+- one request reads all 16 inputs, as a DT's "get all" does;
 - a pad change mutes the input for 100 ms and a 48 V change for 2 s; during
   a mute a read shows the old record;
 - every input starts at +20 dB, pad out, 48 V off; the box keeps its state
@@ -30,25 +31,29 @@ The simulated box (`SimBox` in `src/lib.rs`):
 a `SimBox`:
 
 - `devices` gives the one box with its 16 inputs, their offer and
-  `longest_mute` of 2 s (the 48 V mute). While the box is away it gives
-  none.
+  `longest_mute` of 2 s (the 48 V mute), and the extra boxes of the test
+  switch `boxes N` (section 6). While the box is away it gives none.
 - `read` reads one input from the box: the old record during a mute.
+- `read_all` reads all 16 inputs in one request. The crate uses it for
+  the periodic reads, and `read` before each write.
 - `write` builds the whole record with `read.with(value)` and writes it.
   The echo is not used: the crate reads the input again.
 - `boot` gives the box's boot number, or `None`.
 - `clock` gives the driver's clock: real time, or faster for tests.
 
-`src/main.rs` is the program:
+`src/main.rs` is the program. Its core is the call of the guide:
 
 ```rust
-fn main() -> ExitCode {
-    lambda_preamp_driver::run(NAME, env!("CARGO_PKG_VERSION"), ExampleDriver::from_hello)
-}
+lambda_preamp_driver::run(NAME, env!("CARGO_PKG_VERSION"), ExampleDriver::from_hello)
 ```
+
+Around it is one test switch: with the file `test-stay-on-close` in its
+working directory, the program does not exit when its input closes
+(section 6).
 
 `ExampleDriver::from_hello` takes the two settings of the hello and the
 state directory. A setting that is not valid is an error, and the program
-exits.
+exits ("the driver could not start: …").
 
 ## 3. The manifest (guide section 4)
 
@@ -127,7 +132,7 @@ again.
 
 ## 6. The test switches
 
-The switches are for host tests. They come from two places.
+The switches are for host tests. They come from three places.
 
 **Settings** (the text settings of the manifest, in the host hello):
 
@@ -155,12 +160,20 @@ are there already, so a driver that the host starts again does not apply a
 | `bad nan` | Reads report a gain that is not a number. |
 | `bad offer` | Input 1 announces an offer whose gain step is not a number. |
 | `bad off` | Reads report the box's values again, and input 1 its true offer. |
+| `boxes <N>` | The driver also gives N extra boxes of one input each, whose device IDs are new for each process (`SIM-<process ID>-<index>`): a faulty driver. An extra box reads +20 dB, pad out, 48 V off, and takes no write. |
 | `too-long` | The driver sends one message of 65 537 bytes, more than the limit. |
 | `silent` | The driver sends nothing more; the process stays. |
 | `stop` | The driver exits at once, with status 0. |
 
 Bad values go to the host only: a write while they are on builds on the
 box's own record.
+
+**The stay file** `test-stay-on-close` in the program's working
+directory. The program looks for it once, at start. With it, the program
+does not exit when its input closes, so only a kill ends it: a test that
+the host stops and reaps every process. The host runs the program from a
+run copy of the package, so a test puts the file in the package folder,
+and each start copies it.
 
 **The write log** `writes` in the state directory. The driver appends one
 line for each write that the box takes from it: the process ID, the Unix
@@ -177,10 +190,12 @@ state with each process: it keeps no state across a start of the driver.
   settings and the switches of the control file.
 - `tests/host.rs` and `tests/host_remote.rs` install the program as
   packages of a test's data directory and run it under the real host and a
-  remote client: confirmation, the order and the pad's settle time,
-  phantom, ownership, a stop and its back-off, a changed package, silence,
-  limits, bad offers and values, a move to a spare, and several backends
-  in one host. Only this crate's tests get the program's path from Cargo
+  remote client: confirmation by `done`, the order and the pad's settle
+  time (also for a value that replaces one that waits), phantom,
+  ownership, a stop and its back-off, a start that the host abandons, the
+  run copy and a changed package, silence, limits (also the 64 boxes
+  across restarts), bad offers and values, a move to a spare, and several
+  backends in one host. Only this crate's tests get the program's path from Cargo
   (`CARGO_BIN_EXE_preamp-driver-example`), so they live here.
 
 ```sh
