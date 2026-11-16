@@ -569,14 +569,14 @@ impl Supervisor {
             (None, Some(end)) => Some(end),
             (None, None) => None,
         };
+        // The package name is the identity; the name in the driver's hello
+        // is for its log only.
         if let Some(theirs) = their_hello {
             if theirs.protocol != PROTOCOL {
                 fault.get_or_insert(format!(
                     "the driver answered with protocol {}",
                     theirs.protocol
                 ));
-            } else if theirs.name != self.launch.name {
-                fault.get_or_insert(format!("the driver calls itself {:?}", theirs.name));
             }
             *hello = true;
         }

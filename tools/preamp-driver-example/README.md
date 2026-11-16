@@ -46,7 +46,9 @@ The switches are for host tests. They come from two places.
 
 **The control file** `control` in the driver's state directory (from the host
 hello). The driver reads it about once a second (driver time) and applies each
-line that is new since the last read. Append lines; do not rewrite the file.
+line that is new since the last read. A driver that starts skips the lines
+that are there already, so a driver that the host starts again does not
+apply a `stop` of the one before. Append lines; do not rewrite the file.
 
 | Line | Effect |
 | --- | --- |
@@ -58,10 +60,17 @@ line that is new since the last read. Append lines; do not rewrite the file.
 | `bad range` | Reads report a gain of 80 dB, out of the offer. |
 | `bad step` | Reads report the gain plus 0.5 dB, between two offered values. |
 | `bad nan` | Reads report a gain that is not a number. |
-| `bad off` | Reads report the box's values again. |
+| `bad offer` | Input 1 announces an offer whose gain step is not a number. |
+| `bad off` | Reads report the box's values again, and input 1 its true offer. |
 | `too-long` | The driver sends one message of 65 537 bytes, more than the limit. |
 | `silent` | The driver sends nothing more; the process stays. |
 | `stop` | The driver exits at once, with status 0. |
 
 Bad values go to the host only: a write while they are on builds on the
 box's own record.
+
+**The write log** `writes` in the state directory. The driver appends one
+line for each write that the box takes from it: the process ID, the Unix
+time in ms, the input, the gain in dB, the pad and 48 V (1 or 0), for
+example `4711 1763300000123 0 30 0 1`. The box itself starts at its first
+state with each process: it keeps no state across a start of the driver.

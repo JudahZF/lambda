@@ -3875,7 +3875,14 @@ dependencies = [
 name = "preamp-driver-example"
 version = "0.1.0"
 dependencies = [
+ "lambda-client",
+ "lambda-engine",
+ "lambda-host",
+ "lambda-model",
  "lambda-preamp-driver",
+ "lambda-protocol",
+ "quanta-audio-io",
+ "uuid",
 ]
 
 [[package]]
