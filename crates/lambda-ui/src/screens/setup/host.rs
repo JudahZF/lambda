@@ -101,7 +101,7 @@ pub enum Group {
 }
 
 /// A change that waits for its second click.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Armed {
     /// The show rate.
     Rate(SampleRate),
@@ -116,8 +116,9 @@ pub enum Armed {
     ClearCosts,
     /// A new session.
     Restart,
-    /// Turn on the preamp driver at this index of the driver list.
-    DriverOn(usize),
+    /// Turn on the preamp driver of this name, in this state. A row that
+    /// moves keeps its arm; one whose state changes loses it.
+    DriverOn(String, lambda_protocol::DriverState),
 }
 
 /// True if `text` is `IPv4[/PREFIX]` with a prefix of 0 to 32, as the
