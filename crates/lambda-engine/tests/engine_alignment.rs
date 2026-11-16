@@ -5,18 +5,21 @@
 //! Every render is bit-identical for 1, 2 and 8 workers.
 
 use std::num::NonZeroU16;
+use std::time::Instant;
 
 use lambda_dsp::{FxKind, ParamId, SampleRate, Width};
 use lambda_engine::FxKinds;
+use lambda_engine::cost::{BudgetPercent, Op, Policy, WorkerChoice, admit, calibrate};
+use lambda_engine::exec::PoolConfig;
 use lambda_engine::offline::{Offline, OfflineConfig};
-use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
+use lambda_engine::plan::{BlockFrames, IoChannels, Layout, PlanConfig, Planar};
 use lambda_model::{
     AlignmentGroup, AlignmentGroupId, Bus, BusId, BusPreset, BusProfile, BusSend, Channel,
     ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertSlot, IoChannel,
     KeySource, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PreFaderPoint, SendParam,
     Show, ShowId, SourceSide, StripRef, Tap,
 };
-use lambda_protocol::{GroupLatency, Request, Response, Transaction};
+use lambda_protocol::{GroupLatency, Limit, Request, Response, Transaction};
 
 const BLOCK: u16 = 64;
 const FRAMES: usize = BLOCK as usize;
@@ -580,4 +583,90 @@ fn a_key_aligns_with_upstream_uncompensated_latency() {
     };
     let render = render(&show, 1, step, 10, &[(0, &check)]);
     assert_eq!(opening(&render, 0), STEP + FRAMES + LIMITER);
+}
+
+/// Finding: admission prices every compensation delay stage. One clean
+/// channel feeds 64 mono outputs in a group fixed at 100 ms: each output
+/// delays by 4 736 frames, ten 10 ms stages. The first stage is in its
+/// source op; each of the nine others costs one bus input op (that op
+/// measures one delay line per channel, with trim and polarity). On this
+/// machine the median measured block time in the offline engine (one
+/// worker) is under the schedule bound that admission computes from a
+/// calibration.
+#[test]
+fn delay_stages_of_a_fixed_latency_are_priced() {
+    let rate = SampleRate::Hz48000;
+    let block = BlockFrames::new(BLOCK).unwrap();
+    let mut build = Build::new();
+    let ch = build.channel();
+    let slow = build.group("Slow", Some(100_000));
+    for output in 0..64 {
+        let source = OutputSource::Direct {
+            channel: ch,
+            tap: DirectTap::PostFader,
+        };
+        build.output(source, output, Some(slow));
+    }
+    let show = build.done();
+    let plan = PlanConfig {
+        rate,
+        block,
+        io: IoChannels {
+            inputs: 1,
+            outputs: 64,
+        },
+    };
+    let layout = Layout::new(&show, plan, FxKinds::default());
+    let pool = PoolConfig {
+        workers: NonZeroU16::new(1).unwrap(),
+        realtime: None,
+    };
+    let model = calibrate(rate, block, pool).unwrap();
+    let policy = Policy {
+        pool: NonZeroU16::new(1).unwrap(),
+        workers: WorkerChoice::All,
+        budget: BudgetPercent::new(100).unwrap(),
+    };
+    // A debug build may not fit one block: then the bound is the budget
+    // reason's need, the same schedule bound.
+    let bound = match admit(&show, layout.costs(), &model, &plan, &policy, false) {
+        Ok(admission) => admission.bound_ns,
+        Err(reasons) => {
+            (reasons.iter())
+                .find(|reason| reason.limit == Limit::DspBudget)
+                .expect("only the budget can refuse it")
+                .needed
+        }
+    };
+    let config = OfflineConfig {
+        block,
+        io: plan.io,
+        workers: NonZeroU16::new(1).unwrap(),
+        fx: FxKinds::default(),
+    };
+    let mut offline = Offline::new(show, config).unwrap();
+    let input: Vec<f32> = (0..FRAMES).map(|frame| sine(0, frame)).collect();
+    let mut output = vec![vec![0.0; FRAMES]; 64];
+    let mut times = Vec::new();
+    for round in 0..600 {
+        let mut outputs: Vec<&mut [f32]> = output.iter_mut().map(Vec::as_mut_slice).collect();
+        let start = Instant::now();
+        offline.render_block(&[&input], &mut outputs);
+        if round >= 100 {
+            times.push(start.elapsed());
+        }
+    }
+    times.sort_unstable();
+    let median = u64::try_from(times[times.len() / 2].as_nanos()).unwrap();
+    eprintln!("measured {median} ns per block, admitted {bound} ns");
+    assert!(
+        median <= bound,
+        "measured {median} ns per block, admitted {bound} ns"
+    );
+    let stages: u32 = (layout.costs().iter().flatten())
+        .flat_map(|task| &task.ops)
+        .filter(|item| item.op == Op::BusInput(Width::Mono))
+        .map(|item| item.count)
+        .sum();
+    assert_eq!(stages, 64 * 9, "nine extra stages per output");
 }

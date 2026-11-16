@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
 
-use lambda_dsp::{BusFormat, FxKind, ParamId, Width};
+use lambda_dsp::{BusFormat, FxKind, ParamId, SampleRate, Width};
 use lambda_model::{
     AlignmentGroupId, BusId, BusParam, ChannelParam, CueParam, CueSource, DirectTap, FxId,
     FxInstance, GeneratorParam, OutputSource, ParamRef, ParamValue, PluginFx, PluginPlatform,
@@ -473,6 +473,8 @@ impl Layout {
             keys: &keys,
             outputs: &outputs,
             signals: &signals,
+            rate: config.rate,
+            block: u32::from(config.block.get()),
         };
         let mut costs: Vec<Vec<TaskCost>> = (layers.iter())
             .map(|layer| (layer.iter().map(|job| job_cost(job, &plans, cue_idle))).collect())
@@ -1202,6 +1204,9 @@ struct Plans<'a> {
     keys: &'a [KeyPlan],
     outputs: &'a [OutputPlan],
     signals: &'a SignalsPlan,
+    rate: SampleRate,
+    /// The block size in frames.
+    block: u32,
 }
 
 /// The cost items of one task. A rack's insert costs two sources (its dry
@@ -1215,6 +1220,10 @@ struct Plans<'a> {
 /// covers each delay channel and each gain of the panner), each fold
 /// (one source per channel of the bus), and each FX instance as one kernel
 /// per channel group with a fold for a keyed kind.
+///
+/// Each compensation delay also costs its stages past the first
+/// ([`stage_cost`]): bus sources, outputs, keys, rack delays and the cue
+/// delays.
 fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
     let Plans {
         strips,
@@ -1224,6 +1233,8 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
         keys,
         outputs,
         signals,
+        rate,
+        block,
     } = *plans;
     let mut ops = Vec::new();
     let strip_ops = |ops: &mut Vec<OpCount>, strip: &StripPlan| {
@@ -1234,6 +1245,7 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
             }
             if let Some(key) = insert.key {
                 add(ops, Op::Source(keys[key].width), 1);
+                stage_cost(ops, rate, keys[key].width.channels(), keys[key].delay);
                 let from = &strips[keys[key].from];
                 if from.format.is_surround() {
                     add(ops, wide_op(WideOp::Source, from.format.channels()), 1);
@@ -1245,6 +1257,12 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
             Op::Source(strip.width),
             2 * racks[strip.racks.clone()].len(),
         );
+        // The wet delay holds the reserve, the dry delay the block too.
+        for rack in &racks[strip.racks.clone()] {
+            stage_cost(ops, rate, strip.width.channels(), rack.reserve);
+            let dry = block.saturating_add(rack.reserve);
+            stage_cost(ops, rate, strip.width.channels(), dry);
+        }
         if strip.pre_insert {
             add(ops, Op::IoChannel, strip.format.channels());
         }
@@ -1264,7 +1282,12 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
             strip_ops(&mut ops, &strips[*bus]);
             add(&mut ops, strip_op(WideOp::BusInput, to), 1);
             for source in &sources[strips[*bus].sources.clone()] {
-                source_cost(&mut ops, &strips[source.from], to);
+                let from = &strips[source.from];
+                source_cost(&mut ops, from, to);
+                // The delay has a line per channel of the tapped signal: a
+                // mono strip's panned tap has two.
+                let channels = from.format.channels().max(2);
+                stage_cost(&mut ops, rate, channels, source.capacity());
             }
             let Reads {
                 generator,
@@ -1289,7 +1312,7 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
                 usize::from(signals.talkback.is_some()),
             );
         }
-        Job::Cue => cue_cost(&mut ops, strips, cue_idle),
+        Job::Cue => cue_cost(&mut ops, strips, cue_idle, rate),
         Job::Outputs(range) => {
             // A source op covers the copy and the compensation delay.
             for output in &outputs[range.clone()] {
@@ -1300,11 +1323,28 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
                         channels => wide_op(WideOp::Source, channels),
                     };
                     add(&mut ops, op, 1);
+                    stage_cost(&mut ops, rate, output.channels, output.delay);
                 }
             }
         }
     }
     TaskCost { ops }
+}
+
+/// Adds the stages of a compensation delay of `frames` on `channels`
+/// channels past the first: the source op that covers the delay measures
+/// one 10 ms stage. Each further stage costs one bus input op per channel:
+/// that op measures one delay line per channel (a 680 ms ring) with trim
+/// and polarity, so it bounds one stage, and the calibration table needs
+/// no new entry.
+fn stage_cost(ops: &mut Vec<OpCount>, rate: SampleRate, channels: usize, frames: u32) {
+    let extra = super::state::Compensation::stages(rate, frames) - 1;
+    let op = match channels {
+        1 => Op::BusInput(Width::Mono),
+        2 => Op::BusInput(Width::Stereo),
+        channels => wide_op(WideOp::BusInput, channels),
+    };
+    add(ops, op, extra);
 }
 
 /// The cost items of the output assembly: one copy per patched output
@@ -1321,7 +1361,12 @@ fn assembly_cost(outputs: &[OutputPlan]) -> TaskCost {
 
 /// The cost items of the cue task: any strip may be soloed without a
 /// compile, so every strip counts, with the fold of a surround bus.
-fn cue_cost(ops: &mut Vec<OpCount>, strips: &[StripPlan], cue_idle: Option<usize>) {
+fn cue_cost(
+    ops: &mut Vec<OpCount>,
+    strips: &[StripPlan],
+    cue_idle: Option<usize>,
+    rate: SampleRate,
+) {
     // Any strip may be soloed without a compile. A channel may solo
     // its stereo AFL tap; a bus solos at its width.
     for strip in strips {
@@ -1330,6 +1375,7 @@ fn cue_cost(ops: &mut Vec<OpCount>, strips: &[StripPlan], cue_idle: Option<usize
             StripRef::Bus(_) => strip.width,
         };
         add(ops, Op::Source(width), 1);
+        stage_cost(ops, rate, 2, strip.cue_delay);
         // A surround bus plays its fold.
         if strip.format.is_surround() {
             add(ops, wide_op(WideOp::Source, strip.format.channels()), 1);
@@ -1337,6 +1383,7 @@ fn cue_cost(ops: &mut Vec<OpCount>, strips: &[StripPlan], cue_idle: Option<usize
     }
     if let Some(idle) = cue_idle {
         add(ops, Op::Source(Width::Stereo), 1);
+        stage_cost(ops, rate, 2, strips[idle].cue_delay);
         if strips[idle].format.is_surround() {
             add(
                 ops,

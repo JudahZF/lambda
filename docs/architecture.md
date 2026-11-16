@@ -131,7 +131,14 @@ call. They match Tunnel `docs/architecture.md` section 10.
   both on the control thread. The compensation delays are separate: chains
   of 10 ms stages (`COMPENSATION_STAGE_MS`), whatever the channel range.
   Admission prices a bus's trim, polarity and delay as one `Op::BusInput`
-  per bus, and a channel's alignment is part of its `Op::Strip`.
+  per bus, and a channel's alignment is part of its `Op::Strip`. Every
+  stage of a compensation delay runs on every block. The op that holds a
+  delay (a bus source, an output, a key, a rack's dry and wet delays, a
+  cue delay) covers its first stage; each further stage costs one
+  `Op::BusInput` per delay channel (`Op::Wide` past two). That op measures
+  one delay line per channel with trim and polarity, so it bounds a stage,
+  and the calibration format does not change. So a long fixed latency or
+  a long compensation path is in admission and the load report.
 - **Bus formats** (14 November 2026, the faults and console features plan,
   E1; the arithmetic is `spec/dsp/base.md`, "Bus formats"). A surround bus
   (LCR and up) has taps of N channels and no pan stage; its output is the
@@ -3182,7 +3189,12 @@ a unit file and a README; it needs the glibc version that the README names.
   new plan too (it moves the send in time, not the alignment). An output
   whose delay gains or loses a stage fades on its own fade, not its
   strip's, so an edit in an automatic group leaves a fixed group's output
-  of the same strip bit-identical.
+  of the same strip bit-identical. Admission prices each delay stage past
+  the first as one bus input op per channel: the table has no figure for
+  a bare delay stage, and that op is the smallest measured one that holds
+  a delay line. It is conservative (on the test machine, 64 outputs at
+  100 ms measure 0.95 ms per block in a debug build against 2.6 ms
+  admitted).
 - Gain compensation and the draft Phonon backend (14 November 2026,
   packages F2 and F3, section 8.10). The offset is a gain of the engine
   input, applied by the lead before every task, on its own ring: a plan
