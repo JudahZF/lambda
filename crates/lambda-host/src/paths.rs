@@ -15,6 +15,7 @@
 //! | `drivers` | The preamp drivers that are on, with their package hashes and setting values, CBOR |
 //! | `preamp-drivers/` | The preamp driver packages, one folder each |
 //! | `preamp-driver-state/` | Each preamp driver's own files, one folder each |
+//! | `preamp-driver-run/` | Each preamp driver's run copy of its package, made and hashed at each start |
 
 use std::fs::{self, File};
 use std::io::{self, Write};
