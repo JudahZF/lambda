@@ -32,7 +32,9 @@ through the control protocol. The repository was spelled `lamda` until
  : the known plug-in and
   click faults, a longer channel delay with alignment groups, loudness,
   true-peak and correlation meters, LCR and surround buses, and remote
-  preamp control. Status: draft 1 of 13 November 2026, not built.
+  preamp control. Status: built on 16 November 2026 on the branch
+  `t3/assess-mixer-product-gaps`, with what is not done in the plan's
+  status section. No audio hardware, stage box or renderer was used.
 - [Quanta product split](../plans/2026-10-02-quanta-product-split.html)
  : Lambda owns all mixing
   and effects, including later effects racks and bus placement across
