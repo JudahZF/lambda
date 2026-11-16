@@ -298,6 +298,9 @@ impl Drivers {
                     return Err(why);
                 }
                 entry.on = Some(package::hash(&package.folder)?);
+                // The operator approves the package as it is now, also one
+                // that changed back to the hash it had.
+                self.changed.retain(|(changed, _)| changed != name);
             }
             HostChange::DriverOn { on: false, .. } => entry.on = None,
             HostChange::DriverSetting { key, value, .. } => {

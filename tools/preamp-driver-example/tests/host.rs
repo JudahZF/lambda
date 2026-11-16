@@ -414,7 +414,8 @@ fn a_too_long_message_stops_the_driver_with_the_reason() {
 
 /// Section 04, trust: a file of the package that changes turns the driver
 /// off at its next start, after a fault and after a new setting; its
-/// inputs go, and `StartDriver` is refused until it is turned on again.
+/// inputs go, and `StartDriver` is refused until it is turned on again,
+/// also when the package is back as it was.
 #[test]
 fn a_changed_package_is_off_at_its_next_start() {
     let mut rig = Rig::new("changed", &[("example", "")], Preamps::default());
@@ -441,6 +442,8 @@ fn a_changed_package_is_off_at_its_next_start() {
             .is_err()
     );
 
+    // Back as it was: the old hash, which the operator approves again.
+    fs::remove_file(folder.join("notes.txt")).unwrap();
     rig.change(&HostChange::DriverOn {
         name: "example".into(),
         on: true,
