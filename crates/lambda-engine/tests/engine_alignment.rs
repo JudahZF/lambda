@@ -599,13 +599,13 @@ fn delay_stages_of_a_fixed_latency_are_priced() {
     let block = BlockFrames::new(BLOCK).unwrap();
     let mut build = Build::new();
     let ch = build.channel();
-    let slow = build.group("Slow", Some(100_000));
+    let group = build.group("Slow", Some(100_000));
     for output in 0..64 {
         let source = OutputSource::Direct {
             channel: ch,
             tap: DirectTap::PostFader,
         };
-        build.output(source, output, Some(slow));
+        build.output(source, output, Some(group));
     }
     let show = build.done();
     let plan = PlanConfig {

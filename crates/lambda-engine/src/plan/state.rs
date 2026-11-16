@@ -1168,8 +1168,8 @@ impl Wide {
                 let balance = send.pan.next_gains(Width::Stereo);
                 for &(sample, side) in sides {
                     for (k, out) in bus.iter_mut().enumerate() {
-                        let panned = flush_subnormal(sample * gains[side][k]) * gain;
-                        out[frame] += balance.get(k).map_or(panned, |b| panned * b);
+                        let share = flush_subnormal(sample * gains[side][k]) * gain;
+                        out[frame] += balance.get(k).map_or(share, |b| share * b);
                     }
                 }
             } else {

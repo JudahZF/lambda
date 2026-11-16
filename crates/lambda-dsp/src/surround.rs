@@ -986,7 +986,7 @@ mod tests {
         assert!(!pan.settled(false), "the ramp goes on");
         for ((half, start), end) in half[0].iter().zip(start[0]).zip(end[0]) {
             assert!(
-                (half - (start + end) / 2.0).abs() < 1e-6,
+                (half - f32::midpoint(start, end)).abs() < 1e-6,
                 "{half} {start} {end}"
             );
         }

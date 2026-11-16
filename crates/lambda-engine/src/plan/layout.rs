@@ -416,37 +416,7 @@ impl Layout {
         let keys = key_plans(show, config, &index, &mut strips, &mut fx, &racks);
         let level = levels(channels, &feeds, &keys);
 
-        // The arrival latency of a bus is that of its latest source at the
-        // tap that the source uses now. A pre-insert tap has the strip's
-        // input latency. Each source keeps the delay of both of its taps; a
-        // tap that is later than the arrival gets no delay. A tap change
-        // that moves the alignment makes a new plan
-        // ([`Plan::tap_moves_alignment`](super::Plan::tap_moves_alignment)).
-        let mut sources = Vec::new();
-        let mut source_index = HashMap::new();
-        for (bus, plan) in show.buses.iter().zip(channels..) {
-            let start = sources.len();
-            let pre_insert = bus.pre_point == PreFaderPoint::BeforeInserts;
-            for &(from, before_inserts) in &taps[plan] {
-                source_index.insert((strips[from].strip, bus.id), sources.len());
-                let pre_latency = if pre_insert {
-                    strips[from].pre_insert = true;
-                    strips[from].input_latency
-                } else {
-                    strips[from].aligned
-                };
-                sources.push(SourcePlan {
-                    from,
-                    bus: bus.id,
-                    to: plan,
-                    delay: arrival[plan].saturating_sub(strips[from].aligned),
-                    pre_delay: arrival[plan].saturating_sub(pre_latency),
-                    pre_insert,
-                    before_inserts,
-                });
-            }
-            strips[plan].sources = start..sources.len();
-        }
+        let (sources, source_index) = source_plans(show, channels, &taps, &arrival, &mut strips);
 
         let mut outputs = patch(show, config, &index, &mut strips);
         let cue_idle = match show.cue.idle {
@@ -748,6 +718,52 @@ fn visit(
     strips[bus].aligned += latest;
     strips[bus].input_latency = latest;
     strips[bus].heard_input = latest + late;
+}
+
+/// The sources of every bus, by bus then in source order, and their index
+/// by (sending strip, bus). `taps` holds the sources of each bus with true
+/// for a source that reads the pre-insert tap now; `arrival` the arrival
+/// latency of each bus.
+///
+/// The arrival latency of a bus is that of its latest source at the tap
+/// that the source uses now. A pre-insert tap has the strip's input
+/// latency. Each source keeps the delay of both of its taps; a tap that is
+/// later than the arrival gets no delay. A tap change that moves the send
+/// in time makes a new plan
+/// ([`Plan::tap_moves_alignment`](super::Plan::tap_moves_alignment)).
+fn source_plans(
+    show: &Show,
+    channels: usize,
+    taps: &[Vec<(usize, bool)>],
+    arrival: &[u32],
+    strips: &mut [StripPlan],
+) -> (Vec<SourcePlan>, HashMap<(StripRef, BusId), usize>) {
+    let mut sources = Vec::new();
+    let mut source_index = HashMap::new();
+    for (bus, plan) in show.buses.iter().zip(channels..) {
+        let start = sources.len();
+        let pre_insert = bus.pre_point == PreFaderPoint::BeforeInserts;
+        for &(from, before_inserts) in &taps[plan] {
+            source_index.insert((strips[from].strip, bus.id), sources.len());
+            let pre_latency = if pre_insert {
+                strips[from].pre_insert = true;
+                strips[from].input_latency
+            } else {
+                strips[from].aligned
+            };
+            sources.push(SourcePlan {
+                from,
+                bus: bus.id,
+                to: plan,
+                delay: arrival[plan].saturating_sub(strips[from].aligned),
+                pre_delay: arrival[plan].saturating_sub(pre_latency),
+                pre_insert,
+                before_inserts,
+            });
+        }
+        strips[plan].sources = start..sources.len();
+    }
+    (sources, source_index)
 }
 
 /// Sets the layer of each rack: the layer of its strip's task.
