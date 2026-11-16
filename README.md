@@ -624,8 +624,14 @@ Verified by tests on Linux (x86_64):
   inputs, a pad's settle time before a raising change, no 48 V re-push
   without the box's boot number, Offline after 10 s of silence, a restart
   back-off that stops after 5 starts in a minute, and a move of a preamp
-  to a spare box that takes the ownership with it. A driver preamp is
-  linked to the engine inputs that it feeds on Setup, "Preamps". Checked
+  to a spare box that takes the ownership with it. Each set has a number,
+  and a value counts as set only from a state whose `done` reaches it, so
+  a box that still shows its old record during a mute confirms nothing.
+  Each start runs a hashed copy of the package, and the host lists, reads
+  and hashes packages on a worker, not on its control thread. A driver
+  preamp is linked to the engine inputs that it feeds on Setup,
+  "Preamps". An independent review found 12 defects and the documents
+  phase 3 gaps; all 15 are fixed, each with a test. Checked
   on Linux with the example driver (`tools/preamp-driver-example`, one
   simulated box in the shape of an Allen & Heath DT): each driver rule as
   a harness session, and the host rules through real driver processes
