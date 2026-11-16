@@ -125,8 +125,11 @@ fn a_remote_client_drives_a_driver_preamp_and_moves_it_to_a_spare() {
 }
 
 /// Turns both drivers on at the test's time scale, makes this engine the
-/// owner of input 0 of "example", and waits until both drivers run.
+/// owner of input 0 of "example", and waits until both drivers run. The
+/// host hashes a package off its control thread: the hash is in the
+/// settings once the driver starts, not in the answer to the change.
 fn turn_on(client: &mut TestClient<RemoteLink>) {
+    client.expect(|message| report(message).filter(|report| report.drivers.len() == 2));
     let mut changes = Vec::new();
     for name in ["example", "spare"] {
         changes.push(HostChange::DriverSetting {
@@ -145,13 +148,18 @@ fn turn_on(client: &mut TestClient<RemoteLink>) {
     else {
         panic!("the driver settings were refused");
     };
-    assert!(settings.drivers.iter().all(|driver| driver.on.is_some()));
+    assert_eq!(settings.drivers.len(), 2);
     client.expect(|message| {
         report(message).filter(|report| {
             report.drivers.len() == 2
                 && (report.drivers.iter()).all(|driver| driver.state == DriverState::Running)
         })
     });
+    let Response::HostSettings { settings, .. } = client.request(Request::Host(HostRequest::Read))
+    else {
+        panic!("no settings");
+    };
+    assert!(settings.drivers.iter().all(|driver| driver.on.is_some()));
 }
 
 fn report(message: &EngineMessage) -> Option<HostReport> {

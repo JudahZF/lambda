@@ -299,24 +299,24 @@ impl PreampBackend for FakePreamps {
             .collect()
     }
 
-    fn set(&mut self, target: &PreampTarget, value: PreampValue) {
+    fn set(&mut self, target: &PreampTarget, value: PreampValue) -> Option<u64> {
         let PreampTarget::Local { device: uid, input } = target else {
-            return;
+            return None;
         };
         let mut device = self.device();
         if uid != FAKE_DEVICE || usize::from(*input) >= device.values.len() {
-            return;
+            return None;
         }
         if !device.online || device.losing {
-            return;
+            return None;
         }
         device.received.push((*input, value));
         if device.taken {
-            return;
+            return None;
         }
         if device.refusing {
             device.reports.push(*input);
-            return;
+            return None;
         }
         let wait = match value {
             PreampValue::Phantom(_) => device.ramp,
@@ -332,6 +332,7 @@ impl PreampBackend for FakePreamps {
                 at: Instant::now() + wait,
             });
         }
+        None
     }
 
     fn poll(&mut self) -> Vec<(PreampTarget, PreampState)> {

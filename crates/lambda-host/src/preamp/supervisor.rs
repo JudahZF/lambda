@@ -14,14 +14,22 @@
 //! [`LOG_LINE`] bytes. No call of the control thread waits for the driver:
 //! a stop drops the queue (so the writer closes the driver's input) and
 //! hands the child to a thread that waits [`STOP_WAIT`], then kills it and
-//! reaps it.
+//! reaps it. A process is stopped and reaped on every path: a start that
+//! is left while its thread runs (a stop, a new setting) is handed to a
+//! thread that waits for it and stops what it gives, and a process that
+//! drops without a stop stops then.
 //!
 //! **Limits.** A message over 64 KiB, or one that is not CBOR, ends the
 //! reader with the reason, and the driver stops. A message of a known kind
 //! that does not match the schema is dropped and counted. At most 64 boxes
-//! and 128 inputs a box are taken; more are left out and counted, as is a
-//! state of an input that the driver did not announce. Names are cut to
-//! 128 bytes.
+//! for a driver in total, across its processes, and 128 inputs a box are
+//! taken; more are left out and counted, as is a state of an input that
+//! the driver did not announce. A start forgets the boxes that the show
+//! does not name. Names are cut to 128 bytes.
+//!
+//! **Numbers.** Each set carries the next number of the supervisor, which
+//! rises across the driver's processes; each state carries the driver's
+//! `done` to the preamp part ([`PreampState::done`]).
 //!
 //! **Silence.** An input with no state for [`OFFLINE`] reads Offline. A
 //! driver that sends nothing for [`SILENCE`] is stopped as one that
@@ -30,8 +38,10 @@
 //! **Restarts.** A driver that stops starts again after a back-off from
 //! [`FIRST_BACKOFF`] to [`LAST_BACKOFF`]. After [`RESTART_LIMIT`] starts in
 //! [`RESTART_WINDOW`] it stays stopped until the operator starts it. Each
-//! start hashes the package first: a package that changed since the
-//! operator turned it on does not run.
+//! start, on a thread of its own, copies the package to a fresh run copy,
+//! hashes the copy and runs the program of the copy: a package that
+//! changed since the operator turned it on does not run, and what runs is
+//! what was hashed ([`package::copy_for_run`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read};
@@ -81,9 +91,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A box's device ID and an input number.
 pub type InputKey = (String, u16);
 
-/// The newest state of an input: its values (`None`: it does not answer)
-/// and its box's boot number.
-pub type Newest = (Option<wire::Values>, Option<u64>);
+/// The newest state of an input: its values (`None`: it does not answer),
+/// its box's boot number, and its `done`.
+pub type Newest = (Option<wire::Values>, Option<u64>, Option<u64>);
 
 /// What the reader thread hands to the control thread.
 #[derive(Debug, Default)]
@@ -193,7 +203,10 @@ fn take(mailbox: &mut Mailbox, announced: &mut Vec<(String, Vec<u16>)>, message:
                     mailbox.dropped += 1;
                     continue;
                 }
-                (mailbox.states).insert((id.clone(), input.input), (input.values, state.boot));
+                (mailbox.states).insert(
+                    (id.clone(), input.input),
+                    (input.values, state.boot, input.done),
+                );
             }
         }
     }
@@ -235,17 +248,29 @@ fn drain_errors(name: &str, mut errors: impl Read) {
     }
 }
 
-/// A running driver process and its pipes.
+/// A running driver process and its pipes. A process is always stopped
+/// and reaped: by [`Process::stop`], and by its `Drop` on every other path
+/// (a start result that nobody takes, a supervisor that goes).
 struct Process {
-    child: Child,
-    to_driver: SyncSender<HostMessage>,
+    /// `None` once it is stopped.
+    child: Option<Child>,
+    /// `None` once its input is closed.
+    to_driver: Option<SyncSender<HostMessage>>,
     mailbox: Arc<Mutex<Mailbox>>,
     started: Instant,
+    /// How long a stop waits for it to exit after its input closes.
+    stop_wait: Duration,
 }
 
 impl Process {
-    /// Starts `program` in `folder` with its pipes and their threads.
-    fn spawn(name: &str, program: &Path, folder: &Path) -> Result<Self, String> {
+    /// Starts `program` in `folder` with its pipes and their threads. A
+    /// stop waits `stop_wait` for it to exit.
+    fn spawn(
+        name: &str,
+        program: &Path,
+        folder: &Path,
+        stop_wait: Duration,
+    ) -> Result<Self, String> {
         let mut child = Command::new(program)
             .current_dir(folder)
             .stdin(Stdio::piped())
@@ -282,20 +307,32 @@ impl Process {
             return Err("a thread of the driver did not start".into());
         }
         Ok(Self {
-            child,
-            to_driver,
+            child: Some(child),
+            to_driver: Some(to_driver),
             mailbox,
             started,
+            stop_wait,
         })
     }
 
+    /// Queues one message for the driver.
+    fn tell(&self, message: HostMessage) -> Result<(), TrySendError<HostMessage>> {
+        match &self.to_driver {
+            Some(to_driver) => to_driver.try_send(message),
+            None => Err(TrySendError::Disconnected(message)),
+        }
+    }
+
     /// Stops the process without waiting: its input closes, and a thread
-    /// waits `wait`, then kills and reaps it. Returns that thread.
-    fn stop(self, wait: Duration) -> Option<JoinHandle<()>> {
-        let Self {
-            child, to_driver, ..
-        } = self;
-        drop(to_driver);
+    /// waits its stop wait, then kills and reaps it. Returns that thread.
+    fn stop(mut self) -> Option<JoinHandle<()>> {
+        self.halt()
+    }
+
+    fn halt(&mut self) -> Option<JoinHandle<()>> {
+        self.to_driver = None;
+        let child = self.child.take()?;
+        let wait = self.stop_wait;
         let (give, child_of) = mpsc::channel::<Child>();
         let spawned = thread::Builder::new()
             .name("lambda-driver-stop".into())
@@ -309,9 +346,18 @@ impl Process {
             let _ = give.send(child);
             Some(thread)
         } else {
+            // No thread: kill and reap here. A wait after a kill is short.
             reap(child, Duration::ZERO);
             None
         }
+    }
+}
+
+impl Drop for Process {
+    /// A process that was not stopped is stopped now, by a thread of its
+    /// own: no path leaves a driver running or unreaped.
+    fn drop(&mut self) {
+        drop(self.halt());
     }
 }
 
@@ -340,6 +386,9 @@ pub struct Launch {
     pub run: String,
     /// The driver's own directory, outside the package.
     pub state_dir: PathBuf,
+    /// The directory of the driver's run copies, outside the package
+    /// folder: each start copies the package here and runs the copy.
+    pub run_dir: PathBuf,
     /// The hash that the operator turned the driver on with.
     pub hash: PackageHash,
     /// The setting values, as the hello gives them.
@@ -354,22 +403,48 @@ enum StartFault {
     Failed(String),
 }
 
-/// Hashes the package, checks the program and starts it.
-fn launch(launch: &Launch) -> Result<Process, StartFault> {
-    let hash = package::hash(&launch.folder).map_err(StartFault::Failed)?;
-    if hash != launch.hash {
-        return Err(StartFault::Changed);
-    }
-    let program = package::program(&launch.folder, &launch.run).map_err(StartFault::Failed)?;
+/// Copies the package to a fresh run copy (removing the older copies),
+/// hashes the copy, checks it against the approved hash and starts the
+/// program of the copy, which stops `stop_wait` after its input closes.
+///
+/// Threat model: the copy guards against a package that changes under a
+/// running system (an update that replaces the program after the hash and
+/// before the start): what runs is exactly what was hashed. It does not
+/// guard against another program with the engine's rights, which can
+/// change the copy too.
+fn launch(launch: &Launch, stop_wait: Duration) -> Result<Process, StartFault> {
+    let copy =
+        package::copy_for_run(&launch.folder, &launch.run_dir).map_err(StartFault::Failed)?;
+    let checked = package::hash(&copy).and_then(|hash| {
+        if hash == launch.hash {
+            package::program(&copy, &launch.run)
+        } else {
+            Err(String::new())
+        }
+    });
+    let program = match checked {
+        Ok(program) => program,
+        Err(why) => {
+            let _ = std::fs::remove_dir_all(&copy);
+            return Err(if why.is_empty() {
+                StartFault::Changed
+            } else {
+                StartFault::Failed(why)
+            });
+        }
+    };
     std::fs::create_dir_all(&launch.state_dir).map_err(|error| {
         StartFault::Failed(format!("its state directory does not open: {error}"))
     })?;
-    Process::spawn(&launch.name, &program, &launch.folder).map_err(StartFault::Failed)
+    Process::spawn(&launch.name, &program, &copy, stop_wait).map_err(StartFault::Failed)
 }
 
 enum Phase {
-    /// A thread hashes the package and starts the program.
-    Starting(Receiver<Result<Process, StartFault>>),
+    /// A thread copies and hashes the package and starts the program.
+    Starting {
+        result: Receiver<Result<Process, StartFault>>,
+        thread: JoinHandle<()>,
+    },
     /// The process runs; `hello` once the driver answered.
     Running { process: Process, hello: bool },
     /// It stopped; it starts again at `retry`.
@@ -415,7 +490,13 @@ pub struct Supervisor {
     in_control: bool,
     /// The targets of this driver that the pair owns, as last told.
     owned: Vec<PreampTarget>,
+    /// The boxes that the driver announced, at most [`MAX_DEVICES`] across
+    /// its processes. A start forgets those that the show does not name.
     boxes: Vec<BoxView>,
+    /// The device IDs of this driver that the show names, as last told.
+    named: Vec<String>,
+    /// The number of the last set, for every process of the driver.
+    seq: u64,
     reports: Vec<(PreampTarget, PreampState)>,
     dropped: u64,
     /// The threads that stop old processes.
@@ -455,6 +536,8 @@ impl Supervisor {
             in_control,
             owned: Vec::new(),
             boxes: Vec::new(),
+            named: Vec::new(),
+            seq: 0,
             reports: Vec::new(),
             dropped: 0,
             stopping: Vec::new(),
@@ -468,24 +551,27 @@ impl Supervisor {
         time / self.scale
     }
 
-    /// Starts a new process on a thread of its own.
+    /// Starts a new process on a thread of its own. The boxes that the show
+    /// does not name are forgotten: a driver that gives new device IDs at
+    /// each start does not pile them up.
     fn begin(&mut self, now: Instant) {
+        let named = &self.named;
+        self.boxes.retain(|view| named.contains(&view.id));
         self.count += 1;
         self.starts.push_back(now);
-        let (result, start) = mpsc::channel();
+        let (give, result) = mpsc::channel();
         let launch = self.launch.clone();
+        let stop_wait = self.scaled(STOP_WAIT);
         let spawned = thread::Builder::new()
             .name(format!("lambda-driver-{}-start", self.launch.name))
             .spawn(move || {
-                // The supervisor may be gone: then the process stops when
-                // the result drops.
-                if let Err(mpsc::SendError(Ok(process))) = result.send(self::launch(&launch)) {
-                    drop(process.stop(Duration::ZERO));
-                }
+                // The supervisor may be gone: then the process drops here,
+                // which stops and reaps it.
+                let _ = give.send(self::launch(&launch, stop_wait));
             });
-        self.phase = Phase::Starting(start);
-        if spawned.is_err() {
-            self.fault("the start thread did not start".into(), now);
+        match spawned {
+            Ok(thread) => self.phase = Phase::Starting { result, thread },
+            Err(_) => self.fault("the start thread did not start".into(), now),
         }
     }
 
@@ -494,7 +580,7 @@ impl Supervisor {
     pub fn pass(&mut self, now: Instant) {
         self.stopping.retain(|thread| !thread.is_finished());
         match &mut self.phase {
-            Phase::Starting(start) => match start.try_recv() {
+            Phase::Starting { result, .. } => match result.try_recv() {
                 Ok(Ok(process)) => self.started(process, now),
                 Ok(Err(StartFault::Changed)) => {
                     self.halt();
@@ -533,10 +619,8 @@ impl Supervisor {
             settings: self.launch.settings.clone(),
             state_dir: self.launch.state_dir.to_string_lossy().into_owned(),
         });
-        let sent = process.to_driver.try_send(hello).is_ok()
-            && (process.to_driver)
-                .try_send(HostMessage::InControl(self.in_control))
-                .is_ok();
+        let sent = process.tell(hello).is_ok()
+            && (process.tell(HostMessage::InControl(self.in_control))).is_ok();
         self.phase = Phase::Running {
             process,
             hello: false,
@@ -560,7 +644,7 @@ impl Supervisor {
         let heard = mailbox.heard;
         let end = mailbox.end.clone();
         drop(mailbox);
-        let exited = process.child.try_wait().ok().flatten();
+        let exited = (process.child.as_mut()).and_then(|child| child.try_wait().ok().flatten());
         let mut fault = match (exited, end) {
             (Some(status), end) => Some(
                 end.filter(|end| end != CLOSED)
@@ -594,14 +678,19 @@ impl Supervisor {
         for device in devices {
             self.announce(device, now);
         }
-        for ((id, number), (values, boot)) in newest {
-            self.state(&id, number, values, boot, now);
+        for ((id, number), (values, boot, done)) in newest {
+            self.state(&id, number, values, boot, done, now);
         }
     }
 
-    /// Takes a new or changed box.
+    /// Takes a new or changed box. A new box past [`MAX_DEVICES`] boxes
+    /// in total, of every process of the driver, is left out and counted.
     fn announce(&mut self, device: wire::Device, now: Instant) {
         if !self.boxes.iter().any(|view| view.id == device.id) {
+            if self.boxes.len() >= MAX_DEVICES {
+                self.dropped += 1;
+                return;
+            }
             self.boxes.push(BoxView {
                 id: device.id.clone(),
                 name: String::new(),
@@ -635,6 +724,7 @@ impl Supervisor {
         number: u16,
         values: Option<wire::Values>,
         boot: Option<u64>,
+        done: Option<u64>,
         now: Instant,
     ) {
         let input = (self.boxes.iter_mut())
@@ -661,17 +751,34 @@ impl Supervisor {
             PreampState {
                 values,
                 boot,
+                done,
                 ..PreampState::default()
             },
         ));
     }
 
-    /// Stops the process, if one runs, and reports every input Offline with
-    /// what waited voided.
+    /// Stops the process, if one runs or starts, and reports every input
+    /// Offline with what waited voided. A start that is under way is left
+    /// to a thread that waits for it and stops the process that it gives.
     fn halt(&mut self) {
-        if let Phase::Running { process, .. } = std::mem::replace(&mut self.phase, Phase::Off) {
-            let wait = self.scaled(STOP_WAIT);
-            self.stopping.extend(process.stop(wait));
+        match std::mem::replace(&mut self.phase, Phase::Off) {
+            Phase::Running { process, .. } => self.stopping.extend(process.stop()),
+            Phase::Starting { result, thread } => {
+                let spawned = thread::Builder::new()
+                    .name(format!("lambda-driver-{}-abandon", self.launch.name))
+                    .spawn(move || {
+                        let _ = thread.join();
+                        if let Ok(Ok(process)) = result.try_recv()
+                            && let Some(stop) = process.stop()
+                        {
+                            let _ = stop.join();
+                        }
+                    });
+                // Without that thread, the result drops with the closure: a
+                // process in it, or one sent later, drops and is stopped.
+                self.stopping.extend(spawned.ok());
+            }
+            _ => {}
         }
         for view in &mut self.boxes {
             for input in &mut view.inputs {
@@ -731,7 +838,7 @@ impl Supervisor {
     /// it runs or starts. With `launch`, it starts with that one (new
     /// settings, a new hash), also when it runs.
     pub fn start_again(&mut self, launch: Option<Launch>, now: Instant) {
-        let busy = matches!(self.phase, Phase::Running { .. } | Phase::Starting(_));
+        let busy = matches!(self.phase, Phase::Running { .. } | Phase::Starting { .. });
         if let Some(launch) = launch {
             self.launch = launch;
         } else if busy {
@@ -746,7 +853,7 @@ impl Supervisor {
     /// The driver's state for the host report.
     pub fn state_of(&self) -> DriverState {
         match &self.phase {
-            Phase::Starting(_) | Phase::Running { hello: false, .. } => DriverState::Starting,
+            Phase::Starting { .. } | Phase::Running { hello: false, .. } => DriverState::Starting,
             Phase::Running { hello: true, .. } => DriverState::Running,
             Phase::Waiting { reason, .. } => {
                 DriverState::Stopped(format!("{reason}; it starts again"))
@@ -795,22 +902,23 @@ impl Supervisor {
         std::mem::take(&mut self.reports)
     }
 
-    /// Queues a value for one input of a running driver. A driver whose
-    /// queue is full does not read its input: it stops.
-    pub fn set(&mut self, target: &PreampTarget, value: PreampValue) {
+    /// Queues a value for one input of a running driver, with the next set
+    /// number, and returns the number. A driver whose queue is full does
+    /// not read its input: it stops. `None`: nothing was queued.
+    pub fn set(&mut self, target: &PreampTarget, value: PreampValue) -> Option<u64> {
         let PreampTarget::Driver {
             driver,
             device,
             input,
         } = target
         else {
-            return;
+            return None;
         };
         let Phase::Running { process, .. } = &self.phase else {
-            return;
+            return None;
         };
         if *driver != self.launch.name {
-            return;
+            return None;
         }
         let value = match value {
             PreampValue::Gain(db) => wire::Value::Gain(db),
@@ -818,13 +926,37 @@ impl Supervisor {
             PreampValue::Phantom(on) => wire::Value::Phantom(on),
             PreampValue::HighPass(hz) => wire::Value::HighPass(hz),
         };
+        let seq = self.seq + 1;
         let set = HostMessage::Set(wire::Set {
             device: device.clone(),
             input: *input,
             value,
+            seq: Some(seq),
         });
-        if let Err(TrySendError::Full(_)) = process.to_driver.try_send(set) {
-            self.fault("the driver does not read its input".into(), Instant::now());
+        match process.tell(set) {
+            Ok(()) => {
+                self.seq = seq;
+                Some(seq)
+            }
+            Err(TrySendError::Full(_)) => {
+                self.fault("the driver does not read its input".into(), Instant::now());
+                None
+            }
+            Err(TrySendError::Disconnected(_)) => None,
+        }
+    }
+
+    /// Takes the targets that the show names: a start keeps the boxes of
+    /// this driver among them.
+    pub fn set_named(&mut self, targets: &[PreampTarget]) {
+        self.named.clear();
+        for target in targets {
+            if let PreampTarget::Driver { driver, device, .. } = target
+                && *driver == self.launch.name
+                && !self.named.contains(device)
+            {
+                self.named.push(device.clone());
+            }
         }
     }
 
@@ -840,10 +972,7 @@ impl Supervisor {
         self.owned = owned;
         self.in_control = in_control;
         if let Phase::Running { process, .. } = &self.phase
-            && process
-                .to_driver
-                .try_send(HostMessage::InControl(in_control))
-                .is_err()
+            && process.tell(HostMessage::InControl(in_control)).is_err()
         {
             self.fault("the role was not sent".into(), Instant::now());
         }
@@ -890,6 +1019,7 @@ mod tests {
             device: Some("BOX".into()),
             inputs: vec![InputState {
                 input,
+                done: Some(0),
                 values: Some(Values {
                     gain_db,
                     pad: false,
@@ -930,7 +1060,7 @@ mod tests {
         let mailbox = mailbox.into_inner().unwrap();
         assert_eq!(mailbox.states.len(), 16, "one entry for each input");
         assert!(
-            (mailbox.states.values()).all(|(values, _)| values.unwrap().gain_db == 1999.0),
+            (mailbox.states.values()).all(|(values, _, _)| values.unwrap().gain_db == 1999.0),
             "the newest value of each input"
         );
         assert_eq!(mailbox.devices[0].inputs.len(), MAX_INPUTS);

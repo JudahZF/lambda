@@ -12,6 +12,19 @@
 //! checks every offer and report, pushes the values of each target that
 //! this engine owns, and builds the host report part.
 //!
+//! **Confirmation.** A backend that numbers its requests (a driver:
+//! [`PreampBackend::set`] gives the number) confirms a value only with a
+//! report that shows it and whose `done` ([`PreampState::done`]) is at
+//! least the number of this host's newest request of that kind for the
+//! target: the driver has finished every request up to it, so no older
+//! request can still land. A report with a `done` that reaches the number
+//! but shows another value says that the request is over without effect
+//! (dropped, or written and not taken): the host sends it again at once,
+//! not after its back-off. A report without a `done` confirms no numbered
+//! request: a driver that does not number keeps its values "not
+//! confirmed". A backend that does not number (the fake device, the
+//! Phonon draft) confirms a value with any report that shows it.
+//!
 //! **Owner.** A protected pair is one owner. The pair owns a target when
 //! the device names this controller's identity as its holder, or names no
 //! holder and the host settings name the target
@@ -19,7 +32,8 @@
 //! control pushes, and only to a target that its own settings name.
 //! Without an owner setting the host changes no device. A preamp that
 //! moves to another target (`Edit::MovePreamp`) takes this host's owner
-//! entry with it ([`Preamps::take_moves`]).
+//! entry with it: the moves of one pass apply at once, as one mapping
+//! ([`move_owners`]).
 //!
 //! **Offers.** Each offer is checked before use
 //! ([`lambda_protocol::PreampOffer::check`]). A target with a bad offer is
@@ -36,18 +50,27 @@
 //! waits with it. When several values change, the ones that lower the level
 //! go first ([`lambda_model::LevelChange`]); the ones that raise it wait
 //! until the device has confirmed those and, after a pad change, for the
-//! offer's `pad_settle_ms`. A device that does not confirm keeps the
-//! raising change unsent.
+//! offer's `pad_settle_ms`. A replacement is ordered as any change: its
+//! level change counts against both the device's value and the value that
+//! it replaces, so it raises if it raises against either, and a
+//! replacement that raises waits as any raising change. A raising request
+//! that waits in a driver while a lowering change must go first is
+//! cancelled with the device's own value, which lowers or keeps the level.
+//! A device that does not confirm keeps the raising change unsent.
 //!
 //! **Phantom power** changes a device only for an operator's own phantom
-//! edit ([`Preamps::phantom_action`]) while this engine pushes the target,
+//! edit ([`Preamps::phantom_action`]) while this engine pushes the target
+//! that the preamp had when the operator made the edit,
 //! and for the re-push to a device that rebooted of the phantom state that
 //! this engine had confirmed on it in this run. A reboot needs a boot
 //! number from the device ([`PreampState::boot`]): a device without one
 //! never gets phantom power again from the host. An action stays in force
 //! for [`PHANTOM_WINDOW`] while it is not confirmed, and ends when the
 //! backend voids what waits ([`PreampState::voided`]: a driver that
-//! stopped). Every other way the show's phantom power comes to differ from
+//! stopped), when the preamp moves or its link changes, and when this
+//! engine stops pushing the target (an ownership or role change). An
+//! action whose preamp is on another target by the time of the pass is
+//! dropped, and the report gives the difference. Every other way the show's phantom power comes to differ from
 //! the device's (a show load, a recall, an ownership change, a takeover, a
 //! new target, a move, a route change, an engine start, a driver that
 //! starts again) changes nothing: the report gives the difference
@@ -72,7 +95,8 @@
 //! preamp on it, which [`Preamps::follow`] joins in.
 //!
 //! **Hostile reports.** Every report is checked against the target's
-//! offer; a report that is not finite or is outside it is dropped and
+//! offer, and every number in it must be finite whatever the offer
+//! offers; a report that is not finite or is outside the offer is dropped and
 //! counted (`CompensationReport::rejected`, or the driver's `dropped`). A
 //! driver's gain that is in range but not an offered value is kept, shown
 //! as the box reports it, and counted as a fault of the driver
@@ -113,6 +137,11 @@ pub const CONFIRM_WAIT: Duration = Duration::from_secs(1);
 
 /// The longest back-off between two sends of one value.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(8);
+
+/// The shortest time between two sends of one value when a driver says
+/// that the first is over without effect: a driver that drops each request
+/// at once does not get a flood.
+pub const RESEND_FLOOR: Duration = Duration::from_millis(100);
 
 /// How long an operator's phantom action stays in force while the device
 /// has not confirmed it. Then the host stops, and the report gives the
@@ -174,6 +203,10 @@ pub struct PreampState {
     /// (a driver that stopped): an operator's phantom action that waits
     /// ends, and each value counts as not sent.
     pub voided: bool,
+    /// For a backend that numbers its requests: every request for this
+    /// target with a number up to this one is over, as of the read of
+    /// `values`. `None`: the report confirms no numbered request.
+    pub done: Option<u64>,
 }
 
 /// One analogue gain step of a device, as the backend reports it.
@@ -201,8 +234,10 @@ pub trait PreampBackend: Send {
     fn targets(&self) -> Vec<PreampInfo>;
     /// Asks the device of `target` for one value. The device answers with a
     /// state from [`PreampBackend::poll`] once the value is in effect, or
-    /// not at all if the request was lost.
-    fn set(&mut self, target: &PreampTarget, value: PreampValue);
+    /// not at all if the request was lost. Returns the request's number if
+    /// the backend numbers its requests (rising); then only a report whose
+    /// [`PreampState::done`] reaches it confirms the value.
+    fn set(&mut self, target: &PreampTarget, value: PreampValue) -> Option<u64>;
     /// The state reports since the last call, in arrival order. A target
     /// may have more than one.
     fn poll(&mut self) -> Vec<(PreampTarget, PreampState)>;
@@ -211,6 +246,9 @@ pub trait PreampBackend: Send {
     /// pass. A backend whose devices must be told who owns an input, or
     /// which engine may write, uses it; the others ignore it.
     fn set_owned(&mut self, _targets: &[PreampTarget], _in_control: bool) {}
+    /// The targets that the show names now, of every backend. A backend
+    /// that keeps targets the show does not need may forget them.
+    fn set_named(&mut self, _targets: &[PreampTarget]) {}
     /// Device messages that the backend dropped: not in its schema, or out
     /// of range. A driver backend counts its own in its driver report.
     fn rejected(&self) -> u64 {
@@ -237,6 +275,33 @@ struct Sent {
     at: Instant,
     /// Sends after the first.
     tries: u32,
+    /// The number of the last send, if the backend numbers its requests.
+    seq: Option<u64>,
+    /// What it does to the level, against the device's value and the
+    /// value that it replaced, when it was first sent.
+    change: LevelChange,
+}
+
+/// The level change of `changes` together: it raises if one raises, else
+/// it lowers if one lowers.
+fn combined(changes: impl IntoIterator<Item = LevelChange>) -> LevelChange {
+    changes
+        .into_iter()
+        .fold(LevelChange::Keeps, |all, change| match (all, change) {
+            (LevelChange::Raises, _) | (_, LevelChange::Raises) => LevelChange::Raises,
+            (LevelChange::Lowers, _) | (_, LevelChange::Lowers) => LevelChange::Lowers,
+            _ => LevelChange::Keeps,
+        })
+}
+
+/// True if the request `sent` is over in the report `state`, whose values
+/// are `current`: its number is in the report's `done`, or, from a backend
+/// that does not number, the report shows its value.
+fn over(sent: &Sent, state: &PreampState, current: &PreampValues) -> bool {
+    match sent.seq {
+        Some(seq) => state.done.is_some_and(|done| done >= seq),
+        None => shows(current, sent.value),
+    }
 }
 
 /// What the host knows of one target's device.
@@ -385,10 +450,12 @@ pub struct Preamps {
     report: Vec<PreampReport>,
     compensation: Compensation,
     counts: Counts,
-    /// Operators' phantom actions that wait for the next pass.
+    /// Operators' phantom actions that wait for the next pass: the target
+    /// of the preamp when the operator made the edit, and the value.
     actions: Vec<(PreampTarget, bool)>,
-    /// The target of each show preamp at the last pass, to see a move.
-    placed: HashMap<PreampId, PreampTarget>,
+    /// The target and the link of each show preamp at the last pass, to
+    /// see a move and a link change.
+    placed: HashMap<PreampId, (PreampTarget, Vec<IoChannel>)>,
     /// Moves that wait for [`Preamps::take_moves`]: old and new target.
     moves: Vec<(PreampTarget, PreampTarget)>,
 }
@@ -446,11 +513,19 @@ fn plausible(state: &PreampState, offer: &PreampOffer) -> bool {
         let high_pass = match (values.high_pass_hz, offer.high_pass) {
             (None, _) => true,
             (Some(hz), Some(range)) => {
-                (range.min_hz - HIGH_PASS_SLACK..=range.max_hz + HIGH_PASS_SLACK).contains(&hz)
+                hz.is_finite()
+                    && (range.min_hz - HIGH_PASS_SLACK..=range.max_hz + HIGH_PASS_SLACK)
+                        .contains(&hz)
             }
             (Some(_), None) => false,
         };
-        (offer.gain.is_empty() || gain(values.gain_db)) && high_pass
+        // Every number is finite, also a gain that the offer cannot set.
+        let gain_ok = if offer.gain.is_empty() {
+            values.gain_db.is_finite()
+        } else {
+            gain(values.gain_db)
+        };
+        gain_ok && high_pass
     });
     let step = state
         .step
@@ -525,9 +600,12 @@ impl Preamps {
         true
     }
 
-    /// An operator's own phantom edit of `target`: the show's phantom
-    /// power is `on` now. The next pass switches the device if this engine
-    /// pushes the target then; otherwise nothing changes.
+    /// An operator's own phantom edit of the preamp that was on `target`
+    /// when the operator made it: the show's phantom power is `on` now. The
+    /// next pass switches the device if this engine pushes the target then
+    /// and no preamp moved from or to it since; otherwise nothing changes,
+    /// and the report gives the difference. The host passes only an action
+    /// whose preamp is still on `target`.
     pub fn phantom_action(&mut self, target: PreampTarget, on: bool) {
         self.actions.push((target, on));
     }
@@ -590,6 +668,7 @@ impl Preamps {
         let moved =
             (self.compensation).follow_routes(polled.iter().flat_map(|(_, targets, _)| targets));
         let actions = std::mem::take(&mut self.actions);
+        let named: Vec<PreampTarget> = show.iter().map(|preamp| preamp.target.clone()).collect();
         let mut report = Vec::new();
         for (slot, (reports, targets, bad)) in self.slots.iter_mut().zip(polled) {
             follow_reports(
@@ -616,6 +695,7 @@ impl Preamps {
             // Before this pass's values: a driver voids what waits when it
             // learns a new role or owner list.
             slot.backend.set_owned(&owned, in_control);
+            slot.backend.set_named(&named);
             let pushed: &[PreampTarget] = if in_control { &owned } else { &[] };
             let mut wanted = push_show(slot, show, &targets, pushed, &actions, now);
             slot.known = targets.iter().map(|info| info.target.clone()).collect();
@@ -642,29 +722,48 @@ impl Preamps {
     }
 
     /// Notes each show preamp whose target changed since the last pass: a
-    /// move, by this engine's edit, the other engine's or an undo.
+    /// move, by this engine's edit, the other engine's or an undo. A move
+    /// and a link change end the phantom actions of the preamp's old and
+    /// new target, also one that waits for this pass.
     fn follow_moves(&mut self, show: &[Preamp]) {
+        let mut touched = Vec::new();
         for preamp in show {
-            if let Some(old) = self.placed.get(&preamp.id)
-                && *old != preamp.target
-            {
+            let Some((old, link)) = self.placed.get(&preamp.id) else {
+                continue;
+            };
+            if *old != preamp.target {
                 self.moves.push((old.clone(), preamp.target.clone()));
+                touched.push(old.clone());
+                touched.push(preamp.target.clone());
+            } else if *link != preamp.link {
+                touched.push(preamp.target.clone());
             }
         }
-        if show.len() != self.placed.len()
-            || show
-                .iter()
-                .any(|preamp| self.placed.get(&preamp.id) != Some(&preamp.target))
-        {
+        (self.actions).retain(|(target, _)| !touched.contains(target));
+        for slot in &mut self.slots {
+            for target in &touched {
+                if let Some(device) = slot.devices.get_mut(target) {
+                    device.phantom = None;
+                }
+            }
+        }
+        let same = show.len() == self.placed.len()
+            && show.iter().all(|preamp| {
+                self.placed
+                    .get(&preamp.id)
+                    .is_some_and(|(target, link)| *target == preamp.target && *link == preamp.link)
+            });
+        if !same {
             self.placed = (show.iter())
-                .map(|preamp| (preamp.id, preamp.target.clone()))
+                .map(|preamp| (preamp.id, (preamp.target.clone(), preamp.link.clone())))
                 .collect();
         }
     }
 
-    /// The preamp moves since the last call, in order: the old target and
-    /// the new one. The host moves its owner entry with each, so that the
-    /// new target is owned where the old one was (plan decision 5).
+    /// The preamp moves since the last call: the old target and the new
+    /// one. The host moves its owner entries with them as one mapping
+    /// ([`move_owners`]), so that each new target is owned where its
+    /// preamp's old one was (plan decision 5).
     pub fn take_moves(&mut self) -> Vec<(PreampTarget, PreampTarget)> {
         std::mem::take(&mut self.moves)
     }
@@ -809,6 +908,29 @@ fn follow_reports(
     }
 }
 
+/// The owner entries after the preamp moves `moves` (old target, new
+/// target) of one pass, applied at once: ownership follows each preamp. A
+/// target that a moved preamp left is no longer owned unless an owned
+/// preamp moved onto it; a target that a moved preamp reached is owned if
+/// and only if that preamp's old target was. Other entries stay.
+pub fn move_owners(
+    owners: &[PreampTarget],
+    moves: &[(PreampTarget, PreampTarget)],
+) -> Vec<PreampTarget> {
+    let left = |target: &PreampTarget| moves.iter().any(|(old, _)| old == target);
+    let reached = |target: &PreampTarget| moves.iter().any(|(_, new)| new == target);
+    let mut after: Vec<PreampTarget> = (owners.iter())
+        .filter(|target| !left(target) && !reached(target))
+        .cloned()
+        .collect();
+    for (old, new) in moves {
+        if owners.contains(old) && !after.contains(new) {
+            after.push(new.clone());
+        }
+    }
+    after
+}
+
 /// Pushes the show's values of each target of one backend in `pushed`
 /// (this engine is in control and owns it), with the operators' phantom
 /// actions of this pass. Every other target forgets what was pushed.
@@ -834,43 +956,27 @@ fn push_show(
             continue;
         }
         let rebooted = std::mem::take(&mut device.rebooted);
-        let Some(current) = device.state.and_then(|state| state.values) else {
+        let Some(state) = device.state else {
+            continue;
+        };
+        let Some(current) = state.values else {
             continue;
         };
         let show_values = preamp.values;
         if let Some(&(_, on)) = actions.iter().rev().find(|(t, _)| *t == preamp.target) {
             device.phantom = Some((on, now));
-            // A newer action replaces a phantom value that waits in a
-            // driver, also when the device shows it already.
-            let phantom = PreampValue::Phantom(on);
-            if info.offer.phantom
-                && current.phantom == on
-                && device.sent[kind(phantom)].is_some_and(|sent| sent.value != phantom)
-            {
-                backend.set(&preamp.target, phantom);
-            }
         }
         if rebooted && show_values.phantom && device.confirmed == Some(true) {
             device.phantom = Some((true, now));
         }
-        if let Some((on, since)) = device.phantom
-            && (current.phantom == on
-                || on != show_values.phantom
-                || now.saturating_duration_since(since) >= PHANTOM_WINDOW)
-        {
-            device.phantom = None;
-            device.sent[kind(PreampValue::Phantom(on))] = None;
-        }
-        if current.phantom == show_values.phantom {
-            device.confirmed = Some(current.phantom);
-        }
+        follow_phantom(device, &state, current, show_values.phantom, now);
         let report = push(
             backend,
             device,
             info,
             &preamp.target,
             show_values,
-            current,
+            &state,
             now,
         );
         wanted.insert(preamp.target.clone(), report);
@@ -886,20 +992,63 @@ fn push_show(
     wanted
 }
 
-/// Pushes the values of one target that this engine pushes, at `now`: the
-/// show's gain, pad and high-pass, with the changes that lower the level
-/// before those that raise it, and the phantom power of an action. Returns
-/// the report's unconfirmed values and phantom difference.
-fn push(
-    backend: &mut dyn PreampBackend,
+/// Follows the phantom action of one pushed target with the report
+/// `state`: it ends when the device confirms it (by the rule of the
+/// module docs), when the show's phantom power is no longer its value, or
+/// after [`PHANTOM_WINDOW`]. The phantom power that this engine confirmed
+/// is noted only while no phantom request is open.
+fn follow_phantom(
     device: &mut Device,
-    info: &PreampInfo,
-    target: &PreampTarget,
+    state: &PreampState,
+    current: PreampValues,
+    show_phantom: bool,
+    now: Instant,
+) {
+    let slot = kind(PreampValue::Phantom(false));
+    let wanted = device.phantom.map(|(on, _)| PreampValue::Phantom(on));
+    if let Some(sent) = device.sent[slot]
+        && over(&sent, state, &current)
+        && (Some(sent.value) != wanted || shows(&current, sent.value))
+    {
+        // Over: confirmed, or a value that is no longer wanted. One that is
+        // over without effect stays, to be sent again at once.
+        device.sent[slot] = None;
+    }
+    if let Some((on, since)) = device.phantom {
+        let confirmed = device.sent[slot].is_none() && current.phantom == on;
+        if confirmed || on != show_phantom || now.saturating_duration_since(since) >= PHANTOM_WINDOW
+        {
+            device.phantom = None;
+            device.sent[slot] = None;
+        }
+    }
+    if device.sent[slot].is_none() && current.phantom == show_phantom {
+        device.confirmed = Some(current.phantom);
+    }
+}
+
+/// One value of a target that the device does not have yet for sure.
+struct Open {
+    value: PreampValue,
+    /// Against the device's value and a request that it replaces.
+    level: LevelChange,
+    /// The request of its kind is over without effect: send it again now.
+    again: bool,
+}
+
+/// The show's gain, pad and high-pass of one target that the device has
+/// not confirmed, after the device's report `state` (values `current`): a
+/// request that is over leaves its slot (one over without effect stays,
+/// to be sent again at once), and a pad that landed starts the settle
+/// time.
+fn open_levels(
+    device: &mut Device,
+    offer: &PreampOffer,
     show: PreampValues,
+    state: &PreampState,
     current: PreampValues,
     now: Instant,
-) -> (Vec<PreampValue>, Option<bool>) {
-    let offer = &info.offer;
+) -> Vec<Open> {
     let levels = [
         (!offer.gain.is_empty()).then(|| PreampValue::Gain(offer.nearest_gain(show.gain_db))),
         offer.pad.then_some(PreampValue::Pad(show.pad)),
@@ -907,54 +1056,120 @@ fn push(
             offer.nearest_high_pass(show.high_pass_hz),
         )),
     ];
-    let mut differing = Vec::new();
-    for value in levels.into_iter().flatten() {
-        if !shows(&current, value) {
-            differing.push(value);
-            continue;
+    let mut open = Vec::new();
+    for want in levels.into_iter().flatten() {
+        let slot = kind(want);
+        let mut again = false;
+        if let Some(sent) = device.sent[slot]
+            && over(&sent, state, &current)
+        {
+            let landed = shows(&current, sent.value);
+            if landed && matches!(sent.value, PreampValue::Pad(_)) {
+                device.pad_confirmed = Some(now);
+            }
+            if sent.value == want && !landed {
+                again = true;
+            } else {
+                device.sent[slot] = None;
+            }
         }
-        match device.sent[kind(value)].take() {
-            // The wanted value changed while an earlier one waits: the new
-            // value replaces it in a driver.
-            Some(sent) if sent.value != value => backend.set(target, value),
-            Some(_) if matches!(value, PreampValue::Pad(_)) => device.pad_confirmed = Some(now),
-            _ => {}
-        }
+        let level = match device.sent[slot] {
+            // Nothing open: the device's value is the value.
+            None if shows(&current, want) => continue,
+            None => want.level_change(&current),
+            Some(sent) if sent.value == want => sent.change,
+            // The wanted value changed while a request is open: it counts
+            // against the device's value and against the open one, which
+            // may still land.
+            Some(sent) => combined([
+                want.level_change(&current),
+                want.level_change(&current.with(sent.value)),
+            ]),
+        };
+        open.push(Open {
+            value: want,
+            level,
+            again,
+        });
     }
+    open
+}
+
+/// Pushes the values of one target that this engine pushes, at `now`: the
+/// show's gain, pad and high-pass, with the changes that lower the level
+/// before those that raise it, and the phantom power of an action. `state`
+/// is the device's last report. Returns the report's unconfirmed values
+/// and phantom difference.
+fn push(
+    backend: &mut dyn PreampBackend,
+    device: &mut Device,
+    info: &PreampInfo,
+    target: &PreampTarget,
+    show: PreampValues,
+    state: &PreampState,
+    now: Instant,
+) -> (Vec<PreampValue>, Option<bool>) {
+    let offer = &info.offer;
+    let Some(current) = state.values else {
+        return (Vec::new(), None);
+    };
+    let open = open_levels(device, offer, show, state, current, now);
     let settle = Duration::from_millis(u64::from(offer.pad_settle_ms));
     let settling = device
         .pad_confirmed
         .is_some_and(|at| now.saturating_duration_since(at) < settle);
-    let lowers = differing
-        .iter()
-        .any(|value| value.level_change(&current) == LevelChange::Lowers);
-    let mut held = Vec::new();
-    for &value in &differing {
-        let change = value.level_change(&current);
-        if change == LevelChange::Raises && (lowers || settling) {
-            held.push(value);
-            // A raising value that waits in a driver must not reach the
-            // device first: the device's own value replaces it.
-            if device.sent[kind(value)].take().is_some() {
-                backend.set(target, value_of(&current, value));
+    // A lowering change to send, or a lowering request that is open in the
+    // device, also one whose value is no longer wanted: it may still land.
+    let lowers = open.iter().any(|c| c.level == LevelChange::Lowers)
+        || (device.sent[..3].iter())
+            .any(|sent| sent.is_some_and(|s| s.change == LevelChange::Lowers));
+    let mut sends = Vec::new();
+    for c in &open {
+        if c.level == LevelChange::Raises && (lowers || settling) {
+            // A raising request that is open in a driver must not reach the
+            // device first: the device's own value replaces it, which
+            // lowers or keeps the level.
+            if let Some(sent) = device.sent[kind(c.value)]
+                && sent.change == LevelChange::Raises
+            {
+                let back = value_of(&current, c.value);
+                let seq = backend.set(target, back);
+                device.sent[kind(c.value)] = Some(Sent {
+                    value: back,
+                    at: now,
+                    tries: 0,
+                    seq,
+                    change: LevelChange::Lowers,
+                });
             }
         } else {
-            send(backend, device, target, value, now);
+            sends.push(c);
         }
+    }
+    for c in sends {
+        send(backend, device, target, c.value, c.level, c.again, now);
     }
     // A device without phantom power gets no phantom set.
     let phantom = (device.phantom)
         .filter(|_| offer.phantom)
         .map(|(on, _)| PreampValue::Phantom(on));
     if let Some(value) = phantom {
+        let again = device.sent[kind(value)]
+            .is_some_and(|sent| sent.value == value && over(&sent, state, &current));
         // Phantom on waits until gain, pad and high-pass are confirmed.
-        if value == PreampValue::Phantom(false) || differing.is_empty() {
-            send(backend, device, target, value, now);
-        } else {
-            held.push(value);
+        if value == PreampValue::Phantom(false) || open.is_empty() {
+            send(
+                backend,
+                device,
+                target,
+                value,
+                LevelChange::Keeps,
+                again,
+                now,
+            );
         }
     }
-    let waiting: Vec<PreampValue> = differing.iter().copied().chain(phantom).collect();
+    let waiting: Vec<PreampValue> = (open.iter().map(|c| c.value)).chain(phantom).collect();
     if waiting.is_empty() {
         device.differs = None;
     } else {
@@ -969,32 +1184,43 @@ fn push(
     (unconfirmed, differs)
 }
 
-/// Sends `value` unless the same value waits for its back-off.
+/// Sends `value` unless the same value waits for its back-off; `again`
+/// (the device said that it is over without effect) shortens the back-off
+/// to [`RESEND_FLOOR`]. `change` is its level change, kept with a first
+/// send.
 fn send(
     backend: &mut dyn PreampBackend,
     device: &mut Device,
     target: &PreampTarget,
     value: PreampValue,
+    change: LevelChange,
+    again: bool,
     now: Instant,
 ) {
     let slot = &mut device.sent[kind(value)];
-    let tries = match *slot {
+    let (tries, change) = match *slot {
         Some(sent) if sent.value == value => {
-            let backoff = CONFIRM_WAIT
-                .saturating_mul(1 << sent.tries.min(8))
-                .min(MAX_BACKOFF);
+            let backoff = if again {
+                RESEND_FLOOR
+            } else {
+                CONFIRM_WAIT
+                    .saturating_mul(1 << sent.tries.min(8))
+                    .min(MAX_BACKOFF)
+            };
             if now.saturating_duration_since(sent.at) < backoff {
                 return;
             }
-            sent.tries.saturating_add(1)
+            (sent.tries.saturating_add(1), sent.change)
         }
-        _ => 0,
+        _ => (0, change),
     };
-    backend.set(target, value);
+    let seq = backend.set(target, value);
     *slot = Some(Sent {
         value,
         at: now,
         tries,
+        seq,
+        change,
     });
 }
 

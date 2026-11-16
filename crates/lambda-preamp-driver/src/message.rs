@@ -269,6 +269,15 @@ pub struct InputState {
     /// Key 1: what the box reports. Absent: it does not answer.
     #[n(1)]
     pub values: Option<Values>,
+    /// Key 2: the number of the newest set for this input that is over,
+    /// such that every set for it with a number up to this one is over:
+    /// written and then shown by a read (or its turn ended by its
+    /// time-out), or dropped (replaced, expired or voided). 0: no numbered
+    /// set arrived. The crate always sends it, from the same moment as the
+    /// read of `values`. Absent: a driver that does not number, whose state
+    /// confirms no value that the host set.
+    #[n(2)]
+    pub done: Option<u64>,
 }
 
 /// The values of an input. CDDL `values`.
@@ -332,6 +341,11 @@ pub struct Set {
     /// Key 2: the value.
     #[n(2)]
     pub value: Value,
+    /// Key 3: the sequence number, which rises with each set that the host
+    /// sends to one driver process. A state's `done` answers it. Absent: a
+    /// host that does not number; such a set is never in a `done`.
+    #[n(3)]
+    pub seq: Option<u64>,
 }
 
 /// One value of an input. CDDL `value`.

@@ -82,3 +82,18 @@ pub fn writes(data: &Path, driver: &str) -> Vec<BoxWrite> {
         })
         .collect()
 }
+
+/// The live processes whose program lies under `data`: the drivers that a
+/// test's host started (Linux, from `/proc`).
+pub fn processes(data: &Path) -> Vec<u32> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe.starts_with(data))
+        })
+        .collect()
+}

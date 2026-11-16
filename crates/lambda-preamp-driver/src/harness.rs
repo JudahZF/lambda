@@ -51,6 +51,8 @@ pub struct Session {
     started: Instant,
     end: Option<Error>,
     runner: Runner,
+    /// The number of the last set, as a host numbers them.
+    seq: u64,
 }
 
 impl Session {
@@ -127,6 +129,7 @@ impl Session {
             started: Instant::now(),
             end: None,
             runner,
+            seq: 0,
         }
     }
 
@@ -192,17 +195,21 @@ impl Session {
         self.send(&HostMessage::InControl(on))
     }
 
-    /// Sends one set.
+    /// Sends one set with the next number, as a host does (from 1), and
+    /// returns the number.
     ///
     /// # Errors
     ///
     /// As [`Session::send`].
-    pub fn set(&mut self, device: &str, input: u16, value: Value) -> Result<(), Error> {
+    pub fn set(&mut self, device: &str, input: u16, value: Value) -> Result<u64, Error> {
+        self.seq += 1;
         self.send(&HostMessage::Set(Set {
             device: device.to_owned(),
             input,
             value,
-        }))
+            seq: Some(self.seq),
+        }))?;
+        Ok(self.seq)
     }
 
     /// The next message within `timeout` of driver time. `None`: none

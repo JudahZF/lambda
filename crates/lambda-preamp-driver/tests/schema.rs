@@ -37,6 +37,7 @@ fn host_messages() -> Vec<HostMessage> {
             device: "DT168-0012".into(),
             input: 3,
             value,
+            seq: Some(12),
         })
     };
     vec![
@@ -55,6 +56,12 @@ fn host_messages() -> Vec<HostMessage> {
         set(Value::Phantom(true)),
         set(Value::HighPass(Some(80.0))),
         set(Value::HighPass(None)),
+        HostMessage::Set(Set {
+            device: "DT168-0012".into(),
+            input: 3,
+            value: Value::Gain(10.0),
+            seq: None,
+        }),
     ]
 }
 
@@ -113,6 +120,7 @@ fn driver_messages() -> Vec<DriverMessage> {
                 InputState {
                     input: 0,
                     values: Some(values),
+                    done: Some(12),
                 },
                 InputState {
                     input: 1,
@@ -120,10 +128,12 @@ fn driver_messages() -> Vec<DriverMessage> {
                         high_pass_hz: Some(120.0),
                         ..values
                     }),
+                    done: Some(0),
                 },
                 InputState {
                     input: 2,
                     values: None,
+                    done: None,
                 },
             ],
             boot: Some(7),
@@ -133,6 +143,7 @@ fn driver_messages() -> Vec<DriverMessage> {
             inputs: vec![InputState {
                 input: 0,
                 values: Some(values),
+                done: Some(3),
             }],
             boot: None,
         }),

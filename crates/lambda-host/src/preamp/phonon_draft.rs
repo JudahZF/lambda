@@ -483,6 +483,7 @@ impl PhononDraft {
                     }),
                     restore: step.restore,
                     voided: false,
+                    done: None,
                 };
                 self.reports.push((target(step.input), state));
             }
@@ -539,9 +540,9 @@ impl PreampBackend for PhononDraft {
             .collect()
     }
 
-    fn set(&mut self, target: &PreampTarget, value: PreampValue) {
+    fn set(&mut self, target: &PreampTarget, value: PreampValue) -> Option<u64> {
         let PreampTarget::Tunnel { endpoint, input } = *target else {
-            return;
+            return None;
         };
         let endpoint = EndpointId(endpoint);
         if self
@@ -549,7 +550,7 @@ impl PreampBackend for PhononDraft {
             .get(&endpoint)
             .is_none_or(|phonon| !phonon.online)
         {
-            return;
+            return None;
         }
         let value = match value {
             PreampValue::Gain(gain) => Setting::Gain(tenths(gain)),
@@ -566,6 +567,7 @@ impl PreampBackend for PhononDraft {
             }
         };
         self.send(endpoint, &ToPhonon::Set(Set { input, value }));
+        None
     }
 
     fn poll(&mut self) -> Vec<(PreampTarget, PreampState)> {

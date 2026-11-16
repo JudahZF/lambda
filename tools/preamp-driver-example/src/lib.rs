@@ -8,11 +8,16 @@
 //! state, has no boot number unless a setting gives it one, and a second
 //! controller can change it from outside the driver.
 //!
-//! The program takes its test switches from two places (README.md): the
-//! settings of the hello (`time-scale`, `boot-number`) and the file
-//! `control` in its state directory, read about once a second. It appends
-//! each write that the box takes from it to the file `writes` there, so a
-//! host test can see what reached the box.
+//! The box answers one request with all 16 inputs, as a DT's "get all"
+//! does ([`Driver::read_all`]), unless a test turns that off.
+//!
+//! The program takes its test switches from three places (README.md): the
+//! settings of the hello (`time-scale`, `boot-number`), the file `control`
+//! in its state directory, read about once a second, and the file
+//! [`STAY_FILE`] in its working directory (the package), read at start: with
+//! it, the program does not exit when its input closes. It appends each
+//! write that the box takes from it to the file `writes` there, so a host
+//! test can see what reached the box.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -38,6 +43,16 @@ pub const PAD_MUTE: Duration = Duration::from_millis(100);
 pub const PHANTOM_MUTE: Duration = Duration::from_secs(2);
 /// The lowest and highest gain of the box, whole dB.
 pub const GAIN_DB: (i32, i32) = (5, 60);
+/// With this file in its working directory, the program does not exit
+/// when its input closes: a test of a host that must kill it.
+pub const STAY_FILE: &str = "test-stay-on-close";
+
+/// The record of every extra box's input (`boxes N`): it takes no write.
+const EXTRA: Record = Record {
+    gain_db: 20,
+    pad: false,
+    phantom: false,
+};
 
 /// The record of one input, as the box holds and writes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +145,10 @@ pub struct SimBox {
     bad: Option<Bad>,
     slow: Option<(u16, Duration)>,
     writes: Vec<Logged>,
+    /// True while the box answers one request with every input.
+    whole: bool,
+    /// The reads of one input, and the reads of the whole box.
+    reads: (usize, usize),
 }
 
 impl SimBox {
@@ -155,6 +174,8 @@ impl SimBox {
             bad: None,
             slow: None,
             writes: Vec::new(),
+            whole: true,
+            reads: (0, 0),
         }
     }
 
@@ -271,9 +292,44 @@ impl SimBox {
         self.bad = bad;
     }
 
-    /// The next read of `input` takes `delay` of driver time.
+    /// The next read of `input` alone takes `delay` of driver time.
     pub const fn slow_once(&mut self, input: u16, delay: Duration) {
         self.slow = Some((input, delay));
+    }
+
+    /// The box answers one request with every input (`true`, as it
+    /// starts), or only one input a request.
+    pub const fn set_whole_reads(&mut self, whole: bool) {
+        self.whole = whole;
+    }
+
+    /// How many reads of one input and of the whole box the driver made.
+    pub const fn reads(&self) -> (usize, usize) {
+        self.reads
+    }
+
+    /// What a read of `input` reports: the box's record, or the bad values
+    /// of a test.
+    fn report(&mut self, input: u16) -> Result<Values, String> {
+        if !self.present {
+            return Err("the box does not answer".into());
+        }
+        let values = self.read(input).ok_or("no such input")?.values();
+        Ok(match self.bad {
+            None => values,
+            Some(Bad::Range) => Values {
+                gain_db: 80.0,
+                ..values
+            },
+            Some(Bad::Step) => Values {
+                gain_db: values.gain_db + 0.5,
+                ..values
+            },
+            Some(Bad::Nan) => Values {
+                gain_db: f32::NAN,
+                ..values
+            },
+        })
     }
 }
 
@@ -288,6 +344,9 @@ pub struct ExampleDriver {
     /// True while input 1 announces an offer whose gain step is not a
     /// number.
     bad_offer: bool,
+    /// Boxes of one input each beside the simulated DT, with device IDs
+    /// new to each process: a faulty driver for a host test.
+    extra: u16,
 }
 
 impl ExampleDriver {
@@ -299,6 +358,7 @@ impl ExampleDriver {
             control: None,
             writes: None,
             bad_offer: false,
+            extra: 0,
         }
     }
 
@@ -336,6 +396,7 @@ impl ExampleDriver {
             control,
             writes: dir.map(|dir| dir.join("writes")),
             bad_offer: false,
+            extra: 0,
         })
     }
 
@@ -432,6 +493,9 @@ impl ExampleDriver {
                 self.sim().second_controller(input, value);
             }
             ["reboot"] => self.sim().reboot(),
+            ["boxes", count] => {
+                self.extra = count.parse().map_err(|_| "not a count".to_owned())?;
+            }
             ["away"] => self.sim().set_present(false),
             ["back"] => self.sim().set_present(true),
             _ => return Err("unknown command".into()),
@@ -470,51 +534,70 @@ impl Driver for ExampleDriver {
                 }
             })
             .collect();
-        vec![Found {
+        let extra = (0..self.extra).map(|index| Found {
+            device: Device {
+                id: format!("SIM-{}-{index}", std::process::id()),
+                name: format!("Extra {index}"),
+                inputs: vec![Input {
+                    number: 0,
+                    name: "In 1".into(),
+                    offer: offer.clone(),
+                }],
+            },
+            longest_mute: PHANTOM_MUTE,
+        });
+        std::iter::once(Found {
             device: Device {
                 id: DEVICE_ID.into(),
                 name: "Simulated DT".into(),
                 inputs,
             },
             longest_mute: PHANTOM_MUTE,
-        }]
+        })
+        .chain(extra)
+        .collect()
     }
 
-    fn read(&mut self, _device: &str, input: u16) -> Result<Values, String> {
+    fn read(&mut self, device: &str, input: u16) -> Result<Values, String> {
+        if device != DEVICE_ID {
+            return Ok(EXTRA.values());
+        }
         let slow = self.sim().slow.filter(|(slow, _)| *slow == input);
         if let Some((_, delay)) = slow {
             self.sim().slow = None;
             self.clock.sleep(delay);
         }
         let mut sim = self.sim();
-        if !sim.present {
-            return Err("the box does not answer".into());
+        sim.reads.0 += 1;
+        sim.report(input)
+    }
+
+    fn read_all(&mut self, device: &str) -> Option<Result<Vec<(u16, Values)>, String>> {
+        if device != DEVICE_ID {
+            return Some(Ok(vec![(0, EXTRA.values())]));
         }
-        let values = sim.read(input).ok_or("no such input")?.values();
-        Ok(match sim.bad {
-            None => values,
-            Some(Bad::Range) => Values {
-                gain_db: 80.0,
-                ..values
-            },
-            Some(Bad::Step) => Values {
-                gain_db: values.gain_db + 0.5,
-                ..values
-            },
-            Some(Bad::Nan) => Values {
-                gain_db: f32::NAN,
-                ..values
-            },
-        })
+        let mut sim = self.sim();
+        if !sim.whole {
+            return None;
+        }
+        sim.reads.1 += 1;
+        Some(
+            (0..INPUTS)
+                .map(|input| Ok((input, sim.report(input)?)))
+                .collect(),
+        )
     }
 
     fn write(
         &mut self,
-        _device: &str,
+        device: &str,
         input: u16,
         value: Value,
         read: &Values,
     ) -> Result<(), String> {
+        if device != DEVICE_ID {
+            return Err("an extra box takes no write".into());
+        }
         let mut sim = self.sim();
         if !sim.present {
             return Err("the box does not answer".into());

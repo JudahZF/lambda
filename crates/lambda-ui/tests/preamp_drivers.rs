@@ -248,6 +248,52 @@ fn turning_a_driver_on_needs_a_second_click_and_sends_driver_on() {
     assert!(fake.host_settings().drivers[0].on.is_none());
 }
 
+/// Review finding 10: the first click of "Turn on" arms the driver by its
+/// name, not its row. A package that sorts in above it does not take the
+/// second click; a change of the armed driver's state disarms it.
+#[test]
+fn turn_on_stays_with_its_driver_when_the_list_changes() {
+    let fake = FakeLink::new(show(Vec::new()));
+    let b = || driver("b-box", "B box", DriverState::Off);
+    fake.send_host(report(Vec::new(), vec![b()]));
+    let (mut ui, _) = open_setup(&fake, Vec::new());
+    ui.click_text("Turn on");
+    let a = driver("a-new", "A new box", DriverState::Off);
+    fake.send_host(report(Vec::new(), vec![a, b()]));
+    let painted = ui.frames(2);
+    let count = |words: &str| painted.iter().filter(|line| line.text == words).count();
+    assert_eq!((count("Turn on"), count("Confirm turn on")), (1, 1));
+    assert!(
+        find(&painted, "Confirm turn on").min.y > find(&painted, "B box").min.y,
+        "the confirmation is in B's row"
+    );
+    ui.click_text("Confirm turn on");
+    let on = HostChange::DriverOn {
+        name: "b-box".into(),
+        on: true,
+    };
+    assert_eq!(driver_requests(&fake), [HostRequest::Change(vec![on])]);
+
+    // Armed, then its state changes: the arm is gone.
+    fake.send_host(report(
+        Vec::new(),
+        vec![driver("c-box", "C box", DriverState::Off)],
+    ));
+    ui.frames(2);
+    let painted = ui.click_text("Turn on");
+    assert!(shows(&painted, "Confirm turn on"));
+    fake.send_host(report(
+        Vec::new(),
+        vec![driver("c-box", "C box", DriverState::Changed)],
+    ));
+    let painted = ui.frames(2);
+    assert!(!shows(&painted, "Confirm turn on"), "disarmed");
+    assert!(!shows(
+        &painted,
+        "Turning it on runs its program with the engine's rights. Esc cancels."
+    ));
+}
+
 /// A driver's settings come from its manifest (the host report), so a
 /// setting has its field, labelled with its title, before any value is
 /// stored: the operator can enter the first value.

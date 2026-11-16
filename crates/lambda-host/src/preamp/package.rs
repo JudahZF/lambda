@@ -1,10 +1,18 @@
 //! A preamp driver package on disk: a folder of the data directory's
-//! `preamp-drivers/`, its manifest, and the hash of its files.
+//! `preamp-drivers/`, its manifest, the hash of its files, and its run
+//! copy.
 //!
 //! The hash is SHA-256 over every entry of the folder, in the order of the
 //! relative paths: a regular file as its path and contents, a link as its
 //! path and the path that it names. A link that leaves the folder, and an
 //! entry that is neither a file, a link nor a folder, refuse the package.
+//! So does a package of more than [`MAX_PACKAGE_BYTES`] or [`MAX_ENTRIES`]
+//! entries.
+//!
+//! Every function here does disk I/O: the host calls them on a worker or a
+//! start thread, never on the control thread. None opens an entry that is
+//! not a regular file (a FIFO would block the open), and none follows a
+//! link to read it.
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -17,11 +25,18 @@ use sha2::{Digest, Sha256};
 /// The most packages that the host lists.
 pub const MAX_PACKAGES: usize = 64;
 
-/// The most entries of one package that the hash takes.
-const MAX_ENTRIES: usize = 10_000;
+/// The most entries of the packages folder that a scan looks at.
+const MAX_LISTED: usize = 1024;
 
-/// The most bytes of a manifest.
-const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+/// The most entries of one package that the hash takes.
+pub const MAX_ENTRIES: usize = 10_000;
+
+/// The most bytes of a manifest: 64 KiB.
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+/// The most bytes of all files of a package together: 128 MiB. A larger
+/// package does not hash, copy or start.
+pub const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// One folder of `preamp-drivers/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,24 +75,24 @@ impl Package {
     }
 }
 
-/// Lists the packages in `root`, by name: each folder, at most
-/// [`MAX_PACKAGES`]. A link in `root` is no package. None if `root` does
-/// not exist.
+/// Lists the packages in `root`, by name: each folder, the first
+/// [`MAX_PACKAGES`] by name of at most [`MAX_LISTED`] entries. A link in
+/// `root` is no package. None if `root` does not exist.
 pub fn scan(root: &Path) -> Vec<Package> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
-    let mut packages: Vec<Package> = entries
+    let mut folders: Vec<(String, PathBuf)> = entries
+        .take(MAX_LISTED)
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            Some(read(name, entry.path()))
-        })
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
         .collect();
-    packages.sort_by(|a, b| a.name.cmp(&b.name));
-    packages.truncate(MAX_PACKAGES);
-    packages
+    folders.sort();
+    folders.truncate(MAX_PACKAGES);
+    (folders.into_iter())
+        .map(|(name, folder)| read(name, folder))
+        .collect()
 }
 
 /// Reads the package in `folder`, named `name`.
@@ -92,10 +107,22 @@ pub fn read(name: String, folder: PathBuf) -> Package {
 
 fn manifest(name: &str, folder: &Path) -> Result<Manifest, String> {
     let path = folder.join(MANIFEST_FILE);
+    let unread = |error: std::io::Error| format!("{MANIFEST_FILE} does not read: {error}");
+    // The metadata of the entry itself: a link or a FIFO is never opened.
+    let meta = fs::symlink_metadata(&path).map_err(unread)?;
+    if !meta.is_file() {
+        return Err(format!("{MANIFEST_FILE} is not a regular file"));
+    }
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "{MANIFEST_FILE} is longer than {} KiB",
+            MAX_MANIFEST_BYTES / 1024
+        ));
+    }
     let mut text = String::new();
     File::open(&path)
         .and_then(|file| file.take(MAX_MANIFEST_BYTES).read_to_string(&mut text))
-        .map_err(|error| format!("{MANIFEST_FILE} does not read: {error}"))?;
+        .map_err(unread)?;
     let manifest = Manifest::parse(&text).map_err(|error| error.to_string())?;
     if manifest.name != name {
         return Err(format!(
@@ -130,11 +157,10 @@ pub fn program(folder: &Path, run: &str) -> Result<PathBuf, String> {
 /// a folder, more than [`MAX_ENTRIES`] entries, or a read that fails.
 pub fn hash(folder: &Path) -> Result<PackageHash, String> {
     let root = fs::canonicalize(folder).map_err(|error| error.to_string())?;
-    let mut entries = Vec::new();
-    collect(&root, &root, &mut entries)?;
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let entries = entries(&root)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
+    let mut left = MAX_PACKAGE_BYTES;
     for (relative, path, link) in entries {
         hasher.update(if link { b"L" } else { b"F" });
         hasher.update(relative.as_bytes());
@@ -145,9 +171,11 @@ pub fn hash(folder: &Path) -> Result<PackageHash, String> {
             hasher.update([0]);
             continue;
         }
-        let mut file = File::open(&path).map_err(|error| format!("{relative}: {error}"))?;
-        let len = file.metadata().map_err(|error| error.to_string())?.len();
+        let (file, len) = open_file(&path, &relative, left)?;
+        left -= len;
         hasher.update(len.to_be_bytes());
+        let mut file = file.take(len);
+        let mut read_len = 0;
         loop {
             let read = file
                 .read(&mut buffer)
@@ -155,10 +183,129 @@ pub fn hash(folder: &Path) -> Result<PackageHash, String> {
             if read == 0 {
                 break;
             }
+            read_len += read as u64;
             hasher.update(&buffer[..read]);
+        }
+        if read_len != len {
+            return Err(format!("{relative} changed while it was read"));
         }
     }
     Ok(PackageHash(hasher.finalize().into()))
+}
+
+/// Every entry of the package in `root` (canonical), sorted by relative
+/// path, after the limits: [`MAX_ENTRIES`] and [`MAX_PACKAGE_BYTES`] by
+/// the entries' metadata.
+fn entries(root: &Path) -> Result<Vec<(String, PathBuf, bool)>, String> {
+    let mut entries = Vec::new();
+    collect(root, root, &mut entries)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut total = 0_u64;
+    for (_, path, link) in &entries {
+        if !link {
+            total += fs::symlink_metadata(path).map_or(0, |meta| meta.len());
+        }
+    }
+    if total > MAX_PACKAGE_BYTES {
+        return Err(too_large());
+    }
+    Ok(entries)
+}
+
+fn too_large() -> String {
+    format!(
+        "the package is larger than {} MiB",
+        MAX_PACKAGE_BYTES / 1024 / 1024
+    )
+}
+
+/// Opens the regular file `path` and gives its length, if it is at most
+/// `left` bytes. The type is checked before the open (a FIFO is never
+/// opened) and again on the open file.
+fn open_file(path: &Path, relative: &str, left: u64) -> Result<(File, u64), String> {
+    let fault = |error: std::io::Error| format!("{relative}: {error}");
+    if !fs::symlink_metadata(path).map_err(fault)?.is_file() {
+        return Err(format!("{relative} is not a file"));
+    }
+    let file = File::open(path).map_err(fault)?;
+    let meta = file.metadata().map_err(fault)?;
+    if !meta.is_file() {
+        return Err(format!("{relative} is not a file"));
+    }
+    if meta.len() > left {
+        return Err(too_large());
+    }
+    Ok((file, meta.len()))
+}
+
+/// Makes a fresh run copy of the package in `folder` under `run_dir`,
+/// after it removes every older copy there, and returns the copy's folder.
+/// Files keep their permissions; a link is copied as a link with the same
+/// target (the hash of a faithful copy is the package's hash).
+///
+/// # Errors
+///
+/// The package breaks a limit or an entry rule of [`hash`], or a copy
+/// fails. A failed copy is removed.
+pub fn copy_for_run(folder: &Path, run_dir: &Path) -> Result<PathBuf, String> {
+    let root = fs::canonicalize(folder).map_err(|error| error.to_string())?;
+    let entries = entries(&root)?;
+    if run_dir.exists() {
+        fs::remove_dir_all(run_dir)
+            .map_err(|error| format!("the old run copy does not go: {error}"))?;
+    }
+    let copy = run_dir.join(uuid::Uuid::now_v7().to_string());
+    let made = copy_entries(&root, &copy, &entries);
+    if let Err(why) = made {
+        let _ = fs::remove_dir_all(&copy);
+        return Err(format!("the run copy failed: {why}"));
+    }
+    Ok(copy)
+}
+
+fn copy_entries(
+    root: &Path,
+    copy: &Path,
+    entries: &[(String, PathBuf, bool)],
+) -> Result<(), String> {
+    fs::create_dir_all(copy).map_err(|error| error.to_string())?;
+    let mut left = MAX_PACKAGE_BYTES;
+    for (relative, path, link) in entries {
+        let inside = path.strip_prefix(root).map_err(|error| error.to_string())?;
+        let to = copy.join(inside);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        if *link {
+            let target = fs::read_link(path).map_err(|error| error.to_string())?;
+            symlink(&target, &to)?;
+            continue;
+        }
+        let (file, len) = open_file(path, relative, left)?;
+        left -= len;
+        let permissions = file
+            .metadata()
+            .map_err(|error| error.to_string())?
+            .permissions();
+        let mut out = File::create(&to).map_err(|error| format!("{relative}: {error}"))?;
+        let copied = std::io::copy(&mut file.take(len), &mut out)
+            .map_err(|error| format!("{relative}: {error}"))?;
+        if copied != len {
+            return Err(format!("{relative} changed while it was copied"));
+        }
+        fs::set_permissions(&to, permissions).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn symlink(target: &Path, at: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(target, at).map_err(|error| error.to_string())
+}
+
+#[cfg(not(unix))]
+fn symlink(_target: &Path, _at: &Path) -> Result<(), String> {
+    Err("a package with links runs on Unix only".into())
 }
 
 /// Adds the entries under `dir` to `entries`: the relative path with `/`

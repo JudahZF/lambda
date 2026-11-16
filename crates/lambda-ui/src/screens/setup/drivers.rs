@@ -5,7 +5,9 @@
 //!
 //! A driver is native code with the engine's rights (plan decision 2), so
 //! "Turn on" needs a second click, as other consequential Setup actions do;
-//! "Turn off" is one click. Each is `HostChange::DriverOn`. A setting is
+//! "Turn off" is one click. The first click arms the driver by its name and
+//! its state, not by its row: a package that sorts in above it does not
+//! take the second click, and a change of its state disarms it. Each is `HostChange::DriverOn`. A setting is
 //! sent (`HostChange::DriverSetting`) when its field is committed: Enter,
 //! or focus that leaves the field. Esc drops the draft. "Start again" is
 //! `HostRequest::StartDriver`.
@@ -47,12 +49,18 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>) {
         .host_settings()
         .map(|settings| settings.drivers.clone())
         .unwrap_or_default();
-    for (index, driver) in drivers.iter().enumerate() {
+    let armed = &mut cx.view.setup.host.armed;
+    if let Some(Armed::DriverOn(name, state)) = armed
+        && !(drivers.iter()).any(|driver| driver.name == *name && driver.state == *state)
+    {
+        *armed = None;
+    }
+    for driver in &drivers {
         let stored = settings.iter().find(|stored| stored.name == driver.name);
         ui.add_space(space::S4);
-        row(ui, cx, index, driver, stored);
+        row(ui, cx, driver, stored);
     }
-    if matches!(cx.view.setup.host.armed, Some(Armed::DriverOn(_))) {
+    if matches!(cx.view.setup.host.armed, Some(Armed::DriverOn(..))) {
         note(
             ui,
             "Turning it on runs its program with the engine's rights. Esc cancels.",
@@ -105,13 +113,7 @@ fn counters(driver: &DriverReport) -> Option<(String, bool)> {
 
 /// One driver: its names, state and switch, why it does not run, its
 /// counters and its settings.
-fn row(
-    ui: &mut Ui,
-    cx: &mut Cx<'_>,
-    index: usize,
-    driver: &DriverReport,
-    stored: Option<&DriverSettings>,
-) {
+fn row(ui: &mut Ui, cx: &mut Cx<'_>, driver: &DriverReport, stored: Option<&DriverSettings>) {
     let name = &driver.name;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
@@ -149,7 +151,7 @@ fn row(
         } else if two_step(
             ui,
             &mut cx.view.setup.host.armed,
-            Armed::DriverOn(index),
+            Armed::DriverOn(name.clone(), driver.state.clone()),
             "Turn on",
             "Confirm turn on",
             cx.online && !matches!(driver.state, DriverState::Unusable(_)),
