@@ -2731,6 +2731,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lambda-preamp-driver"
+version = "0.1.0"
+dependencies = [
+ "cddl",
+ "minicbor",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lambda-protocol"
 version = "0.1.0"
 dependencies = [

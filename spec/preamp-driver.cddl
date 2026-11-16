@@ -1,0 +1,164 @@
+; Lambda preamp driver protocol, version 1.
+;
+; A preamp driver is a program in a package folder. The host starts it and
+; talks to it over the driver's standard input (host to driver) and
+; standard output (driver to host). The driver's error output goes to the
+; engine's log. The plan is plans/2026-11-16-lambda-preamp-driver-packages-plan.html,
+; section 03. The crate crates/lambda-preamp-driver implements this schema.
+;
+; Framing. Each message is a 4-byte big-endian length, then that many bytes
+; of one CBOR map. A message is at most 65536 bytes (64 KiB) after the
+; length. A longer message, or bytes that are not one CBOR map, lose the
+; framing: the reader stops.
+;
+; Additions. Both sides ignore a message kind and a map key that they do
+; not know, so an addition does not break an installed driver. The
+; schema says this with `* uint => any` in each map. The protocol number
+; changes only for a change that is not an addition.
+;
+; A message is { 0 => kind, 1 => body }. Kinds 0 to 2 go from the host to
+; the driver, kinds 3 to 5 from the driver to the host.
+
+host-message = { 0 => 0, 1 => host-hello, * extra }
+             / { 0 => 1, 1 => in-control, * extra }
+             / { 0 => 2, 1 => set, * extra }
+
+driver-message = { 0 => 3, 1 => driver-hello, * extra }
+               / { 0 => 4, 1 => device, * extra }
+               / { 0 => 5, 1 => state, * extra }
+
+extra = (uint => any)
+
+u16 = uint .size 2
+
+; The first message of the host. The driver answers with its hello.
+host-hello = {
+  0 => [+ uint],                              ; the protocol numbers that the host supports
+  1 => [* setting-value],                     ; the driver's settings, as the manifest lists them
+  2 => tstr,                                  ; a directory for the driver's own files
+  * extra
+}
+
+setting-value = [key: tstr, value: tstr]
+
+; The driver's answer to the host hello.
+driver-hello = {
+  0 => uint,                                  ; the protocol number of the driver: 1
+  1 => text,                                  ; the name, as in the manifest
+  2 => text,                                  ; the version
+  * extra
+}
+
+; True on the engine in control, false on the engine that follows. The
+; driver writes nothing before the first true. Each one, also a repeated
+; one, voids every set that the driver has not written yet.
+in-control = {
+  0 => bool,
+  * extra
+}
+
+; One box: sent when the driver finds it and when its name or inputs
+; change. A box that the driver announced stays known.
+device = {
+  0 => device-id,
+  1 => text,                                  ; display name
+  2 => [0*128 input],                         ; at most 128 inputs
+  * extra
+}
+
+; The identity of a box, from the hardware (a serial number or a MAC
+; address), not its name. At most 128 bytes.
+device-id = tstr .size (1..128)
+
+text = tstr .size (0..128)
+label = tstr .size (1..128)
+
+input = {
+  0 => u16,                                   ; the 0-based input of the box
+  1 => text,                                  ; display name
+  2 => offer,
+  * extra
+}
+
+; What an input offers. A host checks it: finite numbers, limits in
+; order, a step above 0 unless min == max, at most 512 gain values.
+offer = {
+  0 => [0*8 gain-span],                       ; ascending; empty: no gain control
+  1 => bool,                                  ; has a pad
+  2 => bool,                                  ; has phantom power
+  ? 3 => [min: float, max: float],            ; high-pass range, Hz; absent: no filter
+  ? 4 => uint,                                ; settle time of a pad change, ms; absent: 0
+  * extra
+}
+
+gain-span = [min: float, max: float, step: float]   ; dB; min == max: one value
+
+; What the driver read from one box: one or more of its inputs, and the
+; box's boot number if the box has one. A driver that knows no box sends
+; the empty state: no key 0, an empty input list, no key 2. A state comes
+; from a read of the box, never from an echo or the driver's copy of a set.
+state = {
+  0 => device-id,
+  1 => [+ input-state],
+  ? 2 => uint,                                ; boot number of the box; absent: it has none
+  * extra
+} / {
+  ? 0 => nil,                                 ; the empty state: no box (a null counts as absent),
+  1 => [],                                    ; no input,
+  ? 2 => nil,                                 ; no boot number
+  * extra
+}
+
+input-state = {
+  0 => u16,                                   ; the input
+  ? 1 => values,                              ; what the box reports; absent: it does not answer
+  * extra
+}
+
+values = {
+  0 => float,                                 ; gain, dB
+  1 => bool,                                  ; pad in
+  2 => bool,                                  ; phantom power on
+  ? 3 => float,                               ; high-pass, Hz; absent: off
+  * extra
+}
+
+; One value for one input. A newer set for the same input and kind of
+; value replaces one that waits. A set that the driver has not written is
+; void 2 s after it arrived.
+set = {
+  0 => device-id,
+  1 => u16,                                   ; the input
+  2 => value,
+  * extra
+}
+
+value = [0, float]                            ; Gain, dB
+      / [1, bool]                             ; Pad
+      / [2, bool]                             ; Phantom
+      / [3, ? float]                          ; HighPass, Hz; absent: off
+
+; The manifest, driver.json in the package folder. It is JSON; the
+; schema is the same notation. A host ignores a key that it does not know.
+manifest = {
+  "name": package-name,                       ; the identity: the show names a driver by it
+  "title": label,
+  "version": label,
+  "protocol": uint,                           ; the protocol number of the driver
+  "platform": platform,
+  "run": tstr,                                ; the program, relative to the folder, inside it
+  ? "settings": [0*16 setting],
+  * tstr => any
+}
+
+; Lower-case letters, digits and hyphens, 1 to 32 bytes.
+package-name = tstr .regexp "[a-z0-9-]{1,32}"
+
+platform = "linux-x86_64" / "linux-aarch64" / "macos-aarch64" / "macos-x86_64"
+
+; A named text value that the driver needs before it can find its boxes.
+setting = {
+  "key": label,
+  "title": text,
+  * tstr => any
+}

@@ -1,0 +1,22 @@
+[package]
+name = "lambda-preamp-driver"
+description = "The Lambda preamp driver protocol: messages, framing, manifest, and run() for driver authors."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# For driver authors and for the host: no other Lambda crate.
+[dependencies]
+minicbor.workspace = true
+# The manifest, driver.json.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+
+[dev-dependencies]
+# Validates encoded messages and manifests against spec/preamp-driver.cddl.
+cddl = "0.10"
+
+[lints]
+workspace = true
