@@ -37,6 +37,14 @@
 //! hello. Tests can name the channels of the local device and count the
 //! host requests.
 //!
+//! Preamp drivers are the ones of the host report that a test sends, with
+//! their states and counters; their settings are in the host settings.
+//! `DriverOn` stores the switch and moves the driver to running or off;
+//! `DriverSetting` stores the value; `StartDriver` moves a stopped driver
+//! to running. Each refuses a driver that is not installed and sends the
+//! host report again, as a host does. Driver targets, with their offers
+//! and names, are preamps of the report that a test sends.
+//!
 //! It runs AES67 as a PC engine declares it. With the AES67 clock, its
 //! host report carries an AES67 part that it makes itself, as a host does:
 //! the PTP state, three streams that SAP finds, and the state of each show
@@ -59,15 +67,15 @@ use lambda_model::{
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
-    ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EditorInput,
-    EditorMode, EngineHello, EngineId, EngineKind, EngineMessage, ExtraDevice, Failure,
-    FoundStream, FxSupport, GroupLatency, HostChange, HostReport, HostRequest, HostSettings,
-    InputReport, Limit, LoudnessRequest, LoudnessSupport, MAX_PRESET_PAGE, MeterFrame,
-    MeterSupport, PROTOCOL_VERSION, Picture, PictureRect, PictureWindow, PluginLimits, PluginParam,
-    PluginRequest, PresetEntry, PresetPage, PresetRequest, PtpState, RackFloor, RackPlatform,
-    Reason, RefClock, Refusal, RefusalReason, Rejected, Request, RequestId, Response, Revision,
-    RunId, SceneRequest, ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport,
-    StreamState, Subscribe, Subscribed, Transaction,
+    ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DriverReport, DriverSettings,
+    DriverState, DriverValue, DspLoad, EditorInput, EditorMode, EngineHello, EngineId, EngineKind,
+    EngineMessage, ExtraDevice, Failure, FoundStream, FxSupport, GroupLatency, HostChange,
+    HostReport, HostRequest, HostSettings, InputReport, Limit, LoudnessRequest, LoudnessSupport,
+    MAX_PRESET_PAGE, MeterFrame, MeterSupport, PROTOCOL_VERSION, PackageHash, Picture, PictureRect,
+    PictureWindow, PluginLimits, PluginParam, PluginRequest, PresetEntry, PresetPage,
+    PresetRequest, PtpState, RackFloor, RackPlatform, Reason, RefClock, Refusal, RefusalReason,
+    Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest,
+    StateMode, StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
 };
 use uuid::Uuid;
 
@@ -224,6 +232,12 @@ impl FakeLink {
     /// The host settings of the fake.
     pub fn host_settings(&self) -> HostSettings {
         self.0.borrow().settings.clone()
+    }
+
+    /// The preamp drivers of the fake's host report, as the driver changes
+    /// leave them.
+    pub fn drivers(&self) -> Vec<DriverReport> {
+        self.0.borrow().host.drivers.clone()
     }
 
     /// Replaces the host settings, as a change on the engine's machine
@@ -674,13 +688,18 @@ impl FakeEngine {
             },
             HostRequest::Change(changes) => {
                 let mut settings = self.settings.clone();
+                let mut drivers = self.host.drivers.clone();
                 for change in &changes {
                     let local = self.local_backends.as_deref().unwrap_or_default();
-                    if let Err(reason) = fake_change(&mut settings, change, local) {
+                    if let Err(reason) = fake_change(&mut settings, &mut drivers, change, local) {
                         return Response::HostRefused(reason.to_owned());
                     }
                 }
                 self.settings = settings;
+                if drivers != self.host.drivers {
+                    self.host.drivers = drivers;
+                    then.push(EngineMessage::Host(Box::new(self.host.clone())));
+                }
                 Response::HostSettings {
                     settings: Box::new(self.settings.clone()),
                     effects: changes
@@ -703,8 +722,21 @@ impl FakeEngine {
             HostRequest::ScanPlugins | HostRequest::Restart | HostRequest::ClearCompensation(_) => {
                 Response::Done
             }
-            HostRequest::StartDriver(_) => {
-                Response::HostRefused("no preamp driver is installed".to_owned())
+            HostRequest::StartDriver(name) => {
+                let Some(driver) = (self.host.drivers.iter_mut()).find(|d| d.name == name) else {
+                    return Response::HostRefused(NOT_INSTALLED.to_owned());
+                };
+                match driver.state {
+                    DriverState::Off | DriverState::Changed | DriverState::Unusable(_) => {
+                        Response::HostRefused("the preamp driver is not on".to_owned())
+                    }
+                    DriverState::Starting | DriverState::Running => Response::Done,
+                    DriverState::Stopped(_) => {
+                        driver.state = DriverState::Running;
+                        then.push(EngineMessage::Host(Box::new(self.host.clone())));
+                        Response::Done
+                    }
+                }
             }
         }
     }
@@ -1330,11 +1362,31 @@ pub fn fake_plugin_limits() -> PluginLimits {
     }
 }
 
+/// The refusal of a change for a driver that is not installed.
+const NOT_INSTALLED: &str = "no preamp driver of this name is installed";
+
+/// The stored settings of driver `name`, added when it has none.
+fn driver_settings<'a>(settings: &'a mut HostSettings, name: &str) -> &'a mut DriverSettings {
+    let index = (settings.drivers.iter())
+        .position(|stored| stored.name == name)
+        .unwrap_or_else(|| {
+            settings.drivers.push(DriverSettings {
+                name: name.to_owned(),
+                on: None,
+                values: Vec::new(),
+            });
+            settings.drivers.len() - 1
+        });
+    &mut settings.drivers[index]
+}
+
 /// Applies one settings change as the fake host checks it. A new extra
-/// device takes its name and counts from the `local` backends.
+/// device takes its name and counts from the `local` backends. A driver
+/// change needs the driver in `drivers`; the switch moves its state.
 #[allow(clippy::too_many_lines, reason = "one arm per settings change")]
 fn fake_change(
     settings: &mut HostSettings,
+    drivers: &mut [DriverReport],
     change: &HostChange,
     local: &[Backend],
 ) -> Result<(), &'static str> {
@@ -1345,8 +1397,31 @@ fn fake_change(
     };
     match change {
         HostChange::PreampOwner(targets) => settings.preamp_owner.clone_from(targets),
-        HostChange::DriverOn { .. } | HostChange::DriverSetting { .. } => {
-            return Err("no preamp driver is installed");
+        HostChange::DriverOn { name, on } => {
+            let driver = (drivers.iter_mut())
+                .find(|driver| driver.name == *name)
+                .ok_or(NOT_INSTALLED)?;
+            driver_settings(settings, name).on = on.then_some(PackageHash([0; 32]));
+            if !matches!(driver.state, DriverState::Unusable(_)) {
+                driver.state = if *on {
+                    DriverState::Running
+                } else {
+                    DriverState::Off
+                };
+            }
+        }
+        HostChange::DriverSetting { name, key, value } => {
+            if !drivers.iter().any(|driver| driver.name == *name) {
+                return Err(NOT_INSTALLED);
+            }
+            let stored = driver_settings(settings, name);
+            match stored.values.iter_mut().find(|stored| stored.key == *key) {
+                Some(stored) => stored.value.clone_from(value),
+                None => stored.values.push(DriverValue {
+                    key: key.clone(),
+                    value: value.clone(),
+                }),
+            }
         }
         HostChange::Block(frames) => {
             if !(1..=1024).contains(frames) {

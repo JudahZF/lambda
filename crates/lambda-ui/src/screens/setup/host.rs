@@ -2,7 +2,8 @@
 //! budget; the extra Core Audio devices, the rate, block size and channels
 //! of the audio I/O; the MIDI
 //! inputs and outputs; the network audio interfaces; a new plug-in scan
-//! and the plug-in rack limits; and a new session.
+//! and the plug-in rack limits; and a new session. The preamp owner
+//! switches and the preamp drivers use [`send`] and [`outcome`] too.
 //!
 //! Each change is a `HostRequest::Change`. The host saves it and says when
 //! it takes effect. A change that starts a new session
@@ -67,6 +68,9 @@ pub struct HostView {
         reason = "absent: no draft; Some(None): master off, as the wire has it"
     )]
     pub master: Option<Option<u8>>,
+    /// The drafts of the driver settings, by driver name and key, while
+    /// a field is edited.
+    pub driver_values: BTreeMap<(String, String), String>,
     /// The group of the last change: its outcome shows there.
     pub sent: Option<Group>,
     /// The change that waits for its second click.
@@ -92,6 +96,8 @@ pub enum Group {
     Plugins,
     /// The preamp owner switches.
     Preamps,
+    /// The preamp driver switches, settings and starts.
+    Drivers,
 }
 
 /// A change that waits for its second click.
@@ -110,6 +116,8 @@ pub enum Armed {
     ClearCosts,
     /// A new session.
     Restart,
+    /// Turn on the preamp driver at this index of the driver list.
+    DriverOn(usize),
 }
 
 /// True if `text` is `IPv4[/PREFIX]` with a prefix of 0 to 32, as the
