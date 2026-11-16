@@ -542,6 +542,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                         ],
                     }),
                     preamp_owner: vec![],
+                    drivers: Vec::new(),
                 }),
                 effects: vec![
                     HostEffect::Now,
@@ -569,6 +570,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     devices: vec![],
                     plugins: None,
                     preamp_owner: vec![],
+                    drivers: Vec::new(),
                 }),
                 effects: vec![],
             },
@@ -709,6 +711,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 errors: 3,
                 last_error: Some("Connection refused (os error 111)".into()),
             }],
+            drivers: Vec::new(),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -833,6 +836,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             preamps: vec![],
             compensation: None,
             renderers: Vec::new(),
+            drivers: Vec::new(),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -866,6 +870,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             preamps: vec![],
             compensation: None,
             renderers: Vec::new(),
+            drivers: Vec::new(),
         })),
         EngineMessage::Midi(MidiPattern {
             channel: MidiChannel::new(9).unwrap(),
@@ -1081,6 +1086,9 @@ fn all_model_errors() -> Vec<ModelError> {
             number: 3,
         },
         ModelError::Renderers(17),
+        ModelError::PreampLink(lambda_model::PreampId(Uuid::from_u128(0xa1))),
+        ModelError::LinkTaken(IoChannel(4)),
+        ModelError::PreampDriver(lambda_model::PreampId(Uuid::from_u128(0xa1))),
         ModelError::NotFound(ObjectRef::Renderer(lambda_model::RendererId(
             Uuid::from_u128(0xe1),
         ))),
@@ -2842,14 +2850,17 @@ fn metered_taps_round_trip_and_match_the_schema() {
 }
 
 /// Preamps (architecture 8.10): the show and scene keys, the edits and
-/// errors, the owner setting and its change, and the host report part.
+/// errors, the owner setting and its change, and the host report part;
+/// with a driver target, its link, the move, and the driver packages in
+/// the host report and the host settings.
 #[test]
 fn preamp_messages_round_trip_and_match_the_schema() {
     use lambda_model::{
         Preamp, PreampId, PreampSetting, PreampTarget, PreampValue, PreampValues, Scene,
     };
     use lambda_protocol::{
-        CompensationReport, GainSpan, HighPassRange, InputOffset, PreampOffer, PreampReport,
+        BadOffer, CompensationReport, DriverReport, DriverSettings, DriverState, DriverValue,
+        GainSpan, HighPassRange, InputOffset, OfferFault, PackageHash, PreampOffer, PreampReport,
     };
 
     let id = PreampId(Uuid::from_u128(0xa1));
@@ -2860,6 +2871,11 @@ fn preamp_messages_round_trip_and_match_the_schema() {
     let local = PreampTarget::Local {
         device: "AppleUSBAudioEngine:Focusrite".into(),
         input: 0,
+    };
+    let driver = PreampTarget::Driver {
+        driver: "ah-dt".into(),
+        device: "DT168-0012".into(),
+        input: 5,
     };
     let values = PreampValues {
         gain_db: 39.6,
@@ -2872,6 +2888,14 @@ fn preamp_messages_round_trip_and_match_the_schema() {
         id,
         target: stage.clone(),
         values,
+        link: Vec::new(),
+    })])
+    .unwrap();
+    show.apply(&[Edit::AddPreamp(Preamp {
+        id: PreampId(Uuid::from_u128(0xa2)),
+        target: driver.clone(),
+        values,
+        link: vec![IoChannel(4), IoChannel(5)],
     })])
     .unwrap();
     show.scenes[0].preamps.push(PreampSetting {
@@ -2890,6 +2914,7 @@ fn preamp_messages_round_trip_and_match_the_schema() {
             id,
             target: local.clone(),
             values: PreampValues::default(),
+            link: Vec::new(),
         }),
         Edit::SetPreamp {
             preamp: id,
@@ -2911,6 +2936,18 @@ fn preamp_messages_round_trip_and_match_the_schema() {
             preamp: id,
             value: PreampValue::HighPass(Some(120.0)),
         },
+        Edit::SetPreampLink {
+            preamp: id,
+            link: vec![IoChannel(4)],
+        },
+        Edit::SetPreampLink {
+            preamp: id,
+            link: vec![],
+        },
+        Edit::MovePreamp {
+            preamp: id,
+            target: driver.clone(),
+        },
         Edit::RemovePreamp(id),
     ];
     for edit in &edits {
@@ -2922,6 +2959,9 @@ fn preamp_messages_round_trip_and_match_the_schema() {
         ModelError::PreampRange(id),
         ModelError::PhantomNotAlone(id),
         ModelError::NotFound(ObjectRef::Preamp(id)),
+        ModelError::PreampLink(id),
+        ModelError::LinkTaken(IoChannel(4)),
+        ModelError::PreampDriver(id),
     ];
     for error in &errors {
         round_trip(error);
@@ -2930,13 +2970,31 @@ fn preamp_messages_round_trip_and_match_the_schema() {
 
     let change = ClientMessage::Request(
         RequestId(1),
-        Request::Host(HostRequest::Change(vec![HostChange::PreampOwner(vec![
-            stage.clone(),
-            local.clone(),
-        ])])),
+        Request::Host(HostRequest::Change(vec![
+            HostChange::PreampOwner(vec![stage.clone(), local.clone(), driver.clone()]),
+            HostChange::DriverOn {
+                name: "ah-dt".into(),
+                on: true,
+            },
+            HostChange::DriverSetting {
+                name: "ah-dt".into(),
+                key: "interface".into(),
+                value: "eth1".into(),
+            },
+        ])),
     );
     round_trip(&change);
-    assert_matches_schema("client-message", &cbor::encode(&change), "PreampOwner");
+    assert_matches_schema(
+        "client-message",
+        &cbor::encode(&change),
+        "PreampOwner and the driver changes",
+    );
+    let start = ClientMessage::Request(
+        RequestId(4),
+        Request::Host(HostRequest::StartDriver("ah-dt".into())),
+    );
+    round_trip(&start);
+    assert_matches_schema("client-message", &cbor::encode(&start), "StartDriver");
     let clear = ClientMessage::Request(
         RequestId(2),
         Request::Host(HostRequest::ClearCompensation(IoChannel(2))),
@@ -2968,7 +3026,22 @@ fn preamp_messages_round_trip_and_match_the_schema() {
             midi_outputs_available: None,
             devices: vec![],
             plugins: None,
-            preamp_owner: vec![stage.clone()],
+            preamp_owner: vec![stage.clone(), driver.clone()],
+            drivers: vec![
+                DriverSettings {
+                    name: "ah-dt".into(),
+                    on: Some(PackageHash([9; 32])),
+                    values: vec![DriverValue {
+                        key: "interface".into(),
+                        value: "eth1".into(),
+                    }],
+                },
+                DriverSettings {
+                    name: "example".into(),
+                    on: None,
+                    values: vec![],
+                },
+            ],
         }),
         effects: vec![HostEffect::Now],
     };
@@ -2999,6 +3072,7 @@ fn preamp_messages_round_trip_and_match_the_schema() {
             min_hz: 20.0,
             max_hz: 400.0,
         }),
+        pad_settle_ms: 100,
     };
     let report = EngineMessage::Host(Box::new(HostReport {
         clock: ClockReport::Running,
@@ -3030,6 +3104,7 @@ fn preamp_messages_round_trip_and_match_the_schema() {
                     pad: false,
                     phantom: true,
                     high_pass: None,
+                    pad_settle_ms: 0,
                 },
                 state: None,
                 owner: false,
@@ -3047,6 +3122,33 @@ fn preamp_messages_round_trip_and_match_the_schema() {
             rejected: 3,
         }),
         renderers: Vec::new(),
+        drivers: [
+            DriverState::Off,
+            DriverState::Changed,
+            DriverState::Unusable("for macos-aarch64".into()),
+            DriverState::Starting,
+            DriverState::Running,
+            DriverState::Stopped("a message of 70000 bytes".into()),
+        ]
+        .into_iter()
+        .map(|state| DriverReport {
+            name: "ah-dt".into(),
+            title: "Allen & Heath DT".into(),
+            version: "0.1.0".into(),
+            bad_offers: match state {
+                DriverState::Running => vec![BadOffer {
+                    device: "DT168-0012".into(),
+                    input: 3,
+                    fault: OfferFault::Values,
+                }],
+                _ => vec![],
+            },
+            state,
+            dropped: 2,
+            off_offer: 1,
+            starts: 3,
+        })
+        .collect(),
     }));
     round_trip(&report);
     assert_matches_schema(
@@ -3057,6 +3159,75 @@ fn preamp_messages_round_trip_and_match_the_schema() {
     assert_eq!(offer.gain_steps().len(), 57);
     assert_eq!(offer.nearest_gain(75.0).to_bits(), 68.6_f32.to_bits());
     assert_eq!(offer.nearest_gain(9.0).to_bits(), 5.6_f32.to_bits());
+}
+
+/// Plan section 04, "Offers": the host checks each offer before use. A
+/// tiny step, an inverted range and a number that is not finite are
+/// refused, and `gain_steps` ends for each of them with at most 512
+/// values.
+#[test]
+fn a_bad_offer_is_refused_and_gain_steps_ends() {
+    use lambda_protocol::{
+        GainSpan, HighPassRange, MAX_GAIN_SPANS, MAX_GAIN_VALUES, OfferFault, PreampOffer,
+    };
+
+    let span = |min, max, step| GainSpan { min, max, step };
+    let offer = |gain: Vec<GainSpan>| PreampOffer {
+        gain,
+        pad: true,
+        phantom: true,
+        high_pass: None,
+        pad_settle_ms: 100,
+    };
+    let dt = offer(vec![span(5.0, 60.0, 1.0)]);
+    assert_eq!(dt.check(), Ok(()));
+    assert_eq!(offer(vec![span(0.0, 511.0, 1.0)]).check(), Ok(()));
+    for (bad, fault) in [
+        (offer(vec![span(0.0, 60.0, 1e-30)]), OfferFault::Values),
+        (offer(vec![span(0.0, 512.0, 1.0)]), OfferFault::Values),
+        (offer(vec![span(60.0, 5.0, 1.0)]), OfferFault::Order),
+        (
+            offer(vec![span(20.0, 60.0, 1.0), span(5.0, 10.0, 1.0)]),
+            OfferFault::Order,
+        ),
+        (
+            offer(vec![span(f32::NAN, 60.0, 1.0)]),
+            OfferFault::NotFinite,
+        ),
+        (
+            offer(vec![span(5.0, f32::INFINITY, 1.0)]),
+            OfferFault::NotFinite,
+        ),
+        (
+            offer(vec![span(f32::NEG_INFINITY, 5.0, 1.0)]),
+            OfferFault::NotFinite,
+        ),
+        (offer(vec![span(5.0, 60.0, 0.0)]), OfferFault::Step),
+        (offer(vec![span(5.0, 60.0, -1.0)]), OfferFault::Step),
+        (
+            offer(vec![span(0.0, 0.0, 0.0); MAX_GAIN_SPANS + 1]),
+            OfferFault::Spans,
+        ),
+    ] {
+        assert_eq!(bad.check(), Err(fault), "{:?}", bad.gain);
+        assert!(bad.gain_steps().len() <= MAX_GAIN_VALUES, "{:?}", bad.gain);
+    }
+    let inverted_filter = PreampOffer {
+        high_pass: Some(HighPassRange {
+            min_hz: 400.0,
+            max_hz: 20.0,
+        }),
+        ..dt.clone()
+    };
+    assert_eq!(inverted_filter.check(), Err(OfferFault::Order));
+    let open_filter = PreampOffer {
+        high_pass: Some(HighPassRange {
+            min_hz: 20.0,
+            max_hz: f32::NAN,
+        }),
+        ..dt
+    };
+    assert_eq!(open_filter.check(), Err(OfferFault::NotFinite));
 }
 
 // ------------------------------- alignment groups and compensation off

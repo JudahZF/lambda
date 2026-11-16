@@ -173,6 +173,7 @@ impl FakeLink {
                 preamps: Vec::new(),
                 compensation: None,
                 renderers: Vec::new(),
+                drivers: Vec::new(),
             },
             fx: FxKind::ALL.to_vec(),
             local: false,
@@ -198,6 +199,7 @@ impl FakeLink {
                 devices: Vec::new(),
                 plugins: Some(fake_plugin_limits()),
                 preamp_owner: Vec::new(),
+                drivers: Vec::new(),
             },
             host_requests: Vec::new(),
             port_names: (Vec::new(), Vec::new()),
@@ -700,6 +702,9 @@ impl FakeEngine {
             }
             HostRequest::ScanPlugins | HostRequest::Restart | HostRequest::ClearCompensation(_) => {
                 Response::Done
+            }
+            HostRequest::StartDriver(_) => {
+                Response::HostRefused("no preamp driver is installed".to_owned())
             }
         }
     }
@@ -1340,6 +1345,9 @@ fn fake_change(
     };
     match change {
         HostChange::PreampOwner(targets) => settings.preamp_owner.clone_from(targets),
+        HostChange::DriverOn { .. } | HostChange::DriverSetting { .. } => {
+            return Err("no preamp driver is installed");
+        }
         HostChange::Block(frames) => {
             if !(1..=1024).contains(frames) {
                 return Err("the block size must be 1 to 1024 frames");

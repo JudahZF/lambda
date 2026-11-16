@@ -1,0 +1,12 @@
+{
+  "name": "example",
+  "title": "Example driver (simulated DT)",
+  "version": "0.1.0",
+  "protocol": 1,
+  "platform": "linux-x86_64",
+  "run": "bin/preamp-driver-example",
+  "settings": [
+    { "key": "time-scale", "title": "Time scale, for tests (empty: 1)" },
+    { "key": "boot-number", "title": "Boot number, for tests (on or off)" }
+  ]
+}

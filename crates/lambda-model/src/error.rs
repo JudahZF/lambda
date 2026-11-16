@@ -485,4 +485,20 @@ pub enum ModelError {
     #[error("the show has {0} object renderers, too many")]
     #[n(134)]
     Renderers(#[n(0)] u32),
+    /// A preamp that is not a driver preamp has a link, a link names an
+    /// engine input twice, or it names more than
+    /// [`crate::MAX_PREAMP_LINK`].
+    #[error("the link of {0:?} is not valid")]
+    #[n(144)]
+    PreampLink(#[n(0)] PreampId),
+    /// Two preamps link to this engine input.
+    #[error("two preamps link to {0:?}")]
+    #[n(145)]
+    LinkTaken(#[n(0)] IoChannel),
+    /// A driver target names a driver that is not a package name, or a
+    /// device ID that is empty or longer than
+    /// [`crate::MAX_DRIVER_DEVICE_BYTES`].
+    #[error("the driver target of {0:?} is not valid")]
+    #[n(146)]
+    PreampDriver(#[n(0)] PreampId),
 }

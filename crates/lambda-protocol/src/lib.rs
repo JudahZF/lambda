@@ -54,7 +54,9 @@ pub use plugin::{
     RackFault, RackReport, RackState, RackTime, StateRefusal,
 };
 pub use preamp::{
-    CompensationReport, GainSpan, HighPassRange, InputOffset, PreampOffer, PreampReport,
+    BadOffer, CompensationReport, DriverReport, DriverSettings, DriverState, DriverValue, GainSpan,
+    HighPassRange, InputOffset, MAX_GAIN_SPANS, MAX_GAIN_VALUES, OfferFault, PackageHash,
+    PreampOffer, PreampReport,
 };
 pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
 pub use request::{

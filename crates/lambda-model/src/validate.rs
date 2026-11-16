@@ -152,10 +152,15 @@ impl Show {
             .chain(
                 self.preamps
                     .iter()
-                    .filter_map(|preamp| match &preamp.target {
-                        crate::preamp::PreampTarget::Local { device, .. } => Some(device.as_str()),
-                        crate::preamp::PreampTarget::Tunnel { .. } => None,
-                    }),
+                    .flat_map(|preamp| match &preamp.target {
+                        crate::preamp::PreampTarget::Local { device, .. } => [Some(device), None],
+                        crate::preamp::PreampTarget::Driver { driver, device, .. } => {
+                            [Some(driver), Some(device)]
+                        }
+                        crate::preamp::PreampTarget::Tunnel { .. } => [None, None],
+                    })
+                    .flatten()
+                    .map(String::as_str),
             )
             .chain(self.soft_keys.iter().map(|key| key.label.as_str()))
             .chain(self.renderers.iter().map(|renderer| renderer.name.as_str()))

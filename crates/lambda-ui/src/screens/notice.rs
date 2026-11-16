@@ -487,6 +487,17 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             "the show has {count} object renderers, at most {}",
             lambda_model::MAX_RENDERERS
         ),
+        ModelError::PreampLink(id) => format!(
+            "The engine inputs linked to {} are not valid",
+            name(ObjectRef::Preamp(*id))
+        ),
+        ModelError::LinkTaken(input) => {
+            format!("Input {} is already linked to another preamp", io(*input))
+        }
+        ModelError::PreampDriver(id) => format!(
+            "The driver or device of {} is not valid",
+            name(ObjectRef::Preamp(*id))
+        ),
         ModelError::PhantomNotAlone(id) => format!(
             "Phantom power of {} changes only on its own held press",
             name(ObjectRef::Preamp(*id))

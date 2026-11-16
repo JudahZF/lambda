@@ -61,6 +61,7 @@ fn a_remote_client_sets_a_preamp_gain_and_reads_the_true_value() {
                     id,
                     target: fake_target(0),
                     values: PreampValues::default(),
+                    link: Vec::new(),
                 }),
                 Edit::SetPreamp {
                     preamp: id,

@@ -53,11 +53,13 @@ fn show() -> Show {
             id: STAGE_1,
             target: target(0),
             values: VALUES,
+            link: Vec::new(),
         },
         Preamp {
             id: STAGE_2,
             target: target(1),
             values: VALUES,
+            link: Vec::new(),
         },
     ];
     show.validate().unwrap();
@@ -85,6 +87,7 @@ fn offer() -> PreampOffer {
             min_hz: 20.0,
             max_hz: 400.0,
         }),
+        pad_settle_ms: 0,
     }
 }
 
@@ -114,6 +117,7 @@ fn report(state: Option<PreampValues>) -> HostReport {
         preamps: vec![preamp(0, true), preamp(1, false)],
         compensation: None,
         renderers: Vec::new(),
+        drivers: Vec::new(),
     }
 }
 

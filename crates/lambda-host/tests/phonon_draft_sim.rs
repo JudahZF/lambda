@@ -378,6 +378,7 @@ fn engine(
             id: PreampId::generate(),
             target: target(0),
             values: SHOW,
+            link: Vec::new(),
         }],
         owners: Vec::new(),
         in_control: true,
