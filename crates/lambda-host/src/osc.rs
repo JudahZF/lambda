@@ -66,7 +66,7 @@ enum Arg {
 /// channel and the bus parameter that it names, and its argument. Both
 /// directions use this table: an address to a parameter, and a parameter to
 /// its feedback address.
-const KEYS: [(&str, Option<ChannelParam>, Option<BusParam>, Arg); 17] = {
+const KEYS: [(&str, Option<ChannelParam>, Option<BusParam>, Arg); 18] = {
     use BusParam as B;
     use ChannelParam as C;
     [
@@ -97,6 +97,7 @@ const KEYS: [(&str, Option<ChannelParam>, Option<BusParam>, Arg); 17] = {
         ("position/divergence", Some(C::Divergence), None, Arg::Float),
         ("position/centre", Some(C::CentreShare), None, Arg::Float),
         ("position/spread", Some(C::Spread), None, Arg::Float),
+        ("position/distance", Some(C::Distance), None, Arg::Float),
     ]
 };
 
@@ -1261,6 +1262,20 @@ mod tests {
         show.channels[1]
             .sends
             .push(BusSend::new(surround, Tap::PostFader));
+        // A renderer object: the mono channel has the position values and
+        // the distance with no surround send.
+        let room = lambda_model::RendererId::generate();
+        show.renderers.push(lambda_model::Renderer {
+            id: room,
+            name: "Room".into(),
+            protocol: lambda_model::RendererProtocol::AdmOsc,
+            address: std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: std::num::NonZeroU16::new(lambda_model::ADM_OSC_PORT).unwrap(),
+        });
+        show.channels[0].object = Some(lambda_model::ChannelObject::new(
+            room,
+            std::num::NonZeroU16::MIN,
+        ));
         show
     }
 
@@ -1314,11 +1329,11 @@ mod tests {
             };
             targets.push((target, Some((numbered.to_owned(), id))));
         }
-        // The CBOR codes 0 to 23 list every variant of the model's enums.
+        // The CBOR codes 0 to 63 list every variant of the model's enums.
         let cue = (0..24_u8)
             .filter_map(|code| lambda_model::cbor::decode(&[code]).ok())
             .map(ParamRef::Cue);
-        let codes = || (0..24_u8).map(|code| [code]);
+        let codes = || (0..64_u8).map(|code| lambda_model::cbor::encode(&code));
         let generator = codes()
             .filter_map(|code| lambda_model::cbor::decode(&code).ok())
             .map(ParamRef::Generator);
@@ -1385,7 +1400,7 @@ mod tests {
             );
         }
         // The strips above hold every channel and bus parameter.
-        let codes = || (0..24_u8).map(|code| [code]);
+        let codes = || (0..64_u8).map(|code| lambda_model::cbor::encode(&code));
         let channel: HashSet<ChannelParam> = codes()
             .filter_map(|code| lambda_model::cbor::decode(&code).ok())
             .collect();
