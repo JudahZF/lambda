@@ -70,18 +70,40 @@ fn alignment_group_edits() {
     let bytes = cbor::encode(&show);
     assert_eq!(load_show(&bytes), Ok(show.clone()));
 
-    // A new patch of the output names its group itself.
+    // A patch that replaces the entry at the same first output and names
+    // no group keeps the group of the entry, also with another source; a
+    // patch that names a group puts the entry there.
+    let at = |show: &lambda_model::Show, n| {
+        *(show.patch.outputs.iter())
+            .find(|output| output.output == IoChannel(n))
+            .unwrap()
+    };
     show.apply(&[Edit::PatchOutput(OutputPatch::new(
         OutputSource::Bus(MON),
         IoChannel(2),
     ))])
     .unwrap();
+    assert_eq!(mon(&show).group, Some(HOUSE));
+    show.apply(&[Edit::PatchOutput(OutputPatch::new(
+        OutputSource::Bus(VERB),
+        IoChannel(2),
+    ))])
+    .unwrap();
+    assert_eq!(at(&show, 2).source, OutputSource::Bus(VERB));
+    assert_eq!(at(&show, 2).group, Some(HOUSE));
+    // An entry that starts at another output is a new entry: the default
+    // group.
+    show.apply(&[Edit::PatchOutput(OutputPatch::new(
+        OutputSource::Bus(MON),
+        IoChannel(3),
+    ))])
+    .unwrap();
     assert_eq!(mon(&show).group, None);
     show.apply(&[
-        Edit::SetOutputGroup {
-            output: IoChannel(2),
+        Edit::PatchOutput(OutputPatch {
             group: Some(HOUSE),
-        },
+            ..OutputPatch::new(OutputSource::Bus(MON), IoChannel(2))
+        }),
         Edit::RemoveAlignmentGroup(HOUSE),
     ])
     .unwrap();

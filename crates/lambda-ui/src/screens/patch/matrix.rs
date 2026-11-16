@@ -688,8 +688,8 @@ fn paint_headers(ui: &Ui, rect: Rect, view: Rect, rows: &[Row], count: u16) {
 #[cfg(test)]
 mod tests {
     use lambda_model::{
-        Bus, BusId, BusPreset, BusProfile, Channel, ChannelId, ClockSource, SampleRate, ShowId,
-        Width,
+        AlignmentGroup, AlignmentGroupId, Bus, BusId, BusPreset, BusProfile, Channel, ChannelId,
+        ClockSource, SampleRate, ShowId, Width,
     };
 
     use super::*;
@@ -853,5 +853,40 @@ mod tests {
             ]
         );
         assert!(replaced(&show, &range).is_empty());
+    }
+
+    /// Finding: a replacement in the matrix keeps the alignment group of
+    /// the output (the model's rule for `PatchOutput`), with the same
+    /// source by a drag and with another source by a click, so a monitor
+    /// output keeps its fixed latency.
+    #[test]
+    fn a_replaced_output_keeps_its_group() {
+        let (mut show, _, [main, aux]) = fixture();
+        let group = AlignmentGroupId::generate();
+        let aux = OutputSource::Bus(aux);
+        show.apply(&[
+            Edit::AddAlignmentGroup(AlignmentGroup {
+                id: group,
+                name: "Monitors".into(),
+                fixed_us: Some(10_000),
+            }),
+            Edit::PatchOutput(OutputPatch::new(aux, IoChannel(0))),
+            Edit::SetOutputGroup {
+                output: IoChannel(0),
+                group: Some(group),
+            },
+        ])
+        .unwrap();
+        let groups = |show: &Show| {
+            (show.patch.outputs.iter())
+                .map(|output| (output.output, output.group))
+                .collect::<Vec<_>>()
+        };
+        show.apply(&output_range(&show, &[aux], IoChannel(0), 8))
+            .unwrap();
+        assert_eq!(groups(&show), [(IoChannel(0), Some(group))]);
+        show.apply(&output_click(&show, OutputSource::Bus(main), IoChannel(0)))
+            .unwrap();
+        assert_eq!(groups(&show), [(IoChannel(0), Some(group))]);
     }
 }

@@ -262,6 +262,14 @@ call. They match Tunnel `docs/architecture.md` section 10.
   strip can be soloed). The cue bus has one alignment, so every group
   with a cue output plays at the largest latency of those groups. A show
   with no group compiles to the plan before groups, bit for bit.
+  - **Re-patch.** The group belongs to the output. A `PatchOutput` that
+    names no group and replaces the entry at the same first output keeps
+    that entry's group, whatever its source; one that names a group puts
+    the entry there; an entry at a new first output starts in the default
+    group. `SetOutputGroup` moves an entry. The model decides it, so every
+    client (the Patch matrix and list, the output picker of the strip,
+    remote clients) keeps a monitor output's fixed latency when it changes
+    the source.
   - **Fixed latency.** A group, also the default group, can hold a fixed
     latency in µs (0 to 100 ms, rounded up to a frame), which covers the
     one block and the path, not the AES67 receive delay. While the
@@ -3189,7 +3197,10 @@ a unit file and a README; it needs the glibc version that the README names.
   new plan too (it moves the send in time, not the alignment). An output
   whose delay gains or loses a stage fades on its own fade, not its
   strip's, so an edit in an automatic group leaves a fixed group's output
-  of the same strip bit-identical. Admission prices each delay stage past
+  of the same strip bit-identical. A re-patch keeps the output's group in
+  the model, not in each client: the matrix and other clients send a
+  patch with no group, and only `SetOutputGroup` moves an output to the
+  default group. Admission prices each delay stage past
   the first as one bus input op per channel: the table has no figure for
   a bare delay stage, and that op is the smallest measured one that holds
   a delay line. It is conservative (on the test machine, 64 outputs at
