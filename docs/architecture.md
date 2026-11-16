@@ -294,6 +294,8 @@ call. They match Tunnel `docs/architecture.md` section 10.
     bus that a late source feeds is late by as much, and so is every bus
     after it, at any depth. Keys and the strip fade use the real latency.
     Structure, as Disable: not in scenes; templates and presets keep it.
+    A preset or a paste onto an FX of the same kind sets both switches as
+    the copy holds them, as it does on an empty position.
   - **Multi-channel.** The groups do not depend on a strip's width: a
     group latency is per output entry, whatever its channel count.
 - A stereo channel has a **stereo mode** (L/R, R/L, mono, L/L, R/R, M/S)
@@ -3200,7 +3202,10 @@ a unit file and a README; it needs the glibc version that the README names.
   of the same strip bit-identical. A re-patch keeps the output's group in
   the model, not in each client: the matrix and other clients send a
   patch with no group, and only `SetOutputGroup` moves an output to the
-  default group. Admission prices each delay stage past
+  default group. A preset or paste onto an FX of the same kind sends
+  `SetFxDisabled` and `SetFxUncompensated` where the copy differs, so the
+  result does not depend on whether the position was empty; the FX keeps
+  its own key (a copy holds none). Admission prices each delay stage past
   the first as one bus input op per channel: the table has no figure for
   a bare delay stage, and that op is the smallest measured one that holds
   a delay line. It is conservative (on the test machine, 64 outputs at

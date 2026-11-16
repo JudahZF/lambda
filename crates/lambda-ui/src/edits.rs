@@ -1106,8 +1106,11 @@ impl Changes {
 
     /// Puts `copy`, or nothing, in the existing position `slot`. An empty
     /// position gets a new FX at the strip's width; an FX of the same
-    /// kind takes the values and the bypass state; another kind, or a
-    /// plug-in, is replaced, so a plug-in takes its state with it.
+    /// kind takes the values, the bypass state and the instance switches
+    /// (Disable, compensation off), so the result is the same as on an
+    /// empty position; another kind, or a plug-in, is replaced, so a
+    /// plug-in takes its state with it. The FX keeps its own key: a copy
+    /// holds none.
     fn put_insert(
         &mut self,
         show: &Show,
@@ -1119,6 +1122,18 @@ impl Changes {
         match (current, copy) {
             (None, None) => {}
             (Some(fx), Some(copy)) if fx.kind == copy.kind && copy.kind != FxKind::Plugin => {
+                if fx.disabled != copy.disabled {
+                    self.edits.push(Edit::SetFxDisabled {
+                        fx: fx.id,
+                        disabled: copy.disabled,
+                    });
+                }
+                if fx.uncompensated != copy.uncompensated {
+                    self.edits.push(Edit::SetFxUncompensated {
+                        fx: fx.id,
+                        uncompensated: copy.uncompensated,
+                    });
+                }
                 self.set_values(fx.id, copy);
             }
             (current, copy) => {
@@ -1948,6 +1963,56 @@ mod tests {
 
         let absent = paste_insert(&show, slot(8), &copy);
         assert_eq!(absent, Err(ModelError::NoSuchSlot(slot(8))));
+    }
+
+    /// Finding: a paste or an FX preset onto an FX of the same kind takes
+    /// the copy's compensation and Disable switches, as onto an empty
+    /// position: the result does not depend on whether the position was
+    /// empty. A strip paste does the same.
+    #[test]
+    fn instance_switches_paste_onto_the_same_kind() {
+        let mut show = mix_show();
+        let (kick, vox) = (strip(&show, 0), strip(&show, 1));
+        let mut source = FxInstance::new(FxId::generate(), FxKind::Limiter, Width::Mono);
+        source.uncompensated = true;
+        source.disabled = true;
+        let copy = PresetFx::of(&source);
+        for target in [kick, vox] {
+            let slot = InsertSlot {
+                strip: target,
+                index: 0,
+            };
+            show.apply(&[create_fx(&show, slot, FxKind::Limiter).expect("it builds")])
+                .expect("a limiter applies");
+        }
+        let switches = |show: &Show, strip| {
+            let fx = insert(show, strip, 0).expect("a limiter");
+            (fx.uncompensated, fx.disabled)
+        };
+        let slot = InsertSlot {
+            strip: kick,
+            index: 0,
+        };
+        let pasted = paste_insert(&show, slot, &copy).expect("it builds");
+        apply(&mut show, &pasted);
+        assert_eq!(switches(&show, kick), (true, true), "an insert paste");
+        let preset = StripPreset {
+            inserts: vec![Some(copy.clone())],
+            input: None,
+            label: None,
+        };
+        let pasted = paste_strip(&show, vox, &preset, Recall::PASTE).expect("it builds");
+        apply(&mut show, &pasted);
+        assert_eq!(switches(&show, vox), (true, true), "a strip paste");
+        // And back: the copy of a compensated, enabled limiter.
+        let plain = PresetFx::of(&FxInstance::new(
+            FxId::generate(),
+            FxKind::Limiter,
+            Width::Mono,
+        ));
+        let back = paste_insert(&show, slot, &plain).expect("it builds");
+        apply(&mut show, &back);
+        assert_eq!(switches(&show, kick), (false, false));
     }
 
     /// A pasted strip's inserts follow the copy position by position, and
