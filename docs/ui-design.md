@@ -1289,7 +1289,8 @@ it, "Plug-in costs": for each plug-in class its stored costs, one line
 each ("Glue Compressor 1.2.0 · Native", then "64 frames, 48000 Hz · 450 µs ·
 learned, advisory"; "imported", or "imported from another machine" in the
 warning token), a "Clear" per class and "Clear all costs", each on a
-second click ("Confirm clear"); the screen reads the settings again
+second click ("Confirm clear"; the first click of a "Clear" arms its
+class, not its row, so a row that moves keeps the arm); the screen reads the settings again
 after it. With none: "None stored: admission does not count plug-in
 CPU." One line of help: an imported cost can refuse a show, and clearing
 one starts a new session; a learned cost only warns.
@@ -1300,8 +1301,12 @@ of the host report with its title, then its name and version (`ah-dt
 and its action. Above the list, one dim line: "A driver is a program that
 runs with the engine's rights. Turn on only drivers that you trust." "Turn
 on" needs a second click ("Confirm turn on", with the warn line "Turning
-it on runs its program with the engine's rights. Esc cancels."); "Turn
-off" is one click; each is `HostChange::DriverOn`. A driver that cannot
+it on runs its program with the engine's rights. Esc cancels."). The
+first click arms the driver by its name and its state, not by its row: a
+package that sorts in above it does not take the second click, and a
+change of its state disarms it. "Turn off" is one click; each is
+`HostChange::DriverOn`. After the second click the driver reads Starting
+while the host hashes its package. A driver that cannot
 run has "Turn on" off (or "Turn off", while the host settings still have
 it on). Why a driver does not run is a warn line: "Changed
 since it was turned on: turn it on again to run the new files.", "Not for
