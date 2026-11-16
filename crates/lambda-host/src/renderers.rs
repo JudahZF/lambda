@@ -47,6 +47,10 @@ pub const MAX_NAME_CHARS: usize = 128;
 /// How long the worker waits between passes: one pace step.
 const POLL: Duration = PACE;
 
+/// How long the worker waits between passes while no channel names an
+/// object.
+const IDLE: Duration = INTERVAL;
+
 /// How long a renderer whose socket did not open waits for the next try.
 const RETRY: Duration = Duration::from_secs(1);
 
@@ -483,7 +487,11 @@ fn run(
         if std::mem::take(&mut senders.changed) {
             *reports.lock().unwrap_or_else(PoisonError::into_inner) = senders.reports();
         }
-        thread::sleep(POLL);
+        thread::sleep(if senders.objects.is_empty() {
+            IDLE
+        } else {
+            POLL
+        });
     }
     Ok(())
 }
