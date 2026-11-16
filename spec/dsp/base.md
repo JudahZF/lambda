@@ -600,6 +600,22 @@ over 20 ms with the common ramp rule (the pan ramp). An azimuth ramp is
 linear in degrees and does not wrap: a ramp from +170 to −170 passes the
 front. While every value of a source is settled, its gains do not change.
 
+**Moving positions.** On every format but LCR the panner computes its
+gains once per segment of 16 frames (`PAN_SEGMENT_FRAMES`): at the start
+of a segment the values advance 16 frames (fewer where every ramp ends
+sooner, which ends the segment there), and the gains `g1` of those values
+are computed. Over the `n` frames of the segment each gain moves linearly
+from its value before, `g0`: frame `i` (1 to `n`) uses
+`round_f32(g0 + (g1 − g0) * i / n)`, computed in `f64`, and the last frame
+exactly `g1`. So a settled position has the exact gains of
+[Panner gains](#panner-gains); during a move the power sum may stay below 1
+by the bend of the gain curves over one segment. A segment carries over
+block boundaries. LCR computes its gains on every frame, so it matches a
+stereo bus also while its pan ramps. A width change of the source takes
+the gains of the current values at once. A panner whose gains are not in
+use (a send's own position under follow pan, the channel's copy without
+it) advances its values only.
+
 **Which control.** On a mono or stereo bus nothing of this section acts;
 the pan or balance rules above hold. On an LCR bus the control is the pan
 or balance position `p` (the send's or, with follow pan, the channel's)

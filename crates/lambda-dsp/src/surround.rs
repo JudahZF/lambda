@@ -522,9 +522,16 @@ pub fn source_gains(format: BusFormat, pan: f32, position: Position, stereo: boo
     out
 }
 
+/// The frames of one segment of a moving position panner: it computes its
+/// gains at the end of each segment and ramps them linearly from the
+/// gains before (`spec/dsp/base.md`, "Moving positions").
+pub const PAN_SEGMENT_FRAMES: u32 = 16;
+
 /// The panner of one send to a bus of any format, with the 20 ms linear
 /// ramp of the pan on every value. It recomputes its gains only while a
-/// value ramps or the source width changes. No allocation after `new`.
+/// value ramps or the source width changes: on LCR every frame, on the
+/// position formats once per segment of [`PAN_SEGMENT_FRAMES`], with a
+/// linear ramp of the gains between. No allocation after `new`.
 #[derive(Debug)]
 pub struct SurroundPan {
     format: BusFormat,
@@ -538,6 +545,14 @@ pub struct SurroundPan {
     /// frame.
     stereo: Option<bool>,
     gains: [Gains; 2],
+    /// The gains at the start of the running segment.
+    from: [Gains; 2],
+    /// The gains at its end.
+    to: [Gains; 2],
+    /// The frames of the running segment that have played, and its length.
+    /// No segment runs while `step == length`.
+    step: u32,
+    length: u32,
 }
 
 impl SurroundPan {
@@ -555,6 +570,10 @@ impl SurroundPan {
             spread: Ramp::new(position.spread, frames),
             stereo: None,
             gains: [[0.0; MAX_BUS_CHANNELS]; 2],
+            from: [[0.0; MAX_BUS_CHANNELS]; 2],
+            to: [[0.0; MAX_BUS_CHANNELS]; 2],
+            step: 0,
+            length: 0,
         }
     }
 
@@ -599,32 +618,82 @@ impl SurroundPan {
             ramp.reset();
         }
         self.stereo = None;
+        self.step = self.length;
     }
 
     /// Advances one frame and returns the gains of a mono source (index 0)
-    /// or of the two sides of a stereo source.
+    /// or of the two sides of a stereo source. A width change takes the
+    /// gains of the current values at once.
     pub fn next_gains(&mut self, stereo: bool) -> &[Gains; 2] {
+        if self.stereo == Some(stereo) && self.step < self.length {
+            self.step += 1;
+            self.gains = if self.step == self.length {
+                self.to
+            } else {
+                lerp(&self.from, &self.to, self.step, self.length)
+            };
+            return &self.gains;
+        }
         let moving = self.ramps().iter().any(|ramp| !ramp.is_settled());
-        if moving || self.stereo != Some(stereo) {
+        if self.stereo != Some(stereo) || (moving && self.format == BusFormat::Lcr) {
             for ramp in self.ramps() {
                 ramp.tick();
             }
-            let position = Position {
-                azimuth: self.azimuth.value(),
-                elevation: self.elevation.value(),
-                divergence: self.divergence.value(),
-                centre: self.centre.value(),
-                spread: self.spread.value(),
-            };
-            self.gains = source_gains(self.format, self.pan.value(), position, stereo);
+            self.gains = self.current(stereo);
             self.stereo = Some(stereo);
+            self.step = self.length;
+        } else if moving {
+            let mut length = 0;
+            while length < PAN_SEGMENT_FRAMES && self.ramps().iter().any(|ramp| !ramp.is_settled())
+            {
+                for ramp in self.ramps() {
+                    ramp.tick();
+                }
+                length += 1;
+            }
+            self.from = self.gains;
+            self.to = self.current(stereo);
+            self.length = length;
+            self.step = 1;
+            self.gains = if length == 1 {
+                self.to
+            } else {
+                lerp(&self.from, &self.to, 1, length)
+            };
         }
         &self.gains
     }
 
-    /// True while no value ramps and the gains are current for `stereo`.
+    /// Advances the values one frame without computing gains, for a panner
+    /// whose gains are not in use: the next [`SurroundPan::next_gains`]
+    /// computes the gains of the values then. Does nothing while settled.
+    pub fn skip(&mut self) {
+        if self.ramps().iter().any(|ramp| !ramp.is_settled()) {
+            for ramp in self.ramps() {
+                ramp.tick();
+            }
+            self.stereo = None;
+            self.step = self.length;
+        }
+    }
+
+    /// The gains of the current values.
+    fn current(&self, stereo: bool) -> [Gains; 2] {
+        let position = Position {
+            azimuth: self.azimuth.value(),
+            elevation: self.elevation.value(),
+            divergence: self.divergence.value(),
+            centre: self.centre.value(),
+            spread: self.spread.value(),
+        };
+        source_gains(self.format, self.pan.value(), position, stereo)
+    }
+
+    /// True while no value ramps, no segment runs and the gains are current
+    /// for `stereo`.
     pub fn settled(&self, stereo: bool) -> bool {
         self.stereo == Some(stereo)
+            && self.step >= self.length
             && [
                 &self.pan,
                 &self.azimuth,
@@ -647,6 +716,23 @@ impl SurroundPan {
             &mut self.spread,
         ]
     }
+}
+
+/// The gains `step / length` of the way from `from` to `to`, each rounded
+/// once to `f32`.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "audio gains use f32 precision"
+)]
+fn lerp(from: &[Gains; 2], to: &[Gains; 2], step: u32, length: u32) -> [Gains; 2] {
+    let fraction = f64::from(step) / f64::from(length);
+    let mut out = [[0.0; MAX_BUS_CHANNELS]; 2];
+    for ((out, from), to) in out.iter_mut().zip(from).zip(to) {
+        for ((out, &from), &to) in out.iter_mut().zip(from).zip(to) {
+            *out = (f64::from(from) + (f64::from(to) - f64::from(from)) * fraction) as f32;
+        }
+    }
+    out
 }
 
 /// Sets a ramp target clamped to `low..=high`. NaN is ignored.
@@ -877,6 +963,32 @@ mod tests {
         assert_eq!(BusFormat::Mono.groups().count(), 1);
         for format in BusFormat::ALL {
             assert_eq!(BusFormat::from_code(format.code()), Some(format));
+        }
+    }
+
+    /// A moving position panner computes its gains once per segment: at
+    /// the segment's last frame they are exactly the gains of the values
+    /// then, and half way through they are half way between.
+    #[test]
+    fn a_moving_panner_ramps_its_gains_per_segment() {
+        let mut pan = SurroundPan::new(SampleRate::Hz48000, BusFormat::Surround51);
+        let start = *pan.next_gains(false);
+        pan.set_azimuth(30.0);
+        let mut half = start;
+        for frame in 1..=PAN_SEGMENT_FRAMES {
+            let gains = *pan.next_gains(false);
+            if frame == PAN_SEGMENT_FRAMES / 2 {
+                half = gains;
+            }
+        }
+        let end = pan.current(false);
+        assert_eq!(pan.gains, end, "exact at the segment's end");
+        assert!(!pan.settled(false), "the ramp goes on");
+        for ((half, start), end) in half[0].iter().zip(start[0]).zip(end[0]) {
+            assert!(
+                (half - (start + end) / 2.0).abs() < 1e-6,
+                "{half} {start} {end}"
+            );
         }
     }
 

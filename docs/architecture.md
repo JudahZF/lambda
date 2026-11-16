@@ -166,7 +166,12 @@ call. They match Tunnel `docs/architecture.md` section 10.
   larger of the measured mono op and half the measured stereo op; a
   source into a surround bus counts source channels times bus channels, a
   fold one source per bus channel, an FX one measured kernel per group.
-  The calibration table keeps format 5.
+  The calibration table keeps format 5. The source price holds while
+  positions move: a position panner computes its gains once per 16-frame
+  segment and ramps them linearly between (`spec/dsp/base.md`, "Moving
+  positions"), and the panner that a send does not use only advances its
+  values (review of 16 November 2026: per-frame gains of both panners cost
+  about five times the admitted price of a busy 7.1.4 show).
 - **Recompile.** A new plan takes over the state of what survives: a strip
   by its ID and format (a channel's width), an FX instance by its ID, kind,
   width and the format of its strip (also after `MoveFx`), a bus source by
@@ -2842,7 +2847,11 @@ a unit file and a README; it needs the glibc version that the README names.
   post-fader send that follows the channel's pan takes the channel's
   panner gains, then the send gain, then its own pan as balance, in a
   stereo bus's order (review of 16 November 2026; before it, the send's
-  own pan was lost there). A surround bus has one polarity switch.
+  own pan was lost there). A moving position is computed per 16-frame
+  segment, not per frame: the work is bounded by the measured source
+  price, with no new calibration entry, and settled gains stay exact.
+  LCR keeps per-frame gains for its stereo-bus identity (it is cheap). A
+  surround bus has one polarity switch.
   Dynamics: the keyed kinds (compressor, gate, expander, dual expander,
   character compressor) are linked through the fold key; the limiter,
   de-esser, multiband, dynamic EQ and transient shaper run their groups

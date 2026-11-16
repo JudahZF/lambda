@@ -1151,9 +1151,7 @@ impl Wide {
             .is_some_and(|gain| gain.to_bits() == 0.0_f32.to_bits());
         for frame in 0..frames {
             let gain = send.gain.next_gain();
-            if !other.settled(stereo) {
-                other.next_gains(stereo);
-            }
+            other.skip();
             let gains = panner.next_gains(stereo);
             let left = signal.channel(0)[frame];
             let right = if stereo {

@@ -17,9 +17,10 @@ use lambda_engine::exec::PoolConfig;
 use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Layout, PlanConfig, Planar};
 use lambda_model::{
-    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, DirectTap, Edit,
-    FxId, FxInstance, InputPatch, IoChannel, LoudnessTap, OutputPatch, OutputSource, Position,
-    Show, ShowId, Solo, SourceSide, StripRef, Tap,
+    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam, ClockSource,
+    DirectTap, Edit, FxId, FxInstance, InputPatch, IoChannel, LoudnessTap, OutputPatch,
+    OutputSource, ParamRef, ParamSet, ParamValue, Position, SendParam, Show, ShowId, Solo,
+    SourceSide, StripRef, Tap,
 };
 use lambda_protocol::{EngineMessage, Limit, MeterTap, Request, Response, Subscribe, Transaction};
 
@@ -648,6 +649,119 @@ fn a_surround_show_runs_within_its_admitted_cost() {
     let mut output = vec![vec![0.0; FRAMES]; usize::from(OUTPUTS)];
     let mut times = Vec::new();
     for round in 0..600 {
+        let mut outputs: Vec<&mut [f32]> = output.iter_mut().map(Vec::as_mut_slice).collect();
+        let start = Instant::now();
+        offline.render_block(&inputs, &mut outputs);
+        if round >= 100 {
+            times.push(start.elapsed());
+        }
+    }
+    times.sort_unstable();
+    let median = u64::try_from(times[times.len() / 2].as_nanos()).unwrap();
+    eprintln!("measured {median} ns per block, admitted {bound} ns");
+    assert!(
+        median <= bound,
+        "measured {median} ns per block, admitted {bound} ns"
+    );
+}
+
+/// Finding: the admitted cost of a busy 7.1.4 show holds while every
+/// position moves. Sixteen stereo channels send post-fader with follow pan
+/// to a 7.1.4 bus (divergence 50 %, centre share 50 %, elevation 15°);
+/// before each block the azimuth of every channel and of every send gets a
+/// new target, so both panners of each send ramp on every frame. On this
+/// machine the median measured block time in the offline engine (one
+/// worker) is under the schedule bound that admission computes from a
+/// calibration.
+#[test]
+fn moving_surround_panners_run_within_their_admitted_cost() {
+    let rate = SampleRate::Hz48000;
+    let block = BlockFrames::new(BLOCK).unwrap();
+    let pool = PoolConfig {
+        workers: NonZeroU16::new(1).unwrap(),
+        realtime: None,
+    };
+    let model = calibrate(rate, block, pool).unwrap();
+    let (mut show, first, bus) = show(Width::Stereo, BusFormat::Surround714);
+    let busy = Position {
+        azimuth: 0.0,
+        elevation: 15.0,
+        divergence: 50.0,
+        centre: 50.0,
+        spread: 30.0,
+    };
+    let mut channels = vec![first];
+    for _ in 1..16 {
+        let id = ChannelId::generate();
+        let mut ch = Channel::new(id, "Ch", Width::Stereo);
+        ch.sends.push(BusSend::new(bus, Tap::PostFader));
+        show.channels.push(ch);
+        show.patch.inputs.push(InputPatch {
+            channel: id,
+            side: SourceSide::A,
+            input: IoChannel(0),
+        });
+        channels.push(id);
+    }
+    for ch in &mut show.channels {
+        ch.position = busy;
+        ch.sends[0].position = busy;
+    }
+    show.validate().unwrap();
+    let plan = PlanConfig {
+        rate,
+        block,
+        io: IoChannels {
+            inputs: 2,
+            outputs: OUTPUTS,
+        },
+    };
+    let layout = Layout::new(&show, plan, FxKinds::default());
+    let policy = Policy {
+        pool: NonZeroU16::new(1).unwrap(),
+        workers: WorkerChoice::All,
+        budget: BudgetPercent::new(100).unwrap(),
+    };
+    // A debug build may not fit one block: then the bound is the budget
+    // reason's need, the same schedule bound.
+    let bound = match admit(&show, layout.costs(), &model, &plan, &policy, false) {
+        Ok(admission) => admission.bound_ns,
+        Err(reasons) => {
+            (reasons.iter())
+                .find(|reason| reason.limit == Limit::DspBudget)
+                .expect("only the budget can refuse it")
+                .needed
+        }
+    };
+    let mut offline = Offline::new(show, config(1)).unwrap();
+    let input_block: Vec<Vec<f32>> = (0..2)
+        .map(|side| (0..FRAMES).map(|frame| input(side, frame)).collect())
+        .collect();
+    let inputs: Vec<&[f32]> = input_block.iter().map(Vec::as_slice).collect();
+    let mut output = vec![vec![0.0; FRAMES]; usize::from(OUTPUTS)];
+    let mut times = Vec::new();
+    for round in 0..600_u16 {
+        // A new target each block: every ramp moves on every frame.
+        let azimuth = if round % 2 == 0 { -170.0 } else { 170.0 };
+        let sets = (channels.iter())
+            .flat_map(|&channel| {
+                [
+                    ParamRef::Channel(channel, ChannelParam::Azimuth),
+                    ParamRef::Send {
+                        from: StripRef::Channel(channel),
+                        to: bus,
+                        param: SendParam::Azimuth,
+                    },
+                ]
+            })
+            .map(|target| ParamSet {
+                target,
+                value: ParamValue::Number(azimuth),
+                ramp: None,
+            })
+            .collect();
+        let response = offline.request(Request::Set(sets));
+        assert!(matches!(response, Response::Committed(_)), "{response:?}");
         let mut outputs: Vec<&mut [f32]> = output.iter_mut().map(Vec::as_mut_slice).collect();
         let start = Instant::now();
         offline.render_block(&inputs, &mut outputs);
