@@ -415,7 +415,8 @@ host (architecture section 8.4):
 - `preamps` (key 9, absent: none): each remote preamp target that the
   host's backends know (architecture section 8.10): the target, its
   display name, the engine inputs that it feeds now, what it offers (gain
-  spans in dB, pad, phantom, a high-pass range), the device's true values
+  spans in dB, pad, phantom, a high-pass range, and the settle time of a
+  pad change in ms, key 4, absent: 0), the device's true values
   (absent: the device does not answer, "Offline") and `owner`: this engine
   changes the device. `unconfirmed` (key 6, absent: none) lists the
   owner's values that the device has not confirmed after a second, or
@@ -428,6 +429,14 @@ host (architecture section 8.4):
   A client finds a channel's preamp from the input of its active source,
   and shows the true values; the show keeps the values that were set,
   which the device may clamp.
+- `drivers` (key 61, absent: none): each installed preamp driver package
+  (plan `2026-11-16-lambda-preamp-driver-packages`): its name, title and
+  version, its state (`Off`, `Changed` since it was turned on, `Unusable`
+  with the reason, `Starting`, `Running`, `Stopped` with the reason), the
+  messages and values that the host dropped, the gains in range that are
+  not offered values, the starts, and each input whose offer the host
+  refuses, with the fault. This build lists none: the host runs no driver
+  yet.
 - `compensation` (key 30, absent: no offset and nothing late): the gain
   compensation of the engine inputs (architecture section 8.10). When
   another controller steps the gain of a preamp that this engine does not
@@ -482,7 +491,9 @@ may send it.
   the stored plug-in costs (key 41: class ID, name, version, platform,
   block size, rate, time in ns and kind: `imported`, `foreign` or
   `learned`);
-  and the preamp targets that this engine owns (key 14, absent: none). The choices that the host knows: the MIDI inputs and the MIDI
+  and the preamp targets that this engine owns (key 14, absent: none), and
+  the preamp driver packages that are on (with the hash of the package as
+  it was turned on) or have setting values (key 24, absent: none). The choices that the host knows: the MIDI inputs and the MIDI
   outputs (key 11) that exist now (each absent when it cannot list them),
   and the smallest and largest block size of the show's local device, when
   the device reports them.
@@ -529,6 +540,11 @@ may send it.
   owner, so give both engines the same list. With no owner set, the host
   changes no device. The list lives in the data directory's `preamps`
   file.
+- `HostChange::DriverOn { name, on }` (index 23) turns a preamp driver
+  package on or off; on holds for the package as it is then.
+  `DriverSetting { name, key, value }` (24) sets one text setting of a
+  driver. This build refuses both (`HostRefused`): the host runs no
+  driver yet.
 - `Devices` lists the audio devices again. When the backends changed,
   every client gets new `Capabilities` before the answer, `Done`. The host
   lists devices only when a client asks.
@@ -547,6 +563,8 @@ may send it.
   admission no longer counts it. A client reads the settings again for
   the new list. A host that does not run plug-ins answers
   `Failed(Unsupported)`.
+- `StartDriver(name)` (index 75) starts a stopped preamp driver again.
+  This build answers `Failed(Unsupported)`: the host runs no driver yet.
 - `Failed(Storage)`: the settings file could not be written; nothing
   changed.
 
@@ -942,6 +960,21 @@ That transaction is the only change that makes the owner's host switch
 phantom power; a show load, a recall or any other edit leaves the device
 as it is, and the host report gives the difference (`phantom_differs`).
 To apply the show's value, send it again as such a transaction.
+
+A target is a Tunnel endpoint input, a local device input, or an input of
+a box behind a preamp driver package (`PreampTarget::Driver { driver,
+device, input }`: the package name, the device ID that the driver gives
+the box, at most 128 bytes, and the input; `Invalid(PreampDriver)`, model
+error 146, else). A driver preamp has a link: the engine inputs that it
+feeds, which the operator sets with `Edit::SetPreampLink { preamp, link }`
+(index 147, the complete list). Only a driver preamp has a link, and an
+engine input is in one link at most (`Invalid(PreampLink)`, 144, and
+`Invalid(LinkTaken)`, 145). `Edit::MovePreamp { preamp, target }` (148)
+moves a preamp to another target, for example a spare box: its ID,
+values, link and scene values stay; a target that another preamp names
+is refused (`Invalid(PreampTarget)`). Neither edit needs a plan. This
+build has no driver backend, so a driver preamp stays in the show and
+reads Offline.
 
 ### Object renderers
 

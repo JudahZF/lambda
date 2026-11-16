@@ -5,8 +5,8 @@ mod example;
 
 use lambda_model::cbor;
 use lambda_model::{
-    Edit, LevelChange, ModelError, ObjectRef, Preamp, PreampId, PreampTarget, PreampValue,
-    PreampValues, Ramp, RecallScope, Scene, SceneId, Show, Starter, load_show,
+    Edit, IoChannel, LevelChange, ModelError, ObjectRef, Preamp, PreampId, PreampTarget,
+    PreampValue, PreampValues, Ramp, RecallScope, Scene, SceneId, Show, Starter, load_show,
 };
 use minicbor::data::Type;
 use uuid::Uuid;
@@ -29,6 +29,7 @@ fn preamp(id: PreampId, target: PreampTarget) -> Preamp {
         id,
         target,
         values: PreampValues::default(),
+        link: Vec::new(),
     }
 }
 
@@ -39,7 +40,7 @@ fn set(value: PreampValue) -> Edit {
     }
 }
 
-/// The top-level map keys of an encoded show.
+/// The top-level map keys of an encoded show or other map.
 fn show_keys(bytes: &[u8]) -> Vec<u64> {
     let mut d = minicbor::Decoder::new(bytes);
     let len = d.map().unwrap().unwrap();
@@ -222,4 +223,160 @@ fn each_value_lowers_raises_or_keeps_the_level() {
     ] {
         assert_eq!(value.level_change(&at), change, "{value:?} from {at:?}");
     }
+}
+
+const SPARE: PreampId = PreampId(Uuid::from_u128(0xa3));
+
+/// Input `input` of box `device` behind the driver `ah-dt`.
+fn driver_input(device: &str, input: u16) -> PreampTarget {
+    PreampTarget::Driver {
+        driver: "ah-dt".into(),
+        device: device.into(),
+        input,
+    }
+}
+
+fn link(preamp: PreampId, inputs: &[u16]) -> Edit {
+    Edit::SetPreampLink {
+        preamp,
+        link: inputs.iter().copied().map(IoChannel).collect(),
+    }
+}
+
+/// A driver target names a package, a device ID and an input. One preamp
+/// per target holds for it too; a driver name that is not a package name
+/// or a device ID over 128 bytes is refused.
+#[test]
+fn a_driver_target_is_one_per_input_with_a_valid_name() {
+    let mut show = example_show();
+    show.apply(&[Edit::AddPreamp(preamp(STAGE_1, driver_input("DT-1", 0)))])
+        .unwrap();
+    assert_eq!(
+        show.apply(&[Edit::AddPreamp(preamp(SPARE, driver_input("DT-1", 0)))]),
+        Err(ModelError::PreampTarget(SPARE))
+    );
+    show.apply(&[Edit::AddPreamp(preamp(SPARE, driver_input("DT-1", 1)))])
+        .unwrap();
+    for target in [
+        PreampTarget::Driver {
+            driver: "AH DT".into(),
+            device: "DT-1".into(),
+            input: 2,
+        },
+        PreampTarget::Driver {
+            driver: "a".repeat(33),
+            device: "DT-1".into(),
+            input: 2,
+        },
+        driver_input("", 2),
+        driver_input(&"x".repeat(129), 2),
+    ] {
+        let id = PreampId(Uuid::from_u128(0xa9));
+        assert_eq!(
+            show.apply(&[Edit::AddPreamp(preamp(id, target.clone()))]),
+            Err(ModelError::PreampDriver(id)),
+            "{target:?}"
+        );
+    }
+}
+
+/// The link: only a driver preamp has one; an engine input is in at most
+/// one link, once; an edit sets the whole list, and an empty list clears it.
+#[test]
+fn a_link_belongs_to_a_driver_preamp_and_takes_an_input_once() {
+    let mut show = example_show();
+    show.apply(&[
+        Edit::AddPreamp(preamp(STAGE_1, driver_input("DT-1", 0))),
+        Edit::AddPreamp(preamp(SPARE, driver_input("DT-1", 1))),
+        Edit::AddPreamp(preamp(PreampId(Uuid::from_u128(0xa4)), stage_input())),
+    ])
+    .unwrap();
+    show.apply(&[link(STAGE_1, &[4, 5])]).unwrap();
+    assert_eq!(
+        show.preamp(STAGE_1).unwrap().link,
+        [IoChannel(4), IoChannel(5)]
+    );
+    assert_eq!(
+        show.apply(&[link(SPARE, &[5])]),
+        Err(ModelError::LinkTaken(IoChannel(5)))
+    );
+    assert_eq!(
+        show.apply(&[link(SPARE, &[6, 6])]),
+        Err(ModelError::PreampLink(SPARE))
+    );
+    let long: Vec<u16> = (10..27).collect();
+    assert_eq!(
+        show.apply(&[link(SPARE, &long)]),
+        Err(ModelError::PreampLink(SPARE))
+    );
+    let tunnel = PreampId(Uuid::from_u128(0xa4));
+    assert_eq!(
+        show.apply(&[link(tunnel, &[7])]),
+        Err(ModelError::PreampLink(tunnel))
+    );
+    show.apply(&[link(STAGE_1, &[]), link(SPARE, &[5])])
+        .unwrap();
+    assert!(show.preamp(STAGE_1).unwrap().link.is_empty());
+}
+
+/// The move to a spare box keeps the preamp's ID, values, link and scene
+/// values. It is refused onto a target that another preamp names, and a
+/// linked preamp cannot move to a target that is not a driver's.
+#[test]
+fn a_move_keeps_the_preamp_and_is_refused_onto_a_used_target() {
+    let mut show = example_show();
+    show.apply(&[
+        Edit::AddPreamp(preamp(STAGE_1, driver_input("DT-1", 3))),
+        set(PreampValue::Gain(42.0)),
+        set(PreampValue::Pad(false)),
+        link(STAGE_1, &[4]),
+        Edit::AddPreamp(preamp(SPARE, driver_input("DT-2", 0))),
+    ])
+    .unwrap();
+    let scene = Scene::capture(
+        &show,
+        CHORUS,
+        5,
+        "Chorus",
+        Ramp::ZERO,
+        RecallScope::everything(),
+    );
+    show.apply(&[Edit::PutScene(scene)]).unwrap();
+    let before = show.preamp(STAGE_1).unwrap().clone();
+
+    let moved = |target| Edit::MovePreamp {
+        preamp: STAGE_1,
+        target,
+    };
+    assert_eq!(
+        show.apply(&[moved(driver_input("DT-2", 0))]),
+        Err(ModelError::PreampTarget(SPARE))
+    );
+    assert_eq!(
+        show.apply(&[moved(stage_input())]),
+        Err(ModelError::PreampLink(STAGE_1))
+    );
+    show.apply(&[moved(driver_input("DT-2", 3))]).unwrap();
+    let after = show.preamp(STAGE_1).unwrap();
+    assert_eq!(after.target, driver_input("DT-2", 3));
+    assert_eq!((after.values, &after.link), (before.values, &before.link));
+    let setting = show.scene(CHORUS).unwrap().preamps[0];
+    assert_eq!(
+        (setting.preamp, setting.gain_db, setting.pad),
+        (STAGE_1, 42.0, false)
+    );
+}
+
+/// A preamp with no link writes no key 3, so a show from before links
+/// encodes to the same bytes; a driver preamp with a link round-trips.
+#[test]
+fn a_preamp_without_a_link_encodes_as_before() {
+    let plain = preamp(STAGE_1, stage_input());
+    let bytes = cbor::encode(&plain);
+    assert_eq!(show_keys(&bytes), [0, 1, 2]);
+    let mut linked = preamp(SPARE, driver_input("DT-1", 0));
+    linked.link = vec![IoChannel(4)];
+    let bytes = cbor::encode(&linked);
+    assert_eq!(show_keys(&bytes), [0, 1, 2, 3]);
+    assert_eq!(cbor::decode::<Preamp>(&bytes).unwrap(), linked);
 }

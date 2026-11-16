@@ -2112,6 +2112,8 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::AddPreamp(_)
             | Edit::SetPreamp { .. }
             | Edit::RemovePreamp(_)
+            | Edit::SetPreampLink { .. }
+            | Edit::MovePreamp { .. }
             | Edit::RenameAlignmentGroup { .. }
             | Edit::SetLoudnessTap { .. }
             | Edit::SetLoudnessMarks(_)

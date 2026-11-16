@@ -89,6 +89,7 @@ pub(super) fn phonon_offer() -> PreampOffer {
             min_hz: 20.0,
             max_hz: 400.0,
         }),
+        pad_settle_ms: 0,
     }
 }
 

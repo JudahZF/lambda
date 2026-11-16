@@ -329,6 +329,9 @@ host-request = [0]                            ; Read: answer HostSettings, no ef
                                               ; every plug-in. Done; a new session when an
                                               ; imported cost went; failed unsupported
                                               ; without plug-ins
+             / [75, tstr]                     ; StartDriver: a stopped preamp driver again;
+                                              ; Done, or host-refused; failed unsupported
+                                              ; on a host that runs no drivers
 
 ; Interfaces are IPv4[/PREFIX] text, prefix 0 to 32, 24 by default.
 host-change = [0, 1..1024]                    ; Block: frames to ask a local device for
@@ -346,6 +349,10 @@ host-change = [0, 1..1024]                    ; Block: frames to ask a local dev
             / [12, 1..64]                     ; PluginWorkers: worker processes per show
             / [13, [* preamp-target]]         ; PreampOwner: the targets this engine owns,
                                               ; each once; the complete list
+            / [23, tstr, bool]                ; DriverOn: a preamp driver package on or off;
+                                              ; on holds for the package as it is now
+            / [24, tstr, tstr, tstr]          ; DriverSetting: package, key, text; a running
+                                              ; driver starts again with it
 
 ; now: at once. new-session: the host starts one after the answer.
 ; next-start: when the engine program starts again.
@@ -655,6 +662,7 @@ host-report = {
   ? 30 => compensation-report,                ; absent: no offset and nothing late
   ? 51 => [+ renderer-report],                ; the show's renderers, in show order; absent:
                                               ; none, or the host sends no positions
+  ? 61 => [+ driver-report],                  ; installed preamp driver packages; absent: none
 }
 
 ; What the host sent to an object renderer since the renderer's socket
@@ -703,7 +711,39 @@ preamp-offer = {
   1 => bool,                                  ; has a pad
   2 => bool,                                  ; has phantom power
   ? 3 => [min: f32, max: f32],                ; high-pass range, Hz; absent: no filter
+  ? 4 => uint,                                ; settle time of a pad change, ms; absent: 0
 }
+
+; Why the host refuses an offer: a limit or step not finite; limits the wrong
+; way round or spans not ascending; a step below 0, or 0 in a span of more
+; than one value; more than 8 spans; more than 512 gain values.
+offer-fault = &( not-finite: 0, order: 1, step: 2, spans: 3, values: 4 )
+
+; An installed preamp driver package (spec/preamp-driver.cddl).
+driver-report = {
+  0 => tstr,                                  ; package name
+  1 => tstr,                                  ; title; empty when the manifest does not read
+  2 => tstr,                                  ; version; empty when the manifest does not read
+  3 => driver-state,
+  4 => uint,                                  ; messages and values dropped since the host
+                                              ; started: not the schema, not finite, out of
+                                              ; the offer, over a limit
+  5 => uint,                                  ; gains in range but not offered: shown, counted
+  6 => uint,                                  ; starts since the host started
+  ? 7 => [+ bad-offer],                       ; inputs whose offer is refused; absent: none
+}
+
+driver-state = [0]                            ; Off: not turned on
+             / [1]                            ; Changed: a file changed since it was turned
+                                              ; on; off until it is turned on again
+             / [2, tstr]                      ; Unusable: another platform or protocol, or
+                                              ; a manifest that is not valid
+             / [3]                            ; Starting: waits for its hello
+             / [4]                            ; Running
+             / [5, tstr]                      ; Stopped, with the reason; after 5 starts in a
+                                              ; minute only StartDriver starts it
+
+bad-offer = [device: tstr, input: u16, fault: offer-fault]
 
 gain-span = [min: f32, max: f32, step: f32]   ; dB; min == max: one value
 
@@ -812,7 +852,21 @@ host-settings = {
   ? 12 => [+ extra-device],                   ; extra local devices, in channel order; absent: none
   ? 13 => plugin-limits,                      ; absent: the host runs no plug-ins
   ? 14 => [+ preamp-target],                  ; preamp targets this engine owns; absent: none
+  ? 24 => [+ driver-setting],                 ; preamp driver packages that are on or have
+                                              ; setting values; absent: none
 }
+
+; A driver runs only while it is on and its package has the hash that the
+; host took when the operator turned it on.
+driver-setting = {
+  0 => tstr,                                  ; package name
+  ? 1 => package-hash,                        ; on, for this package hash; absent: off
+  ? 2 => [+ driver-value],                    ; text setting values; absent: none
+}
+
+driver-value = [key: tstr, value: tstr]
+
+package-hash = bstr .size 32                  ; the hash of every file of the package
 
 ; A rack is refused when it has less time in a block than its row's floor.
 plugin-limits = {
@@ -1037,9 +1091,16 @@ loudness-marks = {
 ; engine runs it; the owner's host pushes its values (architecture 8.10).
 ; A preamp whose device is away or whose target no backend knows stays,
 ; with its values. The device clamps a value it does not offer; the show
-; keeps its own. Edits 90 to 92 change preamps; they need no plan.
+; keeps its own. Edits 90 to 92, 147 and 148 change preamps; they need no
+; plan. A driver target names a preamp driver package
+; (spec/preamp-driver.cddl), the device ID that its driver gives the box,
+; and the input.
 preamp-target = [0, bstr .size 16, u16]       ; Tunnel: endpoint ID, input of the endpoint
               / [1, tstr, u16]                ; Local: device UID, input of the device
+              / [2, driver-name, tstr .size (1..128), u16]  ; Driver: package name, device
+                                              ; ID, input of the box
+
+driver-name = tstr .regexp "[a-z0-9-]{1,32}"  ; a preamp driver package name
 
 preamp-values = {
   0 => f32,                                   ; gain, dB, -30..90
@@ -1057,6 +1118,10 @@ preamp = {
   0 => preamp-id,
   1 => preamp-target,
   2 => preamp-values,
+  ? 3 => [+ io-channel],                      ; link: the engine inputs a driver preamp
+                                              ; feeds, each once, at most 16; only a driver
+                                              ; target has one; no two preamps share an
+                                              ; input; absent: none
 }
 
 ; The signal generator and talkback (spec/dsp/generator.md). Each is one
@@ -1676,6 +1741,10 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
                                               ; after it; no plan
      / [137, channel-id, ? channel-object]    ; SetChannelObject: without it, clears it;
                                               ; no plan
+     / [147, preamp-id, [* io-channel]]       ; SetPreampLink: the engine inputs a driver
+                                              ; preamp feeds, each once; no plan
+     / [148, preamp-id, preamp-target]        ; MovePreamp: another target; ID, values,
+                                              ; link and scene values stay; no plan
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -1751,3 +1820,9 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [133, renderer-id, u16]                 ; ObjectTaken: two channels name this
                                                       ; object of the renderer
             / [134, u32]                              ; Renderers: more than 16, the count
+            / [144, preamp-id]                        ; PreampLink: a link on a preamp that is
+                                                      ; not a driver's, an input twice, or
+                                                      ; more than 16 inputs
+            / [145, io-channel]                       ; LinkTaken: two preamps link to it
+            / [146, preamp-id]                        ; PreampDriver: the driver name or the
+                                                      ; device ID is not valid

@@ -275,6 +275,9 @@ pub fn change(
             }
             settings.preamp_owner.clone_from(targets);
         }
+        HostChange::DriverOn { .. } | HostChange::DriverSetting { .. } => {
+            return Err("this host runs no preamp drivers yet".into());
+        }
     }
     Ok(())
 }

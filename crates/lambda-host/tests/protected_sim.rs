@@ -438,6 +438,7 @@ impl Node {
             preamps: Vec::new(),
             compensation: None,
             renderers: Vec::new(),
+            drivers: Vec::new(),
         }
     }
 

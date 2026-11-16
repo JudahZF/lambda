@@ -2541,6 +2541,27 @@ device is away, or whose target no backend knows, stays with its values.
 `AddPreamp`, `SetPreamp` (one value) and `RemovePreamp` (edits 90 to 92)
 need no plan; a removal also takes the preamp out of every scene.
 
+*Driver targets* (plan `2026-11-16-lambda-preamp-driver-packages`, phase
+P1). `PreampTarget::Driver { driver, device, input }` names an input of a
+box behind a preamp driver package: the package name (lower-case letters,
+digits and hyphens, at most 32 bytes), the device ID that the driver gives
+the box (1 to 128 bytes, from its hardware) and the input
+(`ModelError::PreampDriver`, 146, else). A driver does not know where the
+audio arrives, so a driver preamp has a link (`Preamp::link`, preamp key
+3, absent while empty): the engine inputs that it feeds, at most 16, set
+by `Edit::SetPreampLink` (147). Only a driver preamp has a link
+(`PreampLink`, 144), and an engine input is in one link at most
+(`LinkTaken`, 145). `Edit::MovePreamp` (148) gives a preamp another
+target and keeps its ID, values, link and scene values; the one-target
+rule refuses a used target. Neither edit needs a plan. The driver
+protocol is `spec/preamp-driver.cddl` and `crates/lambda-preamp-driver`;
+the host has no driver backend yet, so a driver preamp reads Offline.
+Every offer has the settle time of a pad change (`pad_settle_ms`, key 4,
+absent: 0), and `PreampOffer::check` refuses an offer with a number that
+is not finite, limits out of order, a bad step, more than 8 spans or more
+than 512 gain values (`OfferFault`); `gain_steps` gives at most 512
+values for any offer.
+
 **Scenes.** A scene stores the gain and pad of every preamp
 (`Scene::preamps`, key 8, absent while empty) when its scope holds the
 parameter group `Preamps` (code 6). As the DCA and mute groups, preamps

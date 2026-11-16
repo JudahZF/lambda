@@ -88,6 +88,7 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                             id: PreampId::generate(),
                             target: report.target.clone(),
                             values: report.state.unwrap_or_else(PreampValues::default),
+                            link: Vec::new(),
                         })]);
                     }
                 }

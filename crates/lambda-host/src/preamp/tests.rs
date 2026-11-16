@@ -24,6 +24,7 @@ fn preamp(index: u16, values: PreampValues) -> Preamp {
         id: PreampId::generate(),
         target: fake_target(index),
         values,
+        link: Vec::new(),
     }
 }
 

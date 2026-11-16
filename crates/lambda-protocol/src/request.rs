@@ -373,6 +373,12 @@ pub enum HostRequest {
     /// plug-ins.
     #[n(65)]
     ClearPluginCosts(#[n(0)] Option<String>),
+    /// Starts a stopped preamp driver again, by package name, with a fresh
+    /// count of starts. Answer: `Done`; `HostRefused` for a driver that is
+    /// not installed or not on; `Failed(Unsupported)` on a host that runs
+    /// no drivers.
+    #[n(75)]
+    StartDriver(#[n(0)] String),
 }
 
 /// One change of the host settings. CDDL `host-change`.
@@ -441,6 +447,32 @@ pub enum HostChange {
     /// it is in control.
     #[n(13)]
     PreampOwner(#[n(0)] Vec<lambda_model::PreampTarget>),
+    /// Turns a preamp driver package on or off, by name. On holds for the
+    /// package as it is now: the host takes its hash, and a changed package
+    /// is off again.
+    #[n(23)]
+    DriverOn {
+        /// The package name.
+        #[n(0)]
+        name: String,
+        /// True to turn it on.
+        #[n(1)]
+        on: bool,
+    },
+    /// Sets one text setting of a preamp driver package. A running driver
+    /// starts again with it.
+    #[n(24)]
+    DriverSetting {
+        /// The package name.
+        #[n(0)]
+        name: String,
+        /// The key, as in the manifest.
+        #[n(1)]
+        key: String,
+        /// The text.
+        #[n(2)]
+        value: String,
+    },
 }
 
 /// The platform of a row of the plug-in qualification table: one worker

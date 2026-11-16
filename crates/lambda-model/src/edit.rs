@@ -20,7 +20,7 @@ use crate::layer::{Layer, LayerItem, LayerSize};
 use crate::loudness::{LoudnessMarks, LoudnessTap};
 use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet, SendParam};
 use crate::patch::{AlignmentGroup, InputPatch, IoChannel, OutputPatch, OutputSource};
-use crate::preamp::{Preamp, PreampValue};
+use crate::preamp::{Preamp, PreampTarget, PreampValue};
 use crate::renderer::{ChannelObject, Renderer};
 use crate::scene::{RecallScope, Scene, ScenePointers, StripSet};
 use crate::show::{ClockSource, CueSource, Show};
@@ -601,6 +601,31 @@ pub enum Edit {
         #[n(1)]
         object: Option<ChannelObject>,
     },
+    /// Sets the engine inputs that a driver preamp feeds: the complete new
+    /// list, each input once. Only a driver preamp has a link, and no two
+    /// preamps link to one input. No new plan.
+    #[n(147)]
+    SetPreampLink {
+        /// The preamp.
+        #[n(0)]
+        preamp: PreampId,
+        /// The engine inputs; empty for none.
+        #[n(1)]
+        link: Vec<IoChannel>,
+    },
+    /// Moves a preamp to another target, for example a spare box in place
+    /// of a broken one. Its ID, values, link and scene values stay. Refused
+    /// when another preamp names the target, and for a link on a target
+    /// that is not a driver's. No new plan.
+    #[n(148)]
+    MovePreamp {
+        /// The preamp.
+        #[n(0)]
+        preamp: PreampId,
+        /// The new target.
+        #[n(1)]
+        target: PreampTarget,
+    },
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -1114,6 +1139,8 @@ impl Show {
             }
             Edit::SetPreamp { preamp, value } => self.set_preamp(*preamp, *value),
             Edit::RemovePreamp(id) => self.remove_preamp(*id),
+            Edit::SetPreampLink { preamp, link } => self.set_preamp_link(*preamp, link),
+            Edit::MovePreamp { preamp, target } => self.move_preamp(*preamp, target),
             Edit::AddRenderer(renderer) => {
                 self.renderers.push(renderer.clone());
                 Ok(())

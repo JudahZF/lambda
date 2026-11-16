@@ -2837,6 +2837,7 @@ fn a_phantom_edit_with_other_edits_is_refused() {
                     input: 0,
                 },
                 values: lambda_model::PreampValues::default(),
+                link: Vec::new(),
             })],
         }),
         now,

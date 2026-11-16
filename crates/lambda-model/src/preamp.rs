@@ -24,6 +24,12 @@
 //! When several values of one preamp change, a device must take the
 //! change that lowers the level first ([`PreampValue::level_change`]):
 //! pad in before gain up, gain down before pad out.
+//!
+//! A preamp behind a driver package ([`PreampTarget::Driver`]) does not
+//! know where its audio arrives: the operator links it to the engine inputs
+//! that it feeds ([`Preamp::link`]). Only a driver preamp has a link, and
+//! no two preamps link to one engine input. A move ([`Edit::MovePreamp`])
+//! gives a preamp another target and keeps everything else.
 
 use minicbor::{Decode, Encode};
 
@@ -31,6 +37,7 @@ use crate::edit::Edit;
 use crate::error::ModelError;
 use crate::id::{ObjectRef, PreampId};
 use crate::param::ParamGroup;
+use crate::patch::IoChannel;
 use crate::scene::{GroupSet, RecallScope, Scene, ScopeRule, StripSet};
 use crate::show::Show;
 
@@ -43,6 +50,13 @@ pub mod range {
     /// Preamp high-pass frequency, Hz.
     pub const HIGH_PASS_HZ: RangeInclusive<f32> = 10.0..=1000.0;
 }
+
+/// The most bytes of a driver package name.
+pub const MAX_DRIVER_NAME_BYTES: usize = 32;
+/// The most bytes of a device ID of a driver target.
+pub const MAX_DRIVER_DEVICE_BYTES: usize = 128;
+/// The most engine inputs that one preamp links to.
+pub const MAX_PREAMP_LINK: usize = 16;
 
 /// A physical input with a preamp. CDDL `preamp-target`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
@@ -68,6 +82,39 @@ pub enum PreampTarget {
         #[n(1)]
         input: u16,
     },
+    /// An input of a box behind a driver package.
+    #[n(2)]
+    Driver {
+        /// The package name: lower-case letters, digits and hyphens, at
+        /// most [`MAX_DRIVER_NAME_BYTES`].
+        #[n(0)]
+        driver: String,
+        /// The device ID that the driver gives the box, from its hardware:
+        /// 1 to [`MAX_DRIVER_DEVICE_BYTES`] bytes.
+        #[n(1)]
+        device: String,
+        /// The 0-based input of the box.
+        #[n(2)]
+        input: u16,
+    },
+}
+
+impl PreampTarget {
+    /// False for a driver target whose driver name or device ID breaks
+    /// its rule.
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Driver { driver, device, .. } => {
+                !driver.is_empty()
+                    && driver.len() <= MAX_DRIVER_NAME_BYTES
+                    && (driver.bytes())
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    && !device.is_empty()
+                    && device.len() <= MAX_DRIVER_DEVICE_BYTES
+            }
+            Self::Tunnel { .. } | Self::Local { .. } => true,
+        }
+    }
 }
 
 /// The values of a preamp. CDDL `preamp-values`.
@@ -202,6 +249,12 @@ pub struct Preamp {
     /// Key 2: the values that the owner pushes.
     #[n(2)]
     pub values: PreampValues,
+    /// Key 3: the engine inputs that a driver preamp feeds, as the
+    /// operator links them; usually one, more for a split. Only a
+    /// [`PreampTarget::Driver`] preamp has a link: the backend of the other
+    /// kinds knows the inputs. Absent: none.
+    #[cbor(n(3), default, skip_if = "Vec::is_empty")]
+    pub link: Vec<IoChannel>,
 }
 
 /// The gain and pad of one preamp in a scene. CDDL `preamp-setting`.
@@ -311,6 +364,37 @@ impl Show {
         Ok(())
     }
 
+    /// Sets the link of a preamp.
+    pub(crate) fn set_preamp_link(
+        &mut self,
+        id: PreampId,
+        link: &[IoChannel],
+    ) -> Result<(), ModelError> {
+        let preamp = self
+            .preamps
+            .iter_mut()
+            .find(|preamp| preamp.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::Preamp(id)))?;
+        link.clone_into(&mut preamp.link);
+        Ok(())
+    }
+
+    /// Gives a preamp another target. Its ID, values, link and scene
+    /// values stay.
+    pub(crate) fn move_preamp(
+        &mut self,
+        id: PreampId,
+        target: &PreampTarget,
+    ) -> Result<(), ModelError> {
+        let preamp = self
+            .preamps
+            .iter_mut()
+            .find(|preamp| preamp.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::Preamp(id)))?;
+        target.clone_into(&mut preamp.target);
+        Ok(())
+    }
+
     /// Removes a preamp and its values in every scene.
     pub(crate) fn remove_preamp(&mut self, id: PreampId) -> Result<(), ModelError> {
         let index = self
@@ -325,8 +409,10 @@ impl Show {
         Ok(())
     }
 
-    /// Each preamp names its own target and has values in range; each
-    /// scene names each preamp at most once, and only preamps that exist.
+    /// Each preamp names its own valid target and has values in range;
+    /// only a driver preamp has a link, each engine input in one link at
+    /// most; each scene names each preamp at most once, and only preamps
+    /// that exist.
     pub(crate) fn check_preamps(&self) -> Result<(), ModelError> {
         for (index, preamp) in self.preamps.iter().enumerate() {
             if self.preamps[..index]
@@ -334,6 +420,23 @@ impl Show {
                 .any(|other| other.target == preamp.target)
             {
                 return Err(ModelError::PreampTarget(preamp.id));
+            }
+            if !preamp.target.is_valid() {
+                return Err(ModelError::PreampDriver(preamp.id));
+            }
+            let driver = matches!(preamp.target, PreampTarget::Driver { .. });
+            let link = &preamp.link;
+            if (!driver && !link.is_empty())
+                || link.len() > MAX_PREAMP_LINK
+                || (link.iter().enumerate()).any(|(at, input)| link[..at].contains(input))
+            {
+                return Err(ModelError::PreampLink(preamp.id));
+            }
+            let taken = (self.preamps[..index].iter())
+                .flat_map(|other| &other.link)
+                .find(|input| link.contains(input));
+            if let Some(input) = taken {
+                return Err(ModelError::LinkTaken(*input));
             }
             let values = preamp.values;
             let high_pass = values

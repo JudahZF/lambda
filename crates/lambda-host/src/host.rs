@@ -299,6 +299,7 @@ impl HostStatus {
             preamps: self.preamps.clone(),
             compensation: self.compensation.clone(),
             renderers: self.renderers.clone(),
+            drivers: Vec::new(),
         }
     }
 }
@@ -684,6 +685,7 @@ impl Context {
                     present: self.devices.iter().any(|listed| listed.uid == device.uid),
                 })
                 .collect(),
+            drivers: Vec::new(),
         }
     }
 
@@ -1676,6 +1678,7 @@ impl ControlLoop {
                 self.preamps.clear(input);
                 Response::Done
             }
+            HostRequest::StartDriver(_) => Response::Failed(Failure::Unsupported),
             HostRequest::ClearPluginCosts(class_id) => {
                 match (self.context.plugins).clear_costs(&self.context.paths, class_id.as_deref()) {
                     None => Response::Failed(Failure::Unsupported),
@@ -2860,6 +2863,7 @@ mod tests {
             preamps: Vec::new(),
             compensation: None,
             renderers: Vec::new(),
+            drivers: Vec::new(),
         };
         let mut clients = Clients {
             inbox,
@@ -2951,6 +2955,7 @@ mod tests {
             preamps: Vec::new(),
             compensation: None,
             renderers: Vec::new(),
+            drivers: Vec::new(),
         };
         let mut clients = Clients {
             inbox,
@@ -3718,6 +3723,7 @@ mod tests {
                         id,
                         target: crate::preamp::fake_target(0),
                         values,
+                        link: Vec::new(),
                     })],
                     vec![
                         set(PreampValue::Gain(45.6)),

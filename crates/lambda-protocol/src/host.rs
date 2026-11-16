@@ -6,7 +6,7 @@ use minicbor::{Decode, Encode};
 
 use crate::aes67::Aes67Report;
 use crate::plugin::{CostKind, RackReport};
-use crate::preamp::{CompensationReport, PreampReport};
+use crate::preamp::{CompensationReport, DriverReport, DriverSettings, PreampReport};
 use crate::response::Reason;
 use lambda_model::{PluginPlatform, PreampTarget, RendererId};
 
@@ -63,6 +63,10 @@ pub struct HostReport {
     /// show order. Absent: none, or the host sends no positions.
     #[cbor(n(51), default, skip_if = "Vec::is_empty")]
     pub renderers: Vec<RendererReport>,
+    /// Key 61: the installed preamp driver packages, by name. Absent:
+    /// none.
+    #[cbor(n(61), default, skip_if = "Vec::is_empty")]
+    pub drivers: Vec<DriverReport>,
 }
 
 /// What the host sent to one object renderer since its socket opened. UDP
@@ -322,6 +326,10 @@ pub struct HostSettings {
     /// changes no device.
     #[cbor(n(14), default, skip_if = "Vec::is_empty")]
     pub preamp_owner: Vec<PreampTarget>,
+    /// Key 24: the preamp driver packages that are on or have setting
+    /// values, by name. Absent: none, and no driver runs.
+    #[cbor(n(24), default, skip_if = "Vec::is_empty")]
+    pub drivers: Vec<DriverSettings>,
 }
 
 /// The plug-in rack limits of a host: the qualification table in use and
