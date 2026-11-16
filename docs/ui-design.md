@@ -1302,14 +1302,18 @@ runs with the engine's rights. Turn on only drivers that you trust." "Turn
 on" needs a second click ("Confirm turn on", with the warn line "Turning
 it on runs its program with the engine's rights. Esc cancels."); "Turn
 off" is one click; each is `HostChange::DriverOn`. A driver that cannot
-run has "Turn on" off. Why a driver does not run is a warn line: "Changed
+run has "Turn on" off (or "Turn off", while the host settings still have
+it on). Why a driver does not run is a warn line: "Changed
 since it was turned on: turn it on again to run the new files.", "Not for
 this platform or protocol: <reason>.", "Stopped: <reason>."; a stopped one
 also has "Start again" (`HostRequest::StartDriver`). Its counters, when not
 0, are one line (`2 dropped · 1 gains off the offer · started 3 times`;
 the starts from 2), in warn when it dropped a value or a gain was off the
-offer. Each text setting that the host settings hold for the driver has a
-field, labelled by its key; a change is sent (`HostChange::DriverSetting`)
+offer. Each text setting that the driver's manifest lists (the host
+report's driver `settings`) has a field, labelled with its title, also
+before a value is stored; a stored value whose key the manifest does not
+list (an older version's key, or a manifest that does not read) has a
+field labelled by its key. A change is sent (`HostChange::DriverSetting`)
 when the field is committed (Enter, or the focus leaves it), not on each
 key, and Esc drops it. With no driver installed, one line: "No driver is
 installed. To install one, copy its folder into <data
@@ -1472,9 +1476,6 @@ Compressor` (a plug-in's own name), what it does (`Safe`, `Not safe`,
   not exist yet), and soft keys on MIDI controllers (the MIDI map binds the
   same actions).
 - A keyboard map of the operator's own.
-- Preamp driver settings that the host settings do not hold yet: the host
-  report does not list a driver's setting keys from its manifest, so a
-  field shows only once a value is stored.
 - Remote preamps: a gain slider (− and + step the device's values), a
   preamp part for each input of a stereo channel, identify, and the two
   values (analogue gain and digital compensation) that gain compensation
