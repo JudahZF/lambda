@@ -4,7 +4,7 @@
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 
-use crate::message::{MAX_MESSAGE_BYTES, Message};
+use crate::message::{MAX_MESSAGE_BYTES, Message, PROTOCOL};
 
 /// An error of the framing or of a message.
 #[derive(Debug)]
@@ -22,6 +22,11 @@ pub enum Error {
     Invalid(String),
     /// An I/O error of the pipe.
     Io(io::Error),
+    /// The driver's `make` failed: the reason.
+    Start(String),
+    /// The host's hello does not list this crate's protocol number: the
+    /// numbers that it lists. The driver writes to no box.
+    Protocol(Vec<u32>),
 }
 
 impl fmt::Display for Error {
@@ -34,6 +39,11 @@ impl fmt::Display for Error {
             Self::NotCbor => write!(f, "a message that is not one CBOR map"),
             Self::Invalid(why) => write!(f, "a message that does not match the schema: {why}"),
             Self::Io(error) => write!(f, "{error}"),
+            Self::Start(why) => write!(f, "the driver could not start: {why}"),
+            Self::Protocol(theirs) => write!(
+                f,
+                "the host supports protocols {theirs:?}, and this driver speaks protocol {PROTOCOL}"
+            ),
         }
     }
 }

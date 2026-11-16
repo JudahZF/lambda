@@ -2,12 +2,21 @@
 //! [`run`], which serves the host over standard input and output.
 //!
 //! The crate owns the order of reads and writes, the checks before a write
-//! and every message. The author's code only finds boxes, reads an input
-//! and writes one value. What the crate enforces (plan section 03):
+//! and every message. The author's code only finds boxes, reads inputs and
+//! writes one value. What the crate enforces (plan section 03):
 //!
-//! - Standard input is read on a thread of its own, and each set is
-//!   stamped there when it arrives, so a busy driver cannot make an old set
-//!   look new.
+//! - The host's hello must list this crate's protocol number. If it does
+//!   not, the driver answers with its own hello, says why on its error
+//!   output and exits with a failure, before it makes the driver: it
+//!   writes to no box.
+//! - Standard input is read on a thread of its own. That thread applies
+//!   each message to the shared inbox at the moment that it decodes it,
+//!   under one lock: the role, the void of an `InControl`, a new set (with
+//!   its arrival time) and the replacement of an older one. The check just
+//!   before a write (in control, not voided, not replaced, not expired) and
+//!   the write itself are made under that same lock, so no decoded message
+//!   can be missed. The limit that remains: a message that is still in the
+//!   pipe (sent by the host, not yet read) is not seen.
 //! - No write before the first `InControl` that is true. Each `InControl`,
 //!   also a repeated one, voids every set that is not written yet.
 //! - A newer set for the same input and kind of value replaces one that
@@ -17,18 +26,21 @@
 //!   value, or after more than the box's longest mute from the write.
 //! - After the driver starts, no write to a box until more than the box's
 //!   longest mute has passed.
-//! - Each write comes after a read of the input, and the one check just
-//!   before the write (in control, not voided, not expired) is made after
-//!   that read, with every message that arrived during it.
+//! - Each write comes after a read of the input, made just before it.
+//! - Each input state carries `done`: every set for the input with a
+//!   number up to it is over (written and shown by a read, or its turn
+//!   timed out, or dropped). It is taken at the same moment as the read.
 //! - A device message when a box is found or changes; a state of each
 //!   input within 1 s of its announcement and then about every second;
 //!   a state at once after a write; "does not answer" when a read fails;
 //!   the empty state about every second while the driver knows no box.
+//!   The periodic reads use [`Driver::read_all`] when the driver has it.
 //!
 //! What the author must still do right:
 //!
-//! - [`Driver::read`] reads the box. It never answers from the driver's
-//!   own copy of a set or from the echo of a write.
+//! - [`Driver::read`] and [`Driver::read_all`] read the box. They never
+//!   answer from the driver's own copy of a set or from the echo of a
+//!   write.
 //! - For a box that writes a whole record, [`Driver::write`] sends
 //!   `read.with(value)`: every other field as the read just before gave it.
 //! - A device ID comes from the hardware and does not change when the box
@@ -37,9 +49,10 @@
 //! - A read or write returns in well under a second, so that each input
 //!   gets a state at least every 5 s.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -85,6 +98,20 @@ pub trait Driver {
     ///
     /// The box does not answer, with the reason for the log.
     fn read(&mut self, device: &str, input: u16) -> Result<Values, String>;
+
+    /// Reads every input of a box in one call, from the box, for a box
+    /// that answers one request with all its inputs (a DT's "get all").
+    /// `None`: the driver cannot; the crate reads each input with
+    /// [`Driver::read`]. An input that the answer leaves out is read with
+    /// [`Driver::read`]. The crate uses it for the periodic reads.
+    ///
+    /// # Errors
+    ///
+    /// `Some(Err)`: the box does not answer, with the reason for the log.
+    fn read_all(&mut self, device: &str) -> Option<Result<Vec<(u16, Values)>, String>> {
+        let _ = device;
+        None
+    }
 
     /// Writes one value of an input. `read` is what [`Driver::read`] gave
     /// for this input just before. A box that writes a whole record sends
@@ -137,8 +164,9 @@ pub fn run<D: Driver>(
 /// # Errors
 ///
 /// The input broke ([`Error::TooLong`], [`Error::NotCbor`], [`Error::Io`]),
-/// the output failed, or `make` failed ([`Error::Invalid`] with its text).
-/// The input closing is no error.
+/// the output failed, the host's hello does not list this crate's protocol
+/// ([`Error::Protocol`], after the driver's hello), or `make` failed
+/// ([`Error::Start`] with its text). The input closing is no error.
 pub fn serve<D: Driver>(
     name: &str,
     version: &str,
@@ -146,14 +174,19 @@ pub fn serve<D: Driver>(
     mut output: impl Write,
     make: impl FnOnce(&HostHello) -> Result<D, String>,
 ) -> Result<(), Error> {
-    let (send, events) = mpsc::channel();
-    thread::spawn(move || read_input(input, &send));
-    let hello = loop {
-        match events.recv() {
-            Ok(Event::Message(_, HostMessage::Hello(hello))) => break hello,
-            Ok(Event::Message(..)) => {}
-            Ok(Event::Closed(None)) | Err(_) => return Ok(()),
-            Ok(Event::Closed(Some(error))) => return Err(error),
+    let shared = Arc::new(Shared::default());
+    let reader = Arc::clone(&shared);
+    thread::spawn(move || read_input(input, &reader));
+    let hello = {
+        let mut inbox = lock(&shared.inbox);
+        loop {
+            if let Some(hello) = inbox.hello.take() {
+                break hello;
+            }
+            if let Some(closed) = inbox.closed.take() {
+                return closed;
+            }
+            inbox = (shared.wake.wait(inbox)).unwrap_or_else(PoisonError::into_inner);
         }
     };
     let reply = DriverMessage::Hello(DriverHello {
@@ -162,66 +195,147 @@ pub fn serve<D: Driver>(
         version: version.to_owned(),
     });
     write_message(&mut output, &reply)?;
-    let driver = make(&hello).map_err(Error::Invalid)?;
+    if !hello.protocols.contains(&PROTOCOL) {
+        return Err(Error::Protocol(hello.protocols));
+    }
+    let driver = make(&hello).map_err(Error::Start)?;
     let clock = driver.clock();
     Core {
         driver,
         output,
-        events,
+        shared,
         clock,
         started: Instant::now(),
-        in_control: false,
-        waiting: Vec::new(),
-        next_seq: 0,
         known: Vec::new(),
         found_at: None,
         empty_at: None,
         reads: Vec::new(),
-        closed: None,
     }
     .serve()
 }
 
-/// What the input thread hands to the loop.
-enum Event {
-    /// A message, stamped when it arrived.
-    Message(Instant, HostMessage),
-    /// The input closed (`None`) or broke.
-    Closed(Option<Error>),
+/// A set that waits.
+struct Waiting {
+    /// The order of arrival, the crate's own.
+    order: u64,
+    arrived: Instant,
+    set: Set,
 }
 
-fn read_input(mut input: impl Read, send: &mpsc::Sender<Event>) {
+/// What the input thread hands to the serving thread, under one lock.
+#[derive(Default)]
+struct Inbox {
+    /// The first host hello, until the serving thread takes it.
+    hello: Option<HostHello>,
+    in_control: bool,
+    /// Sets that wait, in the order of arrival.
+    waiting: Vec<Waiting>,
+    next_order: u64,
+    /// The highest set number that arrived for each input.
+    received: HashMap<(String, u16), u64>,
+    /// Set when the input closed (`Ok`) or broke.
+    closed: Option<Result<(), Error>>,
+    /// True when something arrived since the serving thread last looked.
+    news: bool,
+}
+
+impl Inbox {
+    /// Applies one message, at the moment that it is decoded.
+    fn apply(&mut self, arrived: Instant, message: HostMessage) {
+        match message {
+            HostMessage::Hello(hello) => {
+                self.hello.get_or_insert(hello);
+            }
+            HostMessage::InControl(on) => {
+                self.in_control = on;
+                self.waiting.clear();
+            }
+            HostMessage::Set(set) => {
+                if let Some(seq) = set.seq {
+                    let newest = (self.received)
+                        .entry((set.device.clone(), set.input))
+                        .or_default();
+                    *newest = (*newest).max(seq);
+                }
+                self.waiting.retain(|old| {
+                    !(old.set.device == set.device
+                        && old.set.input == set.input
+                        && old.set.value.same_kind(set.value))
+                });
+                self.waiting.push(Waiting {
+                    order: self.next_order,
+                    arrived,
+                    set,
+                });
+                self.next_order += 1;
+            }
+        }
+        self.news = true;
+    }
+
+    /// The `done` of an input: the highest number such that every numbered
+    /// set for it up to that number is over. `open` is the number of the
+    /// write whose turn has not ended, if it has one.
+    fn done(&self, device: &str, input: u16, open: Option<u64>) -> u64 {
+        let received = (self.received)
+            .get(&(device.to_owned(), input))
+            .copied()
+            .unwrap_or(0);
+        let waiting = (self.waiting.iter())
+            .filter(|w| w.set.device == device && w.set.input == input)
+            .filter_map(|w| w.set.seq);
+        match waiting.chain(open).min() {
+            Some(lowest) => received.min(lowest.saturating_sub(1)),
+            None => received,
+        }
+    }
+}
+
+/// The inbox and the wake-up of the serving thread.
+#[derive(Default)]
+struct Shared {
+    inbox: Mutex<Inbox>,
+    wake: Condvar,
+}
+
+fn lock(inbox: &Mutex<Inbox>) -> MutexGuard<'_, Inbox> {
+    inbox.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Reads the host's messages and applies each to the inbox at once.
+fn read_input(mut input: impl Read, shared: &Shared) {
     loop {
-        let event = match read_frame(&mut input) {
+        let closed = match read_frame(&mut input) {
             Ok(bytes) => match HostMessage::decode(&bytes) {
-                Ok(Some(message)) => Event::Message(Instant::now(), message),
+                Ok(Some(message)) => {
+                    let arrived = Instant::now();
+                    lock(&shared.inbox).apply(arrived, message);
+                    shared.wake.notify_one();
+                    continue;
+                }
                 Ok(None) => continue,
                 Err(Error::Invalid(why)) => {
                     eprintln!("a host message is dropped: {why}");
                     continue;
                 }
-                Err(error) => Event::Closed(Some(error)),
+                Err(error) => Err(error),
             },
-            Err(Error::End) => Event::Closed(None),
-            Err(error) => Event::Closed(Some(error)),
+            Err(Error::End) => Ok(()),
+            Err(error) => Err(error),
         };
-        let closed = matches!(event, Event::Closed(_));
-        if send.send(event).is_err() || closed {
-            return;
-        }
+        let mut inbox = lock(&shared.inbox);
+        inbox.closed.get_or_insert(closed);
+        inbox.news = true;
+        drop(inbox);
+        shared.wake.notify_one();
+        return;
     }
-}
-
-/// A set that waits.
-struct Waiting {
-    seq: u64,
-    arrived: Instant,
-    set: Set,
 }
 
 /// A write whose value no read has shown yet.
 struct Turn {
     value: Value,
+    seq: Option<u64>,
     at: Instant,
 }
 
@@ -242,82 +356,33 @@ struct Known {
 struct Core<D, W> {
     driver: D,
     output: W,
-    events: Receiver<Event>,
+    shared: Arc<Shared>,
     clock: Clock,
     started: Instant,
-    in_control: bool,
-    /// Sets that wait, in the order of arrival.
-    waiting: Vec<Waiting>,
-    next_seq: u64,
     known: Vec<Known>,
     found_at: Option<Instant>,
     empty_at: Option<Instant>,
     /// The reads of this pass: box index and state, for the state messages.
     reads: Vec<(usize, InputState)>,
-    /// Set when the input closed (`Ok`) or broke.
-    closed: Option<Result<(), Error>>,
 }
 
 impl<D: Driver, W: Write> Core<D, W> {
     fn serve(mut self) -> Result<(), Error> {
         loop {
-            match self.events.recv_timeout(self.clock.real(TICK)) {
-                Ok(event) => self.apply(event),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => self.closed = Some(Ok(())),
-            }
-            self.drain();
-            if let Some(closed) = self.closed.take() {
-                return closed;
+            {
+                let shared = Arc::clone(&self.shared);
+                let mut inbox = lock(&shared.inbox);
+                if !inbox.news {
+                    inbox = (shared.wake.wait_timeout(inbox, self.clock.real(TICK)))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                inbox.news = false;
+                if let Some(closed) = inbox.closed.take() {
+                    return closed;
+                }
             }
             self.pass()?;
-        }
-    }
-
-    /// Applies every event that has arrived.
-    fn drain(&mut self) {
-        loop {
-            match self.events.try_recv() {
-                Ok(event) => self.apply(event),
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => {
-                    self.closed.get_or_insert(Ok(()));
-                    return;
-                }
-            }
-        }
-    }
-
-    fn apply(&mut self, event: Event) {
-        match event {
-            Event::Message(_, HostMessage::Hello(_)) => {}
-            Event::Message(_, HostMessage::InControl(on)) => {
-                self.in_control = on;
-                self.waiting.clear();
-            }
-            Event::Message(arrived, HostMessage::Set(set)) => {
-                if self.track(&set.device, set.input).is_none() {
-                    eprintln!(
-                        "a set for {} input {} is dropped: no such input",
-                        set.device, set.input
-                    );
-                    return;
-                }
-                self.waiting.retain(|old| {
-                    !(old.set.device == set.device
-                        && old.set.input == set.input
-                        && old.set.value.same_kind(set.value))
-                });
-                self.waiting.push(Waiting {
-                    seq: self.next_seq,
-                    arrived,
-                    set,
-                });
-                self.next_seq += 1;
-            }
-            Event::Closed(error) => {
-                self.closed.get_or_insert(error.map_or(Ok(()), Err));
-            }
         }
     }
 
@@ -329,12 +394,11 @@ impl<D: Driver, W: Write> Core<D, W> {
 
     fn pass(&mut self) -> Result<(), Error> {
         let clock = self.clock;
-        self.waiting
-            .retain(|waiting| clock.since(waiting.arrived) < SET_LIFE);
         if self.found_at.is_none_or(|at| clock.since(at) >= POLL_EVERY) {
             self.found_at = Some(Instant::now());
             self.find()?;
         }
+        self.expire();
         self.write_waiting();
         self.poll();
         self.send_reads()?;
@@ -343,6 +407,33 @@ impl<D: Driver, W: Write> Core<D, W> {
             write_message(&mut self.output, &DriverMessage::State(State::EMPTY))?;
         }
         Ok(())
+    }
+
+    /// Drops each set that is 2 s old or names no known input. The inputs
+    /// of an expired set are read again at once, so that the host learns
+    /// from `done` that it was dropped.
+    fn expire(&mut self) {
+        let clock = self.clock;
+        let shared = Arc::clone(&self.shared);
+        let mut inbox = lock(&shared.inbox);
+        let mut dropped = Vec::new();
+        inbox.waiting.retain(|waiting| {
+            let track = self.track(&waiting.set.device, waiting.set.input);
+            let keep = track.is_some() && clock.since(waiting.arrived) < SET_LIFE;
+            match track {
+                None => eprintln!(
+                    "a set for {} input {} is dropped: no such input",
+                    waiting.set.device, waiting.set.input
+                ),
+                Some(at) if !keep => dropped.push(at),
+                Some(_) => {}
+            }
+            keep
+        });
+        drop(inbox);
+        for (box_index, track) in dropped {
+            self.known[box_index].tracks[track].read_at = None;
+        }
     }
 
     /// Asks for the boxes and announces each new or changed one.
@@ -402,76 +493,98 @@ impl<D: Driver, W: Write> Core<D, W> {
     /// Writes the oldest waiting set of each input whose turn is free.
     fn write_waiting(&mut self) {
         let mut done = Vec::new();
-        while let Some(seq) = self.next_write(&done) {
-            done.push(seq);
-            self.write_one(seq);
-            if self.closed.is_some() {
-                return;
-            }
+        while let Some(order) = self.next_write(&done) {
+            done.push(order);
+            self.write_one(order);
+        }
+    }
+
+    /// Ends the turn of `track` if the box's longest mute has passed since
+    /// its write; the input is then read again at once.
+    fn end_late_turn(&mut self, box_index: usize, track: usize) {
+        let clock = self.clock;
+        let known = &mut self.known[box_index];
+        let mute = known.longest_mute + MUTE_MARGIN;
+        let t = &mut known.tracks[track];
+        if t.turn
+            .as_ref()
+            .is_some_and(|turn| clock.since(turn.at) > mute)
+        {
+            t.turn = None;
+            t.read_at = None;
         }
     }
 
     /// The oldest waiting set, not in `done`, of an input that may write
     /// now.
     fn next_write(&mut self, done: &[u64]) -> Option<u64> {
-        if !self.in_control {
-            return None;
-        }
         let clock = self.clock;
+        let candidates: Vec<(u64, String, u16)> = {
+            let inbox = lock(&self.shared.inbox);
+            if !inbox.in_control {
+                return None;
+            }
+            (inbox.waiting.iter())
+                .filter(|w| !done.contains(&w.order))
+                .map(|w| (w.order, w.set.device.clone(), w.set.input))
+                .collect()
+        };
         let mut tried: Vec<(usize, usize)> = Vec::new();
-        for waiting in &self.waiting {
-            let Some((box_index, track)) = self.track(&waiting.set.device, waiting.set.input)
-            else {
+        for (order, device, input) in candidates {
+            let Some((box_index, track)) = self.track(&device, input) else {
                 continue;
             };
             if tried.contains(&(box_index, track)) {
                 continue;
             }
             tried.push((box_index, track));
-            let known = &mut self.known[box_index];
-            let mute = known.longest_mute + MUTE_MARGIN;
+            let mute = self.known[box_index].longest_mute + MUTE_MARGIN;
             if clock.since(self.started) <= mute {
                 continue;
             }
-            let track = &mut known.tracks[track];
-            if track
-                .turn
-                .as_ref()
-                .is_some_and(|turn| clock.since(turn.at) > mute)
-            {
-                track.turn = None;
-            }
-            if track.turn.is_none() && !done.contains(&waiting.seq) {
-                return Some(waiting.seq);
+            self.end_late_turn(box_index, track);
+            if self.known[box_index].tracks[track].turn.is_none() {
+                return Some(order);
             }
         }
         None
     }
 
-    /// Reads the input of the set `seq`, makes the check, and writes.
-    fn write_one(&mut self, seq: u64) {
-        let Some(waiting) = self.waiting.iter().find(|w| w.seq == seq) else {
-            return;
+    /// Reads the input of the set `order`, makes the check, and writes.
+    /// The check and the write hold the inbox lock, so every message that
+    /// the input thread decoded before the write is in the check.
+    fn write_one(&mut self, order: u64) {
+        let set = {
+            let inbox = lock(&self.shared.inbox);
+            let Some(waiting) = inbox.waiting.iter().find(|w| w.order == order) else {
+                return;
+            };
+            waiting.set.clone()
         };
-        let set = waiting.set.clone();
         let Some((box_index, track)) = self.track(&set.device, set.input) else {
             return;
         };
         let Some(read) = self.read(box_index, track) else {
             return;
         };
-        self.drain();
         let clock = self.clock;
-        let valid = self.in_control
-            && (self.waiting.iter()).any(|w| w.seq == seq && clock.since(w.arrived) < SET_LIFE);
-        if !valid || self.closed.is_some() {
+        let shared = Arc::clone(&self.shared);
+        let mut inbox = lock(&shared.inbox);
+        let valid = inbox.in_control
+            && inbox.closed.is_none()
+            && (inbox.waiting.iter())
+                .any(|w| w.order == order && clock.since(w.arrived) < SET_LIFE);
+        if !valid {
             return;
         }
-        self.waiting.retain(|w| w.seq != seq);
-        match self.driver.write(&set.device, set.input, set.value, &read) {
+        inbox.waiting.retain(|w| w.order != order);
+        let written = self.driver.write(&set.device, set.input, set.value, &read);
+        drop(inbox);
+        match written {
             Ok(()) => {
                 self.known[box_index].tracks[track].turn = Some(Turn {
                     value: set.value,
+                    seq: set.seq,
                     at: Instant::now(),
                 });
                 self.read(box_index, track);
@@ -484,36 +597,60 @@ impl<D: Driver, W: Write> Core<D, W> {
     }
 
     /// Reads every input that is due: never read, read more than
-    /// [`POLL_EVERY`] ago, or waiting to show a write. A turn ends after
-    /// the box's longest mute also when no read shows its value.
+    /// [`POLL_EVERY`] ago, or waiting to show a write. A box with
+    /// [`Driver::read_all`] is read in one call. A turn ends after the
+    /// box's longest mute also when no read shows its value.
     fn poll(&mut self) {
         let clock = self.clock;
         for box_index in 0..self.known.len() {
-            let mute = self.known[box_index].longest_mute + MUTE_MARGIN;
+            let mut due = Vec::new();
             for track in 0..self.known[box_index].tracks.len() {
-                let t = &mut self.known[box_index].tracks[track];
-                if t.turn
-                    .as_ref()
-                    .is_some_and(|turn| clock.since(turn.at) > mute)
-                {
-                    t.turn = None;
-                }
+                self.end_late_turn(box_index, track);
                 let t = &self.known[box_index].tracks[track];
-                let due =
-                    t.turn.is_some() || t.read_at.is_none_or(|at| clock.since(at) >= POLL_EVERY);
                 let read = (self.reads.iter())
                     .any(|(index, state)| *index == box_index && state.input == t.number);
-                if due && !read {
-                    self.read(box_index, track);
+                if !read
+                    && (t.turn.is_some()
+                        || t.read_at.is_none_or(|at| clock.since(at) >= POLL_EVERY))
+                {
+                    due.push(track);
+                }
+            }
+            if due.is_empty() {
+                continue;
+            }
+            let id = self.known[box_index].device.id.clone();
+            match self.driver.read_all(&id) {
+                None => {
+                    for track in due {
+                        self.read(box_index, track);
+                    }
+                }
+                Some(Ok(answer)) => {
+                    for track in 0..self.known[box_index].tracks.len() {
+                        let number = self.known[box_index].tracks[track].number;
+                        match answer.iter().find(|(input, _)| *input == number) {
+                            Some(&(_, values)) => self.took(box_index, track, Some(values)),
+                            None if due.contains(&track) => {
+                                self.read(box_index, track);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                Some(Err(why)) => {
+                    eprintln!("{id} does not answer: {why}");
+                    for track in 0..self.known[box_index].tracks.len() {
+                        self.took(box_index, track, None);
+                    }
                 }
             }
         }
     }
 
-    /// Reads one input, notes the state for this pass, and ends the turn
-    /// of a write that the read shows.
+    /// Reads one input with [`Driver::read`] and takes the result.
     fn read(&mut self, box_index: usize, track: usize) -> Option<Values> {
-        let known = &mut self.known[box_index];
+        let known = &self.known[box_index];
         let number = known.tracks[track].number;
         let values = match self.driver.read(&known.device.id, number) {
             Ok(values) => Some(values),
@@ -522,6 +659,14 @@ impl<D: Driver, W: Write> Core<D, W> {
                 None
             }
         };
+        self.took(box_index, track, values);
+        values
+    }
+
+    /// Takes one read of an input: ends the turn of a write that it shows,
+    /// and notes the state for this pass with the `done` of this moment.
+    fn took(&mut self, box_index: usize, track: usize, values: Option<Values>) {
+        let known = &mut self.known[box_index];
         let t = &mut known.tracks[track];
         t.read_at = Some(Instant::now());
         if let (Some(turn), Some(values)) = (&t.turn, values)
@@ -529,6 +674,9 @@ impl<D: Driver, W: Write> Core<D, W> {
         {
             t.turn = None;
         }
+        let number = t.number;
+        let open = t.turn.as_ref().and_then(|turn| turn.seq);
+        let done = lock(&self.shared.inbox).done(&known.device.id, number, open);
         self.reads
             .retain(|(index, state)| !(*index == box_index && state.input == number));
         self.reads.push((
@@ -536,9 +684,9 @@ impl<D: Driver, W: Write> Core<D, W> {
             InputState {
                 input: number,
                 values,
+                done: Some(done),
             },
         ));
-        values
     }
 
     /// Sends the reads of this pass: one state for each box.
@@ -561,5 +709,110 @@ impl<D: Driver, W: Write> Core<D, W> {
             write_message(&mut self.output, &DriverMessage::State(state))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{Input, Offer};
+
+    /// A driver whose read before a write lets the input thread decode a
+    /// message: it applies `during_read` to the inbox as the input thread
+    /// does, with no wake-up and no event.
+    struct Racing {
+        shared: Arc<Shared>,
+        during_read: Option<HostMessage>,
+        writes: Vec<Value>,
+    }
+
+    impl Driver for Racing {
+        fn devices(&mut self) -> Vec<Found> {
+            let offer = Offer {
+                gain: Vec::new(),
+                pad: true,
+                phantom: true,
+                high_pass: None,
+                pad_settle_ms: 0,
+            };
+            vec![Found {
+                device: Device {
+                    id: "BOX".into(),
+                    name: "Box".into(),
+                    inputs: vec![Input {
+                        number: 0,
+                        name: "In 1".into(),
+                        offer,
+                    }],
+                },
+                longest_mute: Duration::ZERO,
+            }]
+        }
+
+        fn read(&mut self, _device: &str, _input: u16) -> Result<Values, String> {
+            if let Some(message) = self.during_read.take() {
+                lock(&self.shared.inbox).apply(Instant::now(), message);
+            }
+            Ok(Values {
+                gain_db: 0.0,
+                pad: false,
+                phantom: false,
+                high_pass_hz: None,
+            })
+        }
+
+        fn write(&mut self, _: &str, _: u16, value: Value, _: &Values) -> Result<(), String> {
+            self.writes.push(value);
+            Ok(())
+        }
+    }
+
+    fn phantom(on: bool, seq: u64) -> HostMessage {
+        HostMessage::Set(Set {
+            device: "BOX".into(),
+            input: 0,
+            value: Value::Phantom(on),
+            seq: Some(seq),
+        })
+    }
+
+    /// The writes of a core in control with "48 V on" waiting, when the
+    /// input thread decodes `during_read` while the driver reads before
+    /// the write.
+    fn writes_with(during_read: HostMessage) -> Vec<Value> {
+        let shared = Arc::new(Shared::default());
+        let mut inbox = lock(&shared.inbox);
+        inbox.apply(Instant::now(), HostMessage::InControl(true));
+        inbox.apply(Instant::now(), phantom(true, 1));
+        drop(inbox);
+        let mut core = Core {
+            driver: Racing {
+                shared: Arc::clone(&shared),
+                during_read: Some(during_read),
+                writes: Vec::new(),
+            },
+            output: Vec::new(),
+            shared,
+            clock: Clock::REAL,
+            started: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+            known: Vec::new(),
+            found_at: None,
+            empty_at: None,
+            reads: Vec::new(),
+        };
+        core.find().unwrap();
+        core.write_waiting();
+        core.driver.writes
+    }
+
+    /// Review finding 5: the check before a write sees every message that
+    /// the input thread decoded before it, also one whose wake-up has not
+    /// reached the serving thread. An `InControl` false decoded during the
+    /// read stops the write of the waiting 48 V on; a newer 48 V off
+    /// decoded then replaces it, and only the off is written.
+    #[test]
+    fn a_message_decoded_during_the_read_is_in_the_check() {
+        assert_eq!(writes_with(HostMessage::InControl(false)), []);
+        assert_eq!(writes_with(phantom(false, 2)), [Value::Phantom(false)]);
     }
 }

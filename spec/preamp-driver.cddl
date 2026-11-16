@@ -109,9 +109,18 @@ state = {
   * extra
 }
 
+; Key 2, done: every set for this input whose number is up to this one is
+; over: written and then shown by a read of the box (or its turn ended by
+; the box's longest mute), or dropped (replaced, expired after 2 s, or
+; voided by an InControl). 0: no numbered set arrived. It is taken at the
+; read of key 1. A host counts a value as set only from a state that shows
+; it with a done at least the number of its newest set of that kind; a
+; done at least that number with another value tells the host to send
+; again at once. A state without key 2 confirms no value that the host set.
 input-state = {
   0 => u16,                                   ; the input
   ? 1 => values,                              ; what the box reports; absent: it does not answer
+  ? 2 => uint,                                ; done: the newest set number that is over
   * extra
 }
 
@@ -125,11 +134,14 @@ values = {
 
 ; One value for one input. A newer set for the same input and kind of
 ; value replaces one that waits. A set that the driver has not written is
-; void 2 s after it arrived.
+; void 2 s after it arrived. Key 3 is the set's number: it rises with each
+; set that the host sends to one driver process, from 1. A state's done
+; (input-state key 2) answers it.
 set = {
   0 => device-id,
   1 => u16,                                   ; the input
   2 => value,
+  ? 3 => uint,                                ; sequence number
   * extra
 }
 
