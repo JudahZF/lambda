@@ -495,6 +495,9 @@ struct Script {
     next_targets: Option<Vec<PreampInfo>>,
     reports: Vec<(PreampTarget, PreampState)>,
     sets: Vec<(PreampTarget, PreampValue)>,
+    /// True: the backend numbers its requests from 1, as a driver does.
+    numbered: bool,
+    seq: u64,
 }
 
 #[derive(Clone, Default)]
@@ -511,8 +514,12 @@ impl PreampBackend for Scripted {
         self.script().targets.clone()
     }
 
-    fn set(&mut self, target: &PreampTarget, value: PreampValue) {
-        self.script().sets.push((target.clone(), value));
+    fn set(&mut self, target: &PreampTarget, value: PreampValue) -> Option<u64> {
+        let mut script = self.script();
+        script.sets.push((target.clone(), value));
+        script.seq += 1;
+        let seq = script.seq;
+        script.numbered.then_some(seq)
     }
 
     fn poll(&mut self) -> Vec<(PreampTarget, PreampState)> {
@@ -554,6 +561,7 @@ fn report(values: PreampValues, holder: Holder, step: Option<(f32, f32)>) -> Pre
         }),
         restore: false,
         voided: false,
+        done: None,
     }
 }
 
@@ -1120,4 +1128,195 @@ fn removing_one_backend_leaves_the_others_as_they_are() {
     assert_eq!(part.report(), before, "the fake and the driver stay");
     assert!(part.has_backend(&BackendKey::Fake));
     assert!(part.has_backend(&BackendKey::Driver("example".into())));
+}
+
+/// A box's state with its `done`, as the driver crate reports it.
+fn done_state(gain_db: f32, pad: bool, phantom: bool, done: u64) -> PreampState {
+    PreampState {
+        done: Some(done),
+        ..box_state(gain_db, pad, phantom)
+    }
+}
+
+/// A numbered driver backend with input 0, and the part that drives it.
+fn numbered_rig() -> (Scripted, Preamps) {
+    let (backend, part) = driver_rig(vec![driver_info(0)]);
+    backend.script().numbered = true;
+    (backend, part)
+}
+
+/// Review finding 1: a 48 V off that follows a 48 V on during the box's
+/// mute is not confirmed by a state that is older than it, also when that
+/// state shows off. The host shows it "not confirmed" and sends it again
+/// with its back-off; when a state's `done` reaches it and shows 48 V on
+/// (it was dropped behind the on's turn), the host sends it again at once;
+/// only a state that shows off with a `done` that reaches the newest off
+/// confirms it.
+#[test]
+fn an_early_phantom_off_is_confirmed_only_by_a_state_after_it() {
+    let (backend, mut part) = numbered_rig();
+    let owners = [driver_target(0)];
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    let show = |phantom| {
+        [linked(
+            driver_target(0),
+            PreampValues {
+                phantom,
+                ..BOX_SHOW
+            },
+            &[0],
+        )]
+    };
+    // A pass at `at` ms with the show's phantom power, after the
+    // operator's action `phantom` when it is an action.
+    let mut pass = |phantom, state, at, action: bool| {
+        if action {
+            part.phantom_action(driver_target(0), phantom);
+        }
+        backend.script().reports = vec![(driver_target(0), state)];
+        part.follow(&show(phantom), &owners, true, t0 + ms(at));
+        let report = part.report()[0].clone();
+        (sets_to(&backend, &driver_target(0)), report)
+    };
+    pass(false, done_state(30.0, false, false, 0), 0, false);
+    let (sets, _) = pass(true, done_state(30.0, false, false, 0), 0, true);
+    assert_eq!(sets, [PreampValue::Phantom(true)], "number 1");
+    let (sets, _) = pass(false, done_state(30.0, false, false, 0), 0, true);
+    assert_eq!(
+        sets,
+        [PreampValue::Phantom(false)],
+        "number 2 replaces the on"
+    );
+
+    let (sets, report) = pass(false, done_state(30.0, false, false, 0), 500, false);
+    assert_eq!(sets, [], "the off is open");
+    let (sets, report_late) = pass(false, done_state(30.0, false, false, 1), 1200, false);
+    assert_eq!(
+        sets,
+        [PreampValue::Phantom(false)],
+        "number 3, after the back-off: a state that shows off but is older does not confirm"
+    );
+    assert!(report.unconfirmed.is_empty(), "not late yet");
+    assert_eq!(report_late.unconfirmed, [PreampValue::Phantom(false)]);
+
+    let (sets, report) = pass(false, done_state(30.0, false, true, 3), 2100, false);
+    assert_eq!(
+        sets,
+        [PreampValue::Phantom(false)],
+        "over and not taken: number 4 at once"
+    );
+    assert_eq!(report.unconfirmed, [PreampValue::Phantom(false)]);
+    let (sets, _) = pass(false, done_state(30.0, false, true, 3), 2150, false);
+    assert_eq!(sets, [], "once");
+    let (sets, report) = pass(false, done_state(30.0, false, false, 4), 4500, false);
+    assert_eq!(sets, []);
+    assert!(report.unconfirmed.is_empty(), "confirmed");
+    assert_eq!(report.phantom_differs, None);
+
+    // A state without `done` confirms no numbered request.
+    let (sets, _) = pass(false, done_state(30.0, false, false, 4), 4600, false);
+    assert_eq!(sets, []);
+    drop(pass);
+    let lower = [linked(
+        driver_target(0),
+        PreampValues {
+            gain_db: 20.0,
+            ..BOX_SHOW
+        },
+        &[0],
+    )];
+    backend.script().reports = vec![(driver_target(0), box_state(30.0, false, false))];
+    part.follow(&lower, &owners, true, t0 + ms(4700));
+    assert_eq!(
+        sets_to(&backend, &driver_target(0)),
+        [PreampValue::Gain(20.0)]
+    );
+    backend.script().reports = vec![(driver_target(0), box_state(20.0, false, false))];
+    part.follow(&lower, &owners, true, t0 + ms(5800));
+    assert_eq!(
+        sets_to(&backend, &driver_target(0)),
+        [PreampValue::Gain(20.0)],
+        "no done: not confirmed, sent again after the back-off"
+    );
+    assert_eq!(part.report()[0].unconfirmed, [PreampValue::Gain(20.0)]);
+}
+
+/// Review finding 2: a replacement pad set goes through the order of any
+/// change. Pad in is written and still mutes (the state shows pad out);
+/// the wanted values change to pad out and a lower gain. The gain goes
+/// first; pad out waits until the gain is confirmed and the pad in has
+/// settled, so the level never rises before it falls.
+#[test]
+fn a_replacement_pad_out_waits_for_the_lower_gain() {
+    let (backend, mut part) = numbered_rig();
+    let owners = [driver_target(0)];
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    let show = |gain_db, pad| {
+        [linked(
+            driver_target(0),
+            PreampValues {
+                gain_db,
+                pad,
+                phantom: false,
+                high_pass_hz: None,
+            },
+            &[0],
+        )]
+    };
+    let mut pass = |gain_db, pad, state, at| {
+        backend.script().reports = vec![(driver_target(0), state)];
+        part.follow(&show(gain_db, pad), &owners, true, t0 + ms(at));
+        sets_to(&backend, &driver_target(0))
+    };
+    assert_eq!(pass(30.0, false, done_state(30.0, false, false, 0), 0), []);
+    assert_eq!(
+        pass(30.0, true, done_state(30.0, false, false, 0), 0),
+        [PreampValue::Pad(true)],
+        "number 1"
+    );
+    assert_eq!(
+        pass(20.0, false, done_state(30.0, false, false, 0), 10),
+        [PreampValue::Gain(20.0)],
+        "gain down first; pad out waits"
+    );
+    assert_eq!(
+        pass(20.0, false, done_state(30.0, true, false, 1), 120),
+        [],
+        "pad in landed; the gain is not confirmed"
+    );
+    assert_eq!(
+        pass(20.0, false, done_state(20.0, true, false, 2), 150),
+        [],
+        "the pad in settles 100 ms"
+    );
+    assert_eq!(
+        pass(20.0, false, done_state(20.0, true, false, 2), 230),
+        [PreampValue::Pad(false)]
+    );
+}
+
+/// Review finding 12: every number of a state is checked for being
+/// finite, whatever the offer. A pad-and-phantom-only input that reports
+/// a gain that is not a number is dropped and counted, and the report
+/// stays equal to itself.
+#[test]
+fn a_state_with_a_gain_that_is_not_finite_is_dropped_without_a_gain_offer() {
+    let mut info = driver_info(0);
+    info.offer.gain.clear();
+    let (backend, mut part) = driver_rig(vec![info]);
+    let good = box_state(0.0, false, false);
+    backend.script().reports = vec![(driver_target(0), good)];
+    part.follow(&[], &[], true, Instant::now());
+    for gain_db in [f32::NAN, f32::INFINITY] {
+        backend.script().reports = vec![(driver_target(0), box_state(gain_db, true, true))];
+        part.follow(&[], &[], true, Instant::now());
+        assert_eq!(part.report()[0].state, good.values, "dropped");
+        assert!(
+            !part.follow(&[], &[], true, Instant::now()),
+            "the report is stable"
+        );
+    }
+    assert_eq!(part.driver_faults("example").dropped, 2);
 }

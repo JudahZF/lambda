@@ -1164,9 +1164,10 @@ struct Clients {
     /// The streamed editor: picture and input requests, and who holds an
     /// editor (architecture section 8.9).
     editors: Editors,
-    /// Operators' phantom power actions since the last pass: the preamp
-    /// and the new value (architecture 8.10).
-    phantom: Vec<(PreampId, bool)>,
+    /// Operators' phantom power actions since the last pass: the preamp,
+    /// its target when the operator made the edit, and the new value
+    /// (architecture 8.10).
+    phantom: Vec<(PreampId, lambda_model::PreampTarget, bool)>,
 }
 
 /// A host request that waits for the control loop: the client, the request
@@ -1267,10 +1268,13 @@ impl Clients {
                 };
                 let response =
                     control.handle(Origin::Client(id), body, Instant::now(), &mut self.out);
-                if let Some(action) = phantom
+                // The action is bound to the target that the preamp has when
+                // the operator's edit commits.
+                if let Some((preamp, on)) = phantom
                     && matches!(response, Response::Committed(_) | Response::Accepted(_))
+                    && let Ok(found) = control.show().preamp(preamp)
                 {
-                    self.phantom.push(action);
+                    self.phantom.push((preamp, found.target.clone(), on));
                 }
                 self.inbox
                     .send(id, EngineMessage::Response(request, Box::new(response)));
@@ -1655,9 +1659,17 @@ impl ControlLoop {
             &mut self.preamps,
             now,
         );
-        for (id, on) in self.clients.phantom.drain(..) {
-            if let Ok(preamp) = show.preamp(id) {
-                self.preamps.phantom_action(preamp.target.clone(), on);
+        // An action whose preamp is on another target now (a move after the
+        // edit) is dropped: it must not switch the new target. The report
+        // gives the difference there.
+        for (id, target, on) in self.clients.phantom.drain(..) {
+            match show.preamp(id) {
+                Ok(preamp) if preamp.target == target => {
+                    self.preamps.phantom_action(target, on);
+                }
+                _ => eprintln!(
+                    "an operator's phantom power action is dropped: its preamp left {target:?}"
+                ),
             }
         }
         let owners = &self.context.settings.preamp_owner;
@@ -1679,29 +1691,26 @@ impl ControlLoop {
         changed
     }
 
-    /// Moves this host's owner entry from the old target of each moved
-    /// preamp to its new one (plan decision 5), and saves the settings. No
-    /// value is sent because of a move: the next pass pushes the new
-    /// target's gain, pad and high-pass, and never its phantom power.
+    /// Moves this host's owner entries with the moved preamps (plan
+    /// decision 5): the moves of the pass apply at once, as one mapping
+    /// from old targets to new ones, so a swap leaves each preamp's
+    /// ownership with it. Saves the settings. No value is sent because of a
+    /// move: the next pass pushes the new target's gain, pad and high-pass,
+    /// and never its phantom power.
     fn follow_moves(&mut self) {
-        let mut moved = false;
-        for (old, new) in self.preamps.take_moves() {
-            let owners = &mut self.context.settings.preamp_owner;
-            let Some(at) = owners.iter().position(|target| *target == old) else {
-                continue;
-            };
-            if owners.contains(&new) {
-                owners.remove(at);
-            } else {
-                owners[at] = new;
-            }
-            moved = true;
+        let moves = self.preamps.take_moves();
+        if moves.is_empty() {
+            return;
         }
+        let owners = &mut self.context.settings.preamp_owner;
+        let after = crate::preamp::move_owners(owners, &moves);
+        if after == *owners {
+            return;
+        }
+        *owners = after;
         // A failed save keeps the move for this run; the next change saves
         // it again.
-        if moved {
-            let _ = self.context.settings.save(&self.context.paths);
-        }
+        let _ = self.context.settings.save(&self.context.paths);
     }
 
     /// Answers a host request, or starts the work that answers it later.
@@ -3759,6 +3768,155 @@ mod tests {
                     .handle(&mut session.control, &mut control.redundancy, event);
             assert!(asked.is_none(), "no host request here");
         }
+    }
+
+    /// Commits each of `batches` as one client transaction, all before the
+    /// next preamp pass, on a host with a fake device of three preamps
+    /// whose owner entries are `owners`. Then runs three passes. Returns
+    /// the control loop, the state and the device.
+    fn preamp_batches(
+        test: &str,
+        owners: &[u16],
+        batches: impl FnOnce(&[PreampId]) -> Vec<Vec<Edit>>,
+    ) -> (
+        ControlLoop,
+        State,
+        crate::preamp::FakePreamps,
+        std::path::PathBuf,
+    ) {
+        let root = std::env::temp_dir().join(format!("lambda-{test}-{}", uuid::Uuid::now_v7()));
+        let (mut control, session, hub, _learn) = test_loop(&root);
+        let device = crate::preamp::FakePreamps::with_ramp(3, Duration::ZERO);
+        control.preamps = Preamps::new(vec![(BackendKey::Fake, Box::new(device.clone()))]);
+        control.context.settings.preamp_owner = owners
+            .iter()
+            .map(|&i| crate::preamp::fake_target(i))
+            .collect();
+        let client = hub.attach();
+        client.send(client_hello()).unwrap();
+        let ids = [PreampId::generate(), PreampId::generate()];
+        let values = lambda_model::PreampValues {
+            gain_db: 39.6,
+            pad: false,
+            phantom: false,
+            high_pass_hz: None,
+        };
+        let add = ids
+            .iter()
+            .zip(0..)
+            .map(|(&id, index)| {
+                Edit::AddPreamp(lambda_model::Preamp {
+                    id,
+                    target: crate::preamp::fake_target(index),
+                    values,
+                    link: Vec::new(),
+                })
+            })
+            .collect();
+        let mut state = State::Running(Box::new(session));
+        let send = |state: &State, request: u32, edits: Vec<Edit>, ahead: u64| {
+            let State::Running(session) = state else {
+                unreachable!()
+            };
+            let base = lambda_protocol::Revision(session.control.revision().0 + ahead);
+            let edit = Request::Transaction(lambda_protocol::Transaction { base, edits });
+            client
+                .send(ClientMessage::Request(RequestId(request), edit))
+                .unwrap();
+        };
+        send(&state, 0, add, 0);
+        pass_events(&mut control, &mut state);
+        for _ in 0..3 {
+            control.follow_preamps(&mut state, Instant::now());
+        }
+        let batches = batches(&ids);
+        let count = batches.len();
+        for ((edits, request), ahead) in batches.into_iter().zip(1..).zip(0..) {
+            send(&state, request, edits, ahead);
+        }
+        pass_events(&mut control, &mut state);
+        let committed = std::iter::from_fn(|| client.try_recv().unwrap())
+            .filter(|message| {
+                matches!(message, EngineMessage::Response(RequestId(1..), response)
+                    if matches!(**response, Response::Committed(_) | Response::Accepted(_)))
+            })
+            .count();
+        assert_eq!(committed, count, "the batches commit");
+        for _ in 0..3 {
+            control.follow_preamps(&mut state, Instant::now());
+        }
+        (control, state, device, root)
+    }
+
+    fn end_batches(control: ControlLoop, state: State, root: &Path) {
+        if let State::Running(session) = state {
+            session.stop();
+        }
+        drop(control);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Review finding 3: a phantom action is bound to the target that its
+    /// preamp had when the operator made the edit. One batch commits 48 V
+    /// on for the preamp on A and then moves it to B (both owned): the
+    /// action does not follow it, 48 V stays off at A and at B, and the
+    /// report gives the difference at B.
+    #[test]
+    fn a_phantom_action_does_not_follow_a_move_to_another_input() {
+        without_jack(
+            "host::tests::a_phantom_action_does_not_follow_a_move_to_another_input",
+            || {
+                let (control, state, device, root) =
+                    preamp_batches("phantom-move", &[0, 2], |ids| {
+                        vec![
+                            vec![Edit::SetPreamp {
+                                preamp: ids[0],
+                                value: PreampValue::Phantom(true),
+                            }],
+                            vec![Edit::MovePreamp {
+                                preamp: ids[0],
+                                target: crate::preamp::fake_target(2),
+                            }],
+                        ]
+                    });
+                assert!(!device.values(0).unwrap().phantom, "not at A");
+                assert!(!device.values(2).unwrap().phantom, "not at B");
+                let at_b = (control.preamps.report().iter())
+                    .find(|report| report.target == crate::preamp::fake_target(2))
+                    .unwrap();
+                assert_eq!(at_b.phantom_differs, Some(true));
+                end_batches(control, state, &root);
+            },
+        );
+    }
+
+    /// Review finding 4: the moves of one transaction move the owner
+    /// entries as one mapping. X on owned A and Y on unowned B swap: X's
+    /// new target B is owned and Y's new target A is not.
+    #[test]
+    fn a_swap_of_two_preamps_keeps_each_ones_ownership() {
+        without_jack(
+            "host::tests::a_swap_of_two_preamps_keeps_each_ones_ownership",
+            || {
+                let (control, state, _device, root) = preamp_batches("swap", &[0], |ids| {
+                    vec![vec![
+                        Edit::MovePreamp {
+                            preamp: ids[0],
+                            target: crate::preamp::fake_target(1),
+                        },
+                        Edit::MovePreamp {
+                            preamp: ids[1],
+                            target: crate::preamp::fake_target(0),
+                        },
+                    ]]
+                });
+                assert_eq!(
+                    control.context.settings.preamp_owner,
+                    [crate::preamp::fake_target(1)]
+                );
+                end_batches(control, state, &root);
+            },
+        );
     }
 
     /// Review of plan F1, finding 1, through the host's client path: a

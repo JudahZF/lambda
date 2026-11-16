@@ -54,8 +54,8 @@ impl PreampBackend for DriverBackend {
         lock(&self.0).targets()
     }
 
-    fn set(&mut self, target: &PreampTarget, value: PreampValue) {
-        lock(&self.0).set(target, value);
+    fn set(&mut self, target: &PreampTarget, value: PreampValue) -> Option<u64> {
+        lock(&self.0).set(target, value)
     }
 
     fn poll(&mut self) -> Vec<(PreampTarget, PreampState)> {
@@ -66,6 +66,10 @@ impl PreampBackend for DriverBackend {
 
     fn set_owned(&mut self, targets: &[PreampTarget], in_control: bool) {
         lock(&self.0).set_owned(targets, in_control);
+    }
+
+    fn set_named(&mut self, targets: &[PreampTarget]) {
+        lock(&self.0).set_named(targets);
     }
 }
 

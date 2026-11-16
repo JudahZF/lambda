@@ -579,7 +579,9 @@ impl PreampBackend for TunnelStandIn {
         }]
     }
 
-    fn set(&mut self, _target: &PreampTarget, _value: PreampValue) {}
+    fn set(&mut self, _target: &PreampTarget, _value: PreampValue) -> Option<u64> {
+        None
+    }
 
     fn poll(&mut self) -> Vec<(PreampTarget, PreampState)> {
         Vec::new()

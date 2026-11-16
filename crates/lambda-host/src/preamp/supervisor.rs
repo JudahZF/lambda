@@ -81,9 +81,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A box's device ID and an input number.
 pub type InputKey = (String, u16);
 
-/// The newest state of an input: its values (`None`: it does not answer)
-/// and its box's boot number.
-pub type Newest = (Option<wire::Values>, Option<u64>);
+/// The newest state of an input: its values (`None`: it does not answer),
+/// its box's boot number, and its `done`.
+pub type Newest = (Option<wire::Values>, Option<u64>, Option<u64>);
 
 /// What the reader thread hands to the control thread.
 #[derive(Debug, Default)]
@@ -193,7 +193,10 @@ fn take(mailbox: &mut Mailbox, announced: &mut Vec<(String, Vec<u16>)>, message:
                     mailbox.dropped += 1;
                     continue;
                 }
-                (mailbox.states).insert((id.clone(), input.input), (input.values, state.boot));
+                (mailbox.states).insert(
+                    (id.clone(), input.input),
+                    (input.values, state.boot, input.done),
+                );
             }
         }
     }
@@ -415,7 +418,13 @@ pub struct Supervisor {
     in_control: bool,
     /// The targets of this driver that the pair owns, as last told.
     owned: Vec<PreampTarget>,
+    /// The boxes that the driver announced, at most [`MAX_DEVICES`] across
+    /// its processes. A start forgets those that the show does not name.
     boxes: Vec<BoxView>,
+    /// The device IDs of this driver that the show names, as last told.
+    named: Vec<String>,
+    /// The number of the last set, for every process of the driver.
+    seq: u64,
     reports: Vec<(PreampTarget, PreampState)>,
     dropped: u64,
     /// The threads that stop old processes.
@@ -455,6 +464,8 @@ impl Supervisor {
             in_control,
             owned: Vec::new(),
             boxes: Vec::new(),
+            named: Vec::new(),
+            seq: 0,
             reports: Vec::new(),
             dropped: 0,
             stopping: Vec::new(),
@@ -468,8 +479,12 @@ impl Supervisor {
         time / self.scale
     }
 
-    /// Starts a new process on a thread of its own.
+    /// Starts a new process on a thread of its own. The boxes that the show
+    /// does not name are forgotten: a driver that gives new device IDs at
+    /// each start does not pile them up.
     fn begin(&mut self, now: Instant) {
+        let named = &self.named;
+        self.boxes.retain(|view| named.contains(&view.id));
         self.count += 1;
         self.starts.push_back(now);
         let (result, start) = mpsc::channel();
@@ -594,14 +609,19 @@ impl Supervisor {
         for device in devices {
             self.announce(device, now);
         }
-        for ((id, number), (values, boot)) in newest {
-            self.state(&id, number, values, boot, now);
+        for ((id, number), (values, boot, done)) in newest {
+            self.state(&id, number, values, boot, done, now);
         }
     }
 
-    /// Takes a new or changed box.
+    /// Takes a new or changed box. A new box past [`MAX_DEVICES`] boxes
+    /// in total, of every process of the driver, is left out and counted.
     fn announce(&mut self, device: wire::Device, now: Instant) {
         if !self.boxes.iter().any(|view| view.id == device.id) {
+            if self.boxes.len() >= MAX_DEVICES {
+                self.dropped += 1;
+                return;
+            }
             self.boxes.push(BoxView {
                 id: device.id.clone(),
                 name: String::new(),
@@ -635,6 +655,7 @@ impl Supervisor {
         number: u16,
         values: Option<wire::Values>,
         boot: Option<u64>,
+        done: Option<u64>,
         now: Instant,
     ) {
         let input = (self.boxes.iter_mut())
@@ -661,6 +682,7 @@ impl Supervisor {
             PreampState {
                 values,
                 boot,
+                done,
                 ..PreampState::default()
             },
         ));
@@ -795,22 +817,23 @@ impl Supervisor {
         std::mem::take(&mut self.reports)
     }
 
-    /// Queues a value for one input of a running driver. A driver whose
-    /// queue is full does not read its input: it stops.
-    pub fn set(&mut self, target: &PreampTarget, value: PreampValue) {
+    /// Queues a value for one input of a running driver, with the next set
+    /// number, and returns the number. A driver whose queue is full does
+    /// not read its input: it stops. `None`: nothing was queued.
+    pub fn set(&mut self, target: &PreampTarget, value: PreampValue) -> Option<u64> {
         let PreampTarget::Driver {
             driver,
             device,
             input,
         } = target
         else {
-            return;
+            return None;
         };
         let Phase::Running { process, .. } = &self.phase else {
-            return;
+            return None;
         };
         if *driver != self.launch.name {
-            return;
+            return None;
         }
         let value = match value {
             PreampValue::Gain(db) => wire::Value::Gain(db),
@@ -818,13 +841,37 @@ impl Supervisor {
             PreampValue::Phantom(on) => wire::Value::Phantom(on),
             PreampValue::HighPass(hz) => wire::Value::HighPass(hz),
         };
+        let seq = self.seq + 1;
         let set = HostMessage::Set(wire::Set {
             device: device.clone(),
             input: *input,
             value,
+            seq: Some(seq),
         });
-        if let Err(TrySendError::Full(_)) = process.to_driver.try_send(set) {
-            self.fault("the driver does not read its input".into(), Instant::now());
+        match process.to_driver.try_send(set) {
+            Ok(()) => {
+                self.seq = seq;
+                Some(seq)
+            }
+            Err(TrySendError::Full(_)) => {
+                self.fault("the driver does not read its input".into(), Instant::now());
+                None
+            }
+            Err(TrySendError::Disconnected(_)) => None,
+        }
+    }
+
+    /// Takes the targets that the show names: a start keeps the boxes of
+    /// this driver among them.
+    pub fn set_named(&mut self, targets: &[PreampTarget]) {
+        self.named.clear();
+        for target in targets {
+            if let PreampTarget::Driver { driver, device, .. } = target
+                && *driver == self.launch.name
+                && !self.named.contains(device)
+            {
+                self.named.push(device.clone());
+            }
         }
     }
 
@@ -890,6 +937,7 @@ mod tests {
             device: Some("BOX".into()),
             inputs: vec![InputState {
                 input,
+                done: Some(0),
                 values: Some(Values {
                     gain_db,
                     pad: false,
@@ -930,7 +978,7 @@ mod tests {
         let mailbox = mailbox.into_inner().unwrap();
         assert_eq!(mailbox.states.len(), 16, "one entry for each input");
         assert!(
-            (mailbox.states.values()).all(|(values, _)| values.unwrap().gain_db == 1999.0),
+            (mailbox.states.values()).all(|(values, _, _)| values.unwrap().gain_db == 1999.0),
             "the newest value of each input"
         );
         assert_eq!(mailbox.devices[0].inputs.len(), MAX_INPUTS);
