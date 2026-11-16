@@ -116,12 +116,73 @@ impl NewBus {
     }
 }
 
-/// Sends from a new strip to every main bus of `show`.
-fn main_sends(show: &Show) -> impl Iterator<Item = BusSend> + '_ {
+/// True if a strip of format `from` can send to a bus of format `to`: the
+/// same format, a mono or stereo strip into any bus, or a surround bus
+/// into a mono or stereo bus through its fold. The model refuses a send
+/// between two surround formats (`ModelError::SendFormat`).
+pub fn formats_fit(from: BusFormat, to: BusFormat) -> bool {
+    from == to || !from.is_surround() || !to.is_surround()
+}
+
+/// Sends from a new strip of `format` to every main bus of `show` that it
+/// can feed ([`formats_fit`]).
+fn main_sends(show: &Show, format: BusFormat) -> impl Iterator<Item = BusSend> + '_ {
     show.buses
         .iter()
-        .filter(|bus| bus.preset == BusPreset::Main)
+        .filter(move |bus| bus.preset == BusPreset::Main && formats_fit(format, bus.format))
         .map(|bus| BusSend::new(bus.id, bus.preset.default_tap()))
+}
+
+/// What the add-bus form says about the automatic sends to main that
+/// `form` leaves out, by format: for a group or FX return, the mains that
+/// it cannot feed; for a main that strips are sent to, the groups and FX
+/// returns that send to no main and cannot feed it. `None` when it leaves
+/// none out.
+pub fn main_sends_note(show: &Show, form: &NewBus) -> Option<String> {
+    let names = |buses: Vec<&Bus>| {
+        (buses.iter())
+            .map(|bus| bus.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let format = form.format.name();
+    match form.preset {
+        BusPreset::Group | BusPreset::FxReturn => {
+            let left: Vec<&Bus> = (show.buses.iter())
+                .filter(|bus| {
+                    bus.preset == BusPreset::Main && !formats_fit(form.format, bus.format)
+                })
+                .collect();
+            (!left.is_empty()).then(|| {
+                format!(
+                    "No send to {}: a {format} bus cannot feed another surround format.",
+                    names(left)
+                )
+            })
+        }
+        BusPreset::Main if form.feed_main => {
+            let left: Vec<&Bus> = (show.buses.iter())
+                .filter(|bus| matches!(bus.preset, BusPreset::Group | BusPreset::FxReturn))
+                .filter(|bus| !sends_to_main(show, &bus.sends))
+                .filter(|bus| !formats_fit(bus.format, form.format))
+                .collect();
+            (!left.is_empty()).then(|| {
+                format!(
+                    "Not sent to it: {}, of another surround format than {format}.",
+                    names(left)
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+/// True if one of `sends` goes to a main bus.
+fn sends_to_main(show: &Show, sends: &[BusSend]) -> bool {
+    (sends.iter()).any(|send| {
+        show.bus(send.bus)
+            .is_ok_and(|bus| bus.preset == BusPreset::Main)
+    })
 }
 
 /// The first I/O channels of each free range of `width`, in order, among
@@ -176,7 +237,7 @@ pub fn add_channels(show: &Show, form: &NewChannels, inputs: u16) -> Result<Vec<
         let at = u32::try_from(show.channels.len()).unwrap_or(u32::MAX) + offset;
         let mut channel = Channel::new(ChannelId::generate(), format!("Ch {}", at + 1), form.width);
         if form.send_to_main {
-            channel.sends.extend(main_sends(show));
+            channel.sends.extend(main_sends(show, form.width.into()));
         }
         if let Some(input) = free.next() {
             patches.push(Edit::PatchInput(InputPatch {
@@ -225,11 +286,14 @@ fn free_bus_name(show: &Show, name: &str) -> String {
 }
 
 /// The edits that add a bus at the end of the bus order. A group or FX
-/// return sends to every main bus; its name counts the buses of its preset.
+/// return sends to every main bus that its format can feed
+/// ([`formats_fit`]; [`main_sends_note`] names the others); its name counts
+/// the buses of its preset.
 /// An FX return with [`NewBus::effect`] gets that effect in its first
 /// insert, fully wet, and the effect's name. A main bus, as the form asks,
 /// gets a send from every channel, group and FX return that sends to no main
-/// bus, and the first free outputs of the `outputs` backend outputs.
+/// bus and can feed it, and the first free outputs of the `outputs` backend
+/// outputs.
 pub fn add_bus(show: &Show, form: NewBus, outputs: u16) -> Vec<Edit> {
     let mut bus = Bus::new(BusId::generate(), form.preset, form.format, form.profile);
     let effect = form.effect.filter(|_| form.preset == BusPreset::FxReturn);
@@ -244,7 +308,7 @@ pub fn add_bus(show: &Show, form: NewBus, outputs: u16) -> Vec<Edit> {
         bus.name = format!("{} {}", form.preset.default_name(), same + 1);
     }
     if matches!(form.preset, BusPreset::Group | BusPreset::FxReturn) {
-        bus.sends.extend(main_sends(show));
+        bus.sends.extend(main_sends(show, form.format));
     }
     let id = bus.id;
     let mut edits = vec![Edit::AddBus {
@@ -275,10 +339,7 @@ pub fn add_bus(show: &Show, form: NewBus, outputs: u16) -> Vec<Edit> {
                 .is_ok_and(|bus| matches!(bus.preset, BusPreset::Group | BusPreset::FxReturn)),
         });
         let unfed = feeds.filter(|strip| {
-            !strip.sends().iter().any(|send| {
-                show.bus(send.bus)
-                    .is_ok_and(|bus| bus.preset == BusPreset::Main)
-            })
+            !sends_to_main(show, strip.sends()) && formats_fit(strip.format(), form.format)
         });
         edits.extend(unfed.map(|strip| Edit::AddSend {
             from: strip.strip_ref(),
@@ -318,12 +379,18 @@ pub fn all_sources(show: &Show, side: SourceSide) -> Vec<ParamSet> {
 }
 
 /// True if `from` can send to the bus `to`: a channel always can; a bus can
-/// when it is not `to` and `to` does not feed it, through any chain of bus
-/// sends, as a send back would make a loop.
+/// when its format can feed `to` ([`formats_fit`]), it is not `to` and `to`
+/// does not feed it, through any chain of bus sends, as a send back would
+/// make a loop.
 pub fn can_send(show: &Show, from: StripRef, to: BusId) -> bool {
     let StripRef::Bus(from) = from else {
         return true;
     };
+    if let (Ok(source), Ok(target)) = (show.bus(from), show.bus(to))
+        && !formats_fit(source.format, target.format)
+    {
+        return false;
+    }
     let mut seen = Vec::new();
     let mut next = vec![to];
     while let Some(bus) = next.pop() {
@@ -2043,6 +2110,86 @@ mod tests {
                 (IoChannel(0), BusFormat::Stereo),
                 (IoChannel(2), BusFormat::Surround51)
             ]
+        );
+    }
+
+    /// Finding: the automatic sends to main follow the send rule of the
+    /// formats. With a 7.1 main, a new 5.1 group or FX return (with its
+    /// effect) is made with no send to main, and the form says so; a
+    /// stereo or 7.1 group sends to it, and a new stereo main takes the
+    /// 5.1 buses through their fold. A new 5.1 main with "Send strips to
+    /// it" leaves out a 7.1 group, and the form says so.
+    #[test]
+    fn automatic_main_sends_follow_the_formats() {
+        let mut show = empty_show();
+        let main = NewBus {
+            preset: BusPreset::Main,
+            format: BusFormat::Surround71,
+            ..NewBus::default()
+        };
+        show.apply(&add_bus(&show, main, 0))
+            .expect("the 7.1 main applies");
+        let main_id = show.buses[0].id;
+        let sends_to_main = |show: &Show| {
+            let bus = show.buses.last().expect("the new bus");
+            bus.sends.iter().any(|send| send.bus == main_id)
+        };
+        for (preset, effect) in [
+            (BusPreset::Group, None),
+            (BusPreset::FxReturn, Some(FxKind::Reverb)),
+        ] {
+            let form = NewBus {
+                preset,
+                format: BusFormat::Surround51,
+                effect,
+                ..NewBus::default()
+            };
+            assert!(main_sends_note(&show, &form).is_some_and(|note| note.contains("Main")));
+            show.apply(&add_bus(&show, form, 0))
+                .expect("the 5.1 bus applies");
+            assert!(!sends_to_main(&show), "{preset:?}: no send to the 7.1 main");
+        }
+        let five_one = show.buses[1].id;
+        assert!(!can_send(&show, StripRef::Bus(five_one), main_id));
+        for format in [BusFormat::Stereo, BusFormat::Surround71] {
+            let form = NewBus {
+                preset: BusPreset::Group,
+                format,
+                ..NewBus::default()
+            };
+            assert_eq!(main_sends_note(&show, &form), None);
+            show.apply(&add_bus(&show, form, 0))
+                .expect("the group applies");
+            assert!(sends_to_main(&show), "{format:?} sends to the 7.1 main");
+        }
+        let stereo = NewBus {
+            preset: BusPreset::Main,
+            ..NewBus::default()
+        };
+        assert_eq!(main_sends_note(&show, &stereo), None);
+        show.apply(&add_bus(&show, stereo, 0))
+            .expect("the stereo main applies");
+        let stereo_id = show.buses.last().expect("the stereo main").id;
+        assert!(show.buses[1].sends.iter().any(|send| send.bus == stereo_id));
+        let mut show = empty_show();
+        let seven = NewBus {
+            preset: BusPreset::Group,
+            format: BusFormat::Surround71,
+            ..NewBus::default()
+        };
+        show.apply(&add_bus(&show, seven, 0))
+            .expect("the 7.1 group applies");
+        let five = NewBus {
+            preset: BusPreset::Main,
+            format: BusFormat::Surround51,
+            ..NewBus::default()
+        };
+        assert!(main_sends_note(&show, &five).is_some_and(|note| note.contains("Group")));
+        show.apply(&add_bus(&show, five, 0))
+            .expect("the 5.1 main applies");
+        assert!(
+            show.buses[0].sends.is_empty(),
+            "the 7.1 group cannot feed it"
         );
     }
 

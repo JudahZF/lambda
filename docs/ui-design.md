@@ -402,7 +402,14 @@ families (`FxKind::family`) that the engine runs. Each has a mix
 parameter (`mix_percent` in the catalogue). With an effect, the one transaction adds
 the bus, named after the effect (`Reverb`, then `Reverb 2`), the effect in
 its first insert at 100 % mix, and the send to each main bus. Then the new
-bus is the active mix, so the next move raises a send to it.
+bus is the active mix, so the next move raises a send to it. The automatic
+sends to main follow the send rule of the formats: a new group or FX return
+sends only to the mains that its format can feed (the same format, or a
+mono or stereo main through the fold; any main from a mono or stereo bus),
+and "Send strips to it" leaves out a group or FX return of another surround
+format. A dim line in the form names the buses left out, before Add. The
+source picker, Paste sends and a ganged send move offer no such send
+either (`edits::can_send`).
 
 A strip that a DCA or mute group mutes says so on the line over its
 fader: `Muted · Band` beside a warn dot, with every such group's name. Its
