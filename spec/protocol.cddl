@@ -1673,9 +1673,9 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [135, renderer]                        ; SetRenderer: replaces the one with its ID;
                                               ; its objects stay; no plan
      / [136, renderer-id]                     ; RemoveRenderer: its channels name no object
-                                              ; after it; new plan
+                                              ; after it; no plan
      / [137, channel-id, ? channel-object]    ; SetChannelObject: without it, clears it;
-                                              ; new plan
+                                              ; no plan
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets

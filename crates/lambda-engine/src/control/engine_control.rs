@@ -2117,6 +2117,8 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::SetLoudnessMarks(_)
             | Edit::AddRenderer(_)
             | Edit::SetRenderer(_)
+            | Edit::RemoveRenderer(_)
+            | Edit::SetChannelObject { .. }
     )
 }
 

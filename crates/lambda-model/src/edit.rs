@@ -582,13 +582,13 @@ pub enum Edit {
     /// Removes a renderer. Each channel that names one of its objects
     /// names none after it, and loses the parameters that it had only for
     /// the object (with their scene values, MIDI bindings and soft keys).
-    /// A new plan.
+    /// No new plan: object positions drive no audio in Lambda.
     #[n(136)]
     RemoveRenderer(#[n(0)] RendererId),
     /// Sets or clears the renderer object of a channel. With an object the
     /// channel has the position parameters and the distance; without one
     /// it keeps the position parameters only while it sends to a surround
-    /// bus. A new plan.
+    /// bus. No new plan: object positions drive no audio in Lambda.
     #[n(137)]
     SetChannelObject {
         /// The channel.
