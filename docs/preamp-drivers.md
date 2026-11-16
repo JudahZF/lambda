@@ -577,9 +577,8 @@ waited in its pipe dies with it.
 
 **A driver that stops.** Its inputs read Offline, and the host voids what
 waited (an operator's 48 V press that is not confirmed ends). Its preamps
-stay in the show, and its boxes stay known until its next start. The host
-starts it again after
-1 s, then 2 s, 4 s and up to 30 s; a process that ran for a minute starts
+stay in the show. Its boxes stay known; its next start forgets those that
+the show does not name. The host starts it again after 1 s, then 2 s, 4 s and up to 30 s; a process that ran for a minute starts
 the back-off at 1 s again. After 5 starts in a minute it stays `Stopped`,
 with the reason, until the operator clicks "Start again"
 (`HostRequest::StartDriver`), which starts it with a fresh count.

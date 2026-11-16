@@ -2823,7 +2823,8 @@ the manifest's settings (key and title, key 8). A driver target's name is
   driver that sends nothing for 10 s is stopped as one that stopped, so a
   set that waited in its pipe dies with it. A driver that stops reads
   Offline (a `voided` report for each input) and stays in the show; its
-  boxes stay known until its next start. It starts again after 1 s, doubling to 30 s; after 5
+  boxes stay known, and its next start forgets those that the show does
+  not name. It starts again after 1 s, doubling to 30 s; after 5
   starts in a minute it stays stopped, with the reason, until
   `HostRequest::StartDriver`, which starts it with a fresh count.
 - *Rules for a driver target* in `Preamps`, beside the rules for every
