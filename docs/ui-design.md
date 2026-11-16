@@ -683,6 +683,19 @@ LFE; off by default). With follow pan on a post-fader send from a channel,
 a dim line says the send follows the channel, and the controls set the
 channel's position; otherwise the send's own.
 
+**Object** (`screens/object.rs`), on a channel, under its sends in the
+Sends card: the channel's direct outputs (`Direct out, post-fader: Out
+7`; with none, a dim line points to the Patch screen), then, when the show
+has renderers, a row of toggles, None and each renderer by name, one lit;
+a pick sends `SetChannelObject` with the first object number that no
+channel of that renderer uses. With an object: "Object number" (a number
+field; a number that another channel uses reads `Object 3 is Vox.` in
+warn and sends nothing), the position pad of the surround sends (the same
+pad; its loudspeakers are those of the first surround bus that the channel
+feeds, else the stereo pair, as a guide only) and Distance (0 to 1). With
+no renderer, a dim line points to Setup. The pad and Distance send
+parameter sets.
+
 "Delay unit" picks ms, m, ft or samples (one lit) for the channel alignment
 and the bus delay: one choice for both, in `View::delay`. The show always
 holds ms. Metres and feet are the distance that sound travels in the
@@ -1148,7 +1161,7 @@ goniometer of the selected tap while the Meters screen shows it
 
 Four columns. The first: the engine status, with the engine settings
 (name, workers, budget, and Apply), DSP time and the backends. The second:
-the show, the show library, "Audio and I/O" and OSC. The third: the MIDI
+the show, the show library, "Audio and I/O", OSC and Object renderers. The third: the MIDI
 map, the new binding, the MIDI inputs and the MIDI outputs. The fourth:
 network audio, plug-ins and the session.
 
@@ -1204,6 +1217,20 @@ device's true values, so nothing moves) or "Remove from show". A preamp
 of the show that no backend knows reads "Offline: no backend knows its
 input", with Remove. With no owner, a dim line says that this engine
 changes no preamp.
+
+Object renderers (`screens/setup/renderers.rs`), under OSC: each renderer
+of the show with its address, port and protocol (`192.0.2.10:4001 ·
+ADM-OSC`), then the host report's counters (`Sent 1200`, or in warn
+`Sent 1200 · 3 errors · Connection refused (os error 111)`; `Nothing
+sent` before a report), Change and Remove (a second click, "Confirm
+remove": the channels that name its objects name none after it). "+ Add
+renderer" and Change open one form: Name, Address (an IP address; any
+other text says `Not an IP address. The host does no name lookup.` and
+the button stays off), UDP port (4001 at first), Protocol (ADM-OSC, the
+only one), then "Add renderer" or Apply, and Cancel. With none, a dim line
+says what a renderer gets; when the engine's host sends no positions
+(capabilities key 62 empty), a warn line says so and that the show keeps
+them.
 
 The host settings are host requests, the same on the in-process and a
 remote link. MIDI inputs and MIDI outputs are switches, one per port that

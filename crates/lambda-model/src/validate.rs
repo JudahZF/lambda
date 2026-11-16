@@ -51,7 +51,10 @@ impl Show {
     /// name only groups that exist, the layers are in their limits and name
     /// only strips that exist, the destinations of the generator and
     /// talkback exist and occur once, the scene pointers name scenes that
-    /// exist, and each soft key's action fits a target that exists. The
+    /// exist, each soft key's action fits a target that exists, there are
+    /// at most [`crate::MAX_RENDERERS`] renderers, and each channel object
+    /// names a renderer that exists and an object that no other channel
+    /// names. The
     /// talkback input is any I/O channel: it is mono, and an input that the
     /// backend does not have reads silence.
     ///

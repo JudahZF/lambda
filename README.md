@@ -553,9 +553,19 @@ Verified by tests on Linux (x86_64):
   fold, a compressor on a 5.1 bus links its channel groups, and renders
   are bit-identical for 1, 2 and 8 workers; the median block time of a
   7.1.4 show stays under its admitted cost. A plug-in on a surround bus is
-  a placeholder. Not built: object positions to a renderer (E2); dynamics
-  kinds without a key input run their groups unlinked; nobody has
-  listened.
+  a placeholder. Not built: dynamics kinds without a key input run their
+  groups unlinked; nobody has listened. An edit that takes a channel's
+  position values away (its last surround send, the bus, the format)
+  also takes their scene values and MIDI bindings.
+- Object positions to a renderer (package E2): the show names object
+  renderers (ADM-OSC v1.0, an IP address and port; Setup, "Object
+  renderers"), and a channel names one object of one renderer (its strip
+  page: direct output, renderer, object number, the position pad and the
+  distance). The host sends each object's position as `/adm/obj/<n>/aed`
+  (the azimuth sign changed to ADM's) and its name, paced as OSC
+  feedback, with a recall's ramp and its exact target last; the host
+  report counts sends and errors per renderer. Tested only with a UDP
+  socket on loopback as the renderer: no real renderer was used.
 - Remote preamps (package F1 of the faults and console features plan),
   against a fake device only: a show holds a preamp per physical input
   (gain, pad, phantom, high-pass), and the owner's host pushes gain, pad

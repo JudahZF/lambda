@@ -726,7 +726,11 @@ fn move_to<T>(list: &mut Vec<T>, from: usize, to: u32) -> Result<(), ModelError>
 impl Show {
     /// Applies a transaction: every edit in order, then a full validation.
     /// Either the whole transaction applies or none of it: the show is
-    /// unchanged on error. The result depends only on the show and the
+    /// unchanged on error. Before the validation, the references to the
+    /// position parameters (and the distance) of each channel that no
+    /// longer has them go: scene values, MIDI bindings and soft keys. So
+    /// no edit fails because a channel's last surround send or its
+    /// renderer object went. The result depends only on the show and the
     /// edits, so every copy that applies the same edits stays equal.
     ///
     /// # Errors

@@ -1651,6 +1651,30 @@ each 20 ms (the latest value) and at most 4 datagrams at once, then one
 each 2 ms (500 a second), so a burst does not flood a small device. Sending happens on the
 worker's thread.
 
+**Object renderers.** Lambda renders no objects: a channel's audio leaves
+on a direct output, and the host sends the channel's position to an
+outside renderer, a second kind of OSC destination that the show sets
+(not a subscriber). The show lists at most 16 renderers (show key 64: ID,
+name, protocol, IP address, UDP port); a channel names at most one object
+of one renderer (channel key 37), and no two channels name one object.
+While a channel names an object it has the position parameters with no
+surround send, and the distance. The object sender (`renderers::Renderers`)
+is one more hub client on its own thread for the life of the host, as the
+OSC listener is: it follows the show deltas and sends, per object, one
+ADM-OSC v1.0 bundle (`/adm/obj/<n>/aed`, azimuth negated because ADM is
+positive to the left, and `/name` after a rename) on one connected,
+non-blocking UDP socket per renderer. It sends every present position once
+when a renderer is added or moved, a channel gets an object, or an engine
+starts, then each change; a set with a ramp moves linearly as the engine
+moves the audio, with the target last. The pace is the feedback's: one
+bundle per object each 20 ms, at most 4 datagrams at once per renderer,
+then one each 2 ms. No send runs on the control thread or the audio path,
+and none blocks. A failed send is counted; the host report (key 51) gives
+per renderer the datagrams sent, the errors and the last error, read at
+the 1 s check. The host does no name lookup. The engine declares the
+protocols in capabilities key 62. Object edits need no plan: object
+positions drive no audio here. See [osc.md](osc.md), "Object renderers".
+
 The MIDI and OSC workers are ordinary hub clients: each sends a hello,
 subscribes to a show snapshot and follows deltas. They stop before the
 engine stops.
@@ -2806,8 +2830,16 @@ a unit file and a README; it needs the glibc version that the README names.
   the nominal ones of ITU-R BS.2051-3 (upper layer at 30°; 7.1.4 upper
   layer checked against the published tables) and BS.775 for the 5.1
   surrounds at 110°. A channel has the position values only while it
-  sends to a surround bus, and a send has its own only while its bus is
-  one, so old shows keep their parameter lists and scenes. A stereo source
+  sends to a surround bus or names a renderer object (E2), and a send has
+  its own only while its bus is one, so old shows keep their parameter
+  lists and scenes. An edit that takes a channel's position values away
+  (its last surround send, the bus, the bus format, the object or the
+  renderer) also removes their scene values, MIDI bindings and soft keys
+  in the same transaction (`Show::apply`); the channel keeps the values.
+  Before 16 November 2026 such an edit failed validation when a scene or
+  a binding held one (review of E1). Presets and templates hold no
+  position values, and OSC stores no map (an address resolves when it
+  arrives). A stereo source
   into LCR is balanced on L and R and gives C nothing; at centre share 0 a
   mono send into LCR is bit-identical to the same send into a stereo bus,
   but a post-fader send that follows the channel's pan reaches LCR through
@@ -2819,9 +2851,32 @@ a unit file and a README; it needs the glibc version that the README names.
   unlinked. A metered tap on a surround bus measures the fold, with no
   per-channel BS.1770 weights. OSC reaches the channel's position values
   (`position/...` keys); a send's position and LFE level are reachable by
-  MIDI and clients but not by OSC, as a send's pan is not. Not done:
-  object positions to a renderer (E2), bass management, a plug-in per
-  channel pair on a surround bus, a surround channel input.
+  MIDI and clients but not by OSC, as a send's pan is not. Not done: bass
+  management, a plug-in per channel pair on a surround bus, a surround
+  channel input.
+
+- Object positions to a renderer (16 November 2026, the faults and console
+  features plan, E2). The format is ADM-OSC v1.0, the living standard of
+  16 October 2026 (immersive-audio-live.github.io/ADM-OSC), checked on 14
+  November 2026: `/adm/obj/<n>/aed` (`fff`; azimuth -180 to 180, positive
+  to the left; elevation positive up; distance 0 to 1) and `/name` (`s`,
+  128 characters at most), in one bundle per object, time tag
+  "immediately". ADM-OSC's minimum sender sends `aed` or `xyz`; Lambda
+  sends `aed` only. It never sends `gain` or `mute` (the fader and mute act
+  on the audio that Lambda sends) and does not read the renderer's query
+  replies. Divergence, centre share and spread are not sent: ADM-OSC has
+  no such values. Removing a renderer clears its channels' objects; it is
+  not refused. The address is an IP address with no name lookup, so the
+  host never waits for DNS. The worker follows the show as a hub client,
+  so it sees what clients see: a ramp is reproduced from the set's ramp
+  time, linearly, as `control::ramp` moves the audio. Distance is a
+  channel parameter (35) stored with the object, absent at 1; the model
+  numbers taken are show key 64, channel key 37, edits 134 to 137, errors
+  133 and 134, object-ref 51, capability key 62 and host-report key 51.
+  The tests use a loopback socket as the renderer; no real renderer was
+  used. Not done: other renderer protocols (the enum leaves room; the
+  native d&b DS100 addresses are not verified), Cartesian `xyz`, `w`
+  (extent), and reading a renderer's replies.
 
 - v1 has channel direct outputs at the pre-insert, pre-fader and
   post-fader taps (section 5). Output sources are buses, the cue bus and
