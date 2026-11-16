@@ -35,6 +35,10 @@ through the control protocol. The repository was spelled `lamda` until
   preamp control. Status: built on 16 November 2026 on the branch
   `t3/assess-mixer-product-gaps`, with what is not done in the plan's
   status section. No audio hardware, stage box or renderer was used.
+- [Preamp driver packages plan](plans/2026-11-16-lambda-preamp-driver-packages-plan.html):
+  a driver process for each family of stage boxes, installed as a folder,
+  with the safety rules kept in the host. Status: draft 6 of 16 November
+  2026, reviewed in five rounds by three models, not built.
 - [Quanta product split](../plans/2026-10-02-quanta-product-split.html)
  : Lambda owns all mixing
   and effects, including later effects racks and bus placement across
