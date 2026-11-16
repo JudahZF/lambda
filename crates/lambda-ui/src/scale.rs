@@ -185,6 +185,13 @@ impl Scale {
         curve: Curve::Linear,
         format: Format::Degrees,
     };
+    /// The distance of a renderer object, normalised.
+    pub const DISTANCE: Self = Self {
+        min: *range::DISTANCE.start(),
+        max: *range::DISTANCE.end(),
+        curve: Curve::Linear,
+        format: Format::Plain,
+    };
     /// Pan or balance.
     pub const PAN: Self = Self {
         min: *range::PAN.start(),

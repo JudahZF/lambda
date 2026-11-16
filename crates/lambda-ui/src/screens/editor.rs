@@ -1483,6 +1483,11 @@ fn sends(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect)
                 send_controls(ui, cx, strip, send, &name, None, pan);
                 crate::screens::surround::send_controls(ui, cx, show, strip, send);
             }
+            if let StripRef::Channel(id) = strip
+                && let Ok(channel) = show.channel(id)
+            {
+                crate::screens::object::controls(ui, cx, show, channel);
+            }
         });
 }
 
