@@ -613,14 +613,26 @@ Under the header, the reasons of a rejection that names the strip.
 Then, on a channel, the preamp part (`screens/preamp.rs`; architecture
 §8.10). It shows the remote preamp of the input of the active source (A
 or B, the one in use; a stereo channel, its first input): the host report
-says which inputs each known target feeds, and the show holds at most one
-preamp per target. With none it reads "Preamp  Digital trim only". Else a
+says which inputs each known target feeds, a driver preamp's link names
+them too, and the show holds at most one preamp per target. With none it
+reads "Preamp  Digital trim only". A driver preamp that the host does not
+report stays in the show and reads why, in warn, after its name
+(`ah-dt · 1234 · In 3`, or with the driver's title once the driver is
+installed): "Driver ah-dt is not installed", "Driver ah-dt is off" (also
+when its package changed), "Driver ah-dt cannot run here", "Driver ah-dt
+is starting", "Driver ah-dt has stopped", or, while it runs, "Driver ah-dt
+does not find 1234" (the device ID: the show holds no device name). Under
+it the show's values in words, faint (`gain 40.0 dB, pad out, 48 V off`),
+the trim, and a note that the show keeps the preamp. Else a
 title row (`Preamp`, the target's name, `Offline` in warn or `Read-only`
 in dim, and `Shared: this input feeds 2 channels` when more than one
 channel uses the input), then Gain with − and + in the device's steps and
 the reading (`39.6 dB`), Pad, 48V, and HPF with − and + and the
 frequency while it is on. The values are the device's true values from
-the host report; a device may clamp what the show holds. 48V needs a
+the host report; a device may clamp what the show holds, and a gain that is
+not one of the offered steps shows as the box reports it (`40.3 dB`). A
+driver target's name is the driver's title, then the host's name of the
+target (`Allen & Heath DT · DT168 · Input 3`). 48V needs a
 press held for one second: the button fills from the left as the press
 goes on, and only then sends; a click alone does nothing, and a key never
 holds it. The press counts only while the pointer stays on the button: a
@@ -1172,7 +1184,7 @@ Four columns. The first: the engine status, with the engine settings
 (name, workers, budget, and Apply), DSP time and the backends. The second:
 the show, the show library, "Audio and I/O", OSC and Object renderers. The third: the MIDI
 map, the new binding, the MIDI inputs and the MIDI outputs. The fourth:
-network audio, plug-ins and the session.
+network audio, plug-ins, the preamp drivers and the session.
 
 A MIDI map row says what the binding does in words: "Ch 1  CC 7 → Kick
 fader", "Ch 1  CC 20 → toggle bypass, Compressor on Vox insert 2", "Ch 1
@@ -1224,7 +1236,27 @@ switch that sends the whole new owner list (`HostChange::PreampOwner`):
 only the owner changes a preamp; and "Add to show" (a preamp with the
 device's true values, so nothing moves) or "Remove from show". A preamp
 of the show that no backend knows reads "Offline: no backend knows its
-input", with Remove. With no owner, a dim line says that this engine
+input", with Remove; a driver preamp reads why instead, in the words of
+the strip page. An input whose offer the host refuses (the offer's own
+check, or the driver's list of bad offers) has no "Add to show" and a warn
+line with the fault: "Its offer has more than 8 gain spans: it takes no
+value and cannot be added." (also "a value that is not a number", "limits
+in the wrong order", "a gain step that is not valid", "more than 512 gain
+values"). A driver target is named by the driver's title and the host's
+name of the target, and lists no inputs on its first row: its link does.
+A driver preamp of the show then has "Feeds" with a picker of its link
+(`In 3`, or "Not linked" with the warn hint "Link it to the input that
+carries its audio."). The picker opens a list of the engine inputs by
+their patch names, each with the channels that it feeds, or "linked to"
+the preamp that has it; the linked inputs are lit, and a click adds an
+input or takes it out (`SetPreampLink`, the whole new link). An input of
+another preamp stays in the list: the engine refuses it, and the notice
+says "Input 3 is already linked to another preamp". Every preamp of the
+show has "Move to…": it opens, first, the warn line "Lambda then owns the
+input of the new device and sends gain and pad; 48 V stays as the box has
+it.", then the free targets (no preamp names them, the offer is good, and
+a preamp with a link moves only to a driver target); a click sends
+`MovePreamp`. With no owner, a dim line says that this engine
 changes no preamp.
 
 Object renderers (`screens/setup/renderers.rs`), under OSC: each renderer
@@ -1260,8 +1292,28 @@ warning token), a "Clear" per class and "Clear all costs", each on a
 second click ("Confirm clear"); the screen reads the settings again
 after it. With none: "None stored: admission does not count plug-in
 CPU." One line of help: an imported cost can refuse a show, and clearing
-one starts a new session; a learned cost only warns. The session has
-"Restart the engine". A
+one starts a new session; a learned cost only warns.
+
+Preamp drivers (`screens/setup/drivers.rs`) follow: each installed driver
+of the host report with its title, then its name and version (`ah-dt
+0.1.0`), a state with a dot (Off, Starting, Running, Stopped, "Cannot run")
+and its action. Above the list, one dim line: "A driver is a program that
+runs with the engine's rights. Turn on only drivers that you trust." "Turn
+on" needs a second click ("Confirm turn on", with the warn line "Turning
+it on runs its program with the engine's rights. Esc cancels."); "Turn
+off" is one click; each is `HostChange::DriverOn`. A driver that cannot
+run has "Turn on" off. Why a driver does not run is a warn line: "Changed
+since it was turned on: turn it on again to run the new files.", "Not for
+this platform or protocol: <reason>.", "Stopped: <reason>."; a stopped one
+also has "Start again" (`HostRequest::StartDriver`). Its counters, when not
+0, are one line (`2 dropped · 1 gains off the offer · started 3 times`;
+the starts from 2), in warn when it dropped a value or a gain was off the
+offer. Each text setting that the host settings hold for the driver has a
+field, labelled by its key; a change is sent (`HostChange::DriverSetting`)
+when the field is committed (Enter, or the focus leaves it), not on each
+key, and Esc drops it. With no driver installed, one line: "No driver is
+installed. To install one, copy its folder into <data
+directory>/preamp-drivers/." The session has "Restart the engine". A
 change that starts a new session (workers, budget, a new rate, the block
 size, the extra devices, a rack time, the plug-in worker cap, a reset of the rack times or an interface of the running clock, a restart) needs a second
 click and says that audio stops for a moment; Esc cancels. Under each
@@ -1420,6 +1472,9 @@ Compressor` (a plug-in's own name), what it does (`Safe`, `Not safe`,
   not exist yet), and soft keys on MIDI controllers (the MIDI map binds the
   same actions).
 - A keyboard map of the operator's own.
+- Preamp driver settings that the host settings do not hold yet: the host
+  report does not list a driver's setting keys from its manifest, so a
+  field shows only once a value is stored.
 - Remote preamps: a gain slider (− and + step the device's values), a
   preamp part for each input of a stereo channel, identify, and the two
   values (analogue gain and digital compensation) that gain compensation
