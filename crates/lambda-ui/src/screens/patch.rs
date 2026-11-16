@@ -209,12 +209,14 @@ pub fn port_names<'a>(show: &Show, caps: Option<&'a Capabilities>) -> (&'a [Stri
 }
 
 /// The first channels that an object of `format` can take of `count`:
-/// every channel for mono, every pair for stereo, every run of its channel
-/// count for a surround bus.
+/// every channel for mono, every pair for stereo, and for a surround bus
+/// every channel from which its channels fit, so it can take any free run
+/// (a 5.1 bus on Out 3–8 beside a stereo bus on Out 1–2).
 pub fn starts(count: u16, format: impl Into<BusFormat>) -> impl Iterator<Item = IoChannel> {
     let size = format_channels(format.into());
+    let step = if size > 2 { 1 } else { size };
     (0..count)
-        .step_by(usize::from(size))
+        .step_by(usize::from(step))
         .filter(move |first| u32::from(*first) + u32::from(size) <= u32::from(count))
         .map(IoChannel)
 }

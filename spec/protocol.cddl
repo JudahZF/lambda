@@ -1603,7 +1603,7 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [14, bus-id, bus-profile]              ; SetBusProfile
      / [15, input-patch]                      ; PatchInput
      / [16, channel-id, source-side]          ; UnpatchInput
-     / [17, output-patch]                     ; PatchOutput
+     / [17, output-patch]                     ; PatchOutput; no group keeps the replaced entry's
      / [18, io-channel]                       ; UnpatchOutput
      / [19, cue-source]                       ; SetCueSource
      / [20, rate]                             ; SetRate

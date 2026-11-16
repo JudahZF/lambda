@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
 
-use lambda_dsp::{BusFormat, FxKind, ParamId, Width};
+use lambda_dsp::{BusFormat, FxKind, ParamId, SampleRate, Width};
 use lambda_model::{
     AlignmentGroupId, BusId, BusParam, ChannelParam, CueParam, CueSource, DirectTap, FxId,
     FxInstance, GeneratorParam, OutputSource, ParamRef, ParamValue, PluginFx, PluginPlatform,
@@ -99,16 +99,23 @@ pub(super) struct StripPlan {
     /// if the side is not patched or does not fit in the I/O.
     pub(super) inputs: [Option<usize>; 2],
     /// The latency from the I/O input to the taps of the strip, in frames:
-    /// the real delay of the audio there.
+    /// the real delay of the audio there, `heard_input` plus the latency
+    /// of the inserts.
     pub(super) latency: u32,
-    /// The latency that alignment counts at the taps of the strip: `latency`
-    /// less the latency of uncompensated FX (architecture section 5,
-    /// "Compensation off"). Bus arrivals, outputs and the cue bus align to
-    /// it; side-chain keys and fills use `latency`.
+    /// The latency that alignment counts at the taps of the strip:
+    /// `input_latency` plus the latency of the inserts less that of
+    /// uncompensated FX (architecture section 5, "Compensation off"). Bus
+    /// arrivals, outputs and the cue bus align to it; side-chain keys and
+    /// fills use `latency`.
     pub(super) aligned: u32,
-    /// The latency from the I/O input to the pre-insert tap, in frames: 0
-    /// for a channel, the arrival latency of its sources for a bus.
+    /// The latency that alignment counts at the pre-insert tap, in frames:
+    /// 0 for a channel, the arrival latency of its sources for a bus.
     pub(super) input_latency: u32,
+    /// The real latency at the pre-insert tap, in frames: 0 for a channel;
+    /// for a bus, the real latency of its latest source after its
+    /// compensation delay. It is over `input_latency` when an
+    /// uncompensated FX lies upstream.
+    pub(super) heard_input: u32,
     /// The compensation delay of the strip's path into the cue bus (solo,
     /// or idle source), in frames. Zero when no output plays the cue bus.
     pub(super) cue_delay: u32,
@@ -235,6 +242,9 @@ pub(super) struct SourcePlan {
     pub(super) pre_delay: u32,
     /// True if a pre-fader tap is the pre-insert tap.
     pub(super) pre_insert: bool,
+    /// True if the source reads the pre-insert tap now: its send uses the
+    /// pre-fader tap and `pre_insert` is true.
+    pub(super) before_inserts: bool,
 }
 
 impl SourcePlan {
@@ -406,36 +416,7 @@ impl Layout {
         let keys = key_plans(show, config, &index, &mut strips, &mut fx, &racks);
         let level = levels(channels, &feeds, &keys);
 
-        // The arrival latency of a bus is that of its latest source at the
-        // tap that the source uses now. A pre-insert tap has the strip's
-        // input latency. Each source keeps the delay of both of its taps; a
-        // tap that is later than the arrival gets no delay. A tap change
-        // that moves the alignment makes a new plan
-        // ([`Plan::tap_moves_alignment`](super::Plan::tap_moves_alignment)).
-        let mut sources = Vec::new();
-        let mut source_index = HashMap::new();
-        for (bus, plan) in show.buses.iter().zip(channels..) {
-            let start = sources.len();
-            let pre_insert = bus.pre_point == PreFaderPoint::BeforeInserts;
-            for &from in &feeds[plan] {
-                source_index.insert((strips[from].strip, bus.id), sources.len());
-                let pre_latency = if pre_insert {
-                    strips[from].pre_insert = true;
-                    strips[from].input_latency
-                } else {
-                    strips[from].aligned
-                };
-                sources.push(SourcePlan {
-                    from,
-                    bus: bus.id,
-                    to: plan,
-                    delay: arrival[plan].saturating_sub(strips[from].aligned),
-                    pre_delay: arrival[plan].saturating_sub(pre_latency),
-                    pre_insert,
-                });
-            }
-            strips[plan].sources = start..sources.len();
-        }
+        let (sources, source_index) = source_plans(show, channels, &taps, &arrival, &mut strips);
 
         let mut outputs = patch(show, config, &index, &mut strips);
         let cue_idle = match show.cue.idle {
@@ -462,6 +443,8 @@ impl Layout {
             keys: &keys,
             outputs: &outputs,
             signals: &signals,
+            rate: config.rate,
+            block: u32::from(config.block.get()),
         };
         let mut costs: Vec<Vec<TaskCost>> = (layers.iter())
             .map(|layer| (layer.iter().map(|job| job_cost(job, &plans, cue_idle))).collect())
@@ -602,6 +585,7 @@ fn strip_plans(
             latency,
             aligned: latency - excluded,
             input_latency: 0,
+            heard_input: 0,
             cue_delay: 0,
             pre_insert: false,
             sends: !view.sends().is_empty(),
@@ -690,7 +674,14 @@ pub(super) const fn side_index(side: SourceSide) -> usize {
 /// it, and adds the arrival latency to the bus's own latency. Depth 1 is a
 /// bus fed by channels only, or by nothing. `feeds` holds the sources of
 /// each bus, with true for a source that the bus takes before the sending
-/// strip's inserts: its aligned latency is the strip's input latency.
+/// strip's inserts: its latency is that of the strip's pre-insert tap.
+///
+/// The aligned arrival is the latest aligned latency of the sources. Each
+/// source is delayed to it, so it really arrives as late as it is over
+/// its aligned latency (uncompensated FX upstream): the real arrival
+/// ([`StripPlan::heard_input`]) is the latest of those, and the bus's real
+/// latency grows by it. So the real latency carries through a chain of
+/// buses of any depth apart from the aligned one.
 fn visit(
     bus: usize,
     feeds: &[Vec<(usize, bool)>],
@@ -706,23 +697,73 @@ fn visit(
     depth[bus] = 1;
     let mut level = 1;
     let mut latest = 0;
+    let mut late = 0;
     for &(from, before_inserts) in &feeds[bus] {
         if from >= channels {
             visit(from, feeds, channels, strips, depth, arrival);
             level = level.max(depth[from] + 1);
         }
-        let tap = if before_inserts {
-            strips[from].input_latency
+        let strip = &strips[from];
+        let (aligned, heard) = if before_inserts {
+            (strip.input_latency, strip.heard_input)
         } else {
-            strips[from].aligned
+            (strip.aligned, strip.latency)
         };
-        latest = latest.max(tap);
+        latest = latest.max(aligned);
+        late = late.max(heard.saturating_sub(aligned));
     }
     depth[bus] = level;
     arrival[bus] = latest;
-    strips[bus].latency += latest;
+    strips[bus].latency += latest + late;
     strips[bus].aligned += latest;
     strips[bus].input_latency = latest;
+    strips[bus].heard_input = latest + late;
+}
+
+/// The sources of every bus, by bus then in source order, and their index
+/// by (sending strip, bus). `taps` holds the sources of each bus with true
+/// for a source that reads the pre-insert tap now; `arrival` the arrival
+/// latency of each bus.
+///
+/// The arrival latency of a bus is that of its latest source at the tap
+/// that the source uses now. A pre-insert tap has the strip's input
+/// latency. Each source keeps the delay of both of its taps; a tap that is
+/// later than the arrival gets no delay. A tap change that moves the send
+/// in time makes a new plan
+/// ([`Plan::tap_moves_alignment`](super::Plan::tap_moves_alignment)).
+fn source_plans(
+    show: &Show,
+    channels: usize,
+    taps: &[Vec<(usize, bool)>],
+    arrival: &[u32],
+    strips: &mut [StripPlan],
+) -> (Vec<SourcePlan>, HashMap<(StripRef, BusId), usize>) {
+    let mut sources = Vec::new();
+    let mut source_index = HashMap::new();
+    for (bus, plan) in show.buses.iter().zip(channels..) {
+        let start = sources.len();
+        let pre_insert = bus.pre_point == PreFaderPoint::BeforeInserts;
+        for &(from, before_inserts) in &taps[plan] {
+            source_index.insert((strips[from].strip, bus.id), sources.len());
+            let pre_latency = if pre_insert {
+                strips[from].pre_insert = true;
+                strips[from].input_latency
+            } else {
+                strips[from].aligned
+            };
+            sources.push(SourcePlan {
+                from,
+                bus: bus.id,
+                to: plan,
+                delay: arrival[plan].saturating_sub(strips[from].aligned),
+                pre_delay: arrival[plan].saturating_sub(pre_latency),
+                pre_insert,
+                before_inserts,
+            });
+        }
+        strips[plan].sources = start..sources.len();
+    }
+    (sources, source_index)
 }
 
 /// Sets the layer of each rack: the layer of its strip's task.
@@ -744,7 +785,8 @@ fn set_rack_layers(layers: &[Vec<Job>], racks: &mut [RackPlan]) {
 /// The side-chain keys that run, by keyed strip then insert order. A key
 /// runs on an active kernel of a kind that takes a key, from a strip of the
 /// plan. Each gets the delay that aligns its tap with the audio at the
-/// instance, or the lag of a tap that is later than the audio. A key from
+/// instance, or the lag of a tap that is later than the audio. Both sides
+/// count their real latency, uncompensated FX included. A key from
 /// the pre-insert tap makes the key strip keep that tap.
 fn key_plans(
     show: &Show,
@@ -768,8 +810,8 @@ fn key_plans(
             let Some(&from) = index.get(&source.strip) else {
                 continue;
             };
-            // The latency of the audio at the instance: the strip input,
-            // the kernels and the racks before it.
+            // The real latency of the audio at the instance: the strip
+            // input, the kernels and the racks before it.
             let kernels: u32 = (fx[inserts.start..position].iter())
                 .filter(|before| before.active && before.kind.has_kernel())
                 .map(|before| before.kind.latency(config.rate))
@@ -778,11 +820,11 @@ fn key_plans(
                 .filter(|rack| rack.fx.end <= position)
                 .map(|rack| u32::from(config.block.get()).saturating_add(rack.reserve))
                 .sum();
-            let audio = strips[strip].input_latency + kernels + rack_latency;
+            let audio = strips[strip].heard_input + kernels + rack_latency;
             let tap = match source.tap {
                 DirectTap::PreInsert => {
                     strips[from].pre_insert = true;
-                    strips[from].input_latency
+                    strips[from].heard_input
                 }
                 DirectTap::PreFader | DirectTap::PostFader => strips[from].latency,
             };
@@ -1179,6 +1221,9 @@ struct Plans<'a> {
     keys: &'a [KeyPlan],
     outputs: &'a [OutputPlan],
     signals: &'a SignalsPlan,
+    rate: SampleRate,
+    /// The block size in frames.
+    block: u32,
 }
 
 /// The cost items of one task. A rack's insert costs two sources (its dry
@@ -1192,6 +1237,10 @@ struct Plans<'a> {
 /// covers each delay channel and each gain of the panner), each fold
 /// (one source per channel of the bus), and each FX instance as one kernel
 /// per channel group with a fold for a keyed kind.
+///
+/// Each compensation delay also costs its stages past the first
+/// ([`stage_cost`]): bus sources, outputs, keys, rack delays and the cue
+/// delays.
 fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
     let Plans {
         strips,
@@ -1201,6 +1250,8 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
         keys,
         outputs,
         signals,
+        rate,
+        block,
     } = *plans;
     let mut ops = Vec::new();
     let strip_ops = |ops: &mut Vec<OpCount>, strip: &StripPlan| {
@@ -1211,6 +1262,7 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
             }
             if let Some(key) = insert.key {
                 add(ops, Op::Source(keys[key].width), 1);
+                stage_cost(ops, rate, keys[key].width.channels(), keys[key].delay);
                 let from = &strips[keys[key].from];
                 if from.format.is_surround() {
                     add(ops, wide_op(WideOp::Source, from.format.channels()), 1);
@@ -1222,6 +1274,12 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
             Op::Source(strip.width),
             2 * racks[strip.racks.clone()].len(),
         );
+        // The wet delay holds the reserve, the dry delay the block too.
+        for rack in &racks[strip.racks.clone()] {
+            stage_cost(ops, rate, strip.width.channels(), rack.reserve);
+            let dry = block.saturating_add(rack.reserve);
+            stage_cost(ops, rate, strip.width.channels(), dry);
+        }
         if strip.pre_insert {
             add(ops, Op::IoChannel, strip.format.channels());
         }
@@ -1241,7 +1299,12 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
             strip_ops(&mut ops, &strips[*bus]);
             add(&mut ops, strip_op(WideOp::BusInput, to), 1);
             for source in &sources[strips[*bus].sources.clone()] {
-                source_cost(&mut ops, &strips[source.from], to);
+                let from = &strips[source.from];
+                source_cost(&mut ops, from, to);
+                // The delay has a line per channel of the tapped signal: a
+                // mono strip's panned tap has two.
+                let channels = from.format.channels().max(2);
+                stage_cost(&mut ops, rate, channels, source.capacity());
             }
             let Reads {
                 generator,
@@ -1266,7 +1329,7 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
                 usize::from(signals.talkback.is_some()),
             );
         }
-        Job::Cue => cue_cost(&mut ops, strips, cue_idle),
+        Job::Cue => cue_cost(&mut ops, strips, cue_idle, rate),
         Job::Outputs(range) => {
             // A source op covers the copy and the compensation delay.
             for output in &outputs[range.clone()] {
@@ -1277,11 +1340,28 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cue_idle: Option<usize>) -> TaskCost {
                         channels => wide_op(WideOp::Source, channels),
                     };
                     add(&mut ops, op, 1);
+                    stage_cost(&mut ops, rate, output.channels, output.delay);
                 }
             }
         }
     }
     TaskCost { ops }
+}
+
+/// Adds the stages of a compensation delay of `frames` on `channels`
+/// channels past the first: the source op that covers the delay measures
+/// one 10 ms stage. Each further stage costs one bus input op per channel:
+/// that op measures one delay line per channel (a 680 ms ring) with trim
+/// and polarity, so it bounds one stage, and the calibration table needs
+/// no new entry.
+fn stage_cost(ops: &mut Vec<OpCount>, rate: SampleRate, channels: usize, frames: u32) {
+    let extra = super::state::Compensation::stages(rate, frames) - 1;
+    let op = match channels {
+        1 => Op::BusInput(Width::Mono),
+        2 => Op::BusInput(Width::Stereo),
+        channels => wide_op(WideOp::BusInput, channels),
+    };
+    add(ops, op, extra);
 }
 
 /// The cost items of the output assembly: one copy per patched output
@@ -1298,7 +1378,12 @@ fn assembly_cost(outputs: &[OutputPlan]) -> TaskCost {
 
 /// The cost items of the cue task: any strip may be soloed without a
 /// compile, so every strip counts, with the fold of a surround bus.
-fn cue_cost(ops: &mut Vec<OpCount>, strips: &[StripPlan], cue_idle: Option<usize>) {
+fn cue_cost(
+    ops: &mut Vec<OpCount>,
+    strips: &[StripPlan],
+    cue_idle: Option<usize>,
+    rate: SampleRate,
+) {
     // Any strip may be soloed without a compile. A channel may solo
     // its stereo AFL tap; a bus solos at its width.
     for strip in strips {
@@ -1307,6 +1392,7 @@ fn cue_cost(ops: &mut Vec<OpCount>, strips: &[StripPlan], cue_idle: Option<usize
             StripRef::Bus(_) => strip.width,
         };
         add(ops, Op::Source(width), 1);
+        stage_cost(ops, rate, 2, strip.cue_delay);
         // A surround bus plays its fold.
         if strip.format.is_surround() {
             add(ops, wide_op(WideOp::Source, strip.format.channels()), 1);
@@ -1314,6 +1400,7 @@ fn cue_cost(ops: &mut Vec<OpCount>, strips: &[StripPlan], cue_idle: Option<usize
     }
     if let Some(idle) = cue_idle {
         add(ops, Op::Source(Width::Stereo), 1);
+        stage_cost(ops, rate, 2, strips[idle].cue_delay);
         if strips[idle].format.is_surround() {
             add(
                 ops,

@@ -391,7 +391,9 @@ stereo channel takes the next free pair. Channels past the last free input
 stay unpatched. The add-bus form starts on Main when the show has no main
 bus, else on Aux. Its Format row offers the formats that the engine runs
 (`Capabilities::bus_formats`): Mono, Stereo, LCR, 5.1, 7.1, 5.1.4, 7.1.4;
-"Patch outputs" then takes the first free run of that many outputs. For a main bus, "Send strips to it" adds a post-fader
+"Patch outputs" then takes the first free run of that many outputs, at
+any start (a 5.1 main on Out 3–8 beside a stereo main on Out 1–2); the
+output pickers offer every such start too. For a main bus, "Send strips to it" adds a post-fader
 send from every channel, group and FX return that sends to no main bus,
 and "Patch outputs" patches it to the first free outputs. Both are on, and
 everything goes in one transaction. For an FX return, "Effect" offers None
@@ -400,7 +402,14 @@ families (`FxKind::family`) that the engine runs. Each has a mix
 parameter (`mix_percent` in the catalogue). With an effect, the one transaction adds
 the bus, named after the effect (`Reverb`, then `Reverb 2`), the effect in
 its first insert at 100 % mix, and the send to each main bus. Then the new
-bus is the active mix, so the next move raises a send to it.
+bus is the active mix, so the next move raises a send to it. The automatic
+sends to main follow the send rule of the formats: a new group or FX return
+sends only to the mains that its format can feed (the same format, or a
+mono or stereo main through the fold; any main from a mono or stereo bus),
+and "Send strips to it" leaves out a group or FX return of another surround
+format. A dim line in the form names the buses left out, before Add. The
+source picker, Paste sends and a ganged send move offer no such send
+either (`edits::can_send`).
 
 A strip that a DCA or mute group mutes says so on the line over its
 fader: `Muted · Band` beside a warn dot, with every such group's name. Its
@@ -1292,8 +1301,10 @@ Add group makes `Group N`, up to 16. While the show has a group, each
 output in the lists has a group picker after its output picker (and
 meter): `Default` in dim, or the group's name. It opens a popover of the
 groups; a pick sends one `SetOutputGroup`. A moved output and a new tap of
-a direct output keep the output's group; a new patch from the matrix is
-in the default group.
+a direct output keep the output's group; a patch from the matrix that
+replaces the source of an output keeps the output's group too (the
+model's rule for `PatchOutput`), and a patch on a new output is in the
+default group.
 
 The matrix has two grids in scroll areas: channels against backend inputs
 (Source A or B, chosen over the grid), and output sources (buses, the cue
@@ -1301,7 +1312,10 @@ bus, the direct outputs in use) against backend outputs. The row names and
 the column numbers stay in view. A cross point is a 22 px cell: accent when
 patched, dim when patched on the side the channel does not play, a dim dot
 when the I/O channel feeds or is fed by another row. A stereo row has one
-cell per pair. A click patches or removes; a press and a drag down the grid
+cell per pair. A surround row can start at any output where its channels
+fit, so it has one cell per column, its patched range one accent cell
+over its columns; a click patches it from that column, or from the last
+column where it fits. A click patches or removes; a press and a drag down the grid
 patches the rows one to one to the next channels, in one transaction. An
 output patch that replaces another source names it and waits for Replace.
 

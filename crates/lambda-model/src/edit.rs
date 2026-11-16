@@ -191,7 +191,10 @@ pub enum Edit {
         side: SourceSide,
     },
     /// Patches a source to outputs. Removes every earlier output patch that
-    /// uses one of the same output channels.
+    /// uses one of the same output channels. A patch that names no group
+    /// and replaces the entry at the same first output keeps that entry's
+    /// alignment group (the group belongs to the output); `SetOutputGroup`
+    /// moves it.
     #[n(17)]
     PatchOutput(#[n(0)] OutputPatch),
     /// Removes the output patch that feeds this output channel, if there is
@@ -851,9 +854,15 @@ impl Show {
                 Ok(())
             }
             Edit::PatchOutput(patch) => {
+                let kept = (self.patch.outputs.iter())
+                    .find(|entry| entry.output == patch.output)
+                    .and_then(|entry| entry.group);
                 let used = self.output_width(patch.source);
                 self.unpatch_outputs(patch.output, used);
-                self.patch.outputs.push(*patch);
+                self.patch.outputs.push(OutputPatch {
+                    group: patch.group.or(kept),
+                    ..*patch
+                });
                 Ok(())
             }
             Edit::UnpatchOutput(channel) => {

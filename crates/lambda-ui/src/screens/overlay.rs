@@ -21,7 +21,7 @@ use crate::app::{Armed, Command, Cx, Overlay, PairingAction, PairingRequest, Scr
 use crate::edits;
 use crate::edits::{
     NewBus, NewChannels, SendForm, add_bus, add_channels, can_send, create_fx, create_plugin,
-    remove_strip, return_effects,
+    main_sends_note, remove_strip, return_effects,
 };
 use crate::scale::{Curve, Format, Scale};
 use crate::screens::editor::{PALETTE, kind_text};
@@ -423,6 +423,9 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
                 }
             }
         });
+    }
+    if let Some(words) = main_sends_note(show, form) {
+        note(ui, &words, Token::Dim);
     }
     let outputs =
         active_backend(show, cx.mirror.capabilities()).map_or(0, |backend| backend.outputs);

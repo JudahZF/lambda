@@ -1233,6 +1233,53 @@ fn a_disabled_insert_between_two_plugins_does_not_split_their_rack() {
     }
 }
 
+/// Re-check (architecture 5.1 and section 5, "Compensation off"): in a
+/// rack with an enabled plug-in and a disabled one (a slot that is off),
+/// alignment leaves out the reserve of each uncompensated plug-in, the
+/// disabled one included, and the rack's block only when both are
+/// uncompensated. An enable or a disable moves no latency.
+#[test]
+fn compensation_off_in_a_rack_with_a_disabled_plugin() {
+    use lambda_model::{PluginPlatform, PluginRef};
+
+    let block = u32::from(FRAMES);
+    // (A uncompensated, B uncompensated) → aligned latency; A has reserve
+    // 4, B reserve 2; the real latency is always one block and 6.
+    for (a_off, b_off, aligned) in [
+        (true, false, block + 2),
+        (false, true, block + 4),
+        (true, true, 0),
+        (false, false, block + 6),
+    ] {
+        for b_disabled in [true, false] {
+            let mut show = new_show();
+            add_channel(&mut show, Width::Mono, 0);
+            for (index, (reserve, uncompensated)) in
+                [(4, a_off), (2, b_off)].into_iter().enumerate()
+            {
+                let reference = PluginRef {
+                    class_id: "C1".into(),
+                    name: "P".into(),
+                    platform: PluginPlatform::Native,
+                    ..PluginRef::default()
+                };
+                let mut fx = FxInstance::plugin(FxId::generate(), Width::Mono, reference);
+                fx.plugin.as_mut().unwrap().reserve = reserve;
+                fx.uncompensated = uncompensated;
+                fx.disabled = index == 1 && b_disabled;
+                show.channels[0].inserts[index] = Some(fx.id);
+                show.fx.push(fx);
+            }
+            show.validate().expect("valid");
+            let layout = Layout::new(&show, plan_config(1, 1), crate::FxKinds::ALL);
+            let strip = &layout.strips[0];
+            let case = (a_off, b_off, b_disabled);
+            assert_eq!(strip.latency, block + 6, "{case:?}");
+            assert_eq!(strip.aligned, aligned, "{case:?}");
+        }
+    }
+}
+
 /// Meter slots (architecture section 5.2, "Metered taps"): a stereo tap
 /// keeps its sides apart in its ring, a mono tap writes its signal on both
 /// sides, a slot whose tap the plan lacks pushes silence of the same length

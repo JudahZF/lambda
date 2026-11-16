@@ -268,8 +268,9 @@ struct Handover {
     /// Old source indices that this plan leaves out (a removed send): their
     /// gates close.
     sends: Vec<usize>,
-    /// Old output entry indices that this plan leaves out (unpatched, or a
-    /// new source on the output): they fade out.
+    /// Old output entry indices that do not carry: this plan leaves them
+    /// out (unpatched, or a new source on the output), or their delay
+    /// changes its stage count. They fade out; a new entry fades in.
     outputs: Vec<usize>,
     /// Frames from the request to the install: the longest of the strip
     /// fade with the flush of the old delays that read a faded strip and
@@ -307,12 +308,12 @@ impl Handover {
             .map(|(i, _)| i)
             .collect();
         let send_frames = (!sends.is_empty()).then(|| ramp(MUTE_RAMP_MS));
-        let entries: HashSet<_> = (new.outputs.iter())
-            .map(|output| (output.origin, output.first))
-            .collect();
-        let outputs: Vec<usize> = (before.outputs.iter().enumerate())
-            .filter(|(_, output)| !entries.contains(&(output.origin, output.first)))
-            .map(|(i, _)| i)
+        // An entry that goes, or whose delay does not carry, fades out on
+        // its own; the new entry fades in. Its strip does not fade for it,
+        // so the other outputs of the strip do not move.
+        let kept: HashSet<usize> = carry.outputs.iter().map(|&(o, _)| o).collect();
+        let outputs: Vec<usize> = (0..before.outputs.len())
+            .filter(|o| !kept.contains(o))
             .collect();
         let output_frames = (outputs.iter())
             .map(|&o| ramp(MUTE_RAMP_MS).saturating_add(before.outputs[o].delay))
@@ -365,12 +366,14 @@ impl Handover {
 ///   pre-insert tap;
 /// - its inserts change in a way that a crossfade does not cover
 ///   ([`insert_change`]);
-/// - a delay that reads it (bus source, output, cue) keeps its identity but
-///   does not carry: it starts empty, and the fade covers the gap; with
-///   the pre-insert tap if the old or the new source reads it;
-/// - a source that carries changes between the pre-insert tap and the tap
-///   after the inserts (the bus's pre-fader point): with the pre-insert
-///   tap;
+/// - a delay that reads it (bus source, cue) keeps its identity but does
+///   not carry: it starts empty, and the fade covers the gap; with the
+///   pre-insert tap if the old or the new source reads it. An output entry
+///   whose delay does not carry fades on its own instead
+///   (`Handover::outputs`);
+/// - a source changes what it reads, between the pre-insert tap and the
+///   tap after the inserts (the bus's pre-fader point, or the send's tap
+///   in a new plan): with the pre-insert tap;
 /// - the side-chain key of an instance that carries comes, goes or does
 ///   not carry: the key that the instance plays to key listen changes
 ///   source, so the listen follows the strip fade.
@@ -408,25 +411,18 @@ fn fades(
     }
     let kept: HashSet<usize> = carry.sources.iter().map(|&(o, _)| o).collect();
     let taps: HashMap<_, bool> = (new.sources.iter())
-        .map(|source| (source_identity(new, source), source.pre_insert))
+        .map(|source| (source_identity(new, source), source.before_inserts))
         .collect();
     for (i, source) in before.sources.iter().enumerate() {
         // A source that goes closes its gate instead (`Handover::sends`).
-        let Some(&pre_insert) = taps.get(&source_identity(before, source)) else {
+        let Some(&before_inserts) = taps.get(&source_identity(before, source)) else {
             continue;
         };
-        if !kept.contains(&i) || pre_insert != source.pre_insert {
-            mark(source.from, source.pre_insert || pre_insert);
-        }
-    }
-    let kept: HashSet<usize> = carry.outputs.iter().map(|&(o, _)| o).collect();
-    let identities: HashSet<_> = new.outputs.iter().map(|o| (o.origin, o.first)).collect();
-    for (i, output) in before.outputs.iter().enumerate() {
-        if let Some((strip, pre_insert)) = output_strip(output.source)
-            && !kept.contains(&i)
-            && identities.contains(&(output.origin, output.first))
-        {
-            mark(strip, pre_insert);
+        if !kept.contains(&i) || before_inserts != source.before_inserts {
+            mark(
+                source.from,
+                source.pre_insert || source.before_inserts || before_inserts,
+            );
         }
     }
     let kept: HashSet<usize> = carry.cue.iter().map(|&(o, _)| o).collect();
@@ -451,25 +447,19 @@ fn fades(
 
 /// The frames that the old delays which read a faded strip and do not
 /// carry still need after the fade: they are dropped at install, so by
-/// then they must hold only silence.
+/// then they must hold only silence. An output entry that does not carry
+/// fades on its own and counts its own flush (`Handover::outputs`).
 fn flush(before: &Layout, carry: &Carry, fade: &[Option<bool>]) -> u32 {
     let faded = |strip: usize| fade[strip].is_some();
     let kept_sources: HashSet<usize> = carry.sources.iter().map(|&(o, _)| o).collect();
-    let kept_outputs: HashSet<usize> = carry.outputs.iter().map(|&(o, _)| o).collect();
     let kept_cue: HashSet<usize> = carry.cue.iter().map(|&(o, _)| o).collect();
     let sources = (before.sources.iter().enumerate())
         .filter(|(i, source)| faded(source.from) && !kept_sources.contains(i))
         .map(|(_, source)| source.capacity());
-    let outputs = (before.outputs.iter().enumerate())
-        .filter(|(i, output)| {
-            output_strip(output.source).is_some_and(|(strip, _)| faded(strip))
-                && !kept_outputs.contains(i)
-        })
-        .map(|(_, output)| output.delay);
     let cue = (before.strips.iter().enumerate())
         .filter(|(o, _)| faded(*o) && !kept_cue.contains(o))
         .map(|(_, strip)| strip.cue_delay);
-    sources.chain(outputs).chain(cue).max().unwrap_or(0)
+    sources.chain(cue).max().unwrap_or(0)
 }
 
 /// The inserts of old strip `o` against new strip `n`. `None` if the strip
@@ -519,7 +509,7 @@ fn insert_change(
 
 /// The latency of the inserts of `strip`, in frames.
 fn insert_latency(strip: &super::layout::StripPlan) -> u32 {
-    strip.latency - strip.input_latency
+    strip.latency - strip.heard_input
 }
 
 /// The identity of a bus source: (sending strip, its format, bus, its
@@ -535,16 +525,6 @@ fn source_identity(
         source.bus,
         layout.strips[source.to].format,
     )
-}
-
-/// The strip that an output entry reads, and true if it reads the
-/// pre-insert tap. `None` for the cue bus.
-fn output_strip(source: OutputSignal) -> Option<(usize, bool)> {
-    match source {
-        OutputSignal::Bus(strip) => Some((strip, false)),
-        OutputSignal::Direct { channel, tap } => Some((channel, tap == DirectTap::PreInsert)),
-        OutputSignal::Cue => None,
-    }
 }
 
 impl Plan {
@@ -774,10 +754,10 @@ impl Plan {
     }
 
     /// True if a change of the tap of the send from `from` to `to` (a
-    /// parameter) moves the alignment, so that it needs a new plan: the bus
-    /// takes its pre-fader sources before the inserts, and the inserts of
-    /// the sending strip have latency that alignment counts. Control
-    /// thread; no allocation.
+    /// parameter) moves the send in time, so that it needs a new plan, with
+    /// the strip fade: the bus takes its pre-fader sources before the
+    /// inserts, and the inserts of the sending strip have latency, also
+    /// latency that alignment leaves out. Control thread; no allocation.
     pub fn tap_moves_alignment(&self, from: StripRef, to: BusId) -> bool {
         let layout = &self.layout;
         (layout.sources.iter()).any(|source| {
@@ -785,7 +765,7 @@ impl Plan {
             source.bus == to
                 && strip.strip == from
                 && source.pre_insert
-                && strip.aligned != strip.input_latency
+                && insert_latency(strip) > 0
         })
     }
 

@@ -131,7 +131,14 @@ call. They match Tunnel `docs/architecture.md` section 10.
   both on the control thread. The compensation delays are separate: chains
   of 10 ms stages (`COMPENSATION_STAGE_MS`), whatever the channel range.
   Admission prices a bus's trim, polarity and delay as one `Op::BusInput`
-  per bus, and a channel's alignment is part of its `Op::Strip`.
+  per bus, and a channel's alignment is part of its `Op::Strip`. Every
+  stage of a compensation delay runs on every block. The op that holds a
+  delay (a bus source, an output, a key, a rack's dry and wet delays, a
+  cue delay) covers its first stage; each further stage costs one
+  `Op::BusInput` per delay channel (`Op::Wide` past two). That op measures
+  one delay line per channel with trim and polarity, so it bounds a stage,
+  and the calibration format does not change. So a long fixed latency or
+  a long compensation path is in admission and the load report.
 - **Bus formats** (14 November 2026, the faults and console features plan,
   E1; the arithmetic is `spec/dsp/base.md`, "Bus formats"). A surround bus
   (LCR and up) has taps of N channels and no pan stage; its output is the
@@ -159,7 +166,12 @@ call. They match Tunnel `docs/architecture.md` section 10.
   larger of the measured mono op and half the measured stereo op; a
   source into a surround bus counts source channels times bus channels, a
   fold one source per bus channel, an FX one measured kernel per group.
-  The calibration table keeps format 5.
+  The calibration table keeps format 5. The source price holds while
+  positions move: a position panner computes its gains once per 16-frame
+  segment and ramps them linearly between (`spec/dsp/base.md`, "Moving
+  positions"), and the panner that a send does not use only advances its
+  values (review of 16 November 2026: per-frame gains of both panners cost
+  about five times the admitted price of a busy 7.1.4 show).
 - **Recompile.** A new plan takes over the state of what survives: a strip
   by its ID and format (a channel's width), an FX instance by its ID, kind,
   width and the format of its strip (also after `MoveFx`), a bus source by
@@ -179,10 +191,11 @@ call. They match Tunnel `docs/architecture.md` section 10.
     of the plan before that the change affects: a strip that does not
     carry (removed, or a width change), a strip where an FX with latency
     or a plug-in comes or goes or an FX moves, a strip with a delay (bus
-    source, output, cue source) that keeps its identity but changes its
+    source, cue source) that keeps its identity but changes its
     `Compensation` stage count, so that it starts empty, a strip with a
-    send that changes between the pre-insert tap and the tap after the
-    inserts (the bus's pre-fader point), and a strip with a carried
+    send that changes what it reads, between the pre-insert tap and the
+    tap after the inserts (the bus's pre-fader point, or the send's tap in
+    a new plan), and a strip with a carried
     instance whose side-chain key comes, goes or does not carry. The lead
     holds the new plan and asks the plan before to fade those strips down:
     the 5 ms mute ramp after the inserts and the bus delay, on every tap
@@ -207,8 +220,11 @@ call. They match Tunnel `docs/architecture.md` section 10.
     delay) before the plan installs. An output entry that the new plan
     leaves out (unpatched, or the output takes a new source) fades out
     over 5 ms at the input of its delay, and the plan installs once the
-    delay holds only silence; the new source fades in. A cue entry fades
-    on its copy into the output block.
+    delay holds only silence; the new source fades in. So does an entry
+    that stays but whose delay changes its stage count: it fades out and
+    in on its own, and its strip does not fade for it, so no other output
+    of the strip moves. A cue entry fades on its copy into the output
+    block.
   - **Keys.** A new key delay in a running engine starts empty; until it
     is full, the keyed instance's detector reads its own input, as with no
     key, not the silence of the empty delay. Then it reads the key.
@@ -235,9 +251,11 @@ call. They match Tunnel `docs/architecture.md` section 10.
     of the group. An output or
     bus source whose delay keeps its stage count crossfades two taps over
     5 ms: for 5 ms the listener hears the old and the new alignment mixed
-    (a short comb), with no step. One whose stage count changes dips with
-    its strip's fade. A group with a fixed latency does not move while the
-    path stays inside it ("Alignment groups" below).
+    (a short comb), with no step. A bus source whose stage count changes
+    dips with its strip's fade; an output whose stage count changes dips
+    with its own fade. A group with a fixed latency does not move while the
+    path stays inside it ("Alignment groups" below), and no fade in another
+    group reaches its outputs.
 - **Alignment groups** (`Patch::groups`, `OutputPatch::group`, the faults
   and console features plan, item C2). The show holds up to 16 named
   output groups with stable IDs; each output patch entry may name one, and
@@ -249,6 +267,14 @@ call. They match Tunnel `docs/architecture.md` section 10.
   strip can be soloed). The cue bus has one alignment, so every group
   with a cue output plays at the largest latency of those groups. A show
   with no group compiles to the plan before groups, bit for bit.
+  - **Re-patch.** The group belongs to the output. A `PatchOutput` that
+    names no group and replaces the entry at the same first output keeps
+    that entry's group, whatever its source; one that names a group puts
+    the entry there; an entry at a new first output starts in the default
+    group. `SetOutputGroup` moves an entry. The model decides it, so every
+    client (the Patch matrix and list, the output picker of the strip,
+    remote clients) keeps a monitor output's fixed latency when it changes
+    the source.
   - **Fixed latency.** A group, also the default group, can hold a fixed
     latency in µs (0 to 100 ms, rounded up to a frame), which covers the
     one block and the path, not the AES67 receive delay. While the
@@ -268,9 +294,13 @@ call. They match Tunnel `docs/architecture.md` section 10.
     latency. Where the same signal reaches a sum by two paths, it combs.
     For a plug-in rack, the switch on a plug-in leaves out that plug-in's
     reserve; the rack's one block is left out only when every plug-in of
-    the rack has the switch on. Keys and the strip fade keep using the
-    real latency. Structure, as Disable: not in scenes; templates and
-    presets keep it.
+    the rack has the switch on. The compiler carries the real latency of
+    every strip and bus through the graph apart from the aligned one: a
+    bus that a late source feeds is late by as much, and so is every bus
+    after it, at any depth. Keys and the strip fade use the real latency.
+    Structure, as Disable: not in scenes; templates and presets keep it.
+    A preset or a paste onto an FX of the same kind sets both switches as
+    the copy holds them, as it does on an empty position.
   - **Multi-channel.** The groups do not depend on a strip's width: a
     group latency is per output entry, whatever its channel count.
 - A stereo channel has a **stereo mode** (L/R, R/L, mono, L/L, R/R, M/S)
@@ -308,11 +338,12 @@ call. They match Tunnel `docs/architecture.md` section 10.
   both of its taps (a tap later than the arrival gets none) and crossfades
   between them. The tap of a send is a parameter (in scenes): where the
   bus takes its pre-fader sources before the inserts and the sending
-  strip's inserts have latency that alignment counts
+  strip's inserts have latency, also latency that alignment leaves out
   (`Plan::tap_moves_alignment`), the control thread sends the new tap to a
-  new plan, not to the old one, and the strip fade covers a change of
-  stage count; if that plan cannot build, the old plan takes the tap. Any
-  other tap change keeps the alignment and needs no new plan. Each stereo
+  new plan, not to the old one, and the strip fade covers the change of
+  tap (the send moves in time, also when its delay keeps its stage
+  count); if that plan cannot build, the old plan takes the tap. Any
+  other tap change keeps the time of the send and needs no new plan. Each stereo
   bus has **follow
   pan** (`BusParam::FollowPan`, a parameter in the Sends scene group): off,
   its post-fader sources arrive from before the sending strip's pan, with
@@ -483,13 +514,15 @@ call. They match Tunnel `docs/architecture.md` section 10.
     the pre-fader or post-fader tap: those taps come after the instance. A
     key from its own strip's pre-insert tap is allowed: the strip task
     keeps that tap before its inserts.
-  - **Alignment.** Let A be the latency of the audio at the instance: the
-    strip's input latency (0 for a channel, the arrival latency for a bus)
-    plus the fixed latency of every insert before it (also when bypassed
-    or uncompensated; a rack has one block plus its reserve). Let K be the
-    latency of the key
-    tap: the key strip's input latency at pre-insert, its strip latency at
-    pre-fader and post-fader. If A is at least K, the instance delays the
+  - **Alignment.** Both sides count the real latency of the audio, with
+    the latency of uncompensated FX ("Compensation off" above). Let A be
+    the latency of the audio at the instance: the strip's real input
+    latency (0 for a channel; for a bus, the real latency of its latest
+    source after its compensation delay) plus the fixed latency of every
+    insert before it (also when bypassed or uncompensated; a rack has one
+    block plus its reserve). Let K be the real latency of the key
+    tap: the key strip's real input latency at pre-insert, its real strip
+    latency at pre-fader and post-fader. If A is at least K, the instance delays the
     key by A − K frames, sized at plan time, so key and audio are aligned.
     The audio is never delayed for a key, so the declared latency does not
     grow. If K is more than A, the key arrives K − A frames late and is
@@ -2841,10 +2874,16 @@ a unit file and a README; it needs the glibc version that the README names.
   position values, and OSC stores no map (an address resolves when it
   arrives). A stereo source
   into LCR is balanced on L and R and gives C nothing; at centre share 0 a
-  mono send into LCR is bit-identical to the same send into a stereo bus,
-  but a post-fader send that follows the channel's pan reaches LCR through
-  the panner, not the channel's panned tap, so its rounding differs from a
-  stereo bus by a few ulps. A surround bus has one polarity switch.
+  send into LCR is bit-identical on L and R to the same send into a
+  stereo bus, for each tap, follow pan, channel pan and send pan: a
+  post-fader send that follows the channel's pan takes the channel's
+  panner gains, then the send gain, then its own pan as balance, in a
+  stereo bus's order (review of 16 November 2026; before it, the send's
+  own pan was lost there). A moving position is computed per 16-frame
+  segment, not per frame: the work is bounded by the measured source
+  price, with no new calibration entry, and settled gains stay exact.
+  LCR keeps per-frame gains for its stereo-bus identity (it is cheap). A
+  surround bus has one polarity switch.
   Dynamics: the keyed kinds (compressor, gate, expander, dual expander,
   character compressor) are linked through the fold key; the limiter,
   de-esser, multiband, dynamic EQ and transient shaper run their groups
@@ -3215,6 +3254,33 @@ a unit file and a README; it needs the glibc version that the README names.
   latency makes a new plan and goes to it, not to the old plan, so no
   block plays a tap at the old alignment. Not done: an AES67 send over two
   groups is refused, not split.
+- Compensation review (14 November 2026, review of item C2 with bus
+  formats). The compiler keeps two latencies per strip, the aligned one
+  and the real one, and carries both through every bus: a bus is as late
+  as its latest source after its delay (the latest, not a mix, when its
+  sources differ; with one source it is exact). Keys align against the
+  real one. A send tap change across inserts with latency fades its
+  strip: the check compares what the source reads, not the bus's
+  pre-fader point, and a tap change across uncompensated latency makes a
+  new plan too (it moves the send in time, not the alignment). An output
+  whose delay gains or loses a stage fades on its own fade, not its
+  strip's, so an edit in an automatic group leaves a fixed group's output
+  of the same strip bit-identical. A re-patch keeps the output's group in
+  the model, not in each client: the matrix and other clients send a
+  patch with no group, and only `SetOutputGroup` moves an output to the
+  default group. A preset or paste onto an FX of the same kind sends
+  `SetFxDisabled` and `SetFxUncompensated` where the copy differs, so the
+  result does not depend on whether the position was empty; the FX keeps
+  its own key (a copy holds none). Admission prices each delay stage past
+  the first as one bus input op per channel: the table has no figure for
+  a bare delay stage, and that op is the smallest measured one that holds
+  a delay line. It is conservative (on the test machine, 64 outputs at
+  100 ms measure 0.95 ms per block in a debug build against 2.6 ms
+  admitted). Tests also hold, with no change needed: a pre-insert and a
+  post-insert send of one strip meet aligned at a later sum through two
+  buses; compensation off in a rack with a disabled plug-in follows the
+  reserve rule of 5.1; groups, a fixed latency and compensation off work
+  on a 5.1 bus.
 - Gain compensation and the draft Phonon backend (14 November 2026,
   packages F2 and F3, section 8.10). The offset is a gain of the engine
   input, applied by the lead before every task, on its own ring: a plan

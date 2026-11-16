@@ -73,10 +73,15 @@ pub struct Confirm {
 }
 
 /// The first I/O channel of a row of `width` at `column`: the start of the
-/// pair for stereo. `None` when the row does not fit there.
+/// pair for stereo; for a surround bus the column itself, or the last
+/// start where it fits. `None` when the row does not fit there.
 pub fn start_at(column: u16, width: impl Into<BusFormat>, count: u16) -> Option<IoChannel> {
     let size = format_channels(width.into());
-    let first = column - column % size;
+    let first = if size > 2 {
+        column.min(count.saturating_sub(size))
+    } else {
+        column - column % size
+    };
     (u32::from(first) + u32::from(size) <= u32::from(count)).then_some(IoChannel(first))
 }
 
@@ -198,8 +203,8 @@ pub fn replaced(show: &Show, edits: &[Edit]) -> Vec<OutputSource> {
 }
 
 /// Rows of the given widths, in order, on the I/O channels from `first`:
-/// each takes the next channel, a stereo row the next pair. Stops at the
-/// first row that does not fit in `count`.
+/// each takes the next channel, a stereo row the next pair, a surround row
+/// the next channels. Stops at the first row that does not fit in `count`.
 fn ranges<K>(
     rows: impl Iterator<Item = (K, BusFormat)>,
     first: IoChannel,
@@ -208,7 +213,11 @@ fn ranges<K>(
     let mut next = first.0;
     rows.map_while(move |(key, width)| {
         let size = format_channels(width);
-        let start = next.next_multiple_of(size);
+        let start = if size > 2 {
+            next
+        } else {
+            next.next_multiple_of(size)
+        };
         (u32::from(start) + u32::from(size) <= u32::from(count)).then(|| {
             next = start + size;
             (key, IoChannel(start))
@@ -559,7 +568,6 @@ fn grid(
                 .filter(|(grid, _)| *grid == which)
                 .map(|(_, cell)| cell);
             let origin = rect.min + Vec2::new(HEAD, TOP);
-            let painter = ui.painter();
             // The cross points, with the drag's rows lit.
             let lit = |row: usize| match (pressed, under) {
                 (Some(from), Some(to)) if response.dragged() => {
@@ -572,31 +580,17 @@ fn grid(
                 if top + CELL < view.top() || top > view.bottom() {
                     continue;
                 }
-                let span = format_channels(row.width);
-                for first in super::starts(count, row.width) {
-                    let left = origin.x + f32::from(first.0) * CELL;
-                    let cell = Rect::from_min_size(
-                        Pos2::new(left, top),
-                        Vec2::new(CELL * f32::from(span), CELL),
-                    )
-                    .shrink(space::S2);
-                    if cell.right() < view.left() || cell.left() > view.right() {
-                        continue;
-                    }
-                    let hovered = under.is_some_and(|under| {
-                        under.row == index && covers(first, row.width, IoChannel(under.column))
-                    });
-                    let fill = match mark(index, first) {
-                        Mark::Patched => Token::Accent,
-                        Mark::Idle => Token::Dim,
-                        Mark::Free | Mark::Used if hovered || lit(index) => Token::HoverFill,
-                        Mark::Free | Mark::Used => Token::SegmentOff,
-                    };
-                    painter.rect_filled(cell, crate::theme::radius::SMALL, fill.color());
-                    if mark(index, first) == Mark::Used {
-                        dot(ui, cell.center(), Token::Dim);
-                    }
-                }
+                let target = under
+                    .filter(|under| under.row == index)
+                    .and_then(|under| start_at(under.column, row.width, count));
+                let cells = RowCells {
+                    origin: Pos2::new(origin.x, top),
+                    view,
+                    count,
+                    target,
+                    lit: lit(index),
+                };
+                cells.paint(ui, row, |first| mark(index, first));
             }
             paint_headers(ui, rect, view, rows, count);
             let gesture = if response.drag_stopped() {
@@ -624,6 +618,78 @@ fn grid(
             gesture
         })
         .inner
+}
+
+/// The cross points of one grid row, for [`RowCells::paint`].
+struct RowCells {
+    /// The top left of the row's first cell.
+    origin: Pos2,
+    view: Rect,
+    count: u16,
+    /// The range that a click at the pointer would patch on this row.
+    target: Option<IoChannel>,
+    /// True while a drag covers the row.
+    lit: bool,
+}
+
+impl RowCells {
+    /// Paints the cross points of `row`; `mark` gives the look of the
+    /// range that starts at a channel. A surround row may start at any
+    /// column: one cell per column, with the look of the range that starts
+    /// there (or of the last start that fits), and a patched range as one
+    /// cell over its columns.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "channel counts are far below 2^24"
+    )]
+    fn paint(&self, ui: &Ui, row: &Row, mark: impl Fn(IoChannel) -> Mark) {
+        let Self {
+            origin,
+            view,
+            count,
+            target,
+            lit,
+        } = *self;
+        let span = format_channels(row.width);
+        let cells: Vec<(u16, u16, IoChannel)> = if span > 2 {
+            (0..count)
+                .filter_map(|column| Some((column, 1, start_at(column, row.width, count)?)))
+                .collect()
+        } else {
+            (super::starts(count, row.width))
+                .map(|first| (first.0, span, first))
+                .collect()
+        };
+        let patched = (super::starts(count, row.width))
+            .filter(|first| span > 2 && mark(*first) == Mark::Patched)
+            .map(|first| (first.0, span, first));
+        let painter = ui.painter();
+        for (column, width, first) in cells.into_iter().chain(patched) {
+            let cell = Rect::from_min_size(
+                Pos2::new(origin.x + f32::from(column) * CELL, origin.y),
+                Vec2::new(CELL * f32::from(width), CELL),
+            )
+            .shrink(space::S2);
+            if cell.right() < view.left() || cell.left() > view.right() {
+                continue;
+            }
+            let hovered = target.is_some_and(|target| covers(target, row.width, IoChannel(column)));
+            let look = match mark(first) {
+                Mark::Patched if width < span => Mark::Used,
+                look => look,
+            };
+            let fill = match look {
+                Mark::Patched => Token::Accent,
+                Mark::Idle => Token::Dim,
+                Mark::Free | Mark::Used if hovered || lit => Token::HoverFill,
+                Mark::Free | Mark::Used => Token::SegmentOff,
+            };
+            painter.rect_filled(cell, crate::theme::radius::SMALL, fill.color());
+            if look == Mark::Used {
+                dot(ui, cell.center(), Token::Dim);
+            }
+        }
+    }
 }
 
 /// Paints the row names and the column numbers of a grid at `rect`, in
@@ -688,8 +754,8 @@ fn paint_headers(ui: &Ui, rect: Rect, view: Rect, rows: &[Row], count: u16) {
 #[cfg(test)]
 mod tests {
     use lambda_model::{
-        Bus, BusId, BusPreset, BusProfile, Channel, ChannelId, ClockSource, SampleRate, ShowId,
-        Width,
+        AlignmentGroup, AlignmentGroupId, Bus, BusId, BusPreset, BusProfile, Channel, ChannelId,
+        ClockSource, SampleRate, ShowId, Width,
     };
 
     use super::*;
@@ -853,5 +919,73 @@ mod tests {
             ]
         );
         assert!(replaced(&show, &range).is_empty());
+    }
+
+    /// Finding: a surround row starts at any column where its channels
+    /// fit. A click past the last start patches the last range that fits;
+    /// a drag puts a 5.1 bus right after a stereo bus; mono and stereo
+    /// rows keep their grid.
+    #[test]
+    fn a_surround_row_starts_where_it_fits() {
+        let surround = BusFormat::Surround51;
+        assert_eq!(
+            super::super::starts(8, surround).collect::<Vec<_>>(),
+            [IoChannel(0), IoChannel(1), IoChannel(2)]
+        );
+        assert_eq!(start_at(2, surround, 8), Some(IoChannel(2)));
+        assert_eq!(start_at(7, surround, 8), Some(IoChannel(2)));
+        assert_eq!(start_at(0, surround, 5), None);
+        assert_eq!(start_at(3, BusFormat::Stereo, 8), Some(IoChannel(2)));
+        let (mut show, _, [main, _]) = fixture();
+        let wide = BusId::generate();
+        show.apply(&[Edit::AddBus {
+            at: 2,
+            bus: Bus::new(wide, BusPreset::Group, surround, BusProfile::In32),
+        }])
+        .unwrap();
+        let sources = [OutputSource::Bus(main), OutputSource::Bus(wide)];
+        let range = output_range(&show, &sources, IoChannel(0), 8);
+        let starts: Vec<IoChannel> = (range.iter())
+            .filter_map(|edit| match edit {
+                Edit::PatchOutput(patch) => Some(patch.output),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, [IoChannel(0), IoChannel(2)]);
+    }
+
+    /// Finding: a replacement in the matrix keeps the alignment group of
+    /// the output (the model's rule for `PatchOutput`), with the same
+    /// source by a drag and with another source by a click, so a monitor
+    /// output keeps its fixed latency.
+    #[test]
+    fn a_replaced_output_keeps_its_group() {
+        let (mut show, _, [main, aux]) = fixture();
+        let group = AlignmentGroupId::generate();
+        let aux = OutputSource::Bus(aux);
+        show.apply(&[
+            Edit::AddAlignmentGroup(AlignmentGroup {
+                id: group,
+                name: "Monitors".into(),
+                fixed_us: Some(10_000),
+            }),
+            Edit::PatchOutput(OutputPatch::new(aux, IoChannel(0))),
+            Edit::SetOutputGroup {
+                output: IoChannel(0),
+                group: Some(group),
+            },
+        ])
+        .unwrap();
+        let groups = |show: &Show| {
+            (show.patch.outputs.iter())
+                .map(|output| (output.output, output.group))
+                .collect::<Vec<_>>()
+        };
+        show.apply(&output_range(&show, &[aux], IoChannel(0), 8))
+            .unwrap();
+        assert_eq!(groups(&show), [(IoChannel(0), Some(group))]);
+        show.apply(&output_click(&show, OutputSource::Bus(main), IoChannel(0)))
+            .unwrap();
+        assert_eq!(groups(&show), [(IoChannel(0), Some(group))]);
     }
 }
