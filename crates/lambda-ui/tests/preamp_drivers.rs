@@ -73,6 +73,7 @@ fn driver(name: &str, title: &str, state: DriverState) -> DriverReport {
         off_offer: 0,
         starts: 0,
         bad_offers: Vec::new(),
+        settings: Vec::new(),
     }
 }
 
@@ -245,6 +246,32 @@ fn turning_a_driver_on_needs_a_second_click_and_sends_driver_on() {
     ui.click_text("Turn off");
     assert_eq!(fake.drivers()[0].state, DriverState::Off);
     assert!(fake.host_settings().drivers[0].on.is_none());
+}
+
+/// A driver's settings come from its manifest (the host report), so a
+/// setting has its field, labelled with its title, before any value is
+/// stored: the operator can enter the first value.
+#[test]
+fn a_manifest_setting_has_its_field_before_a_value_is_stored() {
+    let fake = FakeLink::new(show(Vec::new()));
+    let mut installed = driver("ah-dt", "Allen & Heath DT", DriverState::Off);
+    installed.settings = vec![lambda_protocol::ManifestSetting {
+        key: "interface".into(),
+        title: "Dante interface".into(),
+    }];
+    fake.send_host(report(Vec::new(), vec![installed]));
+    let (mut ui, painted) = open_setup(&fake, Vec::new());
+    assert!(contains(&painted, "Dante interface"));
+    ui.click(in_row(&painted, "Dante interface", "interface"));
+    ui.frames(1);
+    ui.type_text("en0");
+    ui.key(egui::Key::Enter);
+    let setting = HostChange::DriverSetting {
+        name: "ah-dt".into(),
+        key: "interface".into(),
+        value: "en0".into(),
+    };
+    assert_eq!(driver_requests(&fake), [HostRequest::Change(vec![setting])]);
 }
 
 /// A setting is sent once, when its field is committed, not on each key.

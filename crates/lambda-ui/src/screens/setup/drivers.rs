@@ -176,21 +176,33 @@ fn row(
     if let Some((words, faults)) = counters(driver) {
         note(ui, &words, if faults { Token::Warn } else { Token::Dim });
     }
-    for value in stored.iter().flat_map(|stored| &stored.values) {
-        setting(ui, cx, name, &value.key, &value.value);
+    // The manifest's settings, then stored values that it does not name
+    // (a manifest that does not read, or an older version's key).
+    let values = stored.map_or(&[][..], |stored| &stored.values[..]);
+    let saved = |key: &str| {
+        (values.iter())
+            .find(|value| value.key == key)
+            .map_or("", |value| value.value.as_str())
+    };
+    for entry in &driver.settings {
+        setting(ui, cx, name, &entry.key, &entry.title, saved(&entry.key));
+    }
+    let named = |key: &str| driver.settings.iter().any(|entry| entry.key == key);
+    for value in values.iter().filter(|value| !named(&value.key)) {
+        setting(ui, cx, name, &value.key, &value.key, &value.value);
     }
 }
 
-/// A text field for one setting of driver `name`. Its draft is sent when
-/// the field is committed with a new text.
-fn setting(ui: &mut Ui, cx: &mut Cx<'_>, name: &str, key: &str, saved: &str) {
+/// A text field, labelled `title`, for the setting `key` of driver `name`.
+/// Its draft is sent when the field is committed with a new text.
+fn setting(ui: &mut Ui, cx: &mut Cx<'_>, name: &str, key: &str, title: &str, saved: &str) {
     let id = (name.to_owned(), key.to_owned());
     let drafts = &mut cx.view.setup.host.driver_values;
     let mut value = drafts.get(&id).cloned().unwrap_or_else(|| saved.to_owned());
     let field = ui
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S8;
-            cell(ui, key, LABEL, Role::Body, Token::Dim);
+            cell(ui, title, LABEL, Role::Body, Token::Dim);
             text_field(ui, &mut value, key, COLUMN - LABEL - space::S8)
         })
         .inner;
