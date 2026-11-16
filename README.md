@@ -38,10 +38,10 @@ through the control protocol. The repository was spelled `lamda` until
 - [Preamp driver packages plan](plans/2026-11-16-lambda-preamp-driver-packages-plan.html)
  :
   a driver process for each family of stage boxes, installed as a folder,
-  with the safety rules kept in the host. Status: draft 6 of 16 November
-  2026, reviewed in five rounds by three models. Phases P1 (the contracts)
-  and P2 (the host) are built on 16 November 2026; the Setup UI (P3) and
-  the author's guide (P4) are not. No real box was used.
+  with the safety rules kept in the host. Status: built on 16 November
+  2026 on the branch `t3/assess-mixer-product-gaps` (phases P1 to P4,
+  after five review rounds of the plan by three models), with what is open
+  in the plan's status section. No real box was used.
 - [Quanta product split](../plans/2026-10-02-quanta-product-split.html)
  : Lambda owns all mixing
   and effects, including later effects racks and bus placement across
@@ -58,6 +58,9 @@ through the control protocol. The repository was spelled `lamda` until
 - [Remote control](docs/remote-control.md): the TLS WebSocket server,
   pairing, certificate pins and DNS-SD.
 - [OSC](docs/osc.md): OSC addresses, feedback and limits.
+- [Preamp drivers](docs/preamp-drivers.md): how to write, package,
+  install and test a preamp driver, and the driver contract
+  ([schema](spec/preamp-driver.cddl)).
 - [Protocol schema](spec/protocol.cddl), [DSP specs](spec/dsp/README.md) and
   [DSP reference vectors](spec/vectors/README.md).
 
@@ -72,10 +75,12 @@ through the control protocol. The repository was spelled `lamda` until
 | `crates/lambda-host` | The host: clocks, audio, Tunnel, MIDI, OSC, WebSocket server, pairing, data directory |
 | `crates/lambda-client` | The remote engine link, with no audio: TLS WebSocket transport, reconnect, pairing, DNS-SD, credential storage |
 | `crates/lambda-ui` | The egui operator UI |
+| `crates/lambda-preamp-driver` | The preamp driver protocol, and the crate for driver authors: the `Driver` trait, `run` and a test harness |
 | `apps/lambda` | The desktop app: UI and engine in one process |
 | `apps/lambda-engine` | The headless engine (`lambda-engine`) |
 | `apps/lambda-web` | The web client: `lambda-ui` in a browser, served by the engine |
 | `tools/lambda-vectors` | Generates and checks `spec/vectors/` |
+| `tools/preamp-driver-example` | An example preamp driver with a simulated box in the shape of an Allen & Heath DT |
 
 Dependencies outside this repository:
 
@@ -338,6 +343,15 @@ nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report repo
   ([docs/preamp-phonon-draft.md](docs/preamp-phonon-draft.md)). Off by
   default, not saved; it runs beside `--fake-preamps` and the preamp
   drivers.
+- Preamp drivers control the preamps of stage boxes from other makers
+  ([docs/preamp-drivers.md](docs/preamp-drivers.md)). A driver is a
+  package folder in `<data directory>/preamp-drivers/<name>/`: its
+  `driver.json` and its program. The host finds a new folder within 2 s.
+  A driver is off until the operator turns it on in Setup, "Preamp
+  drivers", and it runs only while its files are as they were then. A
+  driver is a program with the engine's rights: install only drivers that
+  you trust. `tools/preamp-driver-example` is an example to install and
+  try with no hardware ([its README](tools/preamp-driver-example/README.md)).
 - Under systemd, `serve` reports readiness and sends watchdog keep-alives
   while its control loop runs (`Type=notify`, `WatchdogSec`).
 - `pair` prints a pairing code of the `serve` that runs with the same data
@@ -602,18 +616,23 @@ Verified by tests on Linux (x86_64):
   `--phonon-draft on`. Not built: the Core Audio backend (it needs code in
   `quanta-audio-io` and a Mac), ALSA and AES70; no real device was set,
   and the Phonon schema is Lambda's draft until Phonon writes its own.
-- Preamp driver packages (the driver packages plan, P1 and P2): a stage
-  box family's driver is a program in a folder of the data directory's
-  `preamp-drivers/`, turned on for the exact content of its files. The
-  host runs each driver that is on as its own process beside the fake
-  device and the Phonon draft, with the rules above for its inputs, a
-  pad's settle time before a raising change, no 48 V re-push without the
-  box's boot number, Offline after 10 s of silence, a restart back-off
-  that stops after 5 starts in a minute, and a move of a preamp to a
-  spare box that takes the ownership with it. Tested against the example
-  driver (`tools/preamp-driver-example`, one simulated box in the shape of
-  an Allen & Heath DT) run as a package. Not built: the Setup screens, the
-  author's guide; no driver for a real box, and nothing run on macOS.
+- Preamp driver packages (the driver packages plan): a stage box family's
+  driver is a program in a folder of the data directory's
+  `preamp-drivers/`, turned on in Setup for the exact content of its
+  files. The host runs each driver that is on as its own process beside
+  the fake device and the Phonon draft, with the rules above for its
+  inputs, a pad's settle time before a raising change, no 48 V re-push
+  without the box's boot number, Offline after 10 s of silence, a restart
+  back-off that stops after 5 starts in a minute, and a move of a preamp
+  to a spare box that takes the ownership with it. A driver preamp is
+  linked to the engine inputs that it feeds on Setup, "Preamps". Checked
+  on Linux with the example driver (`tools/preamp-driver-example`, one
+  simulated box in the shape of an Allen & Heath DT): each driver rule as
+  a harness session, and the host rules through real driver processes
+  installed as packages of a test's data directory, also from a remote
+  client. UI tests draw the driver list, the link and the move with no
+  window. Not checked: no real box was controlled, no driver for a real
+  box exists, and nothing was built or run on macOS.
 - Output alignment groups: the outputs of a group arrive on the same
   sample, and a faster group exactly its latency difference earlier; a
   fixed group latency keeps the group's other outputs bit-identical
