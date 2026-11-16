@@ -11,6 +11,9 @@ Other documents:
 - [remote-control.md](remote-control.md): the TLS WebSocket server and
   client, pairing, certificate pins, reconnects and DNS-SD.
 - [osc.md](osc.md): OSC addresses and their execution.
+- [preamp-drivers.md](preamp-drivers.md): the guide for a preamp driver
+  author and the contract of a driver; [`spec/preamp-driver.cddl`](../spec/preamp-driver.cddl)
+  is the schema of its messages and manifest.
 - [`spec/protocol.cddl`](../spec/protocol.cddl): the control messages and the
   show document.
 - [`spec/dsp/`](../spec/dsp/README.md): one spec for each DSP kernel.
@@ -25,12 +28,14 @@ Other documents:
 | `lambda-protocol` | `lambda-model` | Control messages, their CBOR encoding, capabilities, admission results, revisions. No transport. The CDDL schema is `spec/protocol.cddl`. |
 | `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), plug-in racks (`rack`, the engine side only), scenes, show store and preset store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime, no worker processes. |
 | `lambda-client` | `lambda-model`, `lambda-protocol` | The remote engine link, with no audio: the TLS WebSocket + CBOR transport (`RemoteLink`), reconnect after link loss (`Connection`), pairing, DNS-SD browsing (`discover`, `Browser`), and token and pin storage behind `CredentialStore` (`FileStore` on the desktop). Its `wire` module is the wire format that the server shares. It must not depend on `lambda-host` or `lambda-engine`, and must build for `aarch64-linux-android` (section 2). |
-| `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `lambda-client` (`wire`, and a backup's link to its main), `quanta-audio-io`, Tunnel, Superposition (Linux: `sp-rack-lane`, `sp-shared-memory`, `sp-shared-memory-os`, `sp-supervisor`, `sp-protocol`, `sp-wine`) | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, the DNS-SD advertisement, data directory, the redundancy role, the plug-in supervisor (section 8.9). The async runtimes live here and in `lambda-client` only. |
+| `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `lambda-client` (`wire`, and a backup's link to its main), `lambda-preamp-driver`, `quanta-audio-io`, Tunnel, Superposition (Linux: `sp-rack-lane`, `sp-shared-memory`, `sp-shared-memory-os`, `sp-supervisor`, `sp-protocol`, `sp-wine`) | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, the DNS-SD advertisement, data directory, the redundancy role, the plug-in supervisor (section 8.9), the preamp backends and the preamp driver supervisor (section 8.10). The async runtimes live here and in `lambda-client` only. |
+| `lambda-preamp-driver` | nothing in the workspace | The preamp driver protocol (section 8.10): the messages and their CBOR, the framing, the manifest, the `Driver` trait and `run` for driver authors, and a test harness that plays the host. The schema is `spec/preamp-driver.cddl`; the guide is `docs/preamp-drivers.md`. |
 | `lambda-ui` | `lambda-model`, `lambda-protocol`, `lambda-dsp` | The egui operator UI. Talks to an engine through an `EngineLink` only. |
 | `apps/lambda` | `lambda-ui`, `lambda-client`, `lambda-host`, `lambda-model`, `lambda-protocol`, `tunnel-types`, `tunnel-device` | Desktop app (`lambda`): UI, host and server in one process, and remote engines through `lambda-client` (section 9). |
 | `apps/lambda-engine` | `lambda-host`, `lambda-engine`, `lambda-model`, `lambda-protocol`, `quanta-audio-io`, `tunnel-types` | Headless engine (package `lambda-engine-bin`, binary `lambda-engine`) (section 9). |
 | `apps/lambda-web` | `lambda-ui`, `lambda-model`, `lambda-protocol` | Web client (`wasm32-unknown-unknown`): `lambda-ui` on eframe's web runner, with a browser WebSocket `EngineLink`, pairing and a token in `localStorage`. The engine serves it on the control port (`serve --web`; `docs/remote-control.md`, "Web client"). |
 | `tools/lambda-vectors` | `lambda-dsp` | Renders and checks the DSP reference vectors in `spec/vectors/`. |
+| `tools/preamp-driver-example` | `lambda-preamp-driver`; its tests also `lambda-host`, `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-client` | An example preamp driver with one simulated box in the shape of an Allen & Heath DT, and the tests that run it as a package under the host (section 8.10). |
 
 External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
 Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`) and, on Linux,
@@ -2700,17 +2705,21 @@ it), `unconfirmed` (key 6: values that the device has not confirmed after
 phantom power while this engine is the owner and the device's differs). A
 UI finds a channel's preamp from the input of its active source.
 
-**Preamp drivers** (plan `2026-11-16-lambda-preamp-driver-packages`,
-phase P2). A driver is a program in a package folder
-`preamp-drivers/<name>/` of the data directory (`driver.json` and the
-program; the contract is `spec/preamp-driver.cddl`). `preamp::Drivers`
-runs on the control thread at each preamp pass: it lists the packages
-every 2 s, starts a supervisor for each driver that the host settings
-have on (`HostSettings::drivers`, the `drivers` file) and whose package
-is usable (a manifest that reads, this platform, protocol 1), adds its
-`DriverBackend` under `BackendKey::Driver(name)`, and stops and removes
-one that is turned off, removed or changed; a new setting value starts
-it again. It builds host report key 61: each installed package with its
+**Preamp drivers** (plan `2026-11-16-lambda-preamp-driver-packages`).
+A driver is a program for one family of boxes, in a package folder
+`preamp-drivers/<name>/` of the data directory: `driver.json` and the
+program. The folder name is the package name and must equal the
+manifest's `name`. The contract of a driver is `docs/preamp-drivers.md`
+(the author's guide) and `spec/preamp-driver.cddl` (the messages and the
+manifest); `crates/lambda-preamp-driver` implements both sides of it and
+depends on no other Lambda crate. `preamp::Drivers` runs on the control
+thread at each preamp pass: it lists at most 64 packages every 2 s,
+starts a supervisor for each driver that the host settings have on
+(`HostSettings::drivers`, the `drivers` file) and whose package is usable
+(a manifest that reads, this platform, protocol 1) and not changed, adds
+its `DriverBackend` under `BackendKey::Driver(name)`, and stops and
+removes one that is turned off, removed or changed; a new setting value,
+or a new hash when the operator turns it on again, starts it again. It builds host report key 61: each installed package with its
 state, the messages and values dropped (by the supervisor and by
 `Preamps`), the gains off the offer, the starts, the refused offers and
 the manifest's settings (key and title, key 8). A driver target's name is
@@ -2725,8 +2734,10 @@ the manifest's settings (key and title, key 8). A driver target's name is
   different hash turns the driver off with the state `Changed` until the
   operator turns it on again. `DriverSetting` sets one text value of a
   key that the manifest lists (at most 128 bytes; empty removes it).
-- *The process.* The program starts with the package folder as its
-  directory and its three pipes. The host sends its hello (protocol 1,
+- *The process.* A start thread hashes the package, checks that `run`
+  names a file inside the folder, and makes the state directory. The
+  program starts with the package folder as its working directory and its
+  three pipes. The host sends its hello (protocol 1,
   the setting values in the manifest's order, the state directory
   `preamp-driver-state/<name>/`) and `InControl` with the role, and again
   `InControl` with the role as it is when the role changes or the owned
@@ -2757,9 +2768,30 @@ the manifest's settings (key and title, key 8). A driver target's name is
   boxes stay known. It starts again after 1 s, doubling to 30 s; after 5
   starts in a minute it stays stopped, with the reason, until
   `HostRequest::StartDriver`, which starts it with a fresh count.
-- *No compensation.* A driver reports no gain step: a gain change by
-  another controller shows as the box's true gain, and the engine applies
-  no offset.
+- *Rules for a driver target* in `Preamps`, beside the rules for every
+  target above: a driver target's engine inputs are the show's link; a
+  driver whose box has no boot number gives none, and the host then never
+  re-pushes phantom power to it; a raising change waits the offer's
+  `pad_settle_ms` after a pad change; `InControl` follows the redundancy
+  role and each change of this driver's owned targets; an input with no
+  state for 10 s reads Offline; a gain in range that is not offered is
+  shown and counted (`off_offer`). A driver reports no gain step, so a
+  gain change by another controller shows as the box's true gain, and the
+  engine applies no offset.
+- *The driver side.* `lambda_preamp_driver::run` serves the host for a
+  driver author's `Driver` (`devices`, `read`, `write`, optional `boot`):
+  it reads its input on a thread of its own and stamps each set there,
+  writes nothing before the first `InControl` that is true, voids what
+  waits on each `InControl`, replaces a waiting set by a newer one of the
+  same kind, drops a set 2 s after its arrival if it is not written, writes
+  one input at a time (the next write waits for a read that shows the last
+  one, or for the box's longest mute plus 250 ms), writes nothing for that
+  mute time after a start, reads before each write and checks after that
+  read, and sends a state of each input about once a second, at once after
+  a write, and the empty state while it knows no box. The guide lists what
+  the author must still do (a state only from a read of the box, the whole
+  record from that read, a hardware device ID, a boot number only from the
+  box, the longest mute, fast reads, no writes into the package).
 - *Tests.* `tools/preamp-driver-example/tests/host.rs` and `host_remote.rs`
   install the example driver as packages of a test's data directory and
   run every rule above with the process, at 10 times real time
@@ -3450,26 +3482,55 @@ a unit file and a README; it needs the glibc version that the README names.
   late (Tunnel gives no route-change notice with a media time); a gain
   that a device reports as confirmed before it is in effect would defeat
   the order (the draft asks Phonon to report a gain once in effect).
-- Preamp drivers in the host (16 November 2026, the preamp driver
-  packages plan, phase P2, section 8.10). The choices that cannot hurt
-  equipment or ears, where the plan left one open: a target with a bad
-  offer leaves the report as well as taking no value; a driver that stops
-  voids an operator's phantom action that waits (a `voided` report), so
-  its new process never gets 48 V from a press made before; a raising
-  value that waits in a driver while a lowering one must go first is
-  replaced by the box's own value; a driver whose queue of 1024 messages
-  is full stops (it does not read its input), so a role change is never
-  lost; the stop wait, the silence, the Offline time and the back-off
-  scale together in tests only. A move is seen as a change of a show
-  preamp's target between two passes, so the engine that follows (which
-  applies the other engine's edits) and an undo move the owner entry too.
-  The name in a driver's hello is not checked against the package name:
-  the package name is the identity, and a test runs one program as two
-  packages. `DriverOn` hashes the package on the control thread (an
-  operator's rare action, as a settings save is); a start hashes it on
-  its own thread. Not done: the author's guide (`docs/preamp-drivers.md`,
-  phase P4), the Setup UI (P3), a driver for a real box, and a check on
-  macOS.
+- Preamp driver packages (16 November 2026, the preamp driver packages
+  plan, phases P1 to P3; section 8.10, `docs/preamp-drivers.md`). A box
+  family's driver is a separate process, not a library or a WASM module: a
+  fault in it cannot stop the engine, it can link a vendor library whose
+  licence keeps it out of Lambda, and it has its own release dates. It
+  talks CBOR over its standard input and output, so there is no socket and
+  no question of who may connect. The driver only translates; the host
+  keeps ownership, the phantom rule, the order, range checks and retries.
+  The crate `lambda-preamp-driver` owns the order of writes and the checks
+  before a write, so an author who uses its `run` cannot get them wrong;
+  the rules that it cannot check are in the guide. The Phonon draft stays in the host (plan
+  decision 1): it needs the Tunnel product port and the media clock. The
+  link from a driver's input to the engine inputs is in the show (decision
+  3), so it moves with the show file and to the backup engine. A move to a
+  spare box takes this host's owner entry with it (decision 5). A driver
+  runs only after the operator turns it on, and only for the hash of every
+  file of its package then, checked at every start (decision 2).
+  The choices that cannot hurt equipment or ears, where the plan left one
+  open: a target with a bad offer leaves the report as well as taking no
+  value; a driver that stops voids an operator's phantom action that waits
+  (a `voided` report), so its new process never gets 48 V from a press
+  made before; a raising value that waits in a driver while a lowering one
+  must go first is replaced by the box's own value; a driver whose queue of
+  1024 messages is full stops (it does not read its input), so a role
+  change is never lost; the crate adds 250 ms to a box's longest mute; the
+  stop wait, the silence, the Offline time and the back-off scale together
+  in tests only. A package's folder name must equal its manifest's name.
+  A move is seen as a change of a show preamp's target between two passes,
+  so the engine that follows (which applies the other engine's edits) and
+  an undo move the owner entry too. The name in a driver's hello is not
+  checked against the package name: the package name is the identity, and
+  a test runs one program as two packages. Names over 128 bytes are cut,
+  not refused. `DriverOn` hashes the package on the control thread (an
+  operator's rare action, as a settings save is); a start hashes it on its
+  own thread. The host report lists the manifest's settings (driver report
+  key 8), so Setup offers a field for each before a value is stored. "Turn
+  on" in Setup needs a second click, as other consequential Setup actions
+  do. Not done, each with its reason: gain compensation behind a driver (a
+  driver has no view of the sample clock, and the host cannot tell another
+  controller's change from a box that came back with other values); a
+  sandbox or signed packages (a driver has the engine's rights, as a VST
+  plug-in does); inputs that move together (a box whose two inputs share
+  one gain); a check that two drivers claim one box (only two driver
+  preamps on one engine input are refused; a Phonon preamp and a driver
+  preamp on one input are not); a driver for a real box (an Allen & Heath
+  DT driver needs a sender for Dante ConMon vendor messages, and the notes
+  on the DT come from disassembly and were never tried on a box); and any
+  run on macOS (the code uses the standard library only, but nothing of
+  it was built or run there).
 - Presets (9 November 2026, plan P3 item 3f): presets live in the engine's
   data directory, not in the show, so every show on that engine has them,
   with export (`Get`) and import (`Save`) of one CBOR document. A recall
