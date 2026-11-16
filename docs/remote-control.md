@@ -429,21 +429,32 @@ host (architecture section 8.4):
   A client finds a channel's preamp from the input of its active source,
   and shows the true values; the show keeps the values that were set,
   which the device may clamp.
-- `drivers` (key 61, absent: none): each installed preamp driver package
-  (plan `2026-11-16-lambda-preamp-driver-packages`): its name, title and
-  version, its state (`Off`, `Changed` since it was turned on, `Unusable`
-  with the reason, `Starting`, `Running`, `Stopped` with the reason), the
-  messages and values that the host dropped, the gains in range that are
-  not offered values, the starts, and each input whose offer the host
-  refuses, with the fault; and (key 8, absent: none, or the manifest does
-  not read) each text setting that the manifest lists, its key and title,
-  so that a client offers a field before a value is stored. A driver
-  target's `name` in `preamps` is the box's name and the input's name
-  ("Simulated DT · In 1"), without the driver's title. `Stopped` that ends "it starts again" waits
-  for its back-off; after 5 starts in a minute the reason says that it
-  stays stopped until `StartDriver`. A driver's inputs are in `preamps`
-  while its boxes are known, Offline (no `state`) while it does not run
-  or an input sent no state for 10 s; their `inputs` are the show's link.
+- `drivers` (key 61, absent: none): each installed preamp driver package,
+  by name (at most 64; [preamp-drivers.md](preamp-drivers.md) is the
+  driver contract): key 0 its name, 1 its title and 2 its version (both
+  empty when the manifest does not read), 3 its state, 4 `dropped`
+  (messages and values that the host dropped since it started: not the
+  schema, not finite, out of the offer, or over a limit), 5 `off_offer`
+  (gains in range that are not offered values: shown as the box reports
+  them), 6 `starts` (since the host started), 7 `bad_offers` (absent:
+  none; each input whose offer the host refuses: device ID, input and
+  `offer-fault`), and 8 `settings` (absent: none, or the manifest does not
+  read): each text setting that the manifest lists, in its order, its key
+  and title, so that a client offers a field before a value is stored.
+  The state is `Off` (not turned on), `Changed` (a file of the package
+  changed since it was turned on: off until it is turned on again),
+  `Unusable` with the reason (another platform, a protocol other than 1,
+  or a manifest that does not read or breaks a rule), `Starting` (the
+  host starts it and waits for its hello), `Running`, or `Stopped` with
+  the reason. A `Stopped` reason that ends "it starts again" waits for its
+  back-off (1 s, doubling to 30 s); after 5 starts in a minute the reason
+  says that it stays stopped until `StartDriver`. A driver target's `name`
+  in `preamps` is the box's name and the input's name ("Simulated DT · In
+  1"), without the driver's title, which a client adds. A driver's inputs
+  are in `preamps` while the driver is on and its boxes are known: Offline
+  (no `state`) while it is stopped or an input sent no state for 10 s;
+  their `inputs` are the show's link. Turned off, changed or removed, its
+  inputs leave `preamps`.
 - `compensation` (key 30, absent: no offset and nothing late): the gain
   compensation of the engine inputs (architecture section 8.10). When
   another controller steps the gain of a preamp that this engine does not
@@ -547,16 +558,23 @@ may send it.
   owner, so give both engines the same list. With no owner set, the host
   changes no device. The list lives in the data directory's `preamps`
   file.
-- `HostChange::DriverOn { name, on }` (index 23) turns a preamp driver
-  package on or off; on holds for the package as it is then (the host
-  hashes every file of it): a package whose files change is off at its
-  next start (state `Changed`) until it is turned on again.
-  `DriverSetting { name, key, value }` (24) sets one text setting of a
-  driver: a key of its manifest, at most 128 bytes, empty to remove it; a
-  running driver starts again with it. Both answer `HostRefused` for a
-  package that is not installed, and `DriverOn` for one that cannot run
-  here (another platform or protocol, a manifest that does not read, a
-  link that leaves the package).
+- `HostChange::DriverOn { name, on }` (index 23, effect `Now`) turns a
+  preamp driver package on or off. On holds for the package as it is then:
+  the host takes the SHA-256 of every file of it, and stores it with the
+  driver (host settings key 24, the `drivers` file). A package whose files
+  change is off at its next start (state `Changed`) until it is turned on
+  again; turning it on again takes the new hash. `DriverSetting { name,
+  key, value }` (24, effect `Now`) sets one text setting of a driver: a
+  key that its manifest lists, at most 128 bytes, empty to remove it. A
+  value can be set while the driver is off; a running driver starts again
+  with a new value. The host sends the values to the driver in its hello.
+  Both answer `HostRefused` with the reason for a package that is not
+  installed. `DriverOn` with `on` true also refuses a package that cannot
+  run here (another platform, a protocol other than 1, a manifest that
+  does not read) or does not hash (a link that leaves the package, an
+  entry that is not a file, a link or a folder, more than 10 000 files).
+  `DriverSetting` also refuses a key that the manifest does not list, and
+  a value over 128 bytes. The command line cannot set either.
 - `Devices` lists the audio devices again. When the backends changed,
   every client gets new `Capabilities` before the answer, `Done`. The host
   lists devices only when a client asks.
