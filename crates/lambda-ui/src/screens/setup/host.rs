@@ -109,9 +109,9 @@ pub enum Armed {
     Apply(Group),
     /// The default rack times again.
     ResetFloors,
-    /// Clear the stored costs of the plug-in class at this index of the
-    /// cost list.
-    ClearCost(usize),
+    /// Clear the stored costs of the plug-in class with this ID. A row
+    /// that moves keeps its arm.
+    ClearCost(String),
     /// Clear every stored plug-in cost.
     ClearCosts,
     /// A new session.
@@ -775,7 +775,7 @@ fn plugin_costs(ui: &mut Ui, cx: &mut Cx<'_>, limits: &PluginLimits) {
         }
     }
     let mut clear = None;
-    for (index, class) in classes.iter().enumerate() {
+    for class in &classes {
         for cost in limits.costs.iter().filter(|cost| cost.class_id == *class) {
             let name = if cost.name.is_empty() {
                 &cost.class_id
@@ -804,7 +804,7 @@ fn plugin_costs(ui: &mut Ui, cx: &mut Cx<'_>, limits: &PluginLimits) {
         if two_step(
             ui,
             &mut cx.view.setup.host.armed,
-            Armed::ClearCost(index),
+            Armed::ClearCost((*class).to_owned()),
             "Clear",
             "Confirm clear",
             cx.online,
