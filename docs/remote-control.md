@@ -445,8 +445,9 @@ host (architecture section 8.4):
   changed since it was turned on: off until it is turned on again),
   `Unusable` with the reason (another platform, a protocol other than 1,
   or a manifest that does not read or breaks a rule), `Starting` (the
-  host starts it and waits for its hello), `Running`, or `Stopped` with
-  the reason. A `Stopped` reason that ends "it starts again" waits for its
+  host makes the hash of a `DriverOn`, or starts it and waits for its
+  hello), `Running`, or `Stopped` with the reason ("it was not turned on:
+  …" when the hash of a `DriverOn` failed). A `Stopped` reason that ends "it starts again" waits for its
   back-off (1 s, doubling to 30 s); after 5 starts in a minute the reason
   says that it stays stopped until `StartDriver`. A driver target's `name`
   in `preamps` is the box's name and the input's name ("Simulated DT · In
@@ -560,19 +561,26 @@ may send it.
   file.
 - `HostChange::DriverOn { name, on }` (index 23, effect `Now`) turns a
   preamp driver package on or off. On holds for the package as it is then:
-  the host takes the SHA-256 of every file of it, and stores it with the
-  driver (host settings key 24, the `drivers` file). A package whose files
-  change is off at its next start (state `Changed`) until it is turned on
-  again; turning it on again takes the new hash. `DriverSetting { name,
+  the host takes the SHA-256 of every file of it on a worker thread, and
+  stores it with the driver (host settings key 24, the `drivers` file)
+  when it is done. So the answer comes before the hash: the driver's state
+  is `Starting` meanwhile, and a client reads the settings again for the
+  hash. A hash that fails (a link that leaves the package, an entry that
+  is not a file, a link or a folder, more than 10 000 files, more than
+  128 MiB of files) leaves the driver off, with the state `Stopped` and
+  the reason "it was not turned on: …". Each start runs a copy of the
+  package and checks the copy's hash. A package whose files change is off
+  at its next start (state `Changed`) until it is turned on again; turning
+  it on again takes the new hash. `DriverSetting { name,
   key, value }` (24, effect `Now`) sets one text setting of a driver: a
   key that its manifest lists, at most 128 bytes, empty to remove it. A
   value can be set while the driver is off; a running driver starts again
   with a new value. The host sends the values to the driver in its hello.
-  Both answer `HostRefused` with the reason for a package that is not
-  installed. `DriverOn` with `on` true also refuses a package that cannot
-  run here (another platform, a protocol other than 1, a manifest that
-  does not read) or does not hash (a link that leaves the package, an
-  entry that is not a file, a link or a folder, more than 10 000 files).
+  Both answer `HostRefused` with the reason for a package that is not in
+  the host's last list of packages (it lists them every 2 s). `DriverOn`
+  with `on` true also refuses a package that cannot run here (another
+  platform, a protocol other than 1, a manifest that does not read), and
+  answers `HostRefused` when the host's disk worker does not run.
   `DriverSetting` also refuses a key that the manifest does not list, and
   a value over 128 bytes. The command line cannot set either.
 - `Devices` lists the audio devices again. When the backends changed,
@@ -989,7 +997,9 @@ control. Ask for a held press before a client sends `Phantom`, and send
 it as a transaction of its own: a transaction with a `Phantom` edit and
 another edit is refused (`Invalid(PhantomNotAlone)`, model error 111).
 That transaction is the only change that makes the owner's host switch
-phantom power; a show load, a recall or any other edit leaves the device
+phantom power, and only on the target that the preamp has when it
+commits: a move or a link change of the preamp before the device
+confirms it ends the action, and the report gives the difference; a show load, a recall or any other edit leaves the device
 as it is, and the host report gives the difference (`phantom_differs`).
 To apply the show's value, send it again as such a transaction.
 
@@ -1007,7 +1017,9 @@ values, link and scene values stay; a target that another preamp names
 is refused (`Invalid(PreampTarget)`). Neither edit needs a plan. The
 owner's host of a moved preamp moves its own owner entry from the old
 target to the new one (`preamp_owner` changes; read the settings again),
-and sends the new target gain, pad and high-pass, never phantom power. A
+and sends the new target gain, pad and high-pass, never phantom power.
+The moves of one transaction move the owner entries as one mapping: two
+preamps that swap targets each keep their own ownership. A
 driver preamp whose driver is not installed, is off, or does not know the
 box stays in the show and is not in the report's `preamps`; the report's
 `drivers` tells which.
