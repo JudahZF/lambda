@@ -2629,10 +2629,11 @@ mod tests {
             client.try_recv().unwrap(),
             Some(EngineMessage::Hello(_))
         ));
-        assert!(matches!(
-            client.try_recv().unwrap(),
-            Some(EngineMessage::Capabilities(_))
-        ));
+        let Some(EngineMessage::Capabilities(capabilities)) = client.try_recv().unwrap() else {
+            panic!("capabilities must follow the hello");
+        };
+        // The host sends object positions: capabilities key 62.
+        assert_eq!(capabilities.renderers, crate::renderers::PROTOCOLS);
         let Some(EngineMessage::Host(report)) = client.try_recv().unwrap() else {
             panic!("the host report must follow capabilities");
         };
@@ -2795,7 +2796,11 @@ mod tests {
             Some(EngineMessage::Host(Box::new(expected.clone())))
         );
         assert!(control.clients.greeted.contains(&waiting.id()));
-        assert_eq!(control.clients.pending.len(), 1);
+        // The object sender is a hub client too: count this client's work.
+        let held = (control.clients.pending.iter())
+            .filter(|event| matches!(event, Inbound::Message(id, _) if *id == waiting.id()))
+            .count();
+        assert_eq!(held, 1);
         control.status.lock().unwrap().fault = Some(Arc::new(HostError::DspHalted));
         control.publish(&state, Instant::now());
         expected.fault = Some(HostFault::DspHalted);
