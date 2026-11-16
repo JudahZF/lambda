@@ -2837,10 +2837,12 @@ a unit file and a README; it needs the glibc version that the README names.
   sends to a surround bus, and a send has its own only while its bus is
   one, so old shows keep their parameter lists and scenes. A stereo source
   into LCR is balanced on L and R and gives C nothing; at centre share 0 a
-  mono send into LCR is bit-identical to the same send into a stereo bus,
-  but a post-fader send that follows the channel's pan reaches LCR through
-  the panner, not the channel's panned tap, so its rounding differs from a
-  stereo bus by a few ulps. A surround bus has one polarity switch.
+  send into LCR is bit-identical on L and R to the same send into a
+  stereo bus, for each tap, follow pan, channel pan and send pan: a
+  post-fader send that follows the channel's pan takes the channel's
+  panner gains, then the send gain, then its own pan as balance, in a
+  stereo bus's order (review of 16 November 2026; before it, the send's
+  own pan was lost there). A surround bus has one polarity switch.
   Dynamics: the keyed kinds (compressor, gate, expander, dual expander,
   character compressor) are linked through the fold key; the limiter,
   de-esser, multiband, dynamic EQ and transient shaper run their groups

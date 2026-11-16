@@ -190,6 +190,57 @@ fn lcr_at_centre_share_zero_is_a_stereo_bus() {
     assert!(lcr.channel(2).iter().all(|sample| *sample == 0.0));
 }
 
+/// Finding: the LCR compatibility rule holds over the whole grid. With
+/// centre share 0, an LCR bus's L and R are bit-identical to a stereo
+/// bus's, and C is silent, for a mono and a stereo channel, follow pan on
+/// and off, a pre-fader and a post-fader send, and each channel pan and
+/// send pan; the send gain and the fader are off unity, so the order of
+/// the gains counts too.
+#[test]
+fn lcr_at_centre_share_zero_is_a_stereo_bus_over_the_grid() {
+    let shape = |format, width, follow, tap, channel_pan: f32, send_pan: f32| {
+        let (mut show, ..) = show(width, format);
+        let channel = &mut show.channels[0];
+        channel.pan = channel_pan;
+        channel.fader_db = -3.0;
+        channel.position.centre = 0.0;
+        let send = &mut channel.sends[0];
+        send.tap = tap;
+        send.pan = send_pan;
+        send.level_db = -6.0;
+        if format == BusFormat::Lcr {
+            send.position.centre = 0.0;
+        }
+        show.buses[0].follow_pan = follow;
+        render(show, 1, 4, input)
+    };
+    for width in [Width::Mono, Width::Stereo] {
+        for follow in [true, false] {
+            for tap in [Tap::PreFader, Tap::PostFader] {
+                for channel_pan in [-100.0, -35.0, 0.0, 60.0, 100.0] {
+                    for send_pan in [-100.0, -35.0, 0.0, 100.0] {
+                        let case = (width, follow, tap, channel_pan, send_pan);
+                        let lcr = shape(BusFormat::Lcr, width, follow, tap, channel_pan, send_pan);
+                        let stereo =
+                            shape(BusFormat::Stereo, width, follow, tap, channel_pan, send_pan);
+                        for side in 0..2 {
+                            let same = lcr.channel(side).iter().zip(stereo.channel(side));
+                            assert!(
+                                same.into_iter().all(|(a, b)| a.to_bits() == b.to_bits()),
+                                "{case:?}: side {side}"
+                            );
+                        }
+                        assert!(
+                            lcr.channel(2).iter().all(|sample| *sample == 0.0),
+                            "{case:?}: C is silent"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A stereo channel at the default position into 5.1 plays its L on L and
 /// its R on R exactly, and nothing elsewhere.
 #[test]

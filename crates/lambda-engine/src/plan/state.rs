@@ -1094,6 +1094,11 @@ impl Wide {
     /// format, folded into a stereo or mono bus, or through the panner
     /// (with the sending channel's pan and position if `follows`) and the
     /// LFE level into an LCR or surround bus.
+    ///
+    /// Into an LCR bus with `follows`, the gains come in a stereo bus's
+    /// order: the channel's pan (as its strip pan does), the send gain,
+    /// then the send pan as balance on L and R. So at centre share 0, L and
+    /// R are bit-identical to a stereo bus's.
     fn mix(
         &mut self,
         send: &mut Send,
@@ -1139,6 +1144,7 @@ impl Wide {
             (&mut self.own, &mut self.follow)
         };
         let lfe = panner.format().lfe();
+        let balanced = follows && panner.format() == BusFormat::Lcr;
         let lfe_off = self
             .lfe
             .settled()
@@ -1160,11 +1166,21 @@ impl Wide {
             } else {
                 &[(left, 0)]
             };
-            for &(sample, side) in sides {
-                let scaled = sample * gain;
-                for (k, out) in bus.iter_mut().enumerate() {
-                    if Some(k) != lfe {
-                        out[frame] += scaled * gains[side][k];
+            if balanced {
+                let balance = send.pan.next_gains(Width::Stereo);
+                for &(sample, side) in sides {
+                    for (k, out) in bus.iter_mut().enumerate() {
+                        let panned = flush_subnormal(sample * gains[side][k]) * gain;
+                        out[frame] += balance.get(k).map_or(panned, |b| panned * b);
+                    }
+                }
+            } else {
+                for &(sample, side) in sides {
+                    let scaled = sample * gain;
+                    for (k, out) in bus.iter_mut().enumerate() {
+                        if Some(k) != lfe {
+                            out[frame] += scaled * gains[side][k];
+                        }
                     }
                 }
             }

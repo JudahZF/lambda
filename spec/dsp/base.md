@@ -604,7 +604,9 @@ front. While every value of a source is settled, its gains do not change.
 the pan or balance rules above hold. On an LCR bus the control is the pan
 or balance position `p` (the send's or, with follow pan, the channel's)
 and the centre share `c`; azimuth, elevation, divergence and spread are not
-used. On every other surround bus the control is the position; the pan is
+used. With follow pan the send's own pan still acts, as balance on L and R
+after the send gain, as on a stereo bus (see the LCR row of the table
+below). On every other surround bus the control is the position; the pan is
 not used. **Follow pan.** A post-fader send to a surround bus with follow
 pan on uses the sending channel's pan and position; with follow pan off,
 and for every pre-fader send, it uses its own. A bus that sends to a
@@ -686,6 +688,7 @@ compensation delay and its on/off gate as above. Then, with the send gain
 | Source | Rule |
 | --- | --- |
 | Mono, into LCR or a surround format | `s = round_f32(x * G)`; for each channel `k` but LFE, `y_k = round_f32(y_k + round_f32(s * g_k))` with the panner gains of the source |
+| Mono or stereo, post-fader with follow pan, into LCR | The order of a stereo bus: for each side and each channel `k`, `q = round_f32(F(x * g_k) * G)` with the channel's panner gains, then `y_k = round_f32(y_k + round_f32(q * b_k))` on L and R with `b` the send pan as balance, and `y_C = round_f32(y_C + q)` on C. At `c = 0`, L and R are bit-identical to the same send into a stereo bus |
 | Stereo, into LCR | The stereo rule into a stereo bus on L and R (send gain, then the position `p` as balance); C gets nothing |
 | Stereo, into another surround format | Each side as a mono source: the left at azimuth `a − w`, the right at `a + w`, with the same `e`, `d` and `c`; the left side's contributions first |
 | Surround bus, into a bus of the same format | Channel for channel, LFE included: `s_k = F(x_k * G)`, then `sum_into(s_k, 1, y_k)`. No pan |
