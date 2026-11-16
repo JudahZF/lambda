@@ -25,6 +25,7 @@ mod support;
 
 use std::num::NonZeroU16;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -72,9 +73,15 @@ fn find(catalog: &[PluginRef], name: &str, platform: PluginPlatform) -> PluginRe
         .clone()
 }
 
+/// One rig at a time. A rig is paced in real time by its test thread at
+/// normal priority, and its workers must answer inside one block period;
+/// rigs that run side by side take the CPU from each other, and a worker's
+/// first block then misses.
+static ONE_RIG: Mutex<()> = Mutex::new(());
+
 /// The engine, its plug-in supervisor and the pace of its blocks. Fields
 /// drop in order: the engine closes its lanes, then the supervisor stops
-/// every worker, then the data directory goes.
+/// every worker, then the data directory goes, then the next rig may start.
 struct Rig {
     offline: Offline,
     host: PluginHost,
@@ -87,6 +94,7 @@ struct Rig {
     /// The test thread's real-time time constraint, as a device callback has.
     _policy: sp_shared_memory_os::AudioThreadPolicy,
     _data: DataRoot,
+    _one: MutexGuard<'static, ()>,
 }
 
 /// Starts the supervisor on the test folder and an engine with one rack:
@@ -95,6 +103,7 @@ struct Rig {
 /// values. With `neighbour`, a second Lambda Test FX with no state and no
 /// values follows it in the rack. Returns when the rack plays.
 fn start(state: PluginState, neighbour: bool) -> Rig {
+    let one = ONE_RIG.lock().unwrap_or_else(PoisonError::into_inner);
     let data = DataRoot::new();
     let dir = data.0.join("plugins");
     std::fs::create_dir_all(&dir).unwrap();
@@ -182,6 +191,7 @@ fn start(state: PluginState, neighbour: bool) -> Rig {
         next: Instant::now(),
         _policy: policy,
         _data: data,
+        _one: one,
     };
     rig.until("the rack plays", |_, report| {
         report.state == RackState::Running
