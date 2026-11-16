@@ -3870,6 +3870,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "preamp-driver-example"
+version = "0.1.0"
+dependencies = [
+ "lambda-preamp-driver",
+]
+
+[[package]]
 name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
