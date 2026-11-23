@@ -83,10 +83,11 @@ Dependencies outside this repository:
   agent (`.cargo/config.toml`).
 - Superposition (Linux and macOS): `sp-rack-lane`, `sp-shared-memory`,
   `sp-shared-memory-os`, `sp-supervisor` and `sp-protocol`, and on Linux
-  `sp-wine`, for plug-in racks, pinned to `39f6b9e` on its `main`. The
-  package ships its `sp-plugin-worker`, `sp-plugin-scanner` and, on Linux,
-  the Wine bridge (`nix/plugin-helpers.nix`).
-- Tunnel is pinned to `473102d` and Superposition to `39f6b9e`, both on
+  `sp-wine`, `sp-ivshmem` and `sp-vm-agent`, for plug-in racks and the
+  Windows plug-in VM, pinned to `2e73582` on its `main`. The package ships
+  its `sp-plugin-worker`, `sp-plugin-scanner` and, on Linux, the Wine bridge
+  (`nix/plugin-helpers.nix`).
+- Tunnel is pinned to `473102d` and Superposition to `2e73582`, both on
   their `main`. The flake's Superposition input must be at the same
   revision as the `sp-*` crates in `Cargo.toml`, because the package
   builds Superposition's plug-in helpers from it.
