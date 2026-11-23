@@ -451,6 +451,7 @@ fn setup_lists_the_stored_costs_and_clears_them_on_a_second_click() {
         rate: 48_000,
         time_ns: 450_000,
         kind: CostKind::Learned,
+        vm: false,
     }];
     fake.set_host_settings(settings);
     let mut ui = support::harness::Harness::new(&fake);
@@ -477,4 +478,71 @@ fn setup_lists_the_stored_costs_and_clears_them_on_a_second_click() {
     );
     let painted = ui.frames(2);
     assert!(contains(&painted, "None stored"));
+}
+
+/// B1, B2, B6: a rack in fallback shows its state and counters on the
+/// plug-in page, marks its strip slot "Fallback", and raises a banner
+/// notice; a VM rack notes where its window opens; VM failure and a
+/// stopped preamp driver also raise notices.
+#[test]
+fn fallback_rack_and_host_faults_show_on_page_slot_and_banners() {
+    let (show, fx) = plugin_show(0.0);
+    let fake = FakeLink::new(show);
+    let report = HostReport {
+        clock: ClockReport::Running,
+        fault: None,
+        unadmitted: Vec::new(),
+        midi: InputReport::Off,
+        osc: InputReport::Off,
+        aes67: None,
+        racks: vec![RackReport {
+            fx: vec![fx],
+            state: RackState::Fallback(lambda_protocol::RackFault::Switch),
+            misses: 2,
+            faults: 1,
+            fallbacks: 1,
+            replacements: 1,
+            latency: 0,
+            runtime: lambda_protocol::RuntimeKind::Vm,
+            window_ns: 1_333_333,
+            time: None,
+            unmeasured: Vec::new(),
+            costs: Vec::new(),
+            need_ns: 0,
+        }],
+        redundancy: None,
+        devices: None,
+        vm: Some(lambda_protocol::VmReport {
+            state: lambda_protocol::VmState::Failed,
+            ports: 2,
+            dead_ports: vec![1],
+            update_needed: false,
+            installing: false,
+        }),
+        preamps: Vec::new(),
+        compensation: None,
+        renderers: Vec::new(),
+        drivers: vec![lambda_protocol::DriverReport {
+            name: "example".into(),
+            title: "Example Preamps".into(),
+            version: "1.0".into(),
+            state: lambda_protocol::DriverState::Stopped("driver crashed".into()),
+            dropped: 0,
+            off_offer: 0,
+            starts: 2,
+            bad_offers: Vec::new(),
+            settings: Vec::new(),
+        }],
+    };
+    fake.send_host(report);
+    let (_ui, painted) = open_page(&fake);
+    assert!(shows(&painted, "Fallback"));
+    assert!(contains(&painted, "slot switch did not finish"));
+    assert!(contains(
+        &painted,
+        "2 misses · 1 faults · 1 fallbacks · 1 replacements"
+    ));
+    assert!(contains(&painted, "VM screen in Setup"));
+    assert!(contains(&painted, "The Windows VM failed"));
+    assert!(contains(&painted, "Example Preamps stopped"));
 }

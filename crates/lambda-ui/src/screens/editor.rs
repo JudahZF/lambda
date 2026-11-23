@@ -430,7 +430,7 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
         if response.double_clicked()
             && let Some(fx) = instance
         {
-            plugin::open_editor(cx, fx);
+            plugin::open_editor(cx, show, fx);
         }
         if !response.clicked() {
             continue;
@@ -658,7 +658,9 @@ fn insert_block(
             Some(show) => response.on_hover_text(placeholder_text(show, fx)),
             None => response,
         },
-        (SlotState::NoRuntime, Some(fx)) => no_runtime_hover(cx, response, fx.id),
+        (SlotState::NoRuntime | SlotState::Fallback, Some(fx)) => {
+            no_runtime_hover(cx, response, fx.id)
+        }
         (SlotState::Disabled, Some(_)) => {
             response.on_hover_text("Disabled: it uses no DSP and adds no latency")
         }
@@ -1178,25 +1180,7 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
         cx.set(param(BusParam::Trim), ParamValue::Number(value));
     }
     ui.add_space(space::S8);
-    let formats = cx.mirror.capabilities().map_or_else(
-        || lambda_model::BusFormat::ALL.to_vec(),
-        |caps| caps.bus_formats.clone(),
-    );
-    row(ui, "Format", |ui| {
-        for format in formats {
-            let on = bus.format == format;
-            if toggle(ui, format.name(), cx.online, on, Token::Text, None)
-                .on_hover_text("A new plan: the bus fades out and back in")
-                .clicked()
-                && !on
-            {
-                cx.transact(vec![Edit::SetBusFormat {
-                    bus: bus_id,
-                    format,
-                }]);
-            }
-        }
-    });
+    bus_format(ui, cx, show, bus_id, bus);
     if bus.format.is_surround() {
         channel_meters(ui, cx, StripRef::Bus(bus_id), bus.format);
     }
@@ -1255,6 +1239,49 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
                 cx.set(param(BusParam::FollowPan), ParamValue::Switch(!on));
             }
         });
+    }
+}
+
+/// The format selector for a bus: shows the current format even if the
+/// linked engine does not support it, and warns when switching a bus with
+/// plug-ins to surround.
+fn bus_format(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId, bus: &lambda_model::Bus) {
+    let formats = cx.mirror.capabilities().map_or_else(
+        || lambda_model::BusFormat::ALL.to_vec(),
+        |caps| caps.bus_formats.clone(),
+    );
+    let has_plugins = (bus.inserts.iter().flatten())
+        .any(|id| show.fx(*id).is_ok_and(|fx| fx.kind == FxKind::Plugin));
+    row(ui, "Format", |ui| {
+        if !formats.contains(&bus.format) {
+            toggle(ui, bus.format.name(), false, true, Token::Warn, None)
+                .on_hover_text("Not supported by this engine");
+        }
+        for format in formats {
+            let on = bus.format == format;
+            let hint = if has_plugins && format.is_surround() && !bus.format.is_surround() {
+                "A new plan: the bus fades out and back in. Its plug-ins become placeholders."
+            } else {
+                "A new plan: the bus fades out and back in"
+            };
+            if toggle(ui, format.name(), cx.online, on, Token::Text, None)
+                .on_hover_text(hint)
+                .clicked()
+                && !on
+            {
+                cx.transact(vec![Edit::SetBusFormat {
+                    bus: bus_id,
+                    format,
+                }]);
+            }
+        }
+    });
+    if has_plugins && !bus.format.is_surround() {
+        note(
+            ui,
+            "Plug-ins do not run on surround formats; changing this bus to surround keeps them as placeholders.",
+            Token::Dim,
+        );
     }
 }
 
@@ -1351,7 +1378,7 @@ fn fx_page(
         });
         ui.add_space(space::S12);
     }
-    let running = cx.mirror.runs_fx(instance.kind);
+    let running = super::strip::runs_instance(cx, show, instance);
     if !running {
         note(
             ui,

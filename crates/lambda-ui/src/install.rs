@@ -7,7 +7,7 @@
 use std::io;
 use std::sync::Arc;
 
-use lambda_protocol::{Chunk, HostRequest, MAX_CHUNK, Request, RequestId};
+use lambda_protocol::{Chunk, HostRequest, MAX_CHUNK, MAX_INSTALLER_BYTES, Request, RequestId};
 
 /// Where the bytes of a dropped file are.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +73,12 @@ impl Upload {
                 (Reader::File(file), total)
             }
         };
+        if total > MAX_INSTALLER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the file is larger than {} GiB", MAX_INSTALLER_BYTES >> 30),
+            ));
+        }
         Ok(Self {
             reader,
             progress: Progress {

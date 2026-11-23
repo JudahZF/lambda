@@ -100,7 +100,10 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
                 || format!("soft key {}", short_id(id.0)),
                 |index| format!("soft key {}", index + 1),
             ),
-        ObjectRef::Preamp(id) => format!("preamp {}", short_id(id.0)),
+        ObjectRef::Preamp(id) => show.and_then(|show| show.preamp(id).ok()).map_or_else(
+            || format!("preamp {}", short_id(id.0)),
+            |preamp| super::preamp::target_name(None, &preamp.target),
+        ),
         ObjectRef::AlignmentGroup(id) => {
             show.and_then(|show| show.patch.group(id).ok()).map_or_else(
                 || format!("alignment group {}", short_id(id.0)),
@@ -819,10 +822,140 @@ pub fn report_notices(
             });
         }
     }
+    subsystem_notices(report, show, &mut notices);
     if let Some(notice) = report.redundancy.as_ref().and_then(redundancy_notice) {
         notices.push(notice);
     }
     notices
+}
+
+/// Notices for plug-in racks in fallback, Windows VM faults, stopped or
+/// changed preamp drivers, and object renderer send errors. Each category
+/// emits at most one banner so simultaneous faults never flood the screen.
+fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec<HostNotice>) {
+    let fallbacks: Vec<_> = report
+        .racks
+        .iter()
+        .filter_map(|rack| match rack.state {
+            lambda_protocol::RackState::Fallback(fault) => Some((rack, fault)),
+            _ => None,
+        })
+        .collect();
+    if let Some(&(first, fault)) = fallbacks.first() {
+        let names: Vec<String> = (first.fx.iter())
+            .map(|id| object_name(show, &[], ObjectRef::Fx(*id)))
+            .collect();
+        let who = if names.is_empty() {
+            "A plug-in rack".to_owned()
+        } else {
+            names.join(", ")
+        };
+        let extra = match fallbacks.len() - 1 {
+            0 => String::new(),
+            n => format!(" (+{n} more)"),
+        };
+        notices.push(HostNotice {
+            level: NoticeLevel::Fault,
+            title: "Plug-in",
+            message: format!(
+                "{who} is in fallback ({}): dry audio only.{extra}",
+                super::plugin::rack_fault_text(fault)
+            ),
+            action: None,
+        });
+    }
+    if let Some(notice) = report.vm.as_ref().and_then(vm_notice) {
+        notices.push(notice);
+    }
+    let driver_issues: Vec<String> = report
+        .drivers
+        .iter()
+        .filter_map(|driver| {
+            let name = if driver.title.is_empty() {
+                driver.name.as_str()
+            } else {
+                driver.title.as_str()
+            };
+            match &driver.state {
+                lambda_protocol::DriverState::Stopped(why) => {
+                    Some(format!("{name} stopped: {why}."))
+                }
+                lambda_protocol::DriverState::Changed => Some(format!(
+                    "{name} changed on disk: turn it on again in Setup."
+                )),
+                _ => None,
+            }
+        })
+        .collect();
+    if let Some(first) = driver_issues.first() {
+        let extra = match driver_issues.len() - 1 {
+            0 => String::new(),
+            n => format!(" (+{n} more in Setup)"),
+        };
+        notices.push(HostNotice {
+            level: NoticeLevel::Warn,
+            title: "Preamp driver",
+            message: format!("{first}{extra}"),
+            action: None,
+        });
+    }
+    let renderer_errors: Vec<_> = report
+        .renderers
+        .iter()
+        .filter(|renderer| renderer.errors > 0)
+        .collect();
+    if let Some(&first) = renderer_errors.first() {
+        let name = object_name(show, &[], ObjectRef::Renderer(first.renderer));
+        let last = first.last_error.as_deref().unwrap_or("unknown");
+        let extra = match renderer_errors.len() - 1 {
+            0 => String::new(),
+            n => format!(" (+{n} more in Setup)"),
+        };
+        notices.push(HostNotice {
+            level: NoticeLevel::Warn,
+            title: "Renderer",
+            message: format!("{name}: {} send errors ({last}).{extra}", first.errors),
+            action: None,
+        });
+    }
+}
+
+/// Banner notice for a Windows VM failure, pending update or dead ports.
+fn vm_notice(vm: &lambda_protocol::VmReport) -> Option<HostNotice> {
+    if vm.state == lambda_protocol::VmState::Failed {
+        return Some(HostNotice {
+            level: NoticeLevel::Fault,
+            title: "Windows VM",
+            message:
+                "The Windows VM failed. VM plug-ins pass dry audio until you restart it in Setup."
+                    .to_owned(),
+            action: None,
+        });
+    }
+    if vm.update_needed {
+        return Some(HostNotice {
+            level: NoticeLevel::Warn,
+            title: "Windows VM",
+            message:
+                "The Windows VM needs a restart for an update. VM plug-ins pass dry audio until then."
+                    .to_owned(),
+            action: None,
+        });
+    }
+    if !vm.dead_ports.is_empty() {
+        let ports: Vec<String> = vm.dead_ports.iter().map(u16::to_string).collect();
+        return Some(HostNotice {
+            level: NoticeLevel::Warn,
+            title: "Windows VM",
+            message: format!(
+                "VM port{} {} dead. Restart the VM in Setup to free them.",
+                if ports.len() == 1 { "" } else { "s" },
+                ports.join(", ")
+            ),
+            action: None,
+        });
+    }
+    None
 }
 
 /// The notice of an engine in a protected group: one that follows, a

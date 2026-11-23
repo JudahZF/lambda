@@ -348,6 +348,10 @@ fn setup_shows_the_vm_screen_and_sends_its_input_to_the_guest() {
         Some((SCREEN.0, SCREEN.1, [0, 90, 200]))
     );
     let rect = picture(&ui);
+    assert!(
+        rect.width() >= 600.0,
+        "VM screen should dock wide, not inside the 320 px column: {rect:?}"
+    );
     let before = screen_requests(&fake).len();
     ui.click(rect.left_top() + rect.size() * Vec2::new(0.5, 0.5));
     let presses: Vec<_> = (screen_requests(&fake)[before..].iter())
@@ -420,4 +424,15 @@ fn a_dropped_installer_goes_to_the_vm_in_chunks() {
         ]
     );
     assert!(!contains(&ui.frames(1), "Sending Setup.exe"));
+
+    // A non-installer file type is refused before upload starts.
+    let before = installs(&fake).len();
+    ui.dropped = vec![egui::DroppedFile {
+        name: "notes.txt".into(),
+        bytes: Some(vec![1; 16].into()),
+        ..egui::DroppedFile::default()
+    }];
+    let painted = ui.frames(2);
+    assert_eq!(installs(&fake).len(), before);
+    assert!(contains(&painted, "only .exe and .msi"));
 }

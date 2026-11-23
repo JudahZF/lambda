@@ -248,16 +248,25 @@ pub enum SlotState {
     /// The host runs the plug-in's rack nowhere: it passes dry audio. The
     /// host report gives the reason ([`plugin::runtime_text`]).
     NoRuntime,
+    /// The plug-in's rack is in fallback: it passes dry audio. The host
+    /// report gives the fault ([`plugin::rack_state_text`]).
+    Fallback,
     /// The latest rejection names the position.
     Rejected,
     /// The position names an FX that the show does not have.
     Missing,
 }
 
+/// True if the engine runs `fx` in its current place in `show`.
+pub fn runs_instance(cx: &Cx<'_>, show: &Show, fx: &FxInstance) -> bool {
+    cx.mirror.runs_fx(fx.kind) && !on_surround_bus(show, fx)
+}
+
 impl SlotState {
     /// The state of position `index` of `strip`, which holds `position`,
     /// and its FX. A rejection comes first, then disabled, then a
-    /// placeholder, then a rack with no runtime, then bypass.
+    /// placeholder, then a rack with no runtime, then a rack in fallback,
+    /// then bypass.
     pub fn of<'a>(
         cx: &Cx<'_>,
         show: &'a Show,
@@ -280,17 +289,20 @@ impl SlotState {
         let Ok(instance) = show.fx(fx) else {
             return (Self::Missing, None);
         };
+        let rack = cx.mirror.rack(fx);
         let state = if rejected {
             Self::Rejected
         } else if instance.disabled {
             Self::Disabled
-        } else if !cx.mirror.runs_fx(instance.kind) || on_surround_bus(show, instance) {
+        } else if !runs_instance(cx, show, instance) {
             Self::NotRunning
-        } else if matches!(
-            cx.mirror.rack(fx).map(|rack| rack.runtime),
-            Some(RuntimeKind::None(_))
-        ) {
+        } else if matches!(rack.map(|rack| rack.runtime), Some(RuntimeKind::None(_))) {
             Self::NoRuntime
+        } else if matches!(
+            rack.map(|rack| rack.state),
+            Some(lambda_protocol::RackState::Fallback(_))
+        ) {
+            Self::Fallback
         } else if instance.bypass {
             Self::Bypassed
         } else {
@@ -308,6 +320,7 @@ impl SlotState {
             Self::Disabled => (Token::Faint, "Disabled"),
             Self::NotRunning => (Token::Faint, "Not running"),
             Self::NoRuntime => (Token::Warn, "No runtime"),
+            Self::Fallback => (Token::Fault, "Fallback"),
             Self::Rejected => (Token::Fault, "Rejected"),
             Self::Missing => (Token::Fault, "Missing"),
         }
@@ -318,16 +331,26 @@ impl SlotState {
         match self {
             Self::Ready => Token::Text,
             Self::Bypassed | Self::NoRuntime => Token::Dim,
+            Self::Fallback => Token::Warn,
             Self::Missing | Self::Rejected => Token::Fault,
             Self::Empty | Self::Disabled | Self::NotRunning => Token::Faint,
         }
     }
 }
 
-/// Adds the reason why the rack of `fx` runs nowhere to a slot's hover text.
+/// Adds why the rack of `fx` runs nowhere or plays its fallback to a slot's
+/// hover text.
 pub fn no_runtime_hover(cx: &Cx<'_>, response: egui::Response, fx: FxId) -> egui::Response {
     match cx.mirror.rack(fx) {
-        Some(rack) => response.on_hover_text(plugin::runtime_text(rack.runtime)),
+        Some(rack) => {
+            if matches!(rack.runtime, RuntimeKind::None(_)) {
+                response.on_hover_text(plugin::runtime_text(rack.runtime))
+            } else if let Some((line, _)) = plugin::rack_state_text(rack) {
+                response.on_hover_text(line)
+            } else {
+                response
+            }
+        }
         None => response,
     }
 }
@@ -1449,13 +1472,15 @@ fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
                 (SlotState::NotRunning, Some(fx)) => {
                     response.on_hover_text(placeholder_text(show, fx))
                 }
-                (SlotState::NoRuntime, Some(fx)) => no_runtime_hover(cx, response, fx.id),
+                (SlotState::NoRuntime | SlotState::Fallback, Some(fx)) => {
+                    no_runtime_hover(cx, response, fx.id)
+                }
                 _ => response,
             };
             if response.double_clicked()
                 && let Some(fx) = instance
             {
-                plugin::open_editor(cx, fx);
+                plugin::open_editor(cx, show, fx);
             }
             if !response.clicked() {
                 continue;

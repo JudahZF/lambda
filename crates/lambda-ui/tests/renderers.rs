@@ -84,7 +84,8 @@ fn setup_lists_the_renderers_and_their_counters() {
         &painted,
         "Sent 1200 · 3 errors · Connection refused (os error 111)"
     ));
-    let painted = ui.click_text("+ Add renderer");
+    ui.click_text("+ Add renderer");
+    let painted = ui.scroll(egui::Pos2::new(500.0, 400.0), egui::Vec2::new(0.0, -200.0));
     for label in ["Name", "Address", "UDP port", "Protocol", "Add renderer"] {
         assert!(shows(&painted, label), "the form has {label}");
     }

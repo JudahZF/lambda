@@ -220,12 +220,12 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
     ui.spacing_mut().item_spacing.y = 0.0;
     let online = cx.online;
     let id = fx.id;
-    if editor_rows(ui, cx, fx) {
+    if editor_rows(ui, cx, show, fx) {
         return None;
     }
     // A disabled FX has no bypass to hear; a placeholder's is read-only.
     let bypass = if fx.bypass { "In" } else { "Bypass" };
-    let runs = cx.mirror.runs_fx(fx.kind);
+    let runs = super::strip::runs_instance(cx, show, fx);
     if !fx.disabled && list_row(ui, bypass, "", false, online && runs).clicked() {
         cx.set(ParamRef::FxBypass(id), ParamValue::Switch(!fx.bypass));
         return None;
@@ -314,12 +314,16 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
 /// Open editor or Close editor: for a plug-in that runs, when the engine
 /// shows editors and the plug-in did not say that it has none. Returns
 /// true after a click.
-fn editor_rows(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance) -> bool {
+fn editor_rows(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, fx: &FxInstance) -> bool {
     let shows = cx
         .mirror
         .capabilities()
         .is_some_and(|caps| caps.plugin_editors.is_some());
-    if !shows || fx.kind != FxKind::Plugin || fx.disabled || !cx.mirror.runs_fx(fx.kind) {
+    if !shows
+        || fx.kind != FxKind::Plugin
+        || fx.disabled
+        || !super::strip::runs_instance(cx, show, fx)
+    {
         return false;
     }
     let state = cx.mirror.plugin(fx.id).map(|live| &live.editor);

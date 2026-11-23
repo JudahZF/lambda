@@ -205,7 +205,7 @@ fn the_driver_list_draws_each_state_with_its_words_and_actions() {
         on: Some(lambda_protocol::PackageHash([1; 32])),
         values: Vec::new(),
     };
-    let (_ui, painted) = open_setup(&fake, vec![stopped]);
+    let (mut ui, painted) = open_setup(&fake, vec![stopped]);
     assert!(shows(&painted, "Preamp drivers"));
     assert!(shows(
         &painted,
@@ -237,8 +237,9 @@ fn the_driver_list_draws_each_state_with_its_words_and_actions() {
         1,
         "only the stopped driver that is on: the host refuses it for one that is off"
     );
+    let scrolled = ui.scroll(egui::Pos2::new(1300.0, 400.0), egui::Vec2::new(0.0, -200.0));
     assert!(shows(
-        &painted,
+        &scrolled,
         "Stopped: it was not turned on: the package is too large."
     ));
 }

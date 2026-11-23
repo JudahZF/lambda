@@ -1011,7 +1011,9 @@ drag, for the mixer slots and the strip page blocks), `screens/editor.rs`
 
 A tile (a mixer slot or a strip page block) shows the first state that
 applies: Rejected or Missing (fault), Disabled, Not running (a
-placeholder), Bypassed, Ready.
+placeholder, including a plug-in on a surround bus), No runtime (a
+plug-in rack with no runtime), Fallback (a plug-in rack playing dry
+audio after a fault), Bypassed, Ready.
 
 | State | Outline | Dot and word | Name | IN |
 | --- | --- | --- | --- | --- |
@@ -1019,6 +1021,8 @@ placeholder), Bypassed, Ready.
 | Bypassed | card | faint, `Bypassed` | dim | off |
 | Disabled | faint dashed | faint, `Disabled` | faint | none |
 | Not running | card | faint, `Not running` | faint | off, inert |
+| No runtime | card | warn, `No runtime` | dim | as before |
+| Fallback | card | fault, `Fallback` | warn | as before |
 | Rejected | card | fault, `Rejected` | fault | as before |
 
 Bypassed keeps the FX in the chain with its latency. Disabled takes it out
@@ -1180,8 +1184,9 @@ goniometer of the selected tap while the Meters screen shows it
 
 ## 6. Setup
 
-Four columns. The first: the engine status, with the engine settings
-(name, workers, budget, and Apply), DSP time and the backends. The second:
+Four columns in a two-axis scroll area. The first: the engine status,
+with the engine settings (name, workers, budget, and Apply), DSP time,
+the backends and (on a host with one) the Windows VM. The second:
 the show, the show library, "Audio and I/O", OSC and Object renderers. The third: the MIDI
 map, the new binding, the MIDI inputs and the MIDI outputs. The fourth:
 network audio, plug-ins, the preamp drivers and the session.
@@ -1332,20 +1337,25 @@ group, the host's answer: "Saved.", or "Not saved" with the reason.
 
 On a host with a Windows plug-in VM (`HostReport::vm`), "Windows VM"
 follows the engine status: the state (Off, Starting, Ready, Failed), the
-live ports, and a line each for a needed update and a running installer.
+live ports (with dead port numbers when any), and a line each for a
+needed update and a running installer.
 "Restart VM" goes at once; "Reset VM" needs a second click and says that
 the plug-ins and licences on C: are deleted. "Show screen" docks the VM
-screen under them, as the plug-in page docks a streamed editor (section 5,
-"Plug-in editor"): the same picture, pointer, wheel and keys, with the
-positions in screen pixels. The client that shows the screen holds it;
-another client sees the picture and "Take control". "Hide screen" ends the
-pictures. One dim line says how to install: the operator drops an
-installer (`.exe` or `.msi`) on the window while Setup shows; the UI has no
-file dialog (section 7). The session sends the file to the engine, the
-line becomes "Sending NAME: X of Y MB", and the installer then runs on the
-VM screen. A drop while the VM is not ready, or while an installer runs,
-gives the notice "The VM is not ready for an installer." A plug-in insert whose rack runs nowhere has the state "No
-runtime", and its plug-in page says why.
+screen full-width above the Setup columns, as the plug-in page docks a
+streamed editor (section 5, "Plug-in editor"): the same picture,
+pointer, wheel and keys, with the positions in screen pixels. The client
+that shows the screen holds it; another client sees the picture and
+"Take control". "Hide screen" ends the pictures. One dim line says how
+to install: the operator drops an installer (`.exe` or `.msi`) on the
+window while Setup shows; the UI has no file dialog (section 7). The
+session sends the file to the engine, the line becomes "Sending NAME: X
+of Y MB", and the installer then runs on the VM screen. A drop while an
+upload is in progress gives the notice "An installer is already being
+sent."; a drop of another file type or while the VM is not ready gives a
+refusal notice. A plug-in insert whose rack runs nowhere has the state
+"No runtime", and its plug-in page says why; a rack in fallback has the
+state "Fallback", its fault and counters on the plug-in page, and a
+banner notice.
 
 ## 6a. Patch
 

@@ -1008,6 +1008,9 @@ impl LambdaApp {
         self.view.scenes = ScenesView::default();
         // A new session counts its request IDs from 1 again.
         self.view.library = LibraryView::default();
+        self.view.plugins = screens::plugin::PluginView::default();
+        self.view.patch.group_name = None;
+        self.view.patch.group_latency = None;
         self.view.receive_delay = None;
         self.view.setup.forget_engine();
     }
@@ -1084,6 +1087,8 @@ impl LambdaApp {
             && self.view.overlay.take().is_none()
             && self.view.title_edit.take().is_none()
             && self.view.armed.take().is_none()
+            && self.view.setup.host.armed.take().is_none()
+            && self.view.setup.renderers.removing.take().is_none()
             && self.view.verb.take().is_none()
             && !self.view.end_spill()
             && !self.view.clear_extra()
@@ -1252,9 +1257,16 @@ impl LambdaApp {
                 }
                 Command::Plugin(request) => {
                     let asked = request.clone();
-                    self.session
-                        .request(Request::Plugin(request))
-                        .inspect(|id| self.view.plugins.sent(*id, &asked))
+                    match self.session.request(Request::Plugin(request)) {
+                        Ok(id) => {
+                            self.view.plugins.sent(id, &asked);
+                            Ok(id)
+                        }
+                        Err(error) => {
+                            self.view.plugins.failed(&asked);
+                            Err(error)
+                        }
+                    }
                 }
                 Command::Preset(request) => {
                     let asked = request.clone();

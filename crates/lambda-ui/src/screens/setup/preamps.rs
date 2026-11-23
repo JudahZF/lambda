@@ -133,6 +133,22 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         });
         preamp_rows(ui, cx, show, host, preamp);
     }
+    if let Some(comp) = host.and_then(|host| host.compensation.as_ref()) {
+        let mut parts = Vec::new();
+        if comp.late > 0 {
+            parts.push(format!("{} late ({} frames)", comp.late, comp.late_frames));
+        }
+        if comp.rejected > 0 {
+            parts.push(format!("{} rejected reports", comp.rejected));
+        }
+        if !parts.is_empty() {
+            note(
+                ui,
+                &format!("Gain compensation: {}.", parts.join(" · ")),
+                Token::Warn,
+            );
+        }
+    }
     if owners.as_ref().is_some_and(Vec::is_empty) {
         note(
             ui,

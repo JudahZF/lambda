@@ -98,6 +98,8 @@ pub enum Group {
     Preamps,
     /// The preamp driver switches, settings and starts.
     Drivers,
+    /// Windows VM restart and reset.
+    Vm,
 }
 
 /// A change that waits for its second click.
@@ -138,10 +140,11 @@ pub(super) fn ask(cx: &mut Cx<'_>) {
     }
 }
 
-/// Clears the armed change on Esc.
-pub(super) fn escape(ui: &Ui, cx: &mut Cx<'_>) {
-    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-        cx.view.setup.host.armed = None;
+/// Clears any other Setup arm when `host.armed` is armed.
+pub(super) fn sync_arm(cx: &mut Cx<'_>, was: Option<&Armed>) {
+    if cx.view.setup.host.armed.is_some() && cx.view.setup.host.armed.as_ref() != was {
+        cx.view.armed = None;
+        cx.view.setup.renderers.removing = None;
     }
 }
 
@@ -198,6 +201,9 @@ pub(super) fn outcome(ui: &mut Ui, cx: &Cx<'_>, group: Group) {
     match cx.mirror.host_outcome() {
         Some(HostOutcome::Refused(reason)) => {
             note(ui, &format!("Not saved: {reason}."), Token::Warn);
+        }
+        Some(HostOutcome::Done) => {
+            note(ui, "Done.", Token::Dim);
         }
         Some(HostOutcome::Applied(effects)) => {
             let words = if effects.contains(&HostEffect::NewSession) {
@@ -782,7 +788,11 @@ fn plugin_costs(ui: &mut Ui, cx: &mut Cx<'_>, limits: &PluginLimits) {
             } else {
                 &cost.name
             };
-            let platform = crate::screens::plugin::platform_name(cost.platform);
+            let platform = if cost.vm {
+                "Windows VM"
+            } else {
+                crate::screens::plugin::platform_name(cost.platform)
+            };
             let (kind, token) = match cost.kind {
                 CostKind::Imported => ("imported", Token::Text),
                 CostKind::Foreign => ("imported from another machine", Token::Warn),
@@ -824,6 +834,7 @@ fn plugin_costs(ui: &mut Ui, cx: &mut Cx<'_>, limits: &PluginLimits) {
         clear = Some(None);
     }
     if let Some(class) = clear {
+        cx.view.setup.host.sent = Some(Group::Plugins);
         for request in [HostRequest::ClearPluginCosts(class), HostRequest::Read] {
             cx.commands.push(Command::Request(Request::Host(request)));
         }

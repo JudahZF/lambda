@@ -78,11 +78,14 @@ pub enum Pending {
     Host(HostRequest),
 }
 
-/// What became of the last settings change.
+/// What became of the last host settings change or host action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostOutcome {
     /// The host saved it. When each change takes effect, in order.
     Applied(Vec<HostEffect>),
+    /// The host accepted a non-settings host action (start driver, clear
+    /// costs, VM control).
+    Done,
     /// The host refused it, for this reason. Nothing changed.
     Refused(String),
 }
@@ -584,6 +587,17 @@ impl Mirror {
 
     /// Records a request that was sent.
     pub fn sent(&mut self, id: RequestId, pending: Pending) {
+        if matches!(
+            &pending,
+            Pending::Host(
+                HostRequest::Change(_)
+                    | HostRequest::StartDriver(_)
+                    | HostRequest::ClearPluginCosts(_)
+                    | HostRequest::Vm(_)
+            )
+        ) {
+            self.host_outcome = None;
+        }
         self.pending.insert(id, pending);
     }
 
@@ -704,6 +718,18 @@ impl Mirror {
             }
             Response::HostRefused(reason) => {
                 self.host_outcome = Some(HostOutcome::Refused(reason.clone()));
+            }
+            Response::Done
+                if matches!(
+                    pending,
+                    Some(Pending::Host(
+                        HostRequest::StartDriver(_)
+                            | HostRequest::ClearPluginCosts(_)
+                            | HostRequest::Vm(_)
+                    ))
+                ) =>
+            {
+                self.host_outcome = Some(HostOutcome::Done);
             }
             Response::Done
             | Response::Released(_)

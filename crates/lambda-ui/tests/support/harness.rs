@@ -193,6 +193,19 @@ impl Harness {
         self.frame(vec![button(true)]);
         self.frame(vec![button(false)]);
     }
+
+    /// Scrolls at `pos` by `delta` points, then runs frames.
+    pub fn scroll(&mut self, pos: Pos2, delta: Vec2) -> Vec<Painted> {
+        let modifiers = self.modifiers;
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            phase: egui::TouchPhase::Move,
+            modifiers,
+        }]);
+        self.frames(2)
+    }
 }
 
 pub fn collect(shape: &Shape, out: &mut Vec<Painted>) {

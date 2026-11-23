@@ -509,7 +509,9 @@ fn picker_row(
     kind: FxKind,
 ) -> Option<Outcome> {
     if kind == FxKind::Plugin {
-        if !list_row(ui, "Plug-in…", "VST3", false, cx.online).clicked() {
+        let surround = matches!(slot.strip, StripRef::Bus(id) if show.bus(id).is_ok_and(|bus| bus.format.is_surround()));
+        let detail = if surround { "Not on surround" } else { "VST3" };
+        if !list_row(ui, "Plug-in…", detail, false, cx.online && !surround).clicked() {
             return None;
         }
         // The browser asks for a fresh catalogue each time it opens.

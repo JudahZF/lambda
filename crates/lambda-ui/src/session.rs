@@ -197,8 +197,19 @@ impl Session {
         let Some(mut upload) = self.install.take() else {
             return;
         };
-        if self.mirror.take_install_failed() || !self.mirror.is_live() {
+        let failed = self.mirror.take_install_failed();
+        if failed || !self.mirror.is_live() {
             self.mirror.set_install(None);
+            if !failed {
+                self.mirror.note(Notice::Note {
+                    title: "Install",
+                    line: format!(
+                        "{} stopped: the link to the engine closed.",
+                        upload.progress.name
+                    ),
+                    refused: true,
+                });
+            }
             return;
         }
         if (upload.asked).is_some_and(|id| self.mirror.pending().contains_key(&id)) {
@@ -214,6 +225,14 @@ impl Session {
                 Ok(Ok(asked)) => upload.asked = Some(asked),
                 Ok(Err(_)) => {
                     self.mirror.set_install(None);
+                    self.mirror.note(Notice::Note {
+                        title: "Install",
+                        line: format!(
+                            "{} stopped: the link to the engine closed.",
+                            upload.progress.name
+                        ),
+                        refused: true,
+                    });
                     return;
                 }
                 Err(error) => {
