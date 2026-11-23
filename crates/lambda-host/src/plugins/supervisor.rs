@@ -454,8 +454,6 @@ struct Rack {
 )]
 struct VmRack {
     port: u32,
-    /// The rack's lane in [`VmView::lanes`]: its key and its epoch.
-    lane: (RackKey, u64),
 }
 
 /// The supervisor thread's state.
@@ -899,6 +897,8 @@ impl Supervisor {
             return;
         }
         let mut notes = Vec::new();
+        let is_vm = rack.vm.is_some();
+        let mut stop_vm = false;
         for (position, segment) in rack.segments.iter_mut().enumerate() {
             for index in segment.slots.clone() {
                 let plugin = &mut rack.plugins[index];
@@ -920,7 +920,11 @@ impl Supervisor {
                         "{}: slot not switched ({error}); a new worker starts",
                         plugin.reference.name
                     ));
-                    let _ = self.processes.stop(session.process_id());
+                    if is_vm {
+                        stop_vm = true;
+                    } else {
+                        let _ = self.processes.stop(session.process_id());
+                    }
                     segment.session = None;
                     if position == 0 {
                         rack.shared.exited.store(true, Ordering::Release);
@@ -928,6 +932,12 @@ impl Supervisor {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        if stop_vm && let Err(error) = self.stop_vm_worker(rack) {
+            notes.push(format!("rack {}: {error}", rack.id));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = stop_vm;
         rack.applied = wanted;
         rack.shared.running.store(wanted, Ordering::Release);
         publish(&self.shared, &rack.plugins);
@@ -1030,7 +1040,9 @@ impl Supervisor {
                             plugin.reference.name
                         ));
                         segment.blameless = true;
-                        let _ = self.processes.stop(session.process_id());
+                        if rack.vm.is_none() {
+                            let _ = self.processes.stop(session.process_id());
+                        }
                         // A later worker's link failure replaces it.
                         if position == 0 {
                             rack.shared.exited.store(true, Ordering::Release);
@@ -1206,7 +1218,7 @@ impl Supervisor {
         #[cfg(target_os = "linux")]
         if let Some(vm) = rack.vm {
             // A VM worker's process ID is the guest's: only the agent may end it.
-            self.close_vm(&vm);
+            self.close_vm(rack.id, &vm);
             return;
         }
         self.stop_segments(rack.segments);
@@ -1713,13 +1725,17 @@ impl Supervisor {
             strip: spec.strip,
             fx: spec.plugins.iter().map(|fx| fx.id).collect(),
         };
-        let vm = VmRack {
-            port,
-            lane: (key, spec.runtime.epoch),
-        };
+        let vm = VmRack { port };
         let plugins = rack_plugins(&spec);
         show_live(&self.shared, &plugins);
-        lock(&self.shared).vm.lanes.insert(vm.lane.clone(), false);
+        lock(&self.shared).vm.lanes.insert(
+            id,
+            super::runtime::VmLane {
+                key,
+                epoch: spec.runtime.epoch,
+                dead: false,
+            },
+        );
         let wire = (0..WIRE_RACKS)
             .find(|wire| self.racks.iter().all(|rack| rack.wire != *wire))
             .unwrap_or(0);
@@ -1776,13 +1792,13 @@ impl Supervisor {
     }
 
     /// Frees the port of a VM rack that the engine closed, and ends its worker.
-    fn close_vm(&mut self, rack: &VmRack) {
+    fn close_vm(&mut self, id: RackId, rack: &VmRack) {
         if let Some(vm) = self.vm.as_mut() {
             vm.release(rack.port);
         }
         {
             let mut shared = lock(&self.shared);
-            shared.vm.lanes.remove(&rack.lane);
+            shared.vm.lanes.remove(&id);
             // A rack that found no free port can open its lane now.
             if std::mem::take(&mut self.vm_waiting) {
                 shared.vm.serial += 1;
@@ -1888,15 +1904,17 @@ impl Supervisor {
     /// makes the port dead: the rack stays in its fallback until the recompile moves it
     /// to a free port or gives it runtime none.
     fn stop_vm_worker(&mut self, rack: &mut Rack) -> Result<(), String> {
-        let Some(VmRack { port, lane }) = &rack.vm else {
+        let Some(VmRack { port }) = rack.vm else {
             return Ok(());
         };
-        if self.vm.as_mut().is_some_and(|vm| vm.stop_worker(*port)) {
+        if self.vm.as_mut().is_some_and(|vm| vm.stop_worker(port)) {
             return Ok(());
         }
         rack.given_up = true;
         rack.shared.unserved.store(true, Ordering::Release);
-        lock(&self.shared).vm.lanes.insert(lane.clone(), true);
+        if let Some(lane) = lock(&self.shared).vm.lanes.get_mut(&rack.id) {
+            lane.dead = true;
+        }
         self.publish_vm(Instant::now());
         Err(format!("VM port {port} is dead: its worker did not exit"))
     }

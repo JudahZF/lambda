@@ -35,6 +35,14 @@ pub(super) enum Pass {
     Hold,
 }
 
+/// One open VM lane in [`VmView::lanes`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VmLane {
+    pub(super) key: RackKey,
+    pub(super) epoch: u64,
+    pub(super) dead: bool,
+}
+
 /// What the control thread knows of the VM.
 #[derive(Debug, Default)]
 pub(super) struct VmView {
@@ -48,8 +56,9 @@ pub(super) struct VmView {
     /// Counts, in one generation, the times a VM rack without a lane can try again: a port
     /// died or came free.
     pub(super) serial: u32,
-    /// The open VM lanes, by rack and epoch. True if the lane's port is dead.
-    pub(super) lanes: HashMap<(RackKey, u64), bool>,
+    /// The open VM lanes, by supervisor rack ID so a closing lane never removes a
+    /// replacement lane of the same key and epoch.
+    pub(super) lanes: HashMap<u64, VmLane>,
 }
 
 impl VmView {
@@ -101,17 +110,28 @@ impl VmView {
             Some((RuntimeKind::Linux, _)) => RackRuntime::LINUX,
             None if !in_vm => RackRuntime::LINUX,
             _ if report.update_needed => none(NoRuntime::VmUpdate),
-            Some((RuntimeKind::Vm, epoch)) => match self.lanes.get(&(key.clone(), epoch)) {
-                Some(false) => vm(epoch),
-                Some(true) => {
-                    let held = self.lanes.values().filter(|dead| !**dead).count();
+            Some((RuntimeKind::Vm, epoch)) => {
+                let mut found = false;
+                let mut alive = false;
+                for lane in
+                    (self.lanes.values()).filter(|lane| lane.key == *key && lane.epoch == epoch)
+                {
+                    found = true;
+                    if !lane.dead {
+                        alive = true;
+                        break;
+                    }
+                }
+                if alive {
+                    vm(epoch)
+                } else if found {
+                    let held = self.lanes.values().filter(|lane| !lane.dead).count();
                     if pass != Pass::Hold && live > held {
                         vm(self.fresh())
                     } else {
                         none(NoRuntime::DeadPort)
                     }
-                }
-                None => {
+                } else {
                     let racks = (table.values())
                         .filter(|runtime| runtime.kind == RuntimeKind::Vm)
                         .count();
@@ -121,7 +141,7 @@ impl VmView {
                         vm(self.fresh())
                     }
                 }
-            },
+            }
             Some((RuntimeKind::None(NoRuntime::DeadPort), epoch)) if epoch == self.generation => {
                 none(NoRuntime::DeadPort)
             }
@@ -246,8 +266,28 @@ mod tests {
 
         // Its lane is open: the rack keeps it, also after another rack's port event.
         let table = stored(vm(GEN3));
-        view.lanes.insert((key.clone(), GEN3), false);
+        view.lanes.insert(
+            1,
+            VmLane {
+                key: key.clone(),
+                epoch: GEN3,
+                dead: false,
+            },
+        );
         view.serial = 1;
+        assert_eq!(view.choose(&table, pass, &key, rack), vm(GEN3));
+
+        // A format change opens a second lane under the same key and epoch; closing the
+        // old lane must leave the replacement registered.
+        view.lanes.insert(
+            2,
+            VmLane {
+                key: key.clone(),
+                epoch: GEN3,
+                dead: false,
+            },
+        );
+        view.lanes.remove(&1);
         assert_eq!(view.choose(&table, pass, &key, rack), vm(GEN3));
 
         // No lane (the open found no free port): the same epoch until a port comes free.
@@ -303,10 +343,24 @@ mod tests {
         let mut view = vm_view(2, rack);
         let (key, other) = (key(), key());
         let mut table = Table::from([(key.clone(), vm(GEN3)), (other.clone(), vm(GEN3))]);
-        view.lanes.insert((other.clone(), GEN3), false);
+        view.lanes.insert(
+            1,
+            VmLane {
+                key: other.clone(),
+                epoch: GEN3,
+                dead: false,
+            },
+        );
 
         // Port 0 dies under `key`: the supervisor marks the lane and counts the event.
-        view.lanes.insert((key.clone(), GEN3), true);
+        view.lanes.insert(
+            2,
+            VmLane {
+                key: key.clone(),
+                epoch: GEN3,
+                dead: true,
+            },
+        );
         view.report.as_mut().unwrap().dead_ports = vec![0];
         view.serial = 1;
         let dead = none(NoRuntime::DeadPort, 3);
@@ -321,7 +375,7 @@ mod tests {
 
         // The plan with the rack at none runs; its dead lane closed.
         table.insert(key.clone(), dead);
-        view.lanes.remove(&(key.clone(), GEN3));
+        view.lanes.remove(&2);
         assert_eq!(view.choose(&table, Pass::Promote, &key, rack), dead);
 
         // The operator restarts the VM: every port lives again.
@@ -343,7 +397,14 @@ mod tests {
         let mut view = vm_view(2, rack);
         let (with_lane, without) = (key(), key());
         let table = Table::from([(with_lane.clone(), vm(GEN3)), (without.clone(), vm(GEN3))]);
-        view.lanes.insert((with_lane.clone(), GEN3), false);
+        view.lanes.insert(
+            1,
+            VmLane {
+                key: with_lane.clone(),
+                epoch: GEN3,
+                dead: false,
+            },
+        );
         view.report.as_mut().unwrap().dead_ports = vec![1];
 
         assert_eq!(

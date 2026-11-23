@@ -139,17 +139,19 @@ impl PluginSide {
         }
     }
 
-    /// The key of the cost of `plugin` at the plan's block size and rate,
-    /// under the version that the supervisor runs for it.
-    fn key(&self, plugin: &PluginRef, plan: PlanConfig) -> CostKey {
+    /// The key of the cost of `plugin` at the plan's block size and rate
+    /// (in the VM when `vm` is true, else on a Linux worker), under the
+    /// version that the supervisor runs for it.
+    fn key(&self, plugin: &PluginRef, vm: bool, plan: PlanConfig) -> CostKey {
         let running = self
             .versions
             .as_ref()
-            .and_then(|versions| versions.find(plugin));
+            .and_then(|versions| versions.find(plugin, vm));
         CostKey {
             class_id: plugin.class_id.clone(),
             version: running.unwrap_or_else(|| plugin.version.clone()),
             platform: plugin.platform,
+            vm,
             block: plan.block.get(),
             rate: plan.rate.hz(),
         }
@@ -177,10 +179,22 @@ impl PluginSide {
         }
         let mut changed = false;
         for &(fx, time) in measured {
+            let Some(runtime) = racks
+                .iter()
+                .find(|rack| rack.fx.contains(&fx))
+                .map(|rack| rack.runtime)
+            else {
+                continue;
+            };
+            let vm = match runtime {
+                lambda_protocol::RuntimeKind::Linux => false,
+                lambda_protocol::RuntimeKind::Vm => true,
+                lambda_protocol::RuntimeKind::None(_) => continue,
+            };
             let Some(data) = show.fx(fx).ok().and_then(|fx| fx.plugin.as_deref()) else {
                 continue;
             };
-            let key = self.key(&data.plugin, plan);
+            let key = self.key(&data.plugin, vm, plan);
             let new_session = self.learned.insert(key.clone());
             if let Some(settings) = &mut self.settings {
                 changed |= settings.learn(key, &data.plugin.name, time, new_session);
@@ -199,6 +213,15 @@ impl PluginSide {
         let Some(settings) = &self.settings else {
             return;
         };
+        let vm = match rack.runtime {
+            lambda_protocol::RuntimeKind::Linux => false,
+            lambda_protocol::RuntimeKind::Vm => true,
+            lambda_protocol::RuntimeKind::None(_) => {
+                rack.costs.clear();
+                rack.need_ns = 0;
+                return;
+            }
+        };
         let rules = settings.rules();
         let nanos = |time: Duration| u32::try_from(time.as_nanos()).unwrap_or(u32::MAX);
         let plugins: Vec<_> = (rack.fx.iter())
@@ -208,7 +231,7 @@ impl PluginSide {
         let mut sum = Duration::ZERO;
         rack.costs.clear();
         for &(fx, _, data) in plugins.iter().filter(|(_, disabled, _)| !disabled) {
-            let key = self.key(&data.plugin, plan);
+            let key = self.key(&data.plugin, vm, plan);
             let imported = settings.imported.get(&key);
             let learned = settings.learned.get(&key).map(LearnedCost::time);
             if imported.is_none() && learned.is_none() {
@@ -576,7 +599,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("lambda-versions-{}", uuid::Uuid::now_v7()));
         let paths = Paths::open(&DataDir::At(root.clone())).unwrap();
         let mut side = PluginSide::fake(PluginSettings::default());
-        side.versions = Some(PluginVersions::new(|_| Some("2.0.0".to_owned())));
+        side.versions = Some(PluginVersions::new(|_, _| Some("2.0.0".to_owned())));
         let mut show = Show::new(
             ShowId::generate(),
             "V",
@@ -596,7 +619,7 @@ mod tests {
         };
         let old = CostKey {
             version: "1.0.0".into(),
-            ..side.key(&fake_catalog()[0], plan)
+            ..side.key(&fake_catalog()[0], false, plan)
         };
         if let Some(settings) = &mut side.settings {
             settings.learn(old, "Fake gain", Duration::from_micros(10), true);
@@ -633,6 +656,71 @@ mod tests {
             .collect();
         assert_eq!(versions, ["1.0.0", "2.0.0"]);
         assert_eq!(racks[0].costs[0].learned_ns, Some(300_000));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Wine and VM racks keep their learned costs and versions separate.
+    #[test]
+    fn vm_and_wine_costs_stay_separate() {
+        let root = std::env::temp_dir().join(format!("lambda-vm-cost-{}", uuid::Uuid::now_v7()));
+        let paths = Paths::open(&DataDir::At(root.clone())).unwrap();
+        let mut side = PluginSide::fake(PluginSettings::default());
+        side.versions = Some(PluginVersions::new(|_, vm| {
+            Some(if vm { "3.0.0" } else { "2.0.0" }.to_owned())
+        }));
+        let mut show = Show::new(
+            ShowId::generate(),
+            "V",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        let mut windows = fake_catalog().remove(0);
+        windows.platform = lambda_model::PluginPlatform::Windows;
+        let fx = FxInstance::plugin(FxId::generate(), Width::Mono, windows.clone());
+        let id = fx.id;
+        show.fx.push(fx);
+        let plan = PlanConfig {
+            rate: SampleRate::Hz48000,
+            block: BlockFrames::new(64).unwrap(),
+            io: IoChannels {
+                inputs: 1,
+                outputs: 1,
+            },
+        };
+        let mut vm_rack = vec![RackReport {
+            fx: vec![id],
+            state: lambda_protocol::RackState::Running,
+            misses: 0,
+            faults: 0,
+            fallbacks: 0,
+            replacements: 0,
+            latency: 0,
+            runtime: lambda_protocol::RuntimeKind::Vm,
+            window_ns: 1_333_333,
+            time: None,
+            unmeasured: Vec::new(),
+            costs: Vec::new(),
+            need_ns: 0,
+        }];
+        side.follow_racks(
+            &paths,
+            &show,
+            &mut vm_rack,
+            &[(id, Duration::from_micros(400))],
+            plan,
+        );
+        assert_eq!(vm_rack[0].costs[0].learned_ns, Some(400_000));
+        let mut wine_rack = vm_rack;
+        wine_rack[0].runtime = lambda_protocol::RuntimeKind::Linux;
+        side.follow_racks(&paths, &show, &mut wine_rack, &[], plan);
+        assert!(
+            wine_rack[0].costs.is_empty(),
+            "a learned VM cost must not show on a Wine rack"
+        );
+        let stored = PluginSettings::load(&paths).unwrap();
+        let key = stored.learned.keys().next().unwrap();
+        assert!(key.vm);
+        assert_eq!(key.version, "3.0.0");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

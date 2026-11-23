@@ -812,7 +812,7 @@ rack-report = {
                                               ; no block time yet
   ? 9 => [+ fx-id],                           ; plug-ins with no imported cost:
                                               ; admission does not count their CPU
-  10 => u32,                                  ; worker window, ns; 0: not sent
+  ? 10 => u32,                                ; worker window, ns; absent or 0: not sent
   ? 49 => [+ plugin-cost-line],               ; stored costs of its enabled plug-ins
                                               ; (from the host)
   ? 50 => 1..4294967295,                      ; ns it needs with every stored cost, learned
@@ -951,6 +951,7 @@ stored-cost = {
   5 => u32,                                   ; rate, Hz
   6 => u32,                                   ; cost, ns
   7 => cost-kind,
+  ? 8 => true,                                ; measured in the Windows plug-in VM
 }
 
 ; imported: from a plugins check report of this machine, admission counts

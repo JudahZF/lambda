@@ -91,6 +91,7 @@ fn cost(time: Duration) -> PluginCost {
         class_id: plugin.class_id.clone(),
         version: plugin.version.clone(),
         platform: plugin.platform,
+        vm: false,
         block: BlockFrames::new(BLOCK).unwrap(),
         rate: SampleRate::Hz48000,
         time,
@@ -224,8 +225,8 @@ fn admission_counts_the_cost_of_the_version_that_the_host_runs() {
         ..cost(time)
     };
     let runs_newer = || {
-        Some(PluginVersions::new(|plugin| {
-            (plugin.class_id == fake_catalog()[0].class_id).then(|| "2.0.0".to_owned())
+        Some(PluginVersions::new(|plugin, vm| {
+            (!vm && plugin.class_id == fake_catalog()[0].class_id).then(|| "2.0.0".to_owned())
         }))
     };
     let both = vec![

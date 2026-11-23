@@ -351,11 +351,12 @@ fn check_window(
     let mut cost = Duration::ZERO;
     let mut measured = Vec::new();
     rack.unmeasured.clear();
+    let vm = rack.runtime.kind == RuntimeKind::Vm;
     let on = (rack.ids.iter().zip(&rack.off)).filter(|(_, off)| !**off);
     for (&id, _) in on {
         let stored = (show.fx(id).ok())
             .and_then(|fx| fx.plugin.as_deref())
-            .and_then(|data| rules.cost(&data.plugin, plan.block, plan.rate));
+            .and_then(|data| rules.cost(&data.plugin, vm, plan.block, plan.rate));
         match stored {
             Some(time) => {
                 cost = cost.saturating_add(time);

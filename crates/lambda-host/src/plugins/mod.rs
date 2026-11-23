@@ -250,15 +250,19 @@ impl Plugins {
     }
 
     /// The version that the supervisor runs for a plug-in reference, by
-    /// its catalogue rule (the same class and platform): for admission and
-    /// for learned costs. No answer before the first scan ends.
+    /// its catalogue rule (the same class and platform, in the VM when
+    /// `vm` is true, else on the host): for admission and for learned
+    /// costs. No answer before the first scan ends.
     pub fn versions(&self) -> PluginVersions {
         let shared = Arc::clone(&self.shared);
-        PluginVersions::new(move |plugin| {
+        PluginVersions::new(move |plugin, vm| {
             let shared = lock(&shared);
-            catalog::find(&shared.entries, plugin)
-                .or_else(|| catalog::find(&shared.vm.entries, plugin))
-                .map(|entry| entry.plugin.version.clone())
+            let entries = if vm {
+                &shared.vm.entries
+            } else {
+                &shared.entries
+            };
+            catalog::find(entries, plugin).map(|entry| entry.plugin.version.clone())
         })
     }
 

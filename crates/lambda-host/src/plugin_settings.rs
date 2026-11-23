@@ -241,6 +241,8 @@ pub struct CostKey {
     pub version: String,
     /// The worker build.
     pub platform: PluginPlatform,
+    /// True when measured in the Windows plug-in VM, not a Linux worker.
+    pub vm: bool,
     /// The block size, in frames.
     pub block: u16,
     /// The rate, in hertz.
@@ -348,19 +350,21 @@ type DocumentV2 = (u16, Vec<u16>, u16, Rows, CostsV2);
 /// The document of version 1, without costs.
 type DocumentV1 = (u16, Vec<u16>, u16, Rows);
 
-/// The code of a plug-in platform in the document.
-fn platform_code(platform: PluginPlatform) -> u8 {
-    match platform {
-        PluginPlatform::Native => 0,
-        PluginPlatform::Windows => 1,
+/// The code of a plug-in platform and runtime in the document.
+fn platform_code(platform: PluginPlatform, vm: bool) -> u8 {
+    match (platform, vm) {
+        (PluginPlatform::Native, _) => 0,
+        (PluginPlatform::Windows, false) => 1,
+        (PluginPlatform::Windows, true) => 2,
     }
 }
 
-/// The plug-in platform of a document code.
-fn platform_of(code: u8) -> Option<PluginPlatform> {
+/// The plug-in platform and VM flag of a document code.
+fn platform_of(code: u8) -> Option<(PluginPlatform, bool)> {
     match code {
-        0 => Some(PluginPlatform::Native),
-        1 => Some(PluginPlatform::Windows),
+        0 => Some((PluginPlatform::Native, false)),
+        1 => Some((PluginPlatform::Windows, false)),
+        2 => Some((PluginPlatform::Windows, true)),
         _ => None,
     }
 }
@@ -449,13 +453,14 @@ impl PluginSettings {
         }
         let key = |class_id, version, platform, block, rate| {
             let valid = BlockFrames::new(block).is_some() && SampleRate::try_from(rate).is_ok();
-            let platform = platform_of(platform)
+            let (platform, vm) = platform_of(platform)
                 .filter(|_| valid)
                 .ok_or_else(malformed)?;
             Ok::<_, PathsError>(CostKey {
                 class_id,
                 version,
                 platform,
+                vm,
                 block,
                 rate,
             })
@@ -541,7 +546,7 @@ impl PluginSettings {
                     (
                         key.class_id.clone(),
                         key.version.clone(),
-                        platform_code(key.platform),
+                        platform_code(key.platform, key.vm),
                         key.block,
                         key.rate,
                         cost.name.clone(),
@@ -555,7 +560,7 @@ impl PluginSettings {
                     (
                         key.class_id.clone(),
                         key.version.clone(),
-                        platform_code(key.platform),
+                        platform_code(key.platform, key.vm),
                         key.block,
                         key.rate,
                         cost.name.clone(),
@@ -686,9 +691,10 @@ impl PluginSettings {
         let mut stored = 0;
         for plugin in report.plugins {
             let Some(class) = plugin.plugin else { continue };
-            let platform = match class.platform.as_str() {
-                "native" => PluginPlatform::Native,
-                "windows" => PluginPlatform::Windows,
+            let (platform, vm) = match class.platform.as_str() {
+                "native" => (PluginPlatform::Native, false),
+                "windows" => (PluginPlatform::Windows, false),
+                "windows-vm" => (PluginPlatform::Windows, true),
                 _ => continue,
             };
             for timing in plugin.timing {
@@ -705,6 +711,7 @@ impl PluginSettings {
                     class_id: class.class_id.clone(),
                     version: class.version.clone(),
                     platform,
+                    vm,
                     block: block.get(),
                     rate: rate.hz(),
                 };
@@ -799,6 +806,7 @@ impl PluginSettings {
             rate: key.rate,
             time_ns: u32::try_from(time.as_nanos()).unwrap_or(u32::MAX),
             kind,
+            vm: key.vm,
         };
         let imported = (self.imported.iter()).map(|(key, cost)| {
             let kind = if cost.foreign {
@@ -857,6 +865,7 @@ impl PluginSettings {
                         class_id: key.class_id.clone(),
                         version: key.version.clone(),
                         platform: key.platform,
+                        vm: key.vm,
                         block: BlockFrames::new(key.block)?,
                         rate: SampleRate::try_from(key.rate).ok()?,
                         time: cost.time,
@@ -1007,6 +1016,7 @@ mod tests {
             class_id: "FA4E0000000000000000000000000001".into(),
             version: "1.0.0".into(),
             platform: PluginPlatform::Native,
+            vm: false,
             block: 32,
             rate: 48_000,
         }
@@ -1358,6 +1368,7 @@ mod tests {
                     class_id: "FA4E0000000000000000000000000002".into(),
                     version: "1.0.0".into(),
                     platform: PluginPlatform::Windows,
+                    vm: false,
                     block: 64,
                     rate: 96_000,
                 },

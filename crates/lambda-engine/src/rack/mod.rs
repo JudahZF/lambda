@@ -447,6 +447,8 @@ pub struct PluginCost {
     pub version: String,
     /// The worker build.
     pub platform: PluginPlatform,
+    /// True if measured in the Windows plug-in VM, not on a Linux worker.
+    pub vm: bool,
     /// The block size.
     pub block: BlockFrames,
     /// The rate.
@@ -501,19 +503,22 @@ pub struct RackRules {
 #[derive(Clone)]
 pub struct PluginVersions(Arc<FindVersion>);
 
-/// The host's lookup of [`PluginVersions`].
-type FindVersion = dyn Fn(&PluginRef) -> Option<String> + Send + Sync;
+/// The host's lookup of [`PluginVersions`]: the reference and whether it
+/// runs in the Windows plug-in VM.
+type FindVersion = dyn Fn(&PluginRef, bool) -> Option<String> + Send + Sync;
 
 impl PluginVersions {
-    /// Versions from `find`: the version that runs for a reference, or
-    /// `None` if the host does not know the class (yet).
-    pub fn new(find: impl Fn(&PluginRef) -> Option<String> + Send + Sync + 'static) -> Self {
+    /// Versions from `find`: the version that runs for a reference (in the
+    /// VM when `vm` is true, else on the host), or `None` if the host does
+    /// not know the class (yet).
+    pub fn new(find: impl Fn(&PluginRef, bool) -> Option<String> + Send + Sync + 'static) -> Self {
         Self(Arc::new(find))
     }
 
-    /// The version that the host runs for `plugin`, if it knows the class.
-    pub fn find(&self, plugin: &PluginRef) -> Option<String> {
-        (self.0)(plugin)
+    /// The version that the host runs for `plugin` (in the VM when `vm` is
+    /// true), if it knows the class.
+    pub fn find(&self, plugin: &PluginRef, vm: bool) -> Option<String> {
+        (self.0)(plugin, vm)
     }
 }
 
@@ -541,16 +546,18 @@ impl RackRules {
             .map(|q| q.floor)
     }
 
-    /// The stored cost of `plugin` at `block` and `rate`, without the
-    /// margin, or `None` if it is not measured: the cost of the version
-    /// that the host runs for it ([`RackRules::versions`]).
+    /// The stored cost of `plugin` at `block` and `rate` (in the VM when
+    /// `vm` is true), without the margin, or `None` if it is not measured:
+    /// the cost of the version that the host runs for it
+    /// ([`RackRules::versions`]).
     pub fn cost(
         &self,
         plugin: &PluginRef,
+        vm: bool,
         block: BlockFrames,
         rate: SampleRate,
     ) -> Option<Duration> {
-        let running = (self.versions.as_ref()).and_then(|versions| versions.find(plugin));
+        let running = (self.versions.as_ref()).and_then(|versions| versions.find(plugin, vm));
         let version = running.as_deref().unwrap_or(&plugin.version);
         self.costs
             .iter()
@@ -558,6 +565,7 @@ impl RackRules {
                 cost.class_id == plugin.class_id
                     && cost.version == version
                     && cost.platform == plugin.platform
+                    && cost.vm == vm
                     && cost.block == block
                     && cost.rate == rate
             })

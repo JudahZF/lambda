@@ -431,6 +431,9 @@ pub struct StoredCost {
     /// Key 7: where it came from.
     #[n(7)]
     pub kind: CostKind,
+    /// Key 8: true when measured in the Windows plug-in VM, not a Linux worker.
+    #[cbor(n(8), default, skip_if = "std::ops::Not::not")]
+    pub vm: bool,
 }
 
 /// One row of the qualification table. CDDL `rack-floor`.

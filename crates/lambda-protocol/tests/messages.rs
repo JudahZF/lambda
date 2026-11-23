@@ -563,6 +563,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                                 rate: 48_000,
                                 time_ns: 300_000,
                                 kind: CostKind::Foreign,
+                                vm: false,
                             },
                             StoredCost {
                                 class_id: "FA4E0000000000000000000000000001".into(),
@@ -573,6 +574,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                                 rate: 48_000,
                                 time_ns: 450_000,
                                 kind: CostKind::Learned,
+                                vm: true,
                             },
                         ],
                     }),
