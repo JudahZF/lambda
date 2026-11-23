@@ -13,13 +13,11 @@
 //! `HostRequest::StartDriver`.
 
 use egui::Ui;
-use lambda_protocol::{
-    DriverReport, DriverSettings, DriverState, HostChange, HostRequest, Request,
-};
+use lambda_protocol::{DriverReport, DriverSettings, DriverState, HostChange, HostRequest};
 
 use super::host::{Armed, Group, outcome, send};
 use super::{COLUMN, LABEL};
-use crate::app::{Command, Cx};
+use crate::app::Cx;
 use crate::theme::widgets::{action, cell, note, section, state, text, text_field, two_step};
 use crate::theme::{Role, Token, space};
 
@@ -49,18 +47,20 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>) {
         .host_settings()
         .map(|settings| settings.drivers.clone())
         .unwrap_or_default();
-    let armed = &mut cx.view.setup.host.armed;
-    if let Some(Armed::DriverOn(name, state)) = armed
+    if let Some(crate::app::Armed::Host(Armed::DriverOn(name, state))) = &cx.view.armed
         && !(drivers.iter()).any(|driver| driver.name == *name && driver.state == *state)
     {
-        *armed = None;
+        cx.view.armed = None;
     }
     for driver in &drivers {
         let stored = settings.iter().find(|stored| stored.name == driver.name);
         ui.add_space(space::S4);
         row(ui, cx, driver, stored);
     }
-    if matches!(cx.view.setup.host.armed, Some(Armed::DriverOn(..))) {
+    if matches!(
+        cx.view.armed,
+        Some(crate::app::Armed::Host(Armed::DriverOn(..)))
+    ) {
         note(
             ui,
             "Turning it on runs its program with the engine's rights. Esc cancels.",
@@ -155,8 +155,8 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, driver: &DriverReport, stored: Option<&Driv
             }
         } else if two_step(
             ui,
-            &mut cx.view.setup.host.armed,
-            Armed::DriverOn(name.clone(), driver.state.clone()),
+            &mut cx.view.armed,
+            crate::app::Armed::Host(Armed::DriverOn(name.clone(), driver.state.clone())),
             "Turn on",
             "Confirm turn on",
             cx.online && !matches!(driver.state, DriverState::Unusable(_)),
@@ -171,11 +171,7 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, driver: &DriverReport, stored: Option<&Driv
             && matches!(driver.state, DriverState::Stopped(_))
             && action(ui, "Start again", cx.online, false).clicked()
         {
-            cx.view.setup.host.sent = Some(Group::Drivers);
-            cx.commands
-                .push(Command::Request(Request::Host(HostRequest::StartDriver(
-                    name.clone(),
-                ))));
+            super::host::send_request(cx, Group::Drivers, HostRequest::StartDriver(name.clone()));
         }
     });
     if let Some(words) = reason(&driver.state) {

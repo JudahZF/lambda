@@ -1732,6 +1732,7 @@ impl Supervisor {
             id,
             super::runtime::VmLane {
                 key,
+                width: spec.width,
                 epoch: spec.runtime.epoch,
                 dead: false,
             },

@@ -177,7 +177,7 @@ pub enum Overlay {
 
 /// A change that cannot be undone, after the first click on its action and
 /// before the second. See [`crate::theme::widgets::two_step`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Armed {
     /// Remove a scene.
     RemoveScene(SceneId),
@@ -221,6 +221,10 @@ pub enum Armed {
     /// Remove an output alignment group; its outputs return to the default
     /// group.
     RemoveAlignmentGroup(lambda_model::AlignmentGroupId),
+    /// Remove an object renderer; its channels name no object after it.
+    RemoveRenderer(lambda_model::RendererId),
+    /// A host or driver change on the Setup screen.
+    Host(screens::setup::host::Armed),
     /// Reset the Windows plug-in VM: its plug-ins and licences on C: are
     /// lost.
     ResetVm,
@@ -823,6 +827,8 @@ pub enum Command {
     Preset(PresetRequest),
     /// A note of the UI, shown as the notice.
     Note(Notice),
+    /// A host request from a Setup group; its outcome shows under that group.
+    Host(screens::setup::host::Group, lambda_protocol::HostRequest),
     /// A file to run in the host's Windows plug-in VM.
     Install(Installer),
 }
@@ -1087,8 +1093,6 @@ impl LambdaApp {
             && self.view.overlay.take().is_none()
             && self.view.title_edit.take().is_none()
             && self.view.armed.take().is_none()
-            && self.view.setup.host.armed.take().is_none()
-            && self.view.setup.renderers.removing.take().is_none()
             && self.view.verb.take().is_none()
             && !self.view.end_spill()
             && !self.view.clear_extra()
@@ -1274,6 +1278,10 @@ impl LambdaApp {
                         .request(Request::Preset(request))
                         .inspect(|id| self.view.library.sent(*id, &asked))
                 }
+                Command::Host(group, request) => self
+                    .session
+                    .request(Request::Host(request))
+                    .inspect(|id| self.view.setup.host.sent = Some((group, *id))),
             };
         }
     }

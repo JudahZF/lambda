@@ -429,10 +429,20 @@ enum StartFault {
 
 /// Copies the package to a fresh run copy, hashes the copy, checks it
 /// against the approved hash, reads `driver.json` from the verified copy,
-/// and starts the program that the verified manifest names.
-fn launch(launch: &Launch, stop_wait: Duration) -> Result<Started, StartFault> {
-    let copy =
-        package::copy_for_run(&launch.folder, &launch.run_dir).map_err(StartFault::Failed)?;
+/// and starts the program that the verified manifest names. Returns `None`
+/// if `cancelled` is set before the program is spawned.
+fn launch(
+    launch: &Launch,
+    stop_wait: Duration,
+    cancelled: &AtomicBool,
+) -> Option<Result<Started, StartFault>> {
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    let copy = match package::copy_for_run(&launch.folder, &launch.run_dir) {
+        Ok(copy) => copy,
+        Err(why) => return Some(Err(StartFault::Failed(why))),
+    };
     let checked = package::hash(&copy).and_then(|hash| {
         if hash != launch.hash {
             return Err(String::new());
@@ -456,19 +466,28 @@ fn launch(launch: &Launch, stop_wait: Duration) -> Result<Started, StartFault> {
         Ok(verified) => verified,
         Err(why) => {
             let _ = std::fs::remove_dir_all(&copy);
-            return Err(if why.is_empty() {
+            return Some(Err(if why.is_empty() {
                 StartFault::Changed
             } else {
                 StartFault::Failed(why)
-            });
+            }));
         }
     };
-    std::fs::create_dir_all(&launch.state_dir).map_err(|error| {
-        StartFault::Failed(format!("its state directory does not open: {error}"))
-    })?;
-    let process =
-        Process::spawn(&launch.name, &program, &copy, stop_wait).map_err(StartFault::Failed)?;
-    Ok(Started { process, settings })
+    if let Err(error) = std::fs::create_dir_all(&launch.state_dir) {
+        let _ = std::fs::remove_dir_all(&copy);
+        return Some(Err(StartFault::Failed(format!(
+            "its state directory does not open: {error}"
+        ))));
+    }
+    if cancelled.load(Ordering::Acquire) {
+        let _ = std::fs::remove_dir_all(&copy);
+        return None;
+    }
+    let process = match Process::spawn(&launch.name, &program, &copy, stop_wait) {
+        Ok(process) => process,
+        Err(why) => return Some(Err(StartFault::Failed(why))),
+    };
+    Some(Ok(Started { process, settings }))
 }
 
 enum Phase {
@@ -616,9 +635,13 @@ impl Supervisor {
                 if stop_flag.load(Ordering::Acquire) {
                     return;
                 }
-                // The supervisor may be gone: then the process drops here,
-                // which stops and reaps it.
-                let _ = give.send(self::launch(&launch, stop_wait));
+                // The supervisor may be gone or cancelled: then the process
+                // drops here, which stops and reaps it.
+                if let Some(outcome) = self::launch(&launch, stop_wait, &stop_flag)
+                    && !stop_flag.load(Ordering::Acquire)
+                {
+                    let _ = give.send(outcome);
+                }
             });
         match spawned {
             Ok(thread) => {
@@ -1168,5 +1191,20 @@ mod tests {
         let mailbox = mailbox.into_inner().unwrap();
         assert!(mailbox.devices.is_empty());
         assert!(mailbox.end.unwrap().contains("before its hello"));
+    }
+
+    /// A cancelled launch returns `None` without spawning a process.
+    #[test]
+    fn a_cancelled_launch_does_not_spawn() {
+        let cancelled = AtomicBool::new(true);
+        let launch = Launch {
+            name: "test".into(),
+            folder: PathBuf::from("/nonexistent-driver-package"),
+            run_dir: PathBuf::from("/nonexistent-run"),
+            state_dir: PathBuf::from("/nonexistent-state"),
+            hash: PackageHash([0; 32]),
+            values: Vec::new(),
+        };
+        assert!(super::launch(&launch, Duration::from_millis(10), &cancelled).is_none());
     }
 }

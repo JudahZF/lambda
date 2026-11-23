@@ -119,3 +119,45 @@ fn a_placed_channel_shows_its_object_controls() {
     let painted = ui.frames(2);
     assert!(!shows(&painted, "Distance"), "no object, no distance");
 }
+
+/// Setup uses one confirmation state: arming Delete on a stored show disarms
+/// Remove on a renderer, and Esc disarms what remains.
+#[test]
+fn setup_keeps_one_confirmation_at_a_time() {
+    let mut show = demo_show();
+    let renderer = Renderer {
+        id: RendererId::generate(),
+        name: "Hall".into(),
+        address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port: std::num::NonZeroU16::new(4001).unwrap(),
+        protocol: RendererProtocol::AdmOsc,
+    };
+    show.renderers.push(renderer);
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.open(Screen::Setup);
+    ui.frames(2);
+    ui.click_text("Save");
+    ui.frames(3);
+    let saved = fake.show().name.clone();
+    ui.click_in_row("running", &saved);
+    ui.frames(1);
+
+    ui.click_text("Remove");
+    let painted = ui.frames(1);
+    assert!(shows(&painted, "Confirm remove"));
+
+    ui.click_text("Delete");
+    let painted = ui.frames(1);
+    assert!(shows(&painted, "Confirm delete"));
+    assert!(
+        !shows(&painted, "Confirm remove"),
+        "arming Delete must disarm renderer Remove"
+    );
+
+    ui.key(egui::Key::Escape);
+    let painted = ui.frames(1);
+    assert!(!shows(&painted, "Confirm delete"));
+    assert!(!shows(&painted, "Confirm remove"));
+}

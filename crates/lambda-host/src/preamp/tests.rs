@@ -498,6 +498,7 @@ struct Script {
     /// True: the backend numbers its requests from 1, as a driver does.
     numbered: bool,
     seq: u64,
+    voids: usize,
 }
 
 #[derive(Clone, Default)]
@@ -528,6 +529,10 @@ impl PreampBackend for Scripted {
             script.targets = targets;
         }
         std::mem::take(&mut script.reports)
+    }
+
+    fn void_pending(&mut self) {
+        self.script().voids += 1;
     }
 }
 
@@ -944,17 +949,21 @@ fn a_newer_wanted_value_replaces_a_set_that_waits() {
     let (backend, mut part) = driver_rig(vec![driver_info(0)]);
     let owners = [driver_target(0)];
     let now = Instant::now();
+    let id = PreampId::generate();
     let at = |gain_db, pad, phantom| {
-        [linked(
-            driver_target(0),
-            PreampValues {
-                gain_db,
-                pad,
-                phantom,
-                high_pass_hz: None,
-            },
-            &[0],
-        )]
+        [Preamp {
+            id,
+            ..linked(
+                driver_target(0),
+                PreampValues {
+                    gain_db,
+                    pad,
+                    phantom,
+                    high_pass_hz: None,
+                },
+                &[0],
+            )
+        }]
     };
     backend.script().reports = vec![(driver_target(0), box_state(20.0, false, false))];
     part.follow(&at(30.0, false, false), &owners, true, now);
@@ -1158,15 +1167,19 @@ fn an_early_phantom_off_is_confirmed_only_by_a_state_after_it() {
     let owners = [driver_target(0)];
     let t0 = Instant::now();
     let ms = Duration::from_millis;
+    let id = PreampId::generate();
     let show = |phantom| {
-        [linked(
-            driver_target(0),
-            PreampValues {
-                phantom,
-                ..BOX_SHOW
-            },
-            &[0],
-        )]
+        [Preamp {
+            id,
+            ..linked(
+                driver_target(0),
+                PreampValues {
+                    phantom,
+                    ..BOX_SHOW
+                },
+                &[0],
+            )
+        }]
     };
     // A pass at `at` ms with the show's phantom power, after the
     // operator's action `phantom` when it is an action.
@@ -1252,17 +1265,21 @@ fn a_replacement_pad_out_waits_for_the_lower_gain() {
     let owners = [driver_target(0)];
     let t0 = Instant::now();
     let ms = Duration::from_millis;
+    let id = PreampId::generate();
     let show = |gain_db, pad| {
-        [linked(
-            driver_target(0),
-            PreampValues {
-                gain_db,
-                pad,
-                phantom: false,
-                high_pass_hz: None,
-            },
-            &[0],
-        )]
+        [Preamp {
+            id,
+            ..linked(
+                driver_target(0),
+                PreampValues {
+                    gain_db,
+                    pad,
+                    phantom: false,
+                    high_pass_hz: None,
+                },
+                &[0],
+            )
+        }]
     };
     let mut pass = |gain_db, pad, state, at| {
         backend.script().reports = vec![(driver_target(0), state)];
@@ -1318,4 +1335,38 @@ fn a_state_with_a_gain_that_is_not_finite_is_dropped_without_a_gain_offer() {
         );
     }
     assert_eq!(part.driver_faults("example").dropped, 2);
+}
+
+/// Removing a show preamp while a driver holds queued writes must cancel
+/// any pending phantom action and void the driver's queued writes before
+/// the next pass, even while the target stays owned.
+#[test]
+fn removing_a_show_preamp_voids_queued_writes_and_phantom_action() {
+    let (backend, mut part) = numbered_rig();
+    let target = driver_target(0);
+    let owners = [target.clone()];
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+
+    let show = [linked(target.clone(), BOX_SHOW, &[0])];
+    backend.script().reports = vec![(target.clone(), done_state(30.0, false, false, 0))];
+    part.follow_moves(&show);
+    part.follow(&show, &owners, true, t0);
+    assert_eq!(sets_to(&backend, &target), []);
+
+    // Queue a phantom-on write on the owned target.
+    part.phantom_action(target.clone(), true);
+    part.follow(&show, &owners, true, t0 + ms(10));
+    assert_eq!(sets_to(&backend, &target), [PreampValue::Phantom(true)]);
+    assert_eq!(backend.script().voids, 0);
+
+    // Operator removes the show preamp while the hardware target remains owned.
+    part.follow_moves(&[]);
+    part.follow(&[], &owners, true, t0 + ms(20));
+    assert_eq!(backend.script().voids, 1, "queued writes must be voided");
+    assert_eq!(
+        sets_to(&backend, &target),
+        [],
+        "no phantom write may be pushed after removal"
+    );
 }

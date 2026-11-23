@@ -59,7 +59,7 @@ use lambda_engine::rack::{
     NoRuntime, PluginNews, PluginVersions, Publish, RackHost, RackKey, RackLane, RackRuntime,
     RackSpec, Read, RuntimeKind, Switch,
 };
-use lambda_model::{FxId, PluginParamId, PluginRef, StripRef};
+use lambda_model::{FxId, PluginParamId, PluginRef, StripRef, Width};
 use lambda_protocol::{EditorState, ParamText, PluginLive, PluginParam, VmReport};
 #[cfg(target_os = "linux")]
 use lambda_protocol::{Failure, VmRequest};
@@ -508,9 +508,9 @@ impl RackHost for Plugins {
         })
     }
 
-    fn runtime(&mut self, key: &RackKey, plugins: &[PluginRef]) -> RackRuntime {
+    fn runtime(&mut self, key: &RackKey, width: Width, plugins: &[PluginRef]) -> RackRuntime {
         let shared = lock(&self.shared);
-        (shared.vm).choose(&shared.table, shared.pass, key, plugins)
+        (shared.vm).choose(&shared.table, shared.pass, key, width, plugins)
     }
 
     fn planned(&mut self, racks: &[(RackKey, RackRuntime)]) {

@@ -374,6 +374,25 @@ fn setup_shows_the_vm_screen_and_sends_its_input_to_the_guest() {
         Some(&ScreenRequest::StopPicture)
     );
     assert!(ui.images.is_empty());
+
+    // Reopening the VM screen at the same size starts a fresh picture stream
+    // so cached textures from an earlier higher version cannot skip the new frame.
+    let first_stream = {
+        ui.click_text("Show screen");
+        ui.frames(4);
+        ui.app.session().mirror().picture().unwrap().stream
+    };
+    ui.click_text("Hide screen");
+    ui.frames(2);
+    fake.set_vm_screen(SCREEN.0, SCREEN.1, [200, 40, 20]);
+    ui.click_text("Show screen");
+    ui.frames(4);
+    let reopened = ui.app.session().mirror().picture().unwrap();
+    assert_ne!(reopened.stream, first_stream);
+    assert_eq!(
+        ui.session_picture(Shown::VmScreen),
+        Some((SCREEN.0, SCREEN.1, [200, 40, 20]))
+    );
 }
 
 /// Spec: a file that the operator drops on Setup goes to the host's VM in

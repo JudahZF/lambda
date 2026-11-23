@@ -189,3 +189,51 @@ fn rejected_transaction_keeps_its_reasons() {
     assert!(rejection.slots(&before).contains(&(slot.strip, slot.index)));
     assert!(mirror.pending().is_empty());
 }
+
+/// An older host settings reply arriving after a newer VM request was sent
+/// must not appear as the outcome of the newer request, and a failure reply
+/// records `HostOutcome::Failed` for its own request ID.
+#[test]
+fn host_outcome_tracks_request_id_and_failures() {
+    use lambda_protocol::{
+        EngineMessage, Failure, HostChange, HostEffect, HostRequest, Request, RequestId, Response,
+        VmRequest,
+    };
+    use lambda_ui::mirror::{HostOutcome, Mirror, Pending};
+
+    let fake = FakeLink::new(demo_show());
+    let mut mirror = Mirror::default();
+    let id1 = RequestId(10);
+    let id2 = RequestId(11);
+    let req1 = Request::Host(HostRequest::Change(vec![HostChange::Name("Eng".into())]));
+    let req2 = Request::Host(HostRequest::Vm(VmRequest::Restart));
+    mirror.sent(id1, Pending::of(&req1));
+    mirror.sent(id2, Pending::of(&req2));
+
+    // Reply to the older settings change arrives first.
+    mirror.receive(
+        EngineMessage::Response(
+            id1,
+            Box::new(Response::HostSettings {
+                settings: Box::new(fake.host_settings()),
+                effects: vec![HostEffect::NextStart],
+            }),
+        ),
+        1.0,
+    );
+    assert_eq!(
+        mirror.host_outcome_for(id2),
+        None,
+        "older settings reply must not bleed into newer VM request"
+    );
+
+    // Reply to the newer VM restart fails.
+    mirror.receive(
+        EngineMessage::Response(id2, Box::new(Response::Failed(Failure::Unsupported))),
+        2.0,
+    );
+    assert_eq!(
+        mirror.host_outcome_for(id2),
+        Some(&HostOutcome::Failed(Failure::Unsupported))
+    );
+}

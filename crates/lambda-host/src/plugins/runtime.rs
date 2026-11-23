@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use lambda_engine::rack::{NoRuntime, RackKey, RackRuntime, RuntimeKind};
-use lambda_model::{PluginPlatform, PluginRef};
+use lambda_model::{PluginPlatform, PluginRef, Width};
 use lambda_protocol::VmReport;
 
 use super::catalog::{self, Entry};
@@ -39,6 +39,7 @@ pub(super) enum Pass {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VmLane {
     pub(super) key: RackKey,
+    pub(super) width: Width,
     pub(super) epoch: u64,
     pub(super) dead: bool,
 }
@@ -86,6 +87,7 @@ impl VmView {
         table: &Table,
         pass: Pass,
         key: &RackKey,
+        width: Width,
         plugins: &[PluginRef],
     ) -> RackRuntime {
         let stored = table.get(key).copied();
@@ -113,8 +115,8 @@ impl VmView {
             Some((RuntimeKind::Vm, epoch)) => {
                 let mut found = false;
                 let mut alive = false;
-                for lane in
-                    (self.lanes.values()).filter(|lane| lane.key == *key && lane.epoch == epoch)
+                for lane in (self.lanes.values())
+                    .filter(|lane| lane.key == *key && lane.width == width && lane.epoch == epoch)
                 {
                     found = true;
                     if !lane.dead {
@@ -237,13 +239,15 @@ mod tests {
         let native = plugin("C3", PluginPlatform::Native);
         let view = vm_view(2, std::slice::from_ref(&ilok));
         let table = Table::new();
-        let choose = |plugins: &[PluginRef]| view.choose(&table, Pass::Operator, &key(), plugins);
+        let choose = |plugins: &[PluginRef]| {
+            view.choose(&table, Pass::Operator, &key(), Width::Stereo, plugins)
+        };
 
         assert_eq!(choose(std::slice::from_ref(&ilok)), vm(GEN3));
         assert_eq!(choose(&[ilok.clone(), other]), RackRuntime::LINUX);
         assert_eq!(choose(&[ilok.clone(), native]), RackRuntime::LINUX);
         assert_eq!(
-            VmView::default().choose(&table, Pass::Operator, &key(), &[ilok]),
+            VmView::default().choose(&table, Pass::Operator, &key(), Width::Stereo, &[ilok]),
             RackRuntime::LINUX,
             "a host without a VM"
         );
@@ -262,7 +266,10 @@ mod tests {
 
         // A Linux rack stays on Linux when its plug-ins appear in the VM.
         let linux = stored(RackRuntime::LINUX);
-        assert_eq!(view.choose(&linux, pass, &key, rack), RackRuntime::LINUX);
+        assert_eq!(
+            view.choose(&linux, pass, &key, Width::Stereo, rack),
+            RackRuntime::LINUX
+        );
 
         // Its lane is open: the rack keeps it, also after another rack's port event.
         let table = stored(vm(GEN3));
@@ -270,12 +277,13 @@ mod tests {
             1,
             VmLane {
                 key: key.clone(),
+                width: Width::Mono,
                 epoch: GEN3,
                 dead: false,
             },
         );
         view.serial = 1;
-        assert_eq!(view.choose(&table, pass, &key, rack), vm(GEN3));
+        assert_eq!(view.choose(&table, pass, &key, Width::Mono, rack), vm(GEN3));
 
         // A format change opens a second lane under the same key and epoch; closing the
         // old lane must leave the replacement registered.
@@ -283,28 +291,60 @@ mod tests {
             2,
             VmLane {
                 key: key.clone(),
+                width: Width::Stereo,
                 epoch: GEN3,
                 dead: false,
             },
         );
         view.lanes.remove(&1);
-        assert_eq!(view.choose(&table, pass, &key, rack), vm(GEN3));
+        assert_eq!(
+            view.choose(&table, pass, &key, Width::Stereo, rack),
+            vm(GEN3)
+        );
+
+        // An alive mono lane must not mask a dead stereo replacement under the same
+        // key and epoch.
+        view.lanes.insert(
+            3,
+            VmLane {
+                key: key.clone(),
+                width: Width::Mono,
+                epoch: GEN3,
+                dead: false,
+            },
+        );
+        view.lanes.get_mut(&2).unwrap().dead = true;
+        view.report.as_mut().unwrap().dead_ports = vec![1];
+        assert_eq!(
+            view.choose(&table, Pass::Promote, &key, Width::Stereo, rack),
+            none(NoRuntime::DeadPort, 3)
+        );
+        view.report.as_mut().unwrap().dead_ports.clear();
 
         // No lane (the open found no free port): the same epoch until a port comes free.
         view.lanes.clear();
         view.serial = 0;
-        assert_eq!(view.choose(&table, pass, &key, rack), vm(GEN3));
+        assert_eq!(
+            view.choose(&table, pass, &key, Width::Stereo, rack),
+            vm(GEN3)
+        );
         view.serial = 1;
-        assert_eq!(view.choose(&table, pass, &key, rack), vm(GEN3 | 1));
+        assert_eq!(
+            view.choose(&table, pass, &key, Width::Stereo, rack),
+            vm(GEN3 | 1)
+        );
 
         // A new VM generation: a new lane for every VM rack.
         view.generation = 4;
-        assert_eq!(view.choose(&table, pass, &key, rack), vm((4 << 32) | 1));
+        assert_eq!(
+            view.choose(&table, pass, &key, Width::Stereo, rack),
+            vm((4 << 32) | 1)
+        );
 
         // A D: image of another release needs a VM restart.
         view.report.as_mut().unwrap().update_needed = true;
         assert_eq!(
-            view.choose(&table, pass, &key, rack),
+            view.choose(&table, pass, &key, Width::Stereo, rack),
             none(NoRuntime::VmUpdate, 4)
         );
     }
@@ -321,14 +361,23 @@ mod tests {
         let held = none(NoRuntime::NotAdmitted, 3);
         let table = Table::from([(key.clone(), held)]);
 
-        assert_eq!(view.choose(&table, Pass::Promote, &key, rack), vm(GEN3));
-        assert_eq!(view.choose(&table, Pass::Hold, &key, rack), held);
-        assert_eq!(view.choose(&table, Pass::Operator, &key, rack), held);
+        assert_eq!(
+            view.choose(&table, Pass::Promote, &key, Width::Stereo, rack),
+            vm(GEN3)
+        );
+        assert_eq!(
+            view.choose(&table, Pass::Hold, &key, Width::Stereo, rack),
+            held
+        );
+        assert_eq!(
+            view.choose(&table, Pass::Operator, &key, Width::Stereo, rack),
+            held
+        );
 
         // Uninstalled from the VM: none, with that reason.
         let empty = vm_view(2, &[]);
         assert_eq!(
-            empty.choose(&table, Pass::Promote, &key, rack),
+            empty.choose(&table, Pass::Promote, &key, Width::Stereo, rack),
             none(NoRuntime::NotInstalled, 3)
         );
     }
@@ -347,6 +396,7 @@ mod tests {
             1,
             VmLane {
                 key: other.clone(),
+                width: Width::Stereo,
                 epoch: GEN3,
                 dead: false,
             },
@@ -357,6 +407,7 @@ mod tests {
             2,
             VmLane {
                 key: key.clone(),
+                width: Width::Stereo,
                 epoch: GEN3,
                 dead: true,
             },
@@ -364,26 +415,41 @@ mod tests {
         view.report.as_mut().unwrap().dead_ports = vec![0];
         view.serial = 1;
         let dead = none(NoRuntime::DeadPort, 3);
-        assert_eq!(view.choose(&table, Pass::Promote, &key, rack), dead);
-        assert_eq!(view.choose(&table, Pass::Promote, &other, rack), vm(GEN3));
+        assert_eq!(
+            view.choose(&table, Pass::Promote, &key, Width::Stereo, rack),
+            dead
+        );
+        assert_eq!(
+            view.choose(&table, Pass::Promote, &other, Width::Stereo, rack),
+            vm(GEN3)
+        );
 
         // With a third, free port the rack moves: a new epoch, so a new lane.
         view.report.as_mut().unwrap().ports = 3;
-        assert_eq!(view.choose(&table, Pass::Promote, &key, rack), vm(GEN3 | 1));
-        assert_eq!(view.choose(&table, Pass::Hold, &key, rack), dead);
+        assert_eq!(
+            view.choose(&table, Pass::Promote, &key, Width::Stereo, rack),
+            vm(GEN3 | 1)
+        );
+        assert_eq!(
+            view.choose(&table, Pass::Hold, &key, Width::Stereo, rack),
+            dead
+        );
         view.report.as_mut().unwrap().ports = 2;
 
         // The plan with the rack at none runs; its dead lane closed.
         table.insert(key.clone(), dead);
         view.lanes.remove(&2);
-        assert_eq!(view.choose(&table, Pass::Promote, &key, rack), dead);
+        assert_eq!(
+            view.choose(&table, Pass::Promote, &key, Width::Stereo, rack),
+            dead
+        );
 
         // The operator restarts the VM: every port lives again.
         view.generation = 5;
         view.lanes.clear();
         view.report.as_mut().unwrap().dead_ports.clear();
         assert_eq!(
-            view.choose(&table, Pass::Promote, &key, rack),
+            view.choose(&table, Pass::Promote, &key, Width::Stereo, rack),
             vm((5 << 32) | 1)
         );
     }
@@ -401,6 +467,7 @@ mod tests {
             1,
             VmLane {
                 key: with_lane.clone(),
+                width: Width::Stereo,
                 epoch: GEN3,
                 dead: false,
             },
@@ -408,11 +475,11 @@ mod tests {
         view.report.as_mut().unwrap().dead_ports = vec![1];
 
         assert_eq!(
-            view.choose(&table, Pass::Operator, &without, rack),
+            view.choose(&table, Pass::Operator, &without, Width::Stereo, rack),
             none(NoRuntime::NotAdmitted, 3)
         );
         assert_eq!(
-            view.choose(&table, Pass::Operator, &with_lane, rack),
+            view.choose(&table, Pass::Operator, &with_lane, Width::Stereo, rack),
             vm(GEN3)
         );
     }

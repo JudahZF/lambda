@@ -501,7 +501,7 @@ impl Layout {
                 .filter_map(|id| show.fx(*id).ok()?.plugin.as_deref())
                 .map(|data| data.plugin.clone())
                 .collect();
-            rack.runtime = host.runtime(&key, &plugins);
+            rack.runtime = host.runtime(&key, self.strips[rack.strip].width, &plugins);
         }
         self.vm_ports = host.live_vm_ports();
     }

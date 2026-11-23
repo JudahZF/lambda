@@ -23,7 +23,7 @@
 //! the plug-ins and licences on C:, so it needs a second click.
 
 mod drivers;
-mod host;
+pub mod host;
 mod preamps;
 mod renderers;
 
@@ -216,7 +216,6 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     };
     learn(cx, show);
     host::ask(cx);
-    let was_host_armed = cx.view.setup.host.armed.clone();
     egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
         if cx.view.setup.vm_screen && cx.mirror.vm().is_some() {
             vm_screen_panel(ui, cx);
@@ -255,7 +254,6 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         });
         ui.add_space(space::S24);
     });
-    host::sync_arm(cx, was_host_armed.as_ref());
 }
 
 /// Binds the MIDI message that came while learn waits.
@@ -560,7 +558,6 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
         if action(ui, "Restart VM", cx.online, false).clicked() {
             request = Some(VmRequest::Restart);
         }
-        let was_reset = cx.view.armed == Some(Armed::ResetVm);
         if two_step(
             ui,
             &mut cx.view.armed,
@@ -570,15 +567,10 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
             cx.online,
         ) {
             request = Some(VmRequest::Reset);
-        } else if !was_reset && cx.view.armed == Some(Armed::ResetVm) {
-            cx.view.setup.host.armed = None;
-            cx.view.setup.renderers.removing = None;
         }
     });
     if let Some(request) = request {
-        cx.view.setup.host.sent = Some(host::Group::Vm);
-        cx.commands
-            .push(Command::Request(Request::Host(HostRequest::Vm(request))));
+        host::send_request(cx, host::Group::Vm, HostRequest::Vm(request));
     }
     note(
         ui,

@@ -260,7 +260,7 @@ impl RackHost for FakeRacks {
         Some(rack.lock_states()[position].clone())
     }
 
-    fn runtime(&mut self, key: &RackKey, _plugins: &[PluginRef]) -> RackRuntime {
+    fn runtime(&mut self, key: &RackKey, _width: Width, _plugins: &[PluginRef]) -> RackRuntime {
         let shared = self.shared();
         (shared.runtimes.iter().rev())
             .find(|(fx, _)| key.fx.contains(fx))

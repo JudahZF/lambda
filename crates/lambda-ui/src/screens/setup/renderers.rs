@@ -38,8 +38,6 @@ pub struct RendererDraft {
 pub struct RenderersView {
     /// The open form.
     pub draft: Option<RendererDraft>,
-    /// The renderer whose Remove waits for its second click.
-    pub removing: Option<RendererId>,
 }
 
 /// The protocol's name.
@@ -112,21 +110,15 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                     port: renderer.port.get(),
                 });
             }
-            let was = cx.view.setup.renderers.removing;
             if two_step(
                 ui,
-                &mut cx.view.setup.renderers.removing,
-                renderer.id,
+                &mut cx.view.armed,
+                crate::app::Armed::RemoveRenderer(renderer.id),
                 "Remove",
                 "Confirm remove",
                 cx.online,
             ) {
                 cx.transact(vec![Edit::RemoveRenderer(renderer.id)]);
-            } else if cx.view.setup.renderers.removing.is_some()
-                && cx.view.setup.renderers.removing != was
-            {
-                cx.view.armed = None;
-                cx.view.setup.host.armed = None;
             }
         });
     }

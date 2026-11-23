@@ -355,13 +355,13 @@ pub trait RackHost: Send + 'static {
     /// it.
     fn save_state(&mut self, fx: FxId) -> Option<Vec<u8>>;
 
-    /// Where the rack `key` with `plugins` (in signal order) runs. The
-    /// compiler asks for each rack of every compiled show, also for a
-    /// candidate that admission then refuses: a query is not an open.
+    /// Where the rack `key` of `width` with `plugins` (in signal order)
+    /// runs. The compiler asks for each rack of every compiled show, also
+    /// for a candidate that admission then refuses: a query is not an open.
     ///
     /// The default is Linux, epoch 0: every rack runs on Linux.
-    fn runtime(&mut self, key: &RackKey, plugins: &[PluginRef]) -> RackRuntime {
-        let _ = (key, plugins);
+    fn runtime(&mut self, key: &RackKey, width: Width, plugins: &[PluginRef]) -> RackRuntime {
+        let _ = (key, width, plugins);
         RackRuntime::LINUX
     }
 

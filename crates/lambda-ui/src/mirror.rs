@@ -88,6 +88,8 @@ pub enum HostOutcome {
     Done,
     /// The host refused it, for this reason. Nothing changed.
     Refused(String),
+    /// The request failed with this engine/host failure.
+    Failed(Failure),
 }
 
 impl Pending {
@@ -244,7 +246,8 @@ pub struct Mirror {
     telemetry: Option<Telemetry>,
     host: Option<(HostReport, f64)>,
     host_settings: Option<HostSettings>,
-    host_outcome: Option<HostOutcome>,
+    host_request: Option<RequestId>,
+    host_outcome: Option<(RequestId, HostOutcome)>,
     fx_levels: HashMap<FxId, FxLevels>,
     plugins: HashMap<FxId, PluginState>,
     picture: Option<EditorPicture>,
@@ -338,9 +341,16 @@ impl Mirror {
         self.host_settings.as_ref()
     }
 
-    /// What became of the last settings change.
+    /// What became of the last settings change or host action.
     pub fn host_outcome(&self) -> Option<&HostOutcome> {
-        self.host_outcome.as_ref()
+        self.host_outcome.as_ref().map(|(_, outcome)| outcome)
+    }
+
+    /// What became of the tracked host request `id`, once its reply came.
+    pub fn host_outcome_for(&self, id: RequestId) -> Option<&HostOutcome> {
+        self.host_outcome
+            .as_ref()
+            .and_then(|(got, outcome)| (*got == id).then_some(outcome))
     }
 
     /// True while a host request like `matches` waits for its answer.
@@ -596,6 +606,7 @@ impl Mirror {
                     | HostRequest::Vm(_)
             )
         ) {
+            self.host_request = Some(id);
             self.host_outcome = None;
         }
         self.pending.insert(id, pending);
@@ -618,6 +629,7 @@ impl Mirror {
         self.subscribed = false;
         self.pending.clear();
         self.accepted.clear();
+        self.host_request = None;
     }
 
     /// Takes one engine message at UI time `now`. Returns the state mode
@@ -662,6 +674,7 @@ impl Mirror {
 
     fn respond(&mut self, id: RequestId, response: Response) {
         let pending = self.pending.remove(&id);
+        self.record_host_outcome(id, pending.as_ref(), &response);
         match &response {
             Response::Subscribed(subscribed) => {
                 if let Some(snapshot) = &subscribed.snapshot {
@@ -710,28 +723,11 @@ impl Mirror {
             Response::PeerNotReady(reasons) => {
                 self.notice = Some(Notice::PeerNotReady(reasons.clone()));
             }
-            Response::HostSettings { settings, effects } => {
+            Response::HostSettings { settings, .. } => {
                 self.host_settings = Some(HostSettings::clone(settings));
-                if matches!(pending, Some(Pending::Host(HostRequest::Change(_)))) {
-                    self.host_outcome = Some(HostOutcome::Applied(effects.clone()));
-                }
             }
-            Response::HostRefused(reason) => {
-                self.host_outcome = Some(HostOutcome::Refused(reason.clone()));
-            }
-            Response::Done
-                if matches!(
-                    pending,
-                    Some(Pending::Host(
-                        HostRequest::StartDriver(_)
-                            | HostRequest::ClearPluginCosts(_)
-                            | HostRequest::Vm(_)
-                    ))
-                ) =>
-            {
-                self.host_outcome = Some(HostOutcome::Done);
-            }
-            Response::Done
+            Response::HostRefused(_)
+            | Response::Done
             | Response::Released(_)
             | Response::Committed(_)
             | Response::ShowList(_)
@@ -746,6 +742,41 @@ impl Mirror {
         if matches!(pending, Some(Pending::Show | Pending::Plugin)) {
             self.answers.insert(id, response);
         }
+    }
+
+    /// Records the inline Setup outcome for the latest tracked host request.
+    fn record_host_outcome(
+        &mut self,
+        id: RequestId,
+        pending: Option<&Pending>,
+        response: &Response,
+    ) {
+        if self.host_request != Some(id) {
+            return;
+        }
+        self.host_outcome = match response {
+            Response::HostSettings { effects, .. }
+                if matches!(pending, Some(Pending::Host(HostRequest::Change(_)))) =>
+            {
+                Some((id, HostOutcome::Applied(effects.clone())))
+            }
+            Response::HostRefused(reason) => Some((id, HostOutcome::Refused(reason.clone()))),
+            Response::Done
+                if matches!(
+                    pending,
+                    Some(Pending::Host(
+                        HostRequest::StartDriver(_)
+                            | HostRequest::ClearPluginCosts(_)
+                            | HostRequest::Vm(_)
+                    ))
+                ) =>
+            {
+                Some((id, HostOutcome::Done))
+            }
+            Response::Failed(failure) => Some((id, HostOutcome::Failed(*failure))),
+            Response::Invalid { .. } | Response::Stale(_) => None,
+            _ => self.host_outcome.take(),
+        };
     }
 
     /// Applies the next delta. Skips one that the show already holds.

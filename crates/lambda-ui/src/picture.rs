@@ -9,11 +9,16 @@
 //! each window, so the page uploads only those to its texture.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lambda_model::FxId;
 use lambda_protocol::{
     EditorInput, HostRequest, Picture, PictureWindow, PluginRequest, Request, ScreenRequest,
 };
+
+/// Monotonic ID for each new [`EditorPicture`] stream so cached textures
+/// never reuse pixels from an earlier stream whose version counter was higher.
+static NEXT_STREAM: AtomicU64 = AtomicU64::new(1);
 
 /// What a picture shows. Each has its own requests on the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -95,6 +100,8 @@ impl WindowPixels {
 pub struct EditorPicture {
     /// What it shows.
     pub shown: Shown,
+    /// Unique stream generation, incremented whenever a new picture starts.
+    pub stream: u64,
     /// The editor window first, then its pop-ups, bottom to top. Empty
     /// until the first picture.
     pub windows: Vec<WindowPixels>,
@@ -112,6 +119,7 @@ impl EditorPicture {
     pub fn new(shown: Shown) -> Self {
         Self {
             shown,
+            stream: NEXT_STREAM.fetch_add(1, Ordering::Relaxed),
             windows: Vec::new(),
             control: false,
             version: 0,

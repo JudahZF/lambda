@@ -732,12 +732,13 @@ impl Preamps {
         changed
     }
 
-    /// Notes each show preamp whose target changed since the last pass: a
-    /// move, by this engine's edit, the other engine's or an undo. A move
-    /// and a link change end the phantom actions of the preamp's old and
-    /// new target, also one that waits for this pass, and mark their
-    /// backend to void queued writes. Call this before [`Self::follow`] so
-    /// ownership moves with the preamp before any values are pushed.
+    /// Notes each show preamp whose target changed or was removed since
+    /// the last pass: a move or removal, by this engine's edit, the other
+    /// engine's or an undo. A move, removal or link change ends the
+    /// phantom actions of the affected targets, also one that waits for
+    /// this pass, and marks their backend to void queued writes. Call
+    /// this before [`Self::follow`] so ownership moves with the preamp
+    /// before any values are pushed.
     pub fn follow_moves(&mut self, show: &[Preamp]) {
         let mut touched = Vec::new();
         for preamp in show {
@@ -750,6 +751,11 @@ impl Preamps {
                 touched.push(preamp.target.clone());
             } else if *link != preamp.link {
                 touched.push(preamp.target.clone());
+            }
+        }
+        for (id, (old, _)) in &self.placed {
+            if !show.iter().any(|preamp| preamp.id == *id) {
+                touched.push(old.clone());
             }
         }
         (self.actions).retain(|(target, _)| !touched.contains(target));
