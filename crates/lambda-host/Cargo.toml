@@ -58,8 +58,8 @@ sp-ivshmem.workspace = true
 sp-vm-agent.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-# geteuid for the local socket's peer check.
-rustix = { version = "1.1", features = ["process"] }
+# geteuid for the local socket's peer check, and non-blocking opens for driver packages.
+rustix = { version = "1.1", features = ["fs", "process"] }
 # The plug-in supervisor (Linux and macOS, product plan D4).
 sp-rack-lane.workspace = true
 sp-shared-memory.workspace = true

@@ -249,6 +249,9 @@ pub trait PreampBackend: Send {
     /// The targets that the show names now, of every backend. A backend
     /// that keeps targets the show does not need may forget them.
     fn set_named(&mut self, _targets: &[PreampTarget]) {}
+    /// Voids any sets waiting in the backend without changing its role or
+    /// owned targets (for example after a preamp link change).
+    fn void_pending(&mut self) {}
     /// Device messages that the backend dropped: not in its schema, or out
     /// of range. A driver backend counts its own in its driver report.
     fn rejected(&self) -> u64 {
@@ -348,6 +351,9 @@ struct Slot {
     devices: HashMap<PreampTarget, Device>,
     /// The targets that it listed at the last pass.
     known: Vec<PreampTarget>,
+    /// True when a move or link change requires voiding queued writes in
+    /// the backend even if its owned target list did not change.
+    void_pending: bool,
 }
 
 /// A change of one input's compensation offset, for the engine.
@@ -572,6 +578,7 @@ impl Preamps {
             backend,
             devices: HashMap::new(),
             known: Vec::new(),
+            void_pending: false,
         };
         let at = self.slots.partition_point(|other| other.key < slot.key);
         self.slots.insert(at, slot);
@@ -693,8 +700,12 @@ impl Preamps {
                 .map(|info| info.target.clone())
                 .collect();
             // Before this pass's values: a driver voids what waits when it
-            // learns a new role or owner list.
+            // learns a new role or owner list, or when a preamp moved or
+            // changed its link.
             slot.backend.set_owned(&owned, in_control);
+            if std::mem::take(&mut slot.void_pending) {
+                slot.backend.void_pending();
+            }
             slot.backend.set_named(&named);
             let pushed: &[PreampTarget] = if in_control { &owned } else { &[] };
             let mut wanted = push_show(slot, show, &targets, pushed, &actions, now);
@@ -724,8 +735,10 @@ impl Preamps {
     /// Notes each show preamp whose target changed since the last pass: a
     /// move, by this engine's edit, the other engine's or an undo. A move
     /// and a link change end the phantom actions of the preamp's old and
-    /// new target, also one that waits for this pass.
-    fn follow_moves(&mut self, show: &[Preamp]) {
+    /// new target, also one that waits for this pass, and mark their
+    /// backend to void queued writes. Call this before [`Self::follow`] so
+    /// ownership moves with the preamp before any values are pushed.
+    pub fn follow_moves(&mut self, show: &[Preamp]) {
         let mut touched = Vec::new();
         for preamp in show {
             let Some((old, link)) = self.placed.get(&preamp.id) else {
@@ -742,6 +755,15 @@ impl Preamps {
         (self.actions).retain(|(target, _)| !touched.contains(target));
         for slot in &mut self.slots {
             for target in &touched {
+                let owns_slot = match (&slot.key, target) {
+                    (BackendKey::Driver(name), PreampTarget::Driver { driver, .. }) => {
+                        name == driver
+                    }
+                    _ => slot.devices.contains_key(target) || slot.known.contains(target),
+                };
+                if owns_slot {
+                    slot.void_pending = true;
+                }
                 if let Some(device) = slot.devices.get_mut(target) {
                     device.phantom = None;
                 }

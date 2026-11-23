@@ -138,7 +138,11 @@ impl Rig {
 
     fn change(&mut self, change: &HostChange) {
         let mut settings = std::mem::take(&mut self.settings);
-        self.drivers().change(&mut settings, change).unwrap();
+        let pending = self
+            .drivers()
+            .validate_change(&mut settings, change)
+            .unwrap();
+        self.drivers().commit_changes(pending.into_iter().collect());
         self.settings = settings;
     }
 

@@ -61,8 +61,12 @@ fn lock(supervisor: &Mutex<Supervisor>) -> MutexGuard<'_, Supervisor> {
 enum Job {
     /// List the packages.
     Scan,
-    /// Hash the package `name` in `folder`, for its `DriverOn`.
-    Hash { name: String, folder: PathBuf },
+    /// Hash the package `name` in `folder`, for its `DriverOn` `token`.
+    Hash {
+        name: String,
+        folder: PathBuf,
+        token: u64,
+    },
 }
 
 /// What the disk worker hands back.
@@ -70,7 +74,25 @@ enum Answer {
     Scanned(Vec<Package>),
     Hashed {
         name: String,
+        token: u64,
         hash: Result<PackageHash, String>,
+    },
+}
+
+/// A validated driver change ready to commit once settings have been saved.
+#[derive(Clone, Debug)]
+pub enum PendingChange {
+    /// Start hashing the package folder for approval.
+    Approve {
+        /// The package name.
+        name: String,
+        /// The package folder.
+        folder: PathBuf,
+    },
+    /// Cancel any pending approval or refusal for the package.
+    TurnOff {
+        /// The package name.
+        name: String,
     },
 }
 
@@ -91,8 +113,13 @@ impl Worker {
                 for job in queue {
                     let answer = match job {
                         Job::Scan => Answer::Scanned(package::scan(&root)),
-                        Job::Hash { name, folder } => Answer::Hashed {
+                        Job::Hash {
                             name,
+                            folder,
+                            token,
+                        } => Answer::Hashed {
+                            name,
+                            token,
                             hash: package::hash(&folder),
                         },
                     };
@@ -137,6 +164,10 @@ impl PreampBackend for DriverBackend {
     fn set_named(&mut self, targets: &[PreampTarget]) {
         lock(&self.0).set_named(targets);
     }
+
+    fn void_pending(&mut self) {
+        lock(&self.0).void_pending();
+    }
 }
 
 /// A driver that runs (or starts, or waits to start again).
@@ -155,8 +186,10 @@ pub struct Drivers {
     worker: Option<Worker>,
     /// True while a scan is asked for and not answered.
     scanning: bool,
-    /// The drivers turned on whose hash the worker makes.
-    approving: Vec<String>,
+    /// The drivers turned on whose hash the worker makes, each with the
+    /// monotonic token of the newest approval request.
+    approving: Vec<(String, u64)>,
+    next_approval: u64,
     /// The drivers whose `DriverOn` failed, with the reason.
     refused: Vec<(String, String)>,
     /// The supervisors' times run this many times faster: for tests.
@@ -167,8 +200,9 @@ pub struct Drivers {
     /// The drivers whose package changed since they were turned on, with
     /// the hash that they were turned on with: off until turned on again.
     changed: Vec<(String, PackageHash)>,
-    /// Threads that stop old processes.
-    reaping: Vec<JoinHandle<()>>,
+    /// Threads that stop old processes, tagged by package name so a
+    /// replacement waits until the old process is reaped.
+    reaping: Vec<(String, JoinHandle<()>)>,
     report: Vec<DriverReport>,
 }
 
@@ -189,6 +223,7 @@ impl Drivers {
             run_root: data.join(RUN_DIR),
             scanning: false,
             approving: Vec::new(),
+            next_approval: 0,
             refused: Vec::new(),
             scale: scale.max(1),
             packages: Vec::new(),
@@ -205,28 +240,25 @@ impl Drivers {
         self.packages.iter().find(|package| package.name == name)
     }
 
-    /// What a start of `package` with `settings` uses, if it is on.
+    /// What a start of `package` with `settings` uses, if it is on. The
+    /// executable and setting keys are read from the hash-verified run
+    /// copy's manifest at launch time.
     fn launch(&self, package: &Package, settings: &[DriverSettings]) -> Option<Launch> {
-        let manifest = package.manifest.as_ref().ok()?;
         let entry = settings.iter().find(|entry| entry.name == package.name)?;
-        let value = |key: &str| {
-            (entry.values.iter())
-                .find(|value| value.key == key)
-                .map_or_else(String::new, |value| value.value.clone())
-        };
+        let mut values: Vec<SettingValue> = (entry.values.iter())
+            .map(|value| SettingValue {
+                key: value.key.clone(),
+                value: value.value.clone(),
+            })
+            .collect();
+        values.sort_by(|a, b| a.key.cmp(&b.key));
         Some(Launch {
             name: package.name.clone(),
             folder: package.folder.clone(),
-            run: manifest.run.clone(),
             state_dir: self.state_root.join(&package.name),
             run_dir: self.run_root.join(&package.name),
             hash: entry.on?,
-            settings: (manifest.settings.iter())
-                .map(|setting| SettingValue {
-                    key: setting.key.clone(),
-                    value: value(&setting.key),
-                })
-                .collect(),
+            values,
         })
     }
 
@@ -254,7 +286,7 @@ impl Drivers {
             self.scanning = worker.jobs.send(Job::Scan).is_ok();
         }
         let settings: &[DriverSettings] = settings;
-        self.reaping.retain(|thread| !thread.is_finished());
+        self.reaping.retain(|(_, thread)| !thread.is_finished());
         self.changed
             .retain(|(name, hash)| on_hash(settings, name) == Some(*hash));
         let mut index = 0;
@@ -276,7 +308,9 @@ impl Drivers {
                     index += 1;
                 }
                 _ => {
-                    self.reaping.extend(supervisor.stop());
+                    for thread in supervisor.stop() {
+                        self.reaping.push((name.clone(), thread));
+                    }
                     drop(supervisor);
                     self.running.remove(index);
                     preamps.remove_backend(&BackendKey::Driver(name));
@@ -292,8 +326,18 @@ impl Drivers {
             let Some(launch) = self.launch(package, settings) else {
                 continue;
             };
+            let mut wait_for = Vec::new();
+            let mut rest = Vec::new();
+            for (name, thread) in self.reaping.drain(..) {
+                if name == package.name {
+                    wait_for.push(thread);
+                } else {
+                    rest.push((name, thread));
+                }
+            }
+            self.reaping = rest;
             let supervisor = Arc::new(Mutex::new(Supervisor::start(
-                launch, self.scale, in_control, now,
+                launch, self.scale, in_control, now, wait_for,
             )));
             preamps.add_backend(
                 BackendKey::Driver(package.name.clone()),
@@ -321,11 +365,15 @@ impl Drivers {
                     self.packages = packages;
                     self.scanning = false;
                 }
-                Answer::Hashed { name, hash } => {
-                    if !self.approving.contains(&name) {
+                Answer::Hashed { name, token, hash } => {
+                    let Some(pos) = self
+                        .approving
+                        .iter()
+                        .position(|(other, expected)| *other == name && *expected == token)
+                    else {
                         continue;
-                    }
-                    self.approving.retain(|other| *other != name);
+                    };
+                    self.approving.remove(pos);
                     match hash {
                         Ok(hash) => {
                             if !settings.iter().any(|entry| entry.name == name) {
@@ -363,7 +411,9 @@ impl Drivers {
                 let refused = (self.refused.iter()).find(|(name, _)| *name == package.name);
                 let (state, starts, dropped) = match (package.unusable(), running) {
                     (Some(why), _) => (DriverState::Unusable(why), 0, 0),
-                    (None, None) if self.approving.contains(&package.name) => {
+                    (None, None)
+                        if self.approving.iter().any(|(name, _)| *name == package.name) =>
+                    {
                         (DriverState::Starting, 0, 0)
                     }
                     (None, None) if refused.is_some() => {
@@ -414,31 +464,27 @@ impl Drivers {
         &self.report
     }
 
-    /// Applies a driver change to the host settings' `drivers`, against
-    /// the last list of the packages, with no disk I/O. `DriverOn` asks the
-    /// worker for the hash of the package as it is now: the driver reads
-    /// "starting", and a later [`Drivers::follow`] stores the hash, or
-    /// reports why it failed. `DriverSetting` sets one text value (an empty
-    /// one removes it). A later pass starts, starts again or stops the
-    /// driver.
+    /// Validates a driver change and updates the draft `settings`, with no
+    /// side effects on `self` and no disk I/O. Returns any follow-up action
+    /// for [`Self::commit_changes`] once the whole settings batch validates
+    /// and saves.
     ///
     /// # Errors
     ///
     /// The package is not in the last list or cannot run here; the key is
     /// not in its manifest; the value is longer than 128 bytes; the worker
     /// does not run; or `change` is no driver change.
-    pub fn change(
-        &mut self,
+    pub fn validate_change(
+        &self,
         settings: &mut Vec<DriverSettings>,
         change: &HostChange,
-    ) -> Result<(), String> {
+    ) -> Result<Option<PendingChange>, String> {
         let (HostChange::DriverOn { name, .. } | HostChange::DriverSetting { name, .. }) = change
         else {
             return Err("not a preamp driver change".into());
         };
         let package = (self.package(name))
-            .ok_or_else(|| format!("no preamp driver package {name:?} is installed"))?
-            .clone();
+            .ok_or_else(|| format!("no preamp driver package {name:?} is installed"))?;
         if !settings.iter().any(|entry| entry.name == *name) {
             settings.push(DriverSettings {
                 name: name.clone(),
@@ -449,30 +495,22 @@ impl Drivers {
         let Some(entry) = settings.iter_mut().find(|entry| entry.name == *name) else {
             return Err("the driver settings did not take the entry".into());
         };
-        match change {
+        let pending = match change {
             HostChange::DriverOn { on: true, .. } => {
                 if let Some(why) = package.unusable() {
                     return Err(why);
                 }
-                let worker =
-                    (self.worker.as_ref()).ok_or("the drivers' disk worker does not run")?;
-                let job = Job::Hash {
+                if self.worker.is_none() {
+                    return Err("the drivers' disk worker does not run".into());
+                }
+                Some(PendingChange::Approve {
                     name: name.clone(),
                     folder: package.folder.clone(),
-                };
-                worker
-                    .jobs
-                    .send(job)
-                    .map_err(|_| "the drivers' disk worker stopped")?;
-                self.refused.retain(|(refused, _)| refused != name);
-                if !self.approving.contains(name) {
-                    self.approving.push(name.clone());
-                }
+                })
             }
             HostChange::DriverOn { on: false, .. } => {
                 entry.on = None;
-                self.approving.retain(|approving| approving != name);
-                self.refused.retain(|(refused, _)| refused != name);
+                Some(PendingChange::TurnOff { name: name.clone() })
             }
             HostChange::DriverSetting { key, value, .. } => {
                 let known = (package.manifest.as_ref()).is_ok_and(|manifest| {
@@ -493,11 +531,45 @@ impl Drivers {
                         value: value.clone(),
                     });
                 }
+                None
             }
-            _ => {}
-        }
+            _ => None,
+        };
         settings.retain(|entry| entry.on.is_some() || !entry.values.is_empty());
-        Ok(())
+        Ok(pending)
+    }
+
+    /// Commits validated driver changes after settings have been saved:
+    /// queues package hash jobs with fresh approval tokens, or cancels
+    /// pending approvals on turn-off.
+    pub fn commit_changes(&mut self, changes: Vec<PendingChange>) {
+        for change in changes {
+            match change {
+                PendingChange::Approve { name, folder } => {
+                    self.next_approval += 1;
+                    let token = self.next_approval;
+                    self.refused.retain(|(refused, _)| *refused != name);
+                    self.approving.retain(|(approving, _)| *approving != name);
+                    let job = Job::Hash {
+                        name: name.clone(),
+                        folder,
+                        token,
+                    };
+                    if let Some(worker) = &self.worker
+                        && worker.jobs.send(job).is_ok()
+                    {
+                        self.approving.push((name, token));
+                    } else {
+                        self.refused
+                            .push((name, "the drivers' disk worker stopped".into()));
+                    }
+                }
+                PendingChange::TurnOff { name } => {
+                    self.approving.retain(|(approving, _)| *approving != name);
+                    self.refused.retain(|(refused, _)| *refused != name);
+                }
+            }
+        }
     }
 
     /// Starts a stopped driver again at `now`, with a fresh count of starts.
@@ -534,9 +606,11 @@ impl Drop for Drivers {
     /// Stops every driver and waits for its processes to end.
     fn drop(&mut self) {
         for run in self.running.drain(..) {
-            self.reaping.extend(lock(&run.supervisor).stop());
+            for thread in lock(&run.supervisor).stop() {
+                self.reaping.push((run.name.clone(), thread));
+            }
         }
-        for thread in self.reaping.drain(..) {
+        for (_, thread) in self.reaping.drain(..) {
             let _ = thread.join();
         }
     }
@@ -659,7 +733,8 @@ mod tests {
             on: true,
         };
         if unreadable {
-            drivers.change(&mut settings, &on).unwrap();
+            let pending = drivers.validate_change(&mut settings, &on).unwrap();
+            drivers.commit_changes(pending.into_iter().collect());
             assert!(
                 settings.iter().all(|entry| entry.on.is_none()),
                 "no hash yet"
@@ -673,7 +748,8 @@ mod tests {
         }
 
         fs::set_permissions(&program, fs::Permissions::from_mode(0o644)).unwrap();
-        drivers.change(&mut settings, &on).unwrap();
+        let pending = drivers.validate_change(&mut settings, &on).unwrap();
+        drivers.commit_changes(pending.into_iter().collect());
         let mut preamps = Preamps::default();
         drivers.follow(&mut settings, true, &mut preamps, Instant::now());
         let hash = package::hash(&data.join(PACKAGES_DIR).join("one")).unwrap();

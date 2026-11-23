@@ -1686,10 +1686,12 @@ impl ControlLoop {
                 ),
             }
         }
+        // Move ownership with any moved preamps before pushing values, so a
+        // swap never writes the new preamp's values to the previous target.
+        self.follow_moves(&show.preamps);
         let owners = &self.context.settings.preamp_owner;
         let mut changed = (self.preamps).follow(&show.preamps, owners, in_control, now);
         changed |= drivers != self.drivers.report();
-        self.follow_moves();
         if let State::Running(session) = state {
             for gain in self.preamps.take_gains(session.status.plan.rate) {
                 // `Preamps` bounds every offset to the device's gain span,
@@ -1711,7 +1713,8 @@ impl ControlLoop {
     /// ownership with it. Saves the settings. No value is sent because of a
     /// move: the next pass pushes the new target's gain, pad and high-pass,
     /// and never its phantom power.
-    fn follow_moves(&mut self) {
+    fn follow_moves(&mut self, show: &[lambda_model::Preamp]) {
+        self.preamps.follow_moves(show);
         let moves = self.preamps.take_moves();
         if moves.is_empty() {
             return;
@@ -1798,11 +1801,18 @@ impl ControlLoop {
     fn change_settings(&mut self, state: &mut State, changes: &[HostChange]) -> Response {
         let mut settings = self.context.settings.clone();
         let mut plugins = self.context.plugins.settings().cloned();
+        let mut driver_changes = Vec::new();
         let clock = show_of(state).clock.clone();
         for change in changes {
             let checked = match change {
                 HostChange::DriverOn { .. } | HostChange::DriverSetting { .. } => {
-                    self.drivers.change(&mut settings.drivers, change)
+                    match self.drivers.validate_change(&mut settings.drivers, change) {
+                        Ok(pending) => {
+                            driver_changes.extend(pending);
+                            Ok(())
+                        }
+                        Err(reason) => Err(reason),
+                    }
                 }
                 _ => crate::options::change(
                     &mut settings,
@@ -1825,6 +1835,7 @@ impl ControlLoop {
             }
             self.context.plugins.set_settings(plugins);
         }
+        self.drivers.commit_changes(driver_changes);
         let effects: Vec<HostEffect> = changes.iter().map(|change| change.effect(&clock)).collect();
         let old = std::mem::replace(&mut self.context.settings, settings);
         let new = &self.context.settings;
@@ -3464,6 +3475,7 @@ mod tests {
             class_id: plugin.class_id.clone(),
             version: plugin.version.clone(),
             platform: plugin.platform,
+            vm: false,
             block: 64,
             rate: 48_000,
         };

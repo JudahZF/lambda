@@ -47,6 +47,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -117,6 +118,7 @@ pub struct Mailbox {
 pub fn read_driver(mut output: impl Read, mailbox: &Mutex<Mailbox>) {
     // The inputs of each box that the driver announced, for the limits.
     let mut announced: Vec<(String, Vec<u16>)> = Vec::new();
+    let mut hello_seen = false;
     loop {
         let message = wire::read_frame(&mut output).and_then(|bytes| DriverMessage::decode(&bytes));
         let mut mailbox = lock(mailbox);
@@ -124,6 +126,12 @@ pub fn read_driver(mut output: impl Read, mailbox: &Mutex<Mailbox>) {
             Ok(message) => {
                 mailbox.heard = Some(Instant::now());
                 if let Some(message) = message {
+                    if matches!(message, DriverMessage::Hello(_)) {
+                        hello_seen = true;
+                    } else if !hello_seen {
+                        mailbox.end = Some("the driver sent a message before its hello".into());
+                        return;
+                    }
                     take(&mut mailbox, &mut announced, message);
                 }
             }
@@ -212,10 +220,13 @@ fn take(mailbox: &mut Mailbox, announced: &mut Vec<(String, Vec<u16>)>, message:
     }
 }
 
-/// Writes the queued messages to the driver's input until the queue closes
-/// or the pipe breaks; then the input closes.
-fn write_driver(mut input: ChildStdin, queue: &Receiver<HostMessage>) {
+/// Writes the queued messages to the driver's input until stopped, the
+/// queue closes or the pipe breaks; then the input closes.
+fn write_driver(mut input: ChildStdin, queue: &Receiver<HostMessage>, stop: &AtomicBool) {
     for message in queue {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         if wire::write_message(&mut input, &message).is_err() {
             return;
         }
@@ -256,6 +267,8 @@ struct Process {
     child: Option<Child>,
     /// `None` once its input is closed.
     to_driver: Option<SyncSender<HostMessage>>,
+    /// Set before closing `to_driver` so queued writes abort instead of draining.
+    stop: Arc<AtomicBool>,
     mailbox: Arc<Mutex<Mailbox>>,
     started: Instant,
     /// How long a stop waits for it to exit after its input closes.
@@ -284,12 +297,14 @@ impl Process {
             ..Mailbox::default()
         }));
         let (to_driver, queue) = mpsc::sync_channel(QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
         let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let (Some(input), Some(output), Some(errors)) = pipes else {
             reap(child, Duration::ZERO);
             return Err("the program has no pipes".into());
         };
         let reader = Arc::clone(&mailbox);
+        let writer_stop = Arc::clone(&stop);
         let owned = name.to_owned();
         let threads = [
             thread::Builder::new()
@@ -297,7 +312,7 @@ impl Process {
                 .spawn(move || read_driver(output, &reader)),
             thread::Builder::new()
                 .name(format!("lambda-driver-{name}-write"))
-                .spawn(move || write_driver(input, &queue)),
+                .spawn(move || write_driver(input, &queue, &writer_stop)),
             thread::Builder::new()
                 .name(format!("lambda-driver-{name}-errors"))
                 .spawn(move || drain_errors(&owned, errors)),
@@ -309,6 +324,7 @@ impl Process {
         Ok(Self {
             child: Some(child),
             to_driver: Some(to_driver),
+            stop,
             mailbox,
             started,
             stop_wait,
@@ -330,6 +346,7 @@ impl Process {
     }
 
     fn halt(&mut self) -> Option<JoinHandle<()>> {
+        self.stop.store(true, Ordering::Release);
         self.to_driver = None;
         let child = self.child.take()?;
         let wait = self.stop_wait;
@@ -375,15 +392,15 @@ fn reap(mut child: Child, wait: Duration) {
     let _ = child.wait();
 }
 
-/// What a start of a driver needs.
+/// What a start of a driver needs. The executable and setting keys come
+/// from the manifest inside the hash-verified run copy, never an earlier
+/// scan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
     /// The package name.
     pub name: String,
     /// The package folder.
     pub folder: PathBuf,
-    /// The program, relative to the folder.
-    pub run: String,
     /// The driver's own directory, outside the package.
     pub state_dir: PathBuf,
     /// The directory of the driver's run copies, outside the package
@@ -391,8 +408,15 @@ pub struct Launch {
     pub run_dir: PathBuf,
     /// The hash that the operator turned the driver on with.
     pub hash: PackageHash,
-    /// The setting values, as the hello gives them.
-    pub settings: Vec<wire::SettingValue>,
+    /// The stored setting values, filtered against the verified manifest.
+    pub values: Vec<wire::SettingValue>,
+}
+
+/// A started process together with the hello settings resolved from its
+/// hash-verified manifest.
+struct Started {
+    process: Process,
+    settings: Vec<wire::SettingValue>,
 }
 
 /// Why a start did not give a process.
@@ -403,27 +427,33 @@ enum StartFault {
     Failed(String),
 }
 
-/// Copies the package to a fresh run copy (removing the older copies),
-/// hashes the copy, checks it against the approved hash and starts the
-/// program of the copy, which stops `stop_wait` after its input closes.
-///
-/// Threat model: the copy guards against a package that changes under a
-/// running system (an update that replaces the program after the hash and
-/// before the start): what runs is exactly what was hashed. It does not
-/// guard against another program with the engine's rights, which can
-/// change the copy too.
-fn launch(launch: &Launch, stop_wait: Duration) -> Result<Process, StartFault> {
+/// Copies the package to a fresh run copy, hashes the copy, checks it
+/// against the approved hash, reads `driver.json` from the verified copy,
+/// and starts the program that the verified manifest names.
+fn launch(launch: &Launch, stop_wait: Duration) -> Result<Started, StartFault> {
     let copy =
         package::copy_for_run(&launch.folder, &launch.run_dir).map_err(StartFault::Failed)?;
     let checked = package::hash(&copy).and_then(|hash| {
-        if hash == launch.hash {
-            package::program(&copy, &launch.run)
-        } else {
-            Err(String::new())
+        if hash != launch.hash {
+            return Err(String::new());
         }
+        let manifest = package::manifest(&launch.name, &copy)?;
+        let program = package::program(&copy, &manifest.run)?;
+        let settings = (manifest.settings.iter())
+            .map(|setting| {
+                let value = (launch.values.iter())
+                    .find(|stored| stored.key == setting.key)
+                    .map_or_else(String::new, |stored| stored.value.clone());
+                wire::SettingValue {
+                    key: setting.key.clone(),
+                    value,
+                }
+            })
+            .collect();
+        Ok((program, settings))
     });
-    let program = match checked {
-        Ok(program) => program,
+    let (program, settings) = match checked {
+        Ok(verified) => verified,
         Err(why) => {
             let _ = std::fs::remove_dir_all(&copy);
             return Err(if why.is_empty() {
@@ -436,14 +466,18 @@ fn launch(launch: &Launch, stop_wait: Duration) -> Result<Process, StartFault> {
     std::fs::create_dir_all(&launch.state_dir).map_err(|error| {
         StartFault::Failed(format!("its state directory does not open: {error}"))
     })?;
-    Process::spawn(&launch.name, &program, &copy, stop_wait).map_err(StartFault::Failed)
+    let process =
+        Process::spawn(&launch.name, &program, &copy, stop_wait).map_err(StartFault::Failed)?;
+    Ok(Started { process, settings })
 }
 
 enum Phase {
-    /// A thread copies and hashes the package and starts the program.
+    /// A thread waits for any previous process to stop, copies and hashes
+    /// the package, and starts the program.
     Starting {
-        result: Receiver<Result<Process, StartFault>>,
+        result: Receiver<Result<Started, StartFault>>,
         thread: JoinHandle<()>,
+        cancelled: Arc<AtomicBool>,
     },
     /// The process runs; `hello` once the driver answered.
     Running { process: Process, hello: bool },
@@ -524,8 +558,15 @@ fn offer_of(offer: &wire::Offer) -> PreampOffer {
 }
 
 impl Supervisor {
-    /// A supervisor that starts the driver of `launch` now.
-    pub fn start(launch: Launch, scale: u32, in_control: bool, now: Instant) -> Self {
+    /// A supervisor that starts the driver of `launch` now, after any
+    /// `wait_for` reaper threads from an earlier run finish.
+    pub fn start(
+        launch: Launch,
+        scale: u32,
+        in_control: bool,
+        now: Instant,
+        wait_for: Vec<JoinHandle<()>>,
+    ) -> Self {
         let mut supervisor = Self {
             launch,
             scale: scale.max(1),
@@ -540,7 +581,7 @@ impl Supervisor {
             seq: 0,
             reports: Vec::new(),
             dropped: 0,
-            stopping: Vec::new(),
+            stopping: wait_for,
         };
         supervisor.begin(now);
         supervisor
@@ -551,9 +592,10 @@ impl Supervisor {
         time / self.scale
     }
 
-    /// Starts a new process on a thread of its own. The boxes that the show
-    /// does not name are forgotten: a driver that gives new device IDs at
-    /// each start does not pile them up.
+    /// Starts a new process on a thread of its own, after any earlier
+    /// process or launch of this supervisor has stopped and been reaped.
+    /// The boxes that the show does not name are forgotten: a driver that
+    /// gives new device IDs at each start does not pile them up.
     fn begin(&mut self, now: Instant) {
         let named = &self.named;
         self.boxes.retain(|view| named.contains(&view.id));
@@ -562,15 +604,30 @@ impl Supervisor {
         let (give, result) = mpsc::channel();
         let launch = self.launch.clone();
         let stop_wait = self.scaled(STOP_WAIT);
+        let wait_for = std::mem::take(&mut self.stopping);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&cancelled);
         let spawned = thread::Builder::new()
             .name(format!("lambda-driver-{}-start", self.launch.name))
             .spawn(move || {
+                for thread in wait_for {
+                    let _ = thread.join();
+                }
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
                 // The supervisor may be gone: then the process drops here,
                 // which stops and reaps it.
                 let _ = give.send(self::launch(&launch, stop_wait));
             });
         match spawned {
-            Ok(thread) => self.phase = Phase::Starting { result, thread },
+            Ok(thread) => {
+                self.phase = Phase::Starting {
+                    result,
+                    thread,
+                    cancelled,
+                };
+            }
             Err(_) => self.fault("the start thread did not start".into(), now),
         }
     }
@@ -581,7 +638,7 @@ impl Supervisor {
         self.stopping.retain(|thread| !thread.is_finished());
         match &mut self.phase {
             Phase::Starting { result, .. } => match result.try_recv() {
-                Ok(Ok(process)) => self.started(process, now),
+                Ok(Ok(started)) => self.started(started, now),
                 Ok(Err(StartFault::Changed)) => {
                     self.halt();
                     self.phase = Phase::Changed;
@@ -613,10 +670,11 @@ impl Supervisor {
     }
 
     /// Sends the hello and the role to a new process.
-    fn started(&mut self, process: Process, now: Instant) {
+    fn started(&mut self, started: Started, now: Instant) {
+        let Started { process, settings } = started;
         let hello = HostMessage::Hello(wire::HostHello {
             protocols: vec![PROTOCOL],
-            settings: self.launch.settings.clone(),
+            settings,
             state_dir: self.launch.state_dir.to_string_lossy().into_owned(),
         });
         let sent = process.tell(hello).is_ok()
@@ -663,6 +721,9 @@ impl Supervisor {
                 ));
             }
             *hello = true;
+        }
+        if !*hello && (!devices.is_empty() || !newest.is_empty()) {
+            fault.get_or_insert("the driver sent a message before its hello".into());
         }
         let silence = SILENCE / self.scale;
         if heard.is_none_or(|heard| now.saturating_duration_since(heard) >= silence) {
@@ -763,13 +824,18 @@ impl Supervisor {
     fn halt(&mut self) {
         match std::mem::replace(&mut self.phase, Phase::Off) {
             Phase::Running { process, .. } => self.stopping.extend(process.stop()),
-            Phase::Starting { result, thread } => {
+            Phase::Starting {
+                result,
+                thread,
+                cancelled,
+            } => {
+                cancelled.store(true, Ordering::Release);
                 let spawned = thread::Builder::new()
                     .name(format!("lambda-driver-{}-abandon", self.launch.name))
                     .spawn(move || {
                         let _ = thread.join();
-                        if let Ok(Ok(process)) = result.try_recv()
-                            && let Some(stop) = process.stop()
+                        if let Ok(Ok(started)) = result.try_recv()
+                            && let Some(stop) = started.process.stop()
                         {
                             let _ = stop.join();
                         }
@@ -836,7 +902,8 @@ impl Supervisor {
 
     /// Starts the driver again now, with a fresh count of starts, unless
     /// it runs or starts. With `launch`, it starts with that one (new
-    /// settings, a new hash), also when it runs.
+    /// settings, a new hash), also when it runs: it waits until the old
+    /// process is stopped and reaped before starting the replacement.
     pub fn start_again(&mut self, launch: Option<Launch>, now: Instant) {
         let busy = matches!(self.phase, Phase::Running { .. } | Phase::Starting { .. });
         if let Some(launch) = launch {
@@ -914,7 +981,11 @@ impl Supervisor {
         else {
             return None;
         };
-        let Phase::Running { process, .. } = &self.phase else {
+        let Phase::Running {
+            process,
+            hello: true,
+        } = &self.phase
+        else {
             return None;
         };
         if *driver != self.launch.name {
@@ -971,8 +1042,16 @@ impl Supervisor {
         }
         self.owned = owned;
         self.in_control = in_control;
+        self.void_pending();
+    }
+
+    /// Sends `InControl` with the current role to void every set waiting
+    /// in the driver.
+    pub fn void_pending(&mut self) {
         if let Phase::Running { process, .. } = &self.phase
-            && process.tell(HostMessage::InControl(in_control)).is_err()
+            && process
+                .tell(HostMessage::InControl(self.in_control))
+                .is_err()
         {
             self.fault("the role was not sent".into(), Instant::now());
         }
@@ -1040,6 +1119,15 @@ mod tests {
     #[allow(clippy::float_cmp, reason = "the gains are whole numbers")]
     fn the_reader_keeps_the_newest_state_of_each_input_and_the_limits() {
         let mut bytes = Vec::new();
+        write_message(
+            &mut bytes,
+            &DriverMessage::Hello(wire::DriverHello {
+                protocol: PROTOCOL,
+                name: "test".into(),
+                version: "1".into(),
+            }),
+        )
+        .unwrap();
         write_message(&mut bytes, &device(130)).unwrap();
         for round in 0..2000_u16 {
             for input in 0..16 {
@@ -1068,5 +1156,17 @@ mod tests {
         // 2 inputs over 128, 1 unknown input, 7 boxes over 64.
         assert_eq!(mailbox.dropped, 2 + 1 + 7);
         assert!(mailbox.end.unwrap().contains("70000 bytes"));
+    }
+
+    /// A driver that sends a box before its hello ends the reader at once.
+    #[test]
+    fn a_driver_that_sends_device_before_hello_is_stopped() {
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &device(1)).unwrap();
+        let mailbox = Mutex::new(Mailbox::default());
+        read_driver(bytes.as_slice(), &mailbox);
+        let mailbox = mailbox.into_inner().unwrap();
+        assert!(mailbox.devices.is_empty());
+        assert!(mailbox.end.unwrap().contains("before its hello"));
     }
 }

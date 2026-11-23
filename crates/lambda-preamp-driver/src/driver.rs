@@ -233,10 +233,30 @@ struct Inbox {
     next_order: u64,
     /// The highest set number that arrived for each input.
     received: HashMap<(String, u16), u64>,
+    /// Inputs whose waiting sets were voided by `InControl`, so they are
+    /// read again promptly to report the new `done`.
+    voided: Vec<(String, u16)>,
     /// Set when the input closed (`Ok`) or broke.
     closed: Option<Result<(), Error>>,
     /// True when something arrived since the serving thread last looked.
     news: bool,
+}
+
+/// Snapshot of an input's `received` and lowest waiting set number taken
+/// before a hardware read, so `done` is never newer than the sample.
+#[derive(Clone, Copy, Debug, Default)]
+struct DoneBefore {
+    received: u64,
+    waiting_min: Option<u64>,
+}
+
+impl DoneBefore {
+    fn done(self, open: Option<u64>) -> u64 {
+        match self.waiting_min.into_iter().chain(open).min() {
+            Some(lowest) => self.received.min(lowest.saturating_sub(1)),
+            None => self.received,
+        }
+    }
 }
 
 impl Inbox {
@@ -248,7 +268,12 @@ impl Inbox {
             }
             HostMessage::InControl(on) => {
                 self.in_control = on;
-                self.waiting.clear();
+                for waiting in self.waiting.drain(..) {
+                    let key = (waiting.set.device, waiting.set.input);
+                    if !self.voided.contains(&key) {
+                        self.voided.push(key);
+                    }
+                }
             }
             HostMessage::Set(set) => {
                 if let Some(seq) = set.seq {
@@ -273,20 +298,20 @@ impl Inbox {
         self.news = true;
     }
 
-    /// The `done` of an input: the highest number such that every numbered
-    /// set for it up to that number is over. `open` is the number of the
-    /// write whose turn has not ended, if it has one.
-    fn done(&self, device: &str, input: u16, open: Option<u64>) -> u64 {
+    /// Snapshot of `received` and lowest waiting set number for one input
+    /// before its hardware read starts.
+    fn done_before(&self, device: &str, input: u16) -> DoneBefore {
         let received = (self.received)
             .get(&(device.to_owned(), input))
             .copied()
             .unwrap_or(0);
-        let waiting = (self.waiting.iter())
+        let waiting_min = (self.waiting.iter())
             .filter(|w| w.set.device == device && w.set.input == input)
-            .filter_map(|w| w.set.seq);
-        match waiting.chain(open).min() {
-            Some(lowest) => received.min(lowest.saturating_sub(1)),
-            None => received,
+            .filter_map(|w| w.set.seq)
+            .min();
+        DoneBefore {
+            received,
+            waiting_min,
         }
     }
 }
@@ -302,24 +327,35 @@ fn lock(inbox: &Mutex<Inbox>) -> MutexGuard<'_, Inbox> {
     inbox.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Reads the host's messages and applies each to the inbox at once.
+/// Reads the host's messages and decodes and applies each under the inbox
+/// lock, so no decoded cancellation can pause outside the writer's check.
 fn read_input(mut input: impl Read, shared: &Shared) {
     loop {
         let closed = match read_frame(&mut input) {
-            Ok(bytes) => match HostMessage::decode(&bytes) {
-                Ok(Some(message)) => {
-                    let arrived = Instant::now();
-                    lock(&shared.inbox).apply(arrived, message);
-                    shared.wake.notify_one();
-                    continue;
+            Ok(bytes) => {
+                let mut inbox = lock(&shared.inbox);
+                match HostMessage::decode(&bytes) {
+                    Ok(Some(message)) => {
+                        inbox.apply(Instant::now(), message);
+                        drop(inbox);
+                        shared.wake.notify_one();
+                        continue;
+                    }
+                    Ok(None) => continue,
+                    Err(Error::Invalid(why)) => {
+                        drop(inbox);
+                        eprintln!("a host message is dropped: {why}");
+                        continue;
+                    }
+                    Err(error) => {
+                        inbox.closed.get_or_insert(Err(error));
+                        inbox.news = true;
+                        drop(inbox);
+                        shared.wake.notify_one();
+                        return;
+                    }
                 }
-                Ok(None) => continue,
-                Err(Error::Invalid(why)) => {
-                    eprintln!("a host message is dropped: {why}");
-                    continue;
-                }
-                Err(error) => Err(error),
-            },
+            }
             Err(Error::End) => Ok(()),
             Err(error) => Err(error),
         };
@@ -430,7 +466,13 @@ impl<D: Driver, W: Write> Core<D, W> {
             }
             keep
         });
+        let voided: Vec<_> = std::mem::take(&mut inbox.voided);
         drop(inbox);
+        for (device, input) in voided {
+            if let Some((box_index, track)) = self.track(&device, input) {
+                self.known[box_index].tracks[track].read_at = None;
+            }
+        }
         for (box_index, track) in dropped {
             self.known[box_index].tracks[track].read_at = None;
         }
@@ -620,6 +662,12 @@ impl<D: Driver, W: Write> Core<D, W> {
                 continue;
             }
             let id = self.known[box_index].device.id.clone();
+            let before: Vec<DoneBefore> = {
+                let inbox = lock(&self.shared.inbox);
+                (self.known[box_index].tracks.iter())
+                    .map(|t| inbox.done_before(&id, t.number))
+                    .collect()
+            };
             match self.driver.read_all(&id) {
                 None => {
                     for track in due {
@@ -627,10 +675,12 @@ impl<D: Driver, W: Write> Core<D, W> {
                     }
                 }
                 Some(Ok(answer)) => {
-                    for track in 0..self.known[box_index].tracks.len() {
+                    for (track, &done_before) in before.iter().enumerate() {
                         let number = self.known[box_index].tracks[track].number;
                         match answer.iter().find(|(input, _)| *input == number) {
-                            Some(&(_, values)) => self.took(box_index, track, Some(values)),
+                            Some(&(_, values)) => {
+                                self.took(box_index, track, Some(values), done_before);
+                            }
                             None if due.contains(&track) => {
                                 self.read(box_index, track);
                             }
@@ -640,8 +690,8 @@ impl<D: Driver, W: Write> Core<D, W> {
                 }
                 Some(Err(why)) => {
                     eprintln!("{id} does not answer: {why}");
-                    for track in 0..self.known[box_index].tracks.len() {
-                        self.took(box_index, track, None);
+                    for (track, &done_before) in before.iter().enumerate() {
+                        self.took(box_index, track, None, done_before);
                     }
                 }
             }
@@ -652,6 +702,7 @@ impl<D: Driver, W: Write> Core<D, W> {
     fn read(&mut self, box_index: usize, track: usize) -> Option<Values> {
         let known = &self.known[box_index];
         let number = known.tracks[track].number;
+        let before = lock(&self.shared.inbox).done_before(&known.device.id, number);
         let values = match self.driver.read(&known.device.id, number) {
             Ok(values) => Some(values),
             Err(why) => {
@@ -659,13 +710,14 @@ impl<D: Driver, W: Write> Core<D, W> {
                 None
             }
         };
-        self.took(box_index, track, values);
+        self.took(box_index, track, values, before);
         values
     }
 
     /// Takes one read of an input: ends the turn of a write that it shows,
-    /// and notes the state for this pass with the `done` of this moment.
-    fn took(&mut self, box_index: usize, track: usize, values: Option<Values>) {
+    /// and notes the state for this pass with `done` taken from `before`
+    /// (snapshotted before the hardware read started).
+    fn took(&mut self, box_index: usize, track: usize, values: Option<Values>, before: DoneBefore) {
         let known = &mut self.known[box_index];
         let t = &mut known.tracks[track];
         t.read_at = Some(Instant::now());
@@ -676,7 +728,7 @@ impl<D: Driver, W: Write> Core<D, W> {
         }
         let number = t.number;
         let open = t.turn.as_ref().and_then(|turn| turn.seq);
-        let done = lock(&self.shared.inbox).done(&known.device.id, number, open);
+        let done = before.done(open);
         self.reads
             .retain(|(index, state)| !(*index == box_index && state.input == number));
         self.reads.push((

@@ -105,24 +105,15 @@ pub fn read(name: String, folder: PathBuf) -> Package {
     }
 }
 
-fn manifest(name: &str, folder: &Path) -> Result<Manifest, String> {
+/// Reads and checks `driver.json` in `folder` for package `name`.
+pub(super) fn manifest(name: &str, folder: &Path) -> Result<Manifest, String> {
     let path = folder.join(MANIFEST_FILE);
-    let unread = |error: std::io::Error| format!("{MANIFEST_FILE} does not read: {error}");
-    // The metadata of the entry itself: a link or a FIFO is never opened.
-    let meta = fs::symlink_metadata(&path).map_err(unread)?;
-    if !meta.is_file() {
-        return Err(format!("{MANIFEST_FILE} is not a regular file"));
-    }
-    if meta.len() > MAX_MANIFEST_BYTES {
-        return Err(format!(
-            "{MANIFEST_FILE} is longer than {} KiB",
-            MAX_MANIFEST_BYTES / 1024
-        ));
-    }
+    let (file, len) = open_regular(&path, MANIFEST_FILE, MAX_MANIFEST_BYTES)?;
+    let _ = len;
     let mut text = String::new();
-    File::open(&path)
-        .and_then(|file| file.take(MAX_MANIFEST_BYTES).read_to_string(&mut text))
-        .map_err(unread)?;
+    file.take(MAX_MANIFEST_BYTES)
+        .read_to_string(&mut text)
+        .map_err(|error| format!("{MANIFEST_FILE} does not read: {error}"))?;
     let manifest = Manifest::parse(&text).map_err(|error| error.to_string())?;
     if manifest.name != name {
         return Err(format!(
@@ -219,27 +210,68 @@ fn too_large() -> String {
     )
 }
 
-/// Opens the regular file `path` and gives its length, if it is at most
-/// `left` bytes. The type is checked before the open (a FIFO is never
-/// opened) and again on the open file.
-fn open_file(path: &Path, relative: &str, left: u64) -> Result<(File, u64), String> {
-    let fault = |error: std::io::Error| format!("{relative}: {error}");
-    if !fs::symlink_metadata(path).map_err(fault)?.is_file() {
-        return Err(format!("{relative} is not a file"));
-    }
-    let file = File::open(path).map_err(fault)?;
-    let meta = file.metadata().map_err(fault)?;
+/// Opens `path` without blocking on a FIFO or following a symlink, and
+/// checks on the open descriptor that it is a regular file of at most
+/// `limit` bytes.
+fn open_regular(path: &Path, label: &str, limit: u64) -> Result<(File, u64), String> {
+    let file = open_nonblocking_nofollow(path).map_err(|error| {
+        if label == MANIFEST_FILE {
+            format!("{MANIFEST_FILE} does not read: {error}")
+        } else {
+            format!("{label}: {error}")
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("{label}: {error}"))?;
     if !meta.is_file() {
-        return Err(format!("{relative} is not a file"));
+        return Err(if label == MANIFEST_FILE {
+            format!("{MANIFEST_FILE} is not a regular file")
+        } else {
+            format!("{label} is not a file")
+        });
     }
-    if meta.len() > left {
-        return Err(too_large());
+    if meta.len() > limit {
+        return Err(if label == MANIFEST_FILE {
+            format!(
+                "{MANIFEST_FILE} is longer than {} KiB",
+                MAX_MANIFEST_BYTES / 1024
+            )
+        } else {
+            too_large()
+        });
     }
     Ok((file, meta.len()))
 }
 
+#[cfg(unix)]
+fn open_nonblocking_nofollow(path: &Path) -> std::io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    Ok(File::from(fd))
+}
+
+#[cfg(not(unix))]
+fn open_nonblocking_nofollow(path: &Path) -> std::io::Result<File> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    File::open(path)
+}
+
+/// Opens the regular file `path` and gives its length, if it is at most
+/// `left` bytes. A FIFO never blocks and a symlink is never followed.
+fn open_file(path: &Path, relative: &str, left: u64) -> Result<(File, u64), String> {
+    open_regular(path, relative, left)
+}
+
 /// Makes a fresh run copy of the package in `folder` under `run_dir`,
-/// after it removes every older copy there, and returns the copy's folder.
+/// then removes older sibling copies there, and returns the copy's folder.
 /// Files keep their permissions; a link is copied as a link with the same
 /// target (the hash of a faithful copy is the package's hash).
 ///
@@ -250,15 +282,24 @@ fn open_file(path: &Path, relative: &str, left: u64) -> Result<(File, u64), Stri
 pub fn copy_for_run(folder: &Path, run_dir: &Path) -> Result<PathBuf, String> {
     let root = fs::canonicalize(folder).map_err(|error| error.to_string())?;
     let entries = entries(&root)?;
-    if run_dir.exists() {
-        fs::remove_dir_all(run_dir)
-            .map_err(|error| format!("the old run copy does not go: {error}"))?;
-    }
-    let copy = run_dir.join(uuid::Uuid::now_v7().to_string());
+    let name = uuid::Uuid::now_v7().to_string();
+    let copy = run_dir.join(&name);
     let made = copy_entries(&root, &copy, &entries);
     if let Err(why) = made {
         let _ = fs::remove_dir_all(&copy);
         return Err(format!("the run copy failed: {why}"));
+    }
+    if let Ok(siblings) = fs::read_dir(run_dir) {
+        for entry in siblings.flatten() {
+            if entry.file_name().to_str() != Some(name.as_str()) {
+                let path = entry.path();
+                let _ = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    fs::remove_dir_all(path)
+                } else {
+                    fs::remove_file(path)
+                };
+            }
+        }
     }
     Ok(copy)
 }
