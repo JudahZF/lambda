@@ -375,12 +375,24 @@ fn setup_shows_the_vm_screen_and_sends_its_input_to_the_guest() {
     );
     assert!(ui.images.is_empty());
 
-    // Reopening the VM screen at the same size starts a fresh picture stream
-    // so cached textures from an earlier higher version cannot skip the new frame.
+    // Reopening the VM screen at the same size after advancing the picture
+    // version starts a fresh picture stream and uploads the new pixels to the
+    // rendered texture (instead of skipping them against a higher cached version).
     let first_stream = {
         ui.click_text("Show screen");
         ui.frames(4);
-        ui.app.session().mirror().picture().unwrap().stream
+        fake.set_vm_screen(SCREEN.0, SCREEN.1, [10, 100, 210]);
+        ui.frames(3);
+        fake.set_vm_screen(SCREEN.0, SCREEN.1, [20, 110, 220]);
+        ui.frames(3);
+        let tex_id = ui.images[0].0;
+        assert_eq!(ui.textures.get(&tex_id), Some(&[20, 110, 220]));
+        let picture = ui.app.session().mirror().picture().unwrap();
+        assert!(
+            picture.version > 1,
+            "version must exceed the reopened first frame"
+        );
+        picture.stream
     };
     ui.click_text("Hide screen");
     ui.frames(2);
@@ -389,9 +401,11 @@ fn setup_shows_the_vm_screen_and_sends_its_input_to_the_guest() {
     ui.frames(4);
     let reopened = ui.app.session().mirror().picture().unwrap();
     assert_ne!(reopened.stream, first_stream);
+    let tex_id = ui.images[0].0;
     assert_eq!(
-        ui.session_picture(Shown::VmScreen),
-        Some((SCREEN.0, SCREEN.1, [200, 40, 20]))
+        ui.textures.get(&tex_id),
+        Some(&[200, 40, 20]),
+        "reopened VM screen must upload its new pixels instead of keeping stale texture"
     );
 }
 

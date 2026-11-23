@@ -19,7 +19,7 @@ use std::num::NonZeroU16;
 use egui::Ui;
 use lambda_model::{ClockSource, Edit, SampleRate, Show};
 use lambda_protocol::{
-    BackendKind, Capabilities, CostKind, ExtraDevice, HostChange, HostEffect, HostRequest,
+    BackendKind, Capabilities, CostKind, ExtraDevice, Failure, HostChange, HostEffect, HostRequest,
     HostSettings, PluginLimits, RackPlatform, Request, RequestId,
 };
 
@@ -199,7 +199,10 @@ pub(super) fn outcome(ui: &mut Ui, cx: &Cx<'_>, group: Group) {
             note(ui, &format!("Not saved: {reason}."), Token::Warn);
         }
         Some(HostOutcome::Failed(failure)) => {
-            let line = NoticeText::of(&Notice::Failed(*failure), None).line;
+            let line = match failure {
+                Failure::Storage => "The host could not save its settings.".to_owned(),
+                other => NoticeText::of(&Notice::Failed(*other), None).line,
+            };
             note(ui, &format!("Failed: {line}"), Token::Warn);
         }
         Some(HostOutcome::Done) => {

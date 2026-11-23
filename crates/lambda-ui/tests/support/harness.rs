@@ -2,7 +2,9 @@
 //! without a window, against the fake engine, and helpers that find what
 //! it painted.
 
-use egui::{Event, Pos2, RawInput, Rect, Shape, Vec2};
+use std::collections::HashMap;
+
+use egui::{Event, ImageData, Pos2, RawInput, Rect, Shape, Vec2};
 use lambda_model::{Change, Edit};
 use lambda_ui::{FakeLink, HostAction, HostState, LambdaApp, Screen};
 
@@ -20,6 +22,8 @@ pub struct Harness {
     /// The images (not text) that the last frame painted: their texture
     /// and rectangle.
     pub images: Vec<(egui::TextureId, Rect)>,
+    /// Top-left RGB pixel of each uploaded color texture.
+    pub textures: HashMap<egui::TextureId, [u8; 3]>,
     /// Files that the operator drops on the window in the next frame.
     pub dropped: Vec<egui::DroppedFile>,
 }
@@ -42,6 +46,7 @@ impl Harness {
             host: HostState::default(),
             action: None,
             images: Vec::new(),
+            textures: HashMap::new(),
             dropped: Vec::new(),
         }
     }
@@ -96,6 +101,17 @@ impl Harness {
                 self.action = Some(action);
             }
         });
+        for (id, delta) in &output.textures_delta.set {
+            let ImageData::Color(image) = &delta.image;
+            if let Some(pixel) = image.pixels.first()
+                && delta.pos.is_none_or(|pos| pos == [0, 0])
+            {
+                self.textures.insert(*id, [pixel.r(), pixel.g(), pixel.b()]);
+            }
+        }
+        for id in &output.textures_delta.free {
+            self.textures.remove(id);
+        }
         let mut painted = Vec::new();
         self.images.clear();
         for clipped in output.shapes {

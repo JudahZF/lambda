@@ -47,7 +47,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -427,16 +427,24 @@ enum StartFault {
     Failed(String),
 }
 
+/// Launch gate state shared between a starting thread and [`Supervisor::halt`].
+/// Cancellation and the decision to spawn are one atomic transition from
+/// [`LAUNCH_PENDING`] so a spawned process is always handed to `abandon` for
+/// synchronous reaping, and a cancelled start never spawns.
+const LAUNCH_PENDING: u8 = 0;
+const LAUNCH_SPAWNING: u8 = 1;
+const LAUNCH_CANCELLED: u8 = 2;
+
 /// Copies the package to a fresh run copy, hashes the copy, checks it
 /// against the approved hash, reads `driver.json` from the verified copy,
 /// and starts the program that the verified manifest names. Returns `None`
-/// if `cancelled` is set before the program is spawned.
+/// if `gate` is cancelled before the atomic transition to spawning.
 fn launch(
     launch: &Launch,
     stop_wait: Duration,
-    cancelled: &AtomicBool,
+    gate: &AtomicU8,
 ) -> Option<Result<Started, StartFault>> {
-    if cancelled.load(Ordering::Acquire) {
+    if gate.load(Ordering::Acquire) == LAUNCH_CANCELLED {
         return None;
     }
     let copy = match package::copy_for_run(&launch.folder, &launch.run_dir) {
@@ -479,7 +487,15 @@ fn launch(
             "its state directory does not open: {error}"
         ))));
     }
-    if cancelled.load(Ordering::Acquire) {
+    if gate
+        .compare_exchange(
+            LAUNCH_PENDING,
+            LAUNCH_SPAWNING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
         let _ = std::fs::remove_dir_all(&copy);
         return None;
     }
@@ -496,7 +512,7 @@ enum Phase {
     Starting {
         result: Receiver<Result<Started, StartFault>>,
         thread: JoinHandle<()>,
-        cancelled: Arc<AtomicBool>,
+        gate: Arc<AtomicU8>,
     },
     /// The process runs; `hello` once the driver answered.
     Running { process: Process, hello: bool },
@@ -624,22 +640,20 @@ impl Supervisor {
         let launch = self.launch.clone();
         let stop_wait = self.scaled(STOP_WAIT);
         let wait_for = std::mem::take(&mut self.stopping);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&cancelled);
+        let gate = Arc::new(AtomicU8::new(LAUNCH_PENDING));
+        let start_gate = Arc::clone(&gate);
         let spawned = thread::Builder::new()
             .name(format!("lambda-driver-{}-start", self.launch.name))
             .spawn(move || {
                 for thread in wait_for {
                     let _ = thread.join();
                 }
-                if stop_flag.load(Ordering::Acquire) {
+                if start_gate.load(Ordering::Acquire) == LAUNCH_CANCELLED {
                     return;
                 }
-                // The supervisor may be gone or cancelled: then the process
-                // drops here, which stops and reaps it.
-                if let Some(outcome) = self::launch(&launch, stop_wait, &stop_flag)
-                    && !stop_flag.load(Ordering::Acquire)
-                {
+                // Any spawned process is always sent on `give` so an
+                // abandoning supervisor receives it and waits for its reap.
+                if let Some(outcome) = self::launch(&launch, stop_wait, &start_gate) {
                     let _ = give.send(outcome);
                 }
             });
@@ -648,7 +662,7 @@ impl Supervisor {
                 self.phase = Phase::Starting {
                     result,
                     thread,
-                    cancelled,
+                    gate,
                 };
             }
             Err(_) => self.fault("the start thread did not start".into(), now),
@@ -850,9 +864,14 @@ impl Supervisor {
             Phase::Starting {
                 result,
                 thread,
-                cancelled,
+                gate,
             } => {
-                cancelled.store(true, Ordering::Release);
+                let _ = gate.compare_exchange(
+                    LAUNCH_PENDING,
+                    LAUNCH_CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 let spawned = thread::Builder::new()
                     .name(format!("lambda-driver-{}-abandon", self.launch.name))
                     .spawn(move || {
@@ -1196,7 +1215,7 @@ mod tests {
     /// A cancelled launch returns `None` without spawning a process.
     #[test]
     fn a_cancelled_launch_does_not_spawn() {
-        let cancelled = AtomicBool::new(true);
+        let gate = AtomicU8::new(LAUNCH_CANCELLED);
         let launch = Launch {
             name: "test".into(),
             folder: PathBuf::from("/nonexistent-driver-package"),
@@ -1205,6 +1224,6 @@ mod tests {
             hash: PackageHash([0; 32]),
             values: Vec::new(),
         };
-        assert!(super::launch(&launch, Duration::from_millis(10), &cancelled).is_none());
+        assert!(super::launch(&launch, Duration::from_millis(10), &gate).is_none());
     }
 }
